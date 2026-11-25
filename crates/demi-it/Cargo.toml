@@ -1,6 +1,6 @@
 [package]
 name = "demi-it"
-description = "Test-only: end-to-end tests of demid with the fake Pi"
+description = "Test-only: end-to-end Demi tests with a strict scripted Pi RPC peer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,13 +13,16 @@ path = "src/bin/demi-it.rs"
 
 [dependencies]
 demi = { path = "../demi" }
-demi-fake = { path = "../demi-fake" }
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 demi-protocol = { path = "../demi-protocol" }
-nix.workspace = true
-serde_json.workspace = true
+nix = { workspace = true, features = ["poll"] }
+portable-pty = "=0.9.0"
 tempfile.workspace = true
+unicode-width.workspace = true
+vt100 = "=0.18.1"
 
 [lints]
 workspace = true

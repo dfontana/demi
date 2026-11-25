@@ -1,25 +1,21 @@
-//! Public-API gw journeys. Helix 25.07.1, not Pi's move-only/proximity order,
-//! defines the candidates and selections; no private editor state is used.
+//! Helix 25.07.1 `gw` journeys. Selection internals stay private to the TUI;
+//! assertions use the colocated test-only scalar-offset snapshot.
 
-mod support;
-use demi_editor::layout::render_body;
-use demi_editor::widget::EditorView;
-use demi_editor::{Editor, Key, KeyCode, Mode, Outcome, SelectionRange, SubmitKind};
+use super::rendered_body;
+use super::support::{chars, key};
+use crate::editor::view;
+use crate::editor::{Editor, Mode, Outcome, SubmitKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Color;
-use support::{chars, editor_styles};
+use ratatui::style::{Color, Style};
 
 fn selection_text(editor: &Editor) -> Option<String> {
     (editor.mode() != Mode::Insert).then(|| {
-        let ranges = editor.selection();
-        let range = ranges[editor.primary_selection_index()];
-        editor
-            .text()
-            .chars()
-            .skip(range.from())
-            .take(range.to() - range.from())
-            .collect()
+        let (anchor, head, _) = editor.selection_snapshot()[editor.sel.primary_index()];
+        let from = anchor.min(head);
+        let to = anchor.max(head);
+        editor.text().chars().skip(from).take(to - from).collect()
     })
 }
 
@@ -28,7 +24,7 @@ fn freshly_typed(text: &str, mode: Mode) -> Editor {
     chars(&mut editor, text);
     assert_eq!(editor.mode(), Mode::Insert);
     assert_eq!(editor.cursor_offset(), text.chars().count());
-    assert_eq!(editor.handle_key(Key::new(KeyCode::Esc)), Outcome::Handled);
+    assert_eq!(editor.handle_key(key(KeyCode::Esc)), Outcome::Handled);
     if mode == Mode::Select {
         chars(&mut editor, "v");
     }
@@ -40,10 +36,10 @@ fn freshly_typed(text: &str, mode: Mode) -> Editor {
 fn fresh_eof_g_then_w_is_reachable_and_selects_the_whole_reverse_target() {
     for mode in [Mode::Normal, Mode::Select] {
         let mut editor = freshly_typed("the dog goes", mode);
-        let before = editor.selection();
+        let before = editor.selection_snapshot();
         chars(&mut editor, "g");
         assert!(editor.labels().is_none(), "g only arms the goto prefix");
-        assert_eq!(editor.selection(), before);
+        assert_eq!(editor.selection_snapshot(), before);
         chars(&mut editor, "w");
         assert_eq!(
             editor.labels(),
@@ -52,34 +48,30 @@ fn fresh_eof_g_then_w_is_reachable_and_selects_the_whole_reverse_target() {
                 None
             ))
         );
-        assert_eq!(render_body(&editor, 32), ["ace abg aaes"]);
+        assert_eq!(rendered_body(&editor, 32), ["ace abg aaes"]);
         chars(&mut editor, "a");
         assert_eq!(editor.labels().unwrap().1, Some('a'));
-        assert_eq!(editor.selection(), before, "a prefix does not jump");
+        assert_eq!(
+            editor.selection_snapshot(),
+            before,
+            "a prefix does not jump"
+        );
         chars(&mut editor, "a");
         assert!(editor.labels().is_none());
         assert_eq!(editor.mode(), mode);
         assert_eq!(selection_text(&editor).as_deref(), Some("goes"));
         assert_eq!(
-            editor.selection(),
+            editor.selection_snapshot(),
             [if mode == Mode::Normal {
-                SelectionRange {
-                    anchor: 8,
-                    head: 12,
-                    cursor: 11,
-                }
+                (8, 12, 11)
             } else {
-                SelectionRange {
-                    anchor: 12,
-                    head: 8,
-                    cursor: 8,
-                }
+                (12, 8, 8)
             }]
         );
         chars(&mut editor, "creplacement");
         assert_eq!(editor.text(), "the dog replacement");
         assert_eq!(
-            editor.handle_key(Key::new(KeyCode::Enter)),
+            editor.handle_key(key(KeyCode::Enter)),
             Outcome::Submit(SubmitKind::Default)
         );
     }
@@ -172,7 +164,7 @@ fn one_grapheme_words_and_punctuation_have_no_labels() {
     chars(&mut editor, "gw");
     assert!(editor.labels().is_none());
     assert_eq!(
-        editor.handle_key(Key::new(KeyCode::Enter)),
+        editor.handle_key(key(KeyCode::Enter)),
         Outcome::Submit(SubmitKind::Default)
     );
 }
@@ -194,7 +186,7 @@ fn an_absent_prefix_at_an_exact_alphabet_boundary_cancels_instead_of_hiding_ever
             if mode == Mode::Select {
                 chars(&mut editor, "v");
             }
-            let selection = editor.selection();
+            let selection = editor.selection_snapshot();
             chars(&mut editor, "gw");
             let (labels, _) = editor.labels().unwrap();
             assert_eq!(labels.len(), targets);
@@ -204,11 +196,11 @@ fn an_absent_prefix_at_an_exact_alphabet_boundary_cancels_instead_of_hiding_ever
                 editor.labels().is_none(),
                 "{targets} targets must reject prefix {prefix}"
             );
-            assert_eq!(editor.selection(), selection);
+            assert_eq!(editor.selection_snapshot(), selection);
             assert_eq!(editor.mode(), mode);
             assert_eq!(editor.text(), text);
             assert_eq!(
-                editor.handle_key(Key::new(KeyCode::Enter)),
+                editor.handle_key(key(KeyCode::Enter)),
                 Outcome::Submit(SubmitKind::Default)
             );
         }
@@ -228,7 +220,7 @@ fn the_first_real_label_in_a_new_prefix_group_still_jumps_and_filters_the_overla
         let (labels, prefix) = editor.labels().unwrap();
         assert_eq!(prefix, Some('b'));
         assert_eq!(labels.last(), Some(&("ba".into(), 216)));
-        let body = render_body(&editor, 300);
+        let body = rendered_body(&editor, 300);
         assert!(
             body[0].starts_with("word000 word001"),
             "nonmatching a-labels disappear"
@@ -254,17 +246,17 @@ fn escape_cancels_pending_g_and_each_label_stage_before_reaching_the_host() {
     for pending in ["g", "gw", "gwa"] {
         for mode in [Mode::Normal, Mode::Select] {
             let mut editor = freshly_typed("the dog goes", mode);
-            let selection = editor.selection();
+            let selection = editor.selection_snapshot();
             chars(&mut editor, pending);
-            assert_eq!(editor.handle_key(Key::new(KeyCode::Esc)), Outcome::Handled);
+            assert_eq!(editor.handle_key(key(KeyCode::Esc)), Outcome::Handled);
             assert!(editor.labels().is_none());
-            assert_eq!(editor.selection(), selection);
+            assert_eq!(editor.selection_snapshot(), selection);
             assert_eq!(editor.mode(), mode);
             if mode == Mode::Select {
-                assert_eq!(editor.handle_key(Key::new(KeyCode::Esc)), Outcome::Handled);
+                assert_eq!(editor.handle_key(key(KeyCode::Esc)), Outcome::Handled);
                 assert_eq!(editor.mode(), Mode::Normal);
             }
-            assert_eq!(editor.handle_key(Key::new(KeyCode::Esc)), Outcome::Escape);
+            assert_eq!(editor.handle_key(key(KeyCode::Esc)), Outcome::Escape);
         }
     }
 }
@@ -276,8 +268,12 @@ fn submit_keys_cancel_pending_jump_without_submitting_until_the_next_press() {
             for (alt, kind) in [(false, SubmitKind::Default), (true, SubmitKind::FollowUp)] {
                 let mut editor = freshly_typed("the dog goes", mode);
                 chars(&mut editor, pending);
-                let mut enter = Key::new(KeyCode::Enter);
-                enter.alt = alt;
+                let mut enter = key(KeyCode::Enter);
+                enter.modifiers = if alt {
+                    KeyModifiers::ALT
+                } else {
+                    KeyModifiers::NONE
+                };
                 assert_eq!(editor.handle_key(enter), Outcome::Handled);
                 assert!(editor.labels().is_none());
                 assert_eq!(editor.mode(), mode);
@@ -291,21 +287,18 @@ fn submit_keys_cancel_pending_jump_without_submitting_until_the_next_press() {
 fn invalid_or_modified_label_keys_cancel_without_running_an_editor_command() {
     for pending in ["gw", "gwa"] {
         for key in [
-            Key::char('z'),
-            Key::char('!'),
-            Key::new(KeyCode::Tab),
-            Key {
-                ctrl: true,
-                ..Key::char('a')
-            },
+            key(KeyCode::Char('z')),
+            key(KeyCode::Char('!')),
+            key(KeyCode::Tab),
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
         ] {
             let mut editor = freshly_typed("the dog goes", Mode::Normal);
-            let selection = editor.selection();
+            let selection = editor.selection_snapshot();
             chars(&mut editor, pending);
             assert_eq!(editor.handle_key(key), Outcome::Handled);
             assert!(editor.labels().is_none());
             assert_eq!(editor.mode(), Mode::Normal);
-            assert_eq!(editor.selection(), selection);
+            assert_eq!(editor.selection_snapshot(), selection);
             assert_eq!(editor.text(), "the dog goes");
         }
     }
@@ -317,15 +310,12 @@ fn external_editor_cancels_each_jump_stage_immediately() {
         for mode in [Mode::Normal, Mode::Select] {
             let mut editor = freshly_typed("the dog goes", mode);
             chars(&mut editor, pending);
-            let key = Key {
-                ctrl: true,
-                ..Key::char('g')
-            };
-            assert_eq!(editor.handle_key(key), Outcome::ExternalEditor);
+            let event = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL);
+            assert_eq!(editor.handle_key(event), Outcome::ExternalEditor);
             assert!(editor.labels().is_none());
             editor.set_text("replacement");
             assert_eq!(
-                editor.handle_key(Key::new(KeyCode::Enter)),
+                editor.handle_key(key(KeyCode::Enter)),
                 Outcome::Submit(SubmitKind::Default)
             );
         }
@@ -333,16 +323,12 @@ fn external_editor_cancels_each_jump_stage_immediately() {
 }
 
 #[test]
-fn fresh_eof_reverse_labels_are_visible_in_a_narrow_editor_widget() {
+fn fresh_eof_reverse_labels_are_visible_in_a_narrow_editor_box() {
     let mut editor = freshly_typed("the dog goes", Mode::Normal);
     chars(&mut editor, "gw");
     let area = Rect::new(0, 0, 10, 4);
     let mut buffer = Buffer::empty(area);
-    let cursor = EditorView {
-        editor: &editor,
-        styles: editor_styles(Color::Blue),
-    }
-    .render_with_cursor(area, &mut buffer);
+    let cursor = view::draw(&editor, area, &mut buffer, Style::new().fg(Color::Blue));
     assert!(cursor.is_some());
     // Only two body rows fit: the closest reverse target is still visible.
     let row: String = (1..9).map(|x| buffer[(x, 2)].symbol()).collect();

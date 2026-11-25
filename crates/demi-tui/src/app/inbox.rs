@@ -1,13 +1,11 @@
-use super::keys::editor_key;
 use super::{
     App, ExternalEditorTarget, Focus, INBOX_DETAIL_WIDTH_PERCENT, INBOX_LIST_WIDTH_PERCENT,
-    INBOX_PROMPT_HEIGHT_PERCENT, editor_styles, scroll_into_view,
+    INBOX_PROMPT_HEIGHT_PERCENT, scroll_into_view,
 };
+use crate::editor::{self, Editor, Outcome};
 use crate::worker::{Work, Worker};
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyModifiers};
-use demi_editor::widget::EditorView;
-use demi_editor::{Editor, Outcome};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
 use demi_render::theme;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -189,11 +187,8 @@ impl App {
         };
 
         if text_form {
-            let Some(editor_key) = editor_key(key) else {
-                return;
-            };
             let before = self.inbox.editor.text();
-            let outcome = self.inbox.editor.handle_key(editor_key);
+            let outcome = self.inbox.editor.handle_key(key);
             if before != self.inbox.editor.text() {
                 self.inbox.revision += 1;
             }
@@ -460,12 +455,13 @@ impl App {
         if form.is_text {
             self.inbox
                 .editor
-                .set_viewport_width(EditorView::content_width(content[2].width));
-            let editor = EditorView {
-                editor: &self.inbox.editor,
-                styles: editor_styles(theme::ATTENTION),
-            };
-            if let Some(cursor) = editor.render_with_cursor(content[2], frame.buffer_mut()) {
+                .set_viewport_width(editor::content_width(content[2].width));
+            if let Some(cursor) = editor::draw(
+                &self.inbox.editor,
+                content[2],
+                frame.buffer_mut(),
+                theme::ATTENTION,
+            ) {
                 frame.set_cursor_position(cursor);
             }
         } else {

@@ -1,28 +1,21 @@
-//! `demi-editor`: the Helix-behaviour input box (DESIGN §12).
+//! Demi's private Helix-behaviour editor for the TUI input boxes (DESIGN §12).
 //!
-//! The behavioural spec is Helix itself, tag 25.07.1 (owner). Each key
-//! mirrors the helix-term command bound to it (named in the comments), built
-//! on the same helix-core functions, with Helix's selection model in every
-//! mode: ranges at least one grapheme wide, grapheme-aligned, the cursor a
-//! block at `range.cursor()`, word motions that select as they move. The input
-//! buffer has a protected private trailing CRLF sentinel; unlike LF it cannot
-//! join a user's trailing CR into a grapheme. [`Editor::text`] leaves it out.
-//! This input-box boundary is documented in `DIVERGENCES.md`.
+//! Helix 25.07.1 is the behavioural spec. Demi owns the command map, terminal
+//! key routing, soft-wrap layout and ratatui drawing; only Helix core editing
+//! primitives are reused. The input-box boundary and intentional differences
+//! are recorded in [`DIVERGENCES.md`].
 //!
-//! Demi additions, where an input box needs more than Helix: `enter` submits
-//! and `alt+enter` queues a follow-up, `shift+enter`/`ctrl+j` insert a
-//! newline in Insert mode, `ctrl+g` asks for `$EDITOR`, `y` hands the text to the host's
-//! clipboard, `esc` in Normal goes to the host, `/` in Normal starts a slash
-//! command. The indent unit is two spaces.
-//! Divergences from Helix are listed in `DIVERGENCES.md`.
+//! Input submissions, external-editor requests, yanks and escapes are returned
+//! as [`Outcome`] values for the TUI to route; this module never accesses the
+//! daemon, transcript, clipboard or host editor directly.
 
-pub mod layout;
+mod layout;
 #[cfg(test)]
 mod tests;
-pub mod widget;
+mod view;
+pub(crate) use view::{content_width, desired_height, draw};
 
-pub use widget::EditorStyles;
-
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use helix_core::doc_formatter::TextFormat;
 use helix_core::graphemes::{next_grapheme_boundary, prev_grapheme_boundary};
 use helix_core::history::{History, State};
@@ -50,49 +43,9 @@ pub enum Mode {
     Select,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyCode {
-    Char(char),
-    Enter,
-    Esc,
-    Backspace,
-    Delete,
-    Tab,
-    Left,
-    Right,
-    Up,
-    Down,
-    Home,
-    End,
-}
-
-/// A key press. The TUI converts terminal events into these, so the editor
-/// depends on no terminal backend.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Key {
-    pub code: KeyCode,
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-}
-
-impl Key {
-    pub fn new(code: KeyCode) -> Key {
-        Key {
-            code,
-            ctrl: false,
-            alt: false,
-            shift: false,
-        }
-    }
-
-    pub fn char(c: char) -> Key {
-        Key::new(KeyCode::Char(c))
-    }
-
-    fn plain(&self) -> bool {
-        !self.ctrl && !self.alt
-    }
+fn plain(key: KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 /// What the host should do after a key. The editor never touches the
@@ -170,27 +123,6 @@ enum Pending {
         buf: String,
         selection: Selection,
     },
-}
-
-/// An owned selection snapshot. All positions are Unicode scalar offsets in
-/// [`Editor::text`], not bytes or display columns. `anchor` and `head` are
-/// half-open endpoints; `cursor` is the left edge of the block cursor. The
-/// private end-of-input newline is clipped out, so an EOF range can be empty.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SelectionRange {
-    pub anchor: usize,
-    pub head: usize,
-    pub cursor: usize,
-}
-
-impl SelectionRange {
-    pub fn from(&self) -> usize {
-        self.anchor.min(self.head)
-    }
-
-    pub fn to(&self) -> usize {
-        self.anchor.max(self.head)
-    }
 }
 
 /// Owned `gw` labels (text, scalar offset) and an optional typed prefix.
@@ -417,21 +349,31 @@ impl Editor {
         Some((labels, first.map(|i| a[i])))
     }
 
-    /// Owned, sorted, non-overlapping ranges; no Helix types cross the API.
-    pub fn selection(&self) -> Vec<SelectionRange> {
+    /// Secondary block-cursor offsets for the renderer. The primary cursor is
+    /// returned separately by `cursor_offset` for the terminal to draw.
+    pub(crate) fn secondary_cursors(&self) -> impl Iterator<Item = usize> + '_ {
+        let primary = self.sel.primary_index();
         let end = self.input_end();
         self.sel
             .iter()
-            .map(|r| SelectionRange {
-                anchor: r.anchor.min(end),
-                head: r.head.min(end),
-                cursor: r.cursor(self.doc.slice(..)).min(end),
-            })
-            .collect()
+            .enumerate()
+            .filter(move |(index, _)| *index != primary)
+            .map(move |(_, range)| range.cursor(self.doc.slice(..)).min(end))
     }
 
-    pub fn primary_selection_index(&self) -> usize {
-        self.sel.primary_index()
+    #[cfg(test)]
+    fn selection_snapshot(&self) -> Vec<(usize, usize, usize)> {
+        let end = self.input_end();
+        self.sel
+            .iter()
+            .map(|range| {
+                (
+                    range.anchor.min(end),
+                    range.head.min(end),
+                    range.cursor(self.doc.slice(..)).min(end),
+                )
+            })
+            .collect()
     }
 
     /// Internal rendering access, including the private trailing terminator.
@@ -1246,12 +1188,37 @@ impl Editor {
 
     // ── Keys ────────────────────────────────────────────────────────────
 
-    pub fn handle_key(&mut self, key: Key) -> Outcome {
+    pub fn handle_key(&mut self, mut key: KeyEvent) -> Outcome {
+        // BackTab is a terminal spelling of Tab for the editor. Keep this
+        // normalization here so all editor call sites share the same map.
+        if key.code == KeyCode::BackTab {
+            key.code = KeyCode::Tab;
+        }
+        // Unsupported terminal keys must not reset a vertical goal or eat a
+        // pending command prefix. The host can still route them afterwards.
+        if !matches!(
+            key.code,
+            KeyCode::Char(_)
+                | KeyCode::Enter
+                | KeyCode::Esc
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Tab
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+        ) {
+            return Outcome::Ignored;
+        }
+
         let vertical = matches!(&self.pending, Pending::None)
             && match self.mode {
                 Mode::Insert => matches!(key.code, KeyCode::Up | KeyCode::Down),
                 Mode::Normal | Mode::Select => {
-                    key.plain()
+                    plain(key)
                         && matches!(
                             key.code,
                             KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k')
@@ -1261,7 +1228,7 @@ impl Editor {
         if !vertical {
             self.reset_vertical_goal();
         }
-        if key.ctrl && key.code == KeyCode::Char('g') {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('g') {
             self.cancel_pending();
             return Outcome::ExternalEditor;
         }
@@ -1288,9 +1255,9 @@ impl Editor {
     }
 
     /// A key that completes a pending multi-key command.
-    fn pending_key(&mut self, key: Key) -> Option<Outcome> {
+    fn pending_key(&mut self, key: KeyEvent) -> Option<Outcome> {
         let c = match key.code {
-            KeyCode::Char(c) if key.plain() => Some(c),
+            KeyCode::Char(c) if plain(key) => Some(c),
             _ => None,
         };
         match std::mem::replace(&mut self.pending, Pending::None) {
@@ -1310,7 +1277,7 @@ impl Editor {
             },
             Pending::Replace => {
                 let ch = match key.code {
-                    KeyCode::Char(c) if key.plain() => Some(c.to_string()),
+                    KeyCode::Char(c) if plain(key) => Some(c.to_string()),
                     KeyCode::Enter => Some("\n".into()),
                     KeyCode::Tab => Some("\t".into()),
                     _ => None,
@@ -1356,7 +1323,7 @@ impl Editor {
                     _ => {
                         let changed = match key.code {
                             KeyCode::Backspace => buf.pop().is_some(),
-                            KeyCode::Char(c) if key.plain() => {
+                            KeyCode::Char(c) if plain(key) => {
                                 buf.push(c);
                                 true
                             }
@@ -1376,14 +1343,18 @@ impl Editor {
         Some(Outcome::Handled)
     }
 
-    fn insert_key(&mut self, key: Key) -> Outcome {
+    fn insert_key(&mut self, key: KeyEvent) -> Outcome {
         match key.code {
             KeyCode::Esc => self.insert_to_normal(),
-            KeyCode::Enter if key.alt => return Outcome::Submit(SubmitKind::FollowUp),
-            KeyCode::Enter if key.shift => self.insert_newline(),
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                return Outcome::Submit(SubmitKind::FollowUp);
+            }
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => self.insert_newline(),
             KeyCode::Enter => return Outcome::Submit(SubmitKind::Default),
-            KeyCode::Char('j') if key.ctrl => self.insert_newline(),
-            KeyCode::Char(_) if !key.plain() => return Outcome::Ignored,
+            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.insert_newline();
+            }
+            KeyCode::Char(_) if !plain(key) => return Outcome::Ignored,
             KeyCode::Char(c) => self.insert_str(c.encode_utf8(&mut [0; 4])),
             KeyCode::Tab => self.insert_str(INDENT),
             KeyCode::Backspace => self.delete_backward(),
@@ -1397,15 +1368,18 @@ impl Editor {
             KeyCode::End => {
                 self.put_cursor(|text, r| line_end_char_index(&text, r.cursor_line(text)))
             }
+            _ => return Outcome::Ignored,
         }
         Outcome::Handled
     }
 
-    fn normal_key(&mut self, key: Key) -> Outcome {
+    fn normal_key(&mut self, key: KeyEvent) -> Outcome {
         use KeyCode::*;
-        if !key.plain() {
+        if !plain(key) {
             return match key.code {
-                Enter if key.alt => Outcome::Submit(SubmitKind::FollowUp),
+                Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                    Outcome::Submit(SubmitKind::FollowUp)
+                }
                 _ => Outcome::Ignored,
             };
         }

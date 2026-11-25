@@ -1,9 +1,39 @@
-//! Ticket 15: real daemon and fake Pi, isolated HOME, no harness credentials.
+//! History and removal outcomes over the real daemon and explicit Pi wire scripts.
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
 mod common;
-use common::{BIN, Client, World, until};
+use common::{BIN, Client, World, pi_pid, until, wait_for_child_exit};
+
+fn expect_task(world: &World, input: &str) {
+    world.expect_prompt(input, "history task complete");
+}
+
+fn tool_batch(input: &str, output: &str, count: usize) -> Vec<serde_json::Value> {
+    let mut emit = vec![
+        json!({"reply":{"success":true,"data":{"disposition":"started"}}}),
+        json!({"record":{"type":"agent_start"}}),
+        json!({"record":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":input}]}}}),
+    ];
+    for index in 0..count {
+        let id = format!("t{index}");
+        emit.push(json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","id":id,"toolName":"t"}}}));
+        emit.push(json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","toolCall":{"type":"toolCall","id":id,"name":"t","arguments":{}}}}}));
+        emit.push(json!({"record":{"type":"tool_execution_start","toolCallId":id,"toolName":"t","args":{}}}));
+        emit.push(json!({"record":{"type":"tool_execution_end","toolCallId":id,"toolName":"t","isError":false,"result":{"content":[{"type":"text","text":"r"}]}}}));
+    }
+    emit.extend([
+        json!({"record":{"type":"message_start","message":{"role":"assistant"}}}),
+        json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":output}}}),
+        json!({"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":output}]}}}),
+        json!({"record":{"type":"agent_end","messages":[],"willRetry":false}}),
+        json!({"record":{"type":"agent_settled","aborted":false}}),
+    ]);
+    vec![json!({
+        "expect":{"type":"prompt","message":input,"streamingBehavior":"steer"},
+        "emit":emit
+    })]
+}
 
 impl World {
     fn new() -> Self {
@@ -35,14 +65,13 @@ fn pages_across_relaunches_and_restart_without_duplicate_chunks() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn_named(
-        &w.path("work"),
-        "fake:{\"reply\":\"one-two-three\",\"chunks\":3,\"delay_ms\":1}",
-        "pages",
-    );
+    w.expect_prompt("first history launch", "one-two-three");
+    w.expect_prompt("second history launch", "reply to second launch");
+    w.expect_prompt("third history launch", "reply to third launch");
+    let id = c.spawn_named(&w.path("work"), "first history launch", "pages");
     c.idle(&id);
     c.park(&w, &id);
-    for task in ["two", "three"] {
+    for task in ["second history launch", "third history launch"] {
         c.ok("agents.send", json!({"id":id,"text":task}));
         c.idle(&id);
         c.park(&w, &id);
@@ -92,25 +121,34 @@ fn pages_across_relaunches_and_restart_without_duplicate_chunks() {
 }
 
 #[test]
-fn live_restart_reads_only_the_current_launch_not_older_logs() {
+fn restart_and_explicit_relaunch_do_not_need_older_logs() {
     let mut w = World::new();
+    w.expect_prompt("old launch", "old reply");
+    w.expect_prompt("live launch", "live reply");
+    w.expect_prompt("after restart", "reply after daemon restart");
     w.start();
     let mut c = w.client();
     let id = c.spawn_named(&w.path("work"), "old launch", "live-only");
     c.idle(&id);
     c.park(&w, &id);
+    w.assert_script_exit(&id, 1);
     c.ok("agents.send", json!({"id":id,"text":"live launch"}));
     c.idle(&id);
+    let pid = pi_pid(&w, &id, 2);
     let old = w.agent_dir(&id).join("events.1.log");
     let saved = w.agent_dir(&id).join("saved-history");
     fs::rename(&old, &saved).unwrap();
     fs::create_dir(&old).unwrap(); // deterministic read failure if restore touches history
-    w.kill_and_unlink_socket();
-    w.start();
+    w.restart();
+    wait_for_child_exit(pid);
     c = w.client();
-    // This waits for the live codec to catch up. Old restore would fail on
-    // events.1.log, and then refuse to launch over the existing live writer.
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&id).join("launch.3.json").exists());
+    // Neither reconciliation nor launching on a new send may need the old
+    // journal; only transcript queries read historical launches.
     c.ok("agents.send", json!({"id":id,"text":"after restart"}));
+    c.idle(&id);
+    assert!(w.agent_dir(&id).join("launch.3.json").is_file());
     fs::remove_dir(&old).unwrap();
     fs::rename(saved, &old).unwrap();
     until(|| {
@@ -118,12 +156,29 @@ fn live_restart_reads_only_the_current_launch_not_older_logs() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|e| e["update"]["content"]["text"] == "ok: after restart")
+            .any(|e| e["update"]["content"]["text"] == "reply after daemon restart")
     });
     c.idle(&id);
     c.park(&w, &id);
+    w.assert_script_exit(&id, 3);
     let t = c.ok("transcript.get", json!({"id":id}));
-    assert_eq!(t["entries"].as_array().unwrap().len(), 6, "{t}");
+    let texts: Vec<_> = t["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["update"]["content"]["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "old launch",
+            "old reply",
+            "live launch",
+            "live reply",
+            "after restart",
+            "reply after daemon restart"
+        ]
+    );
 }
 
 #[test]
@@ -132,6 +187,9 @@ fn live_launch_is_served_from_memory_and_pages_into_finished_launches() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
+    w.expect_prompt("finished launch", "finished reply");
+    w.expect_prompt("live one", "live one reply");
+    w.expect_prompt("live two", "ok: live two");
     let id = c.spawn_named(&w.path("work"), "finished launch", "live-mem");
     c.idle(&id);
     c.park(&w, &id);
@@ -183,18 +241,17 @@ fn cli_show_pages_to_the_start() {
     w.start();
     let mut c = w.client();
     // Three launches of 400 tool rows: more than one 1000-entry page.
-    let tools: Vec<_> = (0..400).map(|_| json!({"name":"t","result":"r"})).collect();
-    let task = |n: usize| {
-        format!(
-            "fake:{}",
-            json!({"reply":format!("done {n}"),"tools":tools})
-        )
-    };
-    let id = c.spawn_named(&w.path("work"), &task(1), "long");
+    for turn in 1..=3 {
+        let input = format!("produce history page {turn}");
+        w.expect_case("worker", tool_batch(&input, &format!("done {turn}"), 400));
+    }
+    let first = "produce history page 1";
+    let id = c.spawn_named(&w.path("work"), first, "long");
     c.idle(&id);
     c.park(&w, &id);
     for n in [2, 3] {
-        c.ok("agents.send", json!({"id":id,"text":task(n)}));
+        let task = format!("produce history page {n}");
+        c.ok("agents.send", json!({"id":id,"text":task}));
         until(|| {
             c.ok("transcript.get", json!({"id":id,"limit":1}))["entries"][0]["update"]["content"]["text"]
                 == format!("done {n}")
@@ -205,7 +262,11 @@ fn cli_show_pages_to_the_start() {
     let out = w.cmd(BIN).args(["show", "long"]).output().unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.starts_with("> fake:"), "{}", &stdout[..80]);
+    assert!(
+        stdout.starts_with("> produce history page 1"),
+        "{}",
+        &stdout[..80]
+    );
     assert_eq!(stdout.lines().count(), 3 * 402, "{stdout}");
     assert!(stdout.ends_with("done 3\n"));
     assert!(
@@ -220,11 +281,18 @@ fn cli_remove_refuses_live_then_reuses_name_and_never_deletes_sessions() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
+    expect_task(&w, "hello");
+    expect_task(&w, "again");
     let id = c.spawn_named(&w.path("work"), "hello", "reuse");
     c.idle(&id);
     assert!(c.request("agents.remove", json!({"id":id})).is_err());
     c.park(&w, &id);
+    // The strict protocol-6 peer does not implement Pi's on-disk session
+    // manager. Plant a session artifact so this lifecycle check can still
+    // prove that removal leaves harness-owned history untouched.
     let session_dir = w.path("home/data/demi/pi-sessions").join(&id);
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::write(session_dir.join("fixture.jsonl"), "scripted session\n").unwrap();
     let sessions: Vec<_> = fs::read_dir(&session_dir)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -266,6 +334,8 @@ fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
     w.work_jj(&["bookmark", "create", "main", "-r", "@"]);
     w.start();
     let mut c = w.client();
+    expect_task(&w, "own");
+    expect_task(&w, "review");
     let owner = c.id("agents.spawn",json!({"name":"owner","role":"worker","cwd":w.path("work"),"task":"own","workspace":{"kind":"isolated","base":"main"}}));
     c.idle(&owner);
     let row = c.ok("agents.get", json!({"id":owner}))["row"].clone();
@@ -342,7 +412,9 @@ fn kept_workspace_message_and_forgetting_a_missing_workspace_dir() {
     w.start();
     let mut c = w.client();
     let mut isolated = |name: &str| {
-        let id = c.id("agents.spawn",json!({"name":name,"role":"worker","cwd":w.path("work"),"task":"go","workspace":{"kind":"isolated","base":"main"}}));
+        let task = format!("go {name}");
+        expect_task(&w, &task);
+        let id = c.id("agents.spawn",json!({"name":name,"role":"worker","cwd":w.path("work"),"task":task,"workspace":{"kind":"isolated","base":"main"}}));
         c.idle(&id);
         let cwd = c.ok("agents.get", json!({"id":id}))["row"]["cwd"]
             .as_str()
@@ -400,16 +472,20 @@ fn configured_zero_retention_prunes_finished_artifacts_but_preserves_fresh_live_
     let mut w = World::new();
     w.start();
     let mut c = w.client();
+    expect_task(&w, "finished");
+    expect_task(&w, "before restart");
     let old = c.spawn_named(&w.path("work"), "finished", "old");
     c.idle(&old);
     c.park(&w, &old);
-    let interrupted = c.spawn_named(&w.path("work"), "interrupted by restart", "interrupted");
+    let interrupted = c.spawn_named(&w.path("work"), "before restart", "interrupted");
     c.idle(&interrupted);
+    let pid = pi_pid(&w, &interrupted, 1);
     fs::write(w.agent_dir(&old).join("unknown.log"), "keep").unwrap();
     w.kill_and_unlink_socket();
     w.config("[logs]\nretention_days = 0\n");
     w.start();
     c = w.client();
+    wait_for_child_exit(pid);
     until(|| !w.agent_dir(&old).join("events.1.log").exists());
     until(|| !w.agent_dir(&interrupted).join("events.1.log").exists());
     assert_eq!(c.row(&interrupted)["lifecycle"]["state"], "interrupted");
@@ -425,9 +501,7 @@ fn configured_zero_retention_prunes_finished_artifacts_but_preserves_fresh_live_
         String::from_utf8(out.stderr).unwrap(),
         "launch 1's log expired after 0 days (logs.retention_days); Pi's session file still has it\n"
     );
-
-    // The restart may prune its former live generation; a launch created
-    // after retention runs stays available while it is genuinely live.
+    expect_task(&w, "fresh live");
     let fresh = c.spawn_named(&w.path("work"), "fresh live", "fresh");
     c.idle(&fresh);
     assert!(w.agent_dir(&fresh).join("events.1.log").is_file());

@@ -1,5 +1,5 @@
-//! Focused CLI wire/output checks with a socket peer, using the shared World.
-//! No harness process or new fixture environment is needed here.
+//! Focused protocol-6 CLI wire/output checks with an exact socket peer.
+//! No harness process or fixture compatibility path is involved.
 mod common;
 
 use common::{BIN, World};
@@ -76,12 +76,13 @@ fn script(world: &World, args: &[&str], steps: Vec<Step>, identity: bool) -> Out
                 json!({"client":"cli", "protocolVersion":PROTOCOL_VERSION})
             }
         );
-        // Older daemons' replies may omit notificationSettings/capabilities.
         writeln!(
             stream,
             "{}",
             json!({"jsonrpc":"2.0", "id":hello["id"], "result":{
-                "daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION
+                "daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION,
+                "capabilities":["boards.v1","review.v1"],
+                "notificationSettings":{"desktop":true,"bell":true}
             }})
         )
         .unwrap();

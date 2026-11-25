@@ -4,6 +4,7 @@
 
 mod app;
 mod clipboard;
+mod editor;
 mod files;
 mod graphics;
 mod terminal;

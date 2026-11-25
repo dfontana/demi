@@ -1,8 +1,8 @@
 //! Shared TUI palette and semantic styles.
 //!
 //! These terminal-palette styles belong here so the transcript renderer and
-//! the TUI use the same visual vocabulary. `demi-editor` stays independent of
-//! this crate: the TUI maps the editor-specific subset into `EditorStyles`.
+//! TUI editor share the same visual vocabulary. The private editor uses these
+//! semantic roles directly and receives only its caller-specific border style.
 use ratatui::style::{Color, Modifier, Style};
 
 // Shared display tokens. Tool and agent statuses happen to share some

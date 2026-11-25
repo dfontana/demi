@@ -1,13 +1,11 @@
 use super::tree::lifecycle_name;
 use super::*;
+use crate::editor::{self, Mode, Outcome};
 use crate::worker::Completion;
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use crossterm::event::MouseEventKind;
-use demi_editor::Key;
-use demi_editor::KeyCode;
-use demi_editor::Outcome;
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::agent::RunStatus;
 use demi_protocol::agent::StopReason;
@@ -29,7 +27,6 @@ mod transcript_selection;
 use crossterm::event::KeyEventKind;
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier};
-use ratatui::widgets::Widget;
 use std::sync::mpsc::{self, Receiver, Sender};
 
 fn key(c: char) -> KeyEvent {
@@ -1320,7 +1317,7 @@ fn paste_never_sends_or_dispatches_editor_commands_in_any_mode() {
         app.editor = Editor::new("PRIVATE DRAFT");
         if normal {
             app.key(code(CrosstermKeyCode::Esc));
-            assert_eq!(app.editor.mode(), demi_editor::Mode::Normal);
+            assert_eq!(app.editor.mode(), Mode::Normal);
             assert_eq!(app.focus, Focus::Input);
         }
         app.paste("%diINJECTED\r\n\u{1b}q");
@@ -2111,7 +2108,7 @@ fn narrow_text_answer_requires_open_detail_before_editing_or_leaving_editor_mode
         app.inbox.detail_open,
         "first Esc retains Helix Insert→Normal"
     );
-    assert_eq!(app.inbox.editor.mode(), demi_editor::Mode::Normal);
+    assert_eq!(app.inbox.editor.mode(), Mode::Normal);
     app.key(code(CrosstermKeyCode::Esc));
     assert!(!app.inbox.detail_open, "second Esc returns to the list");
 }
@@ -2374,7 +2371,7 @@ fn i_puts_an_input_left_in_normal_mode_back_in_insert() {
     let mut app = app();
     app.key(key('i'));
     app.key(code(CrosstermKeyCode::Esc));
-    assert_eq!(app.editor.mode(), demi_editor::Mode::Normal);
+    assert_eq!(app.editor.mode(), Mode::Normal);
     app.focus = Focus::Tree;
     app.key(key('i'));
     assert_eq!(app.focus, Focus::Input);
@@ -2387,25 +2384,12 @@ fn i_puts_an_input_left_in_normal_mode_back_in_insert() {
 }
 
 #[test]
-fn shared_palette_styles_are_passed_explicitly_to_the_editor_widget() {
-    let styles = editor_styles(theme::OK);
-    assert_eq!(styles.border, theme::OK);
-    assert_eq!(styles.insert_mode, theme::MUTED);
-    assert_eq!(styles.normal_mode, theme::OWNER);
-    assert_eq!(styles.select_mode, theme::EDITOR_SELECT_MODE);
-    assert_eq!(styles.selection, theme::HIGHLIGHT);
-    assert_eq!(styles.jump_label, theme::EDITOR_JUMP_LABEL);
-    assert_eq!(styles.cursor, theme::EDITOR_CURSOR);
-
+fn editor_draw_uses_shared_theme_roles_and_the_callers_border() {
     let mut editor = Editor::new("palette");
     let mut terminal = Terminal::new(TestBackend::new(20, 4)).unwrap();
     terminal
         .draw(|frame| {
-            let view = EditorView {
-                editor: &editor,
-                styles,
-            };
-            view.render(frame.area(), frame.buffer_mut());
+            editor::draw(&editor, frame.area(), frame.buffer_mut(), theme::OK);
         })
         .unwrap();
     let buffer = terminal.backend().buffer();
@@ -2418,14 +2402,13 @@ fn shared_palette_styles_are_passed_explicitly_to_the_editor_widget() {
         assert!(buffer[(x, 3)].modifier.contains(Modifier::DIM));
     }
 
-    assert_eq!(editor.handle_key(Key::new(KeyCode::Esc)), Outcome::Handled);
+    assert_eq!(
+        editor.handle_key(KeyEvent::new(CrosstermKeyCode::Esc, KeyModifiers::NONE)),
+        Outcome::Handled
+    );
     terminal
         .draw(|frame| {
-            let view = EditorView {
-                editor: &editor,
-                styles,
-            };
-            view.render(frame.area(), frame.buffer_mut());
+            editor::draw(&editor, frame.area(), frame.buffer_mut(), theme::OK);
         })
         .unwrap();
     let buffer = terminal.backend().buffer();
@@ -5717,7 +5700,7 @@ fn esc_closes_the_at_popup_and_other_inputs_do_not_open_it() {
     type_text(&mut app, "@src");
     listed(&mut app);
     app.key(code(CrosstermKeyCode::Esc));
-    assert_eq!(app.editor.mode(), demi_editor::Mode::Insert);
+    assert_eq!(app.editor.mode(), Mode::Insert);
     assert_eq!(app.editor.text(), "@src");
     assert!(!screen(&mut app, 120, 30).contains(" Files ·"));
     type_text(&mut app, "/");
@@ -5731,7 +5714,7 @@ fn esc_closes_the_at_popup_and_other_inputs_do_not_open_it() {
     app.editor.set_text("@src");
     app.key(code(CrosstermKeyCode::Esc));
     app.key(code(CrosstermKeyCode::Esc));
-    assert_eq!(app.editor.mode(), demi_editor::Mode::Normal);
+    assert_eq!(app.editor.mode(), Mode::Normal);
     assert!(app.at_query().is_none(), "normal mode");
 
     // Before the listing arrives, enter sends the text as typed.

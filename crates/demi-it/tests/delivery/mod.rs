@@ -1,11 +1,103 @@
 use super::*;
+use common::restored_resume_text;
+use common::{PiGate, pi_pid, pi_telemetry, pi_text_exchange, wait_for_child_exit};
+use demi_protocol::{delivery::AgentResult, interaction::RoutedRequest};
 
-fn seeded_director(c: &mut Client) -> String {
+const RESTART_REASON: &str = "its process ended: demid stopped while the harness was running";
+
+fn seeded_director(w: &World, c: &mut Client) -> String {
     let id = ensure_director(c);
-    // The send returns with the row running: idle means the seed settled.
+    w.expect_case(
+        "director",
+        vec![pi_text_exchange("seed director", "director ready")],
+    );
     c.ok("agents.send", json!({"id":id, "text":"seed director"}));
     c.idle(&id);
     id
+}
+
+fn delivery_exchange(text: &str, response: &str) -> Value {
+    let mut exchange = pi_text_exchange(text, response);
+    exchange["expect"]["streamingBehavior"] = json!("followUp");
+    exchange
+}
+
+/// Assemble the exact expected result prompt from the owned fixture output
+/// and registry-assigned identity, not from the actual outbound RPC.
+fn result_text(c: &mut Client, worker: &str, turn: u32, attributes: &str, text: &str) -> String {
+    let worker_row = c.row(worker);
+    let name = worker_row["name"].as_str().unwrap();
+    format!(
+        "<agent-result id=\"{worker}\" name=\"{name}\" turn=\"{turn}\" {attributes}>\n{text}\n</agent-result>"
+    )
+}
+
+fn declare_result(
+    w: &World,
+    c: &mut Client,
+    role: &str,
+    worker: &str,
+    turn: u32,
+    attributes: &str,
+    text: &str,
+) {
+    let expected = result_text(c, worker, turn, attributes, text);
+    w.expect_case(role, vec![delivery_exchange(&expected, "result received")]);
+}
+
+fn gated_text(w: &World, role: &str, task: &str, response: &str) -> PiGate {
+    let gate = w.pi_gate(task);
+    let mut exchange = pi_text_exchange(task, response);
+    // Keep the original user message observable while settlement is held.
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(3, json!({"wait":gate.path()}));
+    w.expect_case(role, vec![exchange]);
+    gate
+}
+
+fn spawn_gated(w: &World, owner: &mut Client, task: &str, response: &str) -> (String, PiGate) {
+    let gate = gated_text(w, "worker", task, response);
+    (owner.spawn(&w.path("work"), task), gate)
+}
+
+fn started(task: &str) -> Value {
+    json!({"expect":{"type":"prompt","message":task,"streamingBehavior":"steer"},"emit":[
+        {"reply":{"success":true,"data":{"disposition":"started"}}},
+        {"record":{"type":"agent_start"}}
+    ]})
+}
+
+fn asked(task: &str, title: &str, options: &[&str]) -> Value {
+    json!({"expect":{"type":"prompt","message":task,"streamingBehavior":"steer"},"emit":[
+        {"reply":{"success":true,"data":{"disposition":"started"}}},
+        {"record":{"type":"agent_start"}},
+        {"record":{"type":"extension_ui_request","method":"select","id":"delivery-dialog","title":title,"options":options}}
+    ]})
+}
+
+fn pending_batch(w: &World, parent: &str, requests: &[RoutedRequest]) -> String {
+    let rows = sql(
+        w,
+        &format!(
+            "SELECT payload FROM deliveries WHERE parent_id='{parent}' AND state='pending' ORDER BY rowid"
+        ),
+    );
+    let mut messages = Vec::new();
+    for row in rows.as_array().unwrap() {
+        let result: AgentResult = serde_json::from_str(row[0].as_str().unwrap()).unwrap();
+        assert_eq!(result.status.as_str(), "done");
+        assert!(result.owner_prompt.is_none());
+        messages.push(format!(
+            "<agent-result id=\"{}\" name=\"{}\" turn=\"{}\" status=\"done\">\n{}\n</agent-result>",
+            result.id, result.name, result.turn, result.text
+        ));
+    }
+    if !requests.is_empty() {
+        messages.push(demi_protocol::envelope::format_requests(requests));
+    }
+    messages.join("\n")
 }
 /// Whether demid wrote anything mentioning `needle` to `parent`'s Pi.
 fn written_to(w: &World, parent: &str, needle: &str) -> bool {
@@ -23,10 +115,15 @@ fn routes(w: &World, asker: &str, state: &str) -> i64 {
         .unwrap()
 }
 /// A director turn held open by a select dialog until [`release`].
-fn hold_director(c: &mut Client, parent: &str) {
-    let task = fake(
-        json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Hold","options":["a","b"]}}],"reply":"released"}),
-    );
+fn hold_director(w: &World, c: &mut Client, parent: &str) {
+    let task = "hold the director with a question";
+    w.expect_case("director", vec![asked(task,"Hold",&["a","b"]),
+        json!({"expect":{"type":"extension_ui_response","id":"delivery-dialog","value":"a"},"emit":[
+            {"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"released"}]}}},
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":false}}
+        ]})
+    ]);
     c.ok("agents.send", json!({"id":parent,"text":task}));
     c.until(parent, "holding", |r| r["status"] == "waiting_input");
 }
@@ -61,10 +158,14 @@ fn pushes(c: &mut Client, id: &str) -> Vec<String> {
 #[test]
 fn human_wait_cap_full_relaunch_restart_and_history_never_duplicate_results() {
     let mut w = World::new();
-    w.start();
-    let mut c = w.client();
     let text = format!("{}終{}", "a".repeat(16383), "é".repeat(1000));
-    let id = c.spawn(&w.path("work"), &fake(json!({"reply":text})));
+    let task = "produce a long result";
+    w.scripted(
+        json!({"reusable":common::pi_telemetry(),"steps":[common::pi_text_exchange(task, &text)]}),
+    );
+    w.start_daemon(&[]);
+    let mut c = w.client();
+    let id = c.spawn(&w.path("work"), task);
     c.idle(&id);
     let first = result(&mut c, &id);
     assert_eq!(first["turn"], 1);
@@ -98,24 +199,39 @@ fn human_wait_cap_full_relaunch_restart_and_history_never_duplicate_results() {
             .is_err()
     );
     c.ok("agents.stop", json!({"id":id,"mode":"park"}));
+    w.assert_script_exit(&id, 1);
     for _ in 0..2 {
         c.transcript(&id);
     }
     assert_eq!(result(&mut c, &id)["turn"], 1);
     w.kill_daemon();
-    w.start();
+    w.scripted(json!({"reusable":pi_telemetry(),"steps":[
+        pi_text_exchange("second", "result after relaunch")
+    ]}));
+    w.start_daemon(&[]);
     c = w.client();
     assert_eq!(result(&mut c, &id)["turn"], 1);
     c.ok("agents.send", json!({"id":id,"text":"second"}));
     assert!(wait(|| result(&mut c, &id)["turn"] == 2));
     c.idle(&id);
-    // Re-read an already persisted settle past a deliberately rewound cursor.
-    // The (worker, launch, seq) key must keep it one result, not turn three.
-    sql(&w, "UPDATE launches SET last_seq=0");
+    // A stale checkpoint must not turn history reads into live replay.
+    // Keep both the exact transcript and the two durable deliveries.
+    let before = c.messages(&id);
+    let pid = pi_pid(&w, &id, 2);
     w.kill_daemon();
-    w.start();
+    sql(&w, "UPDATE launches SET last_seq=0 WHERE n=2");
+    w.scripted(json!({"reusable":pi_telemetry(),"steps":[
+        pi_text_exchange("third", "result after daemon restart")
+    ]}));
+    w.start_daemon(&[]);
     c = w.client();
+    wait_for_child_exit(pid);
     assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&id).join("launch.3.json").exists());
+    for _ in 0..2 {
+        assert_eq!(c.messages(&id), before);
+    }
+    assert_eq!(sql(&w, "SELECT last_seq FROM launches WHERE n=2")[0][0], 0);
     assert_eq!(result(&mut c, &id)["turn"], 2);
     assert_eq!(sql(&w, "SELECT COUNT(*) FROM deliveries")[0][0], 2);
     c.ok("agents.resume", json!({"id":id}));
@@ -129,14 +245,17 @@ fn human_wait_cap_full_relaunch_restart_and_history_never_duplicate_results() {
         pushes(&mut c, &id).is_empty(),
         "human-parented workers get no push"
     );
+    c.ok("agents.stop", json!({"id":id,"mode":"park"}));
+    w.assert_script_exit(&id, 3);
 }
 
 #[test]
 fn pending_wait_has_priority_atomic_claims_and_disconnected_wait_releases() {
     let mut w = World::new();
+    w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let parent = seeded_director(&mut c);
+    let parent = seeded_director(&w, &mut c);
     c.idle(&parent);
     let mut owner = w.agent_client(&parent);
     // Register a default descendants wait before dispatch. A disconnected
@@ -150,7 +269,8 @@ fn pending_wait_has_priority_atomic_claims_and_disconnected_wait_releases() {
     .unwrap();
     std::thread::sleep(Duration::from_millis(100));
     drop(gone);
-    let worker = owner.spawn(&w.path("work"), &slow("covered", 5, 100));
+    // Hold settlement explicitly while the competing waiters register.
+    let (worker, covered) = spawn_gated(&w, &mut owner, "covered child", "covered");
     let mut waiter1 = w.agent_client(&parent);
     let mut waiter2 = w.agent_client(&parent);
     let handle1 = std::thread::spawn(move || waiter1.ok("agents.wait", json!({"timeoutMs":1200})));
@@ -158,6 +278,11 @@ fn pending_wait_has_priority_atomic_claims_and_disconnected_wait_releases() {
     let handle2 = std::thread::spawn(move || {
         waiter2.ok("agents.wait", json!({"ids":[id2],"timeoutMs":1200}))
     });
+    // For two independent connections the protocol gives no registration
+    // receipt. Keep the existing short window for their requests to arrive;
+    // the eventual return and persisted claim prove registration won.
+    std::thread::sleep(Duration::from_millis(100));
+    covered.release();
     let one = handle1.join().unwrap();
     let two = handle2.join().unwrap();
     assert_eq!(
@@ -177,9 +302,18 @@ fn pending_wait_has_priority_atomic_claims_and_disconnected_wait_releases() {
         "claimed"
     );
     let mut child_caller = w.agent_client(&worker);
-    let grandchild = child_caller.spawn(&w.path("work"), &slow("descendant", 5, 100));
+    let (grandchild, descendant) = spawn_gated(
+        &w,
+        &mut child_caller,
+        "descendant task",
+        "descendant result",
+    );
+    w.expect_prompt("unrelated human worker", "unrelated result");
     let unrelated = c.spawn(&w.path("work"), "unrelated human worker");
-    let descendants = owner.ok("agents.wait", json!({"timeoutMs":1000}));
+    let waiting = std::thread::spawn(move || owner.ok("agents.wait", json!({"timeoutMs":1000})));
+    std::thread::sleep(Duration::from_millis(100));
+    descendant.release();
+    let descendants = waiting.join().unwrap();
     assert_eq!(descendants["deliveries"].as_array().unwrap().len(), 1);
     assert_eq!(
         descendants["deliveries"][0]["workerId"], grandchild,
@@ -193,7 +327,17 @@ fn pending_wait_has_priority_atomic_claims_and_disconnected_wait_releases() {
         1
     );
     assert!(pushes(&mut c, &worker).is_empty());
-    let worker2 = owner.spawn(&w.path("work"), &slow("disconnect", 4, 100));
+    let mut owner = w.agent_client(&parent);
+    let (worker2, disconnect) = spawn_gated(&w, &mut owner, "settle after disconnect", "not lost");
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &worker2,
+        1,
+        "status=\"done\"",
+        "not lost",
+    );
     let mut pending = w.agent_client(&parent);
     writeln!(
         pending.w,
@@ -203,8 +347,11 @@ fn pending_wait_has_priority_atomic_claims_and_disconnected_wait_releases() {
     .unwrap();
     std::thread::sleep(Duration::from_millis(75));
     drop(pending);
+    disconnect.release();
     assert!(
-        wait(|| !pushes(&mut c, &parent).is_empty()),
+        wait(|| pushes(&mut c, &parent)
+            .iter()
+            .any(|text| text.contains(&worker2))),
         "disconnect must not eat the result"
     );
 }
@@ -217,7 +364,7 @@ fn aborted_native_wait_rejects_promptly_and_releases_coverage() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = seeded_director(&mut c);
+    let parent = seeded_director(&w, &mut c);
     c.idle(&parent);
     let script =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/test/wait-operation.ts");
@@ -243,7 +390,22 @@ fn aborted_native_wait_rejects_promptly_and_releases_coverage() {
     // The aborted wait's process is still alive. A descendant that settles
     // now must not be claimed by it: normal push delivers it.
     let mut owner = w.agent_client(&parent);
-    let worker = owner.spawn(&w.path("work"), "after the aborted wait");
+    let (worker, gate) = spawn_gated(
+        &w,
+        &mut owner,
+        "after the aborted wait",
+        "native wait released",
+    );
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &worker,
+        1,
+        "status=\"done\"",
+        "native wait released",
+    );
+    gate.release();
     c.idle(&worker);
     assert!(
         wait(|| pushes(&mut c, &parent).iter().any(|t| t.contains(&worker))),
@@ -264,10 +426,20 @@ fn result_push_idle_new_turn_busy_held_until_idle_and_batch() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = seeded_director(&mut c);
+    let parent = seeded_director(&w, &mut c);
     c.idle(&parent);
     let mut owner = w.agent_client(&parent);
-    let worker = owner.spawn(&w.path("work"), "idle child");
+    let (worker, settled) = spawn_gated(&w, &mut owner, "idle child", "first result");
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &worker,
+        1,
+        "status=\"done\"",
+        "first result",
+    );
+    settled.release();
     c.idle(&worker);
     assert!(
         wait(|| pushes(&mut c, &parent).iter().any(|t| t.contains(&worker))),
@@ -280,6 +452,8 @@ fn result_push_idle_new_turn_busy_held_until_idle_and_batch() {
         &w,
         &format!("UPDATE agents SET lifecycle='{{\"state\":\"interrupted\"}}' WHERE id='{parent}'"),
     );
+    w.expect_prompt("batch A", "result A");
+    w.expect_prompt("batch B", "result B");
     let w2 = owner.spawn(&w.path("work"), "batch A");
     let w3 = owner.spawn(&w.path("work"), "batch B");
     c.idle(&w2);
@@ -290,6 +464,13 @@ fn result_push_idle_new_turn_busy_held_until_idle_and_batch() {
             "SELECT COUNT(*) FROM deliveries WHERE state='pending' AND parent_id IS NOT NULL"
         )[0][0],
         2
+    );
+    w.expect_case(
+        "director",
+        vec![delivery_exchange(
+            &pending_batch(&w, &parent, &[]),
+            "received both results",
+        )],
     );
     sql(
         &w,
@@ -302,30 +483,37 @@ fn result_push_idle_new_turn_busy_held_until_idle_and_batch() {
         "results were not batched"
     );
     c.idle(&parent);
+    let release = gated_text(&w, "director", "hold the parent busy", "parent is done");
     c.ok(
         "agents.send",
-        json!({"id":parent,"text":slow("busy parent",30,80)}),
+        json!({"id":parent,"text":"hold the parent busy"}),
     );
-    c.until(&parent, "busy", |r| r["status"] == "thinking");
+    c.working(&parent);
+    w.expect_prompt("busy child", "done while parent busy");
     let busy = owner.spawn(&w.path("work"), "busy child");
     c.idle(&busy);
     // A busy parent is not handed a follow-up: the row waits in demid and
     // reaches the parent as a new turn once its run ends.
-    let written = written_to(&w, &parent, &busy);
-    assert!(
-        !(written && c.row(&parent)["status"] == "thinking"),
-        "a busy parent's result must not be queued as a follow-up"
+    assert_eq!(pending_results(&w), 1, "the result waits in demid");
+    assert!(!written_to(&w, &parent, &busy), "not queued in Pi");
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &busy,
+        1,
+        "status=\"done\"",
+        "done while parent busy",
     );
+    release.release();
     c.idle(&parent);
     assert!(wait(|| pushes(&mut c, &parent)
         .iter()
         .any(|t| t.contains(&busy))));
-    // Actual fake Pi session file, not only the daemon's reduced transcript.
-    let session = w.path(&format!(
-        "home/data/demi/pi-sessions/{parent}/{parent}.jsonl"
-    ));
-    let transcript = fs::read_to_string(session).unwrap();
-    assert!(transcript.contains("<agent-result") && transcript.contains("busy child"));
+    assert!(
+        written_to(&w, &parent, &busy),
+        "demid wrote the result to Pi's wire"
+    );
     assert!(wait(|| sql(
         &w,
         "SELECT COUNT(*) FROM deliveries WHERE state='pending' AND parent_id IS NOT NULL"
@@ -334,47 +522,40 @@ fn result_push_idle_new_turn_busy_held_until_idle_and_batch() {
 }
 
 #[test]
-fn shim_write_is_not_harness_acceptance() {
+fn stdio_write_is_not_harness_acceptance() {
     let mut w = World::new();
-    let wrapper = w.path("receipt-gate.py");
-    fs::write(
-        &wrapper,
-        r#"import subprocess,sys,os,json,time
-child=subprocess.Popen([sys.argv[1],'fake-pi']+sys.argv[2:],stdin=sys.stdin,stdout=subprocess.PIPE)
-for line in child.stdout:
-    record=json.loads(line)
-    gate=os.environ.get('DEMI_TEST_RECEIPT_GATE')
-    if gate and record.get('type')=='response' and record.get('command')=='prompt':
-        open(gate+'.seen','w').close()
-        while not os.path.exists(gate+'.release'): time.sleep(0.01)
-    sys.stdout.buffer.write(line); sys.stdout.buffer.flush()
-child.wait()
-"#,
-    )
-    .unwrap();
-    w.start_with_pi(json!(["python3", wrapper, BIN]));
+    w.start();
     let mut c = w.client();
-    let gate = w.path("receipt");
+    let gate = w.pi_gate("hold acceptance of the result prompt");
     let parent = c.id(
         "agents.spawn",
-        json!({"role":"worker","cwd":w.path("work"),"env":{"DEMI_TEST_RECEIPT_GATE":gate}}),
+        json!({"role":"worker","cwd":w.path("work")}),
     );
     c.until(&parent, "parent launched", |r| {
         r["lifecycle"]["state"] == "running"
     });
     let mut owner = w.agent_client(&parent);
-    let worker = owner.spawn(&w.path("work"), "receipt test");
+    let (worker, finish) = spawn_gated(&w, &mut owner, "receipt test", "child text");
+    let expected = result_text(&mut c, &worker, 1, "status=\"done\"", "child text");
+    let mut exchange = delivery_exchange(&expected, "accepted");
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"wait":gate.path()}));
+    w.expect_case("worker", vec![exchange]);
+    finish.release();
     c.idle(&worker);
-    assert!(wait(|| w.path("receipt.seen").exists()));
+    let receipt = gate.wait_for_peer();
+    assert!(written_to(&w, &parent, &worker));
     assert_eq!(
         sql(
             &w,
             "SELECT state FROM deliveries WHERE parent_id IS NOT NULL"
         )[0][0],
         "pending",
-        "shim write and actual harness work are insufficient without the receipt"
+        "matching request bytes are insufficient without the correlated receipt"
     );
-    fs::write(w.path("receipt.release"), "").unwrap();
+    receipt.release();
     assert!(wait(|| sql(
         &w,
         "SELECT state FROM deliveries WHERE parent_id IS NOT NULL"
@@ -387,7 +568,7 @@ fn restart_after_accept_before_successful_mark_repeats_same_worker_turn_not_loss
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = seeded_director(&mut c);
+    let parent = seeded_director(&w, &mut c);
     c.idle(&parent);
     // Reproduce the mandated boundary deterministically: prevent successful
     // delivered marking while allowing the harness to accept the message.
@@ -396,36 +577,60 @@ fn restart_after_accept_before_successful_mark_repeats_same_worker_turn_not_loss
         "CREATE TRIGGER fail_delivery_mark BEFORE UPDATE OF state ON deliveries WHEN NEW.state='delivered' BEGIN SELECT RAISE(ABORT, 'accept-to-mark regression'); END",
     );
     let mut owner = w.agent_client(&parent);
-    let worker = owner.spawn(&w.path("work"), "one result");
+    let (worker, gate) = spawn_gated(&w, &mut owner, "one result", "the stored result");
+    let expected = result_text(&mut c, &worker, 1, "status=\"done\"", "the stored result");
+    let settle = w.pi_gate("hold the first accepted delivery unsettled until crash");
+    let mut first = delivery_exchange(&expected, "accepted before restart");
+    first["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(3, json!({"wait":settle.path()}));
+    w.expect_case("director", vec![first]);
+    gate.release();
     c.idle(&worker);
     assert!(
         wait(|| w.daemon_logs().contains("accept-to-mark regression")),
         "must observe acceptance then failed mark"
     );
-    assert!(pushes(&mut c, &parent).iter().any(|t| t.contains(&worker)));
+    let release = settle.wait_for_peer();
+    assert!(wait(|| pushes(&mut c, &parent) == [expected.clone()]));
+    c.working(&parent);
+    let pid = pi_pid(&w, &parent, 1);
     w.kill_daemon();
     sql(&w, "DROP TRIGGER fail_delivery_mark");
     w.start();
     c = w.client();
+    wait_for_child_exit(pid);
+    drop(release);
     assert_eq!(c.row(&parent)["lifecycle"]["state"], "interrupted");
-    // The pending result is durable, but restart does not adopt the parent.
-    // Explicit resume reoffers the same worker/turn after the failed mark.
-    c.ok("agents.resume", json!({"id":parent}));
-    assert!(
-        wait(|| pushes(&mut c, &parent)
-            .iter()
-            .filter(|t| t.contains(&worker) && t.contains("turn=\"1\""))
-            .count()
-            >= 2),
-        "explicit resume must repeat the accepted result"
+    assert_eq!(pending_results(&w), 1);
+    assert_eq!(pushes(&mut c, &parent), std::slice::from_ref(&expected));
+    assert!(!w.agent_dir(&parent).join("launch.2.json").exists());
+
+    // Declare the same exact push only on the new process. The explicit
+    // resume must precede delivery of the still-pending worker/turn.
+    let continuation = restored_resume_text(&w, &parent, RESTART_REASON);
+    w.scripted_role(
+        "director",
+        json!({"reusable":pi_telemetry(),"steps":[
+            pi_text_exchange(&continuation, "director continued"),
+            delivery_exchange(&expected, "accepted again after restart")
+        ]}),
     );
+    c.ok("agents.resume", json!({"id":parent}));
+    assert!(wait(|| c.messages(&parent).iter().any(|(kind, text)| kind
+        == "agent_message_chunk"
+        && text == "accepted again after restart")));
     c.idle(&parent);
+    assert_eq!(pushes(&mut c, &parent), [expected.clone(), expected]);
     assert_eq!(result(&mut c, &worker)["turn"], 1);
-    assert!(wait(|| sql(
-        &w,
-        "SELECT state FROM deliveries WHERE parent_id IS NOT NULL"
-    )[0][0]
-        == "delivered"));
+    assert_eq!(
+        sql(
+            &w,
+            "SELECT state FROM deliveries WHERE parent_id IS NOT NULL"
+        ),
+        json!([["delivered"]])
+    );
 }
 
 #[test]
@@ -433,7 +638,7 @@ fn a_busy_directors_held_result_survives_interrupt_and_kill() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = seeded_director(&mut c);
+    let parent = seeded_director(&w, &mut c);
     let mut owner = w.agent_client(&parent);
     let state = |w: &World, worker: &str| {
         sql(
@@ -445,20 +650,41 @@ fn a_busy_directors_held_result_survives_interrupt_and_kill() {
 
     // Busy director: the result waits in demid, not in Pi's queue, so an
     // interrupt clears only the owner's own queued text.
+    w.expect_case("director", vec![started("busy before interrupt"),
+        json!({"expect":{"type":"prompt","message":"owner later","streamingBehavior":"followUp"},"emit":[
+            {"reply":{"success":true,"data":{"disposition":"queued"}}},
+            {"record":{"type":"queue_update","steering":[],"followUp":["owner later"]}}
+        ]}),
+        json!({"expect":{"type":"clear_queue"},"emit":[{"reply":{"success":true,"data":{"steering":[],"followUp":["owner later"]}}}]}),
+        json!({"expect":{"type":"abort"},"emit":[
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":true}},
+            {"reply":{"success":true}}
+        ]})
+    ]);
     c.ok(
         "agents.send",
-        json!({"id":parent,"text":slow("busy parent",40,100)}),
+        json!({"id":parent,"text":"busy before interrupt"}),
     );
-    c.until(&parent, "busy", |r| r["status"] == "thinking");
+    c.working(&parent);
+    w.expect_prompt("interrupted child", "held through interrupt");
     let first = owner.spawn(&w.path("work"), "interrupted child");
     c.idle(&first);
     c.ok(
         "agents.send",
         json!({"id":parent,"text":"owner later","mode":"follow_up"}),
     );
-    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(state(&w, &first), "pending", "held while busy");
     assert!(!written_to(&w, &parent, &first));
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &first,
+        1,
+        "status=\"done\"",
+        "held through interrupt",
+    );
     assert_eq!(
         c.ok("agents.interrupt", json!({"id":parent})),
         json!({"cleared": ["owner later"]})
@@ -479,17 +705,27 @@ fn a_busy_directors_held_result_survives_interrupt_and_kill() {
 
     // Killing a busy director leaves its held row pending for the
     // replacement director.
+    w.expect_case("director", vec![started("busy before kill")]);
     c.ok(
         "agents.send",
-        json!({"id":parent,"text":slow("busy again",40,100)}),
+        json!({"id":parent,"text":"busy before kill"}),
     );
-    c.until(&parent, "busy again", |r| r["status"] == "thinking");
+    c.working(&parent);
+    w.expect_prompt("killed child", "held through kill");
     let second = owner.spawn(&w.path("work"), "killed child");
     c.idle(&second);
     c.ok("agents.stop", json!({"id":parent,"mode":"kill"}));
     c.until(&parent, "killed", |r| r["lifecycle"]["state"] == "stopped");
-    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(state(&w, &second), "pending");
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &second,
+        1,
+        "status=\"done\"",
+        "held through kill",
+    );
     let next = c.id("director.new", json!({}));
     assert!(
         wait(|| pushes(&mut c, &next).iter().any(|t| t.contains(&second))),
@@ -503,27 +739,47 @@ fn a_burst_of_results_and_a_request_reaches_a_busy_director_as_one_turn() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = seeded_director(&mut c);
+    let parent = seeded_director(&w, &mut c);
     let mut owner = w.agent_client(&parent);
-    hold_director(&mut c, &parent);
+    hold_director(&w, &mut c, &parent);
     let workers: Vec<String> = (0..3)
-        .map(|i| owner.spawn(&w.path("work"), &format!("burst {i}")))
+        .map(|i| {
+            let task = format!("burst {i}");
+            w.expect_prompt(&task, &format!("result {i}"));
+            owner.spawn(&w.path("work"), &task)
+        })
         .collect();
     for worker in &workers {
         c.idle(worker);
     }
-    let asker = owner.spawn(
-        &w.path("work"),
-        &fake(json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Which colour?","options":["red","blue"]}}],"reply":"asked"})),
+    w.expect_case(
+        "worker",
+        vec![asked(
+            "join a question to the burst",
+            "Which colour?",
+            &["red", "blue"],
+        )],
     );
+    let asker = owner.spawn(&w.path("work"), "join a question to the burst");
     c.until(&asker, "asking", |r| r["status"] == "waiting_input");
     assert!(wait(|| routes(&w, &asker, "pending") == 1));
-    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(pending_results(&w), 3, "nothing reaches a busy director");
     for worker in &workers {
         assert!(!written_to(&w, &parent, worker));
     }
 
+    let request = c.ok("requests.list", json!({"agentId":asker}))[0].clone();
+    let route = RoutedRequest {
+        request: serde_json::from_value(request).unwrap(),
+        agent_name: c.row(&asker)["name"].as_str().unwrap().to_owned(),
+    };
+    w.expect_case(
+        "director",
+        vec![delivery_exchange(
+            &pending_batch(&w, &parent, &[route]),
+            "received joined work",
+        )],
+    );
     release(&mut c, &parent);
     assert!(
         wait(|| pushes(&mut c, &parent)
@@ -566,9 +822,16 @@ fn held_results_survive_a_daemon_restart_and_arrive_joined_once() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = seeded_director(&mut c);
+    let parent = seeded_director(&w, &mut c);
     let mut owner = w.agent_client(&parent);
-    hold_director(&mut c, &parent);
+    let task = "hold a dialog until the daemon crashes";
+    w.expect_case("director", vec![asked(task, "Hold", &["a", "b"])]);
+    c.ok("agents.send", json!({"id":parent,"text":task}));
+    c.until(&parent, "holding", |r| r["status"] == "waiting_input");
+    let open = c.ok("requests.list", json!({"agentId":parent}));
+    let dialog = open[0]["id"].as_str().unwrap();
+    w.expect_prompt("before restart A", "first held");
+    w.expect_prompt("before restart B", "second held");
     let a = owner.spawn(&w.path("work"), "before restart A");
     let b = owner.spawn(&w.path("work"), "before restart B");
     c.idle(&a);
@@ -578,22 +841,37 @@ fn held_results_survive_a_daemon_restart_and_arrive_joined_once() {
     w.kill_daemon();
     w.start();
     c = w.client();
-    // The old dialog is dead and the director is interrupted; pending result
-    // rows remain durable but are not sent until the owner explicitly resumes.
+    // The dialog expires; the pending result rows remain durable but the
+    // interrupted director must not receive either of them before resume.
     assert_eq!(c.row(&parent)["lifecycle"]["state"], "interrupted");
     assert_eq!(c.ok("requests.list", json!({"agentId":parent})), json!([]));
-    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        sql(
+            &w,
+            &format!("SELECT state FROM requests WHERE id='{dialog}'")
+        )[0][0],
+        "expired"
+    );
     assert_eq!(pending_results(&w), 2);
     assert!(!written_to(&w, &parent, &a) && !written_to(&w, &parent, &b));
+    assert!(!w.agent_dir(&parent).join("launch.2.json").exists());
+    let continuation = restored_resume_text(&w, &parent, RESTART_REASON);
+    let batch = pending_batch(&w, &parent, &[]);
+    assert!(batch.contains(&a) && batch.contains(&b));
+    w.expect_case(
+        "director",
+        vec![
+            pi_text_exchange(&continuation, "director recovered"),
+            delivery_exchange(&batch, "received after daemon restart"),
+        ],
+    );
     c.ok("agents.resume", json!({"id":parent}));
+    assert!(wait(|| c.messages(&parent).iter().any(|(kind, text)| kind
+        == "agent_message_chunk"
+        && text == "received after daemon restart")));
     assert!(wait(|| pending_results(&w) == 0));
     c.idle(&parent);
-    let joined: Vec<String> = pushes(&mut c, &parent)
-        .into_iter()
-        .filter(|t| t.contains(&a) || t.contains(&b))
-        .collect();
-    assert_eq!(joined.len(), 1, "{joined:?}");
-    assert!(joined[0].contains(&a) && joined[0].contains(&b));
+    assert_eq!(pushes(&mut c, &parent), [batch]);
 }
 
 #[test]
@@ -601,9 +879,19 @@ fn an_owner_steered_workers_result_tells_its_parent_the_owner_prompted_it() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = seeded_director(&mut c);
+    let parent = seeded_director(&w, &mut c);
     let mut director = w.agent_client(&parent);
-    let worker = director.spawn(&w.path("work"), "the director's task");
+    let (worker, first) = spawn_gated(&w, &mut director, "the director's task", "first result");
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &worker,
+        1,
+        "status=\"done\"",
+        "first result",
+    );
+    first.release();
     c.idle(&worker);
     assert!(wait(|| pushes(&mut c, &parent)
         .iter()
@@ -615,6 +903,16 @@ fn an_owner_steered_workers_result_tells_its_parent_the_owner_prompted_it() {
 
     // The owner (a human client) steers the worker; the reply goes to the
     // director marked as the owner's, with an excerpt of what they said.
+    w.expect_prompt("also check\n  the \"docs\" & <tests>", "checked docs");
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &worker,
+        2,
+        "status=\"done\" prompted_by=\"owner\" prompt=\"also check the &quot;docs&quot; &amp; &lt;tests&gt;\"",
+        "checked docs",
+    );
     c.ok(
         "agents.send",
         json!({"id":worker,"text":"also check\n  the \"docs\" & <tests>"}),
@@ -634,6 +932,20 @@ fn an_owner_steered_workers_result_tells_its_parent_the_owner_prompted_it() {
     c.idle(&parent);
 
     // The next director-prompted turn is not.
+    let director_name = c.row(&parent)["name"].as_str().unwrap().to_owned();
+    w.expect_prompt(
+        &agent_msg(&director_name, &parent, "director again"),
+        "third result",
+    );
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &worker,
+        3,
+        "status=\"done\"",
+        "third result",
+    );
     director.ok("agents.send", json!({"id":worker,"text":"director again"}));
     assert!(wait(|| pushes(&mut c, &parent)
         .iter()
@@ -648,9 +960,21 @@ fn an_owner_steered_workers_result_tells_its_parent_the_owner_prompted_it() {
 
     // The owner steers a run the director started: the run's result is
     // the owner's too.
-    // (An agent's send arrives wrapped, so a slow scripted turn needs a task.)
-    let steered = director.spawn(&w.path("work"), &slow("director slow", 20, 100));
-    c.until(&steered, "busy", |r| r["status"] == "thinking");
+    let mut consume = pi_text_exchange("steer: stop after this", "changed direction");
+    consume["emit"][0]["reply"]["data"]["disposition"] = json!("queued");
+    consume["emit"].as_array_mut().unwrap().remove(1); // same outer run
+    w.expect_case("worker", vec![started("director starts work"), consume]);
+    let steered = director.spawn(&w.path("work"), "director starts work");
+    c.working(&steered);
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &steered,
+        1,
+        "status=\"done\" prompted_by=\"owner\" prompt=\"steer: stop after this\"",
+        "changed direction",
+    );
     c.ok(
         "agents.send",
         json!({"id":steered,"text":"steer: stop after this","mode":"steer"}),
@@ -666,62 +990,104 @@ fn an_owner_steered_workers_result_tells_its_parent_the_owner_prompted_it() {
     c.idle(&steered);
     c.idle(&parent);
 
-    // A daemon restart after the owner's message was consumed mid-run must
-    // not synthesize a result for an unfinished turn. Earlier settled turns
-    // above retain their owner attribution and delivery evidence.
-    c.ok(
-        "agents.send",
-        json!({"id":worker,"text":slow("owner slow",20,100)}),
-    );
+    // Restart after the owner prompt is consumed, but before settlement.
+    // Keep the historical attribution without inventing a result or replaying
+    // the interrupted turn. Only a new owner prompt can own the next result.
+    let still_working = gated_text(&w, "worker", "owner slow", "must not settle");
+    c.ok("agents.send", json!({"id":worker,"text":"owner slow"}));
     assert!(wait(|| c.messages(&worker).iter().any(|(kind, text)| {
         kind == "user_message_chunk" && text.contains("owner slow")
     })));
-    c.until(&worker, "busy", |r| r["status"] == "thinking");
+    c.working(&worker);
+    let parked_at = still_working.wait_for_peer();
+    let pid = pi_pid(&w, &worker, 1);
+    let settled_pushes = pushes(&mut c, &parent);
     drop(director);
     w.kill_daemon();
     w.start();
     c = w.client();
-    assert_eq!(c.row(&worker)["lifecycle"]["state"], "interrupted");
+    wait_for_child_exit(pid);
+    drop(parked_at);
+    for id in [&worker, &parent] {
+        assert_eq!(c.row(id)["lifecycle"]["state"], "interrupted");
+        assert!(!w.agent_dir(id).join("launch.2.json").exists());
+    }
     assert_eq!(result(&mut c, &worker)["turn"], 3);
-    assert!(
-        pushes(&mut c, &parent)
-            .iter()
-            .all(|t| !t.contains("turn=\"4\""))
+    assert_eq!(pushes(&mut c, &parent), settled_pushes);
+    let continuation = restored_resume_text(&w, &worker, RESTART_REASON);
+    w.expect_prompt(&continuation, "worker continued safely");
+    let resumed = result_text(
+        &mut c,
+        &worker,
+        4,
+        "status=\"done\"",
+        "worker continued safely",
+    );
+    w.expect_case(
+        "director",
+        vec![delivery_exchange(&resumed, "received resumed result")],
     );
     c.ok("agents.resume", json!({"id":worker}));
+    assert!(wait(|| result(&mut c, &worker)["turn"] == 4));
     c.idle(&worker);
-    let resumed = result(&mut c, &worker);
-    assert_eq!(resumed["turn"], 4);
-    assert_eq!(resumed["ownerPrompt"], Value::Null);
+    assert_eq!(result(&mut c, &worker)["ownerPrompt"], Value::Null);
+    assert_eq!(pushes(&mut c, &parent), settled_pushes);
     c.ok("agents.resume", json!({"id":parent}));
+    assert!(wait(|| pushes(&mut c, &parent).last() == Some(&resumed)));
     c.idle(&parent);
-    assert!(wait(|| pushes(&mut c, &parent)
-        .iter()
-        .any(|t| t.contains("turn=\"4\""))));
 
-    // Only a new owner-originated run gets a new ownerPrompt after resume.
-    c.ok(
-        "agents.send",
-        json!({"id":worker,"text":"owner after resume"}),
+    let task = "owner after resume";
+    w.expect_prompt(task, "new owner result");
+    let prompted = result_text(
+        &mut c,
+        &worker,
+        5,
+        "status=\"done\" prompted_by=\"owner\" prompt=\"owner after resume\"",
+        "new owner result",
     );
-    assert!(wait(|| pushes(&mut c, &parent).iter().any(|t| {
-        t.contains("turn=\"5\"")
-            && t.contains("prompted_by=\"owner\"")
-            && t.contains("prompt=\"owner after resume\"")
-    })));
+    w.expect_case(
+        "director",
+        vec![delivery_exchange(&prompted, "received new owner result")],
+    );
+    c.ok("agents.send", json!({"id":worker,"text":task}));
+    assert!(wait(|| c.messages(&parent).iter().any(|(kind, text)| kind
+        == "agent_message_chunk"
+        && text == "received new owner result")));
     c.idle(&worker);
     c.idle(&parent);
-    assert_eq!(result(&mut c, &worker)["ownerPrompt"], "owner after resume");
+    assert_eq!(result(&mut c, &worker)["ownerPrompt"], task);
+    assert_eq!(
+        pushes(&mut c, &parent),
+        [settled_pushes, vec![resumed, prompted]].concat()
+    );
 }
 
 #[test]
-fn error_and_rate_limited_result_pushes_carry_the_error_text() {
+fn error_result_push_carries_the_error_text() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = seeded_director(&mut c);
+    let parent = seeded_director(&w, &mut c);
     let mut owner = w.agent_client(&parent);
-    let failed = owner.spawn(&w.path("work"), &fake(json!({"error":"provider exploded"})));
+    let gate = w.pi_gate("worker failure after expected delivery is installed");
+    w.expect_case("worker", vec![json!({"expect":{"type":"prompt","message":"fail this turn","streamingBehavior":"steer"},"emit":[
+        {"reply":{"success":true,"data":{"disposition":"started"}}},
+        {"record":{"type":"agent_start"}}, {"wait":gate.path()},
+        {"record":{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"provider exploded"}}},
+        {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+        {"record":{"type":"agent_settled","aborted":false}}
+    ]})]);
+    let failed = owner.spawn(&w.path("work"), "fail this turn");
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &failed,
+        1,
+        "status=\"error\"",
+        "error: provider exploded",
+    );
+    gate.release();
     assert!(
         wait(
             || pushes(&mut c, &parent).iter().any(|t| t.contains(&failed)
@@ -737,21 +1103,37 @@ fn error_and_rate_limited_result_pushes_carry_the_error_text() {
 #[test]
 fn a_compacting_director_gets_its_result_after_compaction_without_refusals() {
     let mut w = World::new();
-    w.start_with_pi(json!([
-        "env",
-        "DEMI_FAKE_COMPACT_DELAY_MS=3000",
-        BIN,
-        "fake-pi"
-    ]));
+    w.start();
     let mut c = w.client();
-    let parent = seeded_director(&mut c);
+    let parent = seeded_director(&w, &mut c);
+    let gate = w.pi_gate("finish manual compaction");
+    let summary = json!({"summary":"compacted","firstKeptEntryId":"entry","tokensBefore":64});
+    w.expect_case("director", vec![json!({"expect":{"type":"compact"},"emit":[
+        {"record":{"type":"compaction_start","reason":"manual"}},
+        {"wait":gate.path()},
+        {"record":{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":summary}},
+        {"reply":{"success":true,"data":summary}}
+    ]})]);
     let mut owner = w.agent_client(&parent);
     let mut compactor = w.client();
     let id = parent.clone();
     let compact = std::thread::spawn(move || compactor.ok("agents.compact", json!({"id":id})));
     c.until(&parent, "compacting", |r| r["status"] == "compacting");
+    w.expect_prompt("result during compaction", "delayed result");
     let worker = owner.spawn(&w.path("work"), "result during compaction");
     c.idle(&worker);
+    assert_eq!(pending_results(&w), 1);
+    assert!(!written_to(&w, &parent, &worker));
+    declare_result(
+        &w,
+        &mut c,
+        "director",
+        &worker,
+        1,
+        "status=\"done\"",
+        "delayed result",
+    );
+    gate.release();
     compact.join().unwrap();
     assert!(wait(|| pushes(&mut c, &parent)
         .iter()

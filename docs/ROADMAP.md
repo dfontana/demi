@@ -81,7 +81,7 @@ Live checks only the owner can run; not implementation work. Steps: [DOGFOOD](DO
 | Handoff feels clunky | dogfooding | a PTY preview (tui-term + vt100), or keep the agent attached until it exits |
 | jj churn with many writers | dogfooding | shared mode for read-only work; the owner (or the director on request) integrates |
 | Shared Claude rate limits | `rate_limit_event` | stop as rate-limited (owner); per-account capacity; manual handoff |
-| Fake-harness fidelity (fake Pi, Python fake zmx) | dogfood differs | fix the fake from the observation; new fixtures only with owner authorization |
+| Harness wire-script and zmx fixture fidelity | dogfood differs | adjust explicit fixture records from observed behavior; new live captures only with owner authorization |
 | macOS untested, no CI | the real-Mac check fails | fix on the Mac |
 
 ## Appendix: Claude Code design notes (planned, not built)

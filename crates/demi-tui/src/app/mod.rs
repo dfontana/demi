@@ -36,9 +36,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use crate::editor::{self, Editor};
 use crossterm::event::{self, Event};
-use demi_editor::widget::EditorView;
-use demi_editor::{Editor, EditorStyles};
 use demi_protocol::agent::{AgentRow, HarnessId, Role};
 use demi_protocol::control::{AgentCommand, ModelsResult};
 use demi_protocol::daemon::{Notification, SendMode, TuiPresenceParams};
@@ -1137,18 +1136,11 @@ impl App {
             self.hit_rects.transcript_inner = Rect::default();
             return;
         };
-        let input_styles = editor_styles(input_border(self.focus, &self.editor));
-        // All vertical slices share the pane width, so set the viewport before
-        // constructing the one view used for both sizing and rendering.
+        // Sizing and vertical navigation share the same width as drawing.
         self.editor
-            .set_viewport_width(EditorView::content_width(area.width));
-        let editor_view = EditorView {
-            editor: &self.editor,
-            styles: input_styles,
-        };
-        let editor_height = editor_view
-            .desired_height(area.width, EDITOR_MAX_CONTENT_ROWS)
-            .min(
+            .set_viewport_width(editor::content_width(area.width));
+        let editor_height =
+            editor::desired_height(&self.editor, area.width, EDITOR_MAX_CONTENT_ROWS).min(
                 area.height
                     .saturating_sub(AGENT_LAYOUT_BASE_HEIGHT)
                     .max(EDITOR_MIN_HEIGHT),
@@ -1179,7 +1171,12 @@ impl App {
         // Draw the editor before mutably borrowing App for its other panes;
         // the split areas do not overlap, and overlays are still drawn after it.
         self.hit_rects.input_rect = input_area;
-        let cursor = editor_view.render_with_cursor(input_area, frame.buffer_mut());
+        let cursor = editor::draw(
+            &self.editor,
+            input_area,
+            frame.buffer_mut(),
+            input_border(self.focus, &self.editor),
+        );
         if self.focus == Focus::Inbox {
             // The inbox takes the main panel; the agent input remains visible
             // below it as another independently focusable pane.
@@ -1507,18 +1504,6 @@ fn input_border(focus: Focus, editor: &Editor) -> Style {
         }
     } else {
         theme::INPUT_INACTIVE_BORDER
-    }
-}
-
-fn editor_styles(border: Style) -> EditorStyles {
-    EditorStyles {
-        border,
-        insert_mode: theme::MUTED,
-        normal_mode: theme::OWNER,
-        select_mode: theme::EDITOR_SELECT_MODE,
-        selection: theme::HIGHLIGHT,
-        jump_label: theme::EDITOR_JUMP_LABEL,
-        cursor: theme::EDITOR_CURSOR,
     }
 }
 

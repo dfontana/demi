@@ -1,0 +1,147 @@
+//! Shared editor sizing and ratatui drawing.
+//!
+//! The TUI supplies only the caller-specific border. Mode, selection, jump
+//! label and secondary-cursor roles come directly from `demi-render::theme`.
+
+use helix_core::graphemes::next_grapheme_boundary;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Widget};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::editor::layout::{
+    CURSOR_COLUMNS, cursor_location, display_grapheme, grapheme_width, label_overlays, rows,
+};
+use crate::editor::{Editor, Mode};
+use demi_render::theme;
+
+const HORIZONTAL_BORDERS: u16 = 2;
+const VERTICAL_BORDERS: u16 = 2;
+
+/// Text width for wrapping and navigation, excluding borders and cursor cell.
+pub(crate) fn content_width(width: u16) -> usize {
+    (width.saturating_sub(HORIZONTAL_BORDERS) as usize).saturating_sub(CURSOR_COLUMNS)
+}
+
+/// Height the editor box wants at `width` (content rows + 2 borders), capped.
+pub(crate) fn desired_height(editor: &Editor, width: u16, max_rows: u16) -> u16 {
+    let row_count = rows(editor, content_width(width))
+        .len()
+        .min(u16::MAX as usize) as u16;
+    row_count
+        .min(max_rows.max(1))
+        .max(1)
+        .saturating_add(VERTICAL_BORDERS)
+}
+
+/// Draw a bordered editor and return the primary terminal cursor cell.
+///
+/// The final inner column is reserved for the terminal cursor. It is also
+/// excluded from soft-wrap layout and vertical-navigation viewport sizing.
+pub(crate) fn draw(
+    editor: &Editor,
+    area: Rect,
+    buf: &mut Buffer,
+    border: Style,
+) -> Option<Position> {
+    let label = editor.mode_label();
+    let label_style = match editor.mode() {
+        Mode::Insert => theme::MUTED,
+        Mode::Normal => theme::OWNER,
+        Mode::Select => theme::EDITOR_SELECT_MODE,
+    };
+    let bottom = match editor.prompt() {
+        Some(prompt) => Line::from(format!(" s/ {prompt}█ ")).left_aligned(),
+        None => Line::styled(format!(" {label} "), label_style).right_aligned(),
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_style(border)
+        .title_bottom(bottom);
+    let inner = block.inner(area);
+    block.render(area, buf);
+
+    if inner.width == 0 || inner.height == 0 {
+        return None;
+    }
+
+    let content_width = (inner.width as usize).saturating_sub(CURSOR_COLUMNS);
+    let visual_rows = rows(editor, content_width);
+    let primary_cursor = cursor_location(editor, &visual_rows, editor.cursor_offset());
+    let overlays = label_overlays(editor, &visual_rows);
+    let scroll = primary_cursor.map_or(0, |(row, _)| {
+        row.saturating_add(1).saturating_sub(inner.height as usize)
+    });
+    let mut cursor_position = None;
+    let visible = visual_rows
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(inner.height as usize);
+
+    for (visible_row, (row_index, row)) in visible.enumerate() {
+        let y = inner.y.saturating_add(visible_row as u16);
+        let mut char_offset = 0usize;
+        let mut logical_col = row.visual_start;
+        let mut local_x = 0usize;
+
+        for grapheme in row.text.graphemes(true) {
+            let offset = row.doc_start + char_offset;
+            let label_char = overlays.get(&offset).copied();
+            let (symbol, width) = display_grapheme(grapheme, logical_col, label_char);
+
+            let mut style = if editor.is_selected(offset) {
+                theme::HIGHLIGHT
+            } else {
+                Style::new()
+            };
+            if label_char.is_some() {
+                style = theme::EDITOR_JUMP_LABEL;
+            }
+
+            let available = content_width.saturating_sub(local_x);
+            if width <= available {
+                let x = inner.x.saturating_add(local_x as u16);
+                buf.set_stringn(x, y, symbol, available, style);
+            }
+
+            local_x = local_x.saturating_add(width);
+            logical_col = logical_col.saturating_add(width);
+            char_offset += grapheme.chars().count();
+        }
+
+        if let Some((cursor_row, cursor_col)) = primary_cursor
+            && row_index == cursor_row
+        {
+            let cursor_x = inner
+                .x
+                .saturating_add(cursor_col.min(inner.width.saturating_sub(1) as usize) as u16);
+            cursor_position = Some(Position::new(cursor_x, y));
+        }
+    }
+
+    // The terminal draws only the primary cursor. Paint secondary block
+    // cursors after text, including virtual cells on line endings and EOF.
+    for cursor in editor.secondary_cursors() {
+        let Some((row_index, column)) = cursor_location(editor, &visual_rows, cursor) else {
+            continue;
+        };
+        if row_index < scroll || row_index - scroll >= inner.height as usize {
+            continue;
+        }
+        let grapheme_end = next_grapheme_boundary(editor.rope().slice(..), cursor);
+        let grapheme = editor.rope().slice(cursor..grapheme_end).to_string();
+        let width = grapheme_width(&grapheme, visual_rows[row_index].visual_start + column);
+        let column = column.min(inner.width.saturating_sub(1) as usize);
+        let width = width.min(content_width.saturating_sub(column).max(1));
+        let y = inner.y.saturating_add((row_index - scroll) as u16);
+        for dx in 0..width {
+            let x = inner.x.saturating_add((column + dx) as u16);
+            buf[(x, y)].set_style(theme::EDITOR_CURSOR);
+        }
+    }
+
+    cursor_position
+}

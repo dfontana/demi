@@ -196,8 +196,8 @@ No installed Pi process was launched for this check.
 
 ## Evidence and remaining limits
 
-The attach integration suites use a Python fake zmx and fake Pi in a temporary
-runtime. The attach and helper unit tests exercise flock contention, durable
+The attach integration suites use a scripted zmx fixture and exact Pi wire
+exchanges in a temporary runtime. The attach and helper unit tests exercise flock contention, durable
 revocation before a late start, a missing proof after may-start, a reaped
 return, a failed spawn, and rejection of duplicate helper invocations. The
 CLI PTY test checks inherited terminal FDs and the foreground process group,

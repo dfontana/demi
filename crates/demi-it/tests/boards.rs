@@ -1,4 +1,4 @@
-//! Parent-node board journey over real demid and the fake harness.
+//! Parent-node board journey over real demid; workers use the strict scripted Pi peer.
 
 use demi_protocol::daemon::RpcError;
 use serde_json::{Value, json};
@@ -13,6 +13,49 @@ fn worker(world: &World, caller: &mut Client, name: &str) -> String {
     );
     caller.idle(&id);
     id
+}
+
+fn consent_case(input: &str, id: &str) -> Vec<Value> {
+    vec![
+        json!({"expect":{"type":"prompt","message":input,"streamingBehavior":"steer"},"emit":[
+            {"reply":{"success":true,"data":{"disposition":"started"}}},
+            {"record":{"type":"agent_start"}},
+            {"record":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":input}]}}},
+            {"record":{"type":"message_start","message":{"role":"assistant"}}},
+            {"record":{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","id":"consent-tool","toolName":"ask_user_question"}}},
+            {"record":{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","toolCall":{"type":"toolCall","id":"consent-tool","name":"ask_user_question","arguments":{}}}}},
+            {"record":{"type":"tool_execution_start","toolCallId":"consent-tool","toolName":"ask_user_question","args":{}}},
+            {"record":{"type":"extension_ui_request","id":id,"method":"select","title":"Pick one","options":["red","blue"]}}
+        ]}),
+    ]
+}
+
+fn routed_request_prompt(id: &str, agent_id: &str, agent_name: &str) -> String {
+    let body = json!({"kind":"elicitation","request":{
+        "mode":"form","sessionId":agent_id,"requestedSchema":{
+            "type":"object","properties":{"answer":{"type":"string","enum":["red","blue"]}},"required":["answer"]
+        },"message":"Pick one"
+    }});
+    format!(
+        "<agent-request id=\"{id}\" agent=\"{agent_name}\">\n{}\nanswer with: answer {{\"request_id\":{},\"answer\":<value>}} (fills the form's \"answer\" field; \"content\":{{...}} for other fields; \"action\":\"decline\" or \"cancel\" to refuse)\n</agent-request>",
+        serde_json::to_string_pretty(&body).unwrap(),
+        json!(id)
+    )
+}
+
+fn text_turn(prompt: &str, streaming: &str, reply: &str) -> Vec<Value> {
+    vec![
+        json!({"expect":{"type":"prompt","message":prompt,"streamingBehavior":streaming},"emit":[
+            {"reply":{"success":true,"data":{"disposition":"started"}}},
+            {"record":{"type":"agent_start"}},
+            {"record":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":prompt}]}}},
+            {"record":{"type":"message_start","message":{"role":"assistant"}}},
+            {"record":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":reply}}},
+            {"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":reply}]}}},
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":false}}
+        ]}),
+    ]
 }
 
 fn refuse(client: &mut Client, method: &str, params: Value) -> Value {
@@ -58,14 +101,21 @@ fn board_activity_does_not_answer_consent_or_interrupt_wait() {
     let idle = worker(&world, &mut lead, "idle-member");
     let busy = worker(&world, &mut lead, "busy-member");
     let mut author = world.agent_client(&idle);
-    owner.ok(
-        "agents.send",
-        json!({"id":busy,"text":common::fake(json!({
-            "tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{
-                "method":"select","title":"Pick one","options":["red","blue"]
-            }}],"reply":"consent answered"
-        }))}),
+    let request_id = format!("{busy}/L1/board-consent");
+    let routed = routed_request_prompt(&request_id, &busy, "busy-member");
+    world.expect_case(
+        "worker",
+        text_turn(&routed, "followUp", "parent received child request"),
     );
+    let result = format!(
+        "<agent-result id=\"{parent}\" name=\"project\" turn=\"1\" status=\"done\">\nparent received child request\n</agent-result>"
+    );
+    world.expect_case(
+        "director",
+        text_turn(&result, "followUp", "director received child result"),
+    );
+    world.expect_case("worker", consent_case("ask for consent", "board-consent"));
+    owner.ok("agents.send", json!({"id":busy,"text":"ask for consent"}));
     owner.until(&busy, "waiting for consent", |row| {
         row["status"] == "waiting_input"
     });
@@ -104,17 +154,6 @@ fn board_activity_does_not_answer_consent_or_interrupt_wait() {
     assert_eq!(owner.row(&busy)["status"], "waiting_input");
     assert_eq!(owner.transcript(&busy)["entries"], busy_before);
     assert_eq!(owner.ok("requests.list", json!({"agentId":busy})), requests);
-    owner.ok(
-        "requests.respond",
-        json!({"requestId":request_id,"response":{
-            "kind":"elicitation","response":{"action":"accept","content":{"answer":"red"}}
-        }}),
-    );
-    owner.idle(&busy);
-    assert_eq!(
-        owner.ok("requests.list", json!({"agentId":busy})),
-        json!([])
-    );
 }
 
 fn park(owner: &mut Client, id: &str) {

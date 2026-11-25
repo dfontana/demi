@@ -1,28 +1,67 @@
-//! Ticket 12: real daemon + guarded harness writer + scripted fake Pi, with a fake interactive
-//! host and fake zmx. No credentials, network, terminal, or owner's HOME.
+//! Attach and lease journeys against the real daemon and exact Pi RPC scripts.
+//! zmx remains a test double; session files are owned by the tests.
 use demi_protocol::PROTOCOL_VERSION;
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
 mod common;
-use common::{BIN, Client, World, sql, wait};
+use common::{BIN, Client, World, pi_pid, sql, wait, wait_for_child_exit};
+use demi_protocol::{
+    delivery::{AgentResult, Delivery},
+    envelope::{format_requests, format_results},
+    interaction::{InteractionRequest, RoutedRequest},
+};
+
+const PI_WRAPPER: &str = r#"#!/bin/sh
+# Headless calls use the strict request/response peer. The other path is only
+# attach-exec's foreground process; the test itself owns any session fixture.
+root=${0%/*}
+n=0
+if [ -r "$root/launch-count" ]; then IFS= read -r n < "$root/launch-count"; fi
+n=$((n + 1))
+printf '%s\0' "$@" > "$root/launch-$n-argv"
+if [ "${PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT+x}" ]; then
+  printf 'set:%s' "$PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT" > "$root/launch-$n-snapshot"
+else
+  printf '<unset>' > "$root/launch-$n-snapshot"
+fi
+printf '%s\n' "$n" > "$root/launch-count"
+if [ "$1" = "--mode" ] && [ "$2" = "rpc" ]; then
+  exec "$DEMI_TEST_BIN" scripted-pi "$@"
+fi
+# The interactive writer must not inherit headless or ambient zmx identity.
+[ "${DEMI_HEADLESS+x}${ZMX_SESSION+x}" = "" ] || exit 90
+if [ -n "${DEMI_TEST_SWITCH_SESSION:-}" ]; then
+  [ -f "$DEMI_TEST_SWITCH_SESSION" ] || exit 91
+  printf '%s\n' "$DEMI_TEST_SWITCH_SESSION" > "$HOME/session-switched-$DEMI_AGENT_ID"
+fi
+: > "$HOME/attached-$DEMI_AGENT_ID"
+while [ ! -e "$HOME/finish-$DEMI_AGENT_ID" ]; do sleep 0.02; done
+exit "${DEMI_TEST_TUI_EXIT:-0}"
+"#;
 
 impl World {
     fn new() -> Self {
         let mut world = Self::socket_only();
-        fs::write(world.path("pi.py"), PI).unwrap();
+        fs::write(world.path("pi-wrapper.sh"), PI_WRAPPER).unwrap();
+        fs::set_permissions(
+            world.path("pi-wrapper.sh"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
         fs::write(world.path("zmx.py"), ZMX).unwrap();
-        fs::write(world.path("jj.toml"), "").unwrap();
         world.extra_env.extend([
-            ("ZMX_SESSION".into(), "owner-parent-must-not-leak".into()),
+            ("DEMI_TEST_BIN".into(), BIN.into()),
             (
                 "DEMI_PI_COMMAND".into(),
-                json!(["python3", world.path("pi.py"), BIN]).to_string(),
+                json!([world.path("pi-wrapper.sh")]).to_string(),
             ),
+            ("ZMX_SESSION".into(), "owner-parent-must-not-leak".into()),
             (
                 "DEMI_ZMX_COMMAND".into(),
                 json!(["python3", world.path("zmx.py")]).to_string(),
@@ -30,9 +69,11 @@ impl World {
         ]);
         world
     }
+
     fn start(&mut self) {
         self.start_with_mcp_snapshot(None);
     }
+
     fn start_with_mcp_snapshot(&mut self, snapshot: Option<&str>) {
         let env: Vec<_> = snapshot
             .map(|snapshot| ("PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT", snapshot))
@@ -40,30 +81,172 @@ impl World {
             .collect();
         self.start_daemon(&env);
     }
-    fn restart(&mut self) {
-        self.kill_daemon();
-        self.start();
-    }
+
     fn finish(&self, id: &str) {
-        fs::write(self.path(&format!("home/finish-{id}")), "").unwrap();
+        let path = self.path(&format!("home/finish-{id}"));
+        let _ = fs::remove_file(&path);
+        fs::write(path, "").unwrap();
     }
+
     fn launches(&self) -> Vec<Value> {
-        fs::read_to_string(self.path("home/launches"))
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
+        let count = fs::read_to_string(self.path("launch-count"))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        (1..=count)
+            .map(|n| {
+                let bytes = fs::read(self.path(&format!("launch-{n}-argv"))).unwrap();
+                let mut args: Vec<_> = bytes.split(|b| *b == 0).collect();
+                if args.last().is_some_and(|arg| arg.is_empty()) {
+                    args.pop();
+                }
+                let argv: Vec<String> = args
+                    .into_iter()
+                    .map(|part| String::from_utf8(part.to_vec()).unwrap())
+                    .collect();
+                let snapshot =
+                    fs::read_to_string(self.path(&format!("launch-{n}-snapshot"))).unwrap();
+                json!({"argv":argv,"mcpSnapshot":snapshot})
+            })
             .collect()
     }
+
+    fn wait_launches(&self, count: usize) -> Vec<Value> {
+        assert!(
+            wait(|| self.launches().len() >= count),
+            "Pi launch log never reached {count}: {:?}",
+            self.launches()
+        );
+        self.launches()
+    }
 }
+
+impl Client {
+    fn state(&mut self, id: &str) -> Value {
+        self.ok("attach.status", json!({"id":id}))
+    }
+
+    fn messages(&mut self, id: &str) -> String {
+        self.ok("transcript.get", json!({"id":id})).to_string()
+    }
+
+    fn begin(&mut self, id: &str, force: bool) -> Value {
+        self.ok("attach.begin", json!({"id":id,"force":force}))
+    }
+
+    fn completed(&mut self, id: &str) {
+        assert!(wait(|| self.state(id)["state"] == "completed"));
+        self.idle(id);
+    }
+}
+
+fn gated_text_exchange(input: &str, output: &str, gate: &Path, before_reply: bool) -> Value {
+    let mut exchange = common::pi_text_exchange(input, output);
+    let index = usize::from(!before_reply);
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(index, json!({"wait":gate}));
+    exchange
+}
+
+fn gated_reply_tail_exchange(input: &str, reply: &str, prefix: &str, gate: &Path) -> Value {
+    assert!(reply.starts_with(prefix));
+    let suffix = &reply[prefix.len()..];
+    assert!(!suffix.is_empty());
+
+    let mut exchange = common::pi_text_exchange(input, reply);
+    let emit = exchange["emit"].as_array_mut().unwrap();
+    let update = emit
+        .iter()
+        .position(|output| output["record"]["assistantMessageEvent"]["type"] == "text_delta")
+        .expect("assistant text update");
+    emit[update]["record"]["assistantMessageEvent"]["delta"] = json!(prefix);
+    emit.insert(update + 1, json!({"wait":gate}));
+    emit.insert(
+        update + 2,
+        json!({
+            "record":{
+                "type":"message_update",
+                "assistantMessageEvent":{"type":"text_delta","delta":suffix}
+            }
+        }),
+    );
+    exchange
+}
+
+fn follow_up_exchange(input: &str, output: &str) -> Value {
+    let mut exchange = common::pi_text_exchange(input, output);
+    exchange["expect"]["streamingBehavior"] = json!("followUp");
+    exchange
+}
+
+fn logged_rpc_inputs(w: &World, id: &str, launch: u32) -> Vec<Value> {
+    fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.{launch}.log")))
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.splitn(4, '\t').collect();
+            (fields.get(1) == Some(&"i"))
+                .then(|| serde_json::from_str(fields.get(3).copied().unwrap_or_default()).ok())
+                .flatten()
+        })
+        .collect()
+}
+
+fn add_empty_hydration(w: &World) {
+    w.expect_case(
+        "worker",
+        vec![json!({
+            "expect":{"type":"get_entries"},
+            "emit":[{"reply":{"success":true,"data":{"entries":[],"leafId":null}}}]
+        })],
+    );
+}
+
+fn message_entry(id: &str, parent: Option<&str>, role: &str, text: &str) -> Value {
+    json!({
+        "type":"message", "id":id, "parentId":parent,
+        "timestamp":"2026-01-01T00:00:00.000Z",
+        "message":{"role":role,"content":[{"type":"text","text":text}],"timestamp":1760000000000_u64}
+    })
+}
+
+fn write_session(w: &World, id: &str, entries: &[Value]) {
+    let path = w.path(&format!("home/data/demi/pi-sessions/{id}/{id}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut lines = vec![json!({"type":"session","version":3,"id":"fixture-session","timestamp":"2026-01-01T00:00:00.000Z"}).to_string()];
+    lines.extend(entries.iter().map(Value::to_string));
+    fs::write(path, lines.join("\n") + "\n").unwrap();
+}
+
+fn append_session(w: &World, id: &str, entries: &[Value]) {
+    let path = w.path(&format!("home/data/demi/pi-sessions/{id}/{id}.jsonl"));
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    for entry in entries {
+        writeln!(file, "{entry}").unwrap();
+    }
+}
+
+fn hydration_case(w: &World, since: &str, entries: Vec<Value>, leaf: &str) {
+    w.expect_case(
+        "worker",
+        vec![json!({
+            "expect":{"type":"get_entries","since":since},
+            "emit":[{"reply":{"success":true,"data":{"entries":entries,"leafId":leaf}}}]
+        })],
+    );
+}
+
 fn assistant_messages(snapshot: &Value) -> Vec<String> {
     let snapshot: demi_protocol::daemon::TranscriptResult =
         serde_json::from_value(snapshot.clone()).unwrap();
     snapshot
         .entries
         .into_iter()
-        .filter_map(|e| match e.update {
-            demi_protocol::acp::SessionUpdate::AgentMessageChunk(c) => match c.content {
-                demi_protocol::acp::ContentBlock::Text(t) => Some(t.text),
+        .filter_map(|entry| match entry.update {
+            demi_protocol::acp::SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
+                demi_protocol::acp::ContentBlock::Text(text) => Some(text.text),
                 _ => None,
             },
             _ => None,
@@ -71,45 +254,58 @@ fn assistant_messages(snapshot: &Value) -> Vec<String> {
         .collect()
 }
 
-impl Client {
-    fn state(&mut self, id: &str) -> Value {
-        self.ok("attach.status", json!({"id":id}))
-    }
-    fn messages(&mut self, id: &str) -> String {
-        self.ok("transcript.get", json!({"id":id})).to_string()
-    }
-    fn begin(&mut self, id: &str, force: bool) -> Value {
-        self.ok("attach.begin", json!({"id":id,"force":force}))
-    }
-    fn completed(&mut self, id: &str) {
-        assert!(wait(|| self.state(id)["state"] == "completed"));
-        self.idle(id);
-    }
+fn option<'a>(argv: &'a [Value], flag: &str) -> &'a str {
+    argv.windows(2)
+        .find(|pair| pair[0] == flag)
+        .and_then(|pair| pair[1].as_str())
+        .unwrap_or_else(|| panic!("missing {flag} in {argv:?}"))
 }
 
 #[test]
-fn capacity_is_retained_across_attach_and_dormant_attach_cannot_bypass_it() {
+fn capacity_is_retained_across_attach_and_a_dormant_attach_cannot_bypass_it() {
     let mut w = World::new();
     w.config("[limits]\nmax_running = 1\n");
     w.start();
     let mut c = w.client();
-    let parked = c.spawn_worker_env(&w.path("work"), "parked", json!({}));
+
+    w.expect_prompt("parked task", "parked result");
+    let parked = c.spawn(&w.path("work"), "parked task");
     c.idle(&parked);
     c.ok("agents.stop", json!({"id":parked,"mode":"park"}));
-    // Mid-turn, it holds the only slot (idle workers hold none).
-    let active = c.spawn_worker_env(
-        &w.path("work"),
-        &format!(
-            "fake:{}",
-            json!({"reply":"busy","chunks":1,"delay_ms":600_000})
-        ),
-        json!({}),
+
+    let active_task = "active dialog";
+    let native = "active-question";
+    w.expect_case(
+        "worker",
+        vec![
+            json!({
+                "expect":{"type":"prompt","message":active_task,"streamingBehavior":"steer"},
+                "emit":[
+                    {"reply":{"success":true,"data":{"disposition":"started"}}},
+                    {"record":{"type":"agent_start"}},
+                    {"record":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":active_task}]}}},
+                    {"record":{"type":"extension_ui_request","id":native,"method":"select","title":"Choose","options":["one","two"]}}
+                ]
+            }),
+            json!({"expect":{"type":"extension_ui_response","id":native,"cancelled":true}}),
+            json!({
+                "expect":{"type":"clear_queue"},
+                "emit":[{"reply":{"success":true,"data":{"steering":[],"followUp":[]}}}]
+            }),
+            json!({
+                "expect":{"type":"abort"},
+                "emit":[
+                    {"record":{"type":"message_start","message":{"role":"assistant"}}},
+                    {"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"interrupted"}],"stopReason":"error","errorMessage":"This operation was aborted"}}},
+                    {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+                    {"record":{"type":"agent_settled","aborted":true}},
+                    {"reply":{"success":true}}
+                ]
+            })
+        ],
     );
-    assert!(wait(|| {
-        let row = c.row(&active);
-        row["lifecycle"]["state"] == "running"
-            && !matches!(row["status"].as_str(), Some("idle" | "starting"))
-    }));
+    let active = c.spawn(&w.path("work"), active_task);
+    assert!(wait(|| c.row(&active)["status"] == "waiting_input"));
     let error = c.request("attach.begin", json!({"id":parked})).unwrap_err();
     assert!(
         error["message"]
@@ -118,478 +314,96 @@ fn capacity_is_retained_across_attach_and_dormant_attach_cannot_bypass_it() {
             .contains("capacity limit")
     );
     assert_eq!(c.row(&parked)["lifecycle"]["state"], "parked");
-    let busy = format!(
-        "fake:{}",
-        json!({"reply":"busy","chunks":1,"delay_ms":600_000})
-    );
-    let queued = c.spawn_worker_env(&w.path("work"), &busy, json!({}));
+
+    w.expect_prompt("queued task", "queued result");
+    let queued = c.spawn(&w.path("work"), "queued task");
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
-    c.begin(&active, true); // transfers the existing slot, never a new one
+    add_empty_hydration(&w);
+    let lease = c.begin(&active, true);
     assert_eq!(c.row(&active)["lifecycle"]["state"], "attached");
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
     w.finish(&active);
     c.completed(&active);
-    // Back headless and idle, the worker holds no slot: the queue drains.
     assert!(wait(|| {
         let row = c.row(&queued);
-        row["lifecycle"]["state"] == "running"
-            && !matches!(row["status"].as_str(), Some("idle" | "starting"))
+        row["lifecycle"]["state"] == "running" && row["status"] == "idle"
     }));
+    assert!(lease["leaseId"].is_string());
     c.ok("agents.stop", json!({"id":active,"mode":"park"}));
-    let cancelled = c.spawn_worker_env(&w.path("work"), "not yet launched", json!({}));
-    c.ok("agents.stop", json!({"id":cancelled,"mode":"park"}));
     c.ok("agents.stop", json!({"id":queued,"mode":"park"}));
-    let error = c
-        .request("attach.begin", json!({"id":cancelled}))
-        .unwrap_err();
-    assert!(
-        error["message"].as_str().unwrap().contains("resume"),
-        "a never-launched dispatch must prepare its workspace/task before attach: {error}"
-    );
-    c.ok("agents.resume", json!({"id":cancelled}));
-    c.idle(&cancelled);
-    assert!(wait(|| c
-        .messages(&cancelled)
-        .contains("ok: not yet launched")));
 }
 
 #[test]
-fn mcp_modes_and_tool_modifiers_survive_launch_relaunch_and_attach() {
+fn immediate_attach_waits_for_prompt_receipt_before_closing_rpc_stdin() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let cases = [
-        (
-            "names",
-            json!({"kind":"names","names":["linear","github"]}),
-            Some("linear,github"),
-            "",
-            "stale-parent-snapshot",
-        ),
-        (
-            "none",
-            json!({"kind":"none"}),
-            Some(""),
-            "",
-            "stale-parent-snapshot",
-        ),
-        (
-            "inherit",
-            json!({"kind":"inherit"}),
-            None,
-            r#"{"version":1,"servers":[]}"#,
-            r#"{"version":1,"servers":[]}"#,
-        ),
-    ];
-
-    for (index, (name, selection, expected_flag, expected_snapshot, supplied_snapshot)) in
-        cases.into_iter().enumerate()
-    {
-        let id = c.id(
-            "agents.spawn",
-            json!({
-                "task":"seed", "role":"worker", "cwd":w.path("work"), "name":name,
-                "mcp":selection, "tools":"+codemode,-write",
-                "env":{"PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT":supplied_snapshot}
-            }),
-        );
-        c.idle(&id);
-        let first = index * 4;
-        assert!(wait(|| w.launches().len() > first), "initial {name} launch");
-        c.ok("agents.stop", json!({"id":id,"mode":"park"}));
-        c.ok("agents.resume", json!({"id":id}));
-        c.idle(&id);
-        assert!(
-            wait(|| w.launches().len() > first + 1),
-            "resumed {name} launch"
-        );
-
-        c.begin(&id, false);
-        assert!(
-            wait(|| w.launches().len() > first + 2),
-            "attached {name} launch"
-        );
-        w.finish(&id);
-        c.completed(&id);
-        assert!(
-            wait(|| w.launches().len() > first + 3),
-            "post-attach {name} launch"
-        );
-
-        for (n, launch) in w.launches()[first..first + 4].iter().enumerate() {
-            let argv = launch["argv"].as_array().unwrap();
-            // Tool modifiers pass through as given, attached or not; only the
-            // attached launch (the third) is interactive, without Demi's prompt.
-            assert!(
-                argv.windows(2)
-                    .any(|pair| pair == ["--tools", "+codemode,-write"])
-            );
-            let attached = n == 2;
-            assert_eq!(argv.iter().any(|arg| arg == "rpc"), !attached, "{argv:?}");
-            assert!(!attached || !argv.iter().any(|arg| arg == "--append-system-prompt"));
-            match expected_flag {
-                Some(value) => assert!(
-                    argv.windows(2).any(|pair| pair == ["--mcp", value]),
-                    "{name}: expected --mcp {value:?} in {argv:?}"
-                ),
-                None => assert!(!argv.iter().any(|arg| arg == "--mcp"), "{name}: {argv:?}"),
-            }
-            assert_eq!(
-                launch["mcpSnapshot"].as_str(),
-                Some(expected_snapshot),
-                "{name}: snapshot must be fixed at dispatch and masked for explicit selections"
-            );
-        }
-    }
-}
-
-#[test]
-fn configured_model_and_thinking_survive_park_resume_and_attach() {
-    let mut w = World::new();
-    w.start();
-    let mut c = w.client();
-    let id = c.id(
-        "agents.spawn",
-        json!({
-            "task":"seed", "role":"worker", "cwd":w.path("work"),
-            "model":"fake/fake-1", "thinking":"low"
-        }),
+    let gate = w.pi_gate("preflight");
+    let task = "preflight task";
+    // Attach starts at Pi's preflight boundary, before the prompt receipt has resolved.
+    w.expect_case(
+        "worker",
+        vec![gated_text_exchange(
+            task,
+            "accepted answer",
+            gate.path(),
+            true,
+        )],
     );
-    c.idle(&id);
-    assert!(wait(|| !w.launches().is_empty()), "initial launch");
-    let option = |launch: &Value, flag: &str| -> String {
-        let argv = launch["argv"].as_array().unwrap();
-        argv.windows(2)
-            .find(|pair| pair[0] == flag)
-            .and_then(|pair| pair[1].as_str())
-            .unwrap_or_else(|| panic!("missing {flag} in {argv:?}"))
-            .to_owned()
-    };
-    assert_eq!(option(&w.launches()[0], "--model"), "fake/fake-1");
-    assert_eq!(option(&w.launches()[0], "--thinking"), "low");
-
-    let configured = c.ok(
-        "agents.configure",
-        json!({"id": id, "model": "fake/fake-2", "thinking": "high"}),
-    );
-    assert_eq!(configured, json!({"model":"fake/fake-2","thinking":"high"}));
-    assert_eq!(c.row(&id)["model"], "fake/fake-2", "row follows configure");
-    assert_eq!(
-        c.row(&id)["thinking"],
-        "high",
-        "row carries the thinking level"
-    );
-    let listed = c.ok("agents.list", json!({}));
-    let listed = listed
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["id"] == id.as_str())
-        .unwrap()
-        .clone();
-    assert_eq!(
-        listed["model"], "fake/fake-2",
-        "agents.list follows configure"
-    );
-
-    c.ok("agents.stop", json!({"id":id,"mode":"park"}));
-    c.ok("agents.resume", json!({"id":id}));
-    c.idle(&id);
-    assert!(wait(|| w.launches().len() > 1), "resumed launch");
-    assert_eq!(option(&w.launches()[1], "--model"), "fake/fake-2");
-    assert_eq!(option(&w.launches()[1], "--thinking"), "high");
-
-    c.begin(&id, false);
-    assert!(wait(|| w.launches().len() > 2), "attached launch");
-    assert_eq!(option(&w.launches()[2], "--model"), "fake/fake-2");
-    assert_eq!(option(&w.launches()[2], "--thinking"), "high");
-    w.finish(&id);
-    c.completed(&id);
-}
-
-#[test]
-fn default_inherit_masks_a_stale_daemon_startup_snapshot_on_every_launch() {
-    let mut w = World::new();
-    w.start_with_mcp_snapshot(Some("stale-daemon-startup-snapshot"));
-    let mut c = w.client();
-    let id = c.spawn_named(&w.path("work"), "seed", "inherit");
-    c.idle(&id);
-    assert!(wait(|| !w.launches().is_empty()), "initial launch");
-    c.ok("agents.stop", json!({"id":id,"mode":"park"}));
-    c.ok("agents.resume", json!({"id":id}));
-    c.idle(&id);
-    assert!(wait(|| w.launches().len() > 1), "resumed launch");
-
-    c.begin(&id, false);
-    assert!(wait(|| w.launches().len() > 2), "attached launch");
-    w.finish(&id);
-    c.completed(&id);
-    assert!(wait(|| w.launches().len() > 3), "post-attach launch");
-
-    for launch in w.launches() {
-        let argv = launch["argv"].as_array().unwrap();
-        assert!(!argv.iter().any(|arg| arg == "--mcp"), "{argv:?}");
-        assert_eq!(
-            launch["mcpSnapshot"].as_str(),
-            Some(""),
-            "an absent dispatch snapshot must mask demid's startup environment on every launch",
-        );
-    }
-}
-
-#[test]
-fn handoff_detach_exit_hydrate_and_no_task_replay() {
-    let mut w = World::new();
-    w.start();
-    let mut c = w.client();
-    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({}));
-    c.idle(&id);
-    let result = c.begin(&id, false);
-    assert_eq!(result["unsetEnv"], json!(["ZMX_SESSION"]));
-    assert_eq!(result["env"]["ZMX_DIR"], json!(w.path("rt/zmx")));
-    assert_eq!(c.begin(&id, false)["leaseId"], result["leaseId"]);
-    for method in [
-        "agents.send",
-        "agents.resume",
-        "agents.interrupt",
-        "agents.stop",
-    ] {
-        assert!(c.request(method,json!({"id":id,"text":"competing","mode":if method=="agents.stop" {"park"} else {"auto"}})).is_err(),"{method}");
-    }
-    // Run the exact host argv with its env/unsetEnv and inherited terminal.
-    let args = result["argv"].as_array().unwrap();
-    let mut host = w.cmd(args[0].as_str().unwrap());
-    host.args(args[1..].iter().map(|s| s.as_str().unwrap()))
-        .env("HOME", w.path("home"));
-    for (k, v) in result["env"].as_object().unwrap() {
-        host.env(k, v.as_str().unwrap());
-    }
-    for k in result["unsetEnv"].as_array().unwrap() {
-        host.env_remove(k.as_str().unwrap());
-    }
-    assert!(host.status().unwrap().success());
-    assert_eq!(
-        c.ok("attach.end", json!({"id":id,"leaseId":result["leaseId"]}))["state"],
-        "attached"
-    );
-    assert!(
-        c.request("attach.end", json!({"id":id,"leaseId":"stale"}))
-            .is_err()
-    );
-    w.finish(&id);
-    c.completed(&id);
-    assert!(wait(|| {
-        let t = c.messages(&id);
-        t.contains("ok: seed") && t.contains("attached reply")
-    }));
-    c.ok("agents.send", json!({"id":id,"text":"after"}));
-    c.idle(&id);
-    assert!(wait(|| c.messages(&id).contains("ok: after")));
-    for l in w.launches() {
-        let argv = l["argv"].as_array().unwrap();
-        let extension = argv.iter().position(|a| a == "--extension").unwrap();
-        let path = argv[extension + 1].as_str().unwrap();
-        assert!(
-            Path::new(path).is_file(),
-            "missing installed extension: {path}"
-        );
-        assert!(argv.iter().any(|a| a == "--session-dir"));
-    }
-    let log =
-        fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.2.log"))).unwrap();
-    assert!(!log.contains("\"message\":\"seed\""));
-    assert!(!log.contains("Demi: your previous turn"));
-}
-
-#[test]
-fn restart_while_attached_and_exit_while_daemon_down() {
-    let mut w = World::new();
-    w.start();
-    let mut c = w.client();
-    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({}));
-    c.idle(&id);
-    let a = c.begin(&id, false);
-    w.restart();
-    let mut c = w.client();
-    assert_eq!(c.begin(&id, false)["leaseId"], a["leaseId"]);
-    assert!(c.request("agents.resume", json!({"id":id})).is_err());
-    assert_eq!(c.row(&id)["lifecycle"]["state"], "attached");
-    w.kill_daemon();
-    w.finish(&id);
-    assert!(wait(|| w.path("rt/zmx").read_dir().unwrap().all(|e| e
-        .unwrap()
-        .path()
-        .extension()
-        .is_none_or(|x| x != "json"))));
-    w.start();
-    let mut c = w.client();
-    c.completed(&id);
-    assert!(
-        wait(|| c.messages(&id).contains("attached reply")),
+    add_empty_hydration(&w);
+    let id = c.spawn(&w.path("work"), task);
+    let preflight = gate.wait_for_peer();
+    let mut pending = w.client();
+    writeln!(
+        pending.w,
         "{}",
-        w.daemon_logs()
-    );
-    assert_eq!(w.launches().len(), 3, "one RPC, one TUI, one idle RPC");
-}
-
-#[test]
-fn waits_without_blocking_daemon_and_force_cancels_a_dialog() {
-    let mut w = World::new();
-    w.start();
-    let mut c = w.client();
-    let task = format!(
-        "fake:{}",
-        json!({"reply":"slow response","chunks":3,"delay_ms":250})
-    );
-    let id = c.spawn_worker_env(&w.path("work"), &task, json!({}));
-    assert!(wait(|| c.row(&id)["status"] == "thinking"));
-    let mut other = w.client();
-    let copy = id.clone();
-    let started = Instant::now();
-    let join = std::thread::spawn(move || other.begin(&copy, false));
+        json!({"jsonrpc":"2.0","id":91,"method":"attach.begin","params":{"id":id}})
+    )
+    .unwrap();
     assert!(wait(|| c.state(&id)["state"] == "releasing"));
     assert_eq!(c.ok("daemon.status", json!({}))["agents"], 1);
     assert!(
         c.request("agents.send", json!({"id":id,"text":"no race"}))
             .is_err()
     );
-    join.join().unwrap();
-    assert!(started.elapsed() > Duration::from_millis(250));
-    w.finish(&id);
-    c.completed(&id);
-    let task = format!(
-        "fake:{}",
-        json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Pick","options":["a","b"]}}],"reply":"done"})
-    );
-    let id2 = c.spawn_worker_env(&w.path("work"), &task, json!({}));
-    assert!(wait(|| c.row(&id2)["status"] == "waiting_input"));
-    let start = Instant::now();
-    c.begin(&id2, true);
-    assert!(start.elapsed() < Duration::from_secs(5));
-    assert_eq!(c.ok("requests.list", json!({"agentId":id2})), json!([]));
-    w.finish(&id2);
-    c.completed(&id2);
-}
 
-#[test]
-fn creation_failure_is_recoverable_and_probe_failure_is_fail_closed() {
-    let mut w = World::new();
-    w.start();
-    let mut c = w.client();
-    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({}));
-    c.idle(&id);
-    fs::write(w.path("home/zmx-fail"), "").unwrap();
-    assert!(c.request("attach.begin", json!({"id":id})).is_err());
-    let failed = c.state(&id);
-    assert_eq!(failed["state"], "failed");
-    assert_eq!(c.row(&id)["lifecycle"]["state"], "parked");
-    fs::remove_file(w.path("home/zmx-fail")).unwrap();
-    let a = c.begin(&id, false);
-    assert_ne!(a["leaseId"], failed["leaseId"]);
-    fs::write(w.path("home/zmx-list-fail"), "").unwrap();
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(c.request("agents.resume", json!({"id":id})).is_err());
-    assert_eq!(c.state(&id)["state"], "attached");
-    fs::remove_file(w.path("home/zmx-list-fail")).unwrap();
-    w.finish(&id);
-    c.completed(&id);
-}
-
-/// Switching sessions while attached is unsupported: Demi continues the
-/// session it launched, and work in the other session is not shown.
-#[test]
-fn a_session_switch_while_attached_is_not_followed() {
-    let mut w = World::new();
-    w.start();
-    let mut c = w.client();
-    let other = w.path("elsewhere/other.jsonl");
-    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({"DEMI_TEST_SWITCH":other}));
-    c.idle(&id);
-    c.begin(&id, false);
-    w.finish(&id);
-    c.completed(&id);
-    assert!(other.is_file());
-    let launches = w.launches();
-    assert_eq!(launches.len(), 3);
-    for l in &launches {
-        let argv = l["argv"].as_array().unwrap();
-        let at = argv.iter().position(|v| v == "--session").unwrap();
-        assert!(
-            argv[at + 1]
-                .as_str()
-                .unwrap()
-                .ends_with(&format!("{id}.jsonl"))
-        );
-    }
-    assert!(c.state(&id)["notice"].is_null(), "{}", c.state(&id));
-    let t = c.messages(&id);
-    assert!(
-        t.contains("ok: seed") && !t.contains("attached reply"),
-        "{t}"
-    );
-    c.ok("agents.send", json!({"id":id,"text":"after"}));
-    c.idle(&id);
-    assert!(wait(|| c.messages(&id).contains("ok: after")));
-}
-
-#[test]
-fn immediate_attach_waits_for_a_prompt_not_yet_consumed_by_pi() {
-    let mut w = World::new();
-    w.start();
-    let mut c = w.client();
-    let id = c.spawn_worker_env(
-        &w.path("work"),
-        "must finish before EOF",
-        json!({"DEMI_TEST_INPUT_DELAY":"0.3"}),
-    );
-    assert!(wait(|| c.row(&id)["lifecycle"]["state"] == "running"));
-    c.begin(&id, false);
-    assert!(c.messages(&id).contains("ok: must finish before EOF"));
-    w.finish(&id);
-    c.completed(&id);
-}
-
-#[test]
-fn async_prompt_preflight_must_finish_before_attach_releases_stdin() {
-    let mut w = World::new();
-    w.start();
-    let mut c = w.client();
-    let id = c.spawn_worker_env(
-        &w.path("work"),
-        "async preflight work",
-        json!({"DEMI_TEST_PREFLIGHT":"2"}),
-    );
-    assert!(wait(|| w.path(&format!("home/preflight-{id}")).exists()));
-    let start = Instant::now();
-    c.begin(&id, false);
-    let transcript = c.messages(&id);
-    assert!(
-        transcript.contains("ok: async preflight work"),
-        "{transcript}"
-    );
-    assert!(start.elapsed() > Duration::from_secs(1));
-    w.finish(&id);
-    c.completed(&id);
+    let inputs = logged_rpc_inputs(&w, &id, 1);
+    let prompt = inputs
+        .iter()
+        .position(|input| input["type"] == "prompt")
+        .expect("initial task reached Pi");
+    assert_eq!(inputs[prompt]["message"], task);
     assert_eq!(
-        c.messages(&id).matches("ok: async preflight work").count(),
-        1
-    );
-    assert_eq!(w.launches().len(), 3);
-    let log =
-        fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.1.log"))).unwrap();
-    let prompt = log.find("\"type\":\"prompt\"").expect("prompt input");
-    let receipt = log.find("\"command\":\"prompt\"").expect("prompt receipt");
-    assert_eq!(
-        log[prompt..receipt]
-            .matches("\"type\":\"get_state\"")
+        inputs
+            .iter()
+            .filter(|input| input["type"] == "prompt")
             .count(),
-        0,
-        "no idle sample is polled while the prompt awaits its receipt: {log}"
+        1,
+        "dispatch is consumed once"
     );
-    // One launch-time state probe (model/thinking for the row) may precede it.
-    assert!(log.matches("\"type\":\"get_state\"").count() <= 4, "{log}");
+    assert!(
+        inputs[prompt + 1..]
+            .iter()
+            .all(|input| input["type"] != "get_state"),
+        "no idle-state probe while the prompt receipt/preflight is pending: {inputs:?}"
+    );
+
+    preflight.release();
+    assert!(wait(|| c.state(&id)["state"] == "attached"));
+    w.assert_script_exit(&id, 1);
+    let lease = c.begin(&id, false);
+    assert_eq!(lease["leaseId"], c.state(&id)["leaseId"]);
+    assert!(
+        assistant_messages(&c.ok("transcript.get", json!({"id":id})))
+            .contains(&"accepted answer".to_owned())
+    );
+    w.finish(&id);
+    c.completed(&id);
     assert_eq!(
-        log.matches("\"message\":\"async preflight work\"").count(),
+        logged_rpc_inputs(&w, &id, 1)
+            .iter()
+            .filter(|input| input["type"] == "prompt")
+            .count(),
         1
     );
 }
@@ -599,44 +413,83 @@ fn restart_midstream_after_completed_attach_keeps_hydration_and_partial_reply() 
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({}));
+    w.expect_prompt("seed", "ready");
+    let id = c.spawn(&w.path("work"), "seed");
     c.idle(&id);
-    c.begin(&id, false);
+    write_session(
+        &w,
+        &id,
+        &[
+            message_entry("seed-user", None, "user", "seed"),
+            message_entry("seed-answer", Some("seed-user"), "assistant", "ready"),
+        ],
+    );
+    let attached = [message_entry(
+        "attached-answer",
+        Some("seed-answer"),
+        "assistant",
+        "attached reply",
+    )];
+    hydration_case(&w, "seed-answer", attached.to_vec(), "attached-answer");
+    let _lease = c.begin(&id, false);
     assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
+    append_session(&w, &id, &attached);
     w.finish(&id);
     c.completed(&id);
+    assert_eq!(
+        assistant_messages(&c.transcript(&id)),
+        ["ready", "attached reply"]
+    );
+    let pid = pi_pid(&w, &id, 2);
+
     let reply = format!("BEGIN-PREFIX{}END-SUFFIX", "-middle-".repeat(50));
-    let task = format!("fake:{}", json!({"reply":reply,"chunks":30,"delay_ms":100}));
-    c.ok("agents.send", json!({"id":id,"text":task}));
+    let prefix = "BEGIN-PREFIX-middle--middle";
+    let gate = w.pi_gate("reply-tail");
+    w.expect_case(
+        "worker",
+        vec![gated_reply_tail_exchange(
+            "stream whole reply",
+            &reply,
+            prefix,
+            gate.path(),
+        )],
+    );
+    c.ok("agents.send", json!({"id":id,"text":"stream whole reply"}));
     assert!(wait(|| {
         assistant_messages(&c.ok("transcript.get", json!({"id":id})))
-            .iter()
-            .any(|t| t.starts_with("BEGIN-PREFIX"))
+            .concat()
+            .ends_with(prefix)
     }));
+    let partial = assistant_messages(&c.ok("transcript.get", json!({"id":id}))).concat();
+    assert!(!partial.contains("END-SUFFIX"), "{partial}");
+
     w.restart();
+    wait_for_child_exit(pid);
     let mut c = w.client();
     assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
-    let finished = c.ok("transcript.get", json!({"id":id}));
-    let messages = assistant_messages(&finished);
-    assert_eq!(&messages[..2], ["ok: seed", "attached reply"]);
-    assert_eq!(messages.len(), 3, "{messages:?}");
-    assert!(messages[2].starts_with("BEGIN-PREFIX"));
-    assert!(!messages[2].ends_with("END-SUFFIX"));
-    assert_eq!(w.launches().len(), 3, "restart must not launch another RPC");
-    let log =
-        fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.2.log"))).unwrap();
+    let finished = c.transcript(&id);
     assert_eq!(
-        log.matches("\"type\":\"get_entries\"").count(),
-        1,
-        "reuse the logged hydration boundary"
+        assistant_messages(&finished),
+        ["ready", "attached reply", prefix]
     );
+
+    let inputs = logged_rpc_inputs(&w, &id, 2);
     assert_eq!(
-        log.matches("\"type\":\"prompt\"").count(),
-        1,
-        "never replay the task"
+        inputs
+            .iter()
+            .filter(|input| input["type"] == "get_entries")
+            .count(),
+        1
     );
-    assert!(!log.contains("Demi: your previous turn"));
-    // A second restart reconstructs exactly the same snapshot and merged chunks.
+    let prompts: Vec<_> = inputs
+        .iter()
+        .filter(|input| input["type"] == "prompt")
+        .collect();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0]["message"], "stream whole reply");
+    assert!(!w.agent_dir(&id).join("launch.3.json").exists());
+    assert_eq!(w.launches().len(), 3, "restart must not launch another Pi");
+
     w.restart();
     let mut c = w.client();
     assert_eq!(
@@ -646,24 +499,493 @@ fn restart_midstream_after_completed_attach_keeps_hydration_and_partial_reply() 
 }
 
 #[test]
-fn late_failed_zmx_create_cannot_race_an_rpc_writer() {
+fn mcp_modes_and_tool_modifiers_survive_launch_resume_attach_and_return() {
+    let mut w = World::new();
+    w.start_with_mcp_snapshot(Some("stale-daemon-startup-snapshot"));
+    let mut c = w.client();
+    add_empty_hydration(&w);
+
+    let inherited_snapshot = r#"{"version":1,"servers":[{"name":"linear"}]}"#;
+    let cases = [
+        (
+            "named",
+            json!({"kind":"names","names":["linear","github"]}),
+            json!({"PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT":"dispatch-snapshot"}),
+            Some("linear,github"),
+            "set:".to_owned(),
+        ),
+        (
+            "none",
+            json!({"kind":"none"}),
+            json!({"PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT":"dispatch-snapshot"}),
+            Some(""),
+            "set:".to_owned(),
+        ),
+        (
+            "inherit-snapshot",
+            json!({"kind":"inherit"}),
+            json!({"PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT":inherited_snapshot}),
+            None,
+            format!("set:{inherited_snapshot}"),
+        ),
+        (
+            "inherit-empty",
+            json!({"kind":"inherit"}),
+            json!({}),
+            None,
+            "set:".to_owned(),
+        ),
+    ];
+
+    for (index, (name, selection, env, expected_mcp, expected_snapshot)) in
+        cases.into_iter().enumerate()
+    {
+        let task = format!("task {name}");
+        w.expect_prompt(&task, &format!("result {name}"));
+        let id = c.id(
+            "agents.spawn",
+            json!({
+                "task":task,"role":"worker","cwd":w.path("work"),"name":name,
+                "mcp":selection,"tools":"+codemode,-write","env":env
+            }),
+        );
+        c.idle(&id);
+        assert!(wait(|| c.messages(&id).contains(&format!("result {name}"))));
+        let initial = index * 4;
+        assert_eq!(
+            w.wait_launches(initial + 1).len(),
+            initial + 1,
+            "initial {name}"
+        );
+
+        c.ok("agents.stop", json!({"id":id,"mode":"park"}));
+        c.ok("agents.resume", json!({"id":id}));
+        c.idle(&id);
+        assert_eq!(
+            w.wait_launches(initial + 2).len(),
+            initial + 2,
+            "resume {name}"
+        );
+
+        let _lease = c.begin(&id, false);
+        assert_eq!(
+            w.wait_launches(initial + 3).len(),
+            initial + 3,
+            "attach {name}"
+        );
+        w.finish(&id);
+        c.completed(&id);
+        assert_eq!(
+            w.wait_launches(initial + 4).len(),
+            initial + 4,
+            "return {name}"
+        );
+
+        for (n, launch) in w.wait_launches(initial + 4)[initial..initial + 4]
+            .iter()
+            .enumerate()
+        {
+            let argv = launch["argv"].as_array().unwrap();
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--tools", "+codemode,-write"])
+            );
+            let attached = n == 2;
+            assert_eq!(
+                argv.windows(2).any(|pair| pair == ["--mode", "rpc"]),
+                !attached,
+                "{argv:?}"
+            );
+            assert!(!argv.iter().any(|arg| arg == "--append-system-prompt"));
+            match expected_mcp {
+                Some(value) => assert!(
+                    argv.windows(2).any(|pair| pair == ["--mcp", value]),
+                    "{name}: expected --mcp {value:?} in {argv:?}"
+                ),
+                None => assert!(!argv.iter().any(|arg| arg == "--mcp"), "{name}: {argv:?}"),
+            }
+            assert_eq!(launch["mcpSnapshot"], json!(expected_snapshot), "{name}");
+        }
+    }
+}
+
+#[test]
+fn launch_model_and_thinking_survive_park_resume_and_attach() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let id = c.spawn_worker_env(&w.path("work"), "seed", json!({}));
+    w.expect_prompt("model seed", "ready");
+    add_empty_hydration(&w);
+    let id = c.id(
+        "agents.spawn",
+        json!({"task":"model seed","role":"worker","cwd":w.path("work"),"model":"fake/fake-2","thinking":"high"}),
+    );
     c.idle(&id);
-    fs::write(w.path("home/zmx-late"), "").unwrap();
-    assert!(c.request("attach.begin", json!({"id":id})).is_err());
-    assert_eq!(c.state(&id)["state"], "failed");
+    assert!(wait(|| c.messages(&id).contains("ready")));
+    let launched = w.wait_launches(1);
+    assert_eq!(
+        option(launched[0]["argv"].as_array().unwrap(), "--model"),
+        "fake/fake-2"
+    );
+    assert_eq!(
+        option(launched[0]["argv"].as_array().unwrap(), "--thinking"),
+        "high"
+    );
+
+    c.ok("agents.stop", json!({"id":id,"mode":"park"}));
+    c.ok("agents.resume", json!({"id":id}));
+    c.idle(&id);
+    let _lease = c.begin(&id, false);
+    let launched = w.wait_launches(3);
+    assert_eq!(
+        option(launched[2]["argv"].as_array().unwrap(), "--model"),
+        "fake/fake-2"
+    );
+    assert_eq!(
+        option(launched[2]["argv"].as_array().unwrap(), "--thinking"),
+        "high"
+    );
+    w.finish(&id);
+    c.completed(&id);
+    let launched = w.wait_launches(4);
+    assert_eq!(
+        option(launched[3]["argv"].as_array().unwrap(), "--model"),
+        "fake/fake-2"
+    );
+    assert_eq!(
+        option(launched[3]["argv"].as_array().unwrap(), "--thinking"),
+        "high"
+    );
+}
+
+#[test]
+fn attach_is_a_fenced_single_writer_handoff_and_hydrates_without_replaying_the_task() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    w.expect_prompt("seed task", "headless answer");
+    let entries = vec![
+        message_entry("seed-user", None, "user", "seed task"),
+        message_entry(
+            "seed-assistant",
+            Some("seed-user"),
+            "assistant",
+            "headless answer",
+        ),
+    ];
+    let attached = vec![
+        message_entry(
+            "attached-user",
+            Some("seed-assistant"),
+            "user",
+            "attached user",
+        ),
+        message_entry(
+            "attached-assistant",
+            Some("attached-user"),
+            "assistant",
+            "attached reply",
+        ),
+    ];
+    let id = c.spawn(&w.path("work"), "seed task");
+    c.idle(&id);
+    write_session(&w, &id, &entries);
+    hydration_case(&w, "seed-assistant", attached.clone(), "attached-assistant");
+
+    let pid = pi_pid(&w, &id, 1);
+    let lease = c.begin(&id, false);
+    wait_for_child_exit(pid);
+    assert_eq!(
+        fs::read_to_string(w.agent_dir(&id).join("writer.headless-1.proof")).unwrap(),
+        "headless-1 reaped\n"
+    );
+    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(w.agent_dir(&id).join("shim.lock"))
+        .unwrap();
+    assert!(
+        matches!(
+            nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusiveNonblock),
+            Err((_, nix::errno::Errno::EWOULDBLOCK))
+        ),
+        "interactive session must hold the writer lock"
+    );
+    assert_eq!(lease["unsetEnv"], json!(["ZMX_SESSION"]));
+    assert_eq!(lease["env"]["ZMX_DIR"], json!(w.path("rt/zmx")));
+    assert_eq!(c.begin(&id, false)["leaseId"], lease["leaseId"]);
+    for method in [
+        "agents.send",
+        "agents.resume",
+        "agents.interrupt",
+        "agents.stop",
+    ] {
+        let params = match method {
+            "agents.stop" => json!({"id":id,"mode":"park"}),
+            "agents.send" => json!({"id":id,"text":"competing"}),
+            _ => json!({"id":id}),
+        };
+        assert!(c.request(method, params).is_err(), "{method}");
+    }
+
+    // The returned argv is the configured zmx client. It detaches like Ctrl-\\;
+    // attach-exec itself keeps the writer lease until the test returns Pi.
+    let args = lease["argv"].as_array().unwrap();
+    let mut host = w.cmd(args[0].as_str().unwrap());
+    host.args(args[1..].iter().map(|arg| arg.as_str().unwrap()))
+        .env("HOME", w.path("home"));
+    for (key, value) in lease["env"].as_object().unwrap() {
+        host.env(key, value.as_str().unwrap());
+    }
+    for key in lease["unsetEnv"].as_array().unwrap() {
+        host.env_remove(key.as_str().unwrap());
+    }
+    assert!(host.status().unwrap().success());
+    append_session(&w, &id, &attached);
+    assert_eq!(
+        c.ok("attach.end", json!({"id":id,"leaseId":lease["leaseId"]}))["state"],
+        "attached"
+    );
+    assert!(
+        c.request("attach.end", json!({"id":id,"leaseId":"stale"}))
+            .is_err()
+    );
+
+    w.finish(&id);
+    c.completed(&id);
+    let generation = format!("attach-{}", lease["leaseId"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(w.agent_dir(&id).join(format!("writer.{generation}.proof"))).unwrap(),
+        format!("{generation} reaped\n")
+    );
+    assert!(wait(|| {
+        let text = c.messages(&id);
+        text.contains("headless answer") && text.contains("attached reply")
+    }));
+    w.expect_prompt("after attach", "post-attach answer");
+    c.ok("agents.send", json!({"id":id,"text":"after attach"}));
+    c.idle(&id);
+    assert!(c.messages(&id).contains("post-attach answer"));
+
+    let launch =
+        fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.2.log"))).unwrap();
+    assert_eq!(
+        launch.matches("\"type\":\"prompt\"").count(),
+        1,
+        "only the new send, never the original task replayed"
+    );
+    assert!(launch.contains("after attach"));
+    for launch in w.wait_launches(3) {
+        let argv = launch["argv"].as_array().unwrap();
+        let extension = argv.iter().position(|arg| arg == "--extension").unwrap();
+        assert!(Path::new(argv[extension + 1].as_str().unwrap()).is_file());
+        assert!(argv.iter().any(|arg| arg == "--session-dir"));
+    }
+}
+
+#[test]
+fn attached_lease_survives_daemon_restart_and_exit_while_daemon_is_down() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    w.expect_prompt("restart seed", "seed answer");
+    let base = vec![
+        message_entry("restart-user", None, "user", "restart seed"),
+        message_entry(
+            "restart-assistant",
+            Some("restart-user"),
+            "assistant",
+            "seed answer",
+        ),
+    ];
+    let appended = vec![
+        message_entry(
+            "restart-attached-user",
+            Some("restart-assistant"),
+            "user",
+            "attached user",
+        ),
+        message_entry(
+            "restart-attached-answer",
+            Some("restart-attached-user"),
+            "assistant",
+            "attached reply",
+        ),
+    ];
+    let id = c.spawn(&w.path("work"), "restart seed");
+    c.idle(&id);
+    write_session(&w, &id, &base);
+    hydration_case(
+        &w,
+        "restart-assistant",
+        appended.clone(),
+        "restart-attached-answer",
+    );
+    let lease = c.begin(&id, false);
+    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
+
     w.restart();
     let mut c = w.client();
-    c.ok("agents.send", json!({"id":id,"text":"RPC owns the fence"}));
-    assert!(wait(|| c.messages(&id).contains("ok: RPC owns the fence")));
-    fs::write(w.path("home/start-late"), "").unwrap();
-    assert!(wait(|| w.path("home/late-finished").exists()));
-    assert!(!w.path(&format!("home/attached-{id}")).exists());
-    assert_eq!(w.launches().len(), 2, "late zmx wrapper must not start Pi");
-    assert_eq!(c.row(&id)["lifecycle"]["state"], "running");
+    assert_eq!(c.begin(&id, false)["leaseId"], lease["leaseId"]);
+    assert!(c.request("agents.resume", json!({"id":id})).is_err());
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "attached");
+
+    append_session(&w, &id, &appended);
+    w.kill_daemon();
+    w.finish(&id);
+    assert!(wait(|| w.path("rt/zmx").read_dir().unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_none_or(|extension| extension != "json")
+    })));
+    w.start();
+    let mut c = w.client();
+    c.completed(&id);
+    assert!(wait(|| c.messages(&id).contains("attached reply")));
+    assert_eq!(
+        w.wait_launches(3).len(),
+        3,
+        "one RPC, one attached writer, one resumed RPC"
+    );
+}
+
+fn dialog_case(task: &str, native: &str, response: Option<&str>) -> Vec<Value> {
+    let mut steps = vec![json!({
+        "expect":{"type":"prompt","message":task,"streamingBehavior":"steer"},
+        "emit":[
+            {"reply":{"success":true,"data":{"disposition":"started"}}},
+            {"record":{"type":"agent_start"}},
+            {"record":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":task}]}}},
+            {"record":{"type":"extension_ui_request","id":native,"method":"select","title":"Pick","options":["red","blue"]}}
+        ]
+    })];
+    match response {
+        Some(answer) => {
+            steps.push(json!({
+                "expect":{"type":"extension_ui_response","id":native,"value":answer},
+                "emit":[
+                    {"record":{"type":"message_start","message":{"role":"assistant"}}},
+                    {"record":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"answered"}}},
+                    {"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"answered"}]}}},
+                    {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+                    {"record":{"type":"agent_settled","aborted":false}}
+                ]
+            }));
+        }
+        None => {
+            steps.extend([
+                json!({"expect":{"type":"extension_ui_response","id":native,"cancelled":true}}),
+                json!({"expect":{"type":"clear_queue"},"emit":[{"reply":{"success":true,"data":{"steering":[],"followUp":[]}}}]}),
+                json!({
+                    "expect":{"type":"abort"},
+                    "emit":[
+                        {"record":{"type":"message_start","message":{"role":"assistant"}}},
+                        {"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"interrupted"}],"stopReason":"error","errorMessage":"This operation was aborted"}}},
+                        {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+                        {"record":{"type":"agent_settled","aborted":true}},
+                        {"reply":{"success":true}}
+                    ]
+                }),
+            ]);
+        }
+    }
+    steps
+}
+
+#[test]
+fn default_attach_wait_keeps_pi_input_answerable_and_force_cancels_it() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let task = "answer this question";
+    w.expect_case("worker", dialog_case(task, "native-dialog", Some("blue")));
+    add_empty_hydration(&w);
+    let id = c.spawn(&w.path("work"), task);
+    assert!(wait(|| c.row(&id)["status"] == "waiting_input"));
+
+    let mut pending = w.client();
+    let copy = id.clone();
+    let join = std::thread::spawn(move || pending.begin(&copy, false));
+    assert!(wait(|| c.state(&id)["state"] == "releasing"));
+    assert_eq!(c.ok("daemon.status", json!({}))["agents"], 1);
+    assert!(
+        c.request("agents.send", json!({"id":id,"text":"no race"}))
+            .is_err()
+    );
+    let request = c.ok("requests.list", json!({"agentId":id}))[0]["id"].clone();
+    c.ok("requests.respond", json!({
+        "requestId":request,
+        "response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"blue"}}}
+    }));
+    let _lease = join.join().unwrap();
+    assert!(
+        c.ok("requests.list", json!({"agentId":id}))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    w.finish(&id);
+    c.completed(&id);
+    assert!(c.messages(&id).contains("answered"));
+
+    let task = "cancel this question";
+    w.expect_case("worker", dialog_case(task, "native-force", None));
+    let force_id = c.spawn(&w.path("work"), task);
+    assert!(wait(|| c.row(&force_id)["status"] == "waiting_input"));
+    let lease = c.begin(&force_id, true);
+    assert!(lease["leaseId"].is_string());
+    assert!(
+        c.ok("requests.list", json!({"agentId":force_id}))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    w.finish(&force_id);
+    c.completed(&force_id);
+}
+
+#[test]
+fn interrupt_ends_a_default_attach_wait() {
+    let mut w = World::new();
+    w.start();
+    let mut c = w.client();
+    let task = "interrupt while Pi awaits input";
+    w.expect_case("worker", dialog_case(task, "native-interrupt", None));
+    add_empty_hydration(&w);
+    let id = c.spawn(&w.path("work"), task);
+    assert!(wait(|| c.row(&id)["status"] == "waiting_input"));
+
+    let mut pending = w.client();
+    let copy = id.clone();
+    let join = std::thread::spawn(move || pending.begin(&copy, false));
+    assert!(wait(|| c.state(&id)["state"] == "releasing"));
+    c.ok("agents.interrupt", json!({"id":id}));
+    let lease = join.join().unwrap();
+    assert_eq!(lease["leaseId"], c.state(&id)["leaseId"]);
+    assert_eq!(c.state(&id)["state"], "attached");
+    assert!(
+        c.ok("requests.list", json!({"agentId":id}))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let inputs = logged_rpc_inputs(&w, &id, 1);
+    assert!(
+        inputs.iter().any(|input| input["type"] == "abort"),
+        "{inputs:?}"
+    );
+    assert!(
+        inputs
+            .iter()
+            .any(|input| input["type"] == "extension_ui_response"),
+        "the pending input request is cancelled before attach: {inputs:?}"
+    );
+    assert!(c.request("agents.interrupt", json!({"id":id})).is_err());
+
+    w.finish(&id);
+    c.completed(&id);
 }
 
 #[test]
@@ -671,13 +993,18 @@ fn restart_during_release_fails_without_restarting_the_handoff() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let reply = "very slow ".repeat(20);
-    let task = format!(
-        "fake:{}",
-        json!({"reply":reply.trim_end(),"chunks":20,"delay_ms":150})
-    );
-    let id = c.spawn_worker_env(&w.path("work"), &task, json!({}));
+    let gate = w.pi_gate("release");
+    let task = "finish before handoff";
+    let mut exchange = common::pi_text_exchange(task, "complete answer");
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!({"wait":gate.path()}));
+    w.expect_case("worker", vec![exchange]);
+    let id = c.spawn(&w.path("work"), task);
     assert!(wait(|| c.row(&id)["status"] == "thinking"));
+    let pid = pi_pid(&w, &id, 1);
+
     let mut pending = w.client();
     writeln!(
         pending.w,
@@ -688,16 +1015,23 @@ fn restart_during_release_fails_without_restarting_the_handoff() {
     assert!(wait(|| c.state(&id)["state"] == "releasing"));
     let lease = c.state(&id)["leaseId"].clone();
     w.restart();
+    wait_for_child_exit(pid);
     let mut c = w.client();
-    assert_eq!(c.state(&id)["state"], "failed");
-    assert_eq!(c.state(&id)["leaseId"], lease);
+    let failed = c.state(&id);
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["leaseId"], lease);
     assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert!(assistant_messages(&c.transcript(&id)).is_empty());
     assert!(!w.path(&format!("home/attached-{id}")).exists());
-    assert_eq!(
-        w.launches().len(),
-        1,
-        "restart must neither relaunch RPC nor start zmx"
-    );
+    assert!(!w.agent_dir(&id).join("launch.2.json").exists());
+    assert_eq!(w.launches().len(), 1, "no RPC or zmx launch on restart");
+    let inputs = logged_rpc_inputs(&w, &id, 1);
+    let prompts: Vec<_> = inputs
+        .iter()
+        .filter(|input| input["type"] == "prompt")
+        .collect();
+    assert_eq!(prompts.len(), 1, "replay never sends the task twice");
+    assert_eq!(prompts[0]["message"], task);
 }
 
 #[test]
@@ -705,69 +1039,72 @@ fn attach_end_reports_the_exit_and_release_ends_a_stuck_lease() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
+    w.expect_prompt("seed", "ready");
+    w.expect_prompt("back", "back response");
+    add_empty_hydration(&w);
     let id = c.spawn_worker_env(&w.path("work"), "seed", json!({"DEMI_TEST_TUI_EXIT":"3"}));
     c.idle(&id);
-    let a = c.begin(&id, false);
+
+    let first = c.begin(&id, false);
     assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
-    let lease = json!({"id":id,"leaseId":a["leaseId"]});
-    // The interactive harness holds the lock, so the lease is not stuck.
+    let lease = json!({"id":id,"leaseId":first["leaseId"]});
     let refused = c.request("attach.release", json!({"id":id})).unwrap_err();
     assert!(matches!(refused["code"].as_i64(), Some(5 | 6)), "{refused}");
     w.finish(&id);
-    assert!(wait(|| !w
-        .path(&format!(
-            "rt/zmx/{}.json",
-            a["zmxSession"].as_str().unwrap()
-        ))
-        .exists()));
-    // No 250 ms tick in between: attach.end observes the exit itself.
+    assert!(wait(|| w.path("rt/zmx").read_dir().unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_none_or(|extension| extension != "json")
+    })));
     let state = c.ok("attach.end", lease.clone())["state"].clone();
     assert!(state == "resuming" || state == "completed", "{state}");
     c.completed(&id);
     let receipt = w.path(&format!(
         "home/state/demi/agents/{id}/attach.{}.exit",
-        a["leaseId"].as_str().unwrap()
+        first["leaseId"].as_str().unwrap()
     ));
     let receipt: Value = serde_json::from_str(&fs::read_to_string(receipt).unwrap()).unwrap();
     assert_eq!(receipt["code"], 3);
-    assert!(
-        c.request("attach.release", json!({"id":id})).is_err(),
-        "nothing to release"
-    );
+    assert!(c.request("attach.release", json!({"id":id})).is_err());
 
-    // A zmx that can no longer be listed leaves the lease stuck after Pi quits.
-    for f in ["finish", "attached"] {
-        fs::remove_file(w.path(&format!("home/{f}-{id}"))).unwrap();
+    for marker in ["finish", "attached"] {
+        fs::remove_file(w.path(&format!("home/{marker}-{id}"))).unwrap();
     }
-    let b = c.begin(&id, false);
+    let second = c.begin(&id, false);
     assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
     fs::write(w.path("home/zmx-list-fail"), "").unwrap();
     w.finish(&id);
-    assert!(wait(|| !w
-        .path(&format!(
-            "rt/zmx/{}.json",
-            b["zmxSession"].as_str().unwrap()
-        ))
-        .exists()));
+    assert!(wait(|| w.path("rt/zmx").read_dir().unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_none_or(|extension| extension != "json")
+    })));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(c.state(&id)["state"], "attached");
     assert!(
         c.request("agents.send", json!({"id":id,"text":"no"}))
             .is_err()
     );
-    // A listed zmx session also blocks release, independently of the flock.
+
     let listed = w.path(&format!(
         "rt/zmx/{}.json",
-        b["zmxSession"].as_str().unwrap()
+        second["zmxSession"].as_str().unwrap()
     ));
     fs::write(
         &listed,
-        json!({"name":b["zmxSession"], "pid":0}).to_string(),
+        json!({"name":second["zmxSession"],"pid":0}).to_string(),
     )
     .unwrap();
     fs::remove_file(w.path("home/zmx-list-fail")).unwrap();
     let refused = c.request("attach.release", json!({"id":id})).unwrap_err();
-    assert!(refused.to_string().contains("zmx session"), "{refused}");
+    assert!(
+        refused["message"].as_str().unwrap().contains("zmx session"),
+        "{refused}"
+    );
     fs::write(w.path("home/zmx-list-fail"), "").unwrap();
     fs::remove_file(listed).unwrap();
     let released = c.ok("attach.release", json!({"id":id}));
@@ -775,57 +1112,136 @@ fn attach_end_reports_the_exit_and_release_ends_a_stuck_lease() {
     assert_eq!(c.row(&id)["lifecycle"]["state"], "parked");
     fs::remove_file(w.path("home/zmx-list-fail")).unwrap();
     c.ok("agents.send", json!({"id":id,"text":"back"}));
-    assert!(wait(|| c.messages(&id).contains("ok: back")));
+    assert!(wait(|| c.messages(&id).contains("back response")));
 }
 
 #[test]
-fn default_wait_keeps_an_open_dialog_answerable() {
+fn failed_zmx_create_is_recoverable_and_a_list_probe_failure_fails_closed() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let task = format!(
-        "fake:{}",
-        json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Pick","options":["a","b"]}}],"reply":"done"})
-    );
-    let id = c.spawn_worker_env(&w.path("work"), &task, json!({}));
-    assert!(wait(|| c.row(&id)["status"] == "waiting_input"));
-    let mut pending = w.client();
-    let copy = id.clone();
-    let join = std::thread::spawn(move || pending.begin(&copy, false));
-    assert!(wait(|| c.state(&id)["state"] == "releasing"));
-    let req = c.ok("requests.list", json!({"agentId":id}))[0]["id"].clone();
-    c.ok("requests.respond", json!({"requestId":req,"response":{"kind":"elicitation","response":{"action":"accept","content":{"answer":"a"}}}}));
-    join.join().unwrap();
+    w.expect_prompt("seed", "ready");
+    add_empty_hydration(&w);
+    let id = c.spawn(&w.path("work"), "seed");
+    c.idle(&id);
+
+    fs::write(w.path("home/zmx-fail"), "").unwrap();
+    assert!(c.request("attach.begin", json!({"id":id})).is_err());
+    assert_eq!(c.state(&id)["state"], "failed");
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "parked");
+    fs::remove_file(w.path("home/zmx-fail")).unwrap();
+
+    let lease = c.begin(&id, false);
+    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
+    fs::write(w.path("home/zmx-list-fail"), "").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(c.state(&id)["state"], "attached");
+    assert!(c.request("agents.resume", json!({"id":id})).is_err());
+    fs::remove_file(w.path("home/zmx-list-fail")).unwrap();
     w.finish(&id);
     c.completed(&id);
-    assert!(wait(|| c.messages(&id).contains("done")));
+    assert_eq!(c.state(&id)["state"], "completed");
+    assert!(lease["leaseId"].is_string());
 }
 
 #[test]
-fn interrupt_ends_a_default_attach_wait() {
+fn switching_pi_sessions_while_attached_does_not_replace_the_session_ref() {
+    // Pi's non-RPC fixture selects this prepared alternate session while
+    // attached; Demi must still reopen its own stored SessionRef on return.
+    let mut w = World::new();
+    let switched = w.path("home/data/elsewhere/other.jsonl");
+    fs::create_dir_all(switched.parent().unwrap()).unwrap();
+    fs::write(
+        &switched,
+        format!(
+            "{}\n{}\n",
+            json!({"type":"session","id":"other-session","version":3}),
+            message_entry(
+                "other-assistant",
+                None,
+                "assistant",
+                "another session response"
+            )
+        ),
+    )
+    .unwrap();
+    w.extra_env.push((
+        "DEMI_TEST_SWITCH_SESSION".into(),
+        switched.to_string_lossy().into_owned(),
+    ));
+    w.start();
+    let mut c = w.client();
+    w.expect_prompt("seed", "ready");
+    w.expect_prompt("after switch", "original session resumed");
+    let id = c.spawn(&w.path("work"), "seed");
+    c.idle(&id);
+    let base = vec![
+        message_entry("seed-user", None, "user", "seed"),
+        message_entry("seed-assistant", Some("seed-user"), "assistant", "ready"),
+    ];
+    write_session(&w, &id, &base);
+    hydration_case(&w, "seed-assistant", Vec::new(), "seed-assistant");
+
+    let _lease = c.begin(&id, false);
+    assert!(wait(|| w
+        .path(&format!("home/session-switched-{id}"))
+        .is_file()));
+    assert_eq!(
+        fs::read_to_string(w.path(&format!("home/session-switched-{id}"))).unwrap(),
+        format!("{}\n", switched.display())
+    );
+    w.finish(&id);
+    c.completed(&id);
+
+    let launches = w.wait_launches(3);
+    assert_eq!(launches.len(), 3);
+    for launch in &launches {
+        let argv = launch["argv"].as_array().unwrap();
+        let at = argv.iter().position(|arg| arg == "--session").unwrap();
+        assert!(
+            argv[at + 1]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("{id}.jsonl"))
+        );
+    }
+    assert!(c.state(&id)["notice"].is_null());
+    let transcript = c.messages(&id);
+    assert!(
+        transcript.contains("ready") && !transcript.contains("another session response"),
+        "{transcript}"
+    );
+    c.ok("agents.send", json!({"id":id,"text":"after switch"}));
+    c.idle(&id);
+    assert!(c.messages(&id).contains("original session resumed"));
+}
+
+#[test]
+fn late_failed_zmx_creation_cannot_start_a_second_session_writer() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let reply = "word ".repeat(300);
-    let task = format!(
-        "fake:{}",
-        json!({"reply":reply,"chunks":300,"delay_ms":200})
+    w.expect_prompt("seed", "ready");
+    w.expect_prompt("RPC owns the fence", "RPC response");
+    let id = c.spawn(&w.path("work"), "seed");
+    c.idle(&id);
+    fs::write(w.path("home/zmx-late"), "").unwrap();
+    assert!(c.request("attach.begin", json!({"id":id})).is_err());
+    assert_eq!(c.state(&id)["state"], "failed");
+
+    w.restart();
+    let mut c = w.client();
+    c.ok("agents.send", json!({"id":id,"text":"RPC owns the fence"}));
+    c.idle(&id);
+    fs::write(w.path("home/start-late"), "").unwrap();
+    assert!(wait(|| w.path("home/late-finished").exists()));
+    assert!(!w.path(&format!("home/attached-{id}")).exists());
+    assert_eq!(
+        w.wait_launches(2).len(),
+        2,
+        "one RPC before failure, one RPC relaunch; no late TUI Pi"
     );
-    let id = c.spawn_worker_env(&w.path("work"), &task, json!({}));
-    assert!(wait(|| c.row(&id)["status"] == "thinking"));
-    let mut pending = w.client();
-    let copy = id.clone();
-    // The turn takes a minute; begin's read deadline is WAIT.
-    let join = std::thread::spawn(move || pending.begin(&copy, false));
-    assert!(wait(|| c.state(&id)["state"] == "releasing"));
-    c.ok("agents.interrupt", json!({"id":id}));
-    let result = join.join().unwrap();
-    assert_eq!(result["leaseId"], c.state(&id)["leaseId"]);
-    assert!(c.request("agents.interrupt", json!({"id":id})).is_err());
-    w.finish(&id);
-    c.completed(&id);
-    let said = assistant_messages(&c.ok("transcript.get", json!({"id":id}))).concat();
-    assert!(said.len() < reply.len(), "{said}");
+    assert_eq!(c.row(&id)["lifecycle"]["state"], "running");
 }
 
 fn delivery_bridge(w: &World, id: &str) -> Client {
@@ -836,27 +1252,33 @@ fn delivery_bridge(w: &World, id: &str) -> Client {
     );
     c
 }
-fn bridge_claim(c: &mut Client, kind: &str) -> Value {
+
+fn read_claim(c: &mut Client) -> Value {
     loop {
         let value = c.note().expect("bridge claim");
-        if value["method"] == "bridge.claim" && value["params"]["kind"] == kind {
+        if value["method"] == "bridge.claim" {
             let claim = value["params"].clone();
-            assert!(
-                claim["token"]
-                    .as_str()
-                    .is_some_and(|token| !token.is_empty())
-            );
+            assert!(matches!(
+                claim["kind"].as_str(),
+                Some("deliveries" | "requests")
+            ));
+            assert!(!token(&claim).is_empty());
             assert!(claim["text"].is_string());
             return claim;
         }
     }
 }
-fn delivery_claim(c: &mut Client) -> Value {
-    bridge_claim(c, "deliveries")
+
+fn bridge_claim(c: &mut Client, kind: &str) -> Value {
+    let claim = read_claim(c);
+    assert_eq!(claim["kind"], kind);
+    claim
 }
-fn request_claim(c: &mut Client) -> Value {
-    bridge_claim(c, "requests")
+
+fn token(claim: &Value) -> &str {
+    claim["token"].as_str().expect("claim token")
 }
+
 fn assert_ack_refused(c: &mut Client, token: &str, message: &str) {
     let error = c
         .request("bridge.ack", json!({"token":token}))
@@ -865,54 +1287,113 @@ fn assert_ack_refused(c: &mut Client, token: &str, message: &str) {
     assert_eq!(error["message"], message);
 }
 
+fn assert_no_bridge_push(c: &mut Client) {
+    c.r.get_ref()
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut line = String::new();
+    let error =
+        c.r.read_line(&mut line)
+            .expect_err("unexpected bridge push or disconnect");
+    assert!(
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ),
+        "{error}: {line}"
+    );
+}
+
+const STALE_TOKEN: &str = "unknown, stale or foreign bridge claim token";
+const NOT_BRIDGE: &str = "only a live bridge may acknowledge claims";
+
+fn request_for(w: &World, worker: &str, name: &str) -> RoutedRequest {
+    let row = sql(
+        w,
+        &format!("SELECT payload FROM requests WHERE agent_id='{worker}'"),
+    );
+    let request: InteractionRequest = serde_json::from_str(row[0][0].as_str().unwrap()).unwrap();
+    assert_eq!(request.agent_id.0, worker);
+    RoutedRequest {
+        request,
+        agent_name: name.into(),
+    }
+}
+
+fn declare_open_question(w: &World, task: &str, id: &str, title: &str, options: &[&str]) {
+    w.expect_case("worker", vec![json!({
+        "expect":{"type":"prompt","message":task,"streamingBehavior":"steer"},
+        "emit":[
+            {"reply":{"success":true,"data":{"disposition":"started"}}},
+            {"record":{"type":"agent_start"}},
+            {"record":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":task}]}}},
+            {"record":{"type":"extension_ui_request","id":id,"method":"select","title":title,"options":options}}
+        ]
+    })]);
+}
+
 #[test]
 fn attached_result_without_bridge_waits_until_lease_returns() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = c.spawn_worker_env(&w.path("work"), "parent", json!({}));
+    w.expect_prompt("parent", "parent ready");
+    w.expect_prompt("child task", "child result");
+    add_empty_hydration(&w);
+    let parent = c.spawn(&w.path("work"), "parent");
     c.idle(&parent);
+
+    let _lease = c.begin(&parent, false);
     let mut bridge = delivery_bridge(&w, &parent);
-    let child = bridge.spawn_worker_env(
-        &w.path("work"),
-        "fake:{\"reply\":\"pending result\",\"chunks\":20,\"delay_ms\":50}",
-        json!({}),
-    );
+    let child = bridge.spawn(&w.path("work"), "child task");
     drop(bridge);
-    c.begin(&parent, false);
     c.idle(&child);
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(!c.messages(&parent).contains("<agent-result"));
+    assert!(
+        !c.messages(&parent).contains("<agent-result"),
+        "a completed child cannot write to its attached parent"
+    );
+
+    let result = format!(
+        "<agent-result id=\"{child}\" name=\"w2\" turn=\"1\" status=\"done\">\nchild result\n</agent-result>"
+    );
+    w.expect_case(
+        "worker",
+        vec![follow_up_exchange(&result, "delivery accepted")],
+    );
     w.finish(&parent);
     c.completed(&parent);
-    assert!(wait(|| c.messages(&parent).contains("<agent-result")
-        && c.messages(&parent).contains("pending result")));
+    assert!(wait(|| {
+        let transcript = c.messages(&parent);
+        transcript.contains("<agent-result")
+            && transcript.contains("child result")
+            && transcript.contains("delivery accepted")
+    }));
 }
 
 #[test]
-fn attached_bridge_disconnect_and_daemon_restart_reoffer_until_ack() {
+fn attached_result_claim_is_reoffered_across_disconnect_and_restart_until_ack() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = c.spawn_worker_env(&w.path("work"), "parent", json!({}));
+    w.expect_prompt("parent seed", "parent ready");
+    w.expect_prompt("child task", "child result");
+    add_empty_hydration(&w);
+    let parent = c.spawn(&w.path("work"), "parent seed");
     c.idle(&parent);
+    let _lease = c.begin(&parent, false);
     let mut bridge = delivery_bridge(&w, &parent);
-    let child = bridge.spawn_worker_env(
-        &w.path("work"),
-        "fake:{\"reply\":\"attached result\",\"chunks\":20,\"delay_ms\":50}",
-        json!({}),
-    );
-    c.begin(&parent, false);
-    let first = delivery_claim(&mut bridge);
-    assert_eq!(first["kind"], "deliveries");
-    let row = sql(
+    let child = bridge.spawn(&w.path("work"), "child task");
+    c.idle(&child);
+    let first = bridge_claim(&mut bridge, "deliveries");
+    let rows = sql(
         &w,
         &format!("SELECT id,parent_id,payload FROM deliveries WHERE worker_id='{child}'"),
-    )[0]
-    .clone();
-    let result: demi_protocol::delivery::AgentResult =
-        serde_json::from_str(row[2].as_str().unwrap()).unwrap();
-    let typed = demi_protocol::delivery::Delivery {
+    );
+    let row = &rows[0];
+    let result: AgentResult = serde_json::from_str(row[2].as_str().unwrap()).unwrap();
+    assert_eq!(result.id.0, child);
+    assert_eq!(result.text, "child result");
+    let expected = format_results(&[Delivery {
         id: row[0].as_str().unwrap().into(),
         worker_id: result.id,
         worker_name: result.name,
@@ -925,178 +1406,120 @@ fn attached_bridge_disconnect_and_daemon_restart_reoffer_until_ack() {
         usage: result.usage,
         owner_prompt: result.owner_prompt,
         settled_at: result.settled_at,
-    };
+    }]);
     assert_eq!(
-        first["text"],
-        demi_protocol::envelope::format_results(&[typed]),
-        "bridge result bytes come from the shared Rust envelope renderer"
+        first["text"], expected,
+        "bridge and Rust render identical result bytes"
     );
     assert!(
         !c.messages(&parent).contains("<agent-result"),
-        "daemon must not write an attached session"
+        "demid never writes an attached Pi session"
     );
-    assert_ack_refused(
-        &mut c,
-        first["token"].as_str().unwrap(),
-        "only a live bridge may acknowledge claims",
-    );
+    assert_ack_refused(&mut c, token(&first), NOT_BRIDGE);
     let mut foreign = delivery_bridge(&w, &parent);
-    assert_ack_refused(
-        &mut foreign,
-        first["token"].as_str().unwrap(),
-        "unknown, stale or foreign bridge claim token",
-    );
+    assert_ack_refused(&mut foreign, token(&first), STALE_TOKEN);
     drop(foreign);
     drop(bridge);
+
     let mut bridge = delivery_bridge(&w, &parent);
-    let second = delivery_claim(&mut bridge);
-    assert_eq!(second["text"], first["text"], "disconnect reoffers payload");
-    assert_ne!(
-        second["token"], first["token"],
-        "reoffer gets a fresh token"
-    );
-    assert_ack_refused(
-        &mut bridge,
-        first["token"].as_str().unwrap(),
-        "unknown, stale or foreign bridge claim token",
-    );
+    let second = bridge_claim(&mut bridge, "deliveries");
+    assert_eq!(second["text"], expected, "disconnect reoffers payload");
+    assert_ne!(token(&second), token(&first));
+    assert_ack_refused(&mut bridge, token(&first), STALE_TOKEN);
     drop(bridge);
 
     w.restart();
     c = w.client();
     let mut bridge = delivery_bridge(&w, &parent);
-    let third = delivery_claim(&mut bridge);
+    let third = bridge_claim(&mut bridge, "deliveries");
+    assert_eq!(third["text"], expected, "restart reoffers payload");
+    assert_ne!(token(&third), token(&second));
+    assert_ne!(token(&third), token(&first));
+    assert_ack_refused(&mut bridge, token(&second), STALE_TOKEN);
+    bridge.ok("bridge.ack", json!({"token":token(&third)}));
+    assert_ack_refused(&mut bridge, token(&third), STALE_TOKEN);
     assert_eq!(
-        third["text"], first["text"],
-        "daemon restart reoffers claim"
-    );
-    assert_ne!(third["token"], second["token"]);
-    assert_ne!(third["token"], first["token"]);
-    assert_ack_refused(
-        &mut bridge,
-        second["token"].as_str().unwrap(),
-        "unknown, stale or foreign bridge claim token",
-    );
-    let token = third["token"].as_str().unwrap().to_owned();
-    bridge.ok("bridge.ack", json!({"token":token}));
-    assert_ack_refused(
-        &mut bridge,
-        &token,
-        "unknown, stale or foreign bridge claim token",
-    );
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        c.ok("agents.wait", json!({"ids":[child],"timeoutMs":0}))["deliveries"]
-            .as_array()
-            .unwrap()
-            .is_empty()
+        c.ok("agents.wait", json!({"ids":[child],"timeoutMs":0})),
+        json!({"deliveries":[],"renderedResults":""})
     );
     w.finish(&parent);
     c.completed(&parent);
-    assert!(
-        !c.messages(&parent).contains("<agent-result"),
-        "acked bridge batch must not be pushed headlessly again"
-    );
+    assert!(!c.messages(&parent).contains("<agent-result"));
 }
 
 #[test]
-fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
+fn attached_request_claim_reoffers_until_ack_and_dead_requests_expire_on_restart() {
     let mut w = World::new();
     w.start();
     let mut c = w.client();
-    let parent = c.id("director.ensure", json!({}));
+    w.expect_prompt("parent seed", "parent ready");
+    let parent = c.spawn(&w.path("work"), "parent seed");
     c.idle(&parent);
+    add_empty_hydration(&w);
+    let _lease = c.begin(&parent, false);
     let mut bridge = delivery_bridge(&w, &parent);
-    c.begin(&parent, false);
-
-    let task = format!(
-        "fake:{}",
-        json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Pick","options":["red","blue"]}}],"reply":"thanks"})
-    );
-    let worker = bridge.spawn(&w.path("work"), &task);
-    assert!(wait(|| c.row(&worker)["status"] == "waiting_input"));
-
-    let first = request_claim(&mut bridge);
-    assert_eq!(first["kind"], "requests");
-    let request = sql(
-        &w,
-        &format!("SELECT payload FROM requests WHERE agent_id='{worker}'"),
-    )[0][0]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let request: demi_protocol::interaction::InteractionRequest =
-        serde_json::from_str(&request).unwrap();
+    let task = "open a question";
+    declare_open_question(&w, task, "native-request", "Choose", &["red", "blue"]);
+    let child = bridge.spawn(&w.path("work"), task);
+    assert!(wait(|| c.row(&child)["status"] == "waiting_input"));
+    let first = bridge_claim(&mut bridge, "requests");
+    let expected = format_requests(&[request_for(&w, &child, "w2")]);
     assert_eq!(
-        first["text"],
-        demi_protocol::envelope::format_requests(&[demi_protocol::interaction::RoutedRequest {
-            request,
-            agent_name: "w1".into(),
-        }]),
-        "bridge request bytes come from the shared Rust envelope renderer"
+        first["text"], expected,
+        "bridge and Rust render identical request bytes"
     );
     assert_eq!(
         c.ok("requests.list", json!({})).as_array().unwrap().len(),
-        1,
-        "the owner's inbox remains open while the parent receives its copy"
+        1
     );
-    assert_ack_refused(
-        &mut c,
-        first["token"].as_str().unwrap(),
-        "only a live bridge may acknowledge claims",
-    );
+    assert_ack_refused(&mut c, token(&first), NOT_BRIDGE);
     drop(bridge);
 
     let mut bridge = delivery_bridge(&w, &parent);
-    let second = request_claim(&mut bridge);
-    assert_eq!(second["text"], first["text"]);
-    assert_ne!(second["token"], first["token"]);
-    assert_ack_refused(
-        &mut bridge,
-        first["token"].as_str().unwrap(),
-        "unknown, stale or foreign bridge claim token",
-    );
+    let second = bridge_claim(&mut bridge, "requests");
+    assert_eq!(second["text"], expected, "disconnect reoffers the request");
+    assert_ne!(token(&second), token(&first));
+    assert_ack_refused(&mut bridge, token(&first), STALE_TOKEN);
     drop(bridge);
 
-    // Reconnect while the worker is still alive to check reoffer. A daemon
-    // restart would instead expire the headless worker's open request.
+    // Reoffers require an open request. A restart reaps the headless
+    // requester, whereas a bridge disconnect alone leaves it waiting.
     let mut bridge = delivery_bridge(&w, &parent);
-    let third = request_claim(&mut bridge);
-    assert_eq!(third["text"], first["text"]);
-    assert_ne!(third["token"], second["token"]);
-    assert_ne!(third["token"], first["token"]);
-    assert_ack_refused(
-        &mut bridge,
-        second["token"].as_str().unwrap(),
-        "unknown, stale or foreign bridge claim token",
+    let third = bridge_claim(&mut bridge, "requests");
+    assert_eq!(
+        third["text"], expected,
+        "another disconnect reoffers the request"
     );
-    let token = third["token"].as_str().unwrap().to_owned();
-    bridge.ok("bridge.ack", json!({"token":token}));
-    assert_ack_refused(
-        &mut bridge,
-        &token,
-        "unknown, stale or foreign bridge claim token",
-    );
-    std::thread::sleep(Duration::from_millis(200));
+    assert_ne!(token(&third), token(&second));
+    assert_ne!(token(&third), token(&first));
+    assert_ack_refused(&mut bridge, token(&second), STALE_TOKEN);
+    bridge.ok("bridge.ack", json!({"token":token(&third)}));
+    assert_ack_refused(&mut bridge, token(&third), STALE_TOKEN);
     drop(bridge);
 
+    // Prove acknowledgement suppresses the offer while the request is still
+    // open, independently of the restart's dead-request expiry.
+    let mut reconnected = delivery_bridge(&w, &parent);
+    assert_ack_refused(&mut reconnected, token(&third), STALE_TOKEN);
+    assert_no_bridge_push(&mut reconnected);
+    assert_eq!(
+        c.ok("requests.list", json!({})).as_array().unwrap().len(),
+        1
+    );
+    drop(reconnected);
+
+    let pid = pi_pid(&w, &child, 1);
     w.restart();
+    wait_for_child_exit(pid);
     c = w.client();
+    assert_eq!(c.row(&child)["lifecycle"]["state"], "interrupted");
     let mut bridge = delivery_bridge(&w, &parent);
-    bridge
-        .r
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .unwrap();
-    let mut line = String::new();
-    assert!(
-        bridge.r.read_line(&mut line).is_err(),
-        "an acknowledged request is not pushed again after daemon restart: {line}"
-    );
+    assert_ack_refused(&mut bridge, token(&third), STALE_TOKEN);
+    assert_no_bridge_push(&mut bridge);
     assert_eq!(
         c.ok("requests.list", json!({})),
         json!([]),
-        "dead headless requests expire"
+        "dead headless request expires"
     );
     w.finish(&parent);
     c.completed(&parent);
@@ -1105,197 +1528,101 @@ fn attached_request_push_reoffers_until_bridge_ack_then_stops_after_restart() {
 #[test]
 fn partial_bridge_acceptance_keeps_other_kind_pending_for_lease_release() {
     let mut w = World::new();
+    w.expect_prompt("parent seed", "parent ready");
+    w.expect_prompt("produce a partial result", "partial result");
+    let question = "open a partial question";
+    declare_open_question(&w, question, "native-partial", "Partial", &["yes", "no"]);
+    add_empty_hydration(&w);
     w.start();
     let mut c = w.client();
-    let parent = c.spawn_worker_env(&w.path("work"), "parent", json!({}));
+    let parent = c.spawn(&w.path("work"), "parent seed");
     c.idle(&parent);
-    let mut bridge = delivery_bridge(&w, &parent);
     c.begin(&parent, false);
-
-    let result_worker = bridge.spawn_worker_env(
-        &w.path("work"),
-        "fake:{\"reply\":\"partial result\"}",
-        json!({}),
-    );
-    let request_task = format!(
-        "fake:{}",
-        json!({"tools":[{"name":"ask_user_question","args":{},"result":"answered","ask":{"method":"select","title":"Partial","options":["yes","no"]}}],"reply":"thanks"})
-    );
-    let request_worker = bridge.spawn_worker_env(&w.path("work"), &request_task, json!({}));
+    let mut bridge = delivery_bridge(&w, &parent);
+    let result_worker = bridge.spawn(&w.path("work"), "produce a partial result");
+    let request_worker = bridge.spawn(&w.path("work"), question);
     c.idle(&result_worker);
-    assert!(wait(|| c.row(&request_worker)["status"] == "waiting_input"));
+    c.until(&request_worker, "open native question", |row| {
+        row["status"] == "waiting_input"
+    });
 
-    let mut claims = Vec::new();
-    while claims.len() < 2 {
-        let notification = bridge.note().expect("both claim kinds");
-        if notification["method"] == "bridge.claim" {
-            claims.push(notification["params"].clone());
-        }
-    }
-    let delivery = claims
-        .iter()
-        .find(|claim| claim["kind"] == "deliveries")
-        .unwrap();
-    let request = claims
-        .iter()
-        .find(|claim| claim["kind"] == "requests")
-        .unwrap();
-    assert_ne!(delivery["token"], request["token"]);
-
-    let delivery_token = delivery["token"].as_str().unwrap().to_owned();
-    let request_token = request["token"].as_str().unwrap().to_owned();
-    let request_text = request["text"].as_str().unwrap().to_owned();
-    bridge.ok("bridge.ack", json!({"token":delivery_token}));
-    assert!(wait(|| {
+    let a = read_claim(&mut bridge);
+    let b = read_claim(&mut bridge);
+    assert_ne!(a["kind"], b["kind"]);
+    let (delivery, request) = if a["kind"] == "deliveries" {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_ne!(token(&delivery), token(&request));
+    assert!(delivery["text"].as_str().unwrap().contains(&result_worker));
+    let expected = format_requests(&[request_for(&w, &request_worker, "w3")]);
+    assert_eq!(request["text"], expected);
+    let request_state = || {
         sql(
-            &w,
-            &format!("SELECT state FROM deliveries WHERE worker_id='{result_worker}'"),
-        )[0][0]
-            == "delivered"
-    }));
+        &w,
+        &format!("SELECT state FROM request_routes WHERE request_id IN (SELECT id FROM requests WHERE agent_id='{request_worker}')"),
+    )[0][0].clone()
+    };
+
+    bridge.ok("bridge.ack", json!({"token":token(&delivery)}));
+    assert!(wait(|| sql(
+        &w,
+        &format!("SELECT state FROM deliveries WHERE worker_id='{result_worker}'")
+    )[0][0]
+        == "delivered"));
     assert_eq!(
-        sql(
-            &w,
-            &format!(
-                "SELECT state FROM request_routes WHERE request_id IN (SELECT id FROM requests WHERE agent_id='{request_worker}')"
-            ),
-        )[0][0],
+        request_state(),
         "pending",
-        "accepting deliveries must not commit the independent request claim"
+        "accepting a delivery must not commit the independent request claim"
     );
-    assert_ack_refused(
-        &mut bridge,
-        &delivery_token,
-        "unknown, stale or foreign bridge claim token",
-    );
+    assert_ack_refused(&mut bridge, token(&delivery), STALE_TOKEN);
     drop(bridge);
 
     let mut bridge = delivery_bridge(&w, &parent);
-    let reoffered = request_claim(&mut bridge);
-    assert_eq!(reoffered["text"], request_text);
-    assert_ne!(reoffered["token"], request_token);
-    bridge
-        .r
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(300)))
-        .unwrap();
-    assert!(
-        bridge.note().is_none(),
-        "the accepted delivery must not reappear"
-    );
-    assert_ack_refused(
-        &mut bridge,
-        &request_token,
-        "unknown, stale or foreign bridge claim token",
-    );
+    let reoffered = bridge_claim(&mut bridge, "requests");
+    assert_eq!(reoffered["text"], expected);
+    assert_ne!(token(&reoffered), token(&request));
+    assert_ack_refused(&mut bridge, token(&request), STALE_TOKEN);
+    assert_no_bridge_push(&mut bridge);
     drop(bridge);
 
-    // The unaccepted request is still pending when attach ends; it must take
-    // the normal headless path while the independently accepted result stays
-    // committed, with no stale bridge token surviving the lease.
+    // This claim was never accepted. The lease return must send the exact
+    // pending request headlessly, but not resend the committed delivery.
+    w.expect_case(
+        "worker",
+        vec![follow_up_exchange(&expected, "pending request received")],
+    );
     w.finish(&parent);
     c.completed(&parent);
-    assert!(wait(|| c.messages(&parent).contains("<agent-request")));
+    assert!(wait(|| c
+        .messages(&parent)
+        .contains("pending request received")));
     assert!(!c.messages(&parent).contains("<agent-result"));
-    assert!(wait(|| {
-        sql(
-            &w,
-            &format!(
-                "SELECT state FROM request_routes WHERE request_id IN (SELECT id FROM requests WHERE agent_id='{request_worker}')"
-            ),
-        )[0][0]
-            == "delivered"
-    }));
+    assert!(wait(|| request_state() == "delivered"));
     let mut stale = delivery_bridge(&w, &parent);
-    assert_ack_refused(
-        &mut stale,
-        reoffered["token"].as_str().unwrap(),
-        "unknown, stale or foreign bridge claim token",
-    );
+    assert_ack_refused(&mut stale, token(&reoffered), STALE_TOKEN);
 }
 
-const PI: &str = r#"
-import sys,os,json,subprocess,threading,time,pathlib,fcntl
-args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']
-with open(home/'launches','a') as f: f.write(json.dumps({'argv':args,'mcpSnapshot':os.environ.get('PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT')})+'\n')
-session=pathlib.Path(args[args.index('--session')+1])
-if '--mode' in args:
-    child=subprocess.Popen([sys.argv[1],'fake-pi']+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
-    lock=threading.Lock()
-    def emit(s):
-        with lock: sys.stdout.write(s); sys.stdout.flush()
-    def pump():
-        for line in child.stdout: emit(line)
-    thread=threading.Thread(target=pump); thread.start()
-    input_lock=threading.Lock()
-    def forward(line):
-        with input_lock: child.stdin.write(line); child.stdin.flush()
-    def preflight(line):
-        (home/('preflight-'+ident)).touch()
-        time.sleep(float(os.environ['DEMI_TEST_PREFLIGHT']))
-        forward(line)
-    time.sleep(float(os.environ.get('DEMI_TEST_INPUT_DELAY','0')))
-    for line in sys.stdin:
-        r=json.loads(line)
-        if r['type']=='prompt' and os.environ.get('DEMI_TEST_PREFLIGHT'):
-            # Like Pi RPC, await input/auth preflight independently of get_state.
-            # EOF disposes the runtime, rather than waiting for an unaccepted prompt.
-            threading.Thread(target=preflight,args=(line,),daemon=True).start()
-        else: forward(line)
-    child.stdin.close(); child.wait(); thread.join()
-else:
-    assert 'ZMX_SESSION' not in os.environ
-    assert 'DEMI_HEADLESS' not in os.environ
-    # demi attach-exec holds the shared session-writer lock for the interactive
-    # run, so no headless writer can start beside it.
-    with open(home/'state/demi/agents'/ident/'shim.lock','a') as f:
-        try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); sys.exit('shim.lock was not held')
-        except BlockingIOError: pass
-    import signal
-    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler, 'SIGINT must not be ignored'
-    # DEMI_TEST_SWITCH: the owner moved to another session file (/new, /resume).
-    target=pathlib.Path(os.environ.get('DEMI_TEST_SWITCH',str(session)))
-    target.parent.mkdir(parents=True,exist_ok=True)
-    records=[json.loads(l) for l in target.read_text().splitlines()] if target.exists() else []
-    parent=next((r['id'] for r in reversed(records) if r.get('type')!='session'),None)
-    with open(target,'a') as f:
-        if not records: f.write(json.dumps({'type':'session','version':3,'id':'interactive','timestamp':'2026-01-01T00:00:00.000Z'})+'\n')
-        for role,text in [('user','attached user'),('assistant','attached reply')]:
-            ident_entry=str(time.time_ns())
-            f.write(json.dumps({'type':'message','id':ident_entry,'parentId':parent,'timestamp':'2026-01-01T00:00:00.000Z','message':{'role':role,'content':[{'type':'text','text':text}]}})+'\n')
-            parent=ident_entry
-    (home/('attached-'+ident)).touch()
-    while not (home/('finish-'+ident)).exists(): time.sleep(.025)
-    sys.exit(int(os.environ.get('DEMI_TEST_TUI_EXIT','0')))
-"#;
 const ZMX: &str = r#"
 import sys,os,json,pathlib,subprocess,time
+home=pathlib.Path(os.environ['HOME']); root=pathlib.Path(os.environ['ZMX_DIR']); root.mkdir(parents=True,exist_ok=True)
 assert 'ZMX_SESSION' not in os.environ
-root=pathlib.Path(os.environ['ZMX_DIR']); root.mkdir(parents=True,exist_ok=True)
-assert root.name=='zmx'
-a=sys.argv[1:]; home=pathlib.Path(os.environ['HOME'])
-if a[0]=='__late':
+if sys.argv[1]=='__late':
     while not (home/'start-late').exists(): time.sleep(.025)
-    subprocess.run([sys.executable,__file__,'__watch']+a[1:])
+    subprocess.run([sys.executable,__file__,'__watch']+sys.argv[2:])
     (home/'late-finished').touch()
-elif a[0]=='__watch':
-    name=a[1]; state=root/(name+'.json')
-    child=subprocess.Popen(a[2:])
+elif sys.argv[1]=='__watch':
+    name=sys.argv[2]; state=root/(name+'.json'); child=subprocess.Popen(sys.argv[3:])
     state.write_text(json.dumps({'name':name,'pid':os.getpid(),'child':child.pid}))
-    child.wait(); state.unlink(missing_ok=True)
-elif a[0]=='list':
+    child.wait(); state.unlink(missing_ok=True); sys.exit(child.returncode)
+a=sys.argv[1:]
+if a[0]=='list':
     if (home/'zmx-list-fail').exists(): sys.exit(3)
     for p in root.glob('*.json'):
         r=json.loads(p.read_text()); print('name='+r['name']+' pid='+str(r['pid'])+' clients=0')
-elif a[0]=='attach':
-    if '--labels' not in a: sys.exit(0) # foreground client detached, NOT interactive exit
+elif a[0]=='attach' and '--labels' in a:
     if (home/'zmx-fail').exists(): print('injected create failure',file=sys.stderr); sys.exit(4)
-    assert a[2].startswith('demi_agent=')
-    import sqlite3
-    db=sqlite3.connect(home/'state/demi/demi.db')
-    payload=json.loads(db.execute('SELECT payload FROM attach_leases ORDER BY rowid DESC LIMIT 1').fetchone()[0])
-    assert payload['status']['state']=='attached', 'lease intent must exist before zmx create'
-    db.close()
     name=a[3]
     if (home/'zmx-late').exists():
         subprocess.Popen([sys.executable,__file__,'__late',name]+a[4:],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
@@ -1305,5 +1632,9 @@ elif a[0]=='attach':
         if (root/(name+'.json')).exists(): break
         time.sleep(.01)
     else: sys.exit(5)
+elif a[0]=='attach':
+    # Returning from the foreground zmx client models Ctrl-\\; the watched
+    # session and its writer lease remain alive.
+    with open(home/'host-calls','a') as f: f.write(json.dumps({'argv':a,'cwd':os.getcwd(),'zmxDir':os.environ.get('ZMX_DIR'),'hadZmxSession':'ZMX_SESSION' in os.environ})+'\n')
 else: sys.exit(2)
 "#;

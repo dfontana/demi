@@ -1,18 +1,34 @@
-//! Display hydration journeys: real daemon/CLI and fake Pi/zmx only.
+//! Display-only Pi hydration from explicit get_entries wire replies.
+//! Session files are test-owned fixtures; the RPC peer never persists state.
 use serde_json::{Value, json};
-use std::{fs, process::Command};
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 mod common;
 use common::{BIN, Client, World, until as wait};
+
+const PI_WRAPPER: &str = r#"#!/bin/sh
+if [ "$1" = "--mode" ] && [ "$2" = "rpc" ]; then
+  exec "$DEMI_TEST_BIN" scripted-pi "$@"
+fi
+: > "$HOME/attached-$DEMI_AGENT_ID"
+while [ ! -e "$HOME/finish-$DEMI_AGENT_ID" ]; do sleep 0.02; done
+exit 0
+"#;
 
 impl World {
     fn new() -> Self {
         let mut world = Self::socket_only();
-        fs::write(world.path("pi.py"), PI).unwrap();
+        fs::write(world.path("pi-wrapper.sh"), PI_WRAPPER).unwrap();
+        fs::set_permissions(
+            world.path("pi-wrapper.sh"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
         fs::write(world.path("zmx.py"), ZMX).unwrap();
         world.extra_env.extend([
+            ("DEMI_TEST_BIN".into(), BIN.into()),
             (
                 "DEMI_PI_COMMAND".into(),
-                json!(["python3", world.path("pi.py"), BIN]).to_string(),
+                json!([world.path("pi-wrapper.sh")]).to_string(),
             ),
             (
                 "DEMI_ZMX_COMMAND".into(),
@@ -22,40 +38,34 @@ impl World {
         world.start();
         world
     }
+
     fn command(&self) -> Command {
         let mut command = self.cmd(BIN);
-        // Preserve this suite's inherited cwd; dispatch itself supplies work/.
         command.current_dir(std::env::current_dir().unwrap());
         command
     }
+
     fn start(&mut self) {
         self.start_daemon(&[]);
     }
-    fn restart(&mut self) {
-        self.kill_daemon();
-        self.start();
-    }
-    fn attach(&self, c: &mut Client, id: &str, mode: &str) {
-        self.begin_attach(id, mode);
-        self.finish_attach(c, id);
-    }
-    fn begin_attach(&self, id: &str, mode: &str) {
-        fs::write(self.path("home/mode"), mode).unwrap();
-        let _ = fs::remove_file(self.path("home/finish"));
-        let _ = fs::remove_file(self.path("home/attached"));
+
+    fn begin_attach(&self, id: &str) {
+        let _ = fs::remove_file(self.path(&format!("home/finish-{id}")));
         let attached = self.command().args(["attach", id]).output().unwrap();
         assert!(
             attached.status.success(),
             "{}",
             String::from_utf8_lossy(&attached.stderr)
         );
-        wait(|| self.path("home/attached").exists());
+        wait(|| self.path(&format!("home/attached-{id}")).exists());
     }
+
     fn finish_attach(&self, c: &mut Client, id: &str) {
-        fs::write(self.path("home/finish"), "").unwrap();
+        fs::write(self.path(&format!("home/finish-{id}")), "").unwrap();
         wait(|| c.call("attach.status", json!({"id":id}))["state"] == "completed");
         c.idle(id);
     }
+
     fn requests(&self, id: &str) -> Vec<Value> {
         let mut requests = Vec::new();
         for n in 1..10 {
@@ -63,23 +73,26 @@ impl World {
                 self.path(&format!("home/state/demi/agents/{id}/events.{n}.log")),
             )
             .unwrap_or_default();
-            requests.extend(text.lines().filter_map(|l| {
-                let fields: Vec<_> = l.splitn(4, '\t').collect();
+            requests.extend(text.lines().filter_map(|line| {
+                let fields: Vec<_> = line.splitn(4, '\t').collect();
                 if fields.get(1) != Some(&"i") {
                     return None;
                 }
-                let v: Value = serde_json::from_str(fields.get(3)?).ok()?;
-                (v["type"] == "get_entries").then_some(v)
+                let value: Value = serde_json::from_str(fields.get(3)?).ok()?;
+                (value["type"] == "get_entries").then_some(value)
             }));
         }
         requests
     }
 }
+
 impl Client {
     fn call(&mut self, method: &str, params: Value) -> Value {
         self.ok(method, params)
     }
+
     fn seed(&mut self, w: &World) -> String {
+        w.expect_prompt("seed", "ok: seed");
         let dispatched = w
             .command()
             .args(["dispatch", "--cwd"])
@@ -101,9 +114,11 @@ impl Client {
         self.idle(&id);
         id
     }
+
     fn entries(&mut self, id: &str) -> Value {
         self.call("transcript.get", json!({"id":id}))["entries"].clone()
     }
+
     /// The whole transcript, read `limit` entries at a time from the newest.
     fn paged(&mut self, id: &str, limit: usize) -> Value {
         let mut all = Vec::new();
@@ -111,7 +126,7 @@ impl Client {
         loop {
             let page = self.call(
                 "transcript.get",
-                json!({"id":id, "limit":limit, "before":before}),
+                json!({"id":id,"limit":limit,"before":before}),
             );
             let mut entries = page["entries"].as_array().unwrap().clone();
             entries.append(&mut all);
@@ -122,85 +137,194 @@ impl Client {
             }
         }
     }
-    fn send(&mut self, id: &str, text: &str) {
-        // The send returns at Pi's `started` receipt, with the row already
-        // running: idle now means this turn settled.
+
+    fn send(&mut self, w: &World, id: &str, text: &str) {
+        let output = format!("response: {text}");
+        w.expect_prompt(text, &output);
         self.call("agents.send", json!({"id":id,"text":text}));
         self.idle(id);
-        assert!(texts(&self.entries(id)).contains(&format!("ok: {text}")));
+        assert!(texts(&self.entries(id)).contains(&output));
     }
 }
+
 fn texts(entries: &Value) -> Vec<String> {
     entries
         .as_array()
         .unwrap()
         .iter()
-        .filter_map(|e| e["update"]["content"]["text"].as_str().map(str::to_owned))
+        .filter_map(|entry| {
+            entry["update"]["content"]["text"]
+                .as_str()
+                .map(str::to_owned)
+        })
         .collect()
 }
 
+fn message_entry(id: &str, parent: Option<&str>, role: &str, text: &str) -> Value {
+    json!({
+        "type":"message", "id":id, "parentId":parent,
+        "timestamp":"2026-01-01T00:00:00.000Z",
+        "message":{"role":role,"content":[{"type":"text","text":text}],"timestamp":1760000000000_u64}
+    })
+}
+
+fn write_session(w: &World, id: &str, entries: &[Value]) {
+    let path = w.path(&format!("home/data/demi/pi-sessions/{id}/{id}.jsonl"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut lines = vec![json!({"type":"session","version":3,"id":"fixture-session","timestamp":"2026-01-01T00:00:00.000Z"}).to_string()];
+    lines.extend(entries.iter().map(Value::to_string));
+    fs::write(path, lines.join("\n") + "\n").unwrap();
+}
+
+fn append_session(w: &World, id: &str, entries: &[Value]) {
+    let path = w.path(&format!("home/data/demi/pi-sessions/{id}/{id}.jsonl"));
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    for entry in entries {
+        use std::io::Write;
+        writeln!(file, "{entry}").unwrap();
+    }
+}
+
+fn hydration_case(w: &World, since: &str, entries: Vec<Value>, leaf: &str) {
+    w.expect_case(
+        "worker",
+        vec![json!({
+            "expect":{"type":"get_entries","since":since},
+            "emit":[{"reply":{"success":true,"data":{"entries":entries,"leafId":leaf}}}]
+        })],
+    );
+}
+
 #[test]
-fn compaction_attach_twice_restart_and_park_never_duplicate_or_reinject_history() {
+fn two_attach_hydrations_compaction_restart_and_park_do_not_reinject_history() {
     let mut w = World::new();
     let mut c = w.client();
     let id = c.seed(&w);
-    w.attach(&mut c, &id, "compact");
-    let first = c.entries(&id);
-    assert_eq!(texts(&first), ["seed", "ok: seed", "attached 1", "reply 1"]);
-    assert!(first.to_string().contains("compaction_update"));
-    c.send(&id, "headless");
-    w.attach(&mut c, &id, "normal");
+    let base = vec![
+        message_entry("seed-user", None, "user", "seed"),
+        message_entry("seed-assistant", Some("seed-user"), "assistant", "ok: seed"),
+    ];
+    write_session(&w, &id, &base);
+
+    let first = vec![
+        json!({"type":"compaction","id":"compaction-1","parentId":"seed-assistant","summary":"context summary","tokensBefore":1000,"firstKeptEntryId":"seed-assistant"}),
+        message_entry(
+            "attached-1-user",
+            Some("compaction-1"),
+            "user",
+            "attached user 1",
+        ),
+        message_entry(
+            "attached-1-assistant",
+            Some("attached-1-user"),
+            "assistant",
+            "reply 1",
+        ),
+    ];
+    hydration_case(&w, "seed-assistant", first.clone(), "attached-1-assistant");
+    w.begin_attach(&id);
+    append_session(&w, &id, &first);
+    w.finish_attach(&mut c, &id);
+    let hydrated = c.entries(&id);
+    assert_eq!(
+        texts(&hydrated),
+        ["seed", "ok: seed", "attached user 1", "reply 1"]
+    );
+    assert!(hydrated.to_string().contains("compaction_update"));
+
+    // The strict peer does not own session persistence. Record the next Pi
+    // branch explicitly so the subsequent attach has a real entry-tail.
+    let headless = vec![
+        message_entry(
+            "headless-user",
+            Some("attached-1-assistant"),
+            "user",
+            "headless",
+        ),
+        message_entry(
+            "headless-assistant",
+            Some("headless-user"),
+            "assistant",
+            "response: headless",
+        ),
+    ];
+    c.send(&w, &id, "headless");
+    append_session(&w, &id, &headless);
+    let second = vec![
+        message_entry(
+            "attached-2-user",
+            Some("headless-assistant"),
+            "user",
+            "attached user 2",
+        ),
+        message_entry(
+            "attached-2-assistant",
+            Some("attached-2-user"),
+            "assistant",
+            "reply 2",
+        ),
+    ];
+    hydration_case(
+        &w,
+        "headless-assistant",
+        second.clone(),
+        "attached-2-assistant",
+    );
+    w.begin_attach(&id);
+    append_session(&w, &id, &second);
+    w.finish_attach(&mut c, &id);
     let before = c.entries(&id);
     assert_eq!(
         texts(&before),
         [
             "seed",
             "ok: seed",
-            "attached 1",
+            "attached user 1",
             "reply 1",
             "headless",
-            "ok: headless",
-            "attached 2",
+            "response: headless",
+            "attached user 2",
             "reply 2"
         ]
     );
     let requests = w.requests(&id);
-    assert_eq!(requests.len(), 2, "one read per attach: {requests:?}");
-    assert!(
-        requests.iter().all(|r| r["since"].is_string()),
-        "{requests:?}"
+    assert_eq!(
+        requests.len(),
+        2,
+        "one get_entries per attach: {requests:?}"
     );
+    assert_eq!(requests[0]["since"], "seed-assistant");
+    assert_eq!(requests[1]["since"], "headless-assistant");
+
     w.restart();
     c = w.client();
     assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&id).join("launch.4.json").exists());
+    assert_eq!(
+        c.entries(&id),
+        before,
+        "the journal retains the exact hydrated view"
+    );
     c.call("agents.resume", json!({"id":id}));
     c.idle(&id);
     assert_eq!(
         c.entries(&id),
         before,
-        "explicit resume retains the exact display without rehydrating"
+        "explicit resume does not alter the view"
     );
-    assert_eq!(w.requests(&id), requests, "restart never asks again");
+    assert_eq!(
+        w.requests(&id),
+        requests,
+        "restart and resume never rehydrate"
+    );
     c.call("agents.stop", json!({"id":id,"mode":"park"}));
     wait(|| c.call("agents.get", json!({"id":id}))["row"]["lifecycle"]["state"] == "parked");
-    c.send(&id, "after park");
+    c.send(&w, &id, "after park");
     assert_eq!(texts(&c.entries(&id)).len(), 10);
     assert_eq!(
         w.requests(&id),
         requests,
-        "completed leases do not rehydrate on every relaunch"
-    );
-    // Only explicit sends were written to Pi.
-    let session =
-        fs::read_to_string(w.path(&format!("home/data/demi/pi-sessions/{id}/{id}.jsonl"))).unwrap();
-    let user_count = session
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|e| e["message"]["role"] == "user")
-        .count();
-    assert_eq!(
-        user_count, 5,
-        "display history was not sent back into context"
+        "ordinary relaunch does not rehydrate"
     );
     let shown = w.command().args(["show", &id]).output().unwrap();
     assert!(
@@ -212,39 +336,100 @@ fn compaction_attach_twice_restart_and_park_never_duplicate_or_reinject_history(
 }
 
 #[test]
-fn restart_while_attached_keeps_the_lease_tail() {
+fn restart_while_attached_keeps_the_lease_tail_and_hydrates_once_on_return() {
     let mut w = World::new();
     let mut c = w.client();
     let id = c.seed(&w);
-    w.begin_attach(&id, "normal");
+    let base = vec![
+        message_entry("seed-user", None, "user", "seed"),
+        message_entry("seed-assistant", Some("seed-user"), "assistant", "ok: seed"),
+    ];
+    let appended = vec![
+        message_entry(
+            "attached-user",
+            Some("seed-assistant"),
+            "user",
+            "attached user",
+        ),
+        message_entry(
+            "attached-assistant",
+            Some("attached-user"),
+            "assistant",
+            "attached reply",
+        ),
+    ];
+    write_session(&w, &id, &base);
+    hydration_case(&w, "seed-assistant", appended.clone(), "attached-assistant");
+    w.begin_attach(&id);
     w.restart();
     c = w.client();
+    append_session(&w, &id, &appended);
     w.finish_attach(&mut c, &id);
     assert_eq!(
         texts(&c.entries(&id)),
-        ["seed", "ok: seed", "attached 1", "reply 1"]
+        ["seed", "ok: seed", "attached user", "attached reply"]
     );
     let requests = w.requests(&id);
     assert_eq!(requests.len(), 1);
-    assert!(requests[0]["since"].is_string());
+    assert_eq!(requests[0]["since"], "seed-assistant");
 }
 
 #[test]
-fn a_typed_branch_change_appends_after_a_notice() {
+fn a_pi_branch_change_is_notice_then_append_and_paging_stays_stable() {
     let mut w = World::new();
     let mut c = w.client();
     let id = c.seed(&w);
-    w.attach(&mut c, &id, "normal");
-    w.attach(&mut c, &id, "branch");
+    let base = vec![
+        message_entry("seed-user", None, "user", "seed"),
+        message_entry("seed-assistant", Some("seed-user"), "assistant", "ok: seed"),
+    ];
+    write_session(&w, &id, &base);
+    let first = vec![
+        message_entry(
+            "attached-1-user",
+            Some("seed-assistant"),
+            "user",
+            "attached user 1",
+        ),
+        message_entry(
+            "attached-1-assistant",
+            Some("attached-1-user"),
+            "assistant",
+            "reply 1",
+        ),
+    ];
+    hydration_case(&w, "seed-assistant", first.clone(), "attached-1-assistant");
+    w.begin_attach(&id);
+    append_session(&w, &id, &first);
+    w.finish_attach(&mut c, &id);
+
+    let branch = vec![
+        message_entry("branch-user", Some("seed-user"), "user", "attached user 2"),
+        message_entry(
+            "branch-assistant",
+            Some("branch-user"),
+            "assistant",
+            "reply 2",
+        ),
+    ];
+    hydration_case(
+        &w,
+        "attached-1-assistant",
+        branch.clone(),
+        "branch-assistant",
+    );
+    w.begin_attach(&id);
+    append_session(&w, &id, &branch);
+    w.finish_attach(&mut c, &id);
     let branched = c.entries(&id);
     assert_eq!(
         texts(&branched),
         [
             "seed",
             "ok: seed",
-            "attached 1",
+            "attached user 1",
             "reply 1",
-            "attached 2",
+            "attached user 2",
             "reply 2"
         ]
     );
@@ -252,18 +437,24 @@ fn a_typed_branch_change_appends_after_a_notice() {
         .as_array()
         .unwrap()
         .iter()
-        .position(|e| e.to_string().contains("branch changed in Pi"))
-        .expect("notice");
+        .position(|entry| entry.to_string().contains("branch changed in Pi"))
+        .expect("branch notice");
     assert!(
-        texts(&json!(branched.as_array().unwrap()[notice..])).starts_with(&["attached 2".into()])
+        texts(&json!(branched.as_array().unwrap()[notice..]))
+            .starts_with(&["attached user 2".into()])
     );
-    assert_eq!(c.paged(&id, 2), branched, "older pages show the same");
-    let requests = w.requests(&id);
-    assert_eq!(requests.len(), 2);
-    assert!(requests.iter().all(|r| r["since"].is_string()));
+    assert_eq!(c.paged(&id, 2), branched);
+    assert_eq!(
+        w.requests(&id)
+            .iter()
+            .map(|request| request["since"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["seed-assistant", "attached-1-assistant"]
+    );
     w.restart();
     c = w.client();
     assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
+    assert_eq!(c.entries(&id), branched);
     c.call("agents.resume", json!({"id":id}));
     c.idle(&id);
     assert_eq!(c.entries(&id), branched);
@@ -271,20 +462,32 @@ fn a_typed_branch_change_appends_after_a_notice() {
 }
 
 #[test]
-fn an_oversized_hydration_fails_with_one_notice_and_the_agent_goes_idle() {
+fn an_oversized_hydration_fails_with_one_notice_and_leaves_the_agent_idle() {
     let w = World::new();
     let mut c = w.client();
     let id = c.seed(&w);
-    w.begin_attach(&id, "huge");
-    fs::write(w.path("home/finish"), "").unwrap();
+    let base = vec![
+        message_entry("seed-user", None, "user", "seed"),
+        message_entry("seed-assistant", Some("seed-user"), "assistant", "ok: seed"),
+    ];
+    write_session(&w, &id, &base);
+    let huge = "x".repeat(9 << 20);
+    let oversized = json!({
+        "type":"message", "id":"too-large", "parentId":"seed-assistant",
+        "timestamp":"2026-01-01T00:00:00.000Z",
+        "message":{"role":"toolResult","toolCallId":"tool","toolName":"read","content":[{"type":"text","text":huge}],"isError":false}
+    });
+    hydration_case(&w, "seed-assistant", vec![oversized], "too-large");
+    w.begin_attach(&id);
+    fs::write(w.path(&format!("home/finish-{id}")), "").unwrap();
     wait(|| c.call("attach.status", json!({"id":id}))["state"] == "failed");
     let status = c.call("attach.status", json!({"id":id}));
+    assert_eq!(status["state"], "failed");
     assert!(
         status["notice"]
             .as_str()
             .unwrap()
-            .contains("exceeds the 8 MiB record cap"),
-        "{status}"
+            .contains("exceeds the 8 MiB record cap")
     );
     let row = c.call("agents.get", json!({"id":id}))["row"].clone();
     assert_eq!(
@@ -299,49 +502,25 @@ fn an_oversized_hydration_fails_with_one_notice_and_the_agent_goes_idle() {
             .count(),
         1
     );
-    assert!(!shown.contains("dropped an oversized Pi record"), "{shown}");
-    assert!(shown.len() < 1 << 20, "bounded");
-    c.send(&id, "after");
-    wait(|| texts(&c.entries(&id)).contains(&"ok: after".to_owned()));
+    assert!(!shown.contains("dropped an oversized Pi record"));
+    assert!(shown.len() < 1 << 20);
+    c.send(&w, &id, "after");
 }
 
-const PI: &str = r#"
-import sys,os,json,time,pathlib
-args=sys.argv[2:]
-if '--mode' in args: os.execv(sys.argv[1],[sys.argv[1],'fake-pi']+args)
-home=pathlib.Path(os.environ['HOME']); session=pathlib.Path(args[args.index('--session')+1])
-mode=(home/'mode').read_text(); n=int((home/'count').read_text())+1 if (home/'count').exists() else 1
-(home/'count').write_text(str(n))
-entries=[json.loads(l) for l in session.read_text().splitlines()] if session.exists() else []
-parent=entries[-1]['id'] if entries else None
-if mode=='branch': parent=next(e['id'] for e in entries if e.get('message',{}).get('role')=='user')
-with open(session,'a') as f:
-    if not entries: f.write(json.dumps({'type':'session','version':3,'id':'new-session','timestamp':'2026-01-01T00:00:00.000Z'})+'\n')
-    def append(e):
-        global parent
-        e.update(id='attached-'+str(n)+'-'+str(time.time_ns()),parentId=parent,timestamp='2026-01-01T00:00:00.000Z')
-        parent=e['id']; f.write(json.dumps(e)+'\n'); f.flush()
-    if mode=='compact': append({'type':'compaction','summary':'summary only for context','tokensBefore':1000,'firstKeptEntryId':parent})
-    if mode=='huge':
-        for i in range(3): append({'type':'message','message':{'role':'toolResult','toolCallId':'t'+str(i),'toolName':'read','content':[{'type':'text','text':'x'*(3<<20)}],'isError':False,'timestamp':int(time.time()*1000)}})
-    for role,text in [('user','attached '+str(n)),('assistant','reply '+str(n))]:
-        append({'type':'message','message':{'role':role,'content':[{'type':'text','text':text}],'timestamp':int(time.time()*1000)}})
-(home/'attached').touch()
-while not (home/'finish').exists(): time.sleep(.025)
-"#;
 const ZMX: &str = r#"
 import sys,os,json,pathlib,subprocess,time
 root=pathlib.Path(os.environ['ZMX_DIR']); root.mkdir(parents=True,exist_ok=True)
 a=sys.argv[1:]
 if a[0]=='watch':
-    p=root/(a[1]+'.json'); child=subprocess.Popen(a[2:]); p.write_text(json.dumps({'name':a[1],'pid':os.getpid()}))
+    name=a[1]; p=root/(name+'.json'); child=subprocess.Popen(a[2:]); p.write_text(json.dumps({'name':name,'pid':os.getpid()}))
     child.wait(); p.unlink(missing_ok=True)
 elif a[0]=='list':
     for p in root.glob('*.json'):
         r=json.loads(p.read_text()); print('name='+r['name']+' pid='+str(r['pid'])+' clients=0')
 elif a[0]=='attach':
     if '--labels' not in a: sys.exit(0)
-    name=a[3]; subprocess.Popen([sys.executable,__file__,'watch',name]+a[4:],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+    name=a[3]
+    subprocess.Popen([sys.executable,__file__,'watch',name]+a[4:],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
     for _ in range(500):
         if (root/(name+'.json')).exists(): break
         time.sleep(.01)

@@ -1,19 +1,31 @@
 //! Every S6 case, with Pi-only expectations rewritten against Helix 25.07.1.
-//! T/R/H/D ids retain their spike identity; see ../DIVERGENCES.md for the
+//! T/R/H/D ids retain their spike identity; see DIVERGENCES.md for the
 //! source-backed rationale. No test is ignored. Extra regression cases follow.
 
-use crate::{Key, KeyCode};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
 
-use crate::layout::render_body;
-use crate::{Direction, Editor, HistoryAction, Mode, Outcome, SubmitKind};
+use super::layout::rows;
+use super::view as editor_view;
+use super::{Direction, Editor, HistoryAction, Mode, Outcome, SubmitKind};
+
+mod gw;
+mod support;
+mod view;
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
 
 /// `<esc>`, `<enter>`, `<a-enter>`, `<s-enter>`, `<c-g>`, `<bs>`, `<left>` … else literal chars.
-fn parse(keys: &str) -> Vec<Key> {
+fn parse(keys: &str) -> Vec<KeyEvent> {
     let mut out = Vec::new();
     let mut it = keys.chars().peekable();
     while let Some(c) = it.next() {
         if c != '<' || it.peek().is_none() {
-            out.push(Key::char(c));
+            out.push(key(KeyCode::Char(c)));
             continue;
         }
         let tok: String = it.by_ref().take_while(|c| *c != '>').collect();
@@ -37,18 +49,46 @@ fn parse(keys: &str) -> Vec<Key> {
             n if n.chars().count() == 1 => KeyCode::Char(n.chars().next().unwrap()),
             n => panic!("unknown key {n}"),
         };
-        out.push(Key {
-            code,
-            alt: modifier == "a",
-            ctrl: modifier == "c",
-            shift: modifier == "s",
-        });
+        let modifiers = match modifier {
+            "a" => KeyModifiers::ALT,
+            "c" => KeyModifiers::CONTROL,
+            "s" => KeyModifiers::SHIFT,
+            _ => KeyModifiers::NONE,
+        };
+        out.push(KeyEvent::new(code, modifiers));
     }
     out
 }
 
 fn press(ed: &mut Editor, keys: &str) -> Vec<Outcome> {
-    parse(keys).into_iter().map(|k| ed.handle_key(k)).collect()
+    parse(keys)
+        .into_iter()
+        .map(|event| ed.handle_key(event))
+        .collect()
+}
+
+/// Render through the real draw helper into a test buffer. `width`
+/// retains the former helper's convention: content plus its cursor column.
+fn rendered_body(editor: &Editor, width: usize) -> Vec<String> {
+    let content_width = width.saturating_sub(1);
+    let visual_rows = rows(editor, content_width);
+    let area = Rect::new(
+        0,
+        0,
+        (content_width + 3) as u16,
+        (visual_rows.len() + 2) as u16,
+    );
+    let mut buffer = Buffer::empty(area);
+    editor_view::draw(editor, area, &mut buffer, Style::new());
+    (0..visual_rows.len())
+        .map(|row| {
+            (1..=content_width)
+                .map(|x| buffer[(x as u16, row as u16 + 1)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
 }
 
 #[test]
@@ -154,7 +194,7 @@ fn select_paste_inserts_at_every_cursor_and_preserves_private_sentinel() {
     ));
     ed.paste("\nQ\r");
     assert_eq!(ed.text(), "a\nQ\n表c\nQ\n🙂e\r");
-    assert_eq!(ed.selection().len(), 2);
+    assert_eq!(ed.selection_snapshot().len(), 2);
     assert_eq!(ed.mode(), Mode::Normal);
     assert_eq!(ed.doc.slice(ed.input_end()..), super::SENTINEL);
     ed.undo_redo(HistoryAction::Undo);
@@ -194,7 +234,7 @@ fn t01_wrap_reflows_while_deleting_one_char_at_a_time() {
     let mut ed = Editor::new(WRAPPED);
     press(&mut ed, &col(12));
     assert_eq!(
-        render_body(&ed, W),
+        rendered_body(&ed, W),
         [
             "alpha beta gamma delta epsilon",
             "zeta eta theta iota kappa",
@@ -229,7 +269,7 @@ fn t01_wrap_reflows_while_deleting_one_char_at_a_time() {
     ];
     for body in expect {
         press(&mut ed, "d");
-        assert_eq!(render_body(&ed, W), body);
+        assert_eq!(rendered_body(&ed, W), body);
     }
 }
 
@@ -240,11 +280,11 @@ fn t02_repeated_delete_equals_selection_delete() {
     let mut b = Editor::new(WRAPPED);
     press(&mut b, &format!("{}v{}d", col(12), "l".repeat(7)));
     assert_eq!(
-        (a.text(), a.cursor(), render_body(&a, W)),
-        (b.text(), b.cursor(), render_body(&b, W))
+        (a.text(), a.cursor(), rendered_body(&a, W)),
+        (b.text(), b.cursor(), rendered_body(&b, W))
     );
     assert_eq!(
-        render_body(&b, W),
+        rendered_body(&b, W),
         [
             "alpha beta gta epsilon zeta",
             "eta theta iota kappa lambda mu"
@@ -261,7 +301,7 @@ fn t03_pulls_next_word_up_after_delete_near_wrap() {
         "alpha beta gamma delta on zeta eta theta iota kappa lambda mu"
     );
     assert_eq!(
-        render_body(&ed, W),
+        rendered_body(&ed, W),
         [
             "alpha beta gamma delta on zeta",
             "eta theta iota kappa lambda mu"
@@ -274,13 +314,13 @@ fn t04_reflows_hard_wrap_boundary() {
     let mut ed = Editor::new("alpha beta boundarywordxyz omega theta iota kappa");
     press(&mut ed, &col(20));
     assert_eq!(
-        render_body(&ed, W),
+        rendered_body(&ed, W),
         ["alpha beta boundarywordxyz", "omega theta iota kappa"]
     );
     press(&mut ed, "dddddd");
     assert_eq!(ed.text(), "alpha beta boundaryw omega theta iota kappa");
     assert_eq!(
-        render_body(&ed, W),
+        rendered_body(&ed, W),
         ["alpha beta boundaryw omega", "theta iota kappa"]
     );
 }
@@ -339,7 +379,7 @@ fn t08_r_replaces_char_without_insert_helix_cursor() {
         None,
     );
     assert_eq!(
-        render_body(&ed, W),
+        rendered_body(&ed, W),
         ["alpha Beta gamma delta epsilon", "zeta"]
     );
     press(&mut ed, "z");
@@ -359,7 +399,7 @@ fn t09_d_at_line_end_joins_lines() {
         None,
     );
     assert_eq!(
-        render_body(&ed, W),
+        rendered_body(&ed, W),
         ["alpha beta gammazeta eta theta", "iota kappa"]
     );
 }
@@ -375,7 +415,7 @@ fn t10_gh_and_gl_are_logical_on_wrapped_line() {
         Some("a"),
     );
     assert_eq!(
-        render_body(&ed, W),
+        rendered_body(&ed, W),
         ["alpha beta gamma delta epsilon", "zeta"]
     );
     press(&mut ed, "gh");
@@ -423,7 +463,7 @@ fn grapheme_delete(text: &str) {
         None,
     );
     assert_eq!(
-        render_body(&ed, W),
+        rendered_body(&ed, W),
         ["alpha  beta gamma delta", "epsilon zeta"]
     );
 }
@@ -639,7 +679,11 @@ fn r22_s_selects_regex_match_primary_first() {
         Mode::Normal,
         Some("1"),
     );
-    assert_eq!(ed.selection().len(), 3, "helix s selects every match");
+    assert_eq!(
+        ed.selection_snapshot().len(),
+        3,
+        "helix s selects every match"
+    );
 }
 #[test]
 fn r23_slash_enters_insert_with_slash() {
@@ -773,7 +817,7 @@ fn h06_select_all_delete() {
 #[test]
 fn h07_keep_primary() {
     let ed = check("ab\ncd", "<esc>ggC,", "ab\ncd", (1, 0), Mode::Normal, None);
-    assert_eq!(ed.selection().len(), 1);
+    assert_eq!(ed.selection_snapshot().len(), 1);
 }
 #[test]
 fn h08_r_in_select_replaces_every_grapheme() {
@@ -992,7 +1036,7 @@ fn copy_selection_skips_lines_too_short_for_its_columns() {
         Mode::Normal,
         Some("y"),
     );
-    assert_eq!(ed.selection().len(), 2);
+    assert_eq!(ed.selection_snapshot().len(), 2);
 }
 
 #[test]
@@ -1005,7 +1049,7 @@ fn copy_selection_down_uses_tab_stops_for_visual_columns() {
         Mode::Normal,
         Some("5"),
     );
-    assert_eq!(ed.selection().len(), 2);
+    assert_eq!(ed.selection_snapshot().len(), 2);
 }
 
 #[test]
@@ -1053,7 +1097,7 @@ fn vertical_motion_follows_word_and_hard_wrapped_visual_rows() {
     let mut word_wrapped = Editor::new("one two three");
     word_wrapped.set_viewport_width(5);
     assert_eq!(
-        crate::layout::rows(&word_wrapped, 5)
+        super::layout::rows(&word_wrapped, 5)
             .iter()
             .map(|row| row.text.as_str())
             .collect::<Vec<_>>(),
@@ -1071,7 +1115,7 @@ fn vertical_motion_follows_word_and_hard_wrapped_visual_rows() {
     let mut hard_wrapped = Editor::new("abcdefghij");
     hard_wrapped.set_viewport_width(4);
     assert_eq!(
-        crate::layout::rows(&hard_wrapped, 4)
+        super::layout::rows(&hard_wrapped, 4)
             .iter()
             .map(|row| row.text.as_str())
             .collect::<Vec<_>>(),
@@ -1129,6 +1173,40 @@ fn vertical_motion_walks_empty_trailing_and_crlf_rows_without_crossing_the_senti
 }
 
 #[test]
+fn unmapped_key_preserves_pending_prefix_regex_preview_and_visual_goal() {
+    let unknown = KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE);
+
+    let mut jump = Editor::new("the dog goes");
+    press(&mut jump, "<esc>g");
+    assert_eq!(jump.handle_key(unknown), Outcome::Ignored);
+    assert_eq!(jump.handle_key(key(KeyCode::Char('w'))), Outcome::Handled);
+    assert!(
+        jump.labels().is_some(),
+        "F1 must not consume the `g` prefix"
+    );
+
+    let mut regex = Editor::new("a1 b22");
+    press(&mut regex, "<esc>%s");
+    assert_eq!(regex.handle_key(unknown), Outcome::Ignored);
+    assert_eq!(regex.handle_key(key(KeyCode::Char('2'))), Outcome::Handled);
+    assert_eq!(regex.prompt(), Some("2"));
+    assert_eq!(regex.selection_snapshot().len(), 2);
+
+    let mut vertical = Editor::new("abcdef\nxy");
+    vertical.set_viewport_width(8);
+    press(&mut vertical, "<esc>ggllll");
+    vertical.handle_key(key(KeyCode::Down));
+    assert_eq!(vertical.cursor_offset(), 9, "short line clamps the cursor");
+    assert_eq!(vertical.handle_key(unknown), Outcome::Ignored);
+    vertical.handle_key(key(KeyCode::Up));
+    assert_eq!(
+        vertical.cursor_offset(),
+        4,
+        "the original display goal survives F1"
+    );
+}
+
+#[test]
 fn vertical_motion_preserves_multicursors_and_normal_j_k_match_arrows() {
     use helix_core::{Range, Selection};
 
@@ -1140,12 +1218,12 @@ fn vertical_motion_preserves_multicursors_and_normal_j_k_match_arrows() {
         0,
     ));
     press(&mut multiple, "<up>");
-    assert_eq!(multiple.selection().len(), 2);
+    assert_eq!(multiple.selection_snapshot().len(), 2);
     assert_eq!(
         multiple
-            .selection()
+            .selection_snapshot()
             .iter()
-            .map(|range| range.cursor)
+            .map(|range| range.2)
             .collect::<Vec<_>>(),
         [1, 2]
     );
@@ -1155,8 +1233,8 @@ fn vertical_motion_preserves_multicursors_and_normal_j_k_match_arrows() {
     selecting.mode = Mode::Select;
     selecting.set_sel(Selection::new(vec![Range::new(0, 3)].into(), 0));
     press(&mut selecting, "<down>");
-    assert_eq!(selecting.selection().len(), 1);
-    assert_eq!(selecting.selection()[0].anchor, 0);
+    assert_eq!(selecting.selection_snapshot().len(), 1);
+    assert_eq!(selecting.selection_snapshot()[0].0, 0);
 
     let mut arrow = Editor::new("abcdefghij");
     arrow.set_viewport_width(4);
@@ -1164,12 +1242,12 @@ fn vertical_motion_preserves_multicursors_and_normal_j_k_match_arrows() {
     let mut key_motion = Editor::new("abcdefghij");
     key_motion.set_viewport_width(4);
     press(&mut key_motion, "<esc>");
-    arrow.handle_key(Key::new(KeyCode::Up));
-    key_motion.handle_key(Key::char('k'));
-    assert_eq!(arrow.selection(), key_motion.selection());
-    arrow.handle_key(Key::new(KeyCode::Down));
-    key_motion.handle_key(Key::char('j'));
-    assert_eq!(arrow.selection(), key_motion.selection());
+    arrow.handle_key(key(KeyCode::Up));
+    key_motion.handle_key(key(KeyCode::Char('k')));
+    assert_eq!(arrow.selection_snapshot(), key_motion.selection_snapshot());
+    arrow.handle_key(key(KeyCode::Down));
+    key_motion.handle_key(key(KeyCode::Char('j')));
+    assert_eq!(arrow.selection_snapshot(), key_motion.selection_snapshot());
 }
 
 #[test]
@@ -1185,9 +1263,9 @@ fn visual_column_goals_follow_cursors_when_vertical_movement_reorders_them() {
         press(&mut ed, "<up>");
         assert_eq!(ed.cursor_offset(), 4);
         assert_eq!(
-            ed.selection()
+            ed.selection_snapshot()
                 .iter()
-                .map(|range| range.cursor)
+                .map(|range| range.2)
                 .collect::<Vec<_>>(),
             [0, 4]
         );
@@ -1208,7 +1286,7 @@ fn select_regex_only_matches_inside_existing_ranges_and_keeps_mode() {
         Mode::Select,
         Some("1"),
     );
-    assert_eq!(ed.selection().len(), 1);
+    assert_eq!(ed.selection_snapshot().len(), 1);
     let ed = check(
         "a1 b2",
         "<esc>ggs\\d<enter>",
@@ -1217,16 +1295,16 @@ fn select_regex_only_matches_inside_existing_ranges_and_keeps_mode() {
         Mode::Normal,
         Some("a"),
     );
-    assert_eq!(ed.selection().len(), 1);
+    assert_eq!(ed.selection_snapshot().len(), 1);
 }
 
 #[test]
 fn regex_prompt_previews_aborts_and_restores_on_invalid_input() {
     let mut ed = Editor::new("a1 b22 c333");
     press(&mut ed, "<esc>%s\\d");
-    assert_eq!(ed.selection().len(), 6);
+    assert_eq!(ed.selection_snapshot().len(), 6);
     press(&mut ed, "+");
-    assert_eq!(ed.selection().len(), 3);
+    assert_eq!(ed.selection_snapshot().len(), 3);
     assert_eq!(ed.selection_text().as_deref(), Some("1"));
     press(&mut ed, "<esc>");
     assert_eq!(ed.selection_text().as_deref(), Some("a1 b22 c333"));
@@ -1264,7 +1342,10 @@ fn regex_selection_and_search_share_unicode_smart_case_and_anchors() {
         press(&mut ed, "<esc>%");
         ed.select_regex(pattern);
         assert_eq!(
-            ed.selection().iter().map(|r| r.from()).collect::<Vec<_>>(),
+            ed.selection_snapshot()
+                .iter()
+                .map(|range| range.0.min(range.1))
+                .collect::<Vec<_>>(),
             starts,
             "select {pattern}"
         );
@@ -1272,11 +1353,23 @@ fn regex_selection_and_search_share_unicode_smart_case_and_anchors() {
         ed.set_sel(helix_core::Selection::point(ed.input_end()));
         for &start in starts.iter().cycle().take(starts.len() + 1) {
             ed.search(Direction::Forward);
-            assert_eq!(ed.selection()[0].from(), start, "next {pattern}");
+            assert_eq!(
+                ed.selection_snapshot()[0]
+                    .0
+                    .min(ed.selection_snapshot()[0].1),
+                start,
+                "next {pattern}"
+            );
         }
         for &start in starts.iter().rev() {
             ed.search(Direction::Backward);
-            assert_eq!(ed.selection()[0].from(), start, "previous {pattern}");
+            assert_eq!(
+                ed.selection_snapshot()[0]
+                    .0
+                    .min(ed.selection_snapshot()[0].1),
+                start,
+                "previous {pattern}"
+            );
         }
     }
 }
@@ -1285,15 +1378,15 @@ fn regex_selection_and_search_share_unicode_smart_case_and_anchors() {
 fn empty_and_invalid_regex_patterns_keep_their_caller_specific_behavior() {
     let mut ed = Editor::new("one two");
     press(&mut ed, "<esc>%");
-    let selection = ed.selection();
+    let selection = ed.selection_snapshot();
     for pattern in ["", "["] {
         ed.select_regex(pattern);
-        assert_eq!(ed.selection(), selection);
+        assert_eq!(ed.selection_snapshot(), selection);
     }
     ed.search = Some("[".into());
     for direction in [Direction::Forward, Direction::Backward] {
         ed.search(direction);
-        assert_eq!(ed.selection(), selection);
+        assert_eq!(ed.selection_snapshot(), selection);
     }
     // Unlike select_regex, search accepts an empty regex. Its zero-width
     // match at byte zero is ignored; a later one becomes a block selection.
@@ -1302,9 +1395,9 @@ fn empty_and_invalid_regex_patterns_keep_their_caller_specific_behavior() {
     ed.search(Direction::Forward);
     assert_eq!(ed.selection_text().as_deref(), Some("n"));
     ed.set_sel(helix_core::Selection::point(0));
-    let selection = ed.selection();
+    let selection = ed.selection_snapshot();
     ed.search(Direction::Backward);
-    assert_eq!(ed.selection(), selection);
+    assert_eq!(ed.selection_snapshot(), selection);
 }
 
 #[test]
@@ -1343,7 +1436,7 @@ fn select_search_adds_a_range_normal_search_replaces_primary() {
         Mode::Select,
         Some("foo"),
     );
-    assert_eq!(ed.selection().len(), 2);
+    assert_eq!(ed.selection_snapshot().len(), 2);
     let ed = check(
         "foo bar foo",
         "<esc>ggmiw*n",
@@ -1352,7 +1445,7 @@ fn select_search_adds_a_range_normal_search_replaces_primary() {
         Mode::Normal,
         Some("foo"),
     );
-    assert_eq!(ed.selection().len(), 1);
+    assert_eq!(ed.selection_snapshot().len(), 1);
 }
 
 #[test]
@@ -1538,7 +1631,7 @@ fn unclaimed_keys_fall_through_without_mutating_text() {
     }
     let mut ed = Editor::new("draft");
     press(&mut ed, "<esc>");
-    assert_eq!(ed.handle_key(Key::new(KeyCode::Tab)), Outcome::Ignored);
+    assert_eq!(ed.handle_key(key(KeyCode::Tab)), Outcome::Ignored);
     assert_eq!(press(&mut ed, " "), [Outcome::Ignored]);
 }
 
@@ -1553,22 +1646,20 @@ fn external_editor_cancels_a_regex_preview_and_restores_selection() {
 }
 
 #[test]
-fn host_selection_snapshots_are_owned_and_use_scalar_offsets() {
+fn editor_selection_offsets_are_scalar_and_keep_the_primary_internal() {
     let mut ed = Editor::new("é🙂e\u{301}");
     press(&mut ed, "<esc>ggvll");
-    let ranges: Vec<crate::SelectionRange> = ed.selection();
-    assert_eq!(
-        ranges,
-        [crate::SelectionRange {
-            anchor: 0,
-            head: 4,
-            cursor: 2
-        }]
-    );
-    assert_eq!(ed.primary_selection_index(), 0);
+    let ranges = ed.selection_snapshot();
+    assert_eq!(ranges, [(0, 4, 2)]);
+    assert_eq!(ed.sel.primary_index(), 0);
     ed.clear();
-    assert_eq!(ranges[0].to(), 4);
-    assert_eq!(ed.selection()[0].to(), 0);
+    assert_eq!(ranges[0].1, 4);
+    assert_eq!(
+        ed.selection_snapshot()[0]
+            .0
+            .max(ed.selection_snapshot()[0].1),
+        0
+    );
 }
 
 #[test]
@@ -1656,12 +1747,12 @@ fn review_empty_insert_deletes_and_net_zero_groups_do_not_steal_undo_or_redo() {
 fn review_append_redo_restores_the_final_escape_selection() {
     let mut ed = Editor::new("abc");
     press(&mut ed, "<esc>ggaX<esc>");
-    let selection = ed.selection();
+    let selection = ed.selection_snapshot();
     assert_eq!(ed.selection_text().as_deref(), Some("aX"));
     assert_eq!(ed.cursor_offset(), 1);
     press(&mut ed, "uU");
     assert_eq!(ed.text(), "aXbc");
-    assert_eq!(ed.selection(), selection);
+    assert_eq!(ed.selection_snapshot(), selection);
     assert_eq!(ed.cursor_offset(), 1);
     press(&mut ed, "d");
     assert_eq!(ed.text(), "bc");

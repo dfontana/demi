@@ -40,8 +40,8 @@ grapheme deletion, before/after-selection insertion, open above/below,
 indentation, multi-cursor edits and grouped undo. Additional regressions cover
 backwards searches with full regex word-boundary context, smart-case regex
 preview, remembered visual columns, insert/append Escape differences,
-linewise change, newline indentation, forward-delete range mapping, and
-owned host selection snapshots. These implement the corresponding pinned
+linewise change, newline indentation, forward-delete range mapping and
+internal selection snapshots. These implement the corresponding pinned
 commands (`open`, `insert_newline`, `delete_by_selection_insert_mode`) and
 `Editor::enter_normal_mode`/`try_restore_indent`; no terminal or live harness
 is involved.
@@ -66,10 +66,10 @@ is involved.
   block cursor, but the phantom line after it is unreachable in **every
   mode**. Appending at EOF stays there; only newline/open commands add a
   visible line. This differs from Helix's ability to move past a document's
-  final line ending. Public cursor offsets and owned selection snapshots
-  use Unicode scalar offsets, half-open endpoints and explicit block-cursor
-  positions. Helix types never cross the public API; Rope access is
-  crate-private for rendering. `Yank` projects a selected private terminator
+  final line ending. Cursor offsets use Unicode scalar offsets. Selection
+  ranges, the primary index and Helix types remain internal to this private
+  TUI module; its renderer shares Rope access directly. `Yank` projects a
+  selected private terminator
   as LF for linewise yanks, without normalizing any user line endings.
 - `enter` / `alt+enter` return `Submit(Default|FollowUp)`. In Insert,
   `shift+enter` / `ctrl+j` run the newline command. `ctrl+g` returns
@@ -90,14 +90,15 @@ is involved.
 - Plain text only: no syntax services, auto-pairs, comments, completion,
   snippets, LSP or syntax-aware indentation. Indent is two spaces, tab width
   four; `o`/`O` and newlines use Helix's plain-text fallback indent level.
-- ↑/↓ and Normal/Select `k`/`j` use the widget's word-soft-wrapped rows,
+- ↑/↓ and Normal/Select `k`/`j` use the editor's word-soft-wrapped rows,
   preserving each cursor's intended display column across short rows and
   explicit newlines. A wrap boundary belongs to the next row, so movement to
   the end of a nonfinal wrapped row clamps to its last grapheme instead.
   Logical line ends (including empty lines and EOF) remain valid targets.
   Horizontal moves, edits and viewport-width changes reset the column goal.
-  The host supplies the text width after borders and the reserved cursor cell;
-  before that, vertical movement uses Helix's logical-line fallback. Home/End
+  The module's sizing function supplies the same text width after borders and
+  the reserved cursor cell to the navigation viewport; before that, vertical
+  movement uses Helix's logical-line fallback. Home/End
   and `gh`/`gl` stay logical-line commands.
 - `gw` candidates cover the whole input, not a terminal viewport. Label
   ordering/word selection follow Helix (not Pi helix-mode's proximity order
@@ -106,13 +107,16 @@ is involved.
   cancels immediately instead of hiding every label and swallowing the next
   key (upstream's `outer > labels.len()` accepts the empty group at equality;
   likewise `c` with 52 targets). After the cancel, keys are dispatched
-  normally. Wrapping and painting belong to the independent layout/widget
-  implementation. The widget returns only the primary terminal cursor;
+  normally. The shared editor layout and draw helper own wrapping and painting.
+  The draw helper returns only the primary terminal cursor;
   secondary block cursors are painted black on cyan in all modes, across wide
   grapheme/tab cells and virtual EOL/EOF cells.
 - The implemented key subset is explicit in `normal_key`/`insert_key`. Counts,
   macros, arbitrary registers, Helix's repeat command, search UI/history,
   configurable keymaps and other Helix commands are not implemented. Terminal
   key auto-repeat is a host event-adaptation concern, not that repeat command.
-  Unknown keys fall through to the host; this is not a terminal backend,
-  harness or TUI application.
+  Unadmitted key codes return `Ignored` without resetting the vertical goal or
+  consuming a pending prefix; the TUI routes the outcome. BackTab normalizes to
+  Tab locally. Terminal press/repeat filtering and exact Ctrl+H normalization
+  remain at the TUI input boundary; this is not a harness-independent editor
+  crate or a terminal backend.

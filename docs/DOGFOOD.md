@@ -22,7 +22,7 @@ For the real-terminal check, run the printed Hunk command yourself. Verify the f
 
 Outstanding M3 owner acceptance, whenever the Mac is available. Nothing in Demi has run on macOS. Needs the Xcode Command Line Tools (`xcode-select --install`) for the C build of `helix-core`'s `tree-house` and SQLite. Stop at the first failure:
 
-1. `cargo test --workspace --locked` (needs Python 3 for the PTY tests); report failures with output.
+1. `cargo test --workspace --locked` (the TUI PTY tests are in Rust; some other integration fixtures still use Python 3); report failures with output.
 2. Dispatch two or three short isolated workers, open the TUI, answer a question, attach to one (`space a`) and return. Quit the terminal application itself (Cmd+Q) while an agent is busy: agents should survive under launchd (unverified; [ROADMAP › Owner checks](ROADMAP.md#owner-checks)). Watch the socket under `/tmp`, flock, zmx attach and exit watch, terminal restore after attach and `$EDITOR`, kitty keyboard handling.
 3. Sleep and wake with an agent busy, then `demi ls`.
 

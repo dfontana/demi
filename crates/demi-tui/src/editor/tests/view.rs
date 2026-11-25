@@ -1,20 +1,20 @@
-use demi_editor::layout::{render_body, rows, wrap_line};
-mod support;
-use demi_editor::widget::EditorView;
-use demi_editor::{Editor, Key, KeyCode, Mode, Outcome};
+use super::support::{chars, key};
+use crate::editor::layout::{rows, wrap_line};
+use crate::editor::view;
+use crate::editor::{Editor, Mode, Outcome};
+use crossterm::event::KeyCode;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier};
-use support::{chars, editor_styles};
+use ratatui::style::{Color, Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-fn key(editor: &mut Editor, code: KeyCode) {
-    let _ = editor.handle_key(Key::new(code));
+fn press_key(editor: &mut Editor, code: KeyCode) {
+    let _ = editor.handle_key(key(code));
 }
 
 fn normal_at(editor: &mut Editor, column: usize) {
-    key(editor, KeyCode::Esc);
+    press_key(editor, KeyCode::Esc);
     chars(editor, "gh");
     for _ in 0..column {
         chars(editor, "l");
@@ -23,40 +23,16 @@ fn normal_at(editor: &mut Editor, column: usize) {
 
 fn render(editor: &Editor, area: Rect) -> (Buffer, Option<Position>) {
     let mut buffer = Buffer::empty(area);
-    let cursor = EditorView {
-        editor,
-        styles: editor_styles(Color::Blue),
-    }
-    .render_with_cursor(area, &mut buffer);
+    let cursor = view::draw(editor, area, &mut buffer, Style::new().fg(Color::Blue));
     (buffer, cursor)
 }
 
-fn assert_layout_widget_parity(editor: &Editor, content_width: usize) {
-    let visual_rows = rows(editor, content_width);
-    let expected = render_body(editor, content_width + 1);
-    assert_eq!(expected.len(), visual_rows.len());
-
-    // Two borders plus the widget's reserved cursor column.
-    let area = Rect::new(
-        3,
-        5,
-        (content_width + 3) as u16,
-        (visual_rows.len() + 2) as u16,
-    );
-    let (buffer, _) = render(editor, area);
-    for (row_index, line) in expected.iter().enumerate() {
-        let y = area.y + 1 + row_index as u16;
-        let mut x = area.x + 1;
-        for grapheme in line.graphemes(true) {
-            assert_eq!(
-                buffer[(x, y)].symbol(),
-                grapheme,
-                "layout/widget mismatch at row {row_index}, column {} for {line:?}",
-                x - area.x - 1
-            );
-            x += grapheme.width().max(1) as u16;
-        }
-    }
+fn body_line(buffer: &Buffer, area: Rect, row: u16) -> String {
+    (area.x + 1..area.right().saturating_sub(2))
+        .map(|x| buffer[(x, row)].symbol())
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 #[test]
@@ -65,15 +41,10 @@ fn trailing_terminator_does_not_add_a_visual_row() {
     let visual_rows = rows(&editor, 40);
     assert_eq!(visual_rows.len(), 1);
     assert_eq!(visual_rows[0].text, "plain");
-    assert_eq!(render_body(&editor, 40), ["plain"]);
-    assert_eq!(
-        EditorView {
-            editor: &editor,
-            styles: editor_styles(Color::Blue),
-        }
-        .desired_height(40, 10),
-        3
-    );
+    assert_eq!(view::desired_height(&editor, 40, 10), 3);
+    let area = Rect::new(0, 0, 43, 3);
+    let (buffer, _) = render(&editor, area);
+    assert_eq!(body_line(&buffer, area, 1), "plain");
 
     let multiline = Editor::new("first\nsecond");
     let visual_rows = rows(&multiline, 40);
@@ -106,17 +77,23 @@ fn trailing_terminator_does_not_add_a_visual_row() {
 
     let wrapped = Editor::new("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu");
     assert_eq!(
-        render_body(&wrapped, 32),
+        rows(&wrapped, 31)
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>(),
         [
-            "alpha beta gamma delta epsilon",
-            "zeta eta theta iota kappa",
+            "alpha beta gamma delta epsilon ",
+            "zeta eta theta iota kappa ",
             "lambda mu"
         ]
     );
     let hard_wrapped = Editor::new("alpha beta boundarywordxyz omega theta iota kappa");
     assert_eq!(
-        render_body(&hard_wrapped, 32),
-        ["alpha beta boundarywordxyz", "omega theta iota kappa"]
+        rows(&hard_wrapped, 31)
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha beta boundarywordxyz ", "omega theta iota kappa"]
     );
 }
 
@@ -153,12 +130,11 @@ fn wrapped_rows_keep_character_offsets_and_tab_stops_from_the_logical_column() {
             .collect::<Vec<_>>(),
         [("abcd", 0, 0), ("e\t", 4, 4), ("X", 6, 8)]
     );
-    assert_eq!(render_body(&editor, 5), ["abcd", "e", "X"]);
-    assert_layout_widget_parity(&editor, 4);
-
     let area = Rect::new(0, 0, 7, 5);
     let (buffer, cursor) = render(&editor, area);
-    assert_eq!(buffer[(1, 2)].symbol(), "e");
+    assert_eq!(body_line(&buffer, area, 1), "abcd");
+    assert_eq!(body_line(&buffer, area, 2), "e");
+    assert_eq!(body_line(&buffer, area, 3), "X");
     for x in 2..=4 {
         assert_eq!(buffer[(x, 2)].symbol(), " ", "tab cell at x={x}");
     }
@@ -176,8 +152,11 @@ fn wrapped_rows_keep_character_offsets_and_tab_stops_from_the_logical_column() {
             .collect::<Vec<_>>(),
         [("ab", 0, 0), ("c\t", 2, 2), ("X", 4, 4)]
     );
-    assert_eq!(render_body(&narrow, 3), ["ab", "c", "X"]);
-    assert_layout_widget_parity(&narrow, 2);
+    let area = Rect::new(0, 0, 5, 5);
+    let (buffer, _) = render(&narrow, area);
+    assert_eq!(body_line(&buffer, area, 1), "ab");
+    assert_eq!(body_line(&buffer, area, 2), "c");
+    assert_eq!(body_line(&buffer, area, 3), "X");
 
     normal_at(&mut narrow, 3);
     chars(&mut narrow, "vl");
@@ -203,14 +182,7 @@ fn tiny_and_zero_sized_rectangles_are_safe() {
         assert_eq!(buffer.area, area);
     }
 
-    assert_eq!(
-        EditorView {
-            editor: &editor,
-            styles: editor_styles(Color::Blue),
-        }
-        .desired_height(0, 0),
-        3
-    );
+    assert_eq!(view::desired_height(&editor, 0, 0), 3);
 }
 
 #[test]
@@ -224,17 +196,17 @@ fn content_width_and_height_account_for_borders_and_the_cursor_column() {
         (7, 4),
         (u16::MAX, 65_532),
     ] {
-        assert_eq!(EditorView::content_width(width), expected);
+        assert_eq!(view::content_width(width), expected);
     }
 
     let editor = Editor::new("abcd");
-    let view = EditorView {
-        editor: &editor,
-        styles: editor_styles(Color::Blue),
-    };
     for (width, expected) in [(0, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 3)] {
-        assert_eq!(view.desired_height(width, 10), expected, "width {width}");
-        assert_eq!(view.desired_height(width, 0), 3);
+        assert_eq!(
+            view::desired_height(&editor, width, 10),
+            expected,
+            "width {width}"
+        );
+        assert_eq!(view::desired_height(&editor, width, 0), 3);
     }
 }
 
@@ -242,9 +214,9 @@ fn content_width_and_height_account_for_borders_and_the_cursor_column() {
 fn regex_prompt_keeps_its_border_label_and_consumes_accept_or_cancel() {
     for finish in [KeyCode::Enter, KeyCode::Esc] {
         let mut editor = Editor::new("a1 b22 c333");
-        key(&mut editor, KeyCode::Esc);
+        press_key(&mut editor, KeyCode::Esc);
         chars(&mut editor, "%");
-        let original = editor.selection();
+        let original = editor.selection_snapshot();
         chars(&mut editor, "s[0-9]+");
         let area = Rect::new(3, 4, 40, 5);
         let (buffer, _) = render(&editor, area);
@@ -252,9 +224,9 @@ fn regex_prompt_keeps_its_border_label_and_consumes_accept_or_cancel() {
             .map(|x| buffer[(x, area.bottom() - 1)].symbol())
             .collect();
         assert!(bottom.contains(" s/ [0-9]+█ "), "{bottom}");
-        assert_eq!(editor.selection().len(), 3, "live preview");
+        assert_eq!(editor.selection_snapshot().len(), 3, "live preview");
 
-        assert_eq!(editor.handle_key(Key::new(finish)), Outcome::Handled);
+        assert_eq!(editor.handle_key(key(finish)), Outcome::Handled);
         let (buffer, _) = render(&editor, area);
         let bottom: String = (area.x..area.right())
             .map(|x| buffer[(x, area.bottom() - 1)].symbol())
@@ -262,9 +234,9 @@ fn regex_prompt_keeps_its_border_label_and_consumes_accept_or_cancel() {
         assert!(bottom.contains(" NORMAL "), "{bottom}");
         assert!(!bottom.contains(" s/ "), "{bottom}");
         if finish == KeyCode::Esc {
-            assert_eq!(editor.selection(), original);
+            assert_eq!(editor.selection_snapshot(), original);
         } else {
-            assert_eq!(editor.selection().len(), 3);
+            assert_eq!(editor.selection_snapshot().len(), 3);
         }
         assert_eq!(editor.text(), "a1 b22 c333");
     }
@@ -299,10 +271,10 @@ fn vertical_scrolling_keeps_the_cursor_visible() {
 #[test]
 fn vertical_navigation_and_rendered_cursor_share_the_viewport_width() {
     let mut editor = Editor::new("abcdefghij");
-    // The widget's area is seven columns: two borders and the reserved cursor
+    // The editor's area is seven columns: two borders and the reserved cursor
     // column leave the same four text columns used by navigation.
-    editor.set_viewport_width(EditorView::content_width(7));
-    key(&mut editor, KeyCode::Up);
+    editor.set_viewport_width(view::content_width(7));
+    press_key(&mut editor, KeyCode::Up);
     assert_eq!(editor.cursor_offset(), 6);
 
     let area = Rect::new(0, 0, 7, 5);
@@ -315,19 +287,19 @@ fn vertical_navigation_and_rendered_cursor_share_the_viewport_width() {
 #[test]
 fn cursor_on_a_newline_and_after_it_uses_the_expected_visual_line() {
     let mut editor = Editor::new("ab\ncd");
-    key(&mut editor, KeyCode::Left);
-    key(&mut editor, KeyCode::Left);
-    key(&mut editor, KeyCode::Left);
+    press_key(&mut editor, KeyCode::Left);
+    press_key(&mut editor, KeyCode::Left);
+    press_key(&mut editor, KeyCode::Left);
     assert_eq!(editor.cursor_offset(), 2);
 
     let area = Rect::new(0, 0, 12, 5);
     let (_, cursor) = render(&editor, area);
     assert_eq!(cursor, Some(Position::new(3, 1)));
 
-    key(&mut editor, KeyCode::Left);
+    press_key(&mut editor, KeyCode::Left);
     assert_eq!(editor.cursor_offset(), 1);
-    key(&mut editor, KeyCode::Right);
-    key(&mut editor, KeyCode::Right);
+    press_key(&mut editor, KeyCode::Right);
+    press_key(&mut editor, KeyCode::Right);
     assert_eq!(editor.cursor_offset(), 3);
     let (_, cursor) = render(&editor, area);
     assert_eq!(cursor, Some(Position::new(1, 2)));
@@ -338,7 +310,7 @@ fn normal_mode_multigrapheme_selection_is_highlighted() {
     let mut editor = Editor::new("abcd");
     normal_at(&mut editor, 0);
     chars(&mut editor, "vll");
-    key(&mut editor, KeyCode::Esc);
+    press_key(&mut editor, KeyCode::Esc);
     assert_eq!(editor.mode(), Mode::Normal);
 
     let area = Rect::new(0, 0, 12, 4);
@@ -354,7 +326,7 @@ fn normal_mode_multigrapheme_selection_is_highlighted() {
 fn review_renders_all_visible_rows_below_the_primary_cursor() {
     for text in ["first\nsecond\nthird", "abcdefghijklmno"] {
         let mut editor = Editor::new(text);
-        key(&mut editor, KeyCode::Esc);
+        press_key(&mut editor, KeyCode::Esc);
         chars(&mut editor, "gg");
         let area = Rect::new(4, 6, 8, 6);
         let (buffer, cursor) = render(&editor, area);
@@ -380,11 +352,11 @@ fn review_secondary_block_cursors_are_visible_in_every_mode() {
         ("a", Mode::Insert, 1),
     ] {
         let mut editor = Editor::new("ab\ncd");
-        key(&mut editor, KeyCode::Esc);
+        press_key(&mut editor, KeyCode::Esc);
         chars(&mut editor, "ggC");
         chars(&mut editor, suffix);
         assert_eq!(editor.mode(), mode);
-        assert_eq!(editor.selection().len(), 2);
+        assert_eq!(editor.selection_snapshot().len(), 2);
         let (buffer, cursor) = render(&editor, Rect::new(0, 0, 12, 5));
         assert_eq!(cursor, Some(Position::new(1 + column, 2)));
         assert_eq!(buffer[(1 + column, 1)].bg, Color::Cyan, "{mode:?}/{suffix}");
@@ -410,10 +382,10 @@ fn review_secondary_cursors_cover_wide_graphemes_and_virtual_line_end_cells() {
     ] {
         for suffix in ["", "v", "i"] {
             let mut editor = Editor::new(text);
-            key(&mut editor, KeyCode::Esc);
+            press_key(&mut editor, KeyCode::Esc);
             chars(&mut editor, setup);
             chars(&mut editor, suffix);
-            assert_eq!(editor.selection().len(), 2);
+            assert_eq!(editor.selection_snapshot().len(), 2);
             let (buffer, cursor) = render(&editor, Rect::new(2, 3, 12, 5));
             assert_eq!(cursor, Some(Position::new(2 + cursor_x, 5)));
             for dx in 0..width {
@@ -432,14 +404,14 @@ fn review_secondary_cursors_cover_wide_graphemes_and_virtual_line_end_cells() {
 fn review_secondary_eof_cursor_below_the_primary_is_painted_in_all_modes() {
     for suffix in ["", "v", "i"] {
         let mut editor = Editor::new("ab\r\ncd");
-        key(&mut editor, KeyCode::Esc);
+        press_key(&mut editor, KeyCode::Esc);
         chars(&mut editor, r"%s\r\n");
-        key(&mut editor, KeyCode::Enter);
+        press_key(&mut editor, KeyCode::Enter);
         chars(&mut editor, suffix);
-        assert_eq!(editor.selection().len(), 2);
-        assert_eq!(editor.primary_selection_index(), 0);
-        let secondary = editor.selection()[1];
-        assert_eq!(secondary.cursor, editor.text().chars().count());
+        assert_eq!(editor.selection_snapshot().len(), 2);
+        assert_eq!(editor.sel.primary_index(), 0);
+        let secondary = editor.selection_snapshot()[1];
+        assert_eq!(secondary.2, editor.text().chars().count());
         let (buffer, cursor) = render(&editor, Rect::new(0, 0, 12, 5));
         assert_eq!(cursor, Some(Position::new(3, 1)));
         assert_eq!(buffer[(3, 2)].symbol(), " ");
@@ -458,7 +430,7 @@ fn label_prefix_hides_nonmatching_gw_targets() {
         .collect::<Vec<_>>()
         .join(" ");
     let mut editor = Editor::new(&text);
-    key(&mut editor, KeyCode::Esc);
+    press_key(&mut editor, KeyCode::Esc);
     chars(&mut editor, "gggw");
     chars(&mut editor, "b");
 

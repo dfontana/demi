@@ -4,13 +4,36 @@
 
 use super::*;
 
+mod lifecycle;
+
+fn start(task: &str) -> Value {
+    json!({"expect":{"type":"prompt","message":task,"streamingBehavior":"steer"},"emit":[
+        {"reply":{"success":true,"data":{"disposition":"started"}}},
+        {"record":{"type":"agent_start"}},
+        user_text(task)
+    ]})
+}
+
+fn user_text(task: &str) -> Value {
+    json!({"record":{"type":"message_end","message":{"role":"user","content":task}}})
+}
+
 #[test]
 fn capacity_waiting_or_idle_parents_hold_no_slot_their_children_need() {
     let mut w = World::new();
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let parent = c.spawn(&w.path("work"), &busy());
+    w.expect_case("worker", vec![start("occupy parent slot"),
+        json!({"expect":{"type":"clear_queue"},"emit":[{"reply":{"success":true,"data":{"steering":[],"followUp":[]}}}]}),
+        json!({"expect":{"type":"abort"},"emit":[
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":true}},
+            {"reply":{"success":true}}
+        ]})
+    ]);
+    w.expect_prompt("child task", "child finished");
+    let parent = c.spawn(&w.path("work"), "occupy parent slot");
     c.working(&parent);
     let child = w.agent_client(&parent).spawn(&w.path("work"), "child task");
     assert_eq!(
@@ -37,6 +60,7 @@ fn capacity_waiting_or_idle_parents_hold_no_slot_their_children_need() {
     assert_eq!(woke["deliveries"][0]["workerId"], child, "{woke}");
 
     // Back from its wait and still mid-turn, the parent holds the slot again.
+    w.expect_prompt("next task", "from the queue");
     let next = c.spawn(&w.path("work"), "next task");
     assert_eq!(c.row(&next)["lifecycle"]["state"], "queued");
     // Settled but alive, it holds none: the queue drains at once.
@@ -45,6 +69,7 @@ fn capacity_waiting_or_idle_parents_hold_no_slot_their_children_need() {
     assert_eq!(c.row(&parent)["lifecycle"]["state"], "running");
     assert_eq!(c.row(&parent)["status"], "idle");
     // An idle worker never blocks a new dispatch.
+    w.expect_prompt("admitted beside idle workers", "done beside idle workers");
     let more = c.spawn(&w.path("work"), "admitted beside idle workers");
     c.idle(&more);
 }
@@ -55,7 +80,8 @@ fn capacity_sends_to_a_queued_agent_are_held_durably_and_delivered_on_admission(
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let holder = c.spawn(&w.path("work"), &busy());
+    w.expect_case("worker", vec![start("hold capacity")]);
+    let holder = c.spawn(&w.path("work"), "hold capacity");
     c.working(&holder);
     let queued = c.spawn(&w.path("work"), "first task");
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
@@ -73,6 +99,18 @@ fn capacity_sends_to_a_queued_agent_are_held_durably_and_delivered_on_admission(
     // An agent's send is held already attributed; the owner's stay plain.
     let director = c.id("director.ensure", json!({}));
     let director_name = c.row(&director)["name"].as_str().unwrap().to_owned();
+    let director_note = agent_msg(&director_name, &director, "director note");
+    let queued_reply = json!({"reply":{"success":true,"data":{"disposition":"queued"}}});
+    w.expect_case("worker", vec![
+        start("first task"),
+        json!({"expect":{"type":"prompt","message":"second note","streamingBehavior":"steer"},"emit":[queued_reply]}),
+        json!({"expect":{"type":"prompt","message":"third note","streamingBehavior":"followUp"},"emit":[queued_reply]}),
+        json!({"expect":{"type":"prompt","message":director_note,"streamingBehavior":"followUp"},"emit":[
+            queued_reply, user_text("second note"), user_text("third note"), user_text(&director_note),
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":false}}
+        ]})
+    ]);
     assert_eq!(
         w.agent_client(&director).ok(
             "agents.send",
@@ -101,9 +139,27 @@ fn capacity_sends_to_a_queued_agent_are_held_durably_and_delivered_on_admission(
             "first task".to_owned(),
             "second note".to_owned(),
             "third note".to_owned(),
-            agent_msg(&director_name, &director, "director note"),
+            director_note,
         ]
     );
+}
+
+fn staged_batch(w: &World, seed: &str, held: &[String]) {
+    let mut exchanges = vec![start(seed)];
+    exchanges.extend(held.iter().enumerate().map(|(index, text)| {
+        let mut emit = vec![
+            json!({"reply":{"success":true,"data":{"disposition":"queued"}}}),
+            user_text(text),
+        ];
+        if index + 1 == held.len() {
+            emit.extend([
+                json!({"record":{"type":"agent_end","messages":[],"willRetry":false}}),
+                json!({"record":{"type":"agent_settled","aborted":false}}),
+            ]);
+        }
+        json!({"expect":{"type":"prompt","message":text,"streamingBehavior":"steer"},"emit":emit})
+    }));
+    w.expect_case("worker", exchanges);
 }
 
 #[test]
@@ -112,10 +168,13 @@ fn accepted_capacity_sends_cross_the_bounded_pipe_and_keep_live_send_order() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let holder = c.spawn(&w.path("work"), &busy());
+    let blocker = busy(&w, "hold capacity for line limit");
+    let holder = c.spawn(&w.path("work"), &blocker);
     c.working(&holder);
     let queued = c.spawn(&w.path("work"), "line seed");
     let followups: Vec<_> = (0..140).map(|i| format!("line-followup-{i:03}")).collect();
+    staged_batch(&w, "line seed", &followups);
+    w.expect_prompt("live-after-accepted-batch", "live send reached Pi");
     for text in &followups {
         assert_eq!(
             c.ok("agents.send", json!({"id":queued,"text":text})),
@@ -143,7 +202,7 @@ fn accepted_capacity_sends_cross_the_bounded_pipe_and_keep_live_send_order() {
             json!({"id":live_id,"text":"live-after-accepted-batch"}),
         )
     });
-    c.ok("agents.interrupt", json!({"id":holder}));
+    c.ok("agents.stop", json!({"id":holder,"mode":"kill"}));
     let live_result = live.join().unwrap();
     c.idle(&queued);
     let expected: Vec<_> = std::iter::once("line seed".to_owned())
@@ -210,7 +269,8 @@ fn accepted_capacity_sends_cross_the_bounded_pipe_byte_limit_in_fifo() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let holder = c.spawn(&w.path("work"), &busy());
+    let blocker = busy(&w, "hold capacity for byte limit");
+    let holder = c.spawn(&w.path("work"), &blocker);
     c.working(&holder);
     let queued = c.spawn(&w.path("work"), "byte seed");
     // One Pi input line is capped at 8 MiB; 17 individually valid 1 MiB
@@ -218,6 +278,7 @@ fn accepted_capacity_sends_cross_the_bounded_pipe_byte_limit_in_fifo() {
     let followups: Vec<_> = (0..17)
         .map(|i| format!("byte-followup-{i:02}-{}", "x".repeat(1 << 20)))
         .collect();
+    staged_batch(&w, "byte seed", &followups);
     for text in &followups {
         assert_eq!(
             c.ok("agents.send", json!({"id":queued,"text":text})),
@@ -225,7 +286,7 @@ fn accepted_capacity_sends_cross_the_bounded_pipe_byte_limit_in_fifo() {
             "every queued send is acknowledged before admission"
         );
     }
-    c.ok("agents.interrupt", json!({"id":holder}));
+    c.ok("agents.stop", json!({"id":holder,"mode":"kill"}));
     c.idle(&queued);
     let expected: Vec<_> = std::iter::once("byte seed".to_owned())
         .chain(followups)
@@ -260,7 +321,12 @@ fn staged_slash_preflight_preserves_prompt_order_and_origin_reduction() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let holder = c.spawn(&w.path("work"), &busy());
+    let mut telemetry = common::pi_telemetry();
+    telemetry[1]["emit"][0]["reply"]["data"]["commands"] =
+        json!([{"name":"fix-tests","source":"template","description":"A fixture prompt template"}]);
+    w.scripted(json!({"reusable":telemetry,"cases":[]}));
+    let blocker = busy(&w, "hold capacity for slash preflight");
+    let holder = c.spawn(&w.path("work"), &blocker);
     c.working(&holder);
     let target = c.spawn(&w.path("work"), "before slash");
     let director = c.id("director.ensure", json!({}));
@@ -279,7 +345,15 @@ fn staged_slash_preflight_preserves_prompt_order_and_origin_reduction() {
         "queued"
     );
 
-    c.ok("agents.interrupt", json!({"id":holder}));
+    staged_batch(
+        &w,
+        "before slash",
+        &[
+            "/fix-tests run".into(),
+            agent_msg(&director_name, &director, "after slash"),
+        ],
+    );
+    c.ok("agents.stop", json!({"id":holder,"mode":"kill"}));
     c.idle(&target);
     let entries = c.transcript(&target)["entries"].clone();
     let users: Vec<_> = entries
@@ -318,7 +392,9 @@ fn capacity_limits_reload_from_config_without_a_restart() {
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let holder = c.spawn(&w.path("work"), &busy());
+    w.expect_case("worker", vec![start("hold only slot")]);
+    w.expect_prompt("waits for a raised limit", "new limit admitted me");
+    let holder = c.spawn(&w.path("work"), "hold only slot");
     c.working(&holder);
     let queued = c.spawn(&w.path("work"), "waits for a raised limit");
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
@@ -368,14 +444,28 @@ fn capacity_limits_reload_from_config_without_a_restart() {
 #[test]
 fn usage_and_context_refresh_at_turn_end_while_the_run_continues() {
     let mut w = World::new();
+    let mut telemetry = common::pi_telemetry();
+    telemetry
+        .as_array_mut()
+        .unwrap()
+        .retain(|exchange| exchange["expect"]["type"] != "get_session_stats");
+    w.scripted(json!({"reusable":telemetry,"steps":[
+        start("first turn"),
+        {"expect":{"type":"prompt","message":"second turn","streamingBehavior":"followUp"},"emit":[
+            {"reply":{"success":true,"data":{"disposition":"queued"}}},
+            {"record":{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"first reply"}]},"toolResults":[]}},
+            user_text("second turn")
+        ]},
+        {"expect":{"type":"get_session_stats"},"emit":[{"reply":{"success":true,"data":{"tokens":{"input":10},"contextUsage":{"contextWindow":8192,"tokens":10}}}}]}
+    ]}));
     w.start();
     let mut c = w.client();
-    let id = c.spawn(&w.path("work"), &slow("first turn", 1, 1_000));
+    let id = c.spawn(&w.path("work"), "first turn");
     c.working(&id);
-    // Queued behind the first turn: the run continues into a long second turn.
+    // Pi consumes the queued follow-up after turn_end without ending the run.
     c.ok(
         "agents.send",
-        json!({"id":id,"text":busy(),"mode":"follow_up"}),
+        json!({"id":id,"text":"second turn","mode":"follow_up"}),
     );
     let row = c.until(&id, "usage while still mid-run", |r| {
         r["usage"]["context"]["window"].is_u64() && r["status"] != "idle"

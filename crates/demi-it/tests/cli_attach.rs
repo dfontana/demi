@@ -1,4 +1,4 @@
-//! CLI and TUI attach handoff against the real daemon with fake Pi and zmx.
+//! CLI and TUI attach handoff against the real daemon with scripted RPC and zmx fixtures.
 //! The fake foreground zmx exits immediately to model Ctrl-\\ detaching while
 //! leaving its session (and the single-writer lease) alive.
 
@@ -8,23 +8,62 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::net::UnixListener,
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::Path,
+    process::Command,
     time::{Duration, Instant},
 };
 mod common;
-use common::{BIN, WAIT, World, process_alive, wait, wait_for_interval};
+#[path = "common/pty.rs"]
+#[allow(
+    dead_code,
+    reason = "this suite shares the PTY driver but not the TUI socket peer"
+)]
+mod pty;
+use common::{BIN, WAIT, World, wait, wait_for_child_exit, wait_for_interval};
+use pty::TuiPty;
+
+fn gated_exchange(input: &str, output: &str, gate: &std::path::Path) -> Value {
+    let mut exchange = common::pi_text_exchange(input, output);
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(1, json!({"wait":gate}));
+    exchange
+}
+
+const PI_WRAPPER: &str = r#"#!/bin/sh
+root=${0%/*}
+n=0
+if [ -r "$root/pi-launch-count" ]; then IFS= read -r n < "$root/pi-launch-count"; fi
+n=$((n + 1))
+printf '%s\0' "$@" > "$root/pi-argv-$n"
+printf '%s\n' "$n" > "$root/pi-launch-count"
+if [ "$1" = "--mode" ] && [ "$2" = "rpc" ]; then
+  exec "$DEMI_TEST_BIN" scripted-pi "$@"
+fi
+: > "$HOME/attached-$DEMI_AGENT_ID"
+while [ ! -e "$HOME/finish-$DEMI_AGENT_ID" ]; do sleep 0.02; done
+exit "${DEMI_TEST_TUI_EXIT:-0}"
+"#;
 
 impl World {
     fn new() -> Self {
         let mut world = Self::sandbox();
         fs::create_dir(world.path("work/agent-cwd")).unwrap();
-        fs::write(world.path("pi.py"), PI).unwrap();
+        fs::write(world.path("pi-wrapper.sh"), PI_WRAPPER).unwrap();
+        fs::set_permissions(
+            world.path("pi-wrapper.sh"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
         fs::write(world.path("zmx.py"), ZMX).unwrap();
         fs::write(world.path("jj.toml"), "").unwrap();
         world.extra_env.extend([
+            ("DEMI_TEST_BIN".into(), BIN.into()),
             (
                 "DEMI_PI_COMMAND".into(),
-                json!(["python3", world.path("pi.py"), BIN]).to_string(),
+                json!([world.path("pi-wrapper.sh")]).to_string(),
             ),
             // Spaces/metacharacters must reach zmx as argv, not a shell string.
             (
@@ -76,10 +115,21 @@ impl World {
     }
 
     fn pi_argv(&self) -> Vec<Vec<String>> {
-        fs::read_to_string(self.path("home/pi-argv.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
+        let count = fs::read_to_string(self.path("pi-launch-count"))
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        (1..=count)
+            .map(|n| {
+                let bytes = fs::read(self.path(&format!("pi-argv-{n}"))).unwrap();
+                let mut args: Vec<_> = bytes.split(|b| *b == 0).collect();
+                if args.last().is_some_and(|arg| arg.is_empty()) {
+                    args.pop();
+                }
+                args.into_iter()
+                    .map(|part| String::from_utf8(part.to_vec()).unwrap())
+                    .collect()
+            })
             .collect()
     }
 
@@ -99,85 +149,42 @@ impl World {
     }
 
     fn tui_attach(&self, expected_calls: usize) {
-        let driver = r#"
-import fcntl, json, os, pty, select, signal, struct, sys, termios, time
-binary = os.environ['DEMI_BIN']
-pid, fd = pty.fork()
-if pid == 0:
-    os.execve(binary, [binary], os.environ.copy())
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 28, 100, 0, 0))
-buf = bytearray()
-cpr_replied = False
-def collect(until, timeout):
-    global cpr_replied
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        ready, _, _ = select.select([fd], [], [], 0.08)
-        if ready:
-            try: data = os.read(fd, 65536)
-            except OSError: return False
-            if not data: return False
-            buf.extend(data)
-            if bytes([27]) + b'[6n' in buf and not cpr_replied:
-                os.write(fd, bytes([27]) + b'[1;1R')
-                cpr_replied = True
-            if until in buf: return True
-    return False
-if not collect(b'w1', 12):
-    os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
-    print('TUI did not render the agent tree', file=sys.stderr); sys.exit(2)
-time.sleep(0.12)
-os.write(fd, b'j')
-time.sleep(0.12)
-os.write(fd, b' ')
-time.sleep(0.12)
-os.write(fd, b'a')
-path = os.path.join(os.environ['HOME'], 'host-calls.jsonl')
-deadline = time.monotonic() + 12
-while time.monotonic() < deadline:
-    try:
-        with open(path) as f: count = len(f.readlines())
-    except FileNotFoundError: count = 0
-    if count >= int(os.environ['DEMI_EXPECTED_CALLS']): break
-    time.sleep(0.05)
-else:
-    os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
-    print('TUI attach callback did not invoke zmx', file=sys.stderr); sys.exit(3)
-os.write(fd, b'q')
-deadline = time.monotonic() + 8
-while time.monotonic() < deadline:
-    got, status = os.waitpid(pid, os.WNOHANG)
-    if got == pid: break
-    collect(b'__never__', 0.1)
-else:
-    os.kill(pid, signal.SIGKILL); os.waitpid(pid, 0)
-    print('TUI did not exit after q', file=sys.stderr); sys.exit(4)
-try:
-    while True:
-        ready, _, _ = select.select([fd], [], [], 0.05)
-        if not ready: break
-        data = os.read(fd, 65536)
-        if not data: break
-        buf.extend(data)
-except OSError: pass
-if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-    print('TUI exited unsuccessfully: status=%r tail=%r' % (status, bytes(buf[-1000:])), file=sys.stderr); sys.exit(5)
-if b'\x1b[?1049l' not in buf:
-    print('TUI did not restore the alternate screen', file=sys.stderr); sys.exit(6)
-"#;
-        let output = self
-            .cmd("python3")
-            .arg("-c")
-            .arg(driver)
-            .env("DEMI_BIN", BIN)
-            .env("DEMI_EXPECTED_CALLS", expected_calls.to_string())
-            .output()
-            .expect("python3 with stdlib pty is required for this test");
+        let mut terminal = TuiPty::spawn(self, 28, 120, &[]);
+        terminal.wait_for("worker in tree", WAIT, |t| {
+            t.shown("w1") && t.shown("q quit")
+        });
+        if !terminal.shown("w1 Pi") {
+            terminal.key(b"j");
+        }
+        terminal.wait_for("worker selected", WAIT, |t| t.shown("w1 Pi"));
+        terminal.send(b" a");
+        const ENTER_ALT: &[u8] = b"\x1b[?1049h";
+        const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
+        terminal.wait_for("zmx client detached and lease retained", WAIT, |t| {
+            let calls = self.host_calls();
+            let session = calls
+                .first()
+                .and_then(|call| call["argv"].as_array()?.last()?.as_str());
+            let last_enter = t
+                .output()
+                .windows(ENTER_ALT.len())
+                .rposition(|w| w == ENTER_ALT);
+            let last_leave = t
+                .output()
+                .windows(LEAVE_ALT.len())
+                .rposition(|w| w == LEAVE_ALT);
+            calls.len() == expected_calls
+                && last_leave.is_some()
+                && last_enter > last_leave
+                && session.is_some_and(|session| t.shown(&format!("lease retained for {session}")))
+        });
+        let before_quit = terminal.output().len();
+        terminal.quit();
         assert!(
-            output.status.success(),
-            "TUI PTY failed: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            terminal.output()[before_quit..]
+                .windows(LEAVE_ALT.len())
+                .any(|w| w == LEAVE_ALT),
+            "quit did not restore the normal screen after returning from attach"
         );
     }
 }
@@ -186,6 +193,24 @@ if b'\x1b[?1049l' not in buf:
 fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     let world = World::new();
     let cwd = world.path("work/agent-cwd");
+    world.expect_prompt("initial task", "ready");
+    world.expect_case(
+        "worker",
+        vec![
+            json!({
+                "expect":{"type":"clear_queue"},
+                "emit":[{"reply":{"success":true,"data":{"steering":[],"followUp":[]}}}]
+            }),
+            json!({"expect":{"type":"abort"},"emit":[{"reply":{"success":true}}]}),
+        ],
+    );
+    world.expect_case(
+        "worker",
+        vec![json!({
+            "expect":{"type":"get_entries"},
+            "emit":[{"reply":{"success":true,"data":{"entries":[],"leafId":null}}}]
+        })],
+    );
     world.ok(&[
         "dispatch",
         "--cwd",
@@ -196,7 +221,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
         "provider/dispatch-model",
         "--tools",
         "+codemode,-write",
-        "fake:{\"reply\":\"ready\"}",
+        "initial task",
     ]);
     world.idle_polled("w1");
     let launches = world.wait_for_pi_launches(1);
@@ -265,7 +290,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     assert!(
         ["lock", "is live"]
             .iter()
-            .any(|s| String::from_utf8_lossy(&refused.stderr).contains(s)),
+            .any(|text| String::from_utf8_lossy(&refused.stderr).contains(text)),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -291,12 +316,8 @@ fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
     let world = World::new();
     world.config("[director]\nname = 'Demi'\nexclude_tools = ['subagent', 'other_tool']\n");
     let cwd = world.path("work/agent-cwd");
-    world.ok(&[
-        "dispatch",
-        "--cwd",
-        cwd.to_str().unwrap(),
-        "fake:{\"reply\":\"ready\"}",
-    ]);
+    world.expect_prompt("worker task", "ready");
+    world.ok(&["dispatch", "--cwd", cwd.to_str().unwrap(), "worker task"]);
     world.idle_polled("w1");
     world.ok(&["director", "new"]);
     world.idle_polled("Demi");
@@ -347,9 +368,26 @@ fn replacing_an_attached_director_is_refused_without_creating_a_second() {
     assert_eq!(rows[0]["lifecycle"]["state"], "attached");
 }
 
+fn attach_exec(world: &World, agent: &Path) -> Command {
+    let mut command = world.cmd(BIN);
+    command
+        .arg("attach-exec")
+        .arg("--lock")
+        .arg(agent.join("shim.lock"))
+        .arg("--exit")
+        .arg(agent.join("attach.lease123.exit"))
+        .arg("--authority")
+        .arg(agent.join("attach.lease123.authority"))
+        .arg("--");
+    command
+}
+
 #[test]
 fn attach_exec_keeps_the_tty_foreground_and_receipts_terminal_sigint() {
     let world = World::new();
+    let agent = world.path("home/agent");
+    fs::create_dir(&agent).unwrap();
+    fs::write(agent.join("attach.lease123.authority"), b"armed\n").unwrap();
     let child = world.path("interactive.py");
     fs::write(&child, r#"
 import os, signal, time
@@ -364,19 +402,16 @@ while True: time.sleep(1)
 "#).unwrap();
     let driver = r#"
 import json, os, pathlib, pty, select, signal, sys, time
-root = pathlib.Path(os.environ['HOME'])
-agent = root/'agent'; agent.mkdir()
-lock = agent/'shim.lock'
+agent = pathlib.Path(os.environ['HOME'])/'agent'
 receipt = agent/'attach.lease123.exit'
-authority = agent/'attach.lease123.authority'
-authority.write_bytes(b'armed\n')
 pid, fd = pty.fork()
 if pid == 0:
     # The helper must reset the child's signals even when its launcher ignored them.
     for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGHUP): signal.signal(sig, signal.SIG_IGN)
     binary = os.environ['DEMI_BIN']
-    os.execve(binary, [binary, 'attach-exec', '--lock', str(lock), '--exit', str(receipt),
-        '--authority', str(authority), '--', sys.executable, os.environ['INTERACTIVE']], os.environ.copy())
+    os.execve(binary, [binary, 'attach-exec', '--lock', str(agent/'shim.lock'), '--exit', str(receipt),
+        '--authority', str(agent/'attach.lease123.authority'),
+        '--', sys.executable, os.environ['INTERACTIVE']], os.environ.copy())
 buf, reaped = bytearray(), False
 try:
     deadline = time.monotonic() + 10
@@ -416,27 +451,13 @@ finally:
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let agent = world.path("home/agent");
     assert_eq!(
         fs::read_to_string(agent.join("writer.attach-lease123.proof")).unwrap(),
         "attach-lease123 reaped\n"
     );
-    let duplicate = world
-        .cmd(BIN)
-        .args([
-            "attach-exec",
-            "--lock",
-            agent.join("shim.lock").to_str().unwrap(),
-            "--exit",
-            agent.join("attach.lease123.exit").to_str().unwrap(),
-            "--authority",
-            agent.join("attach.lease123.authority").to_str().unwrap(),
-            "--",
-            "true",
-        ])
-        .output()
-        .unwrap();
+    let duplicate = attach_exec(&world, &agent).arg("true").output().unwrap();
     assert_eq!(duplicate.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already resolved"));
     assert_eq!(
         fs::read_to_string(agent.join("attach.lease123.exit")).unwrap(),
         "{\"code\":null,\"signal\":\"SIGINT\"}\n"
@@ -447,27 +468,10 @@ finally:
 fn attach_exec_requires_exact_armed_generation_authority() {
     let world = World::new();
     let agent = world.path("home/authority-agent");
-    fs::create_dir_all(&agent).unwrap();
-    let lock = agent.join("shim.lock");
+    fs::create_dir(&agent).unwrap();
     let exit = agent.join("attach.lease123.exit");
     let authority = agent.join("attach.lease123.authority");
-    let invoke = || {
-        world
-            .cmd(BIN)
-            .args([
-                "attach-exec",
-                "--lock",
-                lock.to_str().unwrap(),
-                "--exit",
-                exit.to_str().unwrap(),
-                "--authority",
-                authority.to_str().unwrap(),
-                "--",
-                "true",
-            ])
-            .output()
-            .unwrap()
-    };
+    let invoke = || attach_exec(&world, &agent).arg("true").output().unwrap();
 
     fs::write(&authority, b"armed").unwrap();
     let refused = invoke();
@@ -480,8 +484,7 @@ fn attach_exec_requires_exact_armed_generation_authority() {
     let allowed = invoke();
     assert!(
         allowed.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&allowed.stdout),
+        "{}",
         String::from_utf8_lossy(&allowed.stderr)
     );
     assert_eq!(
@@ -494,67 +497,41 @@ fn attach_exec_requires_exact_armed_generation_authority() {
 fn attach_exec_crash_without_generation_proof_refuses_replacement_and_leaves_child_alone() {
     let world = World::new();
     let agent = world.path("home/guarded-agent");
-    fs::create_dir_all(&agent).unwrap();
-    let lock = agent.join("shim.lock");
-    let exit = agent.join("attach.lease123.exit");
-    let authority = agent.join("attach.lease123.authority");
-    let child_pid = world.path("home/orphan.pid");
-    fs::write(&authority, b"armed\n").unwrap();
-    let script = "import pathlib,sys,time; pathlib.Path(sys.argv[1]).write_text(str(__import__('os').getpid())); time.sleep(60)";
-    let mut helper = world
-        .cmd(BIN)
-        .args([
-            "attach-exec",
-            "--lock",
-            lock.to_str().unwrap(),
-            "--exit",
-            exit.to_str().unwrap(),
-            "--authority",
-            authority.to_str().unwrap(),
-            "--",
-            "python3",
-            "-c",
-            script,
-            child_pid.to_str().unwrap(),
-        ])
+    fs::create_dir(&agent).unwrap();
+    fs::write(agent.join("attach.lease123.authority"), b"armed\n").unwrap();
+    let child_pid = agent.join("child.pid");
+    let mut helper = attach_exec(&world, &agent)
+        .args(["sh", "-c", r#"printf '%s\n' "$$" > "$0"; exec sleep 60"#])
+        .arg(&child_pid)
         .spawn()
         .unwrap();
-    assert!(wait(|| child_pid.is_file()), "attach child never started");
-    let pid: i32 = fs::read_to_string(&child_pid).unwrap().parse().unwrap();
+    let mut pid = None;
+    let started = wait(|| {
+        pid = fs::read_to_string(&child_pid)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok());
+        pid.is_some()
+    });
     helper.kill().unwrap();
     helper.wait().unwrap();
+    assert!(started, "attach child never started");
+    let pid = Pid::from_raw(pid.unwrap());
 
-    let replacement = world
-        .cmd(BIN)
-        .args([
-            "attach-exec",
-            "--lock",
-            lock.to_str().unwrap(),
-            "--exit",
-            exit.to_str().unwrap(),
-            "--authority",
-            authority.to_str().unwrap(),
-            "--",
-            "true",
-        ])
-        .output()
-        .unwrap();
+    let replacement = attach_exec(&world, &agent).arg("true").output().unwrap();
+    let alive = kill(pid, None).is_ok();
+    if alive {
+        kill(pid, Signal::SIGKILL).unwrap();
+        wait_for_child_exit(pid.as_raw());
+    }
     assert_eq!(replacement.status.code(), Some(125));
     assert!(
         String::from_utf8_lossy(&replacement.stderr).contains("unresolved writer fence"),
         "{}",
         String::from_utf8_lossy(&replacement.stderr)
     );
-    assert!(
-        !exit.exists(),
-        "missing proof must not be replaced by an exit receipt"
-    );
-    assert!(
-        process_alive(pid),
-        "refusing replacement must not kill the old child"
-    );
-    kill(Pid::from_raw(pid), Signal::SIGKILL).unwrap();
-    assert!(wait(|| !process_alive(pid)), "orphaned child did not exit");
+    assert!(!agent.join("attach.lease123.exit").exists());
+    assert!(!agent.join("writer.attach-lease123.proof").exists());
+    assert!(alive, "refusing replacement must not kill the old child");
 }
 
 #[test]
@@ -674,11 +651,12 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
 #[test]
 fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
     let world = World::new();
-    let slow = format!(
-        "fake:{}",
-        json!({"reply": "a b c d e f g h", "chunks": 8, "delay_ms": 400})
+    let gate = world.pi_gate("cancel-wait");
+    world.expect_case(
+        "worker",
+        vec![gated_exchange("slow task", "a b c d e f g h", gate.path())],
     );
-    world.ok(&["dispatch", &slow]);
+    world.ok(&["dispatch", "slow task"]);
     let deadline = Instant::now() + WAIT;
     while world.rows()[0]["status"] != "thinking" {
         assert!(Instant::now() < deadline, "w1 never started thinking");
@@ -725,6 +703,7 @@ fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
     );
 
     // The turn finishes under Demi; no zmx session or client ever starts.
+    gate.release();
     world.idle_polled("w1");
     assert!(world.host_calls().is_empty());
     assert_eq!(
@@ -733,7 +712,8 @@ fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
             .unwrap_or(0),
         0
     );
-    world.ok(&["send", "w1", "fake:{\"reply\":\"still mine\"}"]);
+    world.expect_prompt("still mine", "still mine reply");
+    world.ok(&["send", "w1", "still mine"]);
     world.idle_polled("w1");
     assert!(world.ok(&["show", "w1"]).contains("still mine"));
 }
@@ -741,11 +721,12 @@ fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
 #[test]
 fn hangup_during_the_wait_cancels_the_pending_handoff() {
     let world = World::new();
-    let slow = format!(
-        "fake:{}",
-        json!({"reply": "a b c d e f", "chunks": 6, "delay_ms": 300})
+    let gate = world.pi_gate("hangup-wait");
+    world.expect_case(
+        "worker",
+        vec![gated_exchange("hangup task", "a b c d e f", gate.path())],
     );
-    world.ok(&["dispatch", &slow]);
+    world.ok(&["dispatch", "hangup task"]);
     let deadline = Instant::now() + WAIT;
     while world.rows()[0]["status"] != "thinking" {
         assert!(Instant::now() < deadline, "w1 never started thinking");
@@ -767,6 +748,7 @@ fn hangup_during_the_wait_cancels_the_pending_handoff() {
         stderr.contains("attach cancelled; w1 is running under Demi"),
         "{stderr}"
     );
+    gate.release();
     world.idle_polled("w1");
     assert!(world.host_calls().is_empty());
 }
@@ -793,12 +775,13 @@ fn wait_for_file(path: &std::path::Path) {
 #[test]
 fn ctrl_c_too_late_to_cancel_attaches_instead_of_hiding_pi() {
     let world = World::new();
-    world.ok(&["dispatch", "fake:{\"reply\":\"ready\"}"]);
+    world.expect_prompt("ready task", "ready");
+    world.ok(&["dispatch", "ready task"]);
     world.idle_polled("w1");
     let id = world.rows()[0]["id"].as_str().unwrap().to_owned();
-    // The RPC harness lingers after stdin closes, widening the window
-    // between the turn settling and the zmx session existing.
-    fs::write(world.path("home/pi-slow-exit"), "").unwrap();
+    // The fixture advertises the session but withholds create completion. The
+    // lease is already attached, so Ctrl+C is too late to cancel its handoff.
+    fs::write(world.path("home/zmx-slow-create"), "").unwrap();
     let attach = world
         .cmd(BIN)
         .args(["attach", "w1"])
@@ -806,8 +789,13 @@ fn ctrl_c_too_late_to_cancel_attaches_instead_of_hiding_pi() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    wait_for_file(&world.path(&format!("home/stdin-closed-{id}")));
+    wait_for_file(&world.path("home/zmx-create-started"));
+    wait_for_file(&world.path(&format!("home/state/demi/agents/{id}/exit.1.json")));
     kill(Pid::from_raw(attach.id() as i32), Signal::SIGINT).unwrap();
+    // Give the CLI's signal loop time to issue its cancel probe while create
+    // is still blocked in zmx; releasing immediately can race attach.begin's reply.
+    std::thread::sleep(Duration::from_millis(100));
+    fs::write(world.path("home/zmx-create-release"), "").unwrap();
     let out = attach.wait_with_output().unwrap();
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
@@ -826,7 +814,8 @@ fn ctrl_c_too_late_to_cancel_attaches_instead_of_hiding_pi() {
 #[test]
 fn ctrl_c_before_the_zmx_client_takes_the_terminal_still_ends_the_attach() {
     let world = World::new();
-    world.ok(&["dispatch", "fake:{\"reply\":\"ready\"}"]);
+    world.expect_prompt("ready task", "ready");
+    world.ok(&["dispatch", "ready task"]);
     world.idle_polled("w1");
     fs::write(world.path("home/zmx-slow-client"), "").unwrap();
     let attach = {
@@ -855,34 +844,6 @@ fn ctrl_c_before_the_zmx_client_takes_the_terminal_still_ends_the_attach() {
     );
 }
 
-const PI: &str = r#"
-import sys,os,json,subprocess,threading,time,pathlib,fcntl
-args=sys.argv[2:]; home=pathlib.Path(os.environ['HOME']); ident=os.environ['DEMI_AGENT_ID']
-with open(home/'pi-argv.jsonl','a') as f: f.write(json.dumps(args)+'\n')
-extension=args[args.index('--extension')+1]; assert pathlib.Path(extension).is_file()
-if '--mode' in args:
-    child=subprocess.Popen([sys.argv[1],'fake-pi']+args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
-    lock=threading.Lock()
-    def emit(s):
-        with lock: sys.stdout.write(s); sys.stdout.flush()
-    def pump():
-        for line in child.stdout: emit(line)
-    thread=threading.Thread(target=pump); thread.start()
-    for line in sys.stdin:
-        r=json.loads(line)
-        child.stdin.write(line); child.stdin.flush()
-    child.stdin.close(); child.wait(); thread.join()
-    (home/('stdin-closed-'+ident)).touch()
-    if (home/'pi-slow-exit').exists(): time.sleep(2.5)
-else:
-    assert 'ZMX_SESSION' not in os.environ
-    assert 'DEMI_HEADLESS' not in os.environ
-    with open(home/'state/demi/agents'/ident/'shim.lock','a') as f:
-        try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); sys.exit('demi attach-exec must hold shim.lock')
-        except BlockingIOError: pass
-    while not (home/('finish-'+ident)).exists(): time.sleep(.025)
-"#;
-
 const ZMX: &str = r#"
 import sys,os,json,pathlib,subprocess,time
 home=pathlib.Path(os.environ['HOME'])
@@ -905,6 +866,10 @@ elif args[0]=='attach' and '--labels' in args:
     assert payload['status']['state']=='attached', 'lease intent must exist before zmx create'
     db.close()
     name=args[3]
+    if (home/'zmx-slow-create').exists():
+        (root/(name+'.json')).write_text(json.dumps({'name':name,'pid':0}))
+        (home/'zmx-create-started').touch()
+        while not (home/'zmx-create-release').exists(): time.sleep(.01)
     subprocess.Popen([sys.executable,__file__,'__watch',name]+args[4:],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
     for _ in range(500):
         if (root/(name+'.json')).exists(): break

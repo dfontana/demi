@@ -1,5 +1,5 @@
 //! Process and wire mechanics shared by the integration suites. Scenario
-//! setup, fake scripts, daemon startup/log conventions and assertions stay in
+//! setup, Pi peer scripts, daemon startup/log conventions and assertions stay in
 //! each suite. Compile this as a test module, not into the multicall binary.
 #![allow(dead_code, reason = "each integration suite uses a different subset")]
 
@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -21,16 +21,65 @@ use tempfile::TempDir;
 pub const BIN: &str = env!("CARGO_BIN_EXE_demi-it");
 pub const WAIT: Duration = Duration::from_secs(15);
 
+/// Explicit checkpoint for a peer's deferred output. The peer continues
+/// reading stdin while the emission waits for release.
+pub struct PiGate {
+    path: PathBuf,
+    label: String,
+    listener: UnixListener,
+    _dir: TempDir,
+}
+
+impl PiGate {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Release is permission to emit, not an acknowledgment. Observe the
+    /// resulting Demi event or state before sending a dependent request.
+    pub fn release(self) {
+        self.wait_for_peer().release();
+    }
+
+    /// Observe that the peer matched the RPC without releasing its output.
+    pub fn wait_for_peer(&self) -> PiGateRelease {
+        let mut accepted = None;
+        assert!(
+            wait(|| match self.listener.accept() {
+                Ok((stream, _)) => {
+                    accepted = Some(stream);
+                    true
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+                Err(error) => panic!("accept {}: {error}", self.path.display()),
+            }),
+            "no peer at gate {} ({})",
+            self.label,
+            self.path.display()
+        );
+        PiGateRelease(accepted.unwrap())
+    }
+}
+
+pub struct PiGateRelease(UnixStream);
+
+impl PiGateRelease {
+    pub fn release(mut self) {
+        self.0.write_all(&[1]).unwrap();
+    }
+}
+
 pub struct World {
     tmp: TempDir,
     pub daemon: Option<Child>,
     pub starts: u32,
     /// Applied after the safe defaults, to every command built by this World.
-    /// Attach suites explicitly select their own fake Pi/zmx here.
+    /// Attach suites explicitly select their own terminal/zmx fixtures here.
     pub extra_env: Vec<(String, String)>,
     /// Only CLI-started daemons need a status probe to discover their pid.
     /// Socket-only peers don't implement daemon status; managed daemons are reaped.
     probe_daemon_on_drop: bool,
+    script_writes: std::sync::Mutex<()>,
 }
 
 impl World {
@@ -44,13 +93,105 @@ impl World {
             "[user]\nname = \"Test\"\nemail = \"test@example.invalid\"\n",
         )
         .unwrap();
-        Self {
+        let world = Self {
             tmp,
             daemon: None,
             starts: 0,
             extra_env: Vec::new(),
             probe_daemon_on_drop: true,
+            script_writes: std::sync::Mutex::new(()),
+        };
+        for role in ["worker", "director"] {
+            world.scripted_role(role, json!({"reusable":pi_telemetry(),"cases":[]}));
         }
+        world
+    }
+
+    /// Select a wire script for worker launches. Set before launching, or
+    /// replace while no worker using it is live.
+    pub fn scripted(&self, script: Value) {
+        self.scripted_role("worker", script);
+    }
+
+    pub fn scripted_role(&self, role: &str, script: Value) {
+        let _guard = self.script_writes.lock().unwrap();
+        self.write_script(role, &script);
+    }
+
+    /// Register one explicit scenario; any matching peer may consume it once
+    /// per process. Tests needing different replies for the same request must
+    /// give the agents (or launches) different script files.
+    pub fn expect_case(&self, role: &str, steps: Vec<Value>) {
+        let _guard = self.script_writes.lock().unwrap();
+        let mut script: Value =
+            serde_json::from_slice(&fs::read(self.path(&format!("{role}.json"))).unwrap()).unwrap();
+        script["cases"]
+            .as_array_mut()
+            .expect("declare cases rather than ordered steps")
+            .push(json!(steps));
+        self.write_script(role, &script);
+    }
+
+    pub fn expect_prompt(&self, input: &str, output: &str) {
+        self.expect_case("worker", vec![pi_text_exchange(input, output)]);
+    }
+
+    pub fn pi_gate(&self, label: &str) -> PiGate {
+        // Keep the socket shorter than Unix's sockaddr_un limit even with
+        // macOS's long default temporary directory.
+        let dir = tempfile::Builder::new()
+            .prefix("demi-g")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("s");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        PiGate {
+            path,
+            label: label.into(),
+            listener,
+            _dir: dir,
+        }
+    }
+
+    fn write_script(&self, role: &str, script: &Value) {
+        assert!(matches!(role, "worker" | "director"));
+        demi_it::scripted_pi::validate_script(script)
+            .unwrap_or_else(|error| panic!("{role} script: {error}"));
+        let temp = self.path(&format!("{role}.tmp"));
+        fs::write(&temp, script.to_string()).unwrap();
+        fs::rename(temp, self.path(&format!("{role}.json"))).unwrap();
+    }
+
+    /// Close stdin through Demi's normal park path so the peer can check
+    /// missing final steps as well as unexpected traffic after the last reply.
+    pub fn check_script_exit(&self, name: &str) {
+        let row = self.row(name);
+        let id = row["id"].as_str().unwrap();
+        let agent_dir = self.agent_dir(id);
+        assert!(
+            !agent_dir.join("exit.1.json").exists(),
+            "first launch already exited"
+        );
+        self.ok(&["stop", name]);
+        self.assert_script_exit(id, 1);
+        assert!(
+            !agent_dir.join("events.2.log").exists(),
+            "unexpected relaunch"
+        );
+    }
+
+    pub fn assert_script_exit(&self, id: &str, launch: u32) {
+        let agent_dir = self.agent_dir(id);
+        let exit = agent_dir.join(format!("exit.{launch}.json"));
+        assert!(wait(|| exit.is_file()), "missing exit receipt: {exit:?}");
+        let value: Value = serde_json::from_slice(&fs::read(exit).unwrap()).unwrap();
+        assert_eq!(
+            value["code"],
+            0,
+            "script exit {value}: {}",
+            fs::read_to_string(agent_dir.join(format!("stderr.{launch}.log"))).unwrap_or_default()
+        );
     }
 
     /// A fake socket peer (or a directly managed daemon), never a CLI autostart.
@@ -89,7 +230,8 @@ impl World {
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("DEMI_RUNTIME_DIR", self.runtime())
-            .env("DEMI_PI_COMMAND", json!([BIN, "fake-pi"]).to_string())
+            .env("DEMI_PI_COMMAND", json!([BIN, "scripted-pi"]).to_string())
+            .env("DEMI_TEST_SCRIPTS", self.path(""))
             // An absolute, nonexistent command: PATH can never find the owner's zmx.
             .env("DEMI_ZMX_COMMAND", json!([self.path("no-zmx")]).to_string())
             .env("JJ_CONFIG", self.path("jj.toml"))
@@ -253,13 +395,24 @@ impl World {
             .ok()
     }
 
-    /// `kill -9`: no graceful shutdown. The daemon's generation guard must
-    /// clean up its headless children before a new daemon can launch them.
+    /// `kill -9`: the writer guard, not the daemon, must reap headless Pi.
     pub fn kill_daemon(&mut self) {
         if let Some(mut child) = self.daemon.take() {
             child.kill().unwrap();
             child.wait().unwrap();
         }
+    }
+
+    pub fn stop_daemon(&mut self) {
+        self.ok(&["daemon", "stop"]);
+        if let Some(mut child) = self.daemon.take() {
+            assert!(child.wait().unwrap().success());
+        }
+    }
+
+    pub fn restart(&mut self) {
+        self.stop_daemon();
+        self.start_daemon(&[]);
     }
 }
 
@@ -301,32 +454,113 @@ impl Drop for World {
                 let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
             }
         }
-        // Every test harness argv carries this unique path. Never use a broad
+        // Fixture processes carry this unique path. Never use a broad
         // executable-name match that could kill another World or the owner.
         let _ = Command::new("pkill")
             .args(["-9", "-f"])
-            .arg(self.tmp.path())
+            .arg(self.tmp.path().to_string_lossy().chars().fold(
+                String::new(),
+                |mut pattern, ch| {
+                    // pkill takes an extended regular expression, not a literal path.
+                    if ".^$[](){}*+?|\\".contains(ch) {
+                        pattern.push('\\');
+                    }
+                    pattern.push(ch);
+                    pattern
+                },
+            ))
             .status();
+        if !std::thread::panicking() {
+            for entry in self.tmp.path().read_dir().unwrap().flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("script-error-")
+                {
+                    panic!(
+                        "unexpected scripted Pi failure: {}",
+                        fs::read_to_string(entry.path()).unwrap_or_default()
+                    );
+                }
+            }
+        }
     }
 }
 
-/// Find the test fake Pi for an agent without matching a wrapper process.
-pub fn harness_pid(id: &str) -> i32 {
-    let out = Command::new("pgrep")
-        .args(["-f", &format!("^[^ ]+ fake-pi --mode rpc --session .*{id}")])
-        .output()
-        .unwrap();
-    String::from_utf8(out.stdout)
-        .unwrap()
+/// Select one raw record from the scrubbed S3 captures. Ignore capture time.
+pub fn pi_capture(capture: &str, direction: &str, matches: impl Fn(&Value) -> bool) -> Value {
+    capture
         .lines()
-        .next()
-        .expect("fake Pi running")
-        .parse()
-        .unwrap()
+        .find_map(|line| {
+            let row: Value = serde_json::from_str(line).unwrap();
+            (row["dir"] == direction && matches(&row["rec"])).then(|| row["rec"].clone())
+        })
+        .expect("Pi capture record not found")
 }
 
-pub fn process_alive(pid: i32) -> bool {
-    kill(Pid::from_raw(pid), None).is_ok()
+/// Static telemetry replies used where a test is not exercising this data.
+pub fn pi_telemetry() -> Value {
+    json!([
+        {"expect":{"type":"get_state"},"emit":[{"reply":{"success":true,"data":{
+            "model":{"provider":"fixture","id":"wire"},"thinkingLevel":"minimal",
+            "isStreaming":false,"isCompacting":false,"pendingMessageCount":0
+        }}}]},
+        {"expect":{"type":"get_commands"},"emit":[{"reply":{"success":true,"data":{"commands":[]}}}]},
+        {"expect":{"type":"get_session_stats"},"emit":[{"reply":{"success":true,"data":{}}}]}
+    ])
+}
+
+/// A fixed input and independent fixed output, represented as Pi wire
+/// records. Only tests opt into this exact exchange; the peer never echoes.
+pub fn pi_text_exchange(input: &str, output: &str) -> Value {
+    json!({
+        "expect":{"type":"prompt","message":input,"streamingBehavior":"steer"},
+        "emit":[
+            {"reply":{"success":true,"data":{"disposition":"started"}}},
+            {"record":{"type":"agent_start"}},
+            {"record":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":input}]}}},
+            {"record":{"type":"message_start","message":{"role":"assistant"}}},
+            {"record":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":output}}},
+            {"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":output}],"usage":{"input":10,"output":2}}}},
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":false}}
+        ]
+    })
+}
+
+/// The exact continuation expected after a finished launch. The clock comes
+/// from the prior launch journal, not a fresh wall-clock sample at resume time.
+pub fn pi_resume_text(world: &World, id: &str, launch: u32, reason: &str) -> String {
+    let log = fs::read_to_string(world.agent_dir(id).join(format!("events.{launch}.log"))).unwrap();
+    let millis = log.lines().last().unwrap().split('\t').nth(2).unwrap();
+    let output = world.cmd("python3").args(["-c", "import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]) // 1000, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))", millis]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let utc = String::from_utf8(output.stdout).unwrap();
+    pi_resume_message(reason, utc.trim_end())
+}
+
+/// A restored, dormant actor hasn't observed the previous launch's records.
+/// It dates the continuation from the durable agent creation time instead.
+pub fn restored_resume_text(world: &World, id: &str, reason: &str) -> String {
+    let when = sql(
+        world,
+        &format!(
+            "SELECT strftime('%Y-%m-%d %H:%M UTC', created_at / 1000, 'unixepoch') FROM agents WHERE id='{id}'"
+        ),
+    );
+    pi_resume_message(reason, when[0][0].as_str().unwrap())
+}
+
+fn pi_resume_message(reason: &str, when: &str) -> String {
+    format!(
+        "Demi: your previous turn was interrupted ({reason}, {when}); \
+this was not a rejection of your last action. Re-check the current state (files, workspace, \
+running processes) before repeating any side effect, then continue the task."
+    )
 }
 
 pub fn wait(predicate: impl FnMut() -> bool) -> bool {
@@ -493,8 +727,33 @@ impl Client {
     }
 }
 
-pub fn fake(turn: Value) -> String {
-    format!("fake:{turn}")
+/// Find the exact headless peer started by this World for one generation.
+pub fn pi_pid(world: &World, agent_id: &str, launch: u32) -> i32 {
+    let path = world.path(&format!("script-pid-{agent_id}-{launch}"));
+    let mut pid = None;
+    assert!(
+        wait(|| {
+            pid = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| text.parse::<i32>().ok())
+                .filter(|pid| *pid > 1);
+            pid.is_some()
+        }),
+        "missing exact scripted Pi process receipt: {path:?}"
+    );
+    pid.unwrap()
+}
+
+pub fn process_alive(pid: i32) -> bool {
+    assert!(pid > 1);
+    kill(Pid::from_raw(pid), None).is_ok()
+}
+
+pub fn wait_for_child_exit(pid: i32) {
+    assert!(
+        wait(|| !process_alive(pid)),
+        "fixture PID {pid} was not reaped"
+    );
 }
 
 /// Inspect or mutate only this World's database, committing before returning.

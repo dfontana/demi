@@ -18,6 +18,20 @@ fn persisted_director_state(w: &World) -> Vec<Value> {
     .collect()
 }
 
+fn launch_session(w: &World, id: &str, launch: u32) -> Value {
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(w.agent_dir(id).join(format!("launch.{launch}.json"))).unwrap(),
+    )
+    .unwrap();
+    manifest["argv"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .find(|args| args[0] == "--session")
+        .expect("Pi session argument")[1]
+        .clone()
+}
+
 fn refused_startup(w: &World) -> String {
     let log = w.path("refused-startup.log");
     let mut cmd = Command::new(BIN);
@@ -48,9 +62,16 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
     );
     let id = old["id"].as_str().unwrap().to_owned();
     c.idle(&id);
+    w.expect_case(
+        "director",
+        vec![pi_text_exchange(
+            "record original history",
+            "original history",
+        )],
+    );
     c.ok(
         "agents.send",
-        json!({"id":id,"text":fake(json!({"reply":"original history"}))}),
+        json!({"id":id,"text":"record original history"}),
     );
     c.idle(&id);
     assert!(
@@ -63,18 +84,33 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
         &format!("SELECT session_ref FROM agents WHERE id='{id}'"),
     );
     let mut director = w.agent_client(&id);
-    let child = director.spawn(&w.path("work"), "worker task");
+    let child = director.id(
+        "agents.spawn",
+        json!({"role":"worker","cwd":w.path("work")}),
+    );
+    c.idle(&child);
+    w.expect_case(
+        "director",
+        vec![delivered(
+            &mut c,
+            &child,
+            1,
+            "first report",
+            "received first report",
+        )],
+    );
+    w.expect_prompt(&agent_msg("director", &id, "worker task"), "first report");
+    director.ok("agents.send", json!({"id":child,"text":"worker task"}));
     c.idle(&child);
     // Await the director's result-push reply: the push is delivered after
     // the child settles, so the director's row can still be idle first.
-    assert!(wait(|| c
-        .messages(&id)
-        .iter()
-        .any(|(kind, text)| kind == "agent_message_chunk"
-            && text.contains(&child)
-            && text.contains("turn=\"1\""))));
+    assert!(wait(|| c.messages(&id).iter().any(|(kind, text)| kind
+        == "agent_message_chunk"
+        && text == "received first report")));
     c.idle(&id);
     let launches = sql(&w, "SELECT COUNT(*) FROM launches");
+    let first_session = launch_session(&w, &id, 1);
+    let pid = common::pi_pid(&w, &id, 1);
     name_config(&w, Some("Demi"));
     assert_eq!(
         c.ok("director.ensure", json!({}))["name"],
@@ -84,8 +120,12 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
     w.kill_daemon();
     w.start();
     c = w.client();
+    common::wait_for_child_exit(pid);
     // The metadata is renamed at startup, even before a TUI calls ensure.
-    assert_eq!(c.row(&id)["name"], "Demi");
+    let renamed = c.row(&id);
+    assert_eq!(renamed["name"], "Demi");
+    assert_eq!(renamed["lifecycle"]["state"], "interrupted");
+    assert_eq!(c.row(&child)["lifecycle"]["state"], "interrupted");
     assert_eq!(
         sql(
             &w,
@@ -98,7 +138,6 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
         json!({"id":id,"name":"Demi"})
     );
     assert_eq!(sql(&w, "SELECT COUNT(*) FROM launches"), launches);
-    assert_eq!(c.row(&id)["lifecycle"]["state"], "interrupted");
     assert_eq!(c.row(&child)["parentId"], id);
     assert_eq!(c.row(&child)["name"], "w1");
     assert!(
@@ -113,10 +152,6 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
     )
     .unwrap();
     assert_eq!(spec["name"], "Demi");
-    // Startup is query-only; explicitly resume the same director session
-    // before checking its next child-result attribution.
-    c.ok("agents.resume", json!({"id":id}));
-    c.idle(&id);
     // CLI name lookup, worker dispatch and message attribution use the same row.
     let mut show = Command::new(BIN);
     w.env(&mut show);
@@ -127,7 +162,34 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("original history"));
+    assert_eq!(sql(&w, "SELECT COUNT(*) FROM launches"), launches);
+    // Queries above are not permission to relaunch. Resume the renamed
+    // director explicitly, on its original Pi session, without replaying it.
+    c.ok("agents.resume", json!({"id":id}));
+    c.idle(&id);
+    assert_eq!(launch_session(&w, &id, 2), first_session);
+    assert_eq!(
+        c.user_texts(&id)
+            .iter()
+            .filter(|text| *text == "record original history")
+            .count(),
+        1
+    );
     let mut director = w.agent_client(&id);
+    w.expect_case(
+        "director",
+        vec![delivered(
+            &mut c,
+            &child,
+            2,
+            "worker read the renamed sender",
+            "received second report",
+        )],
+    );
+    w.expect_prompt(
+        &agent_msg("Demi", &id, "named director message"),
+        "worker read the renamed sender",
+    );
     director.ok(
         "agents.send",
         json!({"id":child,"text":"named director message"}),
@@ -135,16 +197,15 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
     assert!(wait(|| c.messages(&child).iter().any(|(kind, text)| kind
         == "user_message_chunk"
         && text.contains("from=\"Demi\""))));
-    assert!(wait(|| c.messages(&child).iter().any(|(kind, text)| kind
-        == "agent_message_chunk"
-        && text.contains("named director message"))));
-    c.idle(&child);
     assert!(wait(|| c
-        .messages(&id)
+        .messages(&child)
         .iter()
         .any(|(kind, text)| kind == "agent_message_chunk"
-            && text.contains(&child)
-            && text.contains("turn=\"2\""))));
+            && text == "worker read the renamed sender")));
+    c.idle(&child);
+    assert!(wait(|| c.messages(&id).iter().any(|(kind, text)| kind
+        == "agent_message_chunk"
+        && text == "received second report")));
     c.idle(&id);
     let next = c.ok("director.new", json!({}));
     assert_ne!(next["id"], id);
@@ -175,6 +236,7 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
     c = w.client();
     assert_eq!(c.row(&next_id)["name"], "Demi");
     assert_eq!(c.row(&next_id)["lifecycle"]["state"], "interrupted");
+    assert!(!w.agent_dir(&next_id).join("launch.2.json").exists());
     c.ok("agents.resume", json!({"id":next_id}));
     c.idle(&next_id);
     assert_eq!(c.ok("director.new", json!({}))["name"], "director");
@@ -186,7 +248,10 @@ fn configured_name_applies_to_first_session_and_collisions_refuse_without_renami
     name_config(&w, Some("Demi"));
     w.start();
     let mut c = w.client();
-    let conflict = c.spawn_named(&w.path("work"), "worker owns name", "Demi");
+    let conflict = c.id(
+        "agents.spawn",
+        json!({"role":"worker","name":"Demi","cwd":w.path("work")}),
+    );
     c.idle(&conflict);
     let error = c.request("director.ensure", json!({})).unwrap_err();
     assert!(
@@ -208,7 +273,10 @@ fn configured_name_collision_on_restart_is_actionable_and_leaves_identity_intact
     let mut c = w.client();
     let director = c.id("director.ensure", json!({}));
     c.idle(&director);
-    let worker = c.spawn_named(&w.path("work"), "owns name", "Demi");
+    let worker = c.id(
+        "agents.spawn",
+        json!({"role":"worker","name":"Demi","cwd":w.path("work")}),
+    );
     c.idle(&worker);
     name_config(&w, Some("Demi"));
     w.kill_daemon();
@@ -226,8 +294,11 @@ fn configured_name_collision_on_restart_is_actionable_and_leaves_identity_intact
     w.start();
     c = w.client();
     assert_eq!(c.row(&director)["name"], "Envoy");
+    assert_eq!(c.row(&director)["lifecycle"]["state"], "interrupted");
     assert_eq!(c.row(&worker)["name"], "Demi");
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "interrupted");
     assert_eq!(sql(&w, "SELECT COUNT(*) FROM agents")[0][0], 2);
+    assert_eq!(sql(&w, "SELECT COUNT(*) FROM launches")[0][0], 2);
 }
 
 #[test]
@@ -237,7 +308,10 @@ fn configured_name_ambiguity_on_restart_surfaces_a_domain_error_and_leaves_db_un
     let mut c = w.client();
     let director = c.id("director.ensure", json!({}));
     c.idle(&director);
-    let other = c.spawn_named(&w.path("work"), "other session", "other");
+    let other = c.id(
+        "agents.spawn",
+        json!({"role":"worker","name":"other","cwd":w.path("work")}),
+    );
     c.idle(&other);
     w.kill_daemon();
     // Reproduce an ambiguous persisted registry; the public spawn API rightly

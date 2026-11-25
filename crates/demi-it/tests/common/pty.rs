@@ -1,0 +1,949 @@
+//! PTY and terminal-emulation helpers for the end-to-end TUI tests.
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use nix::poll::{PollFd, PollFlags, poll};
+use nix::sys::signal::{Signal, kill, killpg};
+use nix::unistd::Pid;
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use serde_json::{Value, json};
+
+use crate::common::{BIN, World};
+
+const READ_POLL: Duration = Duration::from_millis(25);
+const MAX_OUTPUT: usize = 16 * 1024 * 1024;
+pub const ESC: &[u8] = b"\x1b[27u";
+pub struct TuiPty {
+    master: Option<Box<dyn MasterPty + Send>>,
+    writer: Option<Box<dyn Write + Send>>,
+    reader: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    reader_thread: Option<JoinHandle<()>>,
+    cancel_reader: Arc<AtomicBool>,
+    reader_done: bool,
+    child: Box<dyn Child + Send + Sync>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    pid: i32,
+    parser: vt100::Parser,
+    bytes: Vec<u8>,
+    rows: u16,
+    cols: u16,
+}
+
+impl TuiPty {
+    pub fn spawn(world: &World, rows: u16, cols: u16, env: &[(&str, &str)]) -> Self {
+        Self::spawn_with_pixels(world, rows, cols, 0, 0, env)
+    }
+
+    pub fn spawn_in(world: &World, cwd: &Path, rows: u16, cols: u16) -> Self {
+        Self::open(world, Some(cwd), rows, cols, 0, 0, &[])
+    }
+
+    pub fn spawn_with_pixels(
+        world: &World,
+        rows: u16,
+        cols: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+        env: &[(&str, &str)],
+    ) -> Self {
+        Self::open(world, None, rows, cols, pixel_width, pixel_height, env)
+    }
+
+    fn open(
+        world: &World,
+        cwd: Option<&Path>,
+        rows: u16,
+        cols: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+        env: &[(&str, &str)],
+    ) -> Self {
+        let system = portable_pty::native_pty_system();
+        let pair = system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width,
+                pixel_height,
+            })
+            .expect("open PTY");
+        let base = world.cmd(BIN);
+        let mut command = CommandBuilder::new(BIN);
+        command.env_clear();
+        for (key, value) in base.get_envs() {
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
+        if let Some(cwd) = cwd.or(base.get_current_dir()) {
+            command.cwd(cwd);
+        }
+        for (key, value) in env {
+            command.env(key, value);
+        }
+
+        let master_fd = pair.master.as_raw_fd().expect("Unix PTY master");
+        // SAFETY: the live master owns master_fd while we duplicate it; the
+        // poll thread then owns its own FD and can finish independently.
+        #[allow(
+            unsafe_code,
+            reason = "portable-pty exposes only a raw master fd; duplicate it while the master is alive"
+        )]
+        let poll_fd = unsafe { BorrowedFd::borrow_raw(master_fd) }
+            .try_clone_to_owned()
+            .expect("duplicate PTY fd");
+        let mut reader = pair.master.try_clone_reader().expect("PTY reader");
+        let writer = pair.master.take_writer().expect("PTY writer");
+        let child = pair.slave.spawn_command(command).expect("spawn TUI");
+        let pid = child.process_id().expect("PTY child pid") as i32;
+        let killer = child.clone_killer();
+        let (tx, rx) = mpsc::sync_channel(256);
+        let cancel_reader = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel_reader.clone();
+        let reader_thread = thread::spawn(move || {
+            let mut buffer = [0_u8; 16 * 1024];
+            let mut fds = [PollFd::new(poll_fd.as_fd(), PollFlags::POLLIN)];
+            while !cancelled.load(Ordering::Relaxed) {
+                match poll(&mut fds, READ_POLL.as_millis() as u16) {
+                    Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                    Ok(_) => (),
+                    Err(error) => {
+                        let _ = tx.send(Err(error.into()));
+                        break;
+                    }
+                }
+                match reader.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        if tx.send(Ok(buffer[..count].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EIO as i32) => {
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(error));
+                        break;
+                    }
+                }
+            }
+        });
+        drop(pair.slave);
+
+        Self {
+            master: Some(pair.master),
+            writer: Some(writer),
+            reader: Some(rx),
+            reader_thread: Some(reader_thread),
+            cancel_reader,
+            reader_done: false,
+            child,
+            killer,
+            pid,
+            parser: vt100::Parser::new(
+                std::num::NonZeroU16::new(rows).unwrap(),
+                std::num::NonZeroU16::new(cols).unwrap(),
+                256,
+            ),
+            bytes: Vec::new(),
+            rows,
+            cols,
+        }
+    }
+
+    pub fn key(&mut self, bytes: &[u8]) {
+        self.send(bytes);
+        self.collect(Duration::from_millis(50));
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) {
+        self.writer
+            .as_mut()
+            .expect("live PTY master")
+            .write_all(bytes)
+            .expect("write terminal input");
+    }
+
+    pub fn paste(&mut self, bytes: &[u8]) {
+        let mut bracketed = Vec::with_capacity(bytes.len() + 12);
+        bracketed.extend_from_slice(b"\x1b[200~");
+        bracketed.extend_from_slice(bytes);
+        bracketed.extend_from_slice(b"\x1b[201~");
+        self.key(&bracketed);
+    }
+
+    pub fn collect(&mut self, duration: Duration) {
+        let end = Instant::now() + duration;
+        loop {
+            let now = Instant::now();
+            if now >= end {
+                break;
+            }
+            let reader = self.reader.as_ref().expect("PTY reader receiver");
+            match reader.recv_timeout((end - now).min(READ_POLL)) {
+                Ok(Ok(bytes)) => {
+                    self.parser.process(&bytes);
+                    assert!(
+                        self.bytes.len() + bytes.len() <= MAX_OUTPUT,
+                        "TUI PTY output exceeded {MAX_OUTPUT} bytes"
+                    );
+                    self.bytes.extend_from_slice(&bytes);
+                }
+                Ok(Err(error)) => panic!("read PTY output: {error}"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.child.try_wait().ok().flatten().is_some() {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.reader_done = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn wait_for(
+        &mut self,
+        label: &str,
+        timeout: Duration,
+        mut predicate: impl FnMut(&Self) -> bool,
+    ) {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            if predicate(self) {
+                return;
+            }
+            self.collect(READ_POLL);
+        }
+        panic!("timed out waiting for {label}; screen:\n{}", self.screen());
+    }
+
+    pub fn wait_exit(&mut self, timeout: Duration) -> portable_pty::ExitStatus {
+        let end = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll PTY child") {
+                self.drain_until_eof(Duration::from_secs(2));
+                return status;
+            }
+            assert!(
+                Instant::now() < end,
+                "TUI did not exit; screen:\n{}",
+                self.screen()
+            );
+            if self.reader.is_some() {
+                self.collect(READ_POLL);
+            } else {
+                thread::sleep(READ_POLL);
+            }
+        }
+    }
+
+    /// Close every master-side handle, including the reader's duplicates.
+    /// The OS (not the test) sends the TUI its terminal hangup.
+    pub fn hangup(mut self) {
+        self.close_reader();
+        self.writer.take();
+        self.master.take();
+        self.wait_exit(Duration::from_secs(8));
+    }
+
+    pub fn quit(&mut self) -> portable_pty::ExitStatus {
+        self.key(&[ESC, ESC, b"q"].concat());
+        let status = self.wait_exit(Duration::from_secs(8));
+        assert!(
+            status.success(),
+            "TUI exit: {status}; screen:\n{}",
+            self.screen()
+        );
+        status
+    }
+
+    fn drain_until_eof(&mut self, timeout: Duration) {
+        let end = Instant::now() + timeout;
+        while !self.reader_done && Instant::now() < end {
+            self.collect(READ_POLL);
+        }
+    }
+
+    pub fn signal(&mut self, signal: Signal) {
+        assert!(
+            self.child.try_wait().unwrap().is_none(),
+            "PTY child already exited"
+        );
+        kill(Pid::from_raw(self.pid), signal).expect("signal PTY child");
+    }
+
+    pub fn expect_signal_exit(&mut self, signal: Signal) {
+        self.signal(signal);
+        let status = self.wait_exit(Duration::from_secs(8));
+        // Unix wait status encodes a signal termination as the signal number
+        // (without the core-dump bit). Have portable-pty translate it so its
+        // label is compared without depending on the platform's wording.
+        use std::os::unix::process::ExitStatusExt;
+        let expected =
+            portable_pty::ExitStatus::from(std::process::ExitStatus::from_raw(signal as i32));
+        assert_eq!(status.signal(), expected.signal(), "{status}");
+    }
+
+    pub fn stop(&mut self) {
+        // While the child remains unreaped its PID still identifies this
+        // test session. Never signal its numeric group after reaping.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = killpg(Pid::from_raw(self.pid), Signal::SIGKILL);
+            let _ = self.killer.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    pub fn screen(&self) -> String {
+        self.screen_rows().join("\n")
+    }
+
+    pub fn screen_rows(&self) -> Vec<String> {
+        self.parser
+            .screen()
+            .rows(0, self.cols)
+            .take(usize::from(self.rows))
+            .map(|row| format!("{row:<width$}", width = usize::from(self.cols)))
+            .collect()
+    }
+
+    pub fn footer(&self) -> String {
+        self.screen_rows()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+            .trim_end()
+            .to_owned()
+    }
+
+    pub fn shown(&self, text: &str) -> bool {
+        self.screen().contains(text)
+    }
+
+    pub fn output(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn output_contains(&self, bytes: &[u8]) -> bool {
+        self.bytes
+            .windows(bytes.len())
+            .any(|window| window == bytes)
+    }
+
+    pub fn quiet(&mut self, period: Duration) -> bool {
+        let before = self.bytes.len();
+        self.collect(period);
+        self.bytes.len() == before
+    }
+
+    pub fn tty_name(&self) -> PathBuf {
+        self.master
+            .as_ref()
+            .expect("live PTY master")
+            .tty_name()
+            .expect("PTY slave name")
+    }
+
+    fn close_reader(&mut self) {
+        // Neither a retained slave handle nor a full output buffer may keep
+        // the reader alive during panic cleanup.
+        self.cancel_reader.store(true, Ordering::Relaxed);
+        self.reader.take();
+        if let Some(reader) = self.reader_thread.take() {
+            let _ = reader.join();
+        }
+        self.reader_done = true;
+    }
+}
+
+impl Drop for TuiPty {
+    fn drop(&mut self) {
+        self.stop();
+        self.close_reader();
+    }
+}
+
+pub fn terminal_mode(world: &World, tty: &Path) -> String {
+    let mut command = world.cmd("stty");
+    command.arg("-a").stdin(Stdio::from(
+        File::open(tty).expect("open PTY slave for stty"),
+    ));
+    let output = command.output().expect("run stty on PTY");
+    assert!(
+        output.status.success(),
+        "stty failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+pub struct ScriptedPeer {
+    shared: Arc<PeerShared>,
+    server: Option<JoinHandle<()>>,
+}
+
+struct PeerShared {
+    state: Mutex<PeerState>,
+    changed: Condvar,
+    write_lock: Mutex<()>,
+    stopping: AtomicBool,
+    connections: Mutex<Vec<UnixStream>>,
+    handlers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+struct PeerState {
+    mode: String,
+    root: PathBuf,
+    calls: Vec<String>,
+    sent: Vec<Value>,
+    responses: Vec<Value>,
+    interrupts: Vec<Value>,
+    begins: Vec<Value>,
+    ends: Vec<Value>,
+    controls: Vec<Value>,
+    requests: Vec<Value>,
+    entries: Vec<Value>,
+    subscribers: Vec<UnixStream>,
+    sequence: u64,
+    released: bool,
+    interrupt_released: bool,
+    control_released: [bool; 2],
+    interrupted: bool,
+    writes: Vec<Value>,
+}
+
+impl ScriptedPeer {
+    pub fn start(world: &World, mode: &str) -> Self {
+        let root = world.runtime();
+        fs::create_dir_all(&root).expect("create runtime directory");
+        let socket = root.join("demid.sock");
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(socket).expect("bind fake daemon socket");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let mut entries = Vec::new();
+        if mode == "inbox" {
+            // The two queued requests belong to different agents so the UI
+            // must replace, not carry over, each draft when A closes.
+            entries = Vec::new();
+        }
+        if mode.starts_with("graphics") {
+            let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+            entries = vec![
+                json!({"at":1,"update":{"sessionUpdate":"user_message_chunk","messageId":"u1","content":{"type":"text","text":"look at this"}}}),
+                json!({"at":1,"update":{"sessionUpdate":"user_message_chunk","messageId":"u1","content":{"type":"image","data":image,"mimeType":"image/png"}}}),
+                json!({"at":2,"update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"Diagram:\n\n```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n"}}}),
+            ];
+        }
+        let shared = Arc::new(PeerShared {
+            state: Mutex::new(PeerState {
+                mode: mode.to_owned(),
+                root,
+                calls: Vec::new(),
+                sent: Vec::new(),
+                responses: Vec::new(),
+                interrupts: Vec::new(),
+                begins: Vec::new(),
+                ends: Vec::new(),
+                controls: Vec::new(),
+                requests: match mode {
+                    "inbox" => vec![Self::text_request("A", "w1"), Self::text_request("B", "w2")],
+                    "cancel" | "inbox-help" => vec![Self::text_request("B", "w2")],
+                    _ => Vec::new(),
+                },
+                entries,
+                subscribers: Vec::new(),
+                sequence: 0,
+                released: false,
+                interrupt_released: false,
+                control_released: [false; 2],
+                interrupted: false,
+                writes: Vec::new(),
+            }),
+            changed: Condvar::new(),
+            write_lock: Mutex::new(()),
+            stopping: AtomicBool::new(false),
+            connections: Mutex::new(Vec::new()),
+            handlers: Mutex::new(Vec::new()),
+        });
+        let server_shared = shared.clone();
+        let server = thread::spawn(move || {
+            while !server_shared.stopping.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if let Ok(clone) = stream.try_clone() {
+                            server_shared.connections.lock().unwrap().push(clone);
+                        }
+                        let handler_shared = server_shared.clone();
+                        let handle =
+                            thread::spawn(move || serve_connection(handler_shared, stream));
+                        server_shared.handlers.lock().unwrap().push(handle);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            shared,
+            server: Some(server),
+        }
+    }
+
+    fn with_state<R>(&self, f: impl FnOnce(&PeerState) -> R) -> R {
+        f(&self.shared.state.lock().unwrap())
+    }
+
+    pub fn call_count(&self, method: &str) -> usize {
+        self.with_state(|state| state.calls.iter().filter(|call| *call == method).count())
+    }
+
+    pub fn calls(&self) -> Vec<String> {
+        self.with_state(|state| state.calls.clone())
+    }
+
+    pub fn sent(&self) -> Vec<Value> {
+        self.with_state(|state| state.sent.clone())
+    }
+
+    pub fn responses(&self) -> Vec<Value> {
+        self.with_state(|state| state.responses.clone())
+    }
+
+    pub fn interrupts(&self) -> Vec<Value> {
+        self.with_state(|state| state.interrupts.clone())
+    }
+
+    pub fn begins(&self) -> Vec<Value> {
+        self.with_state(|state| state.begins.clone())
+    }
+
+    pub fn ends(&self) -> Vec<Value> {
+        self.with_state(|state| state.ends.clone())
+    }
+
+    pub fn controls(&self) -> Vec<Value> {
+        self.with_state(|state| state.controls.clone())
+    }
+
+    pub fn writes_len(&self) -> usize {
+        self.with_state(|state| state.writes.len())
+    }
+
+    pub fn add_entry(&self, entry: Value) {
+        self.shared.state.lock().unwrap().entries.push(entry);
+    }
+
+    pub fn disconnect_first_subscriber(&self) {
+        let stream = self.with_state(|state| {
+            state
+                .subscribers
+                .first()
+                .and_then(|stream| stream.try_clone().ok())
+        });
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    pub fn release(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.released = true;
+        self.shared.changed.notify_all();
+    }
+
+    pub fn release_interrupt(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.interrupt_released = true;
+        self.shared.changed.notify_all();
+    }
+
+    pub fn release_control(&self, index: usize) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.control_released[index] = true;
+        self.shared.changed.notify_all();
+    }
+
+    pub fn push_row(&self, mut row: Value) {
+        self.push_notification("row", std::mem::take(&mut row));
+    }
+
+    pub fn open_request(&self, request: Value) {
+        peer_open_request(&self.shared, request);
+    }
+
+    pub fn close_request(&self, id: &str) {
+        peer_close_request(&self.shared, id);
+    }
+
+    pub fn text_request(id: &str, agent: &str) -> Value {
+        json!({
+            "id":id,
+            "agentId":agent,
+            "createdAt":1,
+            "nativeId":id,
+            "body":{"kind":"elicitation","request":{
+                "mode":"form","sessionId":"s","message":format!("Compose reply {id}"),
+                "requestedSchema":{"type":"object","properties":{"answer":{"type":"string","default":format!("default-{id}")}}}
+            }}
+        })
+    }
+
+    pub fn event(&self, agent: Value, value: Value) {
+        peer_event(&self.shared, agent, value);
+    }
+
+    pub fn push_notification(&self, method: &str, params: Value) {
+        peer_push(&self.shared, method, params);
+    }
+}
+
+impl Drop for ScriptedPeer {
+    fn drop(&mut self) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+        for stream in self.shared.connections.lock().unwrap().iter() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        self.shared.changed.notify_all();
+        let handlers = std::mem::take(&mut *self.shared.handlers.lock().unwrap());
+        for handler in handlers {
+            let _ = handler.join();
+        }
+    }
+}
+
+fn peer_open_request(shared: &Arc<PeerShared>, request: Value) {
+    let agent = request["agentId"].clone();
+    shared.state.lock().unwrap().requests.push(request.clone());
+    peer_event(
+        shared,
+        agent,
+        json!({"type":"interaction_open","data":request}),
+    );
+}
+
+fn peer_close_request(shared: &Arc<PeerShared>, id: &str) {
+    let request = {
+        let mut state = shared.state.lock().unwrap();
+        let index = state
+            .requests
+            .iter()
+            .position(|request| request["id"] == id)
+            .unwrap();
+        state.requests.remove(index)
+    };
+    peer_event(
+        shared,
+        request["agentId"].clone(),
+        json!({"type":"interaction_close","data":{"request_id":id,"outcome":"answered"}}),
+    );
+}
+
+fn peer_event(shared: &Arc<PeerShared>, agent: Value, value: Value) {
+    let params = {
+        let mut state = shared.state.lock().unwrap();
+        state.sequence += 1;
+        json!({
+            "agentId":agent,
+            "cursor":{"launch":1,"seq":state.sequence,"idx":0},
+            "at":state.sequence,
+            "event":value
+        })
+    };
+    peer_push(shared, "event", params);
+}
+
+fn peer_push(shared: &Arc<PeerShared>, method: &str, params: Value) {
+    let streams = {
+        let state = shared.state.lock().unwrap();
+        state
+            .subscribers
+            .iter()
+            .filter_map(|stream| stream.try_clone().ok())
+            .collect::<Vec<_>>()
+    };
+    for stream in streams {
+        let _ = send_json(shared, &stream, json!({"method":method,"params":params}));
+    }
+}
+
+fn send_json(shared: &PeerShared, stream: &UnixStream, mut value: Value) -> io::Result<()> {
+    value["jsonrpc"] = json!("2.0");
+    let _lock = shared.write_lock.lock().unwrap();
+    let mut writer = stream.try_clone()?;
+    serde_json::to_writer(&mut writer, &value)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    shared.state.lock().unwrap().writes.push(value);
+    Ok(())
+}
+
+fn wait_flag(shared: &PeerShared, test: impl Fn(&PeerState) -> bool) {
+    let mut state = shared.state.lock().unwrap();
+    while !test(&state) && !shared.stopping.load(Ordering::SeqCst) {
+        let (next, _) = shared
+            .changed
+            .wait_timeout(state, Duration::from_millis(100))
+            .unwrap();
+        state = next;
+    }
+}
+
+fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
+    let reader = match stream.try_clone() {
+        Ok(stream) => BufReader::new(stream),
+        Err(_) => return,
+    };
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let Ok(request) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(method) = request["method"].as_str() else {
+            continue;
+        };
+        let id = request["id"].clone();
+        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.calls.push(method.to_owned());
+        }
+        shared.changed.notify_all();
+
+        let mode = shared.state.lock().unwrap().mode.clone();
+        if mode == "hung" {
+            wait_flag(&shared, |_| false);
+            return;
+        }
+
+        let result = match method {
+            "events.subscribe" => {
+                let mut replay = None;
+                {
+                    let mut state = shared.state.lock().unwrap();
+                    state
+                        .subscribers
+                        .push(stream.try_clone().expect("clone subscriber"));
+                    if mode == "push" && state.subscribers.len() > 1 {
+                        assert_eq!(params["since"]["w1"]["seq"], 1);
+                        replay = state.entries.first().map(|entry| {
+                            json!({"agentId":"w1","cursor":{"launch":1,"seq":1,"idx":0},"at":1,"event":{"type":"update","data":entry["update"]}})
+                        });
+                    }
+                }
+                if let Some(replay) = replay {
+                    let _ = send_json(&shared, &stream, json!({"method":"event","params":replay}));
+                }
+                json!({})
+            }
+            "hello" => {
+                json!({"daemonVersion":"fixture","protocolVersion":params["protocolVersion"]})
+            }
+            "director.ensure" => json!({"id":"w1","name":"w1"}),
+            "agents.list" => peer_rows(&shared.state.lock().unwrap()),
+            "requests.list" => {
+                let result = {
+                    let state = shared.state.lock().unwrap();
+                    Value::Array(state.requests.clone())
+                };
+                if mode == "snapshot-race" {
+                    let mut busy = peer_rows(&shared.state.lock().unwrap())[1].clone();
+                    busy["status"] = json!("thinking");
+                    peer_push(&shared, "row", busy);
+                    peer_open_request(&shared, ScriptedPeer::text_request("R", "w2"));
+                    thread::sleep(Duration::from_millis(500));
+                }
+                result
+            }
+            "transcript.get" => {
+                let delay = {
+                    let state = shared.state.lock().unwrap();
+                    mode == "push" && state.subscribers.len() > 1
+                };
+                if delay {
+                    thread::sleep(Duration::from_millis(150));
+                }
+                let state = shared.state.lock().unwrap();
+                let mut entries = state.entries.clone();
+                if delay {
+                    // This marker is only in the replacement page; the PTY
+                    // can use it to distinguish the applied page from the old frame.
+                    entries.push(json!({"at":2,"update":{"sessionUpdate":"agent_message_chunk","messageId":"reconnected-page","content":{"type":"text","text":"PAGE_CAUGHT_UP"}}}));
+                }
+                json!({
+                    "entries":entries,
+                    "cursor":if state.sequence == 0 {Value::Null} else {json!({"launch":1,"seq":state.sequence,"idx":0})},
+                    "before":null,
+                    "unavailableLaunches":[]
+                })
+            }
+            "agents.commands" => {
+                if mode == "spinner" {
+                    json!([{"name":"name","source":"builtin","action":"name"}])
+                } else {
+                    json!([])
+                }
+            }
+            "agents.send" => {
+                shared.state.lock().unwrap().sent.push(params.clone());
+                shared.changed.notify_all();
+                if mode == "pending" || mode == "spinner" {
+                    wait_flag(&shared, |state| state.released);
+                }
+                json!("sent")
+            }
+            "agents.control" if mode == "spinner" => {
+                let index = {
+                    let mut state = shared.state.lock().unwrap();
+                    state.controls.push(params.clone());
+                    state.controls.len() - 1
+                };
+                shared.changed.notify_all();
+                wait_flag(&shared, |state| state.control_released[index]);
+                if index == 1 {
+                    let _ = send_json(
+                        &shared,
+                        &stream,
+                        json!({"id":id,"error":{"code":-32000,"message":"spinner control refused"}}),
+                    );
+                    continue;
+                }
+                json!({"kind":"session_name","data":{"name":"Spinner journey"}})
+            }
+            "agents.interrupt" => {
+                {
+                    let mut state = shared.state.lock().unwrap();
+                    state.interrupts.push(params.clone());
+                    state.interrupted = true;
+                }
+                shared.changed.notify_all();
+                if mode == "spinner" {
+                    wait_flag(&shared, |state| state.interrupt_released);
+                    let row = peer_rows(&shared.state.lock().unwrap())[0].clone();
+                    peer_push(&shared, "row", row);
+                }
+                json!({"cleared":[]})
+            }
+            "attach.begin" => {
+                shared.state.lock().unwrap().begins.push(params.clone());
+                shared.changed.notify_all();
+                if mode == "attach" {
+                    wait_flag(&shared, |state| state.interrupted);
+                } else {
+                    wait_flag(&shared, |_| false);
+                }
+                let state = shared.state.lock().unwrap();
+                json!({
+                    "leaseId":"L1",
+                    "argv":["touch",state.root.join("foreground-ran")],
+                    "cwd":state.root,
+                    "env":{},
+                    "unsetEnv":[],
+                    "zmxSession":"demi-w1-L1"
+                })
+            }
+            "attach.end" => {
+                shared.state.lock().unwrap().ends.push(params.clone());
+                json!({"leaseId":"L1","state":"attached","zmxSession":"demi-w1-L1","startedAt":1,"notice":"fake notice"})
+            }
+            "requests.respond" => {
+                shared.state.lock().unwrap().responses.push(params.clone());
+                let id = params["requestId"].as_str().unwrap_or_default().to_owned();
+                peer_close_request(&shared, &id);
+                json!({})
+            }
+            _ => json!({}),
+        };
+
+        let response = json!({"id":id,"result":result});
+        let _ = send_json(&shared, &stream, response);
+        shared.changed.notify_all();
+    }
+}
+
+fn peer_rows(state: &PeerState) -> Value {
+    if state.mode == "narrow" {
+        return Value::Array(
+            [("w1", "director", 0, Value::Null), ("w2", "worker", 1, json!("w1")), ("w3", "worker", 2, json!("w2")), ("solo", "worker", 0, Value::Null)]
+                .into_iter()
+                .map(|(id, role, depth, parent)| json!({
+                    "id":id,"name":id,"role":role,"depth":depth,"parentId":parent,
+                    "harness":"pi","cwd":state.root,"lifecycle":{"state":"running"},"status":"idle","openRequests":0
+                }))
+                .collect(),
+        );
+    }
+    if state.mode == "narrow-tree" {
+        let cost = |percent: u64, value: f64| json!({"usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"costUsd":value,"at":1,"context":{"window":200000,"percent":percent}}});
+        let worker = |id: &str, name: &str, status: &str, open: u64, extra: Value| {
+            let mut row = json!({
+                "id":id,"name":name,"role":"worker","depth":1,"parentId":"w1","harness":"pi",
+                "cwd":state.root,"lifecycle":{"state":"running"},"status":status,"openRequests":open
+            });
+            if let Some(object) = extra.as_object() {
+                for (key, value) in object {
+                    row[key] = value.clone();
+                }
+            }
+            row
+        };
+        return json!([
+            {"id":"w1","name":"w1","role":"director","depth":0,"harness":"pi","cwd":state.root,"lifecycle":{"state":"running"},"status":"thinking","openRequests":0},
+            worker("a","refactor-the-authentication-middleware","tool",2,cost(34,1.25)),
+            worker("b","short","idle",0,cost(5,0.1)),
+            worker("c","investigate-the-flaky-integration-tests","thinking",1,json!({})),
+            worker("d","docs","idle",0,json!({}))
+        ]);
+    }
+    let ids: &[&str] = if state.mode == "help-mouse" {
+        &["w1", "w2", "w3"]
+    } else {
+        &["w1", "w2"]
+    };
+    Value::Array(
+        ids.iter()
+            .map(|id| {
+                json!({
+                    "id":id,"name":id,"role":"worker","depth":0,"harness":"pi","cwd":state.root,
+                    "lifecycle":{"state":"running"},"status":"idle","openRequests":0
+                })
+            })
+            .collect(),
+    )
+}
+
+pub fn wait_for_world(world: &World, name: &str, state: &str, timeout: Duration) {
+    let end = Instant::now() + timeout;
+    loop {
+        let row = world.row(name);
+        if row["lifecycle"]["state"] == state && (state != "running" || row["status"] == "idle") {
+            return;
+        }
+        assert!(Instant::now() < end, "{name} never reached {state}: {row}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub fn kill_pid(pid: i32, signal: Signal) {
+    kill(Pid::from_raw(pid), signal).expect("signal process");
+}

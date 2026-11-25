@@ -23,9 +23,26 @@ Method: scripted bash tool results of 400 lines each, one short user message and
 
 Target: <1% of one core for each process. A fake turn of 600 or 1100 tool calls settles in 0.3–0.6 s (release) and 1.1–2.3 s (debug) with a live TUI; an earlier report of a >15 s cliff at 1100 did not reproduce.
 
-## Budgets (ticket 24)
+## Historical budgets (ticket 24; protocol 3)
 
-Script: [`scripts/budgets.py`](scripts/budgets.py) (`budgets.py <demi-it> paint|stream [samples]`). Figures are from the quiet-host re-run (load 1–3, after tickets 21–25). A first run on a loaded host (load 5–16) had 0.6–3.3 s cold-start and 1.3–1.9 s streaming outliers that did not recur, so they are attributed to host load.
+The benchmark launcher used the retired `demi-it fake-pi` seam. The quiet-host results below were recorded at `6e03f31db408bd1d054470376c0a05a5bc8a80b3` (`rsxmxkny`), where both launcher and daemon used protocol 3. The launcher also survives in the later protocol-5 archive `daf7ede6eca0ccf9a0161534ef96fe973f059f28`; that is not the measured build. Do not run either launcher against a current binary or treat these figures as current performance evidence.
+
+To reproduce the historical measurement in a separate jj workspace (Linux; Rust 1.96.1; no live harness or provider):
+
+```sh
+jj --config snapshot.auto-update-stale=false workspace add \
+  --name tui-budget-protocol3 \
+  --revision 6e03f31db408bd1d054470376c0a05a5bc8a80b3 \
+  /tmp/demi-tui-budget-protocol3
+cd /tmp/demi-tui-budget-protocol3
+export RUSTUP_TOOLCHAIN=1.96.1
+export CARGO_TARGET_DIR=/tmp/demi-tui-budget-protocol3-target
+cargo build --offline --release --locked -p demi-it
+python3 crates/demi-tui/scripts/budgets.py "$CARGO_TARGET_DIR/release/demi-it" paint 12
+python3 crates/demi-tui/scripts/budgets.py "$CARGO_TARGET_DIR/release/demi-it" stream 5
+```
+
+The offline build requires the pinned revision's locked crate sources to already be cached; it does not install Demi or run a real harness. Use a fresh destination and target directory if repeating. The recorded figures below are the quiet-host rerun (load 1–3, after tickets 21–25). A first run on a loaded host (load 5–16) had 0.6–3.3 s cold-start and 1.3–1.9 s streaming outliers that did not recur, so they are attributed to host load. The script and results remain in history for reproducibility; this ticket does not claim current benchmark results.
 
 **First paint.** The clock starts just before the TUI is forked and stops when the PTY output contains the last transcript line, i.e. the first frame with the transcript shown. Warm = daemon running; cold = the TUI auto-starts the daemon, which reads the retained logs (OS file cache warm). Small = 10 entries; large = 1000 (998 tool calls with 12-line code results, a user message and a markdown reply with a list, link, inline code and a Rust block). The TUI loads the newest 200 entries. 12 samples per case.
 

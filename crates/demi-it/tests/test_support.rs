@@ -28,7 +28,13 @@ fn defaults_isolate_every_command_and_fail_closed_without_real_zmx() {
     assert_eq!(env["JJ_CONFIG"], json!(world.path("jj.toml")));
     assert_eq!(env["GIT_CONFIG_GLOBAL"], "/dev/null");
     assert_eq!(env["GIT_CONFIG_NOSYSTEM"], "1");
-    assert_eq!(env["DEMI_PI_COMMAND"], json!([BIN, "fake-pi"]).to_string());
+    assert_eq!(
+        env["DEMI_PI_COMMAND"],
+        json!([BIN, "scripted-pi"]).to_string()
+    );
+    assert_eq!(env["DEMI_TEST_SCRIPTS"], json!(world.path("")));
+    assert!(world.path("worker.json").is_file());
+    assert!(world.path("director.json").is_file());
     for absent in [
         "DEMI_SOCKET",
         "DEMI_AGENT_ID",
@@ -38,6 +44,7 @@ fn defaults_isolate_every_command_and_fail_closed_without_real_zmx() {
         "ZMX_DIR",
         "ZMX_SESSION",
         "XDG_CACHE_HOME",
+        "DEMI_TEST_SCRIPT",
     ] {
         assert!(env.get(absent).is_none(), "inherited {absent}");
     }

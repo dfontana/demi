@@ -16,13 +16,17 @@ Current state only; keep it short. History, per-ticket evidence and review repor
 
 ## Validation
 
+**Unlanded integration-harness candidate:** [migration and coverage map](docs/INTEGRATION-TEST-MIGRATION.md). Rust PTY and exact Pi scripts on protocol 7, direct writer ownership, and the accepted TUI editor simplification; `demi-fake` is gone. After the editor rebase, 67 attach, CLI attach, hydration and TUI PTY tests, formatting, and strict Clippy for `demi-it`/`demi-tui` passed on Linux/Rust 1.96.1, offline and locked. The 957-test full-suite run was before the editor rebase (`4ff8225c`). Next: confirm real macOS and terminal/Pi/zmx behavior. Separate strict TypeScript was not run; no change to the install.
+
 **`main`, 2026-11-21:** Rust 1.96.1, locked. Fmt and whole-workspace strict Clippy clean; `cargo test --workspace` 945 passed, 0 failed (includes schema/TS staleness checks and bridge Node tests). The strict TS check was skipped: no TypeScript toolchain on this machine. No real Pi/Hunk/ntfy, real-terminal or macOS testing.
 
 **Unlanded protocol 7 candidate:** the Pi bridge consumes rendered, connection-scoped claims from demid and acknowledges them only on Pi's matching custom message event. The compacted bridge replaces mock tool and delivery suites with offline Pi 1.6.0 SDK journeys, a small wire-fault peer, and disposable real-daemon attach and wait tests. Locked workspace tests, strict Clippy and strict TypeScript passed. Pi and demid were tested separately; no live installation changed and no owner PTY or macOS acceptance yet.
 
+**Editor-simplification extension:** the private Helix editor now lives in `demi-tui`; `demi-editor` is removed. `cargo fmt --all -- --check` and `cargo test --offline --locked -p demi-tui` passed (352 tests). This is focused evidence only; broader workspace/PTY validation and independent review remain with the lead.
+
 ## Owner next
 
-- Review the protocol 7 candidate before deployment. The owner approved a coordinated breaking upgrade: settle and reap old agent processes and return attach leases first; there is no compatibility mode.
+- Review the protocol 7/editor-simplification candidate before deployment. The owner approved a coordinated breaking upgrade: settle and reap old agent processes and return attach leases first; there is no compatibility mode. The lead is covering broader validation and independent review for the editor change before landing.
 
 0. **Try the new install** (reopen any TUI): board reads, Resume All, the mail flash, and the manual review/Hunk flow. Also try the director-loop batch (already in the installed stack; reopen any TUI): a busy director should get worker results joined in one turn; steer a worker from the TUI and check the director treats its reply as yours; read the tree on the phone; remove a stopped worker with `space d`.
 1. **Images/Mermaid visual check** (not yet seen in a real terminal). In kitty, ask an agent to read a PNG/JPEG screenshot and expand the read row, then have it answer with a Mermaid flowchart. Check image visibility and light-theme legibility, clean scroll clipping, resize/font-size refitting, and recovery after `space a` attach/detach and `ctrl+g`. Repeat over SSH from kitty (`TERM=xterm-kitty`). In Termius and tmux, verify text fallbacks with no stray characters; with Demi inside zmx, note that zmx answers for itself and whether the Termius client shows images, text or garbage. Mermaid PNG export is built in; runtime text/ASCII fallbacks remain. For detection testing, remove kitty/Ghostty identifiers from `TERM`, `TERM_PROGRAM` and `KITTY_WINDOW_ID`.

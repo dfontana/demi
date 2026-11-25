@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{Editor, TAB_WIDTH};
+use super::{Editor, TAB_WIDTH};
 /// A terminal cursor cell remains available after the wrapped text.
 pub(crate) const CURSOR_COLUMNS: usize = 1;
 
@@ -33,8 +33,8 @@ pub(crate) fn grapheme_width(grapheme: &str, column: usize) -> usize {
 
 /// Render one grapheme into its display cells. A label replaces the grapheme
 /// while preserving its width; tabs expand to spaces and standalone
-/// zero-width graphemes receive a dotted-circle base. Widget styling and
-/// viewport clipping stay with the widget.
+/// zero-width graphemes receive a dotted-circle base. Styling and viewport
+/// clipping stay with the shared editor draw helper.
 pub(crate) fn display_grapheme(
     grapheme: &str,
     logical_column: usize,
@@ -275,32 +275,4 @@ pub(crate) fn label_overlays(ed: &Editor, rows: &[Row]) -> HashMap<usize, char> 
         }
     }
     overlays
-}
-
-/// Render one visual row into display text, including tabs and active labels.
-pub(crate) fn display_row(row: &Row, overlays: &HashMap<usize, char>) -> String {
-    let mut rendered = String::new();
-    let mut char_offset = 0usize;
-    let mut logical_col = row.visual_start;
-
-    for grapheme in row.text.graphemes(true) {
-        let offset = row.doc_start + char_offset;
-        let (display, width) =
-            display_grapheme(grapheme, logical_col, overlays.get(&offset).copied());
-        rendered.push_str(&display);
-        logical_col = logical_col.saturating_add(width);
-        char_offset += grapheme.chars().count();
-    }
-    rendered
-}
-
-/// Plain rendered body as Pi's black-box tests see it (`render(width)` minus
-/// borders, trailing spaces trimmed). Layout reserves one column for the cursor.
-pub fn render_body(ed: &Editor, width: usize) -> Vec<String> {
-    let visual_rows = rows(ed, width.saturating_sub(CURSOR_COLUMNS));
-    let overlays = label_overlays(ed, &visual_rows);
-    visual_rows
-        .iter()
-        .map(|row| display_row(row, &overlays).trim_end().to_owned())
-        .collect()
 }

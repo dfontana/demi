@@ -8,13 +8,13 @@ use super::{
     SLASH_LOADING, SLASH_WAITING, StatusKind, TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS,
     UNKNOWN_LEADER_KEY, is_slash_command_prefix, owner_queued,
 };
+use crate::editor::{Outcome, SubmitKind};
 use crate::files;
 use crate::files::{AtToken, Entry, Query};
 use crate::terminal::input_key;
 use crate::worker::{Work, Worker, spawn_listing};
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyModifiers};
-use demi_editor::{Key, KeyCode, Outcome, SubmitKind};
 use demi_protocol::agent::Role;
 use demi_protocol::control::{AgentCommand, AgentControl, CommandAction, ModelsResult};
 use demi_protocol::daemon::{SendMode, StopMode};
@@ -697,7 +697,7 @@ impl App {
 
     fn input_editor_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {
         let before = self.editor.text();
-        let outcome = editor_key(event).map_or(Outcome::Ignored, |key| self.editor.handle_key(key));
+        let outcome = self.editor.handle_key(event);
         let text = self.editor.text();
         if text != before {
             self.editor_revision += 1;
@@ -986,13 +986,11 @@ impl App {
     /// Normal or Select mode is put back in Insert, as Helix's `i` would.
     fn focus_input(&mut self) {
         self.focus = Focus::Input;
-        if !self.editor.is_inserting()
-            && let Some(key) = editor_key(KeyEvent::new(
+        if !self.editor.is_inserting() {
+            self.editor.handle_key(KeyEvent::new(
                 CrosstermKeyCode::Char('i'),
                 KeyModifiers::NONE,
-            ))
-        {
-            self.editor.handle_key(key);
+            ));
         }
     }
 
@@ -1260,28 +1258,4 @@ impl App {
         self.editor_revision += 1;
         self.reset_popup_choice();
     }
-}
-
-pub(super) fn editor_key(event: KeyEvent) -> Option<Key> {
-    let code = match event.code {
-        CrosstermKeyCode::Char(c) => KeyCode::Char(c),
-        CrosstermKeyCode::Enter => KeyCode::Enter,
-        CrosstermKeyCode::Esc => KeyCode::Esc,
-        CrosstermKeyCode::Backspace => KeyCode::Backspace,
-        CrosstermKeyCode::Delete => KeyCode::Delete,
-        CrosstermKeyCode::Tab | CrosstermKeyCode::BackTab => KeyCode::Tab,
-        CrosstermKeyCode::Left => KeyCode::Left,
-        CrosstermKeyCode::Right => KeyCode::Right,
-        CrosstermKeyCode::Up => KeyCode::Up,
-        CrosstermKeyCode::Down => KeyCode::Down,
-        CrosstermKeyCode::Home => KeyCode::Home,
-        CrosstermKeyCode::End => KeyCode::End,
-        _ => return None,
-    };
-    Some(Key {
-        code,
-        ctrl: event.modifiers.contains(KeyModifiers::CONTROL),
-        alt: event.modifiers.contains(KeyModifiers::ALT),
-        shift: event.modifiers.contains(KeyModifiers::SHIFT),
-    })
 }

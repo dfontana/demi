@@ -54,7 +54,7 @@ fn bridge_dispatch_can_choose_main_when_trunk_resolves_to_root() {
     let explicit = bridge.ok(
         "agents.spawn",
         json!({
-            "role":"worker", "cwd":repo, "task":"explicit main base",
+            "role":"worker", "cwd":repo,
             "workspace":{"kind":"isolated", "base":"main"}
         }),
     );
@@ -86,7 +86,7 @@ fn worker_children_join_by_default_and_isolated_ones_freeze_parent_without_its_b
     let parent_id = dispatch.id(
         "agents.spawn",
         json!({
-            "role":"worker", "cwd":repo, "task":"parent with explicit main base",
+            "role":"worker", "cwd":repo,
             "workspace":{"kind":"isolated", "base":"main"}
         }),
     );
@@ -105,7 +105,7 @@ fn worker_children_join_by_default_and_isolated_ones_freeze_parent_without_its_b
 
     // Omitting workspace/base joins the parent's workspace (owner).
     let mut nested_dispatch = w.agent_client(&parent_id);
-    let joined_id = nested_dispatch.spawn(&parent_path, "default nested child");
+    let joined_id = nested_dispatch.id("agents.spawn", json!({"role":"worker", "cwd":parent_path}));
     let joined = owner.idle(&joined_id);
     assert_eq!(joined["parentId"], parent_id);
     assert_eq!(joined["workspaceId"], parent["workspaceId"]);
@@ -117,7 +117,7 @@ fn worker_children_join_by_default_and_isolated_ones_freeze_parent_without_its_b
     let nested_id = nested_dispatch.id(
         "agents.spawn",
         json!({
-            "role":"worker", "cwd":parent_path, "task":"isolated nested child",
+            "role":"worker", "cwd":parent_path,
             "workspace":{"kind":"isolated"}
         }),
     );
@@ -136,7 +136,7 @@ fn worker_children_join_by_default_and_isolated_ones_freeze_parent_without_its_b
     let explicit_id = nested_dispatch.id(
         "agents.spawn",
         json!({
-            "role":"worker", "cwd":parent_path, "task":"explicit-main child",
+            "role":"worker", "cwd":parent_path,
             "workspace":{"kind":"isolated", "base":"main"}
         }),
     );

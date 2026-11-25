@@ -1,7 +1,7 @@
 # demi-tui
 
 `demi-tui` is the terminal frontend only. It depends on `demi-protocol`,
-`demi-render`, and `demi-editor`; the embedding `demi` crate supplies daemon
+`demi-render`, and owns its private Helix-behaviour editor; the embedding `demi` crate supplies daemon
 RPC and host actions. `HostAction::Attach(AgentId)` is a
 protocol-neutral callback: the host returns an `ActionJob`, and the `demi`
 crate runs the ticket 12 attach flow in it (`crates/demi/src/attach.rs`).
@@ -72,7 +72,7 @@ it is attached`), or how many of a Resume all were refused and why.
   for no explicit backgrounds or RGB foregrounds; they do not prove contrast with every custom palette or
   stand in for the real-Mac/light-terminal dogfood check. Desktop notifications
   and kitty title badges are not implemented.
-- The input is the Helix-behaviour `demi-editor`. Bracketed paste is literal
+- The input is the private Helix-behaviour `demi-tui::editor`. Bracketed paste is literal
   (never dispatched as keys, never sent) and, as in Helix, normalizes line
   endings to LF. Enter sends with `auto`,
   Alt+Enter queues a follow-up. Ctrl+C invokes the current daemon interrupt,
@@ -112,9 +112,10 @@ S5b, for the measurement method and caveats.
 Ticket 16's bounded Linux release measurements and commands are in
 [`PUSH-EVIDENCE.md`](PUSH-EVIDENCE.md). Idle CPU is independent of the loaded
 transcript length in those samples; ticket 24's first-paint and sustained-streaming
-measurements (fake Pi, Linux only) are in its "Measured budgets" section,
-including cold-start and streaming-stall outliers. No real-provider, real-zmx,
-or macOS result is claimed.
+measurements (old test peer, Linux only) are in its historical protocol-3 budget
+section, including cold-start and streaming-stall outliers. The benchmark is
+archived; the figures are not evidence for the current build. No real-provider,
+real-zmx, or macOS result is claimed.
 
 The M1 surface deliberately does not implement directors, a notifications
 engine, automatic parking, or broader M2 orchestration.

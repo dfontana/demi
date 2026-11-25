@@ -138,7 +138,7 @@ From `docs/{extensions,cli,rpc-commands,slash-commands}.md`, `dist/core/extensio
 |---|---|---|
 | **subagent** (`/vibe`) | Works, but nests a second orchestrator | The prototype: tools `subagent`, `subagent_send`, `subagent_wait`, `subagent_list`, `subagent_kill`; results pushed, capped at 16 KiB; no replay on restart; agent files `~/.pi/agent/agents/*.md`. `rpc.ts` hardening (LF-only, 8 MiB cap, skip huge `agent_end`, stderr tail, TERM→KILL); `fake-rpc.ts` modelled the fake harness; `environment.ts` holds the env-provider registry. |
 | **mcp** | Works; the `/mcp` panel is `custom()`, so TUI-only. Emits an empty `setStatus{statusKey:"mcp"}` at startup and after tool calls [L]. The `--mcp` selection and child handoff are covered by mocked tests only. | One `mcp` proxy tool; servers off by default. `--mcp <names>` selects an exact comma-separated set (empty = none) and overrides saved state and inherited snapshots on `session_start`. Children get `PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT = {version:1, servers:[{name, identity}]}` (no credentials), validated against the child's own config. `identity = sha256(JSON.stringify([command,args,env,cwd,url,headers,auth]))[:16]` (key-order dependent). Catalog: `~/.pi/agent/mcp.json` plus `<cwd>/.mcp.json` (project wins). |
-| **helix-mode** | Irrelevant | ~1.9k lines on Pi's `CustomEditor`; a historical UX reference only: real Helix is `demi-editor`'s spec (owner). |
+| **helix-mode** | Irrelevant | ~1.9k lines on Pi's `CustomEditor`; a historical UX reference only: real Helix is the private `demi-tui::editor` input spec (owner). |
 | **rpiv-ask-user-question** (third party) | Works through `rpc-fallback.ts` as sequential dialogs [L]: select options `"1. red — Choose red."` plus `"3. Type something."` (opens an input titled `…\n\nType your answer:`); multi-select becomes an input with numbered options and placeholder `"1,3"`. `details.answers[]` holds `kind` option/custom/multi. Loses previews, real multi-select and tabbed review. One stderr warning about `typebox` peerDependencies. Its dialog passes no abort `signal`. | A sequence of inbox requests. |
 | **builtin-rows**, `shared/tool-row.ts` | Renderers don't run headless | The compact row style `name <state> <params…> → <summary>`. |
 | **todo** | Its widget arrives as `setWidget` | A widget in the agent view. |
@@ -327,7 +327,7 @@ The last is 32.1% smaller than the unstripped default and 17.8% smaller than the
 ## Editor and terminal input (2026-11-04, Linux; source checks and disposable PTYs)
 
 - crossterm 0.29.0 `event/sys/unix/parse.rs`: legacy `0x08` decodes as `Char('h') + CONTROL`, `0x7f` as Backspace; kitty CSI-u 127 is Backspace with Press/Repeat/Release. A Demi PTY submitted `KEEPxyz` unchanged after three BS bytes (versus `KEEP` after three DEL) before the fix. No capture shows what the owner's iOS SSH client sends when a key is held.
-- Installed Helix 25.07.1 (`a05c151b`), isolated HOME, LSP off: `gw` candidates, Normal selection and Select extension matched Demi's probe. Pi helix-mode differs (current-word, proximity, move-only) and is not the spec. The missing-prefix dead end at exact alphabet-group boundaries comes from pinned `helix-term/src/commands.rs` (`outer > labels.len()`). Regressions: `crates/demi-editor/tests/gw.rs`, TUI PTY tests, [DIVERGENCES](../crates/demi-editor/DIVERGENCES.md).
+- Installed Helix 25.07.1 (`a05c151b`), isolated HOME, LSP off: `gw` candidates, Normal selection and Select extension matched Demi's probe. Pi helix-mode differs (current-word, proximity, move-only) and is not the spec. The missing-prefix dead end at exact alphabet-group boundaries comes from pinned `helix-term/src/commands.rs` (`outer > labels.len()`). Regressions: `crates/demi-tui/src/editor/tests/gw.rs`, TUI PTY tests, [DIVERGENCES](../crates/demi-tui/src/editor/DIVERGENCES.md).
 
 ## Portability (S2b; Linux build, Apple targets type-checked)
 
@@ -380,7 +380,7 @@ M0 spike code and reports are in jj change `rsxmxkny` (commit `6e03f31d`); S3 re
 - **S3: Pi live RPC, extension UI, zmx attach** (Pi 1.2.0, zmx 0.8.1). RPC → zmx-attached TUI → RPC kept continuity (`get_messages` returned seed plus attached turn; a new headless prompt recalled both). Not exercised: `/resume`, `/fork`, `/tree`, kitty graphics, macOS.
 - **S4: Claude Code live** (2.1.310, ~$0.08 at haiku list price, on the subscription). Left a trust entry for `/tmp/demi-s4-handoff` in `~/.claude.json` and transcripts under `~/.claude/projects/-tmp-demi-s4-*`, kept by the owner; bg sessions removed.
 - **S5: Codex render extraction** (rustc 1.99). Codex's markdown/wrap/highlight/diff could be vendored (~12.9k lines); the owner rejected vendoring. Its fixtures live in `demi-render`'s tests.
-- **S6: `demi-editor` on helix-core.** 58 cases passed; five Pi-spec conflicts were ignored. The owner chose Helix as the authority; remaining differences are in [DIVERGENCES](../crates/demi-editor/DIVERGENCES.md).
+- **S6: input editor on helix-core** (then the `demi-editor` crate, now private `demi-tui::editor`). 58 cases passed; five Pi-spec conflicts were ignored. The owner chose Helix as the authority; remaining differences are in [DIVERGENCES](../crates/demi-tui/src/editor/DIVERGENCES.md).
 
 ### S5b: pinned render crates
 
