@@ -18,10 +18,6 @@ use demi_protocol::daemon::{
 };
 use demi_protocol::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParams};
 use demi_protocol::interaction::InteractionRequest;
-use demi_protocol::review::{
-    ReviewBindParams, ReviewCreateParams, ReviewDetail, ReviewGetParams, ReviewPublishParams,
-    ReviewRecordParams, ReviewRound, ReviewSummary,
-};
 use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -217,48 +213,6 @@ impl Client {
 
     pub(crate) fn cache_prune(&mut self, params: CachePruneParams) -> CallResult<CachePruneResult> {
         self.request(method::CACHE_PRUNE, &params, "decode cache prune")
-    }
-
-    pub(crate) fn review_list(&mut self) -> CallResult<Vec<ReviewSummary>> {
-        self.request(
-            method::REVIEW_LIST,
-            &Empty::default(),
-            "decode feature reviews",
-        )
-    }
-
-    pub(crate) fn review_get(&mut self, params: ReviewGetParams) -> CallResult<ReviewDetail> {
-        self.request(method::REVIEW_GET, &params, "decode feature review")
-    }
-
-    pub(crate) fn review_create(
-        &mut self,
-        params: ReviewCreateParams,
-    ) -> CallResult<ReviewSummary> {
-        self.request(
-            method::REVIEW_CREATE,
-            &params,
-            "decode created feature review",
-        )
-    }
-
-    pub(crate) fn review_publish(
-        &mut self,
-        params: ReviewPublishParams,
-    ) -> CallResult<ReviewRound> {
-        self.request(
-            method::REVIEW_PUBLISH,
-            &params,
-            "decode published review round",
-        )
-    }
-
-    pub(crate) fn review_record(&mut self, params: ReviewRecordParams) -> CallResult<ReviewDetail> {
-        self.request(method::REVIEW_RECORD, &params, "decode recorded review")
-    }
-
-    pub(crate) fn review_bind(&mut self, params: ReviewBindParams) -> CallResult<ReviewSummary> {
-        self.request(method::REVIEW_BIND, &params, "decode review binding")
     }
 
     pub(crate) fn attach_release(&mut self, id: &AgentId) -> CallResult<AttachStatus> {

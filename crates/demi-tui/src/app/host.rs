@@ -13,7 +13,6 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
-use demi_protocol::review::{ReviewDetail, ReviewGetParams, ReviewSummary};
 use std::collections::BTreeMap;
 
 /// Agent rows and the open inbox, fetched once per subscription; pushed
@@ -82,15 +81,6 @@ pub trait Host {
     ) -> Result<SpawnResult, String>;
     fn director_repos(&mut self) -> Result<Vec<DirectorRepo>, String> {
         Err("Director repository choices unavailable".into())
-    }
-    /// Fetch durable feature-review summaries. Optional until the host/daemon
-    /// supports review.v1.
-    fn review_list(&mut self) -> Result<Vec<ReviewSummary>, String> {
-        Err("Feature review unavailable".into())
-    }
-    /// Fetch current-round detail for one feature.
-    fn review_get(&mut self, _params: ReviewGetParams) -> Result<ReviewDetail, String> {
-        Err("Feature review unavailable".into())
     }
     /// Fetch one bounded board view on demand; boards are never pushed.
     fn board_read(&mut self, request: BoardRead) -> Result<BoardReadResult, String>;

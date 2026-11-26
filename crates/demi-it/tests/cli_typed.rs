@@ -81,7 +81,7 @@ fn script(world: &World, args: &[&str], steps: Vec<Step>, identity: bool) -> Out
             "{}",
             json!({"jsonrpc":"2.0", "id":hello["id"], "result":{
                 "daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION,
-                "capabilities":["boards.v1","review.v1"],
+                "capabilities":["boards.v1"],
                 "notificationSettings":{"desktop":true,"bell":true}
             }})
         )

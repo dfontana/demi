@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::daemon::RpcError;
 use serde_json::{Value, json};
 
@@ -206,14 +207,8 @@ fn board_post(caller: &mut Client, parent: &str, key: &str, draft: Value) -> Val
     )
 }
 
-fn assert_refused(client: &mut Client, method: &str, params: Value) -> Value {
-    let error = client.request(method, params).unwrap_err();
-    assert_eq!(error["code"], RpcError::REFUSED, "{method}: {error}");
-    error
-}
-
 #[test]
-fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace_before_pinning_review() {
+fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace() {
     let world = World::sandbox();
     let repo = world.init_repo("managed-project", "seed.txt", "seed\n", true);
     world.expect_prompt("project lead", "lead ready");
@@ -336,18 +331,7 @@ fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace_before_pin
     assert_eq!(owner.transcript(&ui_id)["entries"], ui_transcript);
     assert_eq!(owner.transcript(&lead_id)["entries"], lead_transcript);
 
-    // Before any child work is folded or reaped, the original lead cannot
-    // publish a managed handoff. The owner cannot create that bridge-only
-    // round either, and no partial feature becomes visible.
     let pre_fold_tip = commit_id(&world, &lead_path, "@");
-    let refusal = json!({
-        "title":"Managed project", "base":base, "tip":pre_fold_tip,
-        "summary":"Attempt before folding subordinate work.",
-        "expectedRound":null
-    });
-    assert_refused(&mut lead_client, "review.lead_publish", refusal.clone());
-    assert_refused(&mut owner, "review.lead_publish", refusal);
-    assert_eq!(owner.ok("review.list", json!({})), json!([]));
 
     // The child writes and commits only in its own linked workspace. The
     // original lead folds the change into its one retained lineage.
@@ -377,7 +361,7 @@ fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace_before_pin
 
     // Cleanup is performed by the original lead. The independent child must
     // be explicitly forgotten; the shared child must not dispose the lead's
-    // workspace. No child workspaces remain to block the managed handoff.
+    // workspace. The owner can inspect the result without either child.
     lead_client.ok("agents.stop", json!({"id":api_id, "mode":"kill"}));
     lead_client.ok("agents.stop", json!({"id":ui_id, "mode":"kill"}));
     world.until("api", "stopped", |row| {
@@ -397,71 +381,77 @@ fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace_before_pin
     assert!(workspaces.lines().any(|name| name == lead_workspace_name));
     assert!(!workspaces.lines().any(|name| name == api_jj_name));
 
-    // A managed publish snapshots the exact registered lead workspace only;
-    // its first accepted round is visible to the owner with immutable IDs.
+    // Verify the retained lineage directly, and the still-supported live diff.
     let tip = commit_id(&world, &lead_path, "@");
     assert_ne!(tip, pre_fold_tip, "folded work must advance the lead tip");
-    let published = lead_client.ok(
-        "review.lead_publish",
-        json!({
-            "title":"Managed project", "base":base, "tip":tip,
-            "summary":"Folded API work and integrated UI in the original lead workspace.",
-            "expectedRound":null
-        }),
-    );
-    let feature_id = published["featureId"]
-        .as_str()
-        .expect("managed publish returns its assigned feature id")
-        .to_owned();
-    assert_eq!(published["managed"]["leadId"], lead_id);
-    assert_eq!(published["managed"]["workspaceId"], lead_workspace_id);
-    assert_eq!(
-        published["managed"]["workspaceRoot"],
-        lead_path.display().to_string()
-    );
-    assert_eq!(published["managed"]["pinnedBase"], base);
-    assert_eq!(published["round"]["round"], 1);
-    assert_eq!(published["round"]["base"], base);
-    assert_eq!(published["round"]["tip"], tip);
-    let listed = owner.ok("review.list", json!({}));
-    assert!(
-        listed
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["featureId"] == feature_id),
-        "owner can see a managed handoff after the lead publishes: {listed}"
-    );
-    let detail: Value = serde_json::from_str(&world.ok(&["review", "get", &feature_id]))
-        .expect("owner CLI review detail is JSON");
-    let pinned = detail
-        .pointer("/selectedRound")
-        .or_else(|| detail.pointer("/rounds/0"))
-        .expect("round 1 is selected or listed");
-    assert_eq!(pinned["round"], 1);
-    assert_eq!(pinned["base"], base);
-    assert_eq!(pinned["tip"], tip);
-    assert_eq!(
-        detail["feature"]["workspaceRoot"],
-        lead_path.display().to_string()
-    );
-    assert_eq!(detail["feature"]["managed"]["leadId"], lead_id);
-    assert_eq!(
-        detail["feature"]["managed"]["workspaceId"],
-        lead_workspace_id
-    );
-    assert_eq!(detail["feature"]["managed"]["pinnedBase"], base);
-    assert_eq!(pinned["managedEvidence"]["descendantAgents"], 0);
-    assert_eq!(pinned["managedEvidence"]["descendantWorkspaces"], 0);
+    assert_eq!(commit_id(&world, &lead_path, "@-"), base);
+    assert_eq!(commit_id(&world, &repo, "main"), base);
+    let diff = world.ok(&["diff", "lead"]);
+    assert!(diff.contains("+API implementation"), "{diff}");
+    assert!(diff.contains("+UI integration"), "{diff}");
+}
 
-    let plan = world.ok(&["review", "hunk", &feature_id]);
-    assert!(
-        plan.contains(&format!("Pinned review round 1 ({base} → {tip})")),
-        "{plan}"
-    );
-    assert!(plan.contains(&lead_path.display().to_string()), "{plan}");
-    assert!(
-        plan.contains("run manually"),
-        "Hunk remains an owner-run external handoff: {plan}"
-    );
+#[test]
+fn removed_review_surface_does_not_create_or_modify_legacy_state() {
+    for legacy in [false, true] {
+        let mut world = World::sandbox();
+        let state = world.path("home/state/demi");
+        // Opaque sentinels catch initialization, migration, or cleanup attempts.
+        let files = ["reviews.db", "reviews.db-wal", "reviews.db-shm"];
+        if legacy {
+            fs::create_dir_all(&state).unwrap();
+            for file in files {
+                fs::write(state.join(file), file).unwrap();
+            }
+        }
+        world.start_daemon(&[]);
+        let mut client = Client::connect(&world.runtime().join("demid.sock"));
+        let hello = client.ok(
+            "hello",
+            json!({"client":"cli", "protocolVersion":PROTOCOL_VERSION}),
+        );
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|cap| { !cap.as_str().unwrap().starts_with("review.") })
+        );
+        for method in [
+            "review.list",
+            "review.get",
+            "review.create",
+            "review.publish",
+            "review.lead_publish",
+            "review.record",
+            "review.bind",
+        ] {
+            let error = client.request(method, json!({})).unwrap_err();
+            assert_eq!(
+                error["code"],
+                RpcError::METHOD_NOT_FOUND,
+                "{method}: {error}"
+            );
+        }
+        assert!(
+            !world
+                .ok(&["--help"])
+                .lines()
+                .any(|line| { line.split_whitespace().next() == Some("review") })
+        );
+        let old_cli = world.demi(&["review", "list"]);
+        assert!(!old_cli.status.success());
+        assert!(
+            String::from_utf8_lossy(&old_cli.stderr).contains("unrecognized subcommand 'review'")
+        );
+        world.stop_daemon();
+        for file in files {
+            let path = state.join(file);
+            if legacy {
+                assert_eq!(fs::read(path).unwrap(), file.as_bytes());
+            } else {
+                assert!(!path.exists(), "unexpected {file}");
+            }
+        }
+    }
 }

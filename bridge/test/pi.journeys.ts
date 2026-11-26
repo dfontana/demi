@@ -5,14 +5,15 @@ import { BRIDGE_TOOLS, createPiJourneyHarness, waitFor } from "./pi-harness.ts";
 const NO_EXPANSION = { expandPromptTemplates: false } as const;
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-test("Pi 1.6 SDK loads the installed v7 bridge and exercises real tool mappings", async () => {
+test("Pi 1.6 SDK loads the installed v8 bridge and exercises real tool mappings", async () => {
   const h = await createPiJourneyHarness();
   try {
     assert.deepEqual(
       { protocolVersion: h.peer.bridgeHellos[0]?.protocolVersion, client: h.peer.bridgeHellos[0]?.client, agentId: h.peer.bridgeHellos[0]?.agentId },
-      { protocolVersion: 7, client: "bridge", agentId: "pi-journey-director" },
+      { protocolVersion: 8, client: "bridge", agentId: "pi-journey-director" },
     );
     for (const name of BRIDGE_TOOLS) assert.ok(h.session.getActiveToolNames().includes(name), `missing active tool ${name}`);
+    assert.ok(!h.session.getAllTools().some(({ name }) => name === "publish_feature_handoff"));
     const schema = h.session.getToolDefinition("agents")?.parameters as { type?: string; properties?: Record<string, { type?: string }> };
     assert.equal(schema.type, "object");
     assert.equal(schema.properties?.filter?.type, "string", "real registration uses the Pi host TypeBox");

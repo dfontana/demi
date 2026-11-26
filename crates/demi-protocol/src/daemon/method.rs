@@ -7,7 +7,7 @@ use super::*;
 #[cfg(feature = "codegen")]
 use crate::{
     agent::*, attach::*, board::*, cache::*, control::*, delivery::*, history::*, interaction::*,
-    mcp::*, review::*, workspace::*,
+    mcp::*, workspace::*,
 };
 
 macro_rules! methods {
@@ -77,13 +77,6 @@ methods! {
     REQUESTS_RESPOND: "requests.respond", RespondParams => Empty;
     BRIDGE_ACK: "bridge.ack", BridgeAckParams => Empty;
     MCP_CATALOG: "mcp.catalog", McpCatalogParams => Vec<McpCatalogEntry>;
-    REVIEW_LIST: "review.list", Empty => Vec<ReviewSummary>;
-    REVIEW_GET: "review.get", ReviewGetParams => ReviewDetail;
-    REVIEW_CREATE: "review.create", ReviewCreateParams => ReviewSummary;
-    REVIEW_PUBLISH: "review.publish", ReviewPublishParams => ReviewRound;
-    REVIEW_LEAD_PUBLISH: "review.lead_publish", ReviewLeadPublishParams => ReviewLeadPublishResult;
-    REVIEW_RECORD: "review.record", ReviewRecordParams => ReviewDetail;
-    REVIEW_BIND: "review.bind", ReviewBindParams => ReviewSummary;
     BOARDS_THREADS: "boards.threads", BoardThreadsParams => BoardPage<BoardThreadSummary>;
     BOARDS_THREAD: "boards.thread", BoardThreadParams => BoardThreadPage;
     BOARDS_POST: "boards.post", BoardPostParams => BoardPostReceipt;

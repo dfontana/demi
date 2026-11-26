@@ -14,7 +14,6 @@ use demi_protocol::daemon::{Notification, SendMode, SpawnResult, StopMode, TuiPr
 use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
-use demi_protocol::review::{ReviewDetail, ReviewGetParams, ReviewSummary};
 
 use crate::app::{
     ActionJob, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction, PickerKind,
@@ -34,13 +33,6 @@ pub(crate) enum Work {
         repo_keys: Vec<String>,
     },
     DirectorRepos(u64),
-    ReviewList {
-        generation: u64,
-    },
-    ReviewGet {
-        params: ReviewGetParams,
-        generation: u64,
-    },
     BoardRead {
         generation: u64,
         request: BoardRead,
@@ -114,14 +106,6 @@ pub(crate) enum Completion {
     DirectorCreated {
         requested_name: String,
         result: Result<SpawnResult, String>,
-    },
-    ReviewList {
-        generation: u64,
-        result: Result<Vec<ReviewSummary>, String>,
-    },
-    ReviewGet {
-        generation: u64,
-        result: Result<Box<ReviewDetail>, String>,
     },
     BoardRead {
         generation: u64,
@@ -240,14 +224,6 @@ impl Worker {
                     Work::DirectorRepos(generation) => {
                         Completion::DirectorRepos(generation, host.director_repos())
                     }
-                    Work::ReviewList { generation } => Completion::ReviewList {
-                        generation,
-                        result: host.review_list(),
-                    },
-                    Work::ReviewGet { params, generation } => Completion::ReviewGet {
-                        generation,
-                        result: host.review_get(params).map(Box::new),
-                    },
                     Work::BoardRead {
                         generation,
                         request,

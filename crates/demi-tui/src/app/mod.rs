@@ -1,5 +1,4 @@
 mod board;
-mod feature_review;
 mod help;
 mod host;
 mod inbox;
@@ -19,7 +18,6 @@ pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
 
 use board::BoardState;
-use feature_review::{FeatureReviewState, draw_feature_review};
 use help::{draw_help, draw_leader};
 use inbox::RequestForm;
 #[cfg(test)]
@@ -614,9 +612,6 @@ struct App {
     prior_focus: Focus,
     editor: Editor,
     inbox: InboxState,
-    feature_review: FeatureReviewState,
-    feature_review_open: bool,
-    feature_review_return_focus: Focus,
     board: BoardState,
     transcript: TranscriptState,
     transcript_drag: Option<TranscriptDrag>,
@@ -700,9 +695,6 @@ impl Default for App {
             prior_focus: Focus::Tree,
             editor: Editor::default(),
             inbox,
-            feature_review: FeatureReviewState::default(),
-            feature_review_open: false,
-            feature_review_return_focus: Focus::Tree,
             board: BoardState::default(),
             transcript,
             transcript_drag: None,
@@ -1199,12 +1191,7 @@ impl App {
         }
         self.hit_rects.board_rect = Rect::default();
         self.hit_rects.board_content = Rect::default();
-        if self.feature_review_open {
-            self.hit_rects.transcript_hidden = true;
-            self.hit_rects.transcript_inner = Rect::default();
-            self.hit_rects.input_rect = Rect::default();
-            draw_feature_review(frame, body, &self.feature_review);
-        } else if self.focus == Focus::Board {
+        if self.focus == Focus::Board {
             self.draw_board(frame, right_area);
         } else {
             self.draw_agent(frame, right_area);

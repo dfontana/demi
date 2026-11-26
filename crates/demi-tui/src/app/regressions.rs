@@ -1732,7 +1732,7 @@ fn leader_sequence_succeeds_before_its_deadline() {
     assert!(app.leader_deadline.is_some());
 
     let popup = screen(&mut app, 80, 24);
-    for pair in ["attach", "inbox", "park", "kill", "resume all", "review"] {
+    for pair in ["attach", "inbox", "park", "kill", "resume all"] {
         assert!(popup.contains(pair), "missing {pair}: {popup}");
     }
     assert!(!popup.lines().last().unwrap().contains("Leader"), "{popup}");
@@ -1743,47 +1743,6 @@ fn leader_sequence_succeeds_before_its_deadline() {
     );
     assert!(app.leader_deadline.is_none());
     assert!(!screen(&mut app, 80, 24).contains("Leader"));
-}
-
-#[test]
-fn feature_review_is_global_and_escape_restores_the_previous_pane() {
-    let mut app = app();
-    app.focus = Focus::Transcript;
-    app.key(key(' '));
-    app.key(key('v'));
-    assert!(app.feature_review_open);
-    assert_eq!(app.feature_review_return_focus, Focus::Transcript);
-    assert!(matches!(app.pending, Some(Work::ReviewList { .. })));
-    app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.feature_review_open);
-    assert_eq!(app.focus, Focus::Transcript);
-}
-
-#[test]
-fn feature_review_leader_is_available_from_input_normal_but_not_insert_mode() {
-    let mut app = app();
-    app.focus = Focus::Input;
-    assert!(app.editor.is_inserting());
-    app.key(key(' '));
-    assert!(
-        app.leader_deadline.is_none(),
-        "insert-mode space is draft text"
-    );
-    app.editor.set_text("keep this draft");
-    app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.editor.is_inserting());
-    let draft = app.editor.text();
-    app.key(key(' '));
-    assert!(app.leader_deadline.is_some());
-    app.key(key('v'));
-    assert!(app.feature_review_open);
-    assert_eq!(app.feature_review_return_focus, Focus::Input);
-    app.key(code(CrosstermKeyCode::Esc));
-    assert_eq!(
-        app.editor.text(),
-        draft,
-        "review navigation preserves draft"
-    );
 }
 
 #[test]

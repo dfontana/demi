@@ -19,7 +19,6 @@ pub mod paths;
 mod pi_agent_dir;
 mod push;
 mod registry;
-mod review;
 mod server;
 pub mod util;
 pub mod workspace;

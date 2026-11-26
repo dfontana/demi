@@ -241,7 +241,6 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
         "ctrl+r resume all",
         "b Agent board",
         "B Repo boards",
-        "v review",
         "? help",
         "d remove",
     ] {
@@ -251,6 +250,9 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
             terminal.screen()
         );
     }
+    assert!(!terminal.shown("v review"));
+    terminal.key(b"v");
+    wait_shown(&mut terminal, "Unknown leader key");
     terminal.key(b"?");
     wait_shown(&mut terminal, "Keys");
     assert!(terminal.shown("needing input"));

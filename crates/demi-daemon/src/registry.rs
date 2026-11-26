@@ -2038,8 +2038,7 @@ mod tests {
         );
         assert_eq!(reg.workspaces().unwrap(), [workspace.clone()]);
 
-        // Agent retirement must not erase the attribution needed by project
-        // review and retained-workspace cleanup.
+        // Agent retirement must not erase provenance needed for retained-workspace cleanup.
         reg.remove_agent(&creator.id).unwrap();
         assert_eq!(
             reg.workspace(&workspace.id).unwrap(),

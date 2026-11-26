@@ -19,7 +19,6 @@ use demi_protocol::history::{
 };
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
-use demi_protocol::review::{ReviewDetail, ReviewGetParams, ReviewSummary};
 
 use crate::client::{CallError, CallResult};
 use crate::{Client, attach};
@@ -121,16 +120,6 @@ impl demi_tui::Host for TuiHost {
                 "decode director repository choices",
             )
         })
-    }
-
-    fn review_list(&mut self) -> Result<Vec<ReviewSummary>> {
-        self.rpc(Client::review_list)
-            .map_err(|error| error.to_string())
-    }
-
-    fn review_get(&mut self, params: ReviewGetParams) -> Result<ReviewDetail> {
-        self.rpc(|client| client.review_get(params))
-            .map_err(|error| error.to_string())
     }
 
     fn board_read(&mut self, request: demi_tui::BoardRead) -> Result<demi_tui::BoardReadResult> {

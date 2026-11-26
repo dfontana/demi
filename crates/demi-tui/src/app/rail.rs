@@ -81,7 +81,7 @@ fn label(name: &str, width: usize) -> Line<'static> {
 
 impl App {
     pub(super) fn side_tree_has_chat(&self) -> bool {
-        !self.feature_review_open && !matches!(self.focus, Focus::Board | Focus::Inbox)
+        !matches!(self.focus, Focus::Board | Focus::Inbox)
     }
 
     pub(super) fn draw_rail(&mut self, frame: &mut Frame<'_>, area: Rect) {

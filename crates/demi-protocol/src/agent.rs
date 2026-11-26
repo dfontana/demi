@@ -352,7 +352,7 @@ pub struct AgentRow {
     /// Original project lead whose handoff accounts for this workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_project_lead: Option<AgentId>,
-    /// Exact initial workspace base used for the diff and managed handoff.
+    /// Dispatch-time base commit used for the live workspace diff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_base: Option<String>,
     pub lifecycle: Lifecycle,

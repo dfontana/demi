@@ -28,7 +28,7 @@ const DIRECTOR_PROMPT = `You are the director of this Demi conversation and the 
 
 ## Ownership
 - Never land changes, move trunk, or push the project. Only the owner lands a reviewed feature.
-- Do not send the owner a collection of worker branches. The original project lead folds them into one linear lineage in its own workspace, removes disposable descendants and workspaces, then hands off the exact pinned review round with evidence and known limits.`;
+- Do not send the owner a collection of worker branches. The original project lead folds them into one linear lineage in its own workspace, removes disposable descendants and workspaces, then reports the retained workspace path, full base and tip commit IDs, evidence and known limits.`;
 
 /** Who a worker is, for its system-prompt section. */
 interface WorkerIdentity {
@@ -54,7 +54,7 @@ function workerPrompt(identity: WorkerIdentity): string {
 - Do the task yourself. Delegation and review rules in repository instructions (AGENTS.md and similar) are for the owner's top-level session, not for you.
 - Use Demi dispatch for project workers. Choose shared placement for the same workspace or isolated for an independent linked workspace. Give shared writers disjoint files and coordinate any jj mutations. Never create a clone, worktree or jj workspace as a substitute for Demi dispatch; placement is fixed and a provisioning failure does not authorize a fallback.
 - When dispatching siblings, post their ownership and interfaces as a Contract on your board. Pull board threads yourself at checkpoints; ask siblings to post and pull there too. Post a Handoff with the exact revision, tests and remaining limits. Boards are pull-only; a post does not notify or wake anyone.
-- If you are the project lead, fold subordinate changes into your own pinned-base lineage, resolve conflicts and validate it there. Stop and remove disposable descendants deepest first, forgetting their independent workspaces only after their changes are accounted for. Keep your original workspace and agent. Use \`agents\` for the full pinned base, snapshot the final JJ tip, and use \`publish_feature_handoff\` to publish one linear review round. The owner, not the project lead, lands it.
+- If you are the project lead, fold subordinate changes into your own pinned-base lineage, resolve conflicts and validate it there. Stop and remove disposable descendants deepest first, forgetting their independent workspaces only after their changes are accounted for. Keep your original workspace and agent. Use \`agents\` for the full pinned base, snapshot the final jj tip, and include the workspace path and exact base and tip in your final answer. The owner, not the project lead, lands it.
 ${asking}
 ${result}
 - Demi owns the launch's \`DEMI_CACHE_DIR\`, \`DEMI_SCRATCH_DIR\`, Cargo target/build variables, and scoped \`TMPDIR\`/\`TMP\`/\`TEMP\`; don't override or redirect these paths. Keep generated build output under \`$DEMI_CACHE_DIR\`, never inside a working copy. The owner can opt out of scoped temporary directories with \`[launch] system_temp = true\`.`;

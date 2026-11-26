@@ -60,7 +60,7 @@ const PI_TOOLS: &[(&str, Class)] = &[
 pub const DIRECTOR_CREATE_TOOL: &str = "director_create";
 
 /// Native tools registered by the embedded Demi Pi extension for every agent.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 12] = [
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 11] = [
     "dispatch",
     "send",
     "agents",
@@ -72,7 +72,6 @@ pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 12] = [
     "answer",
     "board_read",
     "board_post",
-    "publish_feature_handoff",
 ];
 
 pub(crate) fn classify_pi(name: &str) -> Option<Class> {

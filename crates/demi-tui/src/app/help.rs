@@ -17,7 +17,6 @@ pub(super) enum LeaderAction {
     Remove,
     Resume,
     ResumeAll,
-    FeatureReview,
     Board,
     RepoBoards,
     Help,
@@ -68,7 +67,6 @@ pub(super) const LEADER: &[LeaderBinding] = &[
     LeaderBinding::new('b', false, LeaderAction::Board, "Agent board"),
     LeaderBinding::new('B', false, LeaderAction::RepoBoards, "Repo boards"),
     LeaderBinding::new('r', true, LeaderAction::ResumeAll, "resume all"),
-    LeaderBinding::new('v', false, LeaderAction::FeatureReview, "review"),
     LeaderBinding::new('?', false, LeaderAction::Help, "help"),
     LeaderBinding::new('d', false, LeaderAction::Remove, "remove"),
 ];

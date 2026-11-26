@@ -344,40 +344,6 @@ impl Jj {
         BoardStore::at_owner(store.parent()?.parent()?)
     }
 
-    /// Identify the exact workspace and owning jj store for a feature review.
-    pub(crate) fn review_workspace(&self, dir: &Path) -> Result<(PathBuf, PathBuf)> {
-        let invalid_path = || {
-            Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "review requires an absolute UTF-8 jj workspace path without control characters",
-            ))
-        };
-        let checked = |path: &Path| {
-            path.is_absolute()
-                && path
-                    .to_str()
-                    .is_some_and(|s| !s.chars().any(char::is_control))
-        };
-        if !checked(dir) {
-            return Err(invalid_path());
-        }
-        let output = self.root_output(dir)?;
-        let bytes = output.strip_suffix(b"\n").unwrap_or(&output);
-        let root = Path::new(std::str::from_utf8(bytes).map_err(|_| invalid_path())?);
-        if !checked(root) {
-            return Err(invalid_path());
-        }
-        let root = root.canonicalize()?;
-        let owner = Self::owning_root(&root)?;
-        if !checked(&root) || !checked(&owner) {
-            return Err(invalid_path());
-        }
-        // `jj git root` supports colocated and internal Git backends, but
-        // refuses a jj repository backed by another store implementation.
-        self.query(&root, ["git", "root"])?;
-        Ok((root, owner))
-    }
-
     /// Resolve the admission-time base before queuing. Validate even a bad
     /// base without mutating the source; an explicit or inherited `@` pins
     /// the snapshotted working copy. Other revsets use their committed value.
@@ -424,115 +390,6 @@ impl Jj {
                 ids.len()
             ))),
         }
-    }
-
-    /// Validate an immutable review pair and count changed paths without
-    /// updating the working copy or resolving any user-provided revset.
-    pub fn review_pair(&self, repo: &Path, base: &str, tip: &str) -> Result<u32> {
-        fn full_id(id: &str) -> bool {
-            id.len() == 40
-                && id
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        }
-        if !full_id(base)
-            || !full_id(tip)
-            || base == "0000000000000000000000000000000000000000"
-            || tip == "0000000000000000000000000000000000000000"
-            || base == tip
-        {
-            return Err(Error::BadBase(
-                "review endpoints must be distinct lowercase full commit IDs".into(),
-            ));
-        }
-        for id in [base, tip] {
-            let out = self.query(
-                repo,
-                [
-                    "log",
-                    "--no-graph",
-                    "-r",
-                    id,
-                    "-T",
-                    r#"commit_id ++ " " ++ conflict ++ "\n""#,
-                ],
-            )?;
-            let mut lines = out.lines();
-            let Some(line) = lines.next() else {
-                return Err(Error::BadBase(format!("commit {id} does not resolve")));
-            };
-            let mut fields = line.split_whitespace();
-            if fields.next() != Some(id) {
-                return Err(Error::BadBase(format!(
-                    "commit {id} does not resolve to itself"
-                )));
-            }
-            if fields.next() != Some("false") {
-                return Err(Error::BadBase(format!("commit {id} has conflicts")));
-            }
-            if lines.next().is_some() {
-                return Err(Error::BadBase(format!("commit {id} is ambiguous")));
-            }
-        }
-        let out = self.query(
-            repo,
-            [
-                "diff",
-                "--from",
-                base,
-                "--to",
-                tip,
-                "-T",
-                r#"status ++ "\n""#,
-            ],
-        )?;
-        u32::try_from(out.lines().filter(|line| !line.is_empty()).count())
-            .map_err(|_| Error::BadBase("review diff has too many paths".into()))
-    }
-
-    /// Verify every commit between the pin and the tip, including interior
-    /// conflicts/merge parents that aren't visible in the endpoint diff.
-    pub(crate) fn review_lineage(&self, repo: &Path, base: &str, tip: &str) -> Result<()> {
-        if [base, tip].iter().any(|id| {
-            id.len() != 40
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        }) || base == tip
-        {
-            return Err(Error::BadBase("expected distinct full commit IDs".into()));
-        }
-        let range = format!("{base}..{tip}");
-        let log = self.query(
-            repo,
-            [
-                "log", "--no-graph", "-r", &range, "-T",
-                r#"commit_id ++ " " ++ conflict ++ " " ++ parents.map(|p| p.commit_id()).join(" ") ++ "\n""#,
-            ],
-        )?;
-        let mut parents = std::collections::HashMap::new();
-        for line in log.lines() {
-            let fields: Vec<_> = line.split_whitespace().collect();
-            let [id, "false", parent] = fields.as_slice() else {
-                return Err(Error::BadBase(format!(
-                    "commit {} must have one parent and no conflicts",
-                    fields.first().unwrap_or(&"<unknown>")
-                )));
-            };
-            parents.insert(*id, *parent);
-        }
-        let mut current = tip;
-        while current != base {
-            current = parents.remove(current).ok_or_else(|| {
-                Error::BadBase("lead tip does not descend directly from the pinned base".into())
-            })?;
-        }
-        if !parents.is_empty() {
-            return Err(Error::BadBase(
-                "review range contains commits outside the lead lineage".into(),
-            ));
-        }
-        Ok(())
     }
 
     /// Creates from a dispatch-time pinned revision in a chosen source
@@ -1161,32 +1018,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn review_pair_rejects_noncanonical_or_repeated_ids_before_running_jj() {
-        let jj = Jj::default();
-        let repo = Path::new("/does/not/need/to/exist");
-        for (base, tip) in [
-            ("abc", "def"),
-            (
-                "A000000000000000000000000000000000000000",
-                "b000000000000000000000000000000000000000",
-            ),
-            (
-                "0000000000000000000000000000000000000000",
-                "b000000000000000000000000000000000000000",
-            ),
-            (
-                "a000000000000000000000000000000000000000",
-                "a000000000000000000000000000000000000000",
-            ),
-        ] {
-            assert!(matches!(
-                jj.review_pair(repo, base, tip),
-                Err(Error::BadBase(_))
-            ));
-        }
-    }
-
-    #[test]
     fn slugs_are_stable_and_distinct() {
         let a = repo_slug(Path::new("/home/u/code/demi"));
         assert_eq!(a, repo_slug(Path::new("/home/u/code/demi")));
@@ -1260,61 +1091,6 @@ mod tests {
             restore_command(&kept),
             r#"jj restore --from 3174e3ba91c4 --into @ src/a.rs 'root-file:"my file'\''s \"x\".txt"' 'root-file:"-n"'"#
         );
-    }
-
-    #[test]
-    fn review_lineage_checks_every_parent_and_interior_conflict() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        let config = temp.path().join("jj.toml");
-        std::fs::write(
-            &config,
-            "[user]\nname = 'Demi test'\nemail = 'test@example.invalid'\n",
-        )
-        .unwrap();
-        let jj = Jj {
-            env: vec![
-                ("JJ_CONFIG".into(), config.to_str().unwrap().into()),
-                ("HOME".into(), temp.path().to_str().unwrap().into()),
-            ],
-            ..Jj::default()
-        };
-        // Initializing a disposable store does not target the project checkout.
-        let output = jj
-            .command()
-            .current_dir(&repo)
-            .args(FIXED_ARGS)
-            .args(["git", "init"])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{:?}", output);
-        let run = |args: &[&str]| jj.run(&repo, &[], args).unwrap();
-        let current = || jj.resolve(&repo, "@").unwrap();
-        let file = repo.join("text");
-        std::fs::write(&file, "base\n").unwrap();
-        jj.snapshot(&repo).unwrap();
-        let base = current();
-        run(&["new", "-m", "left"]);
-        std::fs::write(&file, "left\n").unwrap();
-        jj.snapshot(&repo).unwrap();
-        let left = current();
-        run(&["new", "-m", "linear"]);
-        let linear_tip = current();
-        jj.review_lineage(&repo, &base, &linear_tip).unwrap();
-
-        run(&["new", &base, "-m", "right"]);
-        std::fs::write(&file, "right\n").unwrap();
-        jj.snapshot(&repo).unwrap();
-        let right = current();
-        assert!(jj.review_lineage(&repo, &right, &linear_tip).is_err());
-        run(&["new", &left, &right, "-m", "conflicting interior merge"]);
-        run(&["new", "-m", "resolved tip"]);
-        std::fs::write(&file, "resolved\n").unwrap();
-        jj.snapshot(&repo).unwrap();
-        let resolved = current();
-        assert_eq!(jj.review_pair(&repo, &base, &resolved).unwrap(), 1);
-        assert!(jj.review_lineage(&repo, &base, &resolved).is_err());
     }
 
     #[test]

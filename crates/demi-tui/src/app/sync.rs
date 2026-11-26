@@ -658,31 +658,6 @@ impl App {
                 }
                 self.dirty = true;
             }
-            Completion::ReviewList { generation, result } => {
-                if self.feature_review_open && generation == self.feature_review.generation {
-                    self.feature_review.refreshing = false;
-                    match result {
-                        Ok(summaries) => self.feature_review.replace(summaries),
-                        Err(error) => self.feature_review.error = Some(error),
-                    }
-                    self.dirty = true;
-                }
-            }
-            Completion::ReviewGet { generation, result } => {
-                if self.feature_review_open && generation == self.feature_review.generation {
-                    self.feature_review.refreshing = false;
-                    self.feature_review.loading_detail = false;
-                    match result {
-                        Ok(detail) => {
-                            self.feature_review.detail = Some(*detail);
-                            self.feature_review.detail_scroll = 0;
-                            self.feature_review.error = None;
-                        }
-                        Err(error) => self.feature_review.error = Some(error),
-                    }
-                    self.dirty = true;
-                }
-            }
             Completion::BoardRead {
                 generation,
                 request,

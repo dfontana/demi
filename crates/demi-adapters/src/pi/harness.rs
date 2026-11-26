@@ -702,7 +702,7 @@ mod tests {
     fn plain_tool_allowlists_get_bridge_names_but_modifiers_stay_unchanged() {
         assert_eq!(
             tools_with_bridge("read, edit, dispatch", Role::Worker),
-            "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,publish_feature_handoff"
+            "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post"
         );
         assert!(
             tools_with_bridge("read", Role::Director)

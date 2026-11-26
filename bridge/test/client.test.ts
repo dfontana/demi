@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BridgeDeadlineError, BridgeDisconnectedError, BridgeRpcError, BridgeStaleEpochError, BridgeUncertainError, createBridgeClient } from "../src/client.ts";
+import { PROTOCOL_VERSION } from "../src/protocol.ts";
 import { waitForResults } from "../src/wait.ts";
 
 interface Request { id: number; method: string; params?: Record<string, unknown> }
@@ -68,7 +69,7 @@ test("hello, malformed frames, notifications and RPC errors use the shared socke
   const logs: string[] = [];
   await withPeer((peer, socket, request) => {
     if (request.method === "hello") {
-      peer.reply(socket, request, { daemonVersion: "test", protocolVersion: 7 });
+      peer.reply(socket, request, { daemonVersion: "test", protocolVersion: PROTOCOL_VERSION });
       peer.push(socket, "future.push", {});
       peer.push(socket, "bridge.claim", { kind: "unknown", token: "x", text: "x" });
       peer.push(socket, "bridge.claim", { kind: "requests", token: "r1", text: "rendered" });
@@ -110,7 +111,7 @@ test("stale acknowledgements are not queued and a stopped session stays closed",
     if (request.method !== "hello") return;
     hellos += 1;
     if (hellos === 1) firstSocket = socket;
-    peer.reply(socket, request, { daemonVersion: "test", protocolVersion: 7 });
+    peer.reply(socket, request, { daemonVersion: "test", protocolVersion: PROTOCOL_VERSION });
     if (hellos === 1) peer.push(socket, "bridge.claim", { kind: "deliveries", token: "old", text: "claim" });
   }, async (peer) => {
     const client = createBridgeClient({ socketPath: peer.socketPath, agentId: "a", reconnectInitialMs: 2, reconnectMaxMs: 4 });

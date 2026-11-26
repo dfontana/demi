@@ -746,7 +746,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,publish_feature_handoff"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post"
     );
     assert!(argv.windows(2).any(|pair| pair == ["--mcp", "linear"]));
     // Pi discovers the owner's APPEND_SYSTEM.md itself.
@@ -769,7 +769,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,publish_feature_handoff"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post"
     );
     assert_eq!(arg("--mcp"), "linear");
 }
@@ -2550,14 +2550,14 @@ fn one_daemon_per_user_and_hello_comes_first() {
             .unwrap_err()["code"],
         2
     );
-    // Protocol 6 clients are refused exactly; no legacy wire compatibility.
+    // Protocol 7 clients are refused exactly; no legacy wire compatibility.
     let old = c
-        .request("hello", json!({"client": "cli", "protocolVersion": 6}))
+        .request("hello", json!({"client": "cli", "protocolVersion": 7}))
         .unwrap_err();
     assert_eq!(old["code"], 2);
     assert_eq!(
         old["message"],
-        format!("protocol 6 != daemon {PROTOCOL_VERSION}; run `demi daemon restart`")
+        format!("protocol 7 != daemon {PROTOCOL_VERSION}; run `demi daemon restart`")
     );
     assert_eq!(
         c.request(

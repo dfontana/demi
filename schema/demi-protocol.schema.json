@@ -151,15 +151,6 @@
         "$ref": "#/$defs/Empty"
       }
     },
-    "review.lead_publish": {
-      "constant": "REVIEW_LEAD_PUBLISH",
-      "params": {
-        "$ref": "#/$defs/ReviewLeadPublishParams"
-      },
-      "result": {
-        "$ref": "#/$defs/ReviewLeadPublishResult"
-      }
-    },
     "boards.threads": {
       "constant": "BOARDS_THREADS",
       "params": {
@@ -2392,7 +2383,7 @@
           ]
         },
         "workspaceBase": {
-          "description": "Exact initial workspace base used for the diff and managed handoff.",
+          "description": "Dispatch-time base commit used for the live workspace diff.",
           "type": [
             "string",
             "null"
@@ -4125,180 +4116,6 @@
       },
       "required": [
         "token"
-      ]
-    },
-    "FeatureId": {
-      "description": "A durable owner-defined feature review id.",
-      "type": "string"
-    },
-    "ReviewRound": {
-      "type": "object",
-      "properties": {
-        "round": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "base": {
-          "type": "string"
-        },
-        "tip": {
-          "type": "string"
-        },
-        "summary": {
-          "type": "string"
-        },
-        "publishedAt": {
-          "$ref": "#/$defs/Timestamp"
-        },
-        "filesChanged": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "managedEvidence": {
-          "description": "Immutable verification evidence recorded for a managed lead handoff.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ManagedPublishEvidence"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "round",
-        "base",
-        "tip",
-        "summary",
-        "publishedAt",
-        "filesChanged"
-      ]
-    },
-    "ManagedPublishEvidence": {
-      "type": "object",
-      "properties": {
-        "descendantAgents": {
-          "description": "Point-in-time verification only; later descendants can still be dispatched.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "descendantWorkspaces": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "verifiedAt": {
-          "$ref": "#/$defs/Timestamp"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "descendantAgents",
-        "descendantWorkspaces",
-        "verifiedAt"
-      ]
-    },
-    "ReviewManagement": {
-      "type": "object",
-      "properties": {
-        "leadId": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "leadName": {
-          "type": "string"
-        },
-        "workspaceId": {
-          "$ref": "#/$defs/WorkspaceId"
-        },
-        "workspaceName": {
-          "type": "string"
-        },
-        "workspaceRoot": {
-          "type": "string"
-        },
-        "pinnedBase": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "leadId",
-        "leadName",
-        "workspaceId",
-        "workspaceName",
-        "workspaceRoot",
-        "pinnedBase"
-      ]
-    },
-    "ReviewLeadPublishParams": {
-      "description": "Scoped write used by the original project lead. The first round supplies a\ntitle and no feature ID; later rounds use the returned exact feature ID.",
-      "type": "object",
-      "properties": {
-        "featureId": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/FeatureId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "title": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "expectedRound": {
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0,
-          "default": null
-        },
-        "base": {
-          "type": "string"
-        },
-        "tip": {
-          "type": "string"
-        },
-        "summary": {
-          "type": "string"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "base",
-        "tip",
-        "summary"
-      ]
-    },
-    "ReviewLeadPublishResult": {
-      "type": "object",
-      "properties": {
-        "featureId": {
-          "$ref": "#/$defs/FeatureId"
-        },
-        "managed": {
-          "$ref": "#/$defs/ReviewManagement"
-        },
-        "round": {
-          "$ref": "#/$defs/ReviewRound"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "featureId",
-        "managed",
-        "round"
       ]
     },
     "BoardThreadsParams": {

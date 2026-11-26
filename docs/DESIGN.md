@@ -50,11 +50,11 @@ Use ACP-shaped data types for transcripts and interaction forms without treating
 
 Pi cannot turn its RPC process into a live TUI. Attach is an exclusive handoff to a fresh foreground Pi in zmx, not a shared view or a second live writer. Demi continues the original session after return. Display hydration catches up the transcript but does not feed that text back to Pi. [Host contract and recovery](../crates/demi-daemon/ATTACH.md).
 
-## 9. Workspaces and review
+## 9. Workspaces
 
 Use jj linked workspaces, not git worktrees or automatic repository conversion. Place a worker at dispatch and pin the exact base before queueing; later admission must not reinterpret a moving ref, invent a grant from cwd, or launch in a fallback checkout. Source and store verification are separate from rightful membership. Shared placement requires coordination; it does not enforce read-only work.
 
-The original lead owns the candidate lineage: account for subordinate work, reap disposable descendants, then publish from the retained workspace. Managed review verifies exact placement, a linear conflict-free range and cleanup at publication. It cannot prove that every edit was folded, that checks ran, or that the candidate is ready to land. Approvals and evidence belong to a round and exact tip; no carry-forward by similar diff or moving ref. Keep durable review state apart from agents, disposable logs and external diff windows. Only the owner lands.
+The original lead owns the candidate lineage: account for subordinate work, reap disposable descendants, and keep the lead workspace for the owner. Report the exact base and tip commits with evidence and limits. This is a handoff, not a Demi verification or approval. Only the owner lands.
 
 Never delete a directory Demi didn't create. Prove source ownership and disposable cache identity independently: deleting one is not authorization to delete the other. Keep build output outside the working copy so it stays out of jj snapshots, and use a separate cache per working copy even when checkouts share a jj store: Cargo can reuse the wrong checkout's binaries. [Scoped launch routing and cache prune](STORAGE.md) coordinate cooperating tools and registered caches; they do not enforce output paths, quotas, or whole-disk cleanup.
 
