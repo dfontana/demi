@@ -13,6 +13,7 @@ pub use agent_client_protocol_schema::v1 as acp;
 pub mod agent;
 pub mod attach;
 pub mod board;
+pub mod cache;
 pub mod control;
 pub mod daemon;
 pub mod delivery;

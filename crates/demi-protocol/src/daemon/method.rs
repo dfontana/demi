@@ -6,8 +6,8 @@
 use super::*;
 #[cfg(feature = "codegen")]
 use crate::{
-    agent::*, attach::*, board::*, control::*, delivery::*, history::*, interaction::*, mcp::*,
-    review::*, workspace::*,
+    agent::*, attach::*, board::*, cache::*, control::*, delivery::*, history::*, interaction::*,
+    mcp::*, review::*, workspace::*,
 };
 
 macro_rules! methods {
@@ -65,6 +65,8 @@ methods! {
     AGENTS_RESUME: "agents.resume", IdParams => Empty;
     WORKSPACES_DIFF: "workspaces.diff", IdParams => String;
     WORKSPACES_FORGET: "workspaces.forget", ForgetWorkspaceParams => ForgetWorkspaceResult;
+    CACHE_LIST: "cache.list", Empty => CacheListResult;
+    CACHE_PRUNE: "cache.prune", CachePruneParams => CachePruneResult;
     ATTACH_BEGIN: "attach.begin", AttachBeginParams => AttachResult;
     ATTACH_END: "attach.end", AttachEndParams => AttachStatus;
     ATTACH_RELEASE: "attach.release", IdParams => AttachStatus;

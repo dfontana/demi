@@ -80,6 +80,7 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
         push: Arc::default(),
         agents: Mutex::new(HashMap::new()),
         admission: Mutex::new(()),
+        cache_gate: AsyncMutex::new(()),
         shutdown: tokio::sync::watch::channel(false).0,
         director_lock: AsyncMutex::new(()),
         repo_locks: Mutex::default(),

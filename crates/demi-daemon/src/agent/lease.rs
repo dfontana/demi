@@ -227,7 +227,7 @@ impl Actor {
                         return;
                     }
                 };
-                let places = match crate::cache::places(&self.d, &rec) {
+                let places = match crate::cache::places(&self.d, &rec).await {
                     Ok(places) => places,
                     Err(e) => {
                         self.attach_failed(e);

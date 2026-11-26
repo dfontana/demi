@@ -15,7 +15,13 @@ use demi_protocol::attach::{
 use demi_protocol::{env, ids::AgentId};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap, fs, io::ErrorKind, path::PathBuf, process::Stdio, time::Duration,
+    collections::BTreeMap,
+    ffi::OsString,
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
 use tokio::process::Command;
 
@@ -188,13 +194,34 @@ pub(crate) fn env(
     rec: &AgentRecord,
     headless: bool,
     places: &crate::config::Places,
-) -> BTreeMap<String, String> {
+) -> Result<BTreeMap<String, String>> {
     let mut env = rec.spec.env.clone();
-    env.extend(cfg.launch_env.resolve(places));
-    // Unset when there is none: the shim and zmx remove an inherited value.
+    let ignored: Vec<_> = env
+        .keys()
+        .filter(|name| env::is_storage_env(name))
+        .cloned()
+        .collect();
+    for name in &ignored {
+        env.remove(name);
+    }
+    if !ignored.is_empty() {
+        eprintln!(
+            "demid: ignoring legacy dispatch storage env for agent {}: {}",
+            rec.id,
+            ignored.join(", ")
+        );
+    }
+    env.extend(cfg.launch_env.resolve(places)?);
+    // Never inherit another process' cache/scratch authority. Lifecycle owns
+    // these scope directories and has created and verified the fixed leaves.
     env.remove(env::CACHE_DIR);
+    env.remove(env::SCRATCH_DIR);
     if let Some(cache) = &places.cache {
         env.insert(env::CACHE_DIR.into(), cache.to_string_lossy().into_owned());
+        env.insert(
+            env::SCRATCH_DIR.into(),
+            cache.join("scratch").to_string_lossy().into_owned(),
+        );
     }
     // A provider snapshot is captured by the bridge at dispatch and persisted
     // in this agent's spec. Never inherit a stale value from demid's startup
@@ -232,21 +259,153 @@ pub(crate) fn env(
             .unwrap_or_default(),
     );
     env.insert(env::HEADLESS.into(), if headless { "1" } else { "" }.into());
-    env
+    Ok(env)
 }
 
-/// Variables a launch removes from the environment it inherits from demid:
-/// `DEMI_CACHE_DIR` and every `[launch] env`/repo template skipped for want
-/// of a place, unless `env` (dispatch's own value) sets them.
+/// Variables a launch removes from demid's inherited environment: cache and
+/// Cargo storage markers always, plus unset templates and scoped/stale temp
+/// variables. A system-temp opt-out preserves unrelated owner/system temp.
 pub(crate) fn unset(
     cfg: &Config,
     places: &crate::config::Places,
     env: &BTreeMap<String, String>,
 ) -> Vec<String> {
-    std::iter::once(env::CACHE_DIR.to_owned())
-        .chain(cfg.launch_env.skipped(places))
+    let mut unset = vec![
+        env::CACHE_DIR.to_owned(),
+        env::SCRATCH_DIR.to_owned(),
+        env::CARGO_TARGET_DIR.to_owned(),
+        env::CARGO_BUILD_TARGET_DIR.to_owned(),
+        env::CARGO_BUILD_BUILD_DIR.to_owned(),
+    ];
+    let skipped = cfg.launch_env.skipped(places);
+    if (places.cache.is_some() && !cfg.launch_env.system_temp_for(places))
+        || (places.cache.is_some()
+            && skipped
+                .iter()
+                .any(|name| [env::TMPDIR, env::TMP, env::TEMP].contains(&name.as_str())))
+    {
+        unset.extend([env::TMPDIR, env::TMP, env::TEMP].map(str::to_owned));
+    }
+    let inherited = inherited_storage_env();
+    unset.extend(stale_temp_vars(
+        &inherited,
+        env,
+        places,
+        &cfg.paths.cache.join(crate::cache::SCOPES_DIR),
+    ));
+    unset.extend(skipped.into_iter().filter(|name| {
+        places.cache.is_some() || ![env::TMPDIR, env::TMP, env::TEMP].contains(&name.as_str())
+    }));
+    unset.sort();
+    unset.dedup();
+    unset
+        .into_iter()
         .filter(|name| !env.contains_key(name))
         .collect()
+}
+
+/// The small subset of demid's inherited environment needed to keep an
+/// explicit system-temp opt-out from reusing a prior Demi cache's temp dir.
+fn inherited_storage_env() -> BTreeMap<String, PathBuf> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| {
+            let name = name.into_string().ok()?;
+            ([
+                env::TMPDIR,
+                env::TMP,
+                env::TEMP,
+                env::CACHE_DIR,
+                env::SCRATCH_DIR,
+            ]
+            .contains(&name.as_str()))
+            .then(|| (name, PathBuf::from(value)))
+        })
+        .collect()
+}
+
+/// Select only inherited temp variables that still point into a Demi scope.
+/// System and owner-selected temp dirs outside these markers are preserved.
+fn stale_temp_vars(
+    inherited: &BTreeMap<String, PathBuf>,
+    launch_env: &BTreeMap<String, String>,
+    places: &crate::config::Places,
+    scopes_root: &Path,
+) -> Vec<String> {
+    let mut roots = vec![scopes_root.to_path_buf()];
+    if let Some(cache) = &places.cache {
+        roots.push(cache.clone());
+    }
+    for marker in [env::CACHE_DIR, env::SCRATCH_DIR] {
+        if let Some(path) = inherited.get(marker) {
+            roots.push(path.clone());
+        }
+    }
+    [env::TMPDIR, env::TMP, env::TEMP]
+        .into_iter()
+        .filter(|name| !launch_env.contains_key(*name))
+        .filter(|name| {
+            inherited
+                .get(*name)
+                .is_some_and(|candidate| roots.iter().any(|root| path_is_within(candidate, root)))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Lexical and filesystem-resolved containment both count. The former catches
+/// absent paths; the latter catches paths reaching a Demi scope through a
+/// symlink alias.
+fn path_is_within(candidate: &Path, root: &Path) -> bool {
+    if lexical_absolute(candidate)
+        .zip(lexical_absolute(root))
+        .is_some_and(|(candidate, root)| candidate.starts_with(root))
+    {
+        return true;
+    }
+    canonical_with_missing_tail(candidate)
+        .zip(canonical_with_missing_tail(root))
+        .is_some_and(|(candidate, root)| candidate.starts_with(root))
+}
+
+fn lexical_absolute(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => normalized.push("/"),
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(name) => normalized.push(name),
+        }
+    }
+    Some(normalized)
+}
+
+fn canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut cursor = path;
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(cursor) {
+            let mut resolved = canonical;
+            for component in tail.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        tail.push(cursor.file_name()?.to_os_string());
+        cursor = cursor.parent()?;
+    }
 }
 
 fn zmx(cfg: &Config) -> Result<Command> {
@@ -332,7 +491,7 @@ pub(crate) async fn create(
 ) -> Result<()> {
     let cfg = &d.cfg;
     crate::paths::private_dir(&cfg.paths.zmx_dir())?;
-    let env = env(cfg, rec, false, places);
+    let env = env(cfg, rec, false, places)?;
     let unset = unset(cfg, places, &env);
     // The helper takes the same lock as the RPC shim: one writer at a time.
     let helper = exec_argv(
@@ -500,6 +659,105 @@ mod tests {
     }
 
     #[test]
+    fn attach_env_protects_storage_paths_and_ignores_legacy_dispatch_values() {
+        let (_temp, d) = scratch_daemon();
+        let cache = d.cfg.paths.data.join("test-cache");
+        crate::util::private_dirs(&cache).unwrap();
+        crate::util::private_dirs(&cache.join("scratch")).unwrap();
+        crate::util::private_dirs(&cache.join("tmp")).unwrap();
+        let mut rec = record("A1".into());
+        for (name, value) in [
+            (env::CACHE_DIR, "/wrong/cache"),
+            (env::SCRATCH_DIR, "/wrong/scratch"),
+            (env::CARGO_TARGET_DIR, "/wrong/target"),
+            (env::CARGO_BUILD_TARGET_DIR, "/wrong/build"),
+            (env::CARGO_BUILD_BUILD_DIR, "/wrong/build-dir"),
+            (env::TMPDIR, "/wrong/tmpdir"),
+            (env::TMP, "/wrong/tmp"),
+            (env::TEMP, "/wrong/temp"),
+        ] {
+            rec.spec.env.insert(name.into(), value.into());
+        }
+        let places = crate::config::Places {
+            cache: Some(cache.clone()),
+            ..Default::default()
+        };
+        let resolved = env(&d.cfg, &rec, true, &places).unwrap();
+        assert_eq!(resolved[env::CACHE_DIR], cache.display().to_string());
+        assert_eq!(
+            resolved[env::SCRATCH_DIR],
+            cache.join("scratch").display().to_string()
+        );
+        assert_eq!(
+            resolved[env::CARGO_TARGET_DIR],
+            cache.join("target").display().to_string()
+        );
+        assert_eq!(
+            resolved[env::CARGO_BUILD_TARGET_DIR],
+            resolved[env::CARGO_TARGET_DIR]
+        );
+        assert_eq!(
+            resolved[env::CARGO_BUILD_BUILD_DIR],
+            resolved[env::CARGO_TARGET_DIR]
+        );
+        for name in [env::TMPDIR, env::TMP, env::TEMP] {
+            assert_eq!(resolved[name], cache.join("tmp").display().to_string());
+        }
+        assert!(unset(&d.cfg, &places, &resolved).is_empty());
+    }
+
+    #[test]
+    fn inherited_system_temp_removes_only_paths_inside_demi_scopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_base = temp.path().join("demi");
+        let scopes_root = cache_base.join(crate::cache::SCOPES_DIR);
+        let cache = scopes_root.join("v1/workspace/current");
+        crate::util::private_dirs(&cache).unwrap();
+        crate::util::private_dirs(&cache.join("tmp")).unwrap();
+        let alias = temp.path().join("cache-alias");
+        std::os::unix::fs::symlink(&cache, &alias).unwrap();
+        let owner_temp = cache_base.join("owner-temp");
+        crate::util::private_dirs(&owner_temp).unwrap();
+        let previous = temp.path().join("prior-cache-at-another-xdg-root");
+        let places = crate::config::Places {
+            cache: Some(cache.clone()),
+            ..Default::default()
+        };
+        let inherited = BTreeMap::from([
+            (env::TMPDIR.into(), cache.join("tmp/not-yet-created")),
+            (env::TMP.into(), owner_temp),
+            (env::TEMP.into(), alias.join("tmp")),
+            (env::CACHE_DIR.into(), previous.clone()),
+            (env::SCRATCH_DIR.into(), cache.join("scratch")),
+        ]);
+        let unset = stale_temp_vars(&inherited, &BTreeMap::new(), &places, &scopes_root);
+        assert_eq!(unset, vec![env::TMPDIR.to_owned(), env::TEMP.to_owned()]);
+
+        let inherited = BTreeMap::from([
+            (env::CACHE_DIR.into(), previous.clone()),
+            (
+                env::TMPDIR.into(),
+                scopes_root.join("v1/checkout/other/tmp"),
+            ),
+            (env::TEMP.into(), previous.join("tmp/not-yet-created")),
+        ]);
+        let unscoped = crate::config::Places::default();
+        assert_eq!(
+            stale_temp_vars(&inherited, &BTreeMap::new(), &unscoped, &scopes_root),
+            vec![env::TMPDIR.to_owned(), env::TEMP.to_owned()]
+        );
+        assert_eq!(
+            stale_temp_vars(
+                &inherited,
+                &BTreeMap::from([(env::TEMP.into(), "/owner/selected".into())]),
+                &unscoped,
+                &scopes_root,
+            ),
+            vec![env::TMPDIR.to_owned()]
+        );
+    }
+
+    #[test]
     fn launch_env_preserves_role_labels_in_headless_and_attached_launches() {
         let (_temp, d) = scratch_daemon();
         for (role, expected_role) in [(Role::Worker, "worker"), (Role::Director, "director")] {
@@ -509,7 +767,7 @@ mod tests {
             // Demi's actual identity still wins over dispatch's environment.
             rec.spec.env.insert("DEMI_ROLE".into(), "spoof".into());
             for headless in [true, false] {
-                let env = env(&d.cfg, &rec, headless, &Default::default());
+                let env = env(&d.cfg, &rec, headless, &Default::default()).unwrap();
                 assert_eq!(env["DEMI_ROLE"], expected_role);
                 assert_eq!(env["DEMI_AGENT_ID"], rec.id.0);
                 assert_eq!(env["DEMI_HEADLESS"], if headless { "1" } else { "" });

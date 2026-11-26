@@ -30,6 +30,7 @@ if [ "${PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT+x}" ]; then
 else
   printf '<unset>' > "$root/launch-$n-snapshot"
 fi
+printf '%s\n' "${DEMI_CACHE_DIR-}" "${DEMI_SCRATCH_DIR-}" "${CARGO_TARGET_DIR-}" "${TMPDIR-}" > "$root/launch-$n-storage"
 printf '%s\n' "$n" > "$root/launch-count"
 if [ "$1" = "--mode" ] && [ "$2" = "rpc" ]; then
   exec "$DEMI_TEST_BIN" scripted-pi "$@"
@@ -138,6 +139,49 @@ impl Client {
         assert!(wait(|| self.state(id)["state"] == "completed"));
         self.idle(id);
     }
+}
+
+#[test]
+fn attached_pi_keeps_scoped_output_and_its_lease_blocks_prune() {
+    let mut w = World::new();
+    let repo = w.init_repo("attach-storage", "seed", "seed", true);
+    w.start();
+    let mut c = w.client();
+    let worker = c.ok(
+        "agents.spawn",
+        json!({
+            "role":"worker", "name":"attached-storage", "cwd":repo,
+            "workspace":{"kind":"isolated", "base":"main"}
+        }),
+    );
+    let id = worker["id"].as_str().unwrap();
+    c.idle(id);
+    w.wait_launches(1);
+    let route = fs::read_to_string(w.path("launch-1-storage")).unwrap();
+    let cache = route.lines().next().unwrap();
+    assert!(Path::new(cache).join("scratch").is_dir());
+    let scopes = c.ok("cache.list", json!({}));
+    let scope = scopes["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == cache)
+        .unwrap()["scopeId"]
+        .as_str()
+        .unwrap();
+    c.begin(id, false);
+    w.wait_launches(2);
+    assert_eq!(
+        fs::read_to_string(w.path("launch-2-storage")).unwrap(),
+        route
+    );
+    assert!(
+        c.request("cache.prune", json!({"scopeId":scope,"apply":true}))
+            .is_err()
+    );
+    add_empty_hydration(&w);
+    w.finish(id);
+    c.completed(id);
 }
 
 fn gated_text_exchange(input: &str, output: &str, gate: &Path, before_reply: bool) -> Value {

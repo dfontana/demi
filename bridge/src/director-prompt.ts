@@ -57,7 +57,7 @@ function workerPrompt(identity: WorkerIdentity): string {
 - If you are the project lead, fold subordinate changes into your own pinned-base lineage, resolve conflicts and validate it there. Stop and remove disposable descendants deepest first, forgetting their independent workspaces only after their changes are accounted for. Keep your original workspace and agent. Use \`agents\` for the full pinned base, snapshot the final JJ tip, and use \`publish_feature_handoff\` to publish one linear review round. The owner, not the project lead, lands it.
 ${asking}
 ${result}
-- When $DEMI_CACHE_DIR is set, keep build outputs and caches under it, never inside the working copy.`;
+- Demi owns the launch's \`DEMI_CACHE_DIR\`, \`DEMI_SCRATCH_DIR\`, Cargo target/build variables, and scoped \`TMPDIR\`/\`TMP\`/\`TEMP\`; don't override or redirect these paths. Keep generated build output under \`$DEMI_CACHE_DIR\`, never inside a working copy. The owner can opt out of scoped temporary directories with \`[launch] system_temp = true\`.`;
 }
 
 type AgentLookup = (id: string, deadline: number) => Promise<Pick<AgentRow, "id" | "name" | "role" | "parentId">>;

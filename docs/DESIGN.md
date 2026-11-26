@@ -56,7 +56,7 @@ Use jj linked workspaces, not git worktrees or automatic repository conversion. 
 
 The original lead owns the candidate lineage: account for subordinate work, reap disposable descendants, then publish from the retained workspace. Managed review verifies exact placement, a linear conflict-free range and cleanup at publication. It cannot prove that every edit was folded, that checks ran, or that the candidate is ready to land. Approvals and evidence belong to a round and exact tip; no carry-forward by similar diff or moving ref. Keep durable review state apart from agents, disposable logs and external diff windows. Only the owner lands.
 
-Never delete a directory Demi didn't create. Build output belongs outside the working copy so it stays out of jj snapshots. Never share a Cargo target across working copies, even if they share a jj store: Cargo can reuse the wrong checkout's binaries. Demi hands cooperating tools a cache location through [launch configuration](STORAGE.md); that does not enforce an output path or manage disk usage.
+Never delete a directory Demi didn't create. Prove source ownership and disposable cache identity independently: deleting one is not authorization to delete the other. Keep build output outside the working copy so it stays out of jj snapshots, and use a separate cache per working copy even when checkouts share a jj store: Cargo can reuse the wrong checkout's binaries. [Scoped launch routing and cache prune](STORAGE.md) coordinate cooperating tools and registered caches; they do not enforce output paths, quotas, or whole-disk cleanup.
 
 ## 10. Launch capabilities
 

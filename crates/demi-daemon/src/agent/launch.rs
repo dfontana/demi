@@ -234,8 +234,8 @@ impl Actor {
         }
         let n = self.launch + 1;
         let argv = attach::argv(cfg, &rec, true)?;
-        let places = crate::cache::places(&self.d, &rec)?;
-        let env = attach::env(cfg, &rec, true, &places);
+        let places = crate::cache::places(&self.d, &rec).await?;
+        let env = attach::env(cfg, &rec, true, &places)?;
         let unset = attach::unset(cfg, &places, &env);
         let env: Vec<_> = env.into_iter().collect();
         let manifest = json!({

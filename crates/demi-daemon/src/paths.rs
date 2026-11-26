@@ -79,17 +79,6 @@ impl Paths {
     pub fn workspaces(&self) -> PathBuf {
         self.data.join("workspaces")
     }
-
-    /// Root of the per-workspace cache directories: `cache/ws`.
-    pub(crate) fn workspace_caches(&self) -> PathBuf {
-        self.cache.join("ws")
-    }
-
-    /// Root of the per-repository cache directories for agents outside a
-    /// Demi workspace (shared mode): `cache/repo`.
-    pub(crate) fn repo_caches(&self) -> PathBuf {
-        self.cache.join("repo")
-    }
 }
 
 // Keep the old filename: every session writer must contend for the same lock.

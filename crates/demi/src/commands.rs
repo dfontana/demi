@@ -12,6 +12,7 @@ use demi_protocol::acp::{
 use demi_protocol::agent::{
     AgentRow, Lifecycle, McpSel, Role, SpawnSpec, StopReason, WorkspaceReq,
 };
+use demi_protocol::cache::{CacheEntry, CacheListResult, CachePruneParams};
 use demi_protocol::control::{CompactParams, ConfigureParams, ModelInfo};
 use demi_protocol::daemon::{
     DirectorCreateParams, Disposition, RequestsListParams, RespondParams, SendMode, SendParams,
@@ -22,7 +23,7 @@ use demi_protocol::ids::{AgentId, WorkspaceId};
 use demi_protocol::interaction::{InteractionResponse, RequestBody};
 use demi_protocol::workspace::{ForgetWorkspaceParams, KeptEdits};
 
-use super::{Client, Cmd, DirectorAction, Dispatch};
+use super::{CacheAction, CacheCmd, Client, Cmd, DirectorAction, Dispatch};
 
 const NAME_MIN_WIDTH: usize = 10;
 const STATE_MIN_WIDTH: usize = 13;
@@ -78,6 +79,7 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
         Cmd::Forget { agents, delete_dir } => {
             each_agent(c, agents, "forgotten", |c, a| forget(c, a, delete_dir))
         }
+        Cmd::Cache(cache) => cache_command(c, cache),
         Cmd::Review(review) => super::review::command(c, review),
         Cmd::RepoBoard(read) => super::repo_board::read(c, read),
         Cmd::Inbox => inbox(c),
@@ -95,6 +97,156 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
 fn director_new(c: &mut Client) -> Result<()> {
     let result = c.director_new()?;
     outln!("{}  {} (fresh director session)", result.name, result.id);
+    Ok(())
+}
+
+fn cache_command(c: &mut Client, command: CacheCmd) -> Result<()> {
+    match command.action {
+        CacheAction::List { json } => cache_list(c, json),
+        CacheAction::Prune {
+            scope_id,
+            apply,
+            json,
+        } => cache_prune(c, scope_id, apply, json),
+    }
+}
+
+fn cache_list(c: &mut Client, json: bool) -> Result<()> {
+    let inventory = c.cache_list()?;
+    if json {
+        print_json(&inventory)?;
+        return Ok(());
+    }
+    print_cache_list(&inventory);
+    Ok(())
+}
+
+fn print_cache_list(inventory: &CacheListResult) {
+    if inventory.entries.is_empty() {
+        outln!("(no managed cache scopes)");
+    } else {
+        let scope_width = inventory
+            .entries
+            .iter()
+            .map(|entry| entry.scope_id.len())
+            .fold("SCOPE_ID".len(), usize::max);
+        outln!(
+            "{:<scope_width$}  {:<9} {:>10}  {:<8} PATH",
+            "SCOPE_ID",
+            "KIND",
+            "SIZE",
+            "STATE"
+        );
+        for entry in &inventory.entries {
+            let state = if entry.pending {
+                "pending"
+            } else if entry.blockers.is_empty() {
+                "ready"
+            } else {
+                "blocked"
+            };
+            outln!(
+                "{:<scope_width$}  {:<9} {:>10}  {:<8} {}",
+                entry.scope_id,
+                cache_kind(entry),
+                cache_size(entry.allocated_bytes),
+                state,
+                entry.path.display()
+            );
+            outln!("  checkout: {}", entry.source_root.display());
+            print_cache_conditions(entry);
+        }
+    }
+}
+
+fn cache_prune(c: &mut Client, scope_id: String, apply: bool, json: bool) -> Result<()> {
+    let result = c.cache_prune(CachePruneParams { scope_id, apply })?;
+    if json {
+        print_json(&result)?;
+        return Ok(());
+    }
+    if result.removed {
+        outln!(
+            "pruned {} ({}) at {}",
+            result.entry.scope_id,
+            cache_size(result.entry.allocated_bytes),
+            result.entry.path.display()
+        );
+    } else if apply {
+        outln!(
+            "not pruned {} ({}) at {}",
+            result.entry.scope_id,
+            cache_size(result.entry.allocated_bytes),
+            result.entry.path.display()
+        );
+        print_cache_conditions(&result.entry);
+    } else if !result.entry.blockers.is_empty() {
+        outln!(
+            "preview: {} cannot be pruned yet at {}",
+            result.entry.scope_id,
+            result.entry.path.display()
+        );
+        print_cache_conditions(&result.entry);
+    } else {
+        let action = if result.entry.pending {
+            "retry prune of"
+        } else {
+            "prune"
+        };
+        outln!(
+            "preview: would {action} {} ({}) at {}",
+            result.entry.scope_id,
+            cache_size(result.entry.allocated_bytes),
+            result.entry.path.display()
+        );
+        outln!(
+            "Run `demi cache prune {} --apply` to remove it.",
+            result.entry.scope_id
+        );
+    }
+    outln!("  checkout (kept): {}", result.entry.source_root.display());
+    Ok(())
+}
+
+fn print_cache_conditions(entry: &CacheEntry) {
+    if entry.pending {
+        outln!("  prune intent is pending; retry with --apply to finish it");
+    }
+    for blocker in &entry.blockers {
+        outln!("  blocked: {blocker}");
+    }
+}
+
+fn cache_kind(entry: &CacheEntry) -> &'static str {
+    match entry.kind {
+        demi_protocol::cache::CacheKind::Workspace => "workspace",
+        demi_protocol::cache::CacheKind::Checkout => "checkout",
+    }
+}
+
+fn cache_size(bytes: Option<u64>) -> String {
+    let Some(bytes) = bytes else {
+        return "unknown".into();
+    };
+    let mut value = bytes as f64;
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < units.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", units[unit])
+    }
+}
+
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    outln!(
+        "{}",
+        serde_json::to_string_pretty(value).map_err(|error| error.to_string())?
+    );
     Ok(())
 }
 
@@ -640,7 +792,7 @@ fn parse_mcp_selection(value: &str) -> McpSel {
 
 fn cache_warning_line(name: &str, warning: Option<&str>) {
     if let Some(w) = warning {
-        eprintln!("{name}: warning: {w}; delete it by hand if you want the space back");
+        eprintln!("{name}: warning: {w}; inspect with `demi cache list` before retrying");
     }
 }
 

@@ -2,7 +2,7 @@
 //! launches (DESIGN §5). demid writes them into every agent's environment; the
 //! CLI and the bridge read them back.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 /// The agent's own id.
 pub const AGENT_ID: &str = "DEMI_AGENT_ID";
@@ -21,8 +21,76 @@ pub const HEADLESS: &str = "DEMI_HEADLESS";
 /// The agent's cache directory (DESIGN §4). A launch without one removes any
 /// value inherited from demid's own environment.
 pub const CACHE_DIR: &str = "DEMI_CACHE_DIR";
+/// Disposable scratch below [`CACHE_DIR`], separate from durable state.
+pub const SCRATCH_DIR: &str = "DEMI_SCRATCH_DIR";
+
+/// Cargo's legacy environment alias for `build.target-dir`.
+pub const CARGO_TARGET_DIR: &str = "CARGO_TARGET_DIR";
+/// Cargo's config-key environment spelling for `build.target-dir`.
+pub const CARGO_BUILD_TARGET_DIR: &str = "CARGO_BUILD_TARGET_DIR";
+/// Cargo's `build.build-dir` override.
+pub const CARGO_BUILD_BUILD_DIR: &str = "CARGO_BUILD_BUILD_DIR";
+/// Process temporary-directory variables that Demi scopes for launches.
+pub const TMPDIR: &str = "TMPDIR";
+pub const TMP: &str = "TMP";
+pub const TEMP: &str = "TEMP";
+
+/// Names owned by Demi's storage policy. Dispatch-time values are refused for
+/// new requests and stripped from legacy persisted specs before launch.
+pub const STORAGE_ENV: &[&str] = &[
+    CACHE_DIR,
+    SCRATCH_DIR,
+    CARGO_TARGET_DIR,
+    CARGO_BUILD_TARGET_DIR,
+    CARGO_BUILD_BUILD_DIR,
+    TMPDIR,
+    TMP,
+    TEMP,
+];
+
+/// Reject new dispatch-time values for launch variables whose paths and
+/// lifetimes are controlled by Demi. The names are returned in the error, but
+/// never the caller-provided values.
+pub fn validate_dispatch_env(env: &BTreeMap<String, String>) -> Result<(), String> {
+    let names: Vec<_> = env
+        .keys()
+        .filter(|name| STORAGE_ENV.contains(&name.as_str()))
+        .map(String::as_str)
+        .collect();
+    if names.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "dispatch env may not override Demi-managed storage variables: {}",
+            names.join(", ")
+        ))
+    }
+}
+
+/// Whether a name is governed by the storage environment policy.
+pub fn is_storage_env(name: &str) -> bool {
+    STORAGE_ENV.contains(&name)
+}
 
 /// The runtime directory when [`RUNTIME_DIR`] is unset: `/tmp/demi-<uid>`.
 pub fn default_runtime_dir(uid: u32) -> PathBuf {
     PathBuf::from(format!("/tmp/demi-{uid}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_rejects_storage_overrides_without_echoing_values() {
+        let mut env = BTreeMap::from([
+            ("CARGO_BUILD_TARGET_DIR".into(), "/private/build".into()),
+            ("TOKEN".into(), "not rejected".into()),
+        ]);
+        let error = validate_dispatch_env(&env).unwrap_err();
+        assert!(error.contains("CARGO_BUILD_TARGET_DIR"));
+        assert!(!error.contains("/private/build"));
+        env.remove("CARGO_BUILD_TARGET_DIR");
+        assert_eq!(validate_dispatch_env(&env), Ok(()));
+    }
 }

@@ -146,6 +146,9 @@ pub struct Daemon {
     pub(crate) push: Arc<crate::push::PushService>,
     agents: Mutex<HashMap<AgentId, Handle>>,
     pub(crate) admission: Mutex<()>,
+    /// Serializes cache allocation and writer claims against cache-only prune.
+    /// Workspace operations take the repository lock first when needed.
+    pub(crate) cache_gate: AsyncMutex<()>,
     pub(crate) shutdown: watch::Sender<bool>,
     /// Serializes global director ensure/replace operations in one daemon.
     director_lock: AsyncMutex<()>,
@@ -370,11 +373,11 @@ impl Daemon {
     /// that agent could still be resumed there; a workspace-wide forget is
     /// the owner's explicit choice to strand them. `Jj::forget` snapshots
     /// first and deletes only a Demi-owned directory under the workspaces
-    /// root during the verified forget. An existing directory kept by an
-    /// earlier forget is handed to the owner; later retries may remove only
-    /// its cache once the directory is absent. Deleting the directory also deletes
-    /// the workspace's cache directory
-    /// (`cache/ws/<id>`); without `delete_dir` both are kept.
+    /// root during the verified forget. A forgotten row never authorizes a
+    /// second source operation. Combined removal can retry its recorded cache
+    /// intent if the former source path remains absent. Deleting the directory also deletes
+    /// the independently verified disposable cache, if one exists; without
+    /// `delete_dir` both are kept.
     pub async fn forget_workspace(
         &self,
         ws: &WorkspaceRecord,
@@ -399,6 +402,40 @@ impl Daemon {
                 users.join(", ")
             ));
         }
+        if forgotten {
+            // A kept or replaced workspace can reuse the old path, name and
+            // store: none of that restores source authority. Never invoke jj
+            // for a cache retry, or report a replacement as 'directory deleted'.
+            match std::fs::symlink_metadata(&ws.path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "workspace already forgotten; Demi will not delete source at {}; use owner cache prune for the cache",
+                        ws.path.display()
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "could not verify absent source {}: {e}",
+                        ws.path.display()
+                    ));
+                }
+            }
+            if except.is_none() {
+                return Err(
+                    "workspace already forgotten; use owner cache prune for a cache-only retry"
+                        .into(),
+                );
+            }
+            let cache_warning = crate::cache::retry_forget(self, &ws.id)
+                .await
+                .err()
+                .map(|error| format!("cache directory not deleted: {error}"));
+            return Ok(Forgot {
+                kept_edits: None,
+                cache_warning,
+            });
+        }
         let plan = crate::workspace::Plan {
             repo: ws.repo_root.clone(),
             path: ws.path.clone(),
@@ -406,7 +443,6 @@ impl Daemon {
             base: ws.base.clone(),
         };
         let (jj, root, owned) = (self.cfg.jj.clone(), self.cfg.paths.workspaces(), ws.owned);
-        let (caches, ws_id) = (self.cfg.paths.workspace_caches(), ws.id.0.clone());
         let kept = tokio::task::spawn_blocking(move || jj.forget(&root, &plan, owned, delete_dir))
             .await
             .map_err(ctx("jj forget task"))?
@@ -414,15 +450,9 @@ impl Daemon {
         // jj has forgotten it: record that before the best-effort cache
         // delete, so a cache failure can't leave the workspace shown active.
         self.reg.forget_workspace(&ws.id)?;
-        // The workspace's cache directory goes with its directory.
+        // Source ownership alone does not authorize cache deletion.
         let cache_warning = if delete_dir {
-            tokio::task::spawn_blocking(move || {
-                crate::workspace::remove_cache_dir(&caches, &ws_id, owned)
-            })
-            .await
-            .map_err(ctx("cache delete task"))?
-            .err()
-            .map(|e| {
+            crate::cache::forget(self, &ws.id).await.err().map(|e| {
                 let msg = format!("cache directory not deleted: {e}");
                 eprintln!("demid: workspace {}: {msg}", ws.id);
                 msg
@@ -1253,6 +1283,7 @@ impl Daemon {
         if spec.limits.is_some() {
             return Err("spawn field `limits` is not supported yet (budgets are later)".into());
         }
+        demi_protocol::env::validate_dispatch_env(&spec.env)?;
         // Caller identity is fixed by this connection's successful hello.
         // Never trust parent/origin values supplied in the spawn payload.
         let parent = caller_id
@@ -1378,6 +1409,14 @@ impl Daemon {
                 origin,
             }),
             followups: Vec::new(),
+        };
+        // Publish new cache user claims (including queued joins and external
+        // shared checkouts) on the same side of the prune gate as allocation.
+        // Registration uses repo -> cache -> admission, never the reverse.
+        let _cache_guard = if rec.role == Role::Worker {
+            Some(self.cache_gate.lock().await)
+        } else {
+            None
         };
         let _gate = self.admission.lock().unwrap();
         self.require_open()?;
@@ -1723,6 +1762,7 @@ pub fn run(cfg: Config) -> Result<()> {
             agents: Mutex::new(HashMap::new()),
             admission: Mutex::new(()),
             shutdown: watch::channel(false).0,
+            cache_gate: AsyncMutex::new(()),
             director_lock: AsyncMutex::new(()),
             repo_locks: Mutex::default(),
             started: Instant::now(),
@@ -2003,26 +2043,32 @@ mod tests {
             ("DEMI_HEADLESS".into(), "stale".into()),
             ("DEMI_PARENT_ID".into(), "spoof-parent".into()),
         ]);
+        let cache = temp.path().canonicalize().unwrap().join("cache");
+        crate::util::private_dirs(&cache.join("scratch")).unwrap();
+        crate::util::private_dirs(&cache.join("tmp")).unwrap();
         let places = crate::config::Places {
-            cache: Some("/c/ws/w1".into()),
+            cache: Some(cache.clone()),
             ..Default::default()
         };
-        let env = crate::attach::env(&cfg, &rec, true, &places);
-        assert_eq!(env["DEMI_CACHE_DIR"], "/c/ws/w1");
-        assert_eq!(env["CARGO_TARGET_DIR"], "/c/ws/w1/target");
+        let env = crate::attach::env(&cfg, &rec, true, &places).unwrap();
+        assert_eq!(env["DEMI_CACHE_DIR"], cache.display().to_string());
+        assert_eq!(
+            env["CARGO_TARGET_DIR"],
+            cache.join("target").display().to_string()
+        );
         assert_eq!(env["FROM_DISPATCH"], "config");
         assert_eq!(env["DEMI_AGENT_ID"], "A1");
         assert_eq!(env["DEMI_HEADLESS"], "1");
         assert_eq!(env["DEMI_PARENT_ID"], "");
         // No cache: no DEMI_CACHE_DIR (the shim removes an inherited one) and
         // no variable that needs it.
-        let env = crate::attach::env(&cfg, &rec, true, &Default::default());
+        let env = crate::attach::env(&cfg, &rec, true, &Default::default()).unwrap();
         assert!(!env.contains_key("DEMI_CACHE_DIR"));
         assert!(!env.contains_key("CARGO_TARGET_DIR"));
         assert_eq!(env["PLAIN"], "x");
 
         rec.parent_id = Some(AgentId("actual-parent".into()));
-        let env = crate::attach::env(&cfg, &rec, false, &Default::default());
+        let env = crate::attach::env(&cfg, &rec, false, &Default::default()).unwrap();
         assert_eq!(env["DEMI_HEADLESS"], "");
         assert_eq!(env["DEMI_PARENT_ID"], "actual-parent");
     }

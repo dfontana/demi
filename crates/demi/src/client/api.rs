@@ -6,6 +6,7 @@ use demi_protocol::attach::{AttachBeginParams, AttachEndParams, AttachStatus};
 use demi_protocol::board::{
     BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
 };
+use demi_protocol::cache::{CacheListResult, CachePruneParams, CachePruneResult};
 use demi_protocol::control::{
     AgentCommand, AgentControlParams, AgentControlResult, CompactParams, CompactResult,
     ConfigureParams, ConfigureResult, ModelsResult,
@@ -208,6 +209,14 @@ impl Client {
             &params,
             "decode workspace forget",
         )
+    }
+
+    pub(crate) fn cache_list(&mut self) -> CallResult<CacheListResult> {
+        self.request(method::CACHE_LIST, &Empty::default(), "decode cache list")
+    }
+
+    pub(crate) fn cache_prune(&mut self, params: CachePruneParams) -> CallResult<CachePruneResult> {
+        self.request(method::CACHE_PRUNE, &params, "decode cache prune")
     }
 
     pub(crate) fn review_list(&mut self) -> CallResult<Vec<ReviewSummary>> {

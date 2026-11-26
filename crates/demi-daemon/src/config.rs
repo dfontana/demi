@@ -2,10 +2,11 @@
 //! for their owning tickets; malformed TOML or supported values fail startup.
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use demi_protocol::agent::{HarnessId, McpSel};
-use demi_protocol::daemon::NotificationSettings;
+use demi_protocol::{daemon::NotificationSettings, env};
 use etcetera::base_strategy::{BaseStrategy, Xdg};
 use serde::Deserialize;
 
@@ -446,6 +447,11 @@ pub struct LaunchEnv {
     pub global: BTreeMap<String, EnvTemplate>,
     /// Keyed by the configured absolute repository path.
     pub repos: Vec<(PathBuf, BTreeMap<String, EnvTemplate>)>,
+    /// `[launch] system_temp` selects whether to preserve the daemon's system
+    /// temp variables instead of scoping them below each cache.
+    system_temp: bool,
+    /// Repository-specific temp choice overrides the global choice.
+    repo_system_temp: Vec<(PathBuf, bool)>,
 }
 
 /// One `NAME = "template"` value: literal text with `{cache}`,
@@ -546,63 +552,300 @@ impl EnvTemplate {
         }
         Some(out)
     }
+
+    fn missing_place(&self, places: &Places) -> Option<&'static str> {
+        self.0.iter().find_map(|part| match part {
+            EnvPart::Cache if places.cache.is_none() => Some("cache"),
+            EnvPart::Workspace if places.workspace.is_none() => Some("workspace"),
+            EnvPart::Repo if places.repo.is_none() => Some("repo"),
+            _ => None,
+        })
+    }
 }
+
+const CARGO_TARGET_ALIASES: &[&str] = &[env::CARGO_TARGET_DIR, env::CARGO_BUILD_TARGET_DIR];
+const TEMP_ALIASES: &[&str] = &[env::TMPDIR, env::TMP, env::TEMP];
 
 impl LaunchEnv {
     /// The variables to set for a launch: `[launch] env`, then the matching
     /// `[repos."<path>"] env` (a repo entry wins by name). A repo entry
     /// matches when its path and `places.repo` canonicalize to the same
-    /// directory. Variables whose templates use a missing place are omitted
-    /// (see [`LaunchEnv::skipped`]).
-    pub fn resolve(&self, places: &Places) -> BTreeMap<String, String> {
-        self.resolve_all(places)
-            .into_iter()
-            .filter_map(|(name, value)| Some((name, value?)))
-            .collect()
+    /// directory. Cargo target aliases and temp aliases are normalized to a
+    /// single validated path within the cache. Variables whose templates use
+    /// a missing place are omitted (see [`LaunchEnv::skipped`]).
+    pub fn resolve(&self, places: &Places) -> Result<BTreeMap<String, String>> {
+        let system_temp = self.system_temp_for(places);
+        let repo_system_temp = self.repo_system_temp(places) == Some(true);
+        let mut templates = self.selected_templates(places);
+        let mut resolved = BTreeMap::new();
+
+        let target = resolve_path_aliases(
+            &mut templates,
+            CARGO_TARGET_ALIASES,
+            places,
+            "Cargo target (CARGO_TARGET_DIR/CARGO_BUILD_TARGET_DIR)",
+            false,
+        )?;
+        let build_dir = resolve_path_aliases(
+            &mut templates,
+            &[env::CARGO_BUILD_BUILD_DIR],
+            places,
+            "Cargo build (CARGO_BUILD_BUILD_DIR)",
+            false,
+        )?;
+        let temp = if repo_system_temp {
+            for name in TEMP_ALIASES {
+                templates.remove(*name);
+            }
+            None
+        } else {
+            resolve_path_aliases(
+                &mut templates,
+                TEMP_ALIASES,
+                places,
+                "temporary directory (TMPDIR/TMP/TEMP)",
+                true,
+            )?
+        };
+
+        for (name, template) in templates {
+            if let Some(value) = template.expand(places) {
+                resolved.insert(name, value);
+            }
+        }
+
+        let target = if let Some(target) = target {
+            Some(target)
+        } else if let Some(cache) = places.cache.as_deref() {
+            Some(validate_scoped_path(
+                cache,
+                &cache.join("target").to_string_lossy(),
+                "Cargo target (CARGO_TARGET_DIR/CARGO_BUILD_TARGET_DIR)",
+                false,
+            )?)
+        } else {
+            None
+        };
+        if let Some(target) = target.as_ref() {
+            resolved.insert(env::CARGO_TARGET_DIR.into(), target.clone());
+            resolved.insert(env::CARGO_BUILD_TARGET_DIR.into(), target.clone());
+        }
+        if let Some(build_dir) = build_dir.or_else(|| target.clone()) {
+            resolved.insert(env::CARGO_BUILD_BUILD_DIR.into(), build_dir);
+        }
+
+        let temp = if let Some(temp) = temp {
+            Some(temp)
+        } else if !system_temp {
+            places
+                .cache
+                .as_deref()
+                .map(|cache| {
+                    validate_scoped_path(
+                        cache,
+                        &cache.join("tmp").to_string_lossy(),
+                        "temporary directory (TMPDIR/TMP/TEMP)",
+                        true,
+                    )
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if let Some(temp) = temp {
+            for name in TEMP_ALIASES {
+                resolved.insert((*name).into(), temp.clone());
+            }
+        }
+        Ok(resolved)
     }
 
     /// Variables whose templates use a place this launch lacks. A launch
-    /// unsets them rather than inheriting demid's value, which may be
-    /// another agent's (`CARGO_TARGET_DIR` when demid was started inside one).
+    /// unsets them rather than inheriting the daemon's value.
     pub fn skipped(&self, places: &Places) -> Vec<String> {
-        self.resolve_all(places)
+        self.selected_templates(places)
             .into_iter()
-            .filter_map(|(name, value)| value.is_none().then_some(name))
+            .filter_map(|(name, template)| template.expand(places).is_none().then_some(name))
             .collect()
     }
 
-    fn resolve_all(&self, places: &Places) -> BTreeMap<String, Option<String>> {
+    /// Whether the selected global or repository setting opts out of scoped
+    /// TMPDIR/TMP/TEMP. A repository opt-out overrides the global setting.
+    pub fn system_temp_for(&self, places: &Places) -> bool {
+        self.repo_system_temp(places).unwrap_or(self.system_temp)
+    }
+
+    fn repo_system_temp(&self, places: &Places) -> Option<bool> {
+        let repo = places.repo.as_deref().map(canonicalize_or_keep)?;
+        self.repo_system_temp
+            .iter()
+            .find(|(path, _)| canonicalize_or_keep(path) == repo)
+            .map(|(_, system_temp)| *system_temp)
+    }
+
+    fn selected_templates<'a>(&'a self, places: &Places) -> BTreeMap<String, &'a EnvTemplate> {
         let repo = places.repo.as_deref().map(canonicalize_or_keep);
-        let mut templates: BTreeMap<&str, &EnvTemplate> = self
+        let mut templates: BTreeMap<String, &EnvTemplate> = self
             .global
             .iter()
-            .map(|(name, template)| (name.as_str(), template))
+            .map(|(name, template)| (name.clone(), template))
             .collect();
         if let Some(repo) = &repo {
             for (path, env) in &self.repos {
                 if &canonicalize_or_keep(path) == repo {
-                    templates.extend(env.iter().map(|(name, t)| (name.as_str(), t)));
+                    templates.extend(env.iter().map(|(name, template)| (name.clone(), template)));
                 }
             }
         }
         templates
-            .into_iter()
-            .map(|(name, template)| (name.to_owned(), template.expand(places)))
-            .collect()
     }
+}
+
+fn resolve_path_aliases(
+    templates: &mut BTreeMap<String, &EnvTemplate>,
+    aliases: &[&str],
+    places: &Places,
+    description: &str,
+    require_existing: bool,
+) -> Result<Option<String>> {
+    let selected = aliases.iter().find_map(|name| templates.remove(*name));
+    for name in aliases {
+        templates.remove(*name);
+    }
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    let Some(value) = selected.expand(places) else {
+        if places.cache.is_some() {
+            let key = aliases.join("/");
+            let missing = selected.missing_place(places).unwrap_or("unknown");
+            return Err(format!(
+                "{key}: protected path template needs {{{missing}}}, which is unavailable for this cache scope; remove the template or use an available place"
+            ));
+        }
+        // Directors and other no-scope launches deliberately ignore
+        // cache-derived protected templates and remove inherited Cargo paths.
+        return Ok(None);
+    };
+    let Some(cache) = places.cache.as_deref() else {
+        return Err(format!(
+            "{description} override requires a Demi cache scope"
+        ));
+    };
+    validate_scoped_path(cache, &value, description, require_existing).map(Some)
+}
+
+/// Validate an explicit or default protected directory. The cache root is
+/// lifecycle-owned; reject paths outside it, parent traversal, and symlinks
+/// beneath it so cache cleanup cannot follow an owner-selected escape.
+fn validate_scoped_path(
+    cache: &Path,
+    value: &str,
+    description: &str,
+    require_existing: bool,
+) -> Result<String> {
+    let cache_metadata = std::fs::symlink_metadata(cache)
+        .map_err(|error| format!("{description}: cannot inspect cache scope: {error}"))?;
+    if cache_metadata.file_type().is_symlink() || !cache_metadata.is_dir() {
+        return Err(format!(
+            "{description}: cache scope is not a real directory"
+        ));
+    }
+    let scope_device = cache_metadata.dev();
+    let root = std::fs::canonicalize(cache)
+        .map_err(|error| format!("{description}: cannot resolve cache scope: {error}"))?;
+    let path = PathBuf::from(value);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "{description}: protected path must be absolute and contain no `..`"
+        ));
+    }
+    let relative = path
+        .strip_prefix(cache)
+        .or_else(|_| path.strip_prefix(&root))
+        .map_err(|_| {
+            format!("{description} override `{value}` must be inside the Demi cache scope")
+        })?;
+    if relative.as_os_str().is_empty() {
+        return Err(format!(
+            "{description}: protected path must be below, not equal to, the cache scope"
+        ));
+    }
+
+    // Check each existing component with lstat semantics. Missing suffixes are
+    // allowed; the lifecycle owns their parent and creates the fixed scratch
+    // and tmp leaves without following links.
+    let mut current = root.clone();
+    let mut exists = true;
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(format!("{description}: invalid protected path component"));
+        };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.dev() != scope_device => {
+                return Err(format!(
+                    "{description}: protected path crosses a filesystem boundary"
+                ));
+            }
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(format!("{description}: protected path contains a symlink"));
+            }
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(format!(
+                    "{description}: protected path component is not a directory"
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                exists = false;
+                break;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "{description}: cannot inspect protected path: {error}"
+                ));
+            }
+        }
+    }
+    if require_existing && !exists {
+        return Err(format!(
+            "{description}: protected directory must already exist"
+        ));
+    }
+    if require_existing {
+        let metadata = std::fs::symlink_metadata(root.join(relative)).map_err(|error| {
+            format!("{description}: cannot inspect protected directory: {error}")
+        })?;
+        if metadata.uid() != nix::unistd::getuid().as_raw() || metadata.mode() & 0o077 != 0 {
+            return Err(format!(
+                "{description}: protected directory must be owned by the current user and mode 0700"
+            ));
+        }
+    }
+    Ok(root.join(relative).to_string_lossy().into_owned())
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawEnvTable {
     env: BTreeMap<String, String>,
+    /// Owner opt-out from per-scope TMPDIR/TMP/TEMP. A repository setting
+    /// takes precedence over the global choice; `None` inherits globally.
+    system_temp: Option<bool>,
 }
 
 fn parse_env_table(
     table: &str,
     raw: BTreeMap<String, String>,
+    system_temp: Option<bool>,
 ) -> Result<BTreeMap<String, EnvTemplate>> {
-    raw.into_iter()
+    let parsed: BTreeMap<String, EnvTemplate> = raw
+        .into_iter()
         .map(|(name, value)| {
             if name.is_empty() || name.contains(['=', '\0']) {
                 return Err(format!("{table}: invalid variable name `{name}`"));
@@ -619,26 +862,74 @@ fn parse_env_table(
                 EnvTemplate::parse(&value).map_err(|e| format!("{table}.{name}: {e}"))?;
             Ok((name, template))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+
+    for (aliases, description) in [
+        (CARGO_TARGET_ALIASES, "Cargo target aliases"),
+        (TEMP_ALIASES, "temporary-directory aliases"),
+    ] {
+        let mut selected = aliases.iter().filter_map(|name| parsed.get(*name));
+        if let Some(first) = selected.next()
+            && selected.any(|template| template != first)
+        {
+            return Err(format!(
+                "{table}: conflicting values for {description}; set one alias or use identical templates"
+            ));
+        }
+    }
+    if system_temp == Some(true) && TEMP_ALIASES.iter().any(|name| parsed.contains_key(*name)) {
+        return Err(format!(
+            "{table}: system_temp = true cannot be combined with an explicit TMPDIR, TMP, or TEMP"
+        ));
+    }
+    let mut parsed = parsed;
+    normalize_alias_group(&mut parsed, CARGO_TARGET_ALIASES, env::CARGO_TARGET_DIR);
+    normalize_alias_group(&mut parsed, TEMP_ALIASES, env::TMPDIR);
+    Ok(parsed)
+}
+
+fn normalize_alias_group(
+    env: &mut BTreeMap<String, EnvTemplate>,
+    aliases: &[&str],
+    canonical: &str,
+) {
+    let selected = aliases.iter().find_map(|name| env.remove(*name));
+    for name in aliases {
+        env.remove(*name);
+    }
+    if let Some(template) = selected {
+        env.insert(canonical.into(), template);
+    }
 }
 
 fn parse_launch_env(
     launch: RawEnvTable,
     repos: BTreeMap<String, RawEnvTable>,
 ) -> Result<LaunchEnv> {
-    let global = parse_env_table("launch.env", launch.env)?;
-    let repos = repos
-        .into_iter()
-        .map(|(path, repo)| {
-            let table = format!("repos.\"{path}\".env");
-            let path = PathBuf::from(&path);
-            if !path.is_absolute() {
-                return Err(format!("{table}: repository path must be absolute"));
-            }
-            Ok((path, parse_env_table(&table, repo.env)?))
-        })
-        .collect::<Result<_>>()?;
-    Ok(LaunchEnv { global, repos })
+    let RawEnvTable {
+        env: global_raw,
+        system_temp,
+    } = launch;
+    let global = parse_env_table("launch.env", global_raw, system_temp)?;
+    let mut parsed_repos = Vec::new();
+    let mut repo_system_temp = Vec::new();
+    for (path, repo) in repos {
+        let table = format!("repos.\"{path}\".env");
+        let path = PathBuf::from(&path);
+        if !path.is_absolute() {
+            return Err(format!("{table}: repository path must be absolute"));
+        }
+        if let Some(system_temp) = repo.system_temp {
+            repo_system_temp.push((path.clone(), system_temp));
+        }
+        parsed_repos.push((path, parse_env_table(&table, repo.env, repo.system_temp)?));
+    }
+    Ok(LaunchEnv {
+        global,
+        repos: parsed_repos,
+        system_temp: system_temp.unwrap_or(false),
+        repo_system_temp,
+    })
 }
 
 #[cfg(test)]
@@ -950,23 +1241,40 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "[launch.env]\nCARGO_TARGET_DIR = '{{cache}}/target'\nWHERE = 'ws={{workspace}}'\nPLAIN = 'a{{{{b}}}}c'\n\n[repos.\"{}\".env]\nCARGO_TARGET_DIR = '{{cache}}/repo-target'\nREPO_ONLY = '{{repo}}'\n",
+                "[launch.env]\nCARGO_TARGET_DIR = '{{cache}}/target'\nTMPDIR = '{{cache}}/tmp'\nWHERE = 'ws={{workspace}}'\nPLAIN = 'a{{{{b}}}}c'\n\n[repos.\"{}\".env]\nCARGO_BUILD_TARGET_DIR = '{{cache}}/repo-target'\nTEMP = '{{cache}}/repo-tmp'\nREPO_ONLY = '{{repo}}'\n",
                 alias.display()
             ),
         )
         .unwrap();
         let env = read_settings(&path).unwrap().launch_env;
-        let cache = dir.path().join("cache/ws/w1");
+        let cache = dir.path().join("cache/scopes/v1/workspace/w1");
+        crate::util::private_dirs(&cache).unwrap();
+        crate::util::private_dirs(&cache.join("tmp")).unwrap();
+        crate::util::private_dirs(&cache.join("repo-tmp")).unwrap();
         let places = Places {
             cache: Some(cache.clone()),
             workspace: Some(dir.path().join("ws")),
             repo: Some(repo.clone()),
         };
-        let resolved = env.resolve(&places);
+        let resolved = env.resolve(&places).unwrap();
         assert_eq!(
-            resolved["CARGO_TARGET_DIR"],
+            resolved[env::CARGO_TARGET_DIR],
             format!("{}/repo-target", cache.display())
         );
+        assert_eq!(
+            resolved[env::CARGO_BUILD_TARGET_DIR],
+            format!("{}/repo-target", cache.display())
+        );
+        assert_eq!(
+            resolved[env::CARGO_BUILD_BUILD_DIR],
+            format!("{}/repo-target", cache.display())
+        );
+        for name in TEMP_ALIASES {
+            assert_eq!(
+                resolved[*name],
+                cache.join("repo-tmp").display().to_string()
+            );
+        }
         assert_eq!(resolved["REPO_ONLY"], repo.display().to_string());
         assert_eq!(
             resolved["WHERE"],
@@ -975,20 +1283,34 @@ mod tests {
         assert_eq!(resolved["PLAIN"], "a{b}c");
 
         // Another repo gets only the global table; missing places omit.
-        let resolved = env.resolve(&Places {
-            cache: Some(cache.clone()),
-            workspace: None,
-            repo: Some(other.clone()),
-        });
+        let resolved = env
+            .resolve(&Places {
+                cache: Some(cache.clone()),
+                workspace: None,
+                repo: Some(other.clone()),
+            })
+            .unwrap();
         assert_eq!(
             resolved.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["CARGO_TARGET_DIR", "PLAIN"]
+            [
+                "CARGO_BUILD_BUILD_DIR",
+                "CARGO_BUILD_TARGET_DIR",
+                "CARGO_TARGET_DIR",
+                "PLAIN",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+            ]
         );
         assert_eq!(
-            resolved["CARGO_TARGET_DIR"],
+            resolved[env::CARGO_TARGET_DIR],
             format!("{}/target", cache.display())
         );
-        let resolved = env.resolve(&Places::default());
+        assert_eq!(
+            resolved[env::CARGO_BUILD_BUILD_DIR],
+            format!("{}/target", cache.display())
+        );
+        let resolved = env.resolve(&Places::default()).unwrap();
         assert_eq!(
             resolved.keys().map(String::as_str).collect::<Vec<_>>(),
             ["PLAIN"]
@@ -998,11 +1320,164 @@ mod tests {
             "[launch.env]\nX = '{cach}'",
             "[launch.env]\nDEMI_CACHE_DIR = '/x'",
             "[launch.env]\nX = 1",
+            "[launch.env]\nCARGO_TARGET_DIR = '{cache}/a'\nCARGO_BUILD_TARGET_DIR = '{cache}/b'",
+            "[launch.env]\nTMPDIR = '{cache}/a'\nTEMP = '{cache}/b'",
+            "[launch]\nsystem_temp = true\n[launch.env]\nTMPDIR = '{cache}/tmp'",
             "[repos.'relative/path'.env]\nX = 'y'",
         ] {
             std::fs::write(&path, text).unwrap();
             let error = read_settings(&path).unwrap_err();
             assert!(error.contains(&path.display().to_string()), "{error}");
         }
+    }
+
+    #[test]
+    fn protected_env_paths_are_scoped_and_owner_temp_opt_out_is_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let cache = dir.path().join("cache");
+        crate::util::private_dirs(&cache).unwrap();
+        crate::util::private_dirs(&cache.join("tmp")).unwrap();
+        crate::util::private_dirs(&cache.join("custom-tmp")).unwrap();
+
+        std::fs::write(
+            &config,
+            "[launch.env]\nCARGO_BUILD_BUILD_DIR = '{cache}/separate-build'\nTMPDIR = '{cache}/custom-tmp'\n",
+        )
+        .unwrap();
+        let settings = read_settings(&config).unwrap();
+        let resolved = settings
+            .launch_env
+            .resolve(&Places {
+                cache: Some(cache.clone()),
+                ..Places::default()
+            })
+            .unwrap();
+        assert_eq!(
+            resolved[env::CARGO_TARGET_DIR],
+            cache.join("target").display().to_string()
+        );
+        assert_eq!(
+            resolved[env::CARGO_BUILD_TARGET_DIR],
+            resolved[env::CARGO_TARGET_DIR]
+        );
+        assert_eq!(
+            resolved[env::CARGO_BUILD_BUILD_DIR],
+            cache.join("separate-build").display().to_string()
+        );
+        for name in TEMP_ALIASES {
+            assert_eq!(
+                resolved[*name],
+                cache.join("custom-tmp").display().to_string()
+            );
+        }
+
+        std::fs::write(
+            &config,
+            "[launch]\nsystem_temp = true\n[launch.env]\nX = 'ordinary'\n",
+        )
+        .unwrap();
+        let settings = read_settings(&config).unwrap();
+        let resolved = settings
+            .launch_env
+            .resolve(&Places {
+                cache: Some(cache.clone()),
+                ..Places::default()
+            })
+            .unwrap();
+        assert!(
+            TEMP_ALIASES
+                .iter()
+                .all(|name| !resolved.contains_key(*name))
+        );
+        assert_eq!(resolved["X"], "ordinary");
+
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "[launch]\nsystem_temp = true\n[repos.\"{}\"]\nsystem_temp = false\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        let settings = read_settings(&config).unwrap();
+        let scoped = settings
+            .launch_env
+            .resolve(&Places {
+                cache: Some(cache.clone()),
+                repo: Some(repo),
+                ..Places::default()
+            })
+            .unwrap();
+        for name in TEMP_ALIASES {
+            assert_eq!(scoped[*name], cache.join("tmp").display().to_string());
+        }
+
+        std::fs::write(
+            &config,
+            "[launch.env]\nCARGO_BUILD_TARGET_DIR = '{workspace}/target'\n",
+        )
+        .unwrap();
+        let settings = read_settings(&config).unwrap();
+        let error = settings
+            .launch_env
+            .resolve(&Places {
+                cache: Some(cache.clone()),
+                ..Places::default()
+            })
+            .unwrap_err();
+        assert!(error.contains("CARGO_TARGET_DIR/CARGO_BUILD_TARGET_DIR"));
+        assert!(error.contains("workspace"));
+        assert!(
+            settings
+                .launch_env
+                .resolve(&Places::default())
+                .unwrap()
+                .is_empty()
+        );
+
+        std::fs::write(&config, "[launch.env]\nTMPDIR = '/tmp'\n").unwrap();
+        let settings = read_settings(&config).unwrap();
+        assert!(
+            settings
+                .launch_env
+                .resolve(&Places {
+                    cache: Some(cache.clone()),
+                    ..Places::default()
+                })
+                .unwrap_err()
+                .contains("inside the Demi cache scope")
+        );
+
+        let outside = dir.path().join("outside");
+        crate::util::private_dirs(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, cache.join("tmp-link")).unwrap();
+        std::fs::write(&config, "[launch.env]\nTEMP = '{cache}/tmp-link'\n").unwrap();
+        let settings = read_settings(&config).unwrap();
+        assert!(
+            settings
+                .launch_env
+                .resolve(&Places {
+                    cache: Some(cache.clone()),
+                    ..Places::default()
+                })
+                .unwrap_err()
+                .contains("symlink")
+        );
+
+        std::fs::write(&config, "[launch.env]\nTEMP = '{cache}/not-created'\n").unwrap();
+        let settings = read_settings(&config).unwrap();
+        assert!(
+            settings
+                .launch_env
+                .resolve(&Places {
+                    cache: Some(cache),
+                    ..Places::default()
+                })
+                .unwrap_err()
+                .contains("must already exist")
+        );
     }
 }

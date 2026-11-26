@@ -1969,10 +1969,18 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     }
     let dir = |name: &str| PathBuf::from(world.row(name)["cwd"].as_str().unwrap());
     let (keep, forget, delete) = (dir("a2-keep"), dir("a3-forget"), dir("a4-delete"));
-    let delete_cache = world.path(&format!(
-        "home/.cache/demi/ws/{}",
-        world.row("a4-delete")["workspaceId"].as_str().unwrap()
-    ));
+    let inventory = world.client().ok("cache.list", json!({}));
+    let delete_root = world.row("a4-delete")["cwd"].clone();
+    let delete_cache = PathBuf::from(
+        inventory["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["sourceRoot"] == delete_root)
+            .unwrap()["path"]
+            .as_str()
+            .unwrap(),
+    );
     fs::create_dir_all(delete_cache.join("target")).unwrap();
     fs::write(delete_cache.join("target/built"), "x").unwrap();
 

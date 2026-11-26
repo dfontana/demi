@@ -4,7 +4,9 @@
 //! migrated and never deleted.
 
 mod boards;
+mod storage;
 pub(crate) use boards::BoardError;
+pub(crate) use storage::{CacheDeleteIntent, CacheScopeRecord, CacheScopeState};
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -54,6 +56,17 @@ CREATE TABLE IF NOT EXISTS workspaces(
   colocated INTEGER, state TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS workspace_stats(
   workspace_id TEXT PRIMARY KEY, diffstat TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS cache_scopes(
+  scope_id TEXT PRIMARY KEY, kind TEXT NOT NULL,
+  base_path TEXT NOT NULL, base_dev TEXT NOT NULL, base_ino TEXT NOT NULL,
+  root_path TEXT NOT NULL, root_dev TEXT NOT NULL, root_ino TEXT NOT NULL,
+  path TEXT NOT NULL, leaf_name TEXT NOT NULL,
+  source_root TEXT NOT NULL, source_dev TEXT NOT NULL, source_ino TEXT NOT NULL,
+  leaf_dev TEXT, leaf_ino TEXT, generation TEXT, state TEXT NOT NULL, pending_intent TEXT,
+  created_at INTEGER NOT NULL,
+  CHECK ((leaf_dev IS NULL) = (leaf_ino IS NULL)),
+  CHECK ((leaf_dev IS NULL) = (generation IS NULL)),
+  CHECK ((state = 'pending-delete') = (pending_intent IS NOT NULL)));
 -- Additive metadata keeps schema-v1 registries readable without rewriting
 -- the core workspaces table. Missing rows are legacy workspaces with no
 -- recorded source or creator and are never granted implicit placement rights.

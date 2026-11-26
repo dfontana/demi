@@ -1352,6 +1352,10 @@ file="$HOME/env-$DEMI_AGENT_ID"
 {
     printf 'DEMI_CACHE_DIR=%s\n' "${DEMI_CACHE_DIR-<unset>}"
     printf 'CARGO_TARGET_DIR=%s\n' "${CARGO_TARGET_DIR-<unset>}"
+    printf 'CARGO_BUILD_TARGET_DIR=%s\n' "${CARGO_BUILD_TARGET_DIR-<unset>}"
+    printf 'CARGO_BUILD_BUILD_DIR=%s\n' "${CARGO_BUILD_BUILD_DIR-<unset>}"
+    printf 'DEMI_SCRATCH_DIR=%s\n' "${DEMI_SCRATCH_DIR-<unset>}"
+    printf 'TMPDIR=%s\n' "${TMPDIR-<unset>}"
     printf 'WS_DIR=%s\n' "${WS_DIR-<unset>}"
     printf 'REPO_ONLY=%s\n' "${REPO_ONLY-<unset>}"
     printf 'UNRELATED=%s\n' "${UNRELATED-<unset>}"
@@ -1381,7 +1385,7 @@ fn agent_env(world: &World, agent: &str, name: &str) -> String {
 }
 
 /// Every agent in a Demi workspace gets that workspace's `DEMI_CACHE_DIR`
-/// outside its working copy; shared agents get a per-repo one; configured
+/// outside its working copy; external shared agents get a per-checkout one; configured
 /// `[launch.env]` templates expand against them; forget keeps the cache and
 /// `--delete-dir` deletes it, never another directory.
 #[test]
@@ -1389,6 +1393,11 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
     let mut world = World::new();
     record_launch_env(&mut world);
     let repo = world.repo("cachey");
+    let caches = world.path("home/.cache/demi");
+    // The cache base can already exist and must keep its permissions.
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(&caches).unwrap();
+    fs::set_permissions(&caches, fs::Permissions::from_mode(0o755)).unwrap();
     world.config(format!(
             "[launch.env]\nCARGO_TARGET_DIR = '{{cache}}/target'\nWS_DIR = '{{workspace}}'\n\n[repos.\"{}\".env]\nREPO_ONLY = 'yes {{repo}}'\n",
             repo.display()
@@ -1396,13 +1405,24 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
     dispatch_isolated(&world, &repo, "w");
     let workspace = PathBuf::from(world.row("w")["cwd"].as_str().unwrap());
     let ws_id = world.row("w")["workspaceId"].as_str().unwrap().to_owned();
-    let caches = world.path("home/.cache/demi");
-    let cache = caches.join("ws").join(&ws_id);
     assert_eq!(
-        agent_env(&world, "w", "DEMI_CACHE_DIR"),
-        cache.display().to_string()
+        fs::metadata(&caches).unwrap().permissions().mode() & 0o777,
+        0o755
     );
+    let cache = PathBuf::from(agent_env(&world, "w", "DEMI_CACHE_DIR"));
     assert!(cache.is_dir() && !cache.starts_with(&workspace));
+    assert_eq!(cache, caches.join("scopes/v1/workspace").join(&ws_id));
+    for (key, leaf) in [
+        ("CARGO_BUILD_TARGET_DIR", "target"),
+        ("CARGO_BUILD_BUILD_DIR", "target"),
+        ("DEMI_SCRATCH_DIR", "scratch"),
+        ("TMPDIR", "tmp"),
+    ] {
+        assert_eq!(
+            agent_env(&world, "w", key),
+            cache.join(leaf).display().to_string()
+        );
+    }
     assert_eq!(
         agent_env(&world, "w", "CARGO_TARGET_DIR"),
         cache.join("target").display().to_string()
@@ -1453,7 +1473,7 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
         cache.display().to_string()
     );
 
-    // Shared mode in the owner's checkout: a per-repository cache, and no
+    // Shared mode in the owner's checkout: a per-working-copy cache, and no
     // `{workspace}` to expand.
     expect_task(&world, "shared task", "shared workspace ready");
     world.ok(&[
@@ -1468,9 +1488,10 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
     world.idle("shared");
     let shared = agent_env(&world, "shared", "DEMI_CACHE_DIR");
     assert!(
-        shared.starts_with(&caches.join("repo/cachey-").display().to_string()),
+        Path::new(&shared).starts_with(caches.join("scopes/v1/checkout")),
         "{shared}"
     );
+    assert_ne!(Path::new(&shared), cache);
     assert_eq!(agent_env(&world, "shared", "WS_DIR"), "<unset>");
     assert_eq!(
         agent_env(&world, "shared", "CARGO_TARGET_DIR"),
@@ -1479,14 +1500,17 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
 
     // Choose keep or delete on the first forget. A kept directory is not
     // later eligible for recursive deletion because its identity can change.
-    let unrelated = caches.join("ws/not-a-demi-workspace");
+    let unrelated = caches.join("owner-files");
     fs::create_dir_all(&unrelated).unwrap();
+    // A matching workspace ID in an unmanaged path grants no deletion rights.
+    let matching_id = caches.join("ws").join(&ws_id);
+    fs::create_dir_all(&matching_id).unwrap();
+    fs::write(matching_id.join("keep"), "owner data").unwrap();
     fs::write(cache.join("artifact"), "built").unwrap();
     dispatch_isolated(&world, &repo, "kept");
     let kept_workspace = PathBuf::from(world.row("kept")["cwd"].as_str().unwrap());
-    let kept_cache = caches
-        .join("ws")
-        .join(world.row("kept")["workspaceId"].as_str().unwrap());
+    let kept_cache = PathBuf::from(agent_env(&world, "kept", "DEMI_CACHE_DIR"));
+    assert_ne!(kept_cache, cache);
     fs::write(kept_cache.join("artifact"), "retain").unwrap();
     world.ok(&["stop", "w", "inside", "joined", "kept", "--kill"]);
     assert!(world.ok(&["forget", "kept"]).contains("directory kept"));
@@ -1498,7 +1522,12 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
             .contains("directory deleted")
     );
     assert!(!cache.exists() && !workspace.exists());
-    assert!(unrelated.exists() && PathBuf::from(&shared).exists());
+    assert!(unrelated.exists());
+    assert_eq!(
+        fs::read_to_string(matching_id.join("keep")).unwrap(),
+        "owner data"
+    );
+    assert!(PathBuf::from(&shared).exists());
 }
 
 /// A cache directory that can't be deleted never undoes the forget: the
@@ -1508,13 +1537,22 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
 #[test]
 fn a_cache_delete_failure_still_forgets_the_workspace_and_names_the_path() {
     use std::os::unix::fs::PermissionsExt;
-    let world = World::new();
+    let mut world = World::new();
+    record_launch_env(&mut world);
     let repo = world.repo("cachefail");
     dispatch_isolated(&world, &repo, "ro");
     dispatch_isolated(&world, &repo, "stuck");
-    let caches = world.path("home/.cache/demi/ws");
-    let cache_of = |name: &str| caches.join(world.row(name)["workspaceId"].as_str().unwrap());
+    let cache_of = |name: &str| PathBuf::from(agent_env(&world, name, "DEMI_CACHE_DIR"));
     let (ro_cache, stuck_cache) = (cache_of("ro"), cache_of("stuck"));
+    let list = rpc(&world, "cache.list", json!({}));
+    let stuck_id = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == stuck_cache.to_str().unwrap())
+        .unwrap()["scopeId"]
+        .as_str()
+        .unwrap();
     world.ok(&["stop", "ro", "stuck", "--kill"]);
 
     // `chmod 555` directories inside the cache are deleted with it.
@@ -1529,10 +1567,12 @@ fn a_cache_delete_failure_still_forgets_the_workspace_and_names_the_path() {
     assert!(String::from_utf8_lossy(&out.stderr).is_empty(), "{out:?}");
     assert!(!ro_cache.exists());
 
-    // The cache root itself read-only: the cache can't go, the forget stands.
-    fs::set_permissions(&caches, fs::Permissions::from_mode(0o555)).unwrap();
+    // Substituting the cache leaf with a link cannot delete the target and
+    // does not undo the already completed source forget.
+    let original = stuck_cache.with_extension("original");
+    fs::rename(&stuck_cache, &original).unwrap();
+    std::os::unix::fs::symlink(&original, &stuck_cache).unwrap();
     let out = world.demi(&["forget", "stuck", "--delete-dir"]);
-    fs::set_permissions(&caches, fs::Permissions::from_mode(0o755)).unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert!(
@@ -1544,13 +1584,363 @@ fn a_cache_delete_failure_still_forgets_the_workspace_and_names_the_path() {
             && stderr.contains(&stuck_cache.display().to_string()),
         "{stderr}"
     );
-    assert!(stuck_cache.exists());
+    assert!(stuck_cache.is_symlink() && original.is_dir());
+    fs::remove_file(&stuck_cache).unwrap();
+    fs::rename(&original, &stuck_cache).unwrap();
     assert!(
         world.row("stuck")["jjWorkspace"].is_null(),
         "recorded forgotten"
     );
     let list = world.jj(&repo, &["workspace", "list"]);
     assert!(!list.contains("demi-stuck"), "{list}");
+    world.restart();
+    world.ok(&["cache", "prune", stuck_id, "--apply"]);
+    assert!(!stuck_cache.exists());
+}
+
+#[test]
+fn combined_remove_retries_only_its_own_pending_cache_after_source_is_gone() {
+    let mut world = World::new();
+    record_launch_env(&mut world);
+    let repo = world.repo("combined-cache-retry");
+    dispatch_isolated(&world, &repo, "lead");
+    let source = PathBuf::from(world.row("lead")["cwd"].as_str().unwrap());
+    let cache = PathBuf::from(agent_env(&world, "lead", "DEMI_CACHE_DIR"));
+    world.ok(&["stop", "lead", "--kill"]);
+    let original = cache.with_extension("original");
+    fs::rename(&cache, &original).unwrap();
+    std::os::unix::fs::symlink(&original, &cache).unwrap();
+    let remove = ["remove", "lead", "--forget-workspace"];
+    let first = world.demi(&remove);
+    assert!(!first.status.success());
+    assert!(String::from_utf8_lossy(&first.stderr).contains("agent kept"));
+    assert!(!source.exists());
+    fs::remove_file(&cache).unwrap();
+    fs::rename(original, &cache).unwrap();
+    world.restart();
+    world.ok(&remove);
+    assert!(!cache.exists() && !source.exists());
+    assert!(!world.rows().iter().any(|row| row["name"] == "lead"));
+}
+
+#[test]
+fn repeated_forget_cannot_delete_replacement_source_or_touch_its_working_copy() {
+    let world = World::new();
+    let repo = world.repo("cache-replacement");
+    dispatch_isolated(&world, &repo, "test-kept");
+    let old = world.row("test-kept");
+    let source = PathBuf::from(old["cwd"].as_str().unwrap());
+    let name = old["jjWorkspace"].as_str().unwrap();
+    world.ok(&["stop", "test-kept", "--kill"]);
+    world.ok(&["forget", "test-kept"]);
+    fs::rename(&source, source.with_extension("kept")).unwrap();
+    world.jj(
+        &repo,
+        &[
+            "workspace",
+            "add",
+            "--name",
+            name,
+            "-r",
+            "main",
+            source.to_str().unwrap(),
+        ],
+    );
+    let sentinel = source.join("keep-replacement");
+    fs::write(&sentinel, "replacement").unwrap();
+    let unchanged = world.commit_id(&source, "@");
+    let repeated = world.demi(&["forget", "test-kept", "--delete-dir"]);
+    assert!(!repeated.status.success());
+    let remove = world.demi(&["remove", "test-kept", "--forget-workspace"]);
+    assert!(!remove.status.success());
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "replacement");
+    assert_eq!(
+        world.commit_id(&source, "@"),
+        unchanged,
+        "must not snapshot the replacement"
+    );
+    assert!(
+        world
+            .jj(&repo, &["--ignore-working-copy", "workspace", "list"])
+            .contains(name)
+    );
+}
+
+#[test]
+fn destructive_remove_retires_a_creating_cache_with_no_leaf() {
+    let mut world = World::new();
+    record_launch_env(&mut world);
+    let repo = world.repo("cache-mkdir-failed");
+    dispatch_isolated(&world, &repo, "stuck");
+    let source = PathBuf::from(world.row("stuck")["cwd"].as_str().unwrap());
+    let cache = PathBuf::from(agent_env(&world, "stuck", "DEMI_CACHE_DIR"));
+    world.ok(&["stop", "stuck", "--kill"]);
+    // Reproduce the durable state after creation intent but before mkdir
+    // could make a leaf, e.g. due to ENOSPC. Only this test DB is modified.
+    fs::remove_dir_all(&cache).unwrap();
+    sql(
+        &world,
+        "UPDATE cache_scopes SET state='creating', leaf_dev=NULL, leaf_ino=NULL, generation=NULL",
+    );
+    world.ok(&["remove", "stuck", "--forget-workspace"]);
+    assert!(!source.exists());
+    assert!(!cache.exists());
+    assert!(!world.rows().iter().any(|row| row["name"] == "stuck"));
+}
+
+#[test]
+fn recycled_cache_inode_cannot_supply_a_missing_generation_witness() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut world = World::new();
+    record_launch_env(&mut world);
+    let repo = world.repo("cache-witness");
+    dispatch_isolated(&world, &repo, "lead");
+    let cache = PathBuf::from(agent_env(&world, "lead", "DEMI_CACHE_DIR"));
+    let scope = format!(
+        "workspace:{}",
+        world.row("lead")["workspaceId"].as_str().unwrap()
+    );
+    world.ok(&["stop", "lead", "--kill"]);
+    fs::rename(&cache, cache.with_extension("original")).unwrap();
+    fs::create_dir(&cache).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = cache.join("do-not-delete");
+    fs::write(&sentinel, "replacement").unwrap();
+    // Simulate a dev/inode match after reuse without assuming a particular
+    // filesystem's allocation strategy. The durable generation is unchanged.
+    let metadata = fs::metadata(&cache).unwrap();
+    sql(
+        &world,
+        &format!(
+            "UPDATE cache_scopes SET leaf_dev='{}', leaf_ino='{}'",
+            metadata.dev(),
+            metadata.ino()
+        ),
+    );
+    let blocked = world.demi(&["cache", "prune", &scope, "--apply"]);
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("witness"),
+        "{blocked:?}"
+    );
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "replacement");
+}
+
+#[test]
+fn xdg_cache_inside_checkout_is_refused_without_creating_outputs() {
+    let mut world = World::new();
+    let repo = world.repo("bad-cache-root");
+    let bad = repo.join("cache-home");
+    world
+        .extra_env
+        .push(("XDG_CACHE_HOME".into(), bad.display().to_string()));
+    world.ok(&["ls"]);
+    rpc(
+        &world,
+        "agents.spawn",
+        json!({
+            "role":"worker", "name":"source-cache", "cwd":repo, "workspace":{"kind":"shared"}
+        }),
+    );
+    let row = world.until("source-cache", "refuse a cache inside source", |w| {
+        w["lifecycle"]["state"] == "failed"
+    });
+    assert!(row.to_string().contains("cache"), "{row}");
+    assert!(
+        !bad.exists(),
+        "even directory provisioning must not write into source"
+    );
+}
+
+/// Owner journey: keep a lead's source, inspect a protected cache while a
+/// joiner is live, prune at quiescence, then resume with an empty cache.
+#[test]
+fn owner_prunes_a_retained_workspace_cache_and_resumes_cold() {
+    let mut world = World::new();
+    record_launch_env(&mut world);
+    let repo = world.repo("retained-cache");
+    dispatch_isolated(&world, &repo, "lead");
+    let lead = world.row("lead");
+    let ws = lead["workspaceId"].as_str().unwrap();
+    let source = PathBuf::from(lead["cwd"].as_str().unwrap());
+    let cache = PathBuf::from(agent_env(&world, "lead", "DEMI_CACHE_DIR"));
+    fs::write(source.join("retained.txt"), "source").unwrap();
+    fs::write(cache.join("scratch/output"), "generated").unwrap();
+
+    // Unmanaged neighbors under the cache base are never inventory entries
+    // or prune candidates, regardless of their directory names.
+    let unmanaged = world.path("home/.cache/demi");
+    for neighbor in ["ws", "repo", "owner-files"] {
+        fs::create_dir_all(unmanaged.join(neighbor)).unwrap();
+        fs::write(unmanaged.join(neighbor).join("keep"), "owner data").unwrap();
+    }
+    let list = rpc(&world, "cache.list", json!({}));
+    let entries = list["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{list}");
+    assert_eq!(list.as_object().unwrap().len(), 1, "{list}");
+    let list_json: serde_json::Value =
+        serde_json::from_str(&world.ok(&["cache", "list", "--json"])).unwrap();
+    assert_eq!(list_json, list);
+    let display = world.ok(&["cache", "list"]);
+    assert!(display.contains(cache.to_str().unwrap()), "{display}");
+    for neighbor in ["ws", "repo", "owner-files"] {
+        assert!(
+            !display.contains(unmanaged.join(neighbor).to_str().unwrap()),
+            "{display}"
+        );
+    }
+    let entry = entries
+        .iter()
+        .find(|e| e["path"] == cache.to_str().unwrap())
+        .unwrap();
+    let id = entry["scopeId"].as_str().unwrap();
+    let worker_denied = world
+        .cmd(BIN)
+        .current_dir(&source)
+        .env("DEMI_AGENT_ID", lead["id"].as_str().unwrap())
+        .env("DEMI_SOCKET", world.path("rt/demid.sock"))
+        .args(["cache", "prune", id, "--apply"])
+        .output()
+        .unwrap();
+    assert!(!worker_denied.status.success());
+    expect_task(&world, "join task", "joined correctly");
+    world.ok(&[
+        "dispatch",
+        "--join",
+        ws,
+        "--cwd",
+        source.to_str().unwrap(),
+        "--name",
+        "joined",
+        "join task",
+    ]);
+    world.idle("joined");
+    world.ok(&["stop", "lead", "--kill"]);
+    let blocked = rpc(&world, "cache.prune", json!({"scopeId":id}));
+    assert!(!blocked["entry"]["blockers"].as_array().unwrap().is_empty());
+    assert!(
+        !world
+            .demi(&["cache", "prune", id, "--apply"])
+            .status
+            .success()
+    );
+    assert!(cache.join("scratch/output").is_file());
+    world.ok(&["stop", "joined", "--kill"]);
+    world.ok(&["cache", "prune", id]);
+    assert!(
+        cache.join("scratch/output").is_file(),
+        "preview is read-only"
+    );
+    world.ok(&["cache", "prune", id, "--apply"]);
+    assert!(!cache.exists());
+    for neighbor in ["ws", "repo", "owner-files"] {
+        assert_eq!(
+            fs::read_to_string(unmanaged.join(neighbor).join("keep")).unwrap(),
+            "owner data"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(source.join("retained.txt")).unwrap(),
+        "source"
+    );
+    assert_eq!(world.row("lead")["workspaceId"], ws);
+    world.ok(&["resume", "lead"]);
+    world.idle("lead");
+    assert!(cache.join("scratch").is_dir());
+    assert!(!cache.join("scratch/output").exists());
+}
+
+#[test]
+fn queued_join_blocks_cache_prune_even_if_the_creator_is_dormant() {
+    let mut world = World::new();
+    record_launch_env(&mut world);
+    world.config("[limits]\nmax_running = 1\n");
+    let repo = world.repo("queue-cache");
+    dispatch_isolated(&world, &repo, "lead");
+    let lead = world.row("lead");
+    let ws = lead["workspaceId"].as_str().unwrap();
+    let cwd = lead["cwd"].as_str().unwrap();
+    let cache = agent_env(&world, "lead", "DEMI_CACHE_DIR");
+    let list = rpc(&world, "cache.list", json!({}));
+    let id = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == cache)
+        .unwrap()["scopeId"]
+        .as_str()
+        .unwrap();
+    world.ok(&["stop", "lead", "--kill"]);
+    let hold = "hold queue capacity";
+    world.expect_case("worker", vec![held_task(hold)]);
+    world.ok(&World::dispatch_args(&repo, "main", "blocker", hold));
+    world.until("blocker", "hold the only launch slot", |row| {
+        row["lifecycle"]["state"] == "running" && row["status"] != "idle"
+    });
+    world.ok(&[
+        "dispatch",
+        "--join",
+        ws,
+        "--cwd",
+        cwd,
+        "--name",
+        "queued",
+        "queued task",
+    ]);
+    world.until("queued", "wait for admission", |row| {
+        row["lifecycle"]["state"] == "queued"
+    });
+    let preview = rpc(&world, "cache.prune", json!({"scopeId":id}));
+    assert!(!preview["entry"]["blockers"].as_array().unwrap().is_empty());
+    assert!(
+        !world
+            .demi(&["cache", "prune", id, "--apply"])
+            .status
+            .success()
+    );
+    assert!(Path::new(&cache).is_dir());
+    world.ok(&["stop", "queued", "--kill"]);
+    world.ok(&["cache", "prune", id, "--apply"]);
+    assert!(!Path::new(&cache).exists());
+}
+
+#[test]
+fn shared_checkout_cache_survives_a_dormant_claim_but_not_owner_prune() {
+    let mut world = World::new();
+    record_launch_env(&mut world);
+    let repo = world.repo("external-cache");
+    expect_task(&world, "external build", "external checkout ready");
+    world.ok(&[
+        "dispatch",
+        "--shared",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--name",
+        "external",
+        "external build",
+    ]);
+    world.idle("external");
+    let cache = agent_env(&world, "external", "DEMI_CACHE_DIR");
+    let list = rpc(&world, "cache.list", json!({}));
+    let id = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"] == cache)
+        .unwrap()["scopeId"]
+        .as_str()
+        .unwrap();
+    world.ok(&["stop", "external", "--kill"]);
+    assert!(
+        !world
+            .demi(&["cache", "prune", id, "--apply"])
+            .status
+            .success()
+    );
+    world.ok(&["remove", "external"]);
+    assert!(Path::new(&cache).exists());
+    world.ok(&["cache", "prune", id, "--apply"]);
+    assert!(!Path::new(&cache).exists() && repo.join("seed.txt").is_file());
 }
 
 /// A worker's child shares its caller's registered workspace for the same
@@ -1706,8 +2096,12 @@ fn skipped_launch_env_templates_are_unset_not_inherited_from_demid() {
     let out = world
         .cmd(BIN)
         .env("CARGO_TARGET_DIR", "/another/agents/target")
+        .env("CARGO_BUILD_TARGET_DIR", "/another/agents/target")
+        .env("CARGO_BUILD_BUILD_DIR", "/another/agents/build")
         .env("WS_DIR", "/another/agents/workspace")
         .env("DEMI_CACHE_DIR", "/another/agents/cache")
+        .env("DEMI_SCRATCH_DIR", "/another/agents/cache/scratch")
+        .env("TMPDIR", "/another/agents/cache/tmp")
         .env("UNRELATED", "kept")
         .args(["dispatch", "--name", "plain", "plain launch env task"])
         .output()
@@ -1719,10 +2113,30 @@ fn skipped_launch_env_templates_are_unset_not_inherited_from_demid() {
     );
     world.idle("plain");
     // `work` is no repository: no cache and no workspace for this agent.
-    for name in ["CARGO_TARGET_DIR", "WS_DIR", "DEMI_CACHE_DIR"] {
+    for name in [
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_BUILD_DIR",
+        "WS_DIR",
+        "DEMI_CACHE_DIR",
+        "DEMI_SCRATCH_DIR",
+        "TMPDIR",
+    ] {
         assert_eq!(agent_env(&world, "plain", name), "<unset>", "{name}");
     }
     assert_eq!(agent_env(&world, "plain", "UNRELATED"), "kept");
+    let error = world
+        .client()
+        .request(
+            "agents.spawn",
+            json!({
+                "name":"bad-route", "role":"worker", "cwd":world.path("work"),
+                "env":{"CARGO_BUILD_BUILD_DIR":"/not-a-managed-output"}
+            }),
+        )
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("CARGO_BUILD_BUILD_DIR"));
+    assert!(!world.rows().iter().any(|row| row["name"] == "bad-route"));
 }
 
 #[test]
@@ -1755,9 +2169,17 @@ fn director_can_reap_a_previously_registered_direct_lead_only_through_combined_r
     let lead_id = spawn_isolated(&mut director, "lead", &repo);
     let lead = world.row("lead");
     let path = PathBuf::from(lead["cwd"].as_str().unwrap());
-    let cache = world
-        .path("home/.cache/demi/ws")
-        .join(lead["workspaceId"].as_str().unwrap());
+    let inventory = rpc(&world, "cache.list", json!({}));
+    let cache = PathBuf::from(
+        inventory["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["sourceRoot"] == lead["cwd"])
+            .unwrap()["path"]
+            .as_str()
+            .unwrap(),
+    );
     let jj_name = lead["jjWorkspace"].as_str().unwrap();
     assert!(cache.is_dir());
     refuse(

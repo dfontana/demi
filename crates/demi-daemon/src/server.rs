@@ -8,6 +8,7 @@ use std::sync::Arc;
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::agent::{Lifecycle, Role, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
+use demi_protocol::cache::CachePruneParams;
 use demi_protocol::control::{
     AgentControlParams, CommandAction, CommandSource, CompactParams, ConfigureParams,
 };
@@ -1114,6 +1115,11 @@ async fn call(
     caller_id: Option<AgentId>,
     caller_kind: Option<ClientKind>,
 ) -> RpcResult {
+    if matches!(method, rpc_method::CACHE_LIST | rpc_method::CACHE_PRUNE)
+        && !is_owner_client(caller_kind, caller_id.as_ref())
+    {
+        return Err(refused("cache management is owner-only"));
+    }
     // Reject before parameter decoding or scheduling any review I/O.
     if matches!(
         method,
@@ -1212,6 +1218,16 @@ async fn call(
         rpc_method::MCP_CATALOG => {
             let p: McpCatalogParams = params(p)?;
             ok(crate::mcp::catalog(&d.cfg.pi_agent_dir, &p.cwd).map_err(refused)?)
+        }
+        rpc_method::CACHE_LIST => {
+            let _: Empty = params(p)?;
+            ok(crate::cache::list(d).await.map_err(refused)?)
+        }
+        rpc_method::CACHE_PRUNE => {
+            let p: CachePruneParams = params(p)?;
+            ok(crate::cache::prune(d, &p.scope_id, p.apply)
+                .await
+                .map_err(refused)?)
         }
         rpc_method::REVIEW_LIST => {
             let _: Empty = params(p)?;
@@ -1635,6 +1651,38 @@ mod tests {
         .unwrap()
         .unwrap();
         serde_json::from_slice(&response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cache_rpc_is_owner_only_before_parameter_parsing() {
+        use crate::daemon::test_support::{record, scratch_daemon};
+
+        let (temp, d) = scratch_daemon();
+        let caller = record("cache-caller".into());
+        d.reg.insert_agent(&caller).unwrap();
+        let (server, mut client) = connected_rpc(d, temp.path().join("cache.sock")).await;
+        let hello = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":1, "method":rpc_method::HELLO,
+                "params":{"client":"cli", "protocolVersion":PROTOCOL_VERSION,
+                    "agentId":caller.id}}),
+        )
+        .await;
+        assert!(hello.error.is_none());
+
+        for (id, method) in [(2, rpc_method::CACHE_LIST), (3, rpc_method::CACHE_PRUNE)] {
+            let response = rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":id, "method":method, "params":null}),
+            )
+            .await;
+            let error = response.error.unwrap();
+            assert_eq!(error.code, RpcError::REFUSED);
+            assert!(error.message.contains("owner-only"));
+        }
+
+        drop(client);
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -136,6 +136,8 @@ enum Cmd {
         #[arg(long)]
         delete_dir: bool,
     },
+    /// Inspect and explicitly prune owner-managed build caches.
+    Cache(CacheCmd),
     /// Read repository boards as JSON: omit IDs to list boards, or supply a board and optional thread.
     RepoBoard(repo_board::ReadBoard),
     /// Manage durable feature reviews.
@@ -169,6 +171,33 @@ enum Cmd {
     /// Internal desktop notification helper, launched with the TUI's session environment.
     #[command(name = "__notify", hide = true)]
     Notify { summary: String, body: String },
+}
+
+#[derive(Args)]
+struct CacheCmd {
+    #[command(subcommand)]
+    action: CacheAction,
+}
+
+#[derive(Subcommand)]
+enum CacheAction {
+    /// List managed cache scopes.
+    List {
+        /// Print the inventory as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview a cache prune; deletion requires --apply.
+    Prune {
+        #[arg(value_name = "SCOPE_ID")]
+        scope_id: String,
+        /// Delete the selected cache if it is eligible.
+        #[arg(long)]
+        apply: bool,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args)]
@@ -566,6 +595,34 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["demi", "review", "bind", "feature"]).is_err());
         assert!(Cli::try_parse_from(["demi", "review", "hunk", "feature", "--round", "2"]).is_ok());
+    }
+
+    #[test]
+    fn cache_cli_defaults_to_preview_and_supports_json() {
+        let cli = Cli::try_parse_from(["demi", "cache", "prune", "ws-123"]).unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Some(Cmd::Cache(CacheCmd {
+                action: CacheAction::Prune {
+                    scope_id,
+                    apply: false,
+                    json: false,
+                }
+            })) if scope_id == "ws-123"
+        ));
+        let cli = Cli::try_parse_from(["demi", "cache", "prune", "repo-123", "--apply", "--json"])
+            .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Some(Cmd::Cache(CacheCmd {
+                action: CacheAction::Prune {
+                    scope_id,
+                    apply: true,
+                    json: true,
+                }
+            })) if scope_id == "repo-123"
+        ));
+        assert!(Cli::try_parse_from(["demi", "cache", "list", "--json"]).is_ok());
     }
 
     #[test]
