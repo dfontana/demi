@@ -45,6 +45,7 @@ methods! {
     DIRECTOR_ENSURE: "director.ensure", Empty => SpawnResult;
     DIRECTOR_NEW: "director.new", Empty => SpawnResult;
     DIRECTOR_CREATE: "director.create", DirectorCreateParams => SpawnResult;
+    DIRECTOR_REPOS: "director.repos", Empty => Vec<DirectorRepo>;
     AGENTS_LIST: "agents.list", Empty => Vec<AgentRow>;
     AGENTS_GET: "agents.get", IdParams => AgentDetail;
     AGENTS_RESOLVE: "agents.resolve", ResolveParams => AgentRow;

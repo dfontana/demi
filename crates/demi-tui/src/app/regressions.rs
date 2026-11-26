@@ -1532,7 +1532,7 @@ fn named_peer_director_launch_uses_host_worker_and_focuses_the_created_root() {
     app.key(code(CrosstermKeyCode::Enter));
     assert!(matches!(
         app.pending,
-        Some(Work::DirectorCreate { ref name }) if name == "research"
+        Some(Work::DirectorCreate { ref name, ref repo_keys }) if name == "research" && repo_keys.is_empty()
     ));
     assert!(app.mutation_pending);
     assert!(app.director_create.is_none());
@@ -3025,7 +3025,11 @@ impl Host for FakeHost {
         self.events.send("snapshot").unwrap();
         Ok(snapshot(Vec::new()))
     }
-    fn director_create(&mut self, name: String) -> Result<SpawnResult, String> {
+    fn director_create(
+        &mut self,
+        name: String,
+        _repo_keys: Vec<String>,
+    ) -> Result<SpawnResult, String> {
         self.events.send("director_create").unwrap();
         Ok(SpawnResult {
             id: "created-root".into(),

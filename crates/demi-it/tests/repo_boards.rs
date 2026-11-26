@@ -151,6 +151,98 @@ fn repo_boards_follow_verified_stores_not_checkouts_clones_or_names() {
 }
 
 #[test]
+fn explicit_creation_associations_are_owner_only_atomic_and_durable() {
+    let mut world = World::socket_only();
+    let first = world.init_repo("Alpha", "seed", "base", true);
+    let second = world.init_repo("Beta", "seed", "base", true);
+    let linked = world.path("work/Alpha-linked");
+    world.jj(&first, &["workspace", "add", linked.to_str().unwrap()]);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let original = ensure_director(&mut owner);
+    let mut director = world.agent_client(&original);
+    assert_eq!(owner.ok("director.repos", json!({})), json!([]));
+    let lead = dispatch(
+        &mut director,
+        &first,
+        json!({"kind":"isolated", "base":"main"}),
+    );
+    for checkout in [&linked, &second] {
+        dispatch(&mut director, checkout, json!({"kind":"shared"}));
+    }
+    let choices = owner.ok("director.repos", json!({}));
+    let choices = choices.as_array().unwrap();
+    assert_eq!(choices.len(), 2, "linked checkouts deduplicate");
+    assert_eq!(choices[0]["repoRoot"], json!(first));
+    assert_eq!(choices[0]["workspacePath"], owner.row(&lead)["cwd"]);
+    let keys: Vec<_> = choices
+        .iter()
+        .map(|choice| choice["key"].as_str().unwrap())
+        .collect();
+    assert!(director.request("director.repos", json!({})).is_err());
+    assert!(
+        director
+            .request(
+                "director.create",
+                json!({"name":"Forbidden", "repoKeys":keys})
+            )
+            .is_err()
+    );
+    let before = owner.ok("agents.list", json!({})).as_array().unwrap().len();
+    assert!(
+        owner
+            .request(
+                "director.create",
+                json!({"name":"Invalid", "repoKeys":[keys[0],"stale"]})
+            )
+            .is_err()
+    );
+    assert_eq!(
+        owner.ok("agents.list", json!({})).as_array().unwrap().len(),
+        before
+    );
+    let plain = owner.id("director.create", json!({"name":"Plain"}));
+    owner.idle(&plain);
+    assert_eq!(repos(&mut world.agent_client(&plain)), json!([]));
+    let tester = owner.id(
+        "director.create",
+        json!({"name":"Tester", "repoKeys":[keys[0], keys[1], keys[0]]}),
+    );
+    owner.idle(&tester);
+    let row = owner.row(&tester);
+    assert_eq!(row["parentId"], Value::Null);
+    assert_eq!(row["workspaceId"], Value::Null);
+    assert!(row["cwd"].as_str().unwrap().contains("/directors/"));
+    assert_eq!(
+        owner.ok("agents.list", json!({})).as_array().unwrap().len(),
+        before + 2
+    );
+    let mut peer = world.agent_client(&tester);
+    let memberships = repos(&mut peer);
+    assert_eq!(memberships, repos(&mut director));
+    assert!(peer.request("agents.get", json!({"id":original})).is_err());
+    assert!(
+        peer.request("boards.threads", json!({"parentId":original}))
+            .is_err()
+    );
+    world.restart();
+    assert_eq!(repos(&mut world.agent_client(&tester)), memberships);
+    assert_eq!(repos(&mut world.agent_client(&plain)), json!([]));
+
+    // Replacing a known repository at its old path must not reuse its grant.
+    std::fs::rename(&second, world.path("work/old-beta")).unwrap();
+    world.init_repo("Beta", "replacement", "different store", true);
+    let before = world.client().ok("agents.list", json!({}));
+    let mut owner = world.client();
+    assert!(
+        owner
+            .request("director.create", json!({"name":"Stale", "repoKeys":keys}))
+            .is_err()
+    );
+    assert_eq!(owner.ok("agents.list", json!({})), before);
+}
+
+#[test]
 fn simultaneous_peers_share_only_the_verified_repo_board() {
     let mut world = World::socket_only();
     let work = world.path("work");

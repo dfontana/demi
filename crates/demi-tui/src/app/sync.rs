@@ -505,6 +505,11 @@ impl App {
             Some(Work::Action(action))
         } else if self.mutation_pending {
             None
+        } else if let Some(dialog) = self.director_create.as_mut()
+            && std::mem::take(&mut dialog.repo_due)
+            && let Some(generation) = dialog.repo_request
+        {
+            Some(Work::DirectorRepos(generation))
         } else if let Some((generation, request)) = self.board.take_due() {
             Some(Work::BoardRead {
                 generation,
@@ -622,6 +627,15 @@ impl App {
         match reply {
             Completion::Subscribed(result) => self.subscribed(result),
             Completion::Snapshot(result) => self.apply_snapshot(result),
+            Completion::DirectorRepos(generation, result) => {
+                if let Some(dialog) = self.director_create.as_mut()
+                    && dialog.repo_request == Some(generation)
+                {
+                    dialog.repo_cursor = 0;
+                    dialog.repos = Some(result);
+                    self.dirty = true;
+                }
+            }
             Completion::DirectorCreated {
                 requested_name,
                 result,
@@ -637,6 +651,7 @@ impl App {
                     Err(error) => {
                         self.director_create = Some(DirectorCreateDialog {
                             name: requested_name,
+                            ..DirectorCreateDialog::default()
                         });
                         self.report(Err(error));
                     }

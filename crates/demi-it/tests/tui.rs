@@ -239,7 +239,8 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
         "x kill",
         "R resume",
         "ctrl+r resume all",
-        "b Board",
+        "b Agent board",
+        "B Repo boards",
         "v review",
         "? help",
         "d remove",
@@ -1886,6 +1887,106 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     assert!(keep.join("a.txt").exists() && forget.join("a.txt").exists());
     assert!(!delete.exists(), "deleted workspace dir remains");
     assert!(!delete_cache.exists(), "workspace cache remains");
+}
+
+#[test]
+fn tui_separates_board_scopes_and_assigns_multiple_repositories_at_creation() {
+    let mut world = World::new();
+    let alpha = world.init_repo("Alpha", "seed", "alpha", true);
+    let beta = world.init_repo("Beta", "seed", "beta", true);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let primary = common::ensure_director(&mut owner);
+    let mut terminal = TuiPty::spawn(&world, 28, 72, &[]);
+    wait_shown(&mut terminal, "director");
+    terminal.send(b" B");
+    wait_shown(&mut terminal, "No repository boards yet.");
+    terminal.key(pty::ESC);
+    let mut director = world.agent_client(&primary);
+    for (cwd, title) in [(&alpha, "Alpha roadmap"), (&beta, "Beta roadmap")] {
+        let child = director.id(
+            "agents.spawn",
+            json!({"role":"worker","cwd": cwd, "workspace":{"kind":"shared"}}),
+        );
+        owner.idle(&child);
+        let repos = director.ok("boards.repos", json!({}));
+        let repo = repos
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|repo| repo["repoRoot"] == json!(cwd))
+            .unwrap();
+        let receipt = director.ok("boards.repoPost", json!({"repoId":repo["repoId"], "clientKey":"root-note",
+            "draft":{"kind":"root","topic":"contract","title":title,"body":"Repository root note"}}));
+        director.ok("boards.repoPost", json!({"repoId":repo["repoId"], "clientKey":"reply-note",
+            "draft":{"kind":"reply","threadId":receipt["threadId"],"body":"Repository reply note"}}));
+    }
+    director.ok("boards.post", json!({"parentId":primary,"clientKey":"agent-note",
+        "draft":{"kind":"root","topic":"contract","title":"Agent-only handoff","body":"Private tree"}}));
+    terminal.send(b" b");
+    wait_shown(&mut terminal, "Agent-only handoff");
+    assert!(!terminal.shown("Repository Boards"));
+    terminal.key(pty::ESC);
+    terminal.send(b" B");
+    terminal.wait_for("both repository paths", WAIT, |t| {
+        t.shown("/Alpha") && t.shown("/Beta")
+    });
+    terminal.send(b"j\r");
+    wait_shown(&mut terminal, "Beta roadmap");
+    assert!(!terminal.shown("Agent-only handoff"));
+    terminal.send(b"\r");
+    wait_shown(&mut terminal, "Repository root note");
+    wait_shown(&mut terminal, "Repository reply note");
+    terminal.send(&[pty::ESC, pty::ESC, pty::ESC].concat());
+    terminal.send(b" nPlain\r");
+    terminal.wait_for("plain director created", WAIT, |_| {
+        world.rows().iter().any(|r| r["name"] == "Plain")
+    });
+    let plain = world.row("Plain");
+    let plain_id = plain["id"].as_str().unwrap();
+    assert_eq!(
+        world.agent_client(plain_id).ok("boards.repos", json!({})),
+        json!([])
+    );
+
+    terminal.send(&[pty::ESC, b" nTester\t"].concat());
+    terminal.wait_for("optional unchecked repository choices", WAIT, |t| {
+        t.shown("Repository associations: none")
+            && t.shown("[ ]")
+            && t.shown("/Alpha")
+            && t.shown("/Beta")
+    });
+    terminal.send(b" j ");
+    wait_shown(&mut terminal, "2 selected");
+    terminal.send(b"\r");
+    terminal.wait_for("director with associations created", WAIT, |_| {
+        world.rows().iter().any(|r| r["name"] == "Tester")
+    });
+    let tester = world.row("Tester");
+    let tester_id = tester["id"].as_str().unwrap();
+    assert_eq!(
+        world
+            .agent_client(tester_id)
+            .ok("boards.repos", json!({}))
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        world
+            .agent_client(tester_id)
+            .request("boards.threads", json!({"parentId":primary}))
+            .is_err()
+    );
+    drop(terminal);
+    world.restart();
+    let mut terminal = TuiPty::spawn(&world, 28, 72, &[]);
+    wait_shown(&mut terminal, "director");
+    terminal.send(b" B");
+    terminal.wait_for("repository list survives restart", WAIT, |t| {
+        t.shown("/Alpha") && t.shown("/Beta")
+    });
 }
 
 #[test]

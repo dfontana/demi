@@ -19,6 +19,7 @@ pub(super) enum LeaderAction {
     ResumeAll,
     FeatureReview,
     Board,
+    RepoBoards,
     Help,
 }
 
@@ -64,7 +65,8 @@ pub(super) const LEADER: &[LeaderBinding] = &[
     LeaderBinding::new('s', false, LeaderAction::Park, "park"),
     LeaderBinding::new('x', false, LeaderAction::Kill, "kill"),
     LeaderBinding::new('R', false, LeaderAction::Resume, "resume"),
-    LeaderBinding::new('b', false, LeaderAction::Board, "Board"),
+    LeaderBinding::new('b', false, LeaderAction::Board, "Agent board"),
+    LeaderBinding::new('B', false, LeaderAction::RepoBoards, "Repo boards"),
     LeaderBinding::new('r', true, LeaderAction::ResumeAll, "resume all"),
     LeaderBinding::new('v', false, LeaderAction::FeatureReview, "review"),
     LeaderBinding::new('?', false, LeaderAction::Help, "help"),
@@ -124,7 +126,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "Board",
         &[
             ("j/k, ↑/↓", "select or scroll"),
-            ("enter", "open thread / More…"),
+            ("enter", "open repository / thread / More…"),
             ("ctrl+r", "refresh from first page"),
             ("esc", "back / close board"),
         ],

@@ -31,7 +31,9 @@ pub(crate) enum Work {
     Snapshot,
     DirectorCreate {
         name: String,
+        repo_keys: Vec<String>,
     },
+    DirectorRepos(u64),
     ReviewList {
         generation: u64,
     },
@@ -105,6 +107,10 @@ pub(crate) enum Work {
 pub(crate) enum Completion {
     Subscribed(Result<Box<dyn Subscription>, String>),
     Snapshot(Result<Snapshot, String>),
+    DirectorRepos(
+        u64,
+        Result<Vec<demi_protocol::daemon::DirectorRepo>, String>,
+    ),
     DirectorCreated {
         requested_name: String,
         result: Result<SpawnResult, String>,
@@ -227,10 +233,13 @@ impl Worker {
                 let reply = match work {
                     Work::Subscribe(since) => Completion::Subscribed(host.subscribe(since)),
                     Work::Snapshot => Completion::Snapshot(host.snapshot()),
-                    Work::DirectorCreate { name } => Completion::DirectorCreated {
+                    Work::DirectorCreate { name, repo_keys } => Completion::DirectorCreated {
                         requested_name: name.clone(),
-                        result: host.director_create(name),
+                        result: host.director_create(name, repo_keys),
                     },
+                    Work::DirectorRepos(generation) => {
+                        Completion::DirectorRepos(generation, host.director_repos())
+                    }
                     Work::ReviewList { generation } => Completion::ReviewList {
                         generation,
                         result: host.review_list(),

@@ -1304,6 +1304,8 @@ export interface SpawnResult {
 export interface DirectorCreateParams {
   name: string;
   task?: string | null;
+  /** Owner-only selection keys returned by `director.repos`. */
+  repoKeys?: string[];
 }
 
 export interface AgentDetail {

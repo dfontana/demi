@@ -3005,6 +3005,13 @@
             "string",
             "null"
           ]
+        },
+        "repoKeys": {
+          "description": "Owner-only selection keys returned by `director.repos`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,

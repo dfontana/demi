@@ -404,11 +404,50 @@ impl App {
                 } else if self.mutation_pending {
                     self.set_status("Another action is in progress; try again".into());
                     self.director_create = Some(dialog);
-                } else if self.queue(Work::DirectorCreate { name: name.clone() }) {
+                } else if self.queue(Work::DirectorCreate {
+                    name: name.clone(),
+                    repo_keys: dialog.checked.iter().cloned().collect(),
+                }) {
                     self.set_status(format!("Creating director {name}…"));
                 } else {
                     self.director_create = Some(dialog);
                 }
+            }
+            CrosstermKeyCode::Tab | CrosstermKeyCode::BackTab => {
+                dialog.repo_focused = !dialog.repo_focused;
+                if dialog.repo_focused
+                    && (dialog.repo_request.is_none() || matches!(dialog.repos, Some(Err(_))))
+                {
+                    self.director_repo_generation = self.director_repo_generation.wrapping_add(1);
+                    dialog.repo_request = Some(self.director_repo_generation);
+                    dialog.repo_due = true;
+                    dialog.repos = None;
+                }
+                self.director_create = Some(dialog);
+            }
+            code if dialog.repo_focused => {
+                if let Some(Ok(repos)) = &dialog.repos {
+                    match code {
+                        CrosstermKeyCode::Up | CrosstermKeyCode::Char('k') => {
+                            dialog.repo_cursor = dialog.repo_cursor.saturating_sub(1)
+                        }
+                        CrosstermKeyCode::Down | CrosstermKeyCode::Char('j') => {
+                            dialog.repo_cursor = dialog
+                                .repo_cursor
+                                .saturating_add(1)
+                                .min(repos.len().saturating_sub(1))
+                        }
+                        CrosstermKeyCode::Char(' ') if key.modifiers.is_empty() => {
+                            if let Some(repo) = repos.get(dialog.repo_cursor)
+                                && !dialog.checked.remove(&repo.key)
+                            {
+                                dialog.checked.insert(repo.key.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.director_create = Some(dialog);
             }
             CrosstermKeyCode::Backspace => {
                 dialog.name.pop();
@@ -474,6 +513,15 @@ impl App {
             }
             (LeaderAction::Board, _) => {
                 self.open_board();
+                None
+            }
+            (LeaderAction::RepoBoards, _) => {
+                self.transcript_drag = None;
+                self.board.open_repos();
+                self.popup.picker = None;
+                self.popup.picker_load = None;
+                self.focus = Focus::Board;
+                self.dirty = true;
                 None
             }
             (LeaderAction::Inbox, _) => {

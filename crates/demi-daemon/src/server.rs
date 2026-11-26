@@ -530,6 +530,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
             "review.lead-handoff.v1".into(),
             "boards.v1".into(),
             "director.threads.v1".into(),
+            "director.repo-choices.v1".into(),
             "boards.repo.v1".into(),
         ],
         notification_settings: d.cfg.notify,
@@ -1161,6 +1162,22 @@ async fn call(
             }
             ok(d.new_director().await.map_err(refused)?)
         }
+        rpc_method::DIRECTOR_REPOS => {
+            if !is_owner_client(caller_kind, caller_id.as_ref()) {
+                return Err(refused(
+                    "only the owner can browse director repository choices",
+                ));
+            }
+            let mut choices: Vec<_> = d
+                .director_repo_choices()
+                .await
+                .map_err(refused)?
+                .into_values()
+                .map(|(_, choice)| choice)
+                .collect();
+            choices.sort_by(|a, b| a.repo_root.cmp(&b.repo_root));
+            ok(choices)
+        }
         rpc_method::DIRECTOR_CREATE => {
             let origin = if is_owner_client(caller_kind, caller_id.as_ref()) {
                 Origin::Human
@@ -1181,7 +1198,7 @@ async fn call(
                     task
                 }
             });
-            ok(d.create_director(p.name, task, origin)
+            ok(d.create_director(p.name, task, origin, p.repo_keys)
                 .await
                 .map_err(refused)?)
         }

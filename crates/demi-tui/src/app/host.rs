@@ -1,12 +1,14 @@
 use demi_protocol::agent::{AgentRow, Lifecycle};
 use demi_protocol::board::{
     BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
+    RepoBoard, RepoThreadParams, RepoThreadSummary, RepoThreadsParams,
 };
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    Notification, NotificationSettings, SendMode, SpawnResult, StopMode, TuiPresenceParams,
+    DirectorRepo, Notification, NotificationSettings, SendMode, SpawnResult, StopMode,
+    TuiPresenceParams,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -32,12 +34,18 @@ pub struct Snapshot {
 pub enum BoardRead {
     Threads(BoardThreadsParams),
     Thread(BoardThreadParams),
+    Repos,
+    RepoThreads(RepoThreadsParams),
+    RepoThread(RepoThreadParams),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardReadResult {
     Threads(BoardPage<BoardThreadSummary>),
     Thread(Box<BoardThreadPage>),
+    Repos(Vec<RepoBoard>),
+    RepoThreads(BoardPage<RepoThreadSummary>),
+    RepoThread(Box<BoardThreadPage<RepoThreadSummary>>),
 }
 
 /// The daemon's push stream (`events.subscribe`).
@@ -67,7 +75,14 @@ pub trait Host {
     /// Fetch rows and the open inbox.
     fn snapshot(&mut self) -> Result<Snapshot, String>;
     /// Create a named peer director without replacing or pausing another root.
-    fn director_create(&mut self, name: String) -> Result<SpawnResult, String>;
+    fn director_create(
+        &mut self,
+        name: String,
+        repo_keys: Vec<String>,
+    ) -> Result<SpawnResult, String>;
+    fn director_repos(&mut self) -> Result<Vec<DirectorRepo>, String> {
+        Err("Director repository choices unavailable".into())
+    }
     /// Fetch durable feature-review summaries. Optional until the host/daemon
     /// supports review.v1.
     fn review_list(&mut self) -> Result<Vec<ReviewSummary>, String> {

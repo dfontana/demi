@@ -617,7 +617,7 @@ impl Registry {
         repo: Option<&Path>,
         intent: Option<&crate::admission::LaunchIntent>,
     ) -> Result<()> {
-        self.insert_scheduled_agent_with_workspace(a, repo, intent, None, false, None)
+        self.insert_scheduled_agent_with_workspace(a, repo, intent, None, false, (None, &[]))
     }
 
     pub(crate) fn insert_scheduled_agent_with_workspace(
@@ -627,7 +627,10 @@ impl Registry {
         intent: Option<&crate::admission::LaunchIntent>,
         workspace: Option<&WorkspaceRecord>,
         primary_director: bool,
-        board_store: Option<&crate::workspace::BoardStore>,
+        board_stores: (
+            Option<&crate::workspace::BoardStore>,
+            &[crate::workspace::BoardStore],
+        ),
     ) -> Result<()> {
         if primary_director && (a.role != Role::Director || a.parent_id.is_some() || a.depth != 0) {
             return Err(
@@ -642,7 +645,15 @@ impl Registry {
                 Self::insert_workspace_on(tx, workspace)?;
             }
             Self::insert_agent_on(tx, a)?;
-            Self::plan_repo_board_grant(tx, a, board_store)?;
+            Self::plan_repo_board_grant(tx, a, board_stores.0)?;
+            if !board_stores.1.is_empty() && !a.is_root_director() {
+                return Err(
+                    "only a new root director can receive explicit repository grants".into(),
+                );
+            }
+            for store in board_stores.1 {
+                Self::grant_director_store(tx, &a.id.0, store)?;
+            }
             Self::insert_admission_on(tx, &a.id, repo, intent)?;
             if primary_director {
                 tx.execute(
@@ -1916,7 +1927,7 @@ mod tests {
     fn primary_identity_is_durable_across_peers_and_replacement() {
         let (dir, reg) = temp_registry();
         let primary = director("primary", "Demi");
-        reg.insert_scheduled_agent_with_workspace(&primary, None, None, None, true, None)
+        reg.insert_scheduled_agent_with_workspace(&primary, None, None, None, true, (None, &[]))
             .unwrap();
         assert_eq!(reg.primary_director().unwrap().unwrap().id, primary.id);
 

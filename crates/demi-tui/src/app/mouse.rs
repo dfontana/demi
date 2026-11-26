@@ -26,10 +26,12 @@ impl App {
             return;
         }
         if let Some(dialog) = &mut self.director_create {
-            dialog
-                .name
-                .extend(text.chars().filter(|ch| !ch.is_control()));
-            self.dirty = true;
+            if !dialog.repo_focused {
+                dialog
+                    .name
+                    .extend(text.chars().filter(|ch| !ch.is_control()));
+                self.dirty = true;
+            }
             return;
         }
         self.sync_editor_agent();

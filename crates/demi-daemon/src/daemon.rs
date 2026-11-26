@@ -619,6 +619,7 @@ impl Daemon {
         name: String,
         task: Option<String>,
         origin: Origin,
+        repo_keys: Vec<String>,
     ) -> Result<SpawnResult> {
         validate_director_name(&name)?;
         if !matches!(origin, Origin::Human | Origin::Director) {
@@ -630,6 +631,22 @@ impl Daemon {
             return Err(format!(
                 "director name {name:?} is reserved for the primary director"
             ));
+        }
+        let mut stores = Vec::new();
+        if !repo_keys.is_empty() {
+            if origin != Origin::Human {
+                return Err("only the owner can assign repository boards at creation".into());
+            }
+            let mut available = self.director_repo_choices().await?;
+            let mut seen = std::collections::HashSet::new();
+            for key in repo_keys {
+                if seen.insert(key.clone()) {
+                    let (store, _) = available.remove(&key).ok_or_else(|| {
+                        "A selected repository is no longer verified; reopen the repository picker".to_owned()
+                    })?;
+                    stores.push(store);
+                }
+            }
         }
         // This also establishes durable primary identity before adding a peer,
         // so an interrupted first startup cannot promote that peer by guess.
@@ -668,7 +685,7 @@ impl Daemon {
             no_queue: false,
         };
         let result = self
-            .spawn_internal(spec, None, Some(id), None, false, Some(origin))
+            .spawn_internal(spec, None, Some(id), None, false, Some((origin, stores)))
             .await;
         match result {
             Ok(result) => Ok(result),
@@ -749,7 +766,7 @@ impl Daemon {
             Some(AgentId(ulid())),
             replacing.cloned(),
             true,
-            Some(Origin::Human),
+            Some((Origin::Human, Vec::new())),
         )
         .await
     }
@@ -1156,6 +1173,61 @@ impl Daemon {
             .map_err(ctx("verify board workspace"))
     }
 
+    /// Owner picker sources: existing board stores and active managed
+    /// workspaces within director trees, including pre-board workspaces.
+    pub(crate) async fn director_repo_choices(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<
+            String,
+            (
+                crate::workspace::BoardStore,
+                demi_protocol::daemon::DirectorRepo,
+            ),
+        >,
+    > {
+        let mut workspaces = self.reg.workspaces()?;
+        workspaces.retain(|w| {
+            w.owned
+                && w.state == WorkspaceState::Active
+                && w.creator_id
+                    .as_ref()
+                    .and_then(|id| self.reg.tree_root(id).ok())
+                    .and_then(|id| self.reg.agent(&id).ok().flatten())
+                    .is_some_and(|root| root.is_root_director())
+        });
+        workspaces.sort_by(|a, b| a.path.cmp(&b.path));
+        let known = self.reg.known_board_stores()?;
+        let jj = self.cfg.jj.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut choices = std::collections::BTreeMap::new();
+            let mut add = |store: crate::workspace::BoardStore, workspace_path: Option<String>| {
+                let key = format!("{}:{}:{}", store.device, store.inode, store.root);
+                let choice = demi_protocol::daemon::DirectorRepo {
+                    key: key.clone(),
+                    repo_root: store.root.clone(),
+                    workspace_path,
+                };
+                choices.entry(key).or_insert((store, choice));
+            };
+            for w in workspaces {
+                if let Some(store) = jj.board_store(&w.path)
+                    && Path::new(&store.root) == w.repo_root
+                {
+                    add(store, w.path.to_str().map(str::to_owned));
+                }
+            }
+            for store in known {
+                if jj.board_store(Path::new(&store.root)).as_ref() == Some(&store) {
+                    add(store, None);
+                }
+            }
+            choices
+        })
+        .await
+        .map_err(ctx("verify director repository choices"))
+    }
+
     /// Writes the agent row, then hands off to its actor, which prepares the
     /// workspace and launches. Returns at once (lifecycle `starting`).
     pub async fn spawn(
@@ -1174,7 +1246,7 @@ impl Daemon {
         id: Option<AgentId>,
         replacing: Option<AgentId>,
         primary_director: bool,
-        director_origin: Option<Origin>,
+        director: Option<(Origin, Vec<crate::workspace::BoardStore>)>,
     ) -> Result<SpawnResult> {
         // Spawn limits are budgets and remain later scope. MCP selections are
         // parsed and persisted, but M2-09 owns their launch behavior.
@@ -1190,7 +1262,7 @@ impl Daemon {
                     .ok_or_else(|| format!("unknown caller agent {id}"))
             })
             .transpose()?;
-        if spec.role == Role::Director && director_origin.is_none() {
+        if spec.role == Role::Director && director.is_none() {
             return Err(
                 "directors are managed by `demi director create` and `demi director new`".into(),
             );
@@ -1198,6 +1270,7 @@ impl Daemon {
         if caller_id.is_some() && spec.role == Role::Director {
             return Err("an agent cannot dispatch another director".into());
         }
+        let (director_origin, explicit_stores) = director.unzip();
         let origin = director_origin.unwrap_or_else(|| {
             parent.as_ref().map_or(Origin::Human, |parent| {
                 if parent.role == Role::Director {
@@ -1331,7 +1404,10 @@ impl Daemon {
                 (!admitted).then_some(&intent),
                 planned_workspace.as_ref(),
                 primary_director,
-                board_store.as_ref(),
+                (
+                    board_store.as_ref(),
+                    explicit_stores.as_deref().unwrap_or_default(),
+                ),
             )?;
         }
         if admitted {
@@ -1796,6 +1872,7 @@ mod tests {
                 "Review".into(),
                 Some("Review the implementation".into()),
                 Origin::Director,
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -1820,7 +1897,7 @@ mod tests {
         assert_eq!(d.reg.primary_director().unwrap().unwrap().id, primary.id);
 
         let duplicate = d
-            .create_director("Review".into(), None, Origin::Human)
+            .create_director("Review".into(), None, Origin::Human, Vec::new())
             .await
             .unwrap_err();
         assert!(duplicate.contains("already in use"), "{duplicate}");

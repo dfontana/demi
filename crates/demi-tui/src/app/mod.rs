@@ -251,6 +251,12 @@ struct AgentDraft {
 #[derive(Default)]
 struct DirectorCreateDialog {
     name: String,
+    repo_focused: bool,
+    repo_cursor: usize,
+    repo_request: Option<u64>,
+    repo_due: bool,
+    repos: Option<Result<Vec<demi_protocol::daemon::DirectorRepo>, String>>,
+    checked: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -627,6 +633,7 @@ struct App {
     /// The `space d` removal dialog, from confirmation to result.
     remove: Option<remove::RemoveDialog>,
     director_create: Option<DirectorCreateDialog>,
+    director_repo_generation: u64,
     /// First row of the single-column help overlay on narrow terminals.
     help_scroll: u16,
     /// Runs `$EDITOR` on a draft while the terminal is handed over; tests
@@ -706,6 +713,7 @@ impl Default for App {
             help: false,
             remove: None,
             director_create: None,
+            director_repo_generation: 0,
             help_scroll: 0,
             external_editor: |_, text| external_edit(text),
             popup,
@@ -1222,18 +1230,69 @@ impl App {
         let Some(dialog) = &self.director_create else {
             return;
         };
-        let modal = centered_rect(72, 28, area);
+        let modal = centered_rect(92, if dialog.repo_focused { 85 } else { 45 }, area);
         let block = Block::bordered()
             .title(" Create peer director ")
             .border_style(theme::ACCENT);
-        let lines = vec![
-            Line::from("Choose an explicit, unique name for this independent root."),
+        let name = board::safe_inline(&dialog.name);
+        let selected = dialog.checked.len();
+        let mut lines = vec![
             Line::from(vec![
                 Span::styled("Name: ", theme::ACCENT),
-                Span::raw(format!("{}▏", dialog.name)),
+                Span::raw(format!(
+                    "{name}{}",
+                    if dialog.repo_focused { "" } else { "▏" }
+                )),
             ]),
-            Line::from("Enter creates · Esc cancels"),
+            Line::from(if selected == 0 {
+                "Repository associations: none".into()
+            } else {
+                format!("Repository associations: {selected} selected")
+            }),
         ];
+        if dialog.repo_focused {
+            lines.push(Line::from("↑/↓ move · Space toggles · Tab name"));
+        } else {
+            lines.push(Line::from("Tab chooses repositories (optional)"));
+        }
+        lines.push(Line::from("Enter creates · Esc cancels"));
+        if dialog.repo_focused {
+            match dialog.repos.as_ref() {
+                None => lines.push(Line::from("Checking verified repositories…")),
+                Some(Err(error)) => {
+                    lines.push(Line::from(board::safe_inline(error)).style(theme::ERROR))
+                }
+                Some(Ok(repos)) if repos.is_empty() => {
+                    lines.push(Line::from("No verified repositories available."))
+                }
+                Some(Ok(repos)) => {
+                    let room =
+                        block.inner(modal).height.saturating_sub(lines.len() as u16) as usize;
+                    let start = dialog.repo_cursor.saturating_add(1).saturating_sub(room);
+                    for (i, repo) in repos.iter().enumerate().skip(start).take(room) {
+                        let mark = if dialog.checked.contains(&repo.key) {
+                            "[x]"
+                        } else {
+                            "[ ]"
+                        };
+                        let label = match &repo.workspace_path {
+                            Some(path) => format!(
+                                "{mark} {} · {}",
+                                board::safe_inline(&repo.repo_root),
+                                board::safe_inline(path)
+                            ),
+                            None => format!("{mark} {}", board::safe_inline(&repo.repo_root)),
+                        };
+                        let line = Line::from(label);
+                        lines.push(if i == dialog.repo_cursor {
+                            line.style(theme::HIGHLIGHT)
+                        } else {
+                            line
+                        });
+                    }
+                }
+            }
+        }
         frame.render_widget(Clear, modal);
         frame.render_widget(Paragraph::new(lines).block(block), modal);
     }

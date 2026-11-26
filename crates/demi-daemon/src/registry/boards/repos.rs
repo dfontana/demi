@@ -1,5 +1,6 @@
 //! Repository-board discovery, membership and board scope checks. A queued
 //! placement is intent, not authority. Only a verified launch consumes it.
+//! The owner can also opt into verified grants when creating a director.
 
 use super::{BoardError, BoardResult, READ_ONLY, Registry, db, unavailable, with_transaction};
 use crate::registry::{AgentRecord, to_json};
@@ -102,16 +103,50 @@ impl Registry {
         actual: Option<&BoardStore>,
     ) -> crate::util::Result<()> {
         self.with_tx(|tx| {
-            if let Some(BoardStore {root,device,inode}) = actual && let Some(director) = tx.query_row("SELECT d.director_id FROM repo_board_dispatch d JOIN agents a ON a.id=d.director_id
+            if let Some(store @ BoardStore {root,device,inode}) = actual && let Some(director) = tx.query_row("SELECT d.director_id FROM repo_board_dispatch d JOIN agents a ON a.id=d.director_id
                 WHERE d.child_id=?1 AND d.root=?2 AND d.device=?3 AND d.inode=?4 AND a.role=?5 AND a.parent_id IS NULL AND a.depth=0",
                 params![child.0,root,device,inode,to_json(&Role::Director)], |r| r.get::<_,String>(0)).optional()? {
-                tx.execute("INSERT INTO repo_boards(id,root,device,inode) VALUES (?1,?2,?3,?4)
-                    ON CONFLICT(root,device,inode) DO NOTHING", params![format!("repo:{}",crate::util::ulid()),root,device,inode])?;
-                tx.execute("INSERT INTO repo_board_members(agent_id,board_id) SELECT ?1,id FROM repo_boards
-                    WHERE root=?2 AND device=?3 AND inode=?4 ON CONFLICT DO NOTHING", params![director,root,device,inode])?;
+                Self::grant_director_store(tx, &director, store)?;
             }
             tx.execute("DELETE FROM repo_board_dispatch WHERE child_id=?1", [&child.0])?;
             Ok(())
+        })
+    }
+
+    pub(in crate::registry) fn grant_director_store(
+        tx: &Transaction<'_>,
+        director: &str,
+        store: &BoardStore,
+    ) -> rusqlite::Result<()> {
+        let BoardStore {
+            root,
+            device,
+            inode,
+        } = store;
+        tx.execute(
+            "INSERT INTO repo_boards(id,root,device,inode) VALUES (?1,?2,?3,?4)
+            ON CONFLICT(root,device,inode) DO NOTHING",
+            params![format!("repo:{}", crate::util::ulid()), root, device, inode],
+        )?;
+        tx.execute(
+            "INSERT INTO repo_board_members(agent_id,board_id) SELECT ?1,id FROM repo_boards
+            WHERE root=?2 AND device=?3 AND inode=?4 ON CONFLICT DO NOTHING",
+            params![director, root, device, inode],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn known_board_stores(&self) -> crate::util::Result<Vec<BoardStore>> {
+        self.with(|c| {
+            let mut rows = c.prepare("SELECT root,device,inode FROM repo_boards ORDER BY root")?;
+            rows.query_map([], |r| {
+                Ok(BoardStore {
+                    root: r.get(0)?,
+                    device: r.get(1)?,
+                    inode: r.get(2)?,
+                })
+            })?
+            .collect()
         })
     }
 

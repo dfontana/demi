@@ -1,7 +1,8 @@
 use super::{App, BoardRead, BoardReadResult};
 use demi_protocol::board::{
     BoardPage, BoardPost, BoardThreadPage, BoardThreadParams, BoardThreadSummary,
-    BoardThreadsParams, BoardTopic,
+    BoardThreadsParams, BoardTopic, RepoBoard, RepoBoardId, RepoThreadParams, RepoThreadSummary,
+    RepoThreadsParams,
 };
 use demi_protocol::ids::AgentId;
 use ratatui::layout::Rect;
@@ -13,13 +14,15 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 pub(super) struct BoardState {
     parent: Option<AgentId>,
     parent_name: String,
+    repo: Option<RepoBoardId>,
+    repos: Vec<RepoBoard>,
     generation: u64,
     screen: Screen,
     request: Option<BoardRead>,
     query_due: bool,
     loading: bool,
     error: Option<String>,
-    list: Vec<BoardThreadSummary>,
+    list: Vec<RepoThreadSummary>,
     list_next: Option<String>,
     list_selected: usize,
     list_scroll: usize,
@@ -30,13 +33,14 @@ pub(super) struct BoardState {
 enum Screen {
     #[default]
     Closed,
+    Repos,
     Threads,
     Thread,
 }
 
 #[derive(Default)]
 struct ThreadDetail {
-    summary: Option<BoardThreadSummary>,
+    summary: Option<RepoThreadSummary>,
     root: Option<BoardPost>,
     replies: Vec<BoardPost>,
     next: Option<String>,
@@ -75,6 +79,13 @@ impl BoardState {
     }
 
     fn threads_request(&self, after: Option<String>) -> BoardRead {
+        if let Some(repo_id) = &self.repo {
+            return BoardRead::RepoThreads(RepoThreadsParams {
+                repo_id: repo_id.clone(),
+                after,
+                limit: None,
+            });
+        }
         BoardRead::Threads(BoardThreadsParams {
             parent_id: self.parent.as_ref().expect("board parent is set").clone(),
             after,
@@ -87,6 +98,14 @@ impl BoardState {
         thread_id: demi_protocol::board::ThreadId,
         after: Option<String>,
     ) -> BoardRead {
+        if let Some(repo_id) = &self.repo {
+            return BoardRead::RepoThread(RepoThreadParams {
+                repo_id: repo_id.clone(),
+                thread_id,
+                after,
+                limit: None,
+            });
+        }
         BoardRead::Thread(BoardThreadParams {
             parent_id: self.parent.as_ref().expect("board parent is set").clone(),
             thread_id,
@@ -97,7 +116,23 @@ impl BoardState {
 
     pub(super) fn open(&mut self, parent: AgentId, parent_name: String) {
         self.parent = Some(parent);
+        self.repo = None;
         self.parent_name = parent_name;
+        self.open_threads();
+    }
+
+    pub(super) fn open_repos(&mut self) {
+        self.parent = None;
+        self.repo = None;
+        self.screen = Screen::Repos;
+        self.repos.clear();
+        self.detail = None;
+        self.list_selected = 0;
+        self.list_scroll = 0;
+        self.start(BoardRead::Repos);
+    }
+
+    fn open_threads(&mut self) {
         self.screen = Screen::Threads;
         self.list.clear();
         self.list_next = None;
@@ -125,6 +160,7 @@ impl BoardState {
         }
         self.error = None;
         match self.screen {
+            Screen::Repos => self.open_repos(),
             Screen::Threads => {
                 self.list.clear();
                 self.list_next = None;
@@ -171,7 +207,11 @@ impl BoardState {
                 self.detail = None;
                 true
             }
-            Screen::Threads => {
+            Screen::Threads if self.repo.is_some() => {
+                self.open_repos();
+                true
+            }
+            Screen::Threads | Screen::Repos => {
                 self.close();
                 true
             }
@@ -181,6 +221,12 @@ impl BoardState {
 
     pub(super) fn move_selection(&mut self, delta: isize) {
         match self.screen {
+            Screen::Repos => {
+                self.list_selected = self
+                    .list_selected
+                    .saturating_add_signed(delta)
+                    .min(self.repos.len().saturating_sub(1));
+            }
             Screen::Threads => {
                 let count = self.list.len() + usize::from(self.list_next.is_some());
                 if count > 0 {
@@ -211,6 +257,13 @@ impl BoardState {
             return;
         }
         match self.screen {
+            Screen::Repos => {
+                if let Some(repo) = self.repos.get(self.list_selected) {
+                    self.repo = Some(repo.repo_id.clone());
+                    self.parent_name = repo.repo_root.clone();
+                    self.open_threads();
+                }
+            }
             Screen::Threads => {
                 if self.list_selected == self.list.len() && self.list_next.is_some() {
                     self.more();
@@ -268,7 +321,7 @@ impl BoardState {
                     detail.selected = selected;
                 }
             }
-            Screen::Closed => {}
+            Screen::Repos | Screen::Closed => {}
         }
     }
 
@@ -288,23 +341,54 @@ impl BoardState {
             Ok(BoardReadResult::Threads(page))
                 if matches!(&request, BoardRead::Threads(_)) && self.screen == Screen::Threads =>
             {
-                self.accept_threads(request, page);
+                self.accept_threads(
+                    request,
+                    BoardPage {
+                        items: page.items.into_iter().map(thread_fields).collect(),
+                        next: page.next,
+                    },
+                );
                 self.error = None;
             }
             Ok(BoardReadResult::Thread(page))
                 if matches!(&request, BoardRead::Thread(_)) && self.screen == Screen::Thread =>
             {
-                self.accept_thread(request, *page);
+                let BoardThreadPage {
+                    thread,
+                    root,
+                    replies,
+                } = *page;
+                self.accept_thread(
+                    request,
+                    BoardThreadPage {
+                        thread: thread_fields(thread),
+                        root,
+                        replies,
+                    },
+                );
                 self.error = None;
+            }
+            Ok(BoardReadResult::Repos(repos)) if self.screen == Screen::Repos => self.repos = repos,
+            Ok(BoardReadResult::RepoThreads(page))
+                if self.screen == Screen::Threads
+                    && matches!(request, BoardRead::RepoThreads(_)) =>
+            {
+                self.accept_threads(request, page)
+            }
+            Ok(BoardReadResult::RepoThread(page))
+                if self.screen == Screen::Thread && matches!(request, BoardRead::RepoThread(_)) =>
+            {
+                self.accept_thread(request, *page)
             }
             Ok(_) => self.error = Some("Board response did not match the requested view".into()),
         }
     }
 
-    fn accept_threads(&mut self, request: BoardRead, page: BoardPage<BoardThreadSummary>) {
+    fn accept_threads(&mut self, request: BoardRead, page: BoardPage<RepoThreadSummary>) {
         let append = match request {
             BoardRead::Threads(params) => params.after.is_some(),
-            BoardRead::Thread(_) => false,
+            BoardRead::RepoThreads(params) => params.after.is_some(),
+            _ => false,
         };
         if append {
             self.list.extend(page.items);
@@ -321,10 +405,11 @@ impl BoardState {
         }
     }
 
-    fn accept_thread(&mut self, request: BoardRead, page: BoardThreadPage) {
+    fn accept_thread(&mut self, request: BoardRead, page: BoardThreadPage<RepoThreadSummary>) {
         let append = match request {
             BoardRead::Thread(params) => params.after.is_some(),
-            BoardRead::Threads(_) => false,
+            BoardRead::RepoThread(params) => params.after.is_some(),
+            _ => false,
         };
         let Some(detail) = self.detail.as_mut() else {
             return;
@@ -344,7 +429,16 @@ impl BoardState {
     }
 
     pub(super) fn title(&self) -> String {
-        format!("Board · {}", safe_inline(&self.parent_name))
+        if self.screen == Screen::Repos {
+            "Repository Boards".into()
+        } else {
+            let kind = if self.repo.is_some() {
+                "Repository Board"
+            } else {
+                "Agent Board"
+            };
+            format!("{kind} · {}", safe_inline(&self.parent_name))
+        }
     }
 
     pub(super) fn parent(&self) -> Option<&AgentId> {
@@ -391,10 +485,31 @@ impl BoardState {
     }
 }
 
+fn thread_fields(summary: BoardThreadSummary) -> RepoThreadSummary {
+    let BoardThreadSummary {
+        thread_id,
+        topic,
+        title,
+        created_at,
+        updated_at,
+        reply_count,
+        ..
+    } = summary;
+    RepoThreadSummary {
+        thread_id,
+        topic,
+        title,
+        created_at,
+        updated_at,
+        reply_count,
+    }
+}
+
 fn thread_id_from_request(request: &BoardRead) -> Option<demi_protocol::board::ThreadId> {
     match request {
         BoardRead::Thread(params) => Some(params.thread_id.clone()),
-        BoardRead::Threads(_) => None,
+        BoardRead::RepoThread(params) => Some(params.thread_id.clone()),
+        _ => None,
     }
 }
 
@@ -417,7 +532,24 @@ impl App {
         let available = inner.height.saturating_sub(1) as usize;
         let mut selected_line = 0;
 
-        if self.board.is_detail() {
+        if self.board.screen == Screen::Repos {
+            if self.board.loading {
+                lines.push(Line::from("Loading repositories…").style(super::theme::MUTED));
+            } else if let Some(error) = &self.board.error {
+                lines.push(Line::from(self.board.error_label(error)).style(super::theme::ERROR));
+            } else if self.board.repos.is_empty() {
+                lines.push(Line::from("No repository boards yet."));
+            } else {
+                for (index, repo) in self.board.repos.iter().enumerate() {
+                    let mut line = Line::from(safe_inline(&repo.repo_root));
+                    if index == self.board.list_selected {
+                        selected_line = lines.len();
+                        line = line.style(super::theme::HIGHLIGHT);
+                    }
+                    lines.push(line);
+                }
+            }
+        } else if self.board.is_detail() {
             if let Some(detail) = self.board.detail.as_ref() {
                 if let (Some(summary), Some(root)) = (&detail.summary, &detail.root) {
                     lines.push(Line::from(vec![
@@ -547,7 +679,9 @@ impl App {
             }
         }
 
-        let hints = if self.board.is_detail() {
+        let hints = if self.board.screen == Screen::Repos {
+            "↑/↓ select · Enter repository · Ctrl+r refresh · Esc back"
+        } else if self.board.is_detail() {
             "↑/↓ select · Enter More… · Ctrl+r refresh · Esc threads"
         } else {
             "↑/↓ select · Enter detail/More… · Ctrl+r refresh · Esc back"
@@ -663,7 +797,7 @@ fn body_lines(body: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-fn safe_inline(text: &str) -> String {
+pub(super) fn safe_inline(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
         if ch.is_control() || is_bidi_control(ch) {

@@ -40,7 +40,11 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
         Cmd::Director {
             action: DirectorAction::Create { name, task },
         } => {
-            let result = c.director_create(DirectorCreateParams { name, task })?;
+            let result = c.director_create(DirectorCreateParams {
+                name,
+                task,
+                repo_keys: Vec::new(),
+            })?;
             outln!("{}  {} (independent director)", result.name, result.id);
             Ok(())
         }

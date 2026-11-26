@@ -98,8 +98,29 @@ impl demi_tui::Host for TuiHost {
         })
     }
 
-    fn director_create(&mut self, name: String) -> Result<SpawnResult> {
-        self.rpc(|c| c.director_create(DirectorCreateParams { name, task: None }))
+    fn director_create(&mut self, name: String, repo_keys: Vec<String>) -> Result<SpawnResult> {
+        self.rpc(|c| {
+            c.director_create(DirectorCreateParams {
+                name,
+                task: None,
+                repo_keys,
+            })
+        })
+    }
+
+    fn director_repos(&mut self) -> Result<Vec<demi_protocol::daemon::DirectorRepo>> {
+        self.rpc(|client| {
+            if !client.has_capability("director.repo-choices.v1") {
+                return Err(CallError::message(
+                    "Director repository choices unavailable",
+                ));
+            }
+            client.request(
+                demi_protocol::daemon::method::DIRECTOR_REPOS,
+                &demi_protocol::daemon::Empty::default(),
+                "decode director repository choices",
+            )
+        })
     }
 
     fn review_list(&mut self) -> Result<Vec<ReviewSummary>> {
@@ -114,10 +135,16 @@ impl demi_tui::Host for TuiHost {
 
     fn board_read(&mut self, request: demi_tui::BoardRead) -> Result<demi_tui::BoardReadResult> {
         self.rpc(|client| {
-            if !client.has_capability("boards.v1") {
-                return Err(CallError::message(
-                    "Boards unavailable (daemon does not advertise boards.v1)",
-                ));
+            use demi_protocol::daemon::{Empty, method};
+            use demi_tui::{BoardRead, BoardReadResult};
+            let capability = match &request {
+                BoardRead::Threads(_) | BoardRead::Thread(_) => "boards.v1",
+                _ => "boards.repo.v1",
+            };
+            if !client.has_capability(capability) {
+                return Err(CallError::message(format!(
+                    "Boards unavailable (daemon does not advertise {capability})"
+                )));
             }
             match request {
                 demi_tui::BoardRead::Threads(params) => client
@@ -125,7 +152,28 @@ impl demi_tui::Host for TuiHost {
                     .map(demi_tui::BoardReadResult::Threads),
                 demi_tui::BoardRead::Thread(params) => client
                     .boards_thread(params)
-                    .map(|page| demi_tui::BoardReadResult::Thread(Box::new(page))),
+                    .map(|page| BoardReadResult::Thread(Box::new(page))),
+                BoardRead::Repos => client
+                    .request(
+                        method::BOARDS_REPOS,
+                        &Empty::default(),
+                        "decode repository boards",
+                    )
+                    .map(BoardReadResult::Repos),
+                BoardRead::RepoThreads(params) => client
+                    .request(
+                        method::BOARDS_REPO_THREADS,
+                        &params,
+                        "decode repository threads",
+                    )
+                    .map(BoardReadResult::RepoThreads),
+                BoardRead::RepoThread(params) => client
+                    .request(
+                        method::BOARDS_REPO_THREAD,
+                        &params,
+                        "decode repository thread",
+                    )
+                    .map(|page| BoardReadResult::RepoThread(Box::new(page))),
             }
         })
     }

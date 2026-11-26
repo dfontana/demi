@@ -983,7 +983,7 @@ mod tests {
         let a = agent("a", "Alpha", None, Role::Director);
         let b = agent("b", "Bravo", None, Role::Director);
         let c = agent("c", "Charlie", None, Role::Director);
-        reg.insert_scheduled_agent_with_workspace(&b, None, None, None, true, None)
+        reg.insert_scheduled_agent_with_workspace(&b, None, None, None, true, (None, &[]))
             .unwrap();
         for director in [&a, &b, &c] {
             if director.id != b.id {
@@ -997,7 +997,7 @@ mod tests {
                 None,
                 None,
                 false,
-                Some(&store),
+                (Some(&store), &[]),
             )
             .unwrap();
             assert!(

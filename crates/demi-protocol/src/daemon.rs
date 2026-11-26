@@ -284,6 +284,18 @@ pub struct DirectorCreateParams {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    /// Owner-only selection keys returned by `director.repos`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repo_keys: Vec<String>,
+}
+
+/// A selectable, verified local repository association (not a placement).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorRepo {
+    pub key: String,
+    pub repo_root: String,
+    pub workspace_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
