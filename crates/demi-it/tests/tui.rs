@@ -2125,11 +2125,10 @@ fn tui_separates_board_scopes_and_assigns_multiple_repositories_at_creation() {
     );
 
     terminal.send(&[pty::ESC, b" nTester\t"].concat());
-    terminal.wait_for("optional unchecked repository choices", WAIT, |t| {
-        t.shown("Repository associations: none")
-            && t.shown("[ ]")
-            && t.shown("/Alpha")
-            && t.shown("/Beta")
+    terminal.wait_for("both optional repository choices unchecked", WAIT, |t| {
+        // In a narrow modal a long scoped temp prefix can clip the path names.
+        // The repo board view above checks both labels; below we verify both grants.
+        t.shown("Repository associations: none") && t.screen().matches("[ ]").count() == 2
     });
     terminal.send(b" j ");
     wait_shown(&mut terminal, "2 selected");

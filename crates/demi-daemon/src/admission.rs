@@ -262,23 +262,33 @@ impl Daemon {
         } else {
             Lifecycle::Parked { auto: None }
         };
-        // Messages senders were told are queued stay held for the next
-        // send or resume. The launch prompt is not held when the resume
-        // re-derives it: Demi's own message, or a never-launched agent's task.
         if let Some(intent) = self.queued_intent(id)? {
-            let launched = self.reg.latest_launch(id)?.is_some();
-            let rederived = |p: &Prompt| {
-                p.origin == Origin::Demi
-                    || (!launched && rec.spec.task.as_deref() == Some(p.text.as_str()))
-            };
-            let mut held = self.reg.held_prompts(id)?;
-            held.extend(intent.prompt.filter(|p| !rederived(p)));
-            held.extend(intent.followups);
-            self.reg.set_held_prompts(id, &held)?;
+            self.hold_unstarted(&rec, intent, false)?;
         }
         self.reg.clear_admission(id, &lifecycle)?;
         self.publish_row(id);
         Ok(true)
+    }
+
+    /// Called under the admission gate, before any prompt was sent. Keep
+    /// accepted input for explicit retry. Unlike a cancelled queue entry, a
+    /// refused continuation must keep its original interruption notice: the
+    /// new Failed lifecycle no longer identifies that interruption.
+    pub(crate) fn hold_unstarted(
+        &self,
+        rec: &AgentRecord,
+        intent: LaunchIntent,
+        keep_continuation: bool,
+    ) -> Result<()> {
+        let launched = self.reg.latest_launch(&rec.id)?.is_some();
+        let rederived = |p: &Prompt| {
+            (!keep_continuation && p.origin == Origin::Demi)
+                || (!launched && rec.spec.task.as_deref() == Some(p.text.as_str()))
+        };
+        let mut held = self.reg.held_prompts(&rec.id)?;
+        held.extend(intent.prompt.filter(|p| !rederived(p)));
+        held.extend(intent.followups);
+        self.reg.set_held_prompts(&rec.id, &held)
     }
 
     /// Attach from a dormant row cannot jump the queue. A running agent

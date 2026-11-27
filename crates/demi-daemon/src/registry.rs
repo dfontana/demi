@@ -4,11 +4,10 @@
 //! migrated and never deleted.
 
 mod boards;
-mod storage;
 pub(crate) use boards::BoardError;
 pub(crate) use storage::{CacheDeleteIntent, CacheScopeRecord, CacheScopeState};
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -277,6 +276,8 @@ macro_rules! sql_state {
     };
 }
 
+mod storage;
+
 sql_state!(RequestState, "requests.state", {
     Open => "open",
     Answering => "answering",
@@ -369,15 +370,7 @@ pub struct Registry {
     live: Mutex<HashMap<AgentId, Live>>,
     /// Workspace staleness (M3-02) as Demi last observed it: in memory only.
     /// After a restart the check before each turn finds it again.
-    stale: Mutex<HashMap<WorkspaceId, StaleState>>,
-}
-
-/// What Demi knows about a workspace's staleness.
-#[derive(Debug, Clone, Default)]
-struct StaleState {
-    stale: bool,
-    /// The last update-stale's notice for the owner, until the next check.
-    notice: Option<String>,
+    stale: Mutex<HashSet<WorkspaceId>>,
 }
 
 /// Characters of each queued message a row carries (its first line).
@@ -1285,16 +1278,12 @@ impl Registry {
 
     /// Record whether the workspace is stale; returns whether it changed.
     pub fn set_workspace_stale(&self, id: &WorkspaceId, stale: bool) -> bool {
-        let mut map = self.stale.lock().unwrap();
-        let entry = map.entry(id.clone()).or_default();
-        std::mem::replace(&mut entry.stale, stale) != stale
-    }
-
-    /// Set or clear the owner-facing notice of the last update-stale.
-    pub fn set_workspace_notice(&self, id: &WorkspaceId, notice: Option<String>) -> bool {
-        let mut map = self.stale.lock().unwrap();
-        let entry = map.entry(id.clone()).or_default();
-        std::mem::replace(&mut entry.notice, notice.clone()) != notice
+        let mut set = self.stale.lock().unwrap();
+        if stale {
+            set.insert(id.clone())
+        } else {
+            set.remove(id)
+        }
     }
 
     /// Whether the owner's (human) steering message waits in the agent's
@@ -1752,8 +1741,7 @@ impl Registry {
         let stale = a
             .workspace_id
             .as_ref()
-            .and_then(|id| self.stale.lock().unwrap().get(id).cloned())
-            .unwrap_or_default();
+            .is_some_and(|id| self.stale.lock().unwrap().contains(id));
         Ok(AgentRow {
             id: a.id.clone(),
             name: a.name.clone(),
@@ -1786,8 +1774,7 @@ impl Registry {
             },
             diffstat,
             jj_workspace: ws.filter(|w| w.state.is_active()).map(|w| w.jj_name),
-            workspace_stale: stale.stale,
-            workspace_notice: stale.notice,
+            workspace_stale: stale,
             extension_status: live.status,
             widgets: live.widgets.into_values().collect(),
             queued: live.queued,
@@ -2113,7 +2100,6 @@ mod tests {
         .unwrap();
         assert!(reg.workspace_diffstat(&ws.id).unwrap().is_some());
         reg.set_workspace_stale(&ws.id, true);
-        reg.set_workspace_notice(&ws.id, Some("kept edits".into()));
         reg.forget_workspace(&ws.id).unwrap();
         ws.state = WorkspaceState::Forgotten;
         assert_eq!(reg.workspace(&ws.id).unwrap(), Some(ws.clone()));
@@ -2122,7 +2108,6 @@ mod tests {
         let row = reg.row(&agent).unwrap();
         assert!(row.jj_workspace.is_none());
         assert!(!row.workspace_stale);
-        assert!(row.workspace_notice.is_none());
         drop(reg);
         let reg = Registry::open(&path).unwrap();
         assert_eq!(reg.workspace(&ws.id).unwrap(), Some(ws));

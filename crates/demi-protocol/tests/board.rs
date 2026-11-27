@@ -178,15 +178,11 @@ fn nullable_page_key_and_thread_root_shape_are_exact() {
     };
     assert_eq!(serde_json::to_value(page).unwrap()["next"], Value::Null);
 
-    let thread = BoardThreadSummary {
-        parent_id: AgentId::from("01JPARENT"),
-        thread_id: ThreadId::from("01JTHREAD"),
-        topic: BoardTopic::Question,
-        title: "Question".into(),
-        created_at: Timestamp(10),
-        updated_at: Timestamp(12),
-        reply_count: 1,
-    };
+    let wire = json!({
+        "parentId": "01JPARENT", "threadId": "01JTHREAD", "topic": "question", "title": "Question",
+        "createdAt": 10, "updatedAt": 12, "replyCount": 1
+    });
+    let thread = round_trip::<BoardThreadSummary>(wire.clone());
     let root = BoardPost {
         post_id: PostId::from("01JROOT"),
         author: agent(),
@@ -203,8 +199,11 @@ fn nullable_page_key_and_thread_root_shape_are_exact() {
         },
     };
     let detail_wire = serde_json::to_value(detail).unwrap();
-    assert_eq!(detail_wire["thread"]["parentId"], "01JPARENT");
-    assert!(detail_wire["thread"].get("attention").is_none());
+    assert_eq!(detail_wire["thread"], wire);
+    let mut fields = wire;
+    fields.as_object_mut().unwrap().remove("parentId");
+    assert!(serde_json::from_value::<BoardThreadSummary>(fields.clone()).is_err());
+    round_trip::<RepoThreadSummary>(fields);
     assert_eq!(detail_wire["root"]["postId"], "01JROOT");
     assert!(
         detail_wire["replies"]["items"]

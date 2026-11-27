@@ -19,7 +19,7 @@ use std::{
     ffi::OsString,
     fs,
     io::ErrorKind,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -368,22 +368,8 @@ fn path_is_within(candidate: &Path, root: &Path) -> bool {
 }
 
 fn lexical_absolute(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::RootDir => normalized.push("/"),
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            Component::Normal(name) => normalized.push(name),
-        }
-    }
-    Some(normalized)
+    path.is_absolute()
+        .then(|| crate::util::lexical_normalize(path))
 }
 
 fn canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {

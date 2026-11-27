@@ -52,16 +52,8 @@ fn shared_reader_contract_is_not_serialization_exact() {
         .into_generator()
         .into_root_schema_for::<ForgetWorkspaceResult>();
     let writer_required = writer.as_value()["required"].as_array().unwrap();
-    for key in ["keptEdits", "cacheWarning"] {
-        assert!(
-            !required.contains(&json!(key)),
-            "the reader accepts omission"
-        );
-        assert!(
-            writer_required.contains(&json!(key)),
-            "the writer always emits null or a value"
-        );
-    }
+    assert!(!required.contains(&json!("cacheWarning")));
+    assert!(writer_required.contains(&json!("cacheWarning")));
 }
 
 #[test]

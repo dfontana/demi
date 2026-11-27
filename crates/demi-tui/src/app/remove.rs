@@ -7,7 +7,6 @@ use crossterm::event::{KeyCode as CrosstermKeyCode, KeyEvent, KeyModifiers};
 use demi_protocol::agent::{AgentRow, Lifecycle, Role};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace};
 use demi_protocol::ids::AgentId;
-use demi_protocol::workspace::KeptEdits;
 use demi_render::theme;
 use ratatui::layout::Rect;
 use ratatui::style::Stylize;
@@ -288,7 +287,6 @@ impl App {
                         .lines()
                         .map(str::to_owned),
                 );
-                lines.extend(kept_edits(r.kept_edits.as_ref()));
                 lines
             }
         };
@@ -467,14 +465,4 @@ impl App {
             modal,
         );
     }
-}
-
-fn kept_edits(kept: Option<&KeptEdits>) -> Option<String> {
-    kept.map(|kept| {
-        let commit = &kept.commit;
-        format!(
-            "Its workspace was stale; unsaved edits ({}) were kept in commit {commit}. Restore what you want from it (`jj restore --from {commit} <files>`, whole files) or `jj abandon {commit}`.",
-            kept.files.join(", ")
-        )
-    })
 }

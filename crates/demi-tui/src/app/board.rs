@@ -1,8 +1,7 @@
-use super::{App, BoardRead, BoardReadResult};
+use super::{App, BoardRead, BoardReadResult, scroll_into_view};
 use demi_protocol::board::{
-    BoardPage, BoardPost, BoardThreadPage, BoardThreadParams, BoardThreadSummary,
-    BoardThreadsParams, BoardTopic, RepoBoard, RepoBoardId, RepoThreadParams, RepoThreadSummary,
-    RepoThreadsParams,
+    BoardPage, BoardPost, BoardThreadPage, BoardThreadParams, BoardThreadsParams, BoardTopic,
+    RepoBoard, RepoBoardId, RepoThreadParams, RepoThreadSummary, RepoThreadsParams, ThreadId,
 };
 use demi_protocol::ids::AgentId;
 use ratatui::layout::Rect;
@@ -144,6 +143,16 @@ impl BoardState {
         self.start(request);
     }
 
+    fn open_detail(&mut self, thread_id: ThreadId) {
+        self.screen = Screen::Thread;
+        self.detail = Some(ThreadDetail {
+            follow_selected: true,
+            ..ThreadDetail::default()
+        });
+        let request = self.thread_request(thread_id, None);
+        self.start(request);
+    }
+
     pub(super) fn close(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.screen = Screen::Closed;
@@ -161,14 +170,7 @@ impl BoardState {
         self.error = None;
         match self.screen {
             Screen::Repos => self.open_repos(),
-            Screen::Threads => {
-                self.list.clear();
-                self.list_next = None;
-                self.list_selected = 0;
-                self.list_scroll = 0;
-                let request = self.threads_request(None);
-                self.start(request);
-            }
+            Screen::Threads => self.open_threads(),
             Screen::Thread => {
                 let thread_id = self
                     .detail
@@ -179,17 +181,7 @@ impl BoardState {
                 let Some(thread_id) = thread_id else {
                     return;
                 };
-                if let Some(detail) = self.detail.as_mut() {
-                    detail.summary = None;
-                    detail.root = None;
-                    detail.replies.clear();
-                    detail.next = None;
-                    detail.selected = 0;
-                    detail.scroll = 0;
-                    detail.follow_selected = true;
-                }
-                let request = self.thread_request(thread_id, None);
-                self.start(request);
+                self.open_detail(thread_id);
             }
             Screen::Closed => {}
         }
@@ -198,13 +190,9 @@ impl BoardState {
     pub(super) fn back(&mut self) -> bool {
         match self.screen {
             Screen::Thread => {
-                self.generation = self.generation.wrapping_add(1);
+                // Cancel the detail request, revealing the already-loaded list.
+                self.close();
                 self.screen = Screen::Threads;
-                self.request = None;
-                self.query_due = false;
-                self.loading = false;
-                self.error = None;
-                self.detail = None;
                 true
             }
             Screen::Threads if self.repo.is_some() => {
@@ -272,14 +260,7 @@ impl BoardState {
                 let Some(summary) = self.list.get(self.list_selected) else {
                     return;
                 };
-                let thread_id = summary.thread_id.clone();
-                self.screen = Screen::Thread;
-                self.detail = Some(ThreadDetail {
-                    follow_selected: true,
-                    ..ThreadDetail::default()
-                });
-                let request = self.thread_request(thread_id, None);
-                self.start(request);
+                self.open_detail(summary.thread_id.clone());
             }
             Screen::Thread => {
                 let Some(detail) = self.detail.as_ref() else {
@@ -344,7 +325,11 @@ impl BoardState {
                 self.accept_threads(
                     request,
                     BoardPage {
-                        items: page.items.into_iter().map(thread_fields).collect(),
+                        items: page
+                            .items
+                            .into_iter()
+                            .map(|thread| thread.summary)
+                            .collect(),
                         next: page.next,
                     },
                 );
@@ -361,7 +346,7 @@ impl BoardState {
                 self.accept_thread(
                     request,
                     BoardThreadPage {
-                        thread: thread_fields(thread),
+                        thread: thread.summary,
                         root,
                         replies,
                     },
@@ -485,26 +470,6 @@ impl BoardState {
     }
 }
 
-fn thread_fields(summary: BoardThreadSummary) -> RepoThreadSummary {
-    let BoardThreadSummary {
-        thread_id,
-        topic,
-        title,
-        created_at,
-        updated_at,
-        reply_count,
-        ..
-    } = summary;
-    RepoThreadSummary {
-        thread_id,
-        topic,
-        title,
-        created_at,
-        updated_at,
-        reply_count,
-    }
-}
-
 fn thread_id_from_request(request: &BoardRead) -> Option<demi_protocol::board::ThreadId> {
     match request {
         BoardRead::Thread(params) => Some(params.thread_id.clone()),
@@ -568,46 +533,25 @@ impl App {
                         ),
                     ]));
                     lines.push(Line::from(""));
-                    let root_header = post_header("Root", root);
-                    if detail.selected == 0 {
-                        selected_line = lines.len();
-                    }
-                    lines.push(Line::from(root_header).style(if detail.selected == 0 {
-                        super::theme::HIGHLIGHT
-                    } else {
-                        Style::default()
-                    }));
-                    lines.extend(body_lines(&root.body));
-                    lines.extend(mention_lines(root));
-                    lines.push(Line::from(""));
-                    let mut item_line = 1;
-                    for reply in &detail.replies {
-                        if detail.selected == item_line {
+                    for (i, post) in std::iter::once(root).chain(&detail.replies).enumerate() {
+                        let label = if i == 0 { "Root" } else { "Reply" };
+                        let style = if detail.selected == i {
                             selected_line = lines.len();
-                        }
-                        lines.push(Line::from(post_header("Reply", reply)).style(
-                            if detail.selected == item_line {
-                                super::theme::HIGHLIGHT
-                            } else {
-                                Style::default()
-                            },
-                        ));
-                        lines.extend(body_lines(&reply.body));
-                        lines.extend(mention_lines(reply));
+                            super::theme::HIGHLIGHT
+                        } else {
+                            Style::default()
+                        };
+                        lines.push(Line::from(post_header(label, post)).style(style));
+                        lines.extend(body_lines(&post.body));
+                        lines.extend(mention_lines(post));
                         lines.push(Line::from(""));
-                        item_line += 1;
                     }
                     if detail.next.is_some() {
-                        if detail.selected == item_line {
-                            selected_line = lines.len();
-                        }
-                        lines.push(Line::from("More…  (Enter)").style(
-                            if detail.selected == item_line {
-                                super::theme::HIGHLIGHT
-                            } else {
-                                super::theme::MUTED
-                            },
-                        ));
+                        push_more(
+                            &mut lines,
+                            &mut selected_line,
+                            detail.selected == 1 + detail.replies.len(),
+                        );
                     }
                 } else if self.board.loading {
                     lines.push(Line::from("Loading thread…"));
@@ -654,17 +598,11 @@ impl App {
                 });
             }
             if self.board.list_next.is_some() {
-                if self.board.list_selected == self.board.list.len() {
-                    selected_line = lines.len();
-                }
-                let line = Line::from("More…  (Enter)").style(
-                    if self.board.list_selected == self.board.list.len() {
-                        super::theme::HIGHLIGHT
-                    } else {
-                        super::theme::MUTED
-                    },
+                push_more(
+                    &mut lines,
+                    &mut selected_line,
+                    self.board.list_selected == self.board.list.len(),
                 );
-                lines.push(line);
             }
             if self.board.list.is_empty() && !self.board.loading && self.board.error.is_none() {
                 lines.push(Line::from("No threads yet."));
@@ -694,17 +632,15 @@ impl App {
             .detail
             .as_ref()
             .is_some_and(|detail| detail.follow_selected);
-        let current_scroll = if self.board.is_detail() {
+        let mut scroll = if self.board.is_detail() {
             self.board.detail.as_ref().map_or(0, |d| d.scroll)
         } else {
             self.board.list_scroll
         };
-        let scroll = if !self.board.is_detail() || follow_selected {
-            visible_scroll(current_scroll, selected_line, available)
-        } else {
-            current_scroll
+        if available > 0 && (!self.board.is_detail() || follow_selected) {
+            scroll_into_view(&mut scroll, selected_line, available);
         }
-        .min(lines.len().saturating_sub(inner.height as usize));
+        scroll = scroll.min(lines.len().saturating_sub(inner.height as usize));
         if self.board.is_detail() {
             self.board.scroll_detail_to(scroll);
         } else {
@@ -739,16 +675,14 @@ fn wrap_board_lines(
     (wrapped, selected_row)
 }
 
-fn visible_scroll(current: usize, selected_line: usize, height: usize) -> usize {
-    if height == 0 {
-        current
-    } else if selected_line < current {
-        selected_line
-    } else if selected_line >= current.saturating_add(height) {
-        selected_line.saturating_add(1).saturating_sub(height)
+fn push_more(lines: &mut Vec<Line<'static>>, selected_line: &mut usize, selected: bool) {
+    let style = if selected {
+        *selected_line = lines.len();
+        super::theme::HIGHLIGHT
     } else {
-        current
-    }
+        super::theme::MUTED
+    };
+    lines.push(Line::from("More…  (Enter)").style(style));
 }
 
 fn topic_label(topic: BoardTopic) -> &'static str {
@@ -839,12 +773,14 @@ mod tests {
     fn sample_thread(parent: &AgentId, thread: &str) -> BoardThreadSummary {
         BoardThreadSummary {
             parent_id: parent.clone(),
-            thread_id: ThreadId::from(thread),
-            topic: BoardTopic::Contract,
-            title: "Safe title".into(),
-            created_at: Timestamp(1),
-            updated_at: Timestamp(2),
-            reply_count: 1,
+            summary: RepoThreadSummary {
+                thread_id: ThreadId::from(thread),
+                topic: BoardTopic::Contract,
+                title: "Safe title".into(),
+                created_at: Timestamp(1),
+                updated_at: Timestamp(2),
+                reply_count: 1,
+            },
         }
     }
 
@@ -922,7 +858,11 @@ mod tests {
         board.open_selected();
         let (_, request) = board.take_due().unwrap();
         assert!(matches!(request, BoardRead::Thread(_)));
+        board.refresh(); // The initial detail reply hasn't arrived; keep its thread ID.
+        assert_eq!(board.take_due().unwrap().1, request);
         board.back();
+        assert!(board.take_due().is_none());
+        assert_eq!(board.list.len(), 2);
         board.refresh();
         let (_, request) = board.take_due().unwrap();
         assert!(matches!(request, BoardRead::Threads(ref params) if params.after.is_none()));
@@ -938,9 +878,10 @@ mod tests {
         assert!(rows.iter().all(|line| line.width() <= 12));
         assert_eq!(selected, 1);
         assert!(rows.len() > 2);
-        assert_eq!(visible_scroll(0, 1, 2), 0);
-        assert_eq!(visible_scroll(0, 4, 2), 3);
-        assert_eq!(visible_scroll(4, 1, 2), 1);
+        for (mut scroll, selected, expected) in [(0, 1, 0), (0, 4, 3), (4, 1, 1)] {
+            scroll_into_view(&mut scroll, selected, 2);
+            assert_eq!(scroll, expected);
+        }
     }
 
     #[test]

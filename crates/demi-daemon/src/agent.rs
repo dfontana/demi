@@ -435,9 +435,6 @@ struct Actor {
     idle_since: Option<Instant>,
     removed: bool,
     want_diffstat: bool,
-    /// Demi's note for the agent after a stale update kept unsaved edits in
-    /// a separate commit; prepended to the next plain prompt.
-    stale_note: Option<String>,
     /// Refreshed from Pi while a launch is live; used to refuse extension
     /// commands which require Pi's own interactive screen.
     commands: Option<Vec<AgentCommand>>,
@@ -490,7 +487,6 @@ impl Actor {
             idle_since: None,
             removed: false,
             want_diffstat: false,
-            stale_note: None,
             commands: None,
             owner_prompt: None,
         }
@@ -524,7 +520,10 @@ impl Actor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>, boot: Boot) {
         let mut shutdown = self.d.shutdown_signal();
         let booted = match boot {
-            Boot::Launch(intent) => self.execute_launch(intent).await,
+            Boot::Launch(intent) => {
+                self.execute_launch(intent, launch::LaunchPrompts::All)
+                    .await
+            }
             Boot::Dormant => self.load_dormant(),
         };
         if let Err(error) = booted {
@@ -638,17 +637,6 @@ impl Actor {
         }
     }
 
-    /// Run a blocking jj call off the actor's task.
-    fn jj<T, F>(&self, f: F) -> impl Future<Output = Result<T>> + use<T, F>
-    where
-        T: Send + 'static,
-        F: FnOnce(&crate::workspace::Jj) -> T + Send + 'static,
-    {
-        let jj = self.d.cfg.jj.clone();
-        let task = tokio::task::spawn_blocking(move || f(&jj));
-        async { task.await.map_err(crate::util::ctx("jj")) }
-    }
-
     fn record(&self) -> Result<AgentRecord> {
         self.d
             .reg
@@ -696,7 +684,10 @@ impl Actor {
 
     async fn command(&mut self, c: Cmd) {
         if let Cmd::Admitted(intent) = c {
-            if let Err(e) = self.execute_launch(intent).await {
+            if let Err(e) = self
+                .execute_launch(intent, launch::LaunchPrompts::All)
+                .await
+            {
                 self.fail(e);
             }
             return;

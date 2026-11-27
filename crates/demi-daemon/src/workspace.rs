@@ -16,7 +16,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use demi_protocol::agent::Diffstat;
-use demi_protocol::workspace::KeptEdits;
 
 /// Local board identity: a verified canonical owning checkout plus the
 /// filesystem identity of its `.jj/repo` directory (never a remote URL).
@@ -47,6 +46,7 @@ impl BoardStore {
 pub enum Error {
     /// The directory is not inside a jj repository.
     NotJj(PathBuf),
+    Stale(PathBuf),
     /// The base revset doesn't resolve to exactly one commit.
     BadBase(String),
     Jj {
@@ -84,6 +84,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::NotJj(p) => write!(f, "{} is not in a jj repository", p.display()),
+            Error::Stale(path) => write!(
+                f,
+                "workspace {} is stale; run `jj workspace update-stale` there, inspect any divergent commit containing unsaved edits, then retry",
+                path.display()
+            ),
             Error::BadBase(m) => write!(f, "bad base revision: {m}"),
             Error::Jj { args, stderr } => write!(f, "jj {args} failed: {}", stderr.trim()),
             Error::Io(e) => write!(f, "{e}"),
@@ -130,53 +135,10 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// What jj 0.46 prints when another workspace rewrote this workspace's
-/// working-copy commit.
-const STALE_MARKER: &str = "working copy is stale";
-
 impl Error {
-    /// The command failed because the workspace's working copy is stale.
     pub fn is_stale(&self) -> bool {
-        matches!(self, Error::Jj { stderr, .. } if stderr.contains(STALE_MARKER))
+        matches!(self, Self::Stale(_))
     }
-
-    /// The operation a stale working copy was last updated at: jj 0.46 says
-    /// "(not updated since operation <id>)".
-    pub fn stale_op(&self) -> Option<String> {
-        let Error::Jj { stderr, .. } = self else {
-            return None;
-        };
-        let rest = stderr.split("not updated since operation ").nth(1)?;
-        let op: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
-        (!op.is_empty()).then_some(op)
-    }
-}
-
-/// The command, run in the workspace, that brings back exactly the unsaved
-/// files of `kept`: `jj restore --from <commit> --into @ <paths>`.
-pub fn restore_command(kept: &KeptEdits) -> String {
-    let paths: Vec<String> = kept.files.iter().map(|p| fileset_arg(p)).collect();
-    format!(
-        "jj restore --from {} --into @ {}",
-        kept.commit,
-        paths.join(" ")
-    )
-}
-
-/// A repo-relative path as a shell-safe jj fileset argument.
-fn fileset_arg(path: &str) -> String {
-    let plain = !path.starts_with('-')
-        && path
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c));
-    if plain {
-        return path.to_owned();
-    }
-    let fileset = format!(
-        "root-file:\"{}\"",
-        path.replace('\\', "\\\\").replace('"', "\\\"")
-    );
-    format!("'{}'", fileset.replace('\'', r"'\''"))
 }
 
 impl From<std::io::Error> for Error {
@@ -230,7 +192,6 @@ impl Jj {
     {
         let args: Vec<_> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
         let mut command = self.command();
-        // Paths jj prints (`diff --name-only`) are relative to the cwd.
         if repo.is_dir() {
             command.current_dir(repo);
         }
@@ -242,13 +203,17 @@ impl Jj {
             .args(&args)
             .output()?;
         if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.contains("working copy is stale") {
+                return Err(Error::Stale(repo.to_owned()));
+            }
             return Err(Error::Jj {
                 args: args
                     .iter()
                     .map(|a| a.to_string_lossy())
                     .collect::<Vec<_>>()
                     .join(" "),
-                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                stderr: stderr.into_owned(),
             });
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -483,108 +448,6 @@ impl Jj {
             .collect())
     }
 
-    /// `None` when the working copy is fresh (it is snapshotted); when stale,
-    /// the operation it was last updated at, from jj's error (empty if jj
-    /// didn't name one).
-    pub fn stale_since(&self, path: &Path) -> Result<Option<String>> {
-        match self.snapshot(path) {
-            Ok(()) => Ok(None),
-            Err(e) if e.is_stale() => Ok(Some(e.stale_op().unwrap_or_default())),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// `jj workspace update-stale` in the workspace jj knows as `name`.
-    ///
-    /// When the stale working copy had edits that were never snapshotted,
-    /// jj 0.46 snapshots them on top of the workspace's old working-copy
-    /// commit as a new visible commit beside the fresh `@` ("Concurrent
-    /// modification detected"). It keeps the old commit's change id, so
-    /// after a rebase it is divergent with the new `@`, and after a
-    /// squash-out it still carries the files the owner already took.
-    ///
-    /// Callers hold the repository lock so the before/after head queries
-    /// see only this update. The kept commit is a new visible head (not a
-    /// working copy) whose change id is the old working-copy commit's, read
-    /// at the stale operation; its unsaved files are its diff from that old
-    /// commit. Returns `None` when nothing unsaved was kept.
-    pub fn update_stale(
-        &self,
-        path: &Path,
-        name: &str,
-        stale_op: &str,
-    ) -> Result<Option<KeptEdits>> {
-        let wc = format!("{name}@");
-        let old = if stale_op.is_empty() {
-            None
-        } else {
-            self.query(
-                path,
-                [
-                    "--at-op",
-                    stale_op,
-                    "log",
-                    "--no-graph",
-                    "-r",
-                    &wc,
-                    "-T",
-                    r#"change_id ++ " " ++ commit_id"#,
-                ],
-            )
-            .ok()
-            .and_then(|l| {
-                l.trim()
-                    .split_once(' ')
-                    .map(|(c, k)| (c.to_owned(), k.to_owned()))
-            })
-        };
-        let heads = |jj: &Self| {
-            jj.query(
-                path,
-                [
-                    "log",
-                    "--no-graph",
-                    "-r",
-                    "visible_heads() ~ working_copies()",
-                    "-T",
-                    r#"commit_id ++ " " ++ change_id ++ "\n""#,
-                ],
-            )
-        };
-        let before = heads(self)?;
-        let before: Vec<&str> = before.lines().filter_map(|l| l.split(' ').next()).collect();
-        self.run(path, &[], ["workspace", "update-stale"])?;
-        let after = heads(self)?;
-        let Some(commit) = after
-            .lines()
-            .filter_map(|l| l.split_once(' '))
-            .filter(|(commit, _)| !before.contains(commit))
-            .find(|(_, change)| old.as_ref().is_none_or(|(c, _)| c == change))
-            .map(|(commit, _)| commit.to_owned())
-        else {
-            return Ok(None);
-        };
-        let diff = match &old {
-            Some((_, old_commit)) => self.query(
-                path,
-                ["diff", "--name-only", "--from", old_commit, "--to", &commit],
-            )?,
-            None => self.query(path, ["diff", "--name-only", "-r", &commit])?,
-        };
-        let paths: Vec<String> = diff
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if paths.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(KeptEdits {
-            commit: commit.chars().take(12).collect(),
-            files: paths,
-        }))
-    }
-
     /// Verify that the recorded workspace name, concrete path, and owning
     /// jj store still identify the same workspace. Call before every launch;
     /// a missing or reused name is never replaced by a cwd-based fallback.
@@ -597,29 +460,10 @@ impl Jj {
                 path: plan.path.clone(),
             });
         }
-        let out = self.query(
-            &plan.repo,
-            [
-                "workspace",
-                "list",
-                "-T",
-                r#"name ++ "\t" ++ root.absolute() ++ "\n""#,
-            ],
-        )?;
-        let registered = out
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .find_map(|(name, root)| (name == plan.name).then(|| PathBuf::from(root)));
-        let Some(root) = registered else {
+        if !self.registered_at_plan(plan)? {
             return Err(Error::NotRegistered {
                 name: plan.name.clone(),
                 path: plan.path.clone(),
-            });
-        };
-        if canonical(&root) != canonical(&plan.path) {
-            return Err(Error::NameReused {
-                name: plan.name.clone(),
-                root,
             });
         }
         let actual_root = std::fs::canonicalize(self.repo_root(&plan.path)?)?;
@@ -695,8 +539,7 @@ impl Jj {
     ///
     /// An existing registered directory is snapshotted first, so unsaved
     /// agent edits survive as a visible commit; the forget refuses if that
-    /// fails. A stale Demi-owned workspace is updated instead, and edits jj
-    /// then kept in a separate commit are returned.
+    /// fails, including when the owner must reconcile a stale working copy.
     ///
     /// With `delete_dir`, the Demi-owned directory is deleted afterwards.
     pub fn forget(
@@ -705,9 +548,9 @@ impl Jj {
         plan: &Plan,
         owned: bool,
         delete_dir: bool,
-    ) -> Result<Option<KeptEdits>> {
+    ) -> Result<()> {
         if delete_dir {
-            check_owned(workspaces_root, plan, owned)?;
+            validate_owned_path(workspaces_root, plan, owned)?;
         }
         if !self.registered_at_plan(plan)? {
             if delete_dir && !path_is_absent(&plan.path) {
@@ -717,30 +560,13 @@ impl Jj {
                 // it manually. A missing path is safe for cache-only retry.
                 return Err(Error::NotOwned(plan.path.clone()));
             }
-            return Ok(None);
+            return Ok(());
         }
-        if plan.path.exists() {
-            self.verify_workspace(plan)?;
-        }
-        let kept = if plan.path.exists() {
-            match self.snapshot(&plan.path) {
-                Ok(()) => None,
-                // A stale Demi-owned workspace: updating it keeps unsaved
-                // edits as a visible commit, which is all the snapshot was for.
-                Err(e) if owned && e.is_stale() => {
-                    let op = e.stale_op().unwrap_or_default();
-                    self.update_stale(&plan.path, &plan.name, &op)?
-                }
-                Err(e) => return Err(e),
-            }
-        } else {
-            None
-        };
-        self.query(&plan.repo, ["workspace", "forget", plan.name.as_str()])?;
-        if delete_dir {
-            remove_dir(workspaces_root, plan, owned)?;
-        }
-        Ok(kept)
+        self.forget_registered(
+            plan,
+            !path_is_absent(&plan.path),
+            delete_dir.then_some(workspaces_root),
+        )
     }
 
     /// Unregister a workspace left behind by an interrupted create. It is
@@ -751,31 +577,34 @@ impl Jj {
         workspaces_root: &Path,
         plan: &Plan,
         delete_dir: bool,
-    ) -> Result<Option<KeptEdits>> {
+    ) -> Result<()> {
         check_workspace_path(workspaces_root, plan)?;
-        if !plan.path.exists() {
-            return Ok(None);
+        if path_is_absent(&plan.path) {
+            return Ok(());
         }
         if !self.registered_at_plan(plan)? {
             return Err(Error::NotOwned(plan.path.clone()));
         }
-        self.verify_workspace(plan)?;
-        let kept = match self.snapshot(&plan.path) {
-            Ok(()) => None,
-            Err(error) if error.is_stale() => {
-                let op = error.stale_op().unwrap_or_default();
-                self.update_stale(&plan.path, &plan.name, &op)?
-            }
-            Err(error) => return Err(error),
-        };
-        self.query(&plan.repo, ["workspace", "forget", plan.name.as_str()])?;
-        if delete_dir {
-            // Exact jj registration and store identity above is the evidence
-            // that this unowned, failed-create path is a Demi provisioning
-            // artifact. Keep the usual containment/symlink checks as well.
-            remove_dir(workspaces_root, plan, true)?;
+        // Exact registration and local workspace identity are required even
+        // though a failed provisioning attempt never set the owned bit.
+        self.forget_registered(plan, true, delete_dir.then_some(workspaces_root))
+    }
+
+    fn forget_registered(
+        &self,
+        plan: &Plan,
+        snapshot: bool,
+        delete_under: Option<&Path>,
+    ) -> Result<()> {
+        if snapshot {
+            self.verify_workspace(plan)?;
+            self.snapshot(&plan.path)?;
         }
-        Ok(kept)
+        self.query(&plan.repo, ["workspace", "forget", plan.name.as_str()])?;
+        if let Some(root) = delete_under {
+            remove_dir(root, plan, true)?;
+        }
+        Ok(())
     }
 
     /// Whether `plan.name` is a registered jj workspace, refusing when that
@@ -807,9 +636,6 @@ impl Jj {
     }
 }
 
-/// `path` with symlinks resolved in its longest existing ancestor, so a
-/// deleted directory still compares equal to jj's resolved record of it
-/// (jj stores roots resolved; macOS `/var` is a symlink to `/private/var`).
 pub(crate) fn path_is_absent(path: &Path) -> bool {
     matches!(
         std::fs::symlink_metadata(path),
@@ -821,6 +647,9 @@ pub(crate) fn path_is_absent(path: &Path) -> bool {
     )
 }
 
+/// `path` with symlinks resolved in its longest existing ancestor, so a
+/// deleted directory still compares equal to jj's resolved record of it
+/// (jj stores roots resolved; macOS `/var` is a symlink to `/private/var`).
 fn canonical(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut base = path;
@@ -879,13 +708,9 @@ pub(crate) fn validate_owned_path(workspaces_root: &Path, plan: &Plan, owned: bo
     Ok(())
 }
 
-fn check_owned(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
-    validate_owned_path(workspaces_root, plan, owned)
-}
-
 /// Deletes the directory only when Demi created it under `workspaces_root`.
 pub fn remove_dir(workspaces_root: &Path, plan: &Plan, owned: bool) -> Result<()> {
-    check_owned(workspaces_root, plan, owned)?;
+    validate_owned_path(workspaces_root, plan, owned)?;
     match std::fs::remove_dir_all(&plan.path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
@@ -1073,24 +898,6 @@ mod tests {
         let taken = vec!["default".to_owned(), "demi-scout".to_owned()];
         assert_eq!(jj_name("scout", "AB12K3F9A2", &taken), "demi-scout-k3f9a2");
         assert_eq!(jj_name("scout", "Ab1", &taken), "demi-scout-ab1");
-    }
-
-    #[test]
-    fn stale_errors_name_their_operation_and_restore_commands_quote_paths() {
-        let e = Error::Jj {
-            args: "diff".into(),
-            stderr: "Error: The working copy is stale (not updated since operation 8735ce837c8c).\nHint: …".into(),
-        };
-        assert!(e.is_stale());
-        assert_eq!(e.stale_op().as_deref(), Some("8735ce837c8c"));
-        let kept = KeptEdits {
-            commit: "3174e3ba91c4".into(),
-            files: vec!["src/a.rs".into(), "my file's \"x\".txt".into(), "-n".into()],
-        };
-        assert_eq!(
-            restore_command(&kept),
-            r#"jj restore --from 3174e3ba91c4 --into @ src/a.rs 'root-file:"my file'\''s \"x\".txt"' 'root-file:"-n"'"#
-        );
     }
 
     #[test]

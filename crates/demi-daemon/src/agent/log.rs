@@ -22,13 +22,16 @@ use super::{
     Actor, PARK_GRACE, PI_EXITED_BEFORE_REPLY, PipeEvent, Result, TURN_STATS_EVERY, WriteTag,
 };
 
+// Historical session text can still contain the retired recovery paragraph.
+const OLD_STALE_NOTE: &str = "[Demi] Your workspace was stale";
+
 #[cfg(test)]
 #[test]
 fn owner_prompt_excerpts_skip_demis_prepended_paragraphs() {
     let resume = crate::daemon::RESUME_MESSAGE
         .replace("{reason}", "its process ended")
         .replace("{time}", "now");
-    let note = format!("{} (details).", super::stale::STALE_NOTE_PREFIX);
+    let note = format!("{OLD_STALE_NOTE} (details).");
     assert_eq!(
         owners_words(&format!("{resume}\n\n{note}\n\nfix it\n\nplease")),
         "fix it\n\nplease"
@@ -64,7 +67,7 @@ fn owners_words(mut text: &str) -> &str {
         .split('{')
         .next()
         .unwrap_or_default();
-    while text.starts_with(resume) || text.starts_with(super::stale::STALE_NOTE_PREFIX) {
+    while text.starts_with(resume) || text.starts_with(OLD_STALE_NOTE) {
         match text.split_once("\n\n") {
             Some((_, rest)) => text = rest,
             None => break,

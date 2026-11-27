@@ -3,75 +3,22 @@
 use std::path::PathBuf;
 
 use demi_protocol::cache::CacheKind;
-use rusqlite::types::Type;
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Type, ValueRef};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::{Registry, TxError, now_epoch_ms};
 use crate::cache::fs::Identity;
 use crate::util::Result;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CacheScopeState {
-    Creating,
-    Ready,
-    PendingDelete,
-}
-
-impl CacheScopeState {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Creating => "creating",
-            Self::Ready => "ready",
-            Self::PendingDelete => "pending-delete",
-        }
-    }
-
-    fn parse(value: &str, scope_id: &str) -> rusqlite::Result<Self> {
-        match value {
-            "creating" => Ok(Self::Creating),
-            "ready" => Ok(Self::Ready),
-            "pending-delete" => Ok(Self::PendingDelete),
-            other => Err(rusqlite::Error::FromSqlConversionFailure(
-                0,
-                Type::Text,
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("cache scope {scope_id} has invalid state {other:?}"),
-                )),
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CacheDeleteIntent {
-    ExplicitPrune,
-    WorkspaceForget,
-}
-
-impl CacheDeleteIntent {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::ExplicitPrune => "explicit-prune",
-            Self::WorkspaceForget => "workspace-forget",
-        }
-    }
-
-    fn parse(value: &str, scope_id: &str) -> rusqlite::Result<Self> {
-        match value {
-            "explicit-prune" => Ok(Self::ExplicitPrune),
-            "workspace-forget" => Ok(Self::WorkspaceForget),
-            other => Err(rusqlite::Error::FromSqlConversionFailure(
-                0,
-                Type::Text,
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("cache scope {scope_id} has invalid pending intent {other:?}"),
-                )),
-            )),
-        }
-    }
-}
+sql_state!(CacheScopeState, "cache_scopes.state", {
+    Creating => "creating",
+    Ready => "ready",
+    PendingDelete => "pending-delete",
+});
+sql_state!(CacheDeleteIntent, "cache_scopes.pending_intent", {
+    ExplicitPrune => "explicit-prune",
+    WorkspaceForget => "workspace-forget",
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CacheScopeRecord {
@@ -99,16 +46,17 @@ const CACHE_SCOPE_COLUMNS: &str = "scope_id, kind, base_path, base_dev, base_ino
     root_path, root_dev, root_ino, path, leaf_name,
     source_root, source_dev, source_ino, leaf_dev, leaf_ino, generation, state, pending_intent";
 
+fn cache_scope_on(conn: &Connection, scope_id: &str) -> rusqlite::Result<CacheScopeRecord> {
+    conn.query_row(
+        &format!("SELECT {CACHE_SCOPE_COLUMNS} FROM cache_scopes WHERE scope_id = ?1"),
+        [scope_id],
+        cache_scope_from_row,
+    )
+}
+
 impl Registry {
     pub(crate) fn cache_scope(&self, scope_id: &str) -> Result<Option<CacheScopeRecord>> {
-        self.with(|conn| {
-            conn.query_row(
-                &format!("SELECT {CACHE_SCOPE_COLUMNS} FROM cache_scopes WHERE scope_id = ?1"),
-                [scope_id],
-                cache_scope_from_row,
-            )
-            .optional()
-        })
+        self.with(|conn| cache_scope_on(conn, scope_id).optional())
     }
 
     pub(crate) fn cache_scopes(&self) -> Result<Vec<CacheScopeRecord>> {
@@ -158,7 +106,7 @@ impl Registry {
                     scope.source_root.to_string_lossy(),
                     scope.source_identity.device.to_string(),
                     scope.source_identity.inode.to_string(),
-                    CacheScopeState::Creating.as_str(),
+                    CacheScopeState::Creating,
                     now_epoch_ms(),
                 ],
             )?;
@@ -173,69 +121,47 @@ impl Registry {
         leaf_identity: Identity,
         generation: &str,
     ) -> Result<()> {
-        self.with_tx(|tx| {
-            let changed = tx.execute(
-                "UPDATE cache_scopes SET leaf_dev = ?1, leaf_ino = ?2, generation = ?3,
+        self.cache_write_one(
+            "UPDATE cache_scopes SET leaf_dev = ?1, leaf_ino = ?2, generation = ?3,
                      state = ?4, pending_intent = NULL
                  WHERE scope_id = ?5 AND state = ?6 AND pending_intent IS NULL",
-                params![
-                    leaf_identity.device.to_string(),
-                    leaf_identity.inode.to_string(),
-                    generation,
-                    CacheScopeState::Ready.as_str(),
-                    scope_id,
-                    CacheScopeState::Creating.as_str(),
-                ],
-            )?;
-            if changed != 1 {
-                return Err(TxError::Refused(format!(
-                    "cache scope {scope_id} lost its creation intent"
-                )));
-            }
-            Ok(())
-        })
+            params![
+                leaf_identity.device.to_string(),
+                leaf_identity.inode.to_string(),
+                generation,
+                CacheScopeState::Ready,
+                scope_id,
+                CacheScopeState::Creating,
+            ],
+            scope_id,
+            "lost its creation intent",
+        )
     }
 
     /// A manually removed ready cache is recreated cold. This intent clears
     /// its old identity before the new leaf is created; a substituted entry
     /// is never adopted.
     pub(crate) fn begin_cache_scope_recreate(&self, scope_id: &str) -> Result<()> {
-        self.with_tx(|tx| {
-            let changed = tx.execute(
-                "UPDATE cache_scopes SET leaf_dev = NULL, leaf_ino = NULL, generation = NULL, state = ?1
+        self.cache_write_one(
+            "UPDATE cache_scopes SET leaf_dev = NULL, leaf_ino = NULL, generation = NULL, state = ?1
                  WHERE scope_id = ?2 AND state = ?3 AND pending_intent IS NULL",
-                params![
-                    CacheScopeState::Creating.as_str(),
-                    scope_id,
-                    CacheScopeState::Ready.as_str(),
-                ],
-            )?;
-            if changed != 1 {
-                return Err(TxError::Refused(format!(
-                    "cache scope {scope_id} cannot be recreated in its current state"
-                )));
-            }
-            Ok(())
-        })
+            params![CacheScopeState::Creating, scope_id, CacheScopeState::Ready],
+            scope_id,
+            "cannot be recreated in its current state",
+        )
     }
 
     /// Drop an incomplete creation intent only after the cache layer proves
     /// the namespace identity and that its leaf path is absent.
     pub(crate) fn abandon_cache_scope_creation(&self, scope_id: &str) -> Result<()> {
-        self.with_tx(|tx| {
-            let changed = tx.execute(
-                "DELETE FROM cache_scopes
+        self.cache_write_one(
+            "DELETE FROM cache_scopes
                  WHERE scope_id = ?1 AND state = ?2
                    AND leaf_dev IS NULL AND leaf_ino IS NULL AND pending_intent IS NULL",
-                params![scope_id, CacheScopeState::Creating.as_str()],
-            )?;
-            if changed != 1 {
-                return Err(TxError::Refused(format!(
-                    "cache scope {scope_id} is not an unproved, incomplete creation"
-                )));
-            }
-            Ok(())
-        })
+            params![scope_id, CacheScopeState::Creating],
+            scope_id,
+            "is not an unproved, incomplete creation",
+        )
     }
 
     /// Persist an exact delete intent before touching the filesystem. Retries
@@ -247,12 +173,7 @@ impl Registry {
         intent: CacheDeleteIntent,
     ) -> Result<CacheScopeRecord> {
         self.with_tx(|tx| {
-            let existing = tx
-                .query_row(
-                    &format!("SELECT {CACHE_SCOPE_COLUMNS} FROM cache_scopes WHERE scope_id = ?1"),
-                    [scope_id],
-                    cache_scope_from_row,
-                )
+            let existing = cache_scope_on(tx, scope_id)
                 .optional()?
                 .ok_or_else(|| TxError::Refused(format!("unknown cache scope {scope_id}")))?;
             match existing.state {
@@ -266,10 +187,10 @@ impl Registry {
                         "UPDATE cache_scopes SET state = ?1, pending_intent = ?2
                          WHERE scope_id = ?3 AND state = ?4 AND pending_intent IS NULL",
                         params![
-                            CacheScopeState::PendingDelete.as_str(),
-                            intent.as_str(),
+                            CacheScopeState::PendingDelete,
+                            intent,
                             scope_id,
-                            CacheScopeState::Ready.as_str(),
+                            CacheScopeState::Ready
                         ],
                     )?;
                 }
@@ -285,12 +206,7 @@ impl Registry {
                     )));
                 }
             }
-            tx.query_row(
-                &format!("SELECT {CACHE_SCOPE_COLUMNS} FROM cache_scopes WHERE scope_id = ?1"),
-                [scope_id],
-                cache_scope_from_row,
-            )
-            .map_err(TxError::from)
+            cache_scope_on(tx, scope_id).map_err(TxError::from)
         })
     }
 
@@ -299,19 +215,26 @@ impl Registry {
         scope_id: &str,
         intent: CacheDeleteIntent,
     ) -> Result<()> {
-        self.with_tx(|tx| {
-            let changed = tx.execute(
-                "DELETE FROM cache_scopes
+        self.cache_write_one(
+            "DELETE FROM cache_scopes
                  WHERE scope_id = ?1 AND state = ?2 AND pending_intent = ?3",
-                params![
-                    scope_id,
-                    CacheScopeState::PendingDelete.as_str(),
-                    intent.as_str(),
-                ],
-            )?;
-            if changed != 1 {
+            params![scope_id, CacheScopeState::PendingDelete, intent],
+            scope_id,
+            "lost its pending delete intent",
+        )
+    }
+
+    fn cache_write_one(
+        &self,
+        sql: &str,
+        args: impl rusqlite::Params,
+        scope_id: &str,
+        refusal: &str,
+    ) -> Result<()> {
+        self.with_tx(|tx| {
+            if tx.execute(sql, args)? != 1 {
                 return Err(TxError::Refused(format!(
-                    "cache scope {scope_id} lost its pending delete intent"
+                    "cache scope {scope_id} {refusal}"
                 )));
             }
             Ok(())
@@ -326,31 +249,40 @@ fn kind_str(kind: CacheKind) -> &'static str {
     }
 }
 
+fn invalid(ty: Type, reason: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        0,
+        ty,
+        Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, reason)),
+    )
+}
+
 fn parse_kind(value: &str, scope_id: &str) -> rusqlite::Result<CacheKind> {
     match value {
         "workspace" => Ok(CacheKind::Workspace),
         "checkout" => Ok(CacheKind::Checkout),
-        other => Err(rusqlite::Error::FromSqlConversionFailure(
-            0,
+        other => Err(invalid(
             Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("cache scope {scope_id} has invalid kind {other:?}"),
-            )),
+            format!("cache scope {scope_id} has invalid kind {other:?}"),
         )),
     }
+}
+
+fn parse_state<T: FromSql>(value: String, scope_id: &str, part: &str) -> rusqlite::Result<T> {
+    T::column_result(ValueRef::Text(value.as_bytes())).map_err(|_| {
+        invalid(
+            Type::Text,
+            format!("cache scope {scope_id} has invalid {part} {value:?}"),
+        )
+    })
 }
 
 fn parse_identity(device: String, inode: String, scope_id: &str) -> rusqlite::Result<Identity> {
     let parse = |value: String, part: &str| {
         value.parse::<u64>().map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(
-                0,
+            invalid(
                 Type::Text,
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("cache scope {scope_id} has invalid {part} identity: {e}"),
-                )),
+                format!("cache scope {scope_id} has invalid {part} identity: {e}"),
             )
         })
     };
@@ -373,29 +305,21 @@ fn cache_scope_from_row(row: &Row<'_>) -> rusqlite::Result<CacheScopeRecord> {
         (Some(device), Some(inode)) => Some(parse_identity(device, inode, &scope_id)?),
         (None, None) => None,
         _ => {
-            return Err(rusqlite::Error::FromSqlConversionFailure(
-                0,
+            return Err(invalid(
                 Type::Null,
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("cache scope {scope_id} has an incomplete leaf identity"),
-                )),
+                format!("cache scope {scope_id} has an incomplete leaf identity"),
             ));
         }
     };
-    let state = CacheScopeState::parse(&row.get::<_, String>("state")?, &scope_id)?;
+    let state = parse_state(row.get("state")?, &scope_id, "state")?;
     let pending_intent = row
         .get::<_, Option<String>>("pending_intent")?
-        .map(|value| CacheDeleteIntent::parse(&value, &scope_id))
+        .map(|value| parse_state(value, &scope_id, "pending intent"))
         .transpose()?;
     if (state == CacheScopeState::PendingDelete) != pending_intent.is_some() {
-        return Err(rusqlite::Error::FromSqlConversionFailure(
-            0,
+        return Err(invalid(
             Type::Null,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("cache scope {scope_id} has inconsistent pending state"),
-            )),
+            format!("cache scope {scope_id} has inconsistent pending state"),
         ));
     }
     Ok(CacheScopeRecord {

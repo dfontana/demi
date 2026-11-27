@@ -353,9 +353,6 @@ function formatRemoval(name: string, removed: RemoveResult): string {
   } else if (removed.jjWorkspace) {
     lines.push(`workspace kept: ${removed.jjWorkspace}@ in ${removed.workspacePath ?? "?"}`);
   }
-  if (removed.keptEdits) {
-    lines.push(`unsaved edits kept in commit ${removed.keptEdits.commit} (${removed.keptEdits.files.join(", ")})`);
-  }
   return lines.join("\n");
 }
 

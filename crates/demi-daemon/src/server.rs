@@ -1146,33 +1146,11 @@ async fn call(
         }
         rpc_method::WORKSPACES_DIFF => {
             let p: IdParams = params(p)?;
-            visible_agent(d, caller_id.as_ref(), &p.id)?;
-            let (agent, workspace) = agent_workspace(d, &p.id)?;
-            let workspace_id = workspace.id.clone();
-            let _workspace_guard = d.lock_launch_workspace(&agent).await.map_err(refused)?;
-            let base = workspace
-                .base_commit
-                .ok_or_else(|| refused("workspace has no pinned base"))?;
-            let (jj, path) = (d.cfg.jj.clone(), workspace.path.clone());
-            let result = tokio::task::spawn_blocking(move || jj.diff_with_stat(&path, &base))
+            let agent = visible_agent(d, caller_id.as_ref(), &p.id)?;
+            ok(d.workspace_diff(&agent)
                 .await
-                .map_err(|e| refused(format!("jj diff task: {e}")))?
-                .map_err(|e| {
-                    if !e.is_stale() {
-                        return refused(e.to_string());
-                    }
-                    d.mark_workspace_stale(&workspace_id);
-                    refused(format!(
-                        "workspace {} is stale: its commit was rewritten from another workspace. Demi runs `jj workspace update-stale` there before the agent's next turn; to look now while the agent is idle, run it yourself in {}",
-                        workspace.jj_name,
-                        workspace.path.display()
-                    ))
-                })?;
-            d.reg
-                .set_workspace_diffstat(&workspace_id, &result.1)
-                .map_err(refused)?;
-            d.publish_row(&agent.id);
-            ok(result.0)
+                .map_err(refused)?
+                .ok_or_else(|| refused(format!("agent {} has no workspace", p.id)))?)
         }
         rpc_method::WORKSPACES_FORGET => {
             let p: ForgetWorkspaceParams = params(p)?;
@@ -1185,14 +1163,13 @@ async fn call(
                 &workspace,
                 p.delete_dir,
             )?;
-            let forgot = d
+            let cache_warning = d
                 .forget_workspace(&workspace, p.delete_dir, None)
                 .await
                 .map_err(refused)?;
             ok(ForgetWorkspaceResult {
                 path: workspace.path,
-                kept_edits: forgot.kept_edits,
-                cache_warning: forgot.cache_warning,
+                cache_warning,
             })
         }
         rpc_method::ATTACH_BEGIN => {

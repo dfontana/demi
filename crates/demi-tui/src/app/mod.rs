@@ -1519,9 +1519,6 @@ impl App {
         if agent.workspace_stale {
             second.push(Span::styled(" · stale", theme::ATTENTION));
         }
-        if let Some(notice) = &agent.workspace_notice {
-            second.push(Span::styled(format!(" · {notice}"), theme::ATTENTION));
-        }
         let second = Line::from(second);
         frame.render_widget(Paragraph::new(vec![first, second]), area);
     }

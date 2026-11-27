@@ -73,7 +73,4 @@ pub struct RemoveResult {
     pub jj_workspace: Option<String>,
     /// The workspace is forgotten, by this removal or an earlier forget.
     pub workspace_forgotten: bool,
-    /// The forgotten workspace was stale and its unsaved edits were kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kept_edits: Option<crate::workspace::KeptEdits>,
 }

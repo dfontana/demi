@@ -335,6 +335,24 @@ fn limits_concurrent_dispatch_and_resume_share_one_admission_gate() {
         holders == 2 && queued == if resumed_idle { 6 } else { 7 }
     });
     assert!(settled, "{last}");
+    // Starting already counts as a holder. Let both fake peers finish their
+    // prompt output before World teardown closes the daemon pipes.
+    assert!(wait(|| {
+        c.ok("agents.list", json!({}))
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                let id = row["id"].as_str().unwrap();
+                fs::read_to_string(w.agent_dir(id).join("events.1.log")).is_ok_and(|log| {
+                    log.lines().any(|line| {
+                        line.contains("\"type\":\"message_end\"") && line.contains(&capacity_task)
+                    })
+                })
+            })
+            .count()
+            == 2
+    }));
 }
 
 #[test]
@@ -2394,8 +2412,15 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         });
         wait_for_child_exit(pi_pid(&w, &limited, 1));
         c.working(&tail);
+        assert!(wait(|| sql(
+            &w,
+            &format!("SELECT stop_intent FROM agents WHERE id = '{limited}'")
+        )[0][0]
+            .is_null()));
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "stopped");
 
+        let workspace = PathBuf::from(planned["cwd"].as_str().unwrap());
+        let followup = "accepted while waiting to continue";
         let reason = "the previous turn stopped on a rate limit";
         let prefix = common::pi_resume_text(&w, &limited, 1, reason);
         let (continued, origin) = if let Some(director) = &director {
@@ -2421,13 +2446,35 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
             );
         } else {
             c.ok("agents.resume", json!({"id":limited}));
+            assert_eq!(
+                c.ok("agents.send", json!({"id":limited,"text":followup})),
+                "queued"
+            );
+            text_case(&w, followup, "handled the queued message");
+            fs::write(workspace.join("work.txt"), "recorded before squash\n").unwrap();
+            w.jj(&workspace, &["util", "snapshot"]);
+            let wc = format!("{}@", c.row(&limited)["jjWorkspace"].as_str().unwrap());
+            w.jj(&repo, &["squash", "--from", &wc, "--into", "@"]);
         }
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "queued");
         assert!(!w.agent_dir(&limited).join("launch.2.json").exists());
         w.restart();
         let mut c = w.client();
         assert_eq!(c.row(&tail)["lifecycle"]["state"], "interrupted");
-        // The already-admitted continuation can now drain from the durable FIFO.
+        // A pre-writer refusal changes the lifecycle to Failed: retry cannot
+        // rederive the original rate-limit notice, so both prompts must survive.
+        if action == "resume" {
+            c.until(&limited, "hold stale continuation and followup", |r| {
+                r["lifecycle"]["state"] == "failed" && r["held"] == 2 && r["workspaceStale"] == true
+            });
+            assert!(!w.agent_dir(&limited).join("launch.2.json").exists());
+            w.jj(&workspace, &["workspace", "update-stale"]);
+            c.ok("agents.resume", json!({"id":limited}));
+            assert!(wait(|| c
+                .user_texts(&limited)
+                .last()
+                .is_some_and(|p| p == followup)));
+        }
         c.idle(&limited);
         let transcript = c.transcript(&limited);
         let users: Vec<_> = transcript["entries"]
@@ -2436,7 +2483,17 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
             .iter()
             .filter(|entry| entry["update"]["sessionUpdate"] == "user_message_chunk")
             .collect();
-        assert_eq!(users.len(), 2, "original task is not replayed");
+        if action == "resume" {
+            assert_eq!(
+                users.len(),
+                3,
+                "original, preserved continuation, queued input"
+            );
+            assert_eq!(users[2]["update"]["content"]["text"], followup);
+            assert_eq!(users[2]["update"]["_meta"]["demi"]["origin"], "human");
+        } else {
+            assert_eq!(users.len(), 2, "original task is not replayed");
+        }
         assert_eq!(
             users[0]["update"]["_meta"]["demi"]["origin"],
             if director.is_some() {
@@ -2452,6 +2509,50 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
             "continued after rate limit".into()
         )));
     }
+}
+
+#[test]
+fn stale_immediate_send_keeps_only_the_rate_limit_notice_for_retry() {
+    let mut w = World::new();
+    let repo = w.init_repo("immediate-stale", "seed", "base\n", true);
+    error_case(&w, "worker", "original task", "429 rate limit");
+    w.start();
+    let mut c = w.client();
+    let id = c.id(
+        "agents.spawn",
+        json!({"role":"worker","cwd":repo,"task":"original task",
+        "workspace":{"kind":"isolated","base":"main"}}),
+    );
+    let row = c.until(&id, "rate limited", |r| {
+        r["lifecycle"]["reason"] == "rate_limited"
+    });
+    wait_for_child_exit(pi_pid(&w, &id, 1));
+    let notice = common::pi_resume_text(&w, &id, 1, "the previous turn stopped on a rate limit");
+    let workspace = Path::new(row["cwd"].as_str().unwrap());
+    fs::write(workspace.join("work.txt"), "worker\n").unwrap();
+    w.jj(workspace, &["util", "snapshot"]);
+    let wc = format!("{}@", row["jjWorkspace"].as_str().unwrap());
+    w.jj(&repo, &["squash", "--from", &wc, "--into", "@"]);
+
+    let error = c
+        .request("agents.send", json!({"id":id,"text":"refused input"}))
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("workspace update-stale")
+    );
+    assert!(!w.agent_dir(&id).join("launch.2.json").exists());
+    assert_eq!(c.row(&id)["held"], 1);
+    w.jj(workspace, &["workspace", "update-stale"]);
+    text_case(&w, &notice, "interruption noted");
+    text_case(&w, "replacement input", "retried");
+    c.ok("agents.send", json!({"id":id,"text":"replacement input"}));
+    assert!(wait(
+        || c.user_texts(&id) == ["original task", notice.as_str(), "replacement input"]
+    ));
+    assert!(c.row(&id).get("held").is_none());
 }
 
 #[test]

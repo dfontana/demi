@@ -74,8 +74,12 @@ fn delayed_rate_limit_exit_survives_restart_and_explicit_resume_or_send_continue
         wait_for_child_exit(pid);
         drop(delayed);
         let proof = w.agent_dir(&id).join("writer.headless-1.proof");
-        assert_eq!(fs::read_to_string(proof).unwrap(), "headless-1 reaped\n");
-        assert_eq!(sql(&w, "SELECT stop_intent FROM agents")[0][0], Value::Null);
+        assert!(wait(
+            || fs::read_to_string(&proof).is_ok_and(|p| p == "headless-1 reaped\n")
+        ));
+        assert!(wait(
+            || sql(&w, "SELECT stop_intent FROM agents")[0][0].is_null()
+        ));
         assert_eq!(
             sql(&w, "SELECT COUNT(*) FROM launches"),
             launches,

@@ -428,8 +428,7 @@ impl RowCells {
                 lifecycle_style(&agent.lifecycle),
             )
         };
-        // M3-02: the working copy was rewritten elsewhere; Demi updates it
-        // before the next turn.
+        // Another workspace rewrote this working copy; reconcile it in jj.
         let word = if agent.workspace_stale {
             format!("{word} stale")
         } else {

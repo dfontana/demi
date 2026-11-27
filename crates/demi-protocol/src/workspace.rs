@@ -4,24 +4,11 @@ use crate::ids::AgentId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Edits a stale workspace held that jj had never recorded, kept by
-/// `jj workspace update-stale` in a separate commit (M3-02).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct KeptEdits {
-    /// Short commit id (a change id may be divergent).
-    pub commit: String,
-    /// The unsaved files: the commit's diff from the old working copy.
-    pub files: Vec<String>,
-}
-
-/// `workspaces.forget` success. Nullable fields are always emitted, including
-/// when no edits or cache warning were found (protocol 4).
+/// Successful `workspaces.forget`; cache cleanup may have its own warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgetWorkspaceResult {
     pub path: std::path::PathBuf,
-    pub kept_edits: Option<KeptEdits>,
     pub cache_warning: Option<String>,
 }
 

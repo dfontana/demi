@@ -31,8 +31,10 @@ The former feature-review CLI, TUI view, bridge tool and RPCs have been removed 
 Stop the agent and deal with children and other workspace users first. A standalone owner forget can leave dormant agents without a usable workspace; combined removal refuses other registered users even while dormant. Inspect or preserve the work before selecting destruction:
 
 - `demi remove <agent>` removes Demi's agent record and launch logs; it keeps the workspace. It never deletes the harness session.
-- `demi forget <creator>` unregisters an eligible workspace but keeps its directory. If you want Demi to delete an owned source directory, request `--delete-dir` **on the initial forget**; retaining it relinquishes ownership and there is no later Demi delete of that directory. Review any preserved stale edits in the result before continuing.
+- `demi forget <creator>` unregisters an eligible workspace but keeps its directory. If you want Demi to delete an owned source directory, request `--delete-dir` **on the initial forget**; retaining it relinquishes ownership and there is no later Demi delete of that directory. If the workspace is stale, Demi refuses before unregistering or deleting it.
 - `demi remove <creator> --forget-workspace` combines eligible destructive forget and removal. Removing only a joiner must not dispose of the creator's workspace. See [cache cleanup](STORAGE.md#clean-up-safely) if you only need disk space.
+
+To reconcile a stale workspace, go to the exact workspace path and run `jj workspace update-stale`. A snapshotting command such as `jj --config snapshot.auto-update-stale=true status` also uses jj's recovery. Review jj's output and `jj log -r 'divergent()'`; unsnapshotted edits may be in a separate commit, not in `@`. Recover and verify any needed edits before retrying the prompt, diff, or forget. A refused immediate send was not delivered; resend it after recovery. If an admitted launch was refused, resume explicitly to deliver messages Demi had already queued. Demi does not retry automatically or inject restore or abandon commands into an agent's prompt.
 
 A cache warning can mean source deletion already succeeded. Inspect the message and fix the cause before retrying. Combined removal keeps the creator on a cache-deletion failure so you can retry that removal.
 

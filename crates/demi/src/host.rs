@@ -6,17 +6,14 @@ use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::control::{
-    AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CompactParams,
-    CompactResult, ConfigureParams, ConfigureResult, ModelsResult,
+    AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CompactResult,
+    ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    DirectorCreateParams, Notification, RequestsListParams, RespondParams, SendMode, SendParams,
-    SpawnResult, StopMode, StopParams, SubscribeParams, TuiPresenceParams,
+    DirectorCreateParams, Notification, RequestsListParams, SendMode, SpawnResult, StopMode,
+    SubscribeParams, TuiPresenceParams,
 };
-use demi_protocol::history::{
-    RemoveParams, RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptParams,
-    TranscriptPosition,
-};
+use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 
@@ -172,25 +169,11 @@ impl demi_tui::Host for TuiHost {
         id: &AgentId,
         before: Option<TranscriptPosition>,
     ) -> Result<TranscriptPage> {
-        self.rpc(|c| {
-            c.transcript(TranscriptParams {
-                id: id.clone(),
-                before,
-                limit: None,
-            })
-        })
+        self.rpc(|c| c.transcript(id.clone(), before, None))
     }
 
     fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<()> {
-        self.rpc(|c| {
-            c.send(SendParams {
-                id: id.clone(),
-                text,
-                mode,
-                origin: None,
-            })
-        })
-        .map(drop)
+        self.rpc(|c| c.send(id.clone(), text, mode)).map(drop)
     }
 
     fn interrupt(&mut self, id: &AgentId) -> Result<Vec<String>> {
@@ -202,12 +185,7 @@ impl demi_tui::Host for TuiHost {
     }
 
     fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle> {
-        self.rpc(|c| {
-            c.stop(StopParams {
-                id: id.clone(),
-                mode,
-            })
-        })?;
+        self.rpc(|c| c.stop(id.clone(), mode))?;
         self.rpc(|c| c.agent(id)).map(|r| r.row.lifecycle)
     }
 
@@ -216,22 +194,11 @@ impl demi_tui::Host for TuiHost {
     }
 
     fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace) -> Result<RemoveResult> {
-        self.rpc(|c| {
-            c.remove(RemoveParams {
-                id: id.clone(),
-                workspace,
-            })
-        })
+        self.rpc(|c| c.remove(id.clone(), workspace))
     }
 
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<()> {
-        self.rpc(|c| {
-            c.respond(RespondParams {
-                request_id: id.clone(),
-                response,
-            })
-        })
-        .map(drop)
+        self.rpc(|c| c.respond(id.clone(), response)).map(drop)
     }
 
     fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>> {
@@ -239,12 +206,7 @@ impl demi_tui::Host for TuiHost {
     }
 
     fn compact(&mut self, id: &AgentId, instructions: Option<String>) -> Result<CompactResult> {
-        self.rpc(|c| {
-            c.compact(CompactParams {
-                id: id.clone(),
-                instructions,
-            })
-        })
+        self.rpc(|c| c.compact(id.clone(), instructions))
     }
 
     fn configure(
@@ -253,13 +215,7 @@ impl demi_tui::Host for TuiHost {
         model: Option<String>,
         thinking: Option<String>,
     ) -> Result<ConfigureResult> {
-        self.rpc(|c| {
-            c.configure(ConfigureParams {
-                id: id.clone(),
-                model,
-                thinking,
-            })
-        })
+        self.rpc(|c| c.configure(id.clone(), model, thinking))
     }
 
     fn models(&mut self, id: &AgentId) -> Result<ModelsResult> {

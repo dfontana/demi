@@ -68,9 +68,8 @@ impl Actor {
                     return Err("parent relaunch queued for capacity".into());
                 }
             } else if self.ready_for_new_turn() {
-                self.refresh_stale_workspace().await?;
+                self.check_workspace_fresh().await?;
             }
-            let text = self.with_stale_note(text);
             let codec = self.codec.as_mut().ok_or(AGENT_NOT_RUNNING)?;
             let encoded = codec.encode(&HarnessCommand::Send {
                 text,
@@ -428,7 +427,7 @@ impl Actor {
                     .then(|| rec.spec.task.clone())
                     .flatten()
                     .filter(|_| resume.is_none());
-                if let Some(resume) = resume {
+                if let Some(resume) = &resume {
                     text = format!("{resume}\n\n{text}");
                 }
                 let own = Prompt {
@@ -452,7 +451,13 @@ impl Actor {
                     },
                 };
                 if !self
-                    .submit_launch(repo.as_deref(), intent, LaunchPrompts::RetainLast)
+                    .submit_launch(
+                        repo.as_deref(),
+                        intent,
+                        LaunchPrompts::RetainLast {
+                            resume_notice: resume,
+                        },
+                    )
                     .await?
                 {
                     return Ok(Disposition::Queued);
@@ -460,8 +465,8 @@ impl Actor {
                 disposition = Disposition::Relaunched;
             } else {
                 if self.ready_for_new_turn() {
-                    // This send starts a new turn: never update mid-turn.
-                    self.refresh_stale_workspace().await?;
+                    // Probe only between turns, never during an active turn.
+                    self.check_workspace_fresh().await?;
                 }
                 // Messages a queued stop held (an attach since then launched
                 // without them) go ahead of this one, in their own modes.
@@ -579,7 +584,6 @@ impl Actor {
                 answer(reply, Err(error));
                 return;
             }
-            let text = self.with_stale_note(text);
             let pending = PendingControl::Prompt { reply, disposition };
             let command = HarnessCommand::Send { text, mode, origin };
             let result = self.write_control(command, pending).await;

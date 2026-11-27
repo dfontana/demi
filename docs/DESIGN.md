@@ -56,6 +56,8 @@ Use jj linked workspaces, not git worktrees or automatic repository conversion. 
 
 The original lead owns the candidate lineage: account for subordinate work, reap disposable descendants, and keep the lead workspace for the owner. Report the exact base and tip commits with evidence and limits. This is a handoff, not a Demi verification or approval. Only the owner lands.
 
+Demi checks workspace freshness without auto-updating it. Let jj reconcile a stale working copy in the affected workspace, then inspect any separately preserved edits before retrying; a destructive operation must not repair and delete the directory in the same step.
+
 Never delete a directory Demi didn't create. Prove source ownership and disposable cache identity independently: deleting one is not authorization to delete the other. Keep build output outside the working copy so it stays out of jj snapshots, and use a separate cache per working copy even when checkouts share a jj store: Cargo can reuse the wrong checkout's binaries. [Scoped launch routing and cache prune](STORAGE.md) coordinate cooperating tools and registered caches; they do not enforce output paths, quotas, or whole-disk cleanup.
 
 ## 10. Launch capabilities

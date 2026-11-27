@@ -13,15 +13,14 @@ use demi_protocol::agent::{
     AgentRow, Lifecycle, McpSel, Role, SpawnSpec, StopReason, WorkspaceReq,
 };
 use demi_protocol::cache::{CacheEntry, CacheListResult, CachePruneParams};
-use demi_protocol::control::{CompactParams, ConfigureParams, ModelInfo};
+use demi_protocol::control::ModelInfo;
 use demi_protocol::daemon::{
-    DirectorCreateParams, Disposition, RequestsListParams, RespondParams, SendMode, SendParams,
-    StopMode, StopParams,
+    DirectorCreateParams, Disposition, RequestsListParams, SendMode, StopMode,
 };
-use demi_protocol::history::{RemoveParams, RemoveWorkspace, TranscriptParams};
+use demi_protocol::history::RemoveWorkspace;
 use demi_protocol::ids::{AgentId, WorkspaceId};
 use demi_protocol::interaction::{InteractionResponse, RequestBody};
-use demi_protocol::workspace::{ForgetWorkspaceParams, KeptEdits};
+use demi_protocol::workspace::ForgetWorkspaceParams;
 
 use super::{CacheAction, CacheCmd, Client, Cmd, DirectorAction, Dispatch};
 
@@ -316,9 +315,6 @@ fn list(c: &mut Client, json: bool) -> Result<()> {
     let mut reasons = Vec::new();
     let mut notices = Vec::new();
     for r in rows {
-        if let Some(notice) = &r.workspace_notice {
-            notices.push((r.name.clone(), notice.clone()));
-        }
         if r.held > 0 {
             let n = r.held;
             notices.push((
@@ -400,12 +396,7 @@ fn send(
     } else {
         SendMode::Auto
     };
-    let result = c.send(SendParams {
-        id: a.id,
-        text: text.join(" "),
-        mode,
-        origin: None,
-    })?;
+    let result = c.send(a.id, text.join(" "), mode)?;
     let label = match result {
         Disposition::Sent => "sent",
         Disposition::Relaunched => "relaunched",
@@ -418,10 +409,7 @@ fn send(
 fn compact(c: &mut Client, agent: String, instructions: Vec<String>) -> Result<()> {
     let a = resolve(c, &agent)?;
     let instructions = (!instructions.is_empty()).then(|| instructions.join(" "));
-    let result = c.compact(CompactParams {
-        id: a.id,
-        instructions,
-    })?;
+    let result = c.compact(a.id, instructions)?;
     let before = result
         .tokens_before
         .map_or_else(|| "unknown".into(), |n| n.to_string());
@@ -447,11 +435,7 @@ fn model(c: &mut Client, agent: String, model: Option<String>) -> Result<()> {
         }
         return Ok(());
     };
-    let result = c.configure(ConfigureParams {
-        id: a.id,
-        model: Some(model),
-        thinking: None,
-    })?;
+    let result = c.configure(a.id, Some(model), None)?;
     configured(
         &a.name,
         ("model", result.model),
@@ -472,11 +456,7 @@ fn thinking(c: &mut Client, agent: String, level: Option<String>) -> Result<()> 
         outln!("  {}", result.thinking_levels.join(" · "));
         return Ok(());
     };
-    let result = c.configure(ConfigureParams {
-        id: a.id,
-        model: None,
-        thinking: Some(level),
-    })?;
+    let result = c.configure(a.id, None, Some(level))?;
     configured(
         &a.name,
         ("thinking", result.thinking),
@@ -515,10 +495,8 @@ fn dequeue(c: &mut Client, a: &AgentRow) -> Result<()> {
 }
 
 fn stop(c: &mut Client, a: &AgentRow, kill: bool) -> Result<()> {
-    c.stop(StopParams {
-        id: a.id.clone(),
-        mode: if kill { StopMode::Kill } else { StopMode::Park },
-    })?;
+    let mode = if kill { StopMode::Kill } else { StopMode::Park };
+    c.stop(a.id.clone(), mode)?;
     // Keep the CLI's listing-based post-action lookup (the TUI uses get).
     let now = resolve(c, &a.id.0)?;
     outln!("{}: {}", a.name, lifecycle(&now.lifecycle));
@@ -597,16 +575,13 @@ fn remove(c: &mut Client, agents: Vec<String>, forget_workspace: bool) -> Result
         // distinguish an original creator from an ambiguous or joined row.
         let unknown_creator = a.workspace_id.is_some() && a.workspace_creator.is_none();
         let forget = forget_workspace && (creator || unknown_creator);
-        let r = c.remove(RemoveParams {
-            id: a.id.clone(),
-            workspace: if forget {
-                RemoveWorkspace::Forget
-            } else {
-                RemoveWorkspace::Keep
-            },
-        })?;
+        let workspace = if forget {
+            RemoveWorkspace::Forget
+        } else {
+            RemoveWorkspace::Keep
+        };
+        let r = c.remove(a.id.clone(), workspace)?;
         outln!("{}: removed", a.name);
-        kept_edits_line(&a.name, r.kept_edits.as_ref());
         if creator
             && !r.workspace_forgotten
             && let Some(path) = r.workspace_path
@@ -629,11 +604,11 @@ fn show(c: &mut Client, agent: String) -> Result<()> {
     let mut unavailable = BTreeSet::new();
     let mut before = None;
     loop {
-        let mut page = c.transcript(TranscriptParams {
-            id: a.id.clone(),
-            limit: Some(demi_protocol::history::MAX_LIMIT),
+        let mut page = c.transcript(
+            a.id.clone(),
             before,
-        })?;
+            Some(demi_protocol::history::MAX_LIMIT),
+        )?;
         page.transcript.entries.append(&mut entries);
         entries = page.transcript.entries;
         unavailable.extend(page.unavailable_launches);
@@ -687,7 +662,6 @@ fn forget(c: &mut Client, a: &AgentRow, delete_dir: bool) -> Result<()> {
             result.path.display()
         );
     }
-    kept_edits_line(&a.name, result.kept_edits.as_ref());
     cache_warning_line(&a.name, result.cache_warning.as_deref());
     Ok(())
 }
@@ -742,10 +716,8 @@ fn answer(c: &mut Client, request: String, value: Option<String>, cancel: bool) 
             )]))
             .into()
     };
-    c.respond(RespondParams {
-        request_id: req.id.clone(),
-        response: InteractionResponse::Elicitation(CreateElicitationResponse::new(action)),
-    })?;
+    let response = InteractionResponse::Elicitation(CreateElicitationResponse::new(action));
+    c.respond(req.id.clone(), response)?;
     Ok(())
 }
 
@@ -793,17 +765,6 @@ fn cache_warning_line(name: &str, warning: Option<&str>) {
     if let Some(w) = warning {
         eprintln!("{name}: warning: {w}; inspect with `demi cache list` before retrying");
     }
-}
-
-fn kept_edits_line(name: &str, kept: Option<&KeptEdits>) {
-    let Some(kept) = kept else {
-        return;
-    };
-    let commit = &kept.commit;
-    outln!(
-        "{name}: its workspace was stale; unsaved edits ({}) were kept in commit {commit}. Restore what you want from it (`jj restore --from {commit} <files>`, whole files) or `jj abandon {commit}`.",
-        kept.files.join(", ")
-    );
 }
 
 /// The ls DIFF cell: blank when unchanged; stale marks an old diffstat.

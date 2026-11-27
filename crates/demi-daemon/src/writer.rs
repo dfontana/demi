@@ -9,7 +9,6 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use nix::libc;
 
@@ -241,35 +240,16 @@ pub fn resolve(lock: &File, agent_dir: &Path, generation: &str, kind: Proof) -> 
 
 /// Atomic, durable replace in the same directory; also used for attach records.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let dir = File::open(parent)?;
-    let (mut file, tmp) = loop {
-        let n = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let tmp = parent.join(format!(".writer-tmp.{}.{n}", std::process::id()));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-        {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            result => break (result?, tmp),
-        }
-    };
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)?;
-        dir.sync_all()
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    dir.sync_all()
 }
 
 #[cfg(test)]
@@ -283,6 +263,8 @@ mod tests {
         assert!(!held(path).unwrap());
         let lock = acquire(path).unwrap();
         arm(&lock, path, "headless-7").unwrap();
+        let first = File::open(path.join(MAY_START)).unwrap();
+        assert_eq!(first.metadata().unwrap().mode() & 0o777, 0o600);
         assert!(held(path).unwrap());
         assert!(resolve(&lock, path, "headless-6", Proof::Reaped).is_err());
         drop(lock);
@@ -292,6 +274,10 @@ mod tests {
         let lock = try_lock(path).unwrap();
         resolve(&lock, path, "headless-7", Proof::Reaped).unwrap();
         arm(&lock, path, "attach-a").unwrap();
+        assert_ne!(
+            first.metadata().unwrap().ino(),
+            path.join(MAY_START).metadata().unwrap().ino()
+        );
         assert_eq!(
             active_generation(path).unwrap().as_deref(),
             Some("attach-a")

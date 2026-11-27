@@ -20,7 +20,7 @@ The catalog reads the Pi agent directory's `mcp.json` and `.mcp.json` in the req
 
 ## jj
 
-`jj root` identifies the working copy, not the shared store. A linked workspace's `.jj/repo` is a pointer to the owning repo directory; resolve it before comparing repo identity. Check jj's layout if upgrading; don't substitute a remote URL or checkout path. Rewriting a working-copy commit from another workspace can make the copy stale, and `workspace update-stale` can save unsnapshotted edits in a separate commit. That commit is not proof its changes were applied to the active tree.
+`jj root` identifies the working copy, not the shared store. A linked workspace's `.jj/repo` is a pointer to the owning repo directory; resolve it before comparing repo identity. Check jj's layout if upgrading; don't substitute a remote URL or checkout path. Rewriting a working-copy commit from another workspace can make the copy stale. In jj 0.47.1, a normal command that snapshots the working copy honors `snapshot.auto-update-stale = true` and uses the same recovery as `jj workspace update-stale`. Neither a query with `--ignore-working-copy` nor a command with `snapshot.auto-update-stale=false` performs this automatic recovery. Demi uses the latter override even when the owner's setting is enabled. Recovery can save unsnapshotted edits in a separate, possibly divergent commit; it does not apply them to the fresh working copy.
 
 ## Terminal integrations
 

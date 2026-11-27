@@ -370,7 +370,19 @@ fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace() {
     world.until("ui", "stopped", |row| {
         row["lifecycle"]["state"] == "stopped"
     });
-    lead_client.ok("agents.remove", json!({"id":api_id, "workspace":"forget"}));
+    let forget_api = json!({"id":api_id, "workspace":"forget"});
+    let refusal = lead_client
+        .request("agents.remove", forget_api.clone())
+        .unwrap_err();
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("update-stale")
+    );
+    assert!(api_path.is_dir(), "refusal preserves the workspace");
+    world.jj(&api_path, &["workspace", "update-stale"]);
+    lead_client.ok("agents.remove", forget_api);
     lead_client.ok("agents.remove", json!({"id":ui_id, "workspace":"keep"}));
     assert!(
         !api_path.exists(),

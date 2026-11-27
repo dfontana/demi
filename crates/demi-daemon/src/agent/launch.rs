@@ -21,22 +21,20 @@ use tokio::time::{Duration, timeout};
 
 /// Queued intents always keep every prompt. Only an immediately admitted
 /// send retains its last prompt for the caller's correlated receipt.
-#[derive(Clone, Copy)]
 pub(super) enum LaunchPrompts {
     All,
-    RetainLast,
+    RetainLast { resume_notice: Option<String> },
 }
 
 impl LaunchPrompts {
-    fn for_immediate_launch(self, mut intent: LaunchIntent) -> LaunchIntent {
-        if matches!(self, Self::RetainLast) {
-            if intent.followups.is_empty() {
-                intent.prompt = None;
-            } else {
-                intent.followups.pop();
-            }
+    fn take_sender_prompt(self, intent: &mut LaunchIntent) -> Option<String> {
+        let Self::RetainLast { resume_notice } = self else {
+            return None;
+        };
+        if intent.followups.pop().is_none() {
+            intent.prompt = None;
         }
-        intent
+        resume_notice
     }
 }
 
@@ -137,14 +135,33 @@ impl Actor {
         Ok(())
     }
 
-    pub(super) async fn execute_launch(&mut self, intent: LaunchIntent) -> Result<()> {
+    pub(super) async fn execute_launch(
+        &mut self,
+        mut intent: LaunchIntent,
+        prompts: LaunchPrompts,
+    ) -> Result<()> {
         self.d.require_open()?;
         // A queued stop can cancel a reservation before this command arrives.
-        if self.record()?.lifecycle != Lifecycle::Starting {
+        let rec = self.record()?;
+        if rec.lifecycle != Lifecycle::Starting {
             return Ok(());
         }
         self.prepare_workspace().await?;
-        self.refresh_stale_workspace().await?;
+        let resume_notice = prompts.take_sender_prompt(&mut intent);
+        if let Err(error) = self.check_workspace_fresh().await {
+            // The synchronous sender retries its own text. Keep only the
+            // original interruption notice, which Failed won't regenerate.
+            if let Some(text) = resume_notice {
+                intent.merge_held(vec![Prompt {
+                    text,
+                    mode: demi_protocol::daemon::SendMode::Auto,
+                    origin: demi_protocol::meta::Origin::Demi,
+                }]);
+            }
+            let _gate = self.d.admission.lock().unwrap();
+            self.d.hold_unstarted(&rec, intent, true)?;
+            return Err(error);
+        }
         self.launch().await?;
         let followups = intent.followups;
         if let Some(Prompt { text, mode, origin }) = intent.prompt {
@@ -195,10 +212,7 @@ impl Actor {
         if !self.d.submit(&self.id, repo, &mut intent)? {
             return Ok(false);
         }
-        if let Err(error) = self
-            .execute_launch(prompts.for_immediate_launch(intent))
-            .await
-        {
+        if let Err(error) = self.execute_launch(intent, prompts).await {
             self.fail(error.clone());
             return Err(error);
         }

@@ -14,12 +14,17 @@ export type Notification =
    * The subscriber fell too far behind and this subscription ended:
    * subscribe again `since` the last cursor seen.
    */
-  | { method: "lagged" }
+  | {
+    method: "lagged";
+  }
   /**
    * A typed delivery or request reservation for the bridge's own agent,
    * pushed only to its live identity-bound bridge connection.
    */
-  | { method: "bridge.claim"; params: BridgeClaim };
+  | {
+    method: "bridge.claim";
+    params: BridgeClaim;
+  };
 
 /** A ULID assigned by demid; stable for the agent's whole life. */
 export type AgentId = string;
@@ -50,25 +55,33 @@ export type ContentBlock =
    * All agents MUST support text content blocks in prompts.
    * Clients SHOULD render this text as Markdown.
    */
-  | { type: "text" } & TextContent
+  | {
+    type: "text";
+  } & TextContent
   /**
    * Images for visual context or analysis.
    *
    * Requires the `image` prompt capability when included in prompts.
    */
-  | { type: "image" } & ImageContent
+  | {
+    type: "image";
+  } & ImageContent
   /**
    * Audio data for transcription or analysis.
    *
    * Requires the `audio` prompt capability when included in prompts.
    */
-  | { type: "audio" } & AudioContent
+  | {
+    type: "audio";
+  } & AudioContent
   /**
    * References to resources that the agent can access.
    *
    * All agents MUST support resource links in prompts.
    */
-  | { type: "resource_link" } & ResourceLink
+  | {
+    type: "resource_link";
+  } & ResourceLink
   /**
    * Complete resource contents embedded directly in the message.
    *
@@ -76,7 +89,9 @@ export type ContentBlock =
    *
    * Requires the `embeddedContext` prompt capability when included in prompts.
    */
-  | { type: "resource" } & EmbeddedResource;
+  | {
+    type: "resource";
+  } & EmbeddedResource;
 
 /** Optional annotations for the client. The client can use annotations to inform how objects are used or displayed */
 export interface Annotations {
@@ -305,9 +320,13 @@ export type ToolCallStatus =
  */
 export type ToolCallContent =
   /** Standard content block (text, images, resources). */
-  | { type: "content" } & Content
+  | {
+    type: "content";
+  } & Content
   /** File modification shown as a diff. */
-  | { type: "diff" } & Diff
+  | {
+    type: "diff";
+  } & Diff
   /**
    * Embed a terminal created with `terminal/create` by its id.
    *
@@ -315,7 +334,9 @@ export type ToolCallContent =
    *
    * See protocol docs: [Terminal](https://agentclientprotocol.com/protocol/terminals)
    */
-  | { type: "terminal" } & Terminal;
+  | {
+    type: "terminal";
+  } & Terminal;
 
 /** Standard content block (text, images, resources). */
 export interface Content {
@@ -444,16 +465,7 @@ export interface ToolCallUpdate {
 }
 
 /** Turn-level state, derived from harness events. */
-export type RunStatus =
-  | "starting"
-  | "idle"
-  | "thinking"
-  | "tool"
-  | "waiting_input"
-  | "compacting"
-  | "retrying"
-  | "rate_limited"
-  | "error";
+export type RunStatus = "starting" | "idle" | "thinking" | "tool" | "waiting_input" | "compacting" | "retrying" | "rate_limited" | "error";
 
 /**
  * Cumulative token and cost totals for a session. Richer than ACP's
@@ -477,9 +489,7 @@ export interface ContextUsage {
 }
 
 /** Where an extension widget sits relative to the input. */
-export type WidgetPlacement =
-  | "above_editor"
-  | "below_editor";
+export type WidgetPlacement = "above_editor" | "below_editor";
 
 /** A message waiting in the harness's queue for the running turn. */
 export interface QueuedMessage {
@@ -498,8 +508,7 @@ export interface QueuedMessage {
 
 /** Who sent a user message. */
 export type Origin =
-  | "human"
-  | "director"
+  | "human" | "director"
   /** A Demi-managed worker agent. */
   | "agent"
   /** Demi itself, e.g. the resume message. */
@@ -525,8 +534,14 @@ export interface InteractionRequest {
 export type RequestId = string;
 
 export type RequestBody =
-  | { kind: "permission"; request: RequestPermissionRequest }
-  | { kind: "elicitation"; request: CreateElicitationRequest };
+  | {
+    kind: "permission";
+    request: RequestPermissionRequest;
+  }
+  | {
+    kind: "elicitation";
+    request: CreateElicitationRequest;
+  };
 
 /**
  * Request for user permission to execute a tool call.
@@ -618,16 +633,36 @@ export type CreateElicitationRequest = {
    * See protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)
    */
   _meta?: { [key: string]: unknown } | null;
-} & ({ mode: "form" } & ElicitationFormMode | { mode: "url" } & ElicitationUrlMode | {
+} & (
+  /** Form-based elicitation where the client renders a form from the provided schema. */
+  | {
+    mode: "form";
+  } & ElicitationFormMode
+  /** URL-based elicitation where the client directs the user to a URL. */
+  | {
+    mode: "url";
+  } & ElicitationUrlMode
   /**
    * Custom or future elicitation mode.
    *
    * Values beginning with `_` are reserved for implementation-specific
    * extensions. Unknown values that do not begin with `_` are reserved for
    * future ACP variants.
+   *
+   * Clients that do not understand this mode should preserve the raw payload
+   * when storing, replaying, proxying, or forwarding elicitation requests.
+   * They MUST NOT render it as a known elicitation mode.
    */
-  mode: string;
-} & (ElicitationSessionScope | ElicitationRequestScope));
+  | {
+    /**
+     * Custom or future elicitation mode.
+     *
+     * Values beginning with `_` are reserved for implementation-specific
+     * extensions. Unknown values that do not begin with `_` are reserved for
+     * future ACP variants.
+     */
+    mode: string;
+  } & (ElicitationSessionScope | ElicitationRequestScope));
 
 /**
  * Session-scoped elicitation, optionally tied to a specific tool call.
@@ -718,7 +753,9 @@ export interface ElicitationSchema {
 }
 
 /** Type discriminator for elicitation schemas. */
-export type ElicitationSchemaType = "object";
+export type ElicitationSchemaType =
+  /** Object schema type. */
+  | "object";
 
 /**
  * Property schema for elicitation form fields.
@@ -729,15 +766,25 @@ export type ElicitationSchemaType = "object";
  */
 export type ElicitationPropertySchema =
   /** String property (or single-select enum when `enum`/`oneOf` is set). */
-  | { type: "string" } & StringPropertySchema
+  | {
+    type: "string";
+  } & StringPropertySchema
   /** Number (floating-point) property. */
-  | { type: "number" } & NumberPropertySchema
+  | {
+    type: "number";
+  } & NumberPropertySchema
   /** Integer property. */
-  | { type: "integer" } & IntegerPropertySchema
+  | {
+    type: "integer";
+  } & IntegerPropertySchema
   /** Boolean property. */
-  | { type: "boolean" } & BooleanPropertySchema
+  | {
+    type: "boolean";
+  } & BooleanPropertySchema
   /** Multi-select array property. */
-  | { type: "array" } & MultiSelectPropertySchema
+  | {
+    type: "array";
+  } & MultiSelectPropertySchema
   /**
    * Custom or future elicitation property schema.
    *
@@ -992,7 +1039,9 @@ export interface BooleanPropertySchema {
 /** Items for a multi-select (array) property schema. */
 export type MultiSelectItems =
   /** Multi-select string items with plain string values. */
-  | { type: "string" } & StringMultiSelectItems
+  | {
+    type: "string";
+  } & StringMultiSelectItems
   /** Custom or future typed multi-select items. */
   | {
     /**
@@ -1090,7 +1139,14 @@ export interface MultiSelectPropertySchema {
 export type ElicitationFormMode = {
   /** A JSON Schema describing the form fields to present to the user. */
   requestedSchema: ElicitationSchema;
-} & (ElicitationSessionScope | ElicitationRequestScope);
+} & (
+  /** Tied to a session, optionally to a specific tool call within that session. */
+  | ElicitationSessionScope
+  /**
+   * Tied to a specific JSON-RPC request outside of a session
+   * (e.g., during auth/configuration phases before any session is started).
+   */
+  | ElicitationRequestScope);
 
 /** Unique identifier for an elicitation. */
 export type ElicitationId = string;
@@ -1101,7 +1157,14 @@ export type ElicitationUrlMode = {
   elicitationId: ElicitationId;
   /** The URL to direct the user to. */
   url: string;
-} & (ElicitationSessionScope | ElicitationRequestScope);
+} & (
+  /** Tied to a session, optionally to a specific tool call within that session. */
+  | ElicitationSessionScope
+  /**
+   * Tied to a specific JSON-RPC request outside of a session
+   * (e.g., during auth/configuration phases before any session is started).
+   */
+  | ElicitationRequestScope);
 
 /** One row of the agent tree. */
 export interface AgentRow {
@@ -1132,14 +1195,9 @@ export interface AgentRow {
   jjWorkspace?: string | null;
   /**
    * The workspace's working copy is stale: its commit was rewritten from
-   * another workspace. Demi updates it before the agent's next turn.
+   * another workspace. Reconcile it there before retrying.
    */
   workspaceStale?: boolean;
-  /**
-   * What the last stale update did, e.g. the commit that kept unsaved
-   * edits; cleared at the next check.
-   */
-  workspaceNotice?: string | null;
   /** The live harness's extension status entries (Pi `setStatus`), by key. */
   extensionStatus?: { [key: string]: string };
   /** The live harness's extension widgets (Pi `setWidget`), by key. */
@@ -1162,35 +1220,57 @@ export type Role2 =
   | "director";
 
 export type HarnessId =
-  | "pi"
-  | "claude"
+  | "pi" | "claude"
   /** An ACP agent, by its configured name (later milestone). */
-  | { acp: string };
+  | {
+    acp: string;
+  };
 
 /** A workspace row id. */
 export type WorkspaceId = string;
 
 /** Process-level state, owned by demid. */
 export type Lifecycle =
-  | { state: "queued" }
-  | { state: "starting" }
-  | { state: "running" }
+  | {
+    state: "queued";
+  }
+  | {
+    state: "starting";
+  }
+  | {
+    state: "running";
+  }
   /**
    * The harness process exited to free memory; the next send relaunches it.
    * `auto` records why an idle worker was parked; absent for manual parks.
    */
-  | { auto?: AutoPark | null; state: "parked" }
-  | { state: "stopped" } & StopReason
+  | {
+    auto?: AutoPark | null;
+    state: "parked";
+  }
+  | {
+    state: "stopped";
+  } & StopReason
   /** The owner holds the attach lease; demid does not hold the session. */
-  | { state: "attached" }
-  | { state: "exited" }
+  | {
+    state: "attached";
+  }
+  | {
+    state: "exited";
+  }
   /**
    * The harness crashed (non-zero exit or signal) or its shim died;
    * resumes only on request, never automatically. `reason` gives the exit
    * code or signal and the tail of the harness's stderr.
    */
-  | { reason?: string | null; state: "interrupted" }
-  | { message: string; state: "failed" };
+  | {
+    reason?: string | null;
+    state: "interrupted";
+  }
+  | {
+    message: string;
+    state: "failed";
+  };
 
 /** Persisted reason and timestamp for an automatic idle park. */
 export interface AutoPark {
@@ -1201,8 +1281,13 @@ export interface AutoPark {
 /** Why an agent was stopped (not parked for memory, not crashed). */
 export type StopReason =
   /** Owner decision: rate-limited agents stop; they are never queued or switched. */
-  | { resetsAt?: Timestamp | null; reason: "rate_limited" }
-  | { reason: "user" };
+  | {
+    resetsAt?: Timestamp | null;
+    reason: "rate_limited";
+  }
+  | {
+    reason: "user";
+  };
 
 export interface LastActivity {
   at: Timestamp;
@@ -1236,9 +1321,7 @@ export interface BridgeClaim {
 }
 
 /** The kind of typed reservation sent in a bridge claim. */
-export type BridgeClaimKind =
-  | "deliveries"
-  | "requests";
+export type BridgeClaimKind = "deliveries" | "requests";
 
 /** The first call on every connection. */
 export interface Hello {
@@ -1258,8 +1341,7 @@ export interface Hello {
 }
 
 export type ClientKind =
-  | "tui"
-  | "cli"
+  | "tui" | "cli"
   /** `demi-bridge` inside a Pi process Demi launched (M2-03). */
   | "bridge"
   /** `demi mcp` serving a Claude director (M4). */
@@ -1348,19 +1430,34 @@ export interface SpawnSpec {
 
 export type WorkspaceReq =
   /** An independent linked jj workspace; `base` defaults to `trunk()` or the parent snapshot. */
-  | { base?: string | null; kind: "isolated" }
+  | {
+    base?: string | null;
+    kind: "isolated";
+  }
   /** Share the caller's managed workspace, or use an unmanaged checkout if allowed. */
-  | { kind: "shared" }
-  | { workspace_id: WorkspaceId; kind: "join" };
+  | {
+    kind: "shared";
+  }
+  | {
+    workspace_id: WorkspaceId;
+    kind: "join";
+  };
 
 /**
  * MCP server selection (DESIGN §10). Resolution: dispatch, then the
  * caller's selection, then config, then `Inherit` (owner, default J).
  */
 export type McpSel =
-  | { kind: "names"; names: string[] }
-  | { kind: "inherit" }
-  | { kind: "none" };
+  | {
+    kind: "names";
+    names: string[];
+  }
+  | {
+    kind: "inherit";
+  }
+  | {
+    kind: "none";
+  };
 
 export interface Limits {
   maxTurns?: number | null;
@@ -1379,8 +1476,7 @@ export interface SendParams {
 }
 
 export type SendMode =
-  | "steer"
-  | "follow_up"
+  | "steer" | "follow_up"
   /** Steer when busy, start a turn when idle. */
   | "auto";
 
@@ -1448,8 +1544,15 @@ export type TurnStatus =
  * Demi only records the reference and passes it on every launch.
  */
 export type SessionRef =
-  | { session_file: string; harness: "pi" }
-  | { session_id: string; cwd: string; harness: "claude" }
+  | {
+    session_file: string;
+    harness: "pi";
+  }
+  | {
+    session_id: string;
+    cwd: string;
+    harness: "claude";
+  }
   | {
     agent: string;
     session_id: string;
@@ -1557,19 +1660,6 @@ export interface RemoveResult {
   jjWorkspace?: string | null;
   /** The workspace is forgotten, by this removal or an earlier forget. */
   workspaceForgotten: boolean;
-  /** The forgotten workspace was stale and its unsaved edits were kept. */
-  keptEdits?: KeptEdits | null;
-}
-
-/**
- * Edits a stale workspace held that jj had never recorded, kept by
- * `jj workspace update-stale` in a separate commit (M3-02).
- */
-export interface KeptEdits {
-  /** Short commit id (a change id may be divergent). */
-  commit: string;
-  /** The unsaved files: the commit's diff from the old working copy. */
-  files: string[];
 }
 
 /** `requests.list`: open requests, all of them by default. */
@@ -1589,8 +1679,14 @@ export interface RespondParams {
 }
 
 export type InteractionResponse =
-  | { kind: "permission"; response: RequestPermissionResponse }
-  | { kind: "elicitation"; response: CreateElicitationResponse };
+  | {
+    kind: "permission";
+    response: RequestPermissionResponse;
+  }
+  | {
+    kind: "elicitation";
+    response: CreateElicitationResponse;
+  };
 
 /** Response to a permission request. */
 export interface RequestPermissionResponse {
@@ -1617,9 +1713,13 @@ export type RequestPermissionOutcome =
    *
    * See protocol docs: [Cancellation](https://agentclientprotocol.com/protocol/prompt-turn#cancellation)
    */
-  | { outcome: "cancelled" }
+  | {
+    outcome: "cancelled";
+  }
   /** The user selected one of the provided options. */
-  | { outcome: "selected" } & SelectedPermissionOutcome;
+  | {
+    outcome: "selected";
+  } & SelectedPermissionOutcome;
 
 /** The user selected one of the provided options. */
 export interface SelectedPermissionOutcome {
@@ -1647,23 +1747,49 @@ export type CreateElicitationResponse = {
    * See protocol docs: [Extensibility](https://agentclientprotocol.com/protocol/extensibility)
    */
   _meta?: { [key: string]: unknown } | null;
-} & ({ action: "accept" } & ElicitationAcceptAction | { action: "decline" } | { action: "cancel" } | {
+} & (
+  /** The user accepted and provided content. */
+  | {
+    action: "accept";
+  } & ElicitationAcceptAction
+  /** The user declined the elicitation. */
+  | {
+    action: "decline";
+  }
+  /** The elicitation was cancelled. */
+  | {
+    action: "cancel";
+  }
   /**
    * Custom or future elicitation action.
    *
    * Values beginning with `_` are reserved for implementation-specific
    * extensions. Unknown values that do not begin with `_` are reserved for
    * future ACP variants.
+   *
+   * Agents that do not understand this action should preserve the raw
+   * payload when storing, replaying, proxying, or forwarding elicitation
+   * responses. They MUST NOT treat it as a known elicitation action.
    */
-  action: string;
-  [key: string]: unknown;
-});
+  | {
+    /**
+     * Custom or future elicitation action.
+     *
+     * Values beginning with `_` are reserved for implementation-specific
+     * extensions. Unknown values that do not begin with `_` are reserved for
+     * future ACP variants.
+     */
+    action: string;
+    [key: string]: unknown;
+  });
 
 /** Allowed wire representations for [`ElicitationContentValue`]. */
 export type ElicitationContentValue =
   /** String value accepted in elicitation response content. */
   | string
   /** Integer value accepted in elicitation response content. */
+  | number
+  /** Number value accepted in elicitation response content. */
   | number
   /** Boolean value accepted in elicitation response content. */
   | boolean
@@ -1715,10 +1841,7 @@ export interface BoardThreadSummary {
 export type ThreadId = string;
 
 /** A thread's root topic. */
-export type BoardTopic =
-  | "contract"
-  | "question"
-  | "handoff";
+export type BoardTopic = "contract" | "question" | "handoff";
 
 /** `boards.thread`: one thread and its separately paged replies. */
 export interface BoardThreadParams {
@@ -1825,6 +1948,7 @@ export interface RepoThreadSummary {
   topic: BoardTopic;
   title: string;
   createdAt: Timestamp;
+  /** Last post time. */
   updatedAt: Timestamp;
   replyCount: number;
 }

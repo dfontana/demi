@@ -368,13 +368,9 @@ pub struct AgentRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jj_workspace: Option<String>,
     /// The workspace's working copy is stale: its commit was rewritten from
-    /// another workspace. Demi updates it before the agent's next turn.
+    /// another workspace. Reconcile it there before retrying.
     #[serde(default, skip_serializing_if = "crate::is_default")]
     pub workspace_stale: bool,
-    /// What the last stale update did, e.g. the commit that kept unsaved
-    /// edits; cleared at the next check.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_notice: Option<String>,
     /// The live harness's extension status entries (Pi `setStatus`), by key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extension_status: BTreeMap<String, String>,

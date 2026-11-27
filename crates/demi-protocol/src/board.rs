@@ -100,13 +100,8 @@ pub enum BoardDraft {
 #[serde(rename_all = "camelCase")]
 pub struct BoardThreadSummary {
     pub parent_id: AgentId,
-    pub thread_id: ThreadId,
-    pub topic: BoardTopic,
-    pub title: String,
-    pub created_at: Timestamp,
-    /// Last post time.
-    pub updated_at: Timestamp,
-    pub reply_count: u32,
+    #[serde(flatten)]
+    pub summary: RepoThreadSummary,
 }
 
 /// A repository thread, local to the requested repoId.
@@ -117,6 +112,7 @@ pub struct RepoThreadSummary {
     pub topic: BoardTopic,
     pub title: String,
     pub created_at: Timestamp,
+    /// Last post time.
     pub updated_at: Timestamp,
     pub reply_count: u32,
 }

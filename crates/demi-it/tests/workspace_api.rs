@@ -755,14 +755,12 @@ fn workspaces_are_named_after_the_agent_with_an_id_suffix_on_collision() {
     assert!(names.lines().any(|n| n == want), "{names}");
 }
 
-/// M3-02: the owner squashes a settled edit out of an idle agent's commit;
-/// the workspace goes stale, and the next send updates it before the turn.
 #[test]
-fn a_stale_idle_workspace_is_updated_before_the_next_turn() {
+fn stale_workspace_refuses_diff_turn_and_relaunch_until_the_owner_updates_it() {
     let world = World::new();
+    world.config("[limits]\nmax_running = 1\n");
     let repo = world.repo("stale");
-    // Even with the repo opting into jj's automatic update, Demi must refuse
-    // an observational diff and update only at its guarded pre-turn boundary.
+    // Even a repository opt-in must not silently repair the agent's workspace.
     world.jj(
         &repo,
         &[
@@ -790,9 +788,15 @@ fn a_stale_idle_workspace_is_updated_before_the_next_turn() {
     let diff = world.demi(&["diff", "worker"]);
     assert!(!diff.status.success());
     let stderr = String::from_utf8_lossy(&diff.stderr);
-    assert!(stderr.contains("demi-worker is stale"), "{stderr}");
-    let row = world.until("worker", "show stale", |row| row["workspaceStale"] == true);
-    assert_eq!(row["workspaceNotice"], Value::Null);
+    assert!(
+        stderr.contains(workspace.to_str().unwrap()) && stderr.contains("update-stale"),
+        "{stderr}"
+    );
+    world.until("worker", "show stale", |row| row["workspaceStale"] == true);
+    let refused = world.demi(&["send", "worker", "do not start a turn"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("workspace update-stale"));
+    assert!(workspace.join("done.txt").exists());
     let ls = world.ok(&["ls"]);
     assert!(ls.contains("stale"), "{ls}");
 
@@ -804,189 +808,61 @@ fn a_stale_idle_workspace_is_updated_before_the_next_turn() {
         sql(&world, "SELECT state FROM workspaces"),
         json!([["active"]])
     );
-    let diff = world.demi(&["diff", "worker"]);
-    assert!(!diff.status.success());
-    assert!(String::from_utf8_lossy(&diff.stderr).contains("demi-worker is stale"));
+    let launches = sql(&world, "SELECT COUNT(*) FROM launches");
+    let refused = world.demi(&["send", "worker", "do not relaunch"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("workspace update-stale"));
+    assert!(workspace.join("done.txt").exists());
+    assert_eq!(sql(&world, "SELECT COUNT(*) FROM launches"), launches);
+    assert!(world.row("worker").get("held").is_none()); // synchronous refusal wasn't accepted
 
-    expect_task(&world, "next step", "ok: next step");
-    world.ok(&["send", "worker", "next step"]);
-    let show = show_until(&world, "worker", "ok: next step");
+    // Queue ordinary input to the dormant worker. Once admitted, refusal
+    // happens before the child or prompt; accepted text stays held for retry.
+    let hold = "hold capacity for stale retry";
+    world.expect_case("worker", vec![held_task(hold)]);
+    world.ok(&World::dispatch_args(&repo, "main", "blocker", hold));
+    world.until("blocker", "hold the only slot", |r| {
+        r["status"] == "thinking"
+    });
+    let launches = sql(&world, "SELECT COUNT(*) FROM launches");
     assert!(
-        !show.contains("[Demi]"),
-        "no recovery commit, no note:\n{show}"
+        world
+            .ok(&["send", "worker", "the accepted text"])
+            .contains("queued")
     );
-    let row = world.until("worker", "settle updated", |row| {
-        row["status"] == "idle" && row.get("workspaceStale").is_none()
+    world.ok(&["stop", "blocker", "--kill"]);
+    world.until("worker", "hold refused input", |r| {
+        r["lifecycle"]["state"] == "failed" && r["held"] == 1 && r["workspaceStale"] == true
     });
-    assert_eq!(row["diffstat"]["files"], 0, "{row}");
-    assert!(!workspace.join("done.txt").exists());
-    assert!(world.ok(&["diff", "worker"]).contains("(no changes)"));
+    assert_eq!(sql(&world, "SELECT COUNT(*) FROM launches"), launches);
+    assert!(!world.ok(&["show", "worker"]).contains("the accepted text"));
 
-    // A parked agent is updated before its relaunch, too.
-    fs::write(workspace.join("more.txt"), "more work\n").unwrap();
-    expect_task(&world, "record more", "more work recorded");
-    world.ok(&["send", "worker", "record more"]);
-    world.until("worker", "settle with more", |row| {
-        row["status"] == "idle" && row["diffstat"]["files"] == 1
-    });
-    world.ok(&["stop", "worker"]);
-    world.until("worker", "park", |row| {
-        row["lifecycle"]["state"] == "parked"
-    });
-    world.jj(&repo, &["squash", "--from", "demi-worker@", "--into", "@"]);
-    expect_task(&world, "after park", "ok: after park");
-    assert_eq!(
-        world.ok(&["send", "worker", "after park"]),
-        "worker: relaunched\n"
-    );
-    show_until(&world, "worker", "ok: after park");
-    let row = world.until("worker", "settle relaunched", |row| {
-        row["status"] == "idle" && row["diffstat"]["files"] == 0
-    });
-    assert!(row.get("workspaceStale").is_none(), "{row}");
-}
-
-#[test]
-fn unsnapshotted_edits_of_a_stale_workspace_are_reported_to_owner_and_agent() {
-    unsnapshotted_edits_survive(false);
-}
-
-#[test]
-fn unsnapshotted_edits_survive_an_owner_rebase_as_a_divergent_commit() {
-    unsnapshotted_edits_survive(true);
-}
-
-fn unsnapshotted_edits_survive(rebase: bool) {
-    let world = World::new();
-    let repo = world.repo(if rebase { "recover-rebase" } else { "recover" });
-    dispatch_isolated(&world, &repo, "worker");
-
-    // A settled workspace edit is folded into the owner, which rewrites the
-    // worker's parent. An additional uncommitted edit must survive the guarded
-    // stale update in its own recovery commit.
-    let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
-    fs::write(workspace.join("base.txt"), "settled work\n").unwrap();
-    expect_task(&world, "record base", "base recorded");
-    world.ok(&["send", "worker", "record base"]);
-    world.until("worker", "settle base edit", |row| {
-        row["status"] == "idle" && row["diffstat"]["files"] == 1
-    });
-    if rebase {
-        fs::write(repo.join("owner.txt"), "owner\n").unwrap();
-        world.jj(&repo, &["commit", "-m", "owner work"]);
-        world.jj(&repo, &["rebase", "-r", "demi-worker@", "-d", "@-"]);
-    } else {
-        world.jj(&repo, &["squash", "--from", "demi-worker@", "--into", "@"]);
-    }
-
-    let diff = world.demi(&["diff", "worker"]);
-    assert!(!diff.status.success());
-    assert!(String::from_utf8_lossy(&diff.stderr).contains("is stale"));
-    world.until("worker", "mark stale", |row| row["workspaceStale"] == true);
-    fs::write(workspace.join("unsaved.txt"), "unsaved worker edit\n").unwrap();
-
-    // Slash input is not given the dynamically generated stale-note prefix;
-    // the persisted notice and recovery commit below prove what refresh kept.
-    expect_task(&world, "/status", "status checked");
-    world.ok(&["send", "worker", "/status"]);
-    let row = world.until("worker", "save stale unsnapshotted edit", |row| {
-        row["status"] == "idle"
-            && row.get("workspaceStale") != Some(&json!(true))
-            && row["workspaceNotice"]
-                .as_str()
-                .is_some_and(|notice| notice.contains("unsaved.txt"))
-    });
-    let notice = row["workspaceNotice"].as_str().unwrap().to_owned();
-    assert!(notice.contains("(unsaved.txt)"), "{notice}");
-    let commit = notice_commit(&notice).to_owned();
-    let restore = notice_restore(&notice).to_owned();
-    let ls = world.ok(&["ls"]);
-    assert!(ls.contains(&format!("worker: {notice}")));
-    let show = world.ok(&["show", "worker"]);
-    assert!(
-        !show.contains("[Demi]"),
-        "slash input defers the note:\n{show}"
-    );
-    assert_eq!(
-        world.jj(
-            &repo,
-            &[
-                "--ignore-working-copy",
-                "file",
-                "show",
-                "-r",
-                &commit,
-                "unsaved.txt"
-            ]
-        ),
-        "unsaved worker edit\n"
-    );
-
-    let continuation = stale_note_prompt(&notice, "carry on");
-    expect_task(&world, &continuation, "recovery instructions received");
-    world.ok(&["send", "worker", "carry on"]);
-    let show = show_until(&world, "worker", "recovery instructions received");
-    assert!(show.contains("[Demi] Your workspace was stale"), "{show}");
-    assert!(show.contains(&restore), "{show}");
-    assert!(show.contains(&commit), "{show}");
-    let row = world.until("worker", "settle recovery prompt", |row| {
-        row["status"] == "idle" && row.get("workspaceStale").is_none()
-    });
-    assert!(row.get("workspaceStale").is_none(), "{row}");
-
-    // Following the report's command restores only the unsnapshotted file.
-    let at = world.commit_id(&workspace, "@");
-    let restored = world
-        .cmd("sh")
+    // Ordinary owner jj honors the repository opt-in, unlike every Demi command.
+    let native = world
+        .cmd("jj")
         .current_dir(&workspace)
-        .args(["-c", &restore])
+        .arg("status")
         .output()
         .unwrap();
     assert!(
-        restored.status.success(),
+        native.status.success(),
         "{}",
-        String::from_utf8_lossy(&restored.stderr)
+        String::from_utf8_lossy(&native.stderr)
     );
-    let changed = world.jj(
-        &workspace,
-        &["diff", "--name-only", "--from", &at, "--to", "@"],
-    );
-    assert_eq!(changed, "unsaved.txt\n");
-    assert_eq!(
-        fs::read_to_string(workspace.join("unsaved.txt")).unwrap(),
-        "unsaved worker edit\n"
-    );
-}
+    assert!(!workspace.join("done.txt").exists());
 
-fn notice_commit(notice: &str) -> &str {
-    notice
-        .strip_prefix("unsaved edits kept in commit ")
-        .unwrap_or_else(|| panic!("unexpected workspace notice: {notice}"))
-        .split_whitespace()
-        .next()
-        .unwrap()
-}
-
-fn notice_restore(notice: &str) -> &str {
-    notice
-        .split("run `")
-        .nth(1)
-        .unwrap_or_else(|| panic!("notice lacks restore command: {notice}"))
-        .split('`')
-        .next()
-        .unwrap()
-}
-
-fn stale_note_prompt(notice: &str, input: &str) -> String {
-    let rest = notice
-        .strip_prefix("unsaved edits kept in commit ")
-        .unwrap_or_else(|| panic!("unexpected workspace notice: {notice}"));
-    let files = rest.split_once(" (").unwrap().1.split_once("):").unwrap().0;
-    let commit = notice_commit(notice);
-    let restore = notice_restore(notice);
-    format!(
-        "[Demi] Your workspace was stale (its commit was rewritten outside this workspace) and has been updated. Edits you made that weren't recorded yet ({files}) were saved in commit {commit}. Before continuing, bring back exactly those files with `{restore}`. It restores whole files: if one of them was already taken from your workspace (it may be in your parent commits now) or you changed it again since, check the result with `jj diff` and merge by hand. Then run `jj abandon {commit}` so the saved commit doesn't linger.\n\n{input}"
-    )
+    expect_task(&world, "the accepted text", "handled after retry");
+    world.ok(&["resume", "worker"]);
+    let show = show_until(&world, "worker", "handled after retry");
+    assert_eq!(show.matches("the accepted text").count(), 1, "{show}");
+    let row = world.until("worker", "settle updated", |row| {
+        row["status"] == "idle"
+            && row.get("workspaceStale").is_none()
+            && row["diffstat"]["files"] == 0
+    });
+    assert!(row.get("held").is_none(), "{row}");
+    assert!(!workspace.join("done.txt").exists());
+    assert!(world.ok(&["diff", "worker"]).contains("(no changes)"));
 }
 
 fn dispatch_isolated_quiet(world: &World, repo: &Path, name: &str) -> Output {
@@ -1099,10 +975,8 @@ fn concurrent_same_slug_dispatches_from_two_workspaces_of_one_repo_get_distinct_
     assert_eq!(names.len(), pairs.len(), "{names:?}");
 }
 
-/// Re-review P3: forgetting a stale workspace reports the commit jj kept
-/// its unsaved edits in, and a forgotten workspace's name leaves `demi ls`.
 #[test]
-fn forgetting_a_stale_workspace_reports_its_kept_edits() {
+fn stale_forget_preserves_the_workspace_until_the_owner_reconciles_it() {
     let world = World::new();
     let repo = world.repo("gone");
     dispatch_isolated(&world, &repo, "old");
@@ -1119,228 +993,21 @@ fn forgetting_a_stale_workspace_reports_its_kept_edits() {
     fs::write(workspace.join("late.txt"), "unsaved\n").unwrap();
     assert!(world.ok(&["ls"]).contains("(demi-old@)"));
 
+    let refused = world.demi(&["forget", "old", "--delete-dir"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("workspace update-stale"));
+    assert_eq!(
+        fs::read_to_string(workspace.join("late.txt")).unwrap(),
+        "unsaved\n"
+    );
+    assert!(world.ok(&["ls"]).contains("(demi-old@)"));
+    world.jj(&workspace, &["workspace", "update-stale"]);
     let out = world.ok(&["forget", "old", "--delete-dir"]);
     assert!(out.contains("old: forgotten; directory deleted"), "{out}");
-    let line = out
-        .lines()
-        .find(|l| l.contains("unsaved edits (late.txt) were kept in commit "))
-        .unwrap_or_else(|| panic!("{out}"));
-    let commit = line
-        .split("kept in commit ")
-        .nth(1)
-        .unwrap()
-        .split('.')
-        .next()
-        .unwrap();
-    let files = world.jj(
-        &repo,
-        &["--ignore-working-copy", "diff", "--name-only", "-r", commit],
-    );
-    assert!(files.contains("late.txt"), "{files}");
     assert!(!workspace.exists());
     let ls = world.ok(&["ls"]);
     assert!(!ls.contains("(demi-old@)"), "{ls}");
     assert_eq!(world.row("old").get("jjWorkspace"), None);
-}
-
-/// Two stale workspaces retain their own unsnapshotted files in distinct jj
-/// commits when forgotten; neither workspace's files are attributed to the other.
-#[test]
-fn stale_workspace_forget_attributes_kept_edits_to_each_workspace() {
-    let world = World::new();
-    let repo = world.repo("stale-pair");
-    for name in ["p", "q"] {
-        world.dispatch_isolated(&repo, "main", name, "seed workspace");
-        world.idle(name);
-        let workspace = PathBuf::from(world.row(name)["cwd"].as_str().unwrap());
-        fs::write(workspace.join(format!("{name}-done.txt")), "settled work\n").unwrap();
-        let prompt = format!("{name}: record settled work");
-        expect_task(&world, &prompt, "settled work recorded");
-        world.ok(&["send", name, &prompt]);
-        world.until(name, "snapshot settled work", |row| {
-            row["status"] == "idle" && row["diffstat"]["files"] == 1
-        });
-    }
-    for name in ["p", "q"] {
-        world.jj(
-            &repo,
-            &["squash", "--from", &format!("demi-{name}@"), "--into", "@"],
-        );
-        let workspace = PathBuf::from(world.row(name)["cwd"].as_str().unwrap());
-        fs::write(
-            workspace.join(format!("{name}-late.txt")),
-            format!("late {name}\n"),
-        )
-        .unwrap();
-        world.ok(&["stop", name]);
-        world.until(name, "park", |row| row["lifecycle"]["state"] == "parked");
-    }
-
-    let kept_commit = |name: &str| {
-        let output = world.ok(&["forget", name, "--delete-dir"]);
-        let file = format!("{name}-late.txt");
-        let line = output
-            .lines()
-            .find(|line| line.contains(&format!("unsaved edits ({file}) were kept in commit ")))
-            .unwrap_or_else(|| panic!("{name} missing its kept edit: {output}"));
-        line.split("kept in commit ")
-            .nth(1)
-            .unwrap()
-            .split('.')
-            .next()
-            .unwrap()
-            .to_owned()
-    };
-    let p_commit = kept_commit("p");
-    let q_commit = kept_commit("q");
-    assert_ne!(p_commit, q_commit);
-    for (name, own, other) in [
-        ("p", &p_commit, "q-late.txt"),
-        ("q", &q_commit, "p-late.txt"),
-    ] {
-        let files = world.jj(
-            &repo,
-            &["--ignore-working-copy", "diff", "--name-only", "-r", own],
-        );
-        assert!(
-            files.lines().any(|file| file == format!("{name}-late.txt")),
-            "{name} commit lost its unsnapshotted edit: {files}"
-        );
-        assert!(
-            files
-                .lines()
-                .all(|file| file.starts_with(&format!("{name}-"))),
-            "{name} commit contains another workspace's edit: {files}"
-        );
-        assert!(
-            !files.contains(other),
-            "{name} commit contains another workspace's late edit: {files}"
-        );
-    }
-}
-
-/// Concurrent stale updates each preserve and report only their own workspace's
-/// unsnapshotted files to the owner and the corresponding agent.
-#[test]
-fn concurrent_stale_updates_attribute_each_kept_commit_to_its_agent() {
-    let world = World::new();
-    let repo = world.repo("stale-pair-update");
-    for name in ["p", "q"] {
-        dispatch_isolated(&world, &repo, name);
-    }
-    for name in ["p", "q"] {
-        let workspace = PathBuf::from(world.row(name)["cwd"].as_str().unwrap());
-        fs::write(workspace.join(format!("{name}-done.txt")), "settled work\n").unwrap();
-        let prompt = format!("{name}: record settled work");
-        expect_task(&world, &prompt, "settled work recorded");
-        world.ok(&["send", name, &prompt]);
-        world.until(name, "settle workspace edit", |row| {
-            row["status"] == "idle" && row["diffstat"]["files"] == 1
-        });
-        world.jj(
-            &repo,
-            &["squash", "--from", &format!("demi-{name}@"), "--into", "@"],
-        );
-        fs::write(
-            workspace.join(format!("{name}-late.txt")),
-            format!("late {name}\n"),
-        )
-        .unwrap();
-    }
-    for name in ["p", "q"] {
-        let diff = world.demi(&["diff", name]);
-        assert!(!diff.status.success());
-        assert!(String::from_utf8_lossy(&diff.stderr).contains("is stale"));
-    }
-
-    for (_, prompt, output) in [
-        ("p", "/status", "p status checked"),
-        ("q", "/help", "q help checked"),
-    ] {
-        expect_task(&world, prompt, output);
-    }
-    std::thread::scope(|scope| {
-        let world_ref = &world;
-        let sends: Vec<_> = [("p", "/status"), ("q", "/help")]
-            .into_iter()
-            .map(|(name, prompt)| scope.spawn(move || world_ref.ok(&["send", name, prompt])))
-            .collect();
-        let outputs: Vec<_> = sends.into_iter().map(|send| send.join().unwrap()).collect();
-        assert!(
-            outputs.iter().any(|output| output == "p: sent\n"),
-            "{outputs:?}"
-        );
-        assert!(
-            outputs.iter().any(|output| output == "q: sent\n"),
-            "{outputs:?}"
-        );
-    });
-
-    let mut updates = Vec::new();
-    for (name, other) in [("p", "q"), ("q", "p")] {
-        let file = format!("{name}-late.txt");
-        let row = world.until(name, "report its kept commit", |row| {
-            row["status"] == "idle"
-                && row["workspaceNotice"]
-                    .as_str()
-                    .is_some_and(|notice| notice.contains(&file))
-        });
-        let notice = row["workspaceNotice"].as_str().unwrap().to_owned();
-        assert!(!notice.contains(&format!("{other}-late.txt")), "{notice}");
-        let commit = notice_commit(&notice).to_owned();
-        let restore = notice_restore(&notice).to_owned();
-        assert_eq!(
-            world.jj(
-                &repo,
-                &[
-                    "--ignore-working-copy",
-                    "file",
-                    "show",
-                    "-r",
-                    &commit,
-                    &file
-                ]
-            ),
-            format!("late {name}\n")
-        );
-        updates.push((name, other, notice, commit, restore));
-    }
-    assert_ne!(updates[0].3, updates[1].3);
-    let ls = world.ok(&["ls"]);
-    for (name, _, notice, _, _) in &updates {
-        assert!(ls.contains(&format!("{name}: {notice}")), "{ls}");
-    }
-
-    for (name, _, notice, _, _) in &updates {
-        let continuation = stale_note_prompt(notice, "carry on");
-        expect_task(
-            &world,
-            &continuation,
-            &format!("{name} recovery instructions received"),
-        );
-    }
-    std::thread::scope(|scope| {
-        let world_ref = &world;
-        let sends: Vec<_> = updates
-            .iter()
-            .map(|(name, ..)| scope.spawn(move || world_ref.ok(&["send", name, "carry on"])))
-            .collect();
-        for send in sends {
-            send.join().unwrap();
-        }
-    });
-    for (name, other, _, commit, restore) in &updates {
-        let expected = format!("{name} recovery instructions received");
-        let show = show_until(&world, name, &expected);
-        assert!(show.contains("[Demi] Your workspace was stale"), "{show}");
-        assert!(show.contains(restore), "{show}");
-        assert!(show.contains(commit), "{show}");
-        assert!(!show.contains(&format!("{other}-late.txt")), "{show}");
-        assert!(
-            !show.contains(&updates.iter().find(|u| u.0 == *other).unwrap().3),
-            "{show}"
-        );
-    }
 }
 
 /// Observe the actual environment at the harness launch boundary, without

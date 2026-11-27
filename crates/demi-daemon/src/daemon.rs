@@ -52,15 +52,6 @@ pub(crate) const RESUME_MESSAGE: &str = "Demi: your previous turn was interrupte
 this was not a rejection of your last action. Re-check the current state (files, workspace, \
 running processes) before repeating any side effect, then continue the task.";
 
-/// What a workspace forget did beyond forgetting it.
-#[derive(Debug, Default)]
-pub struct Forgot {
-    /// A stale workspace's unsaved edits, kept in a separate commit.
-    pub kept_edits: Option<demi_protocol::workspace::KeptEdits>,
-    /// Why the cache directory could not be deleted (the forget stands).
-    pub cache_warning: Option<String>,
-}
-
 #[derive(Debug, Clone)]
 pub struct Config {
     pub paths: Paths,
@@ -152,10 +143,8 @@ pub struct Daemon {
     pub(crate) shutdown: watch::Sender<bool>,
     /// Serializes global director ensure/replace operations in one daemon.
     director_lock: AsyncMutex<()>,
-    /// Per repository (canonical owning store root, shared by all of its
-    /// workspaces): serializes Demi's workspace naming
-    /// and `jj workspace add`, and its update-stale with the head queries
-    /// that attribute a kept commit (M3-02/03).
+    /// Serializes mutations, snapshots and destructive user checks across
+    /// all workspaces of the same canonical owning store.
     repo_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
     pub started: Instant,
     pub deliveries: crate::delivery::Router,
@@ -297,7 +286,6 @@ impl Daemon {
         if never_created && let Some(workspace) = ws.take() {
             self.reg.forget_workspace(&workspace.id)?;
         }
-        let mut forgot = Forgot::default();
         let forget = workspace != RemoveWorkspace::Keep;
         if forget && rec.workspace_id.is_some() && !never_created {
             let ws = ws.as_ref().ok_or("workspace metadata missing")?;
@@ -323,29 +311,16 @@ impl Daemon {
                     base: ws.base.clone(),
                 };
                 let (jj, root) = (self.cfg.jj.clone(), self.cfg.paths.workspaces());
-                forgot.kept_edits = tokio::task::spawn_blocking(move || {
+                let result = tokio::task::spawn_blocking(move || {
                     jj.forget_failed_create(&root, &plan, delete_dir)
                 })
                 .await
-                .map_err(ctx("failed workspace cleanup task"))?
-                .map_err(|e| e.to_string())?;
+                .map_err(ctx("failed workspace cleanup task"))?;
+                self.workspace_result(&ws.id, result)?;
                 self.reg.forget_workspace(&ws.id)?;
-            } else {
-                forgot = self.forget_workspace(ws, delete_dir, Some(id)).await?;
-            }
-            if let Some(warning) = &forgot.cache_warning {
-                // Removing the agent now would orphan the cache. Keep the
-                // row so the same removal can finish once the cause is fixed;
-                // the retry won't see the kept edits again, so name them now.
-                let kept = forgot.kept_edits.as_ref().map_or(String::new(), |k| {
-                    format!(
-                        "; the stale workspace's unsaved edits ({}) were kept in commit {}",
-                        k.files.join(", "),
-                        k.commit
-                    )
-                });
+            } else if let Some(warning) = self.forget_workspace(ws, delete_dir, Some(id)).await? {
                 return Err(format!(
-                    "workspace forgotten and its directory deleted, but {warning}; agent kept; retry the removal after fixing it{kept}"
+                    "workspace forgotten and its directory deleted, but {warning}; agent kept; retry the removal after fixing it"
                 ));
             }
         }
@@ -361,7 +336,6 @@ impl Daemon {
                 .as_ref()
                 .is_some_and(|w| forget || w.state == WorkspaceState::Forgotten),
             jj_workspace: ws.map(|w| w.jj_name),
-            kept_edits: forgot.kept_edits,
         })
     }
 
@@ -383,7 +357,7 @@ impl Daemon {
         ws: &WorkspaceRecord,
         delete_dir: bool,
         except: Option<&AgentId>,
-    ) -> Result<Forgot> {
+    ) -> Result<Option<String>> {
         // Serialize the user check and destruction with the final workspace
         // recheck before a launch or an attach can acquire writer authority.
         let _repo_lock = self.repo_lock(&ws.repo_root).await;
@@ -431,10 +405,7 @@ impl Daemon {
                 .await
                 .err()
                 .map(|error| format!("cache directory not deleted: {error}"));
-            return Ok(Forgot {
-                kept_edits: None,
-                cache_warning,
-            });
+            return Ok(cache_warning);
         }
         let plan = crate::workspace::Plan {
             repo: ws.repo_root.clone(),
@@ -443,10 +414,11 @@ impl Daemon {
             base: ws.base.clone(),
         };
         let (jj, root, owned) = (self.cfg.jj.clone(), self.cfg.paths.workspaces(), ws.owned);
-        let kept = tokio::task::spawn_blocking(move || jj.forget(&root, &plan, owned, delete_dir))
-            .await
-            .map_err(ctx("jj forget task"))?
-            .map_err(|e| e.to_string())?;
+        let result =
+            tokio::task::spawn_blocking(move || jj.forget(&root, &plan, owned, delete_dir))
+                .await
+                .map_err(ctx("jj forget task"))?;
+        self.workspace_result(&ws.id, result)?;
         // jj has forgotten it: record that before the best-effort cache
         // delete, so a cache failure can't leave the workspace shown active.
         self.reg.forget_workspace(&ws.id)?;
@@ -460,10 +432,7 @@ impl Daemon {
         } else {
             None
         };
-        Ok(Forgot {
-            kept_edits: kept,
-            cache_warning,
-        })
+        Ok(cache_warning)
     }
 
     /// Agents that may use the workspace now or after a restart: members by
@@ -506,7 +475,7 @@ impl Daemon {
     pub(crate) async fn lock_launch_workspace(
         self: &Arc<Self>,
         rec: &AgentRecord,
-    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+    ) -> Result<Option<(WorkspaceRecord, tokio::sync::OwnedMutexGuard<()>)>> {
         let Some(workspace) = crate::cache::launch_workspace(self, rec)? else {
             match std::fs::canonicalize(&rec.cwd) {
                 Ok(cwd) => self.reject_cwd_only_membership(&cwd)?,
@@ -544,7 +513,7 @@ impl Daemon {
         .await
         .map_err(ctx("workspace verification task"))?
         .map_err(|e| format!("agent workspace verification: {e}"))?;
-        Ok(Some(guard))
+        Ok(Some((current, guard)))
     }
 
     /// Holds this repository's workspace lock (see `repo_locks`). `dir` is
@@ -567,12 +536,41 @@ impl Daemon {
         lock.lock_owned().await
     }
 
-    /// A jj command in the workspace reported it stale: show it on every
-    /// row using it.
-    pub fn mark_workspace_stale(&self, id: &WorkspaceId) {
-        if self.reg.set_workspace_stale(id, true) {
+    /// Record whether the workspace is stale for all of its members.
+    pub(crate) fn workspace_result<T>(
+        &self,
+        id: &WorkspaceId,
+        result: crate::workspace::Result<T>,
+    ) -> Result<T> {
+        let stale = match &result {
+            Ok(_) => false,
+            Err(error) if error.is_stale() => true,
+            Err(error) => return Err(error.to_string()),
+        };
+        if self.reg.set_workspace_stale(id, stale) {
             self.publish_workspace_rows(id);
         }
+        result.map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn workspace_diff(
+        self: &Arc<Self>,
+        agent: &AgentRecord,
+    ) -> Result<Option<String>> {
+        let Some((ws, _guard)) = self.lock_launch_workspace(agent).await? else {
+            return Ok(None);
+        };
+        let base = ws.base_commit.ok_or("workspace has no pinned base")?;
+        let (jj, path) = (self.cfg.jj.clone(), ws.path);
+        let result = tokio::task::spawn_blocking(move || jj.diff_with_stat(&path, &base))
+            .await
+            .map_err(ctx("jj diff task"))?;
+        if let Ok((_, stat)) = &result {
+            self.reg.set_workspace_diffstat(&ws.id, stat)?;
+        }
+        let (diff, _) = self.workspace_result(&ws.id, result)?;
+        self.publish_row(&agent.id);
+        Ok(Some(diff))
     }
 
     fn publish_workspace_rows(&self, id: &WorkspaceId) {

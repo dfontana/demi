@@ -66,7 +66,7 @@ fn board_reads_require_the_advertised_capability_and_use_the_selected_parent_sco
     assert!(matches!(
         result,
         demi_tui::BoardReadResult::Threads(page)
-            if page.items.first().is_some_and(|item| item.title == "schema")
+            if page.items.first().is_some_and(|item| item.summary.title == "schema")
     ));
     drop(host);
     peer.join().unwrap();

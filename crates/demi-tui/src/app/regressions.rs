@@ -4672,15 +4672,11 @@ fn agent_header_omits_cache_to_keep_diff_and_workspace_warnings_visible() {
         removed: 7,
     });
     agent.workspace_stale = true;
-    agent.workspace_notice = Some("kept edits".into());
     // The old cache segment consumed the space now used by this entire diff.
     let compact = &header_lines(&agent, 60)[1];
     assert!(compact.contains("diff 2 files +42 -7"), "{compact}");
     let wide = &header_lines(&agent, 80)[1];
-    assert!(
-        wide.ends_with("diff 2 files +42 -7 · stale · kept edits"),
-        "{wide}"
-    );
+    assert!(wide.ends_with("diff 2 files +42 -7 · stale"), "{wide}");
     for line in [compact, wide] {
         assert!(
             !line.contains("hit") && !line.contains("r9.9m") && !line.contains("w123m"),
@@ -6322,7 +6318,6 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
 fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
     use crate::app::remove::RemoveChoice;
     use demi_protocol::history::{RemoveResult, RemoveWorkspace};
-    use demi_protocol::workspace::KeptEdits;
     let mut solo = stopped("solo");
     solo.workspace_id = Some("ws-solo".into());
     solo.jj_workspace = Some("demi-solo".into());
@@ -6342,29 +6337,18 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
         matches!(&app.pending, Some(Work::Remove { choice, .. }) if *choice == RemoveChoice::Forget),
         "a second choice is not queued"
     );
-    let result = |forgotten, kept_edits| RemoveResult {
+    let result = |forgotten| RemoveResult {
         workspace_id: Some("ws-solo".into()),
         workspace_path: Some("/ws/solo".into()),
         jj_workspace: Some("demi-solo".into()),
         workspace_forgotten: forgotten,
-        kept_edits,
     };
 
-    let kept = KeptEdits {
-        commit: "abc123".into(),
-        files: vec!["src/a.rs".into(), "b.txt".into()],
-    };
-    app.removed(
-        &"solo".into(),
-        RemoveChoice::Forget,
-        Ok(result(true, Some(kept))),
-    );
+    app.removed(&"solo".into(), RemoveChoice::Forget, Ok(result(true)));
     assert!(!app.mutation_pending);
     let text = screen(&mut app, 120, 30);
     assert!(text.contains("Removed solo."), "{text}");
     assert!(text.contains("directory kept at /ws/solo"), "{text}");
-    assert!(text.contains("unsaved edits (src/a.rs, b.txt)"), "{text}");
-    assert!(text.contains("jj abandon abc123"), "{text}");
     app.key(key('x'));
     assert!(app.remove.is_none(), "any key closes the result");
 
@@ -6384,7 +6368,7 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
     app.key(key('x'));
 
     // Keep: the CLI's hint names the jj workspace to forget.
-    app.removed(&"solo".into(), RemoveChoice::Keep, Ok(result(false, None)));
+    app.removed(&"solo".into(), RemoveChoice::Keep, Ok(result(false)));
     let text = screen(&mut app, 120, 30);
     assert!(text.contains("Workspace kept at /ws/solo"), "{text}");
     assert!(

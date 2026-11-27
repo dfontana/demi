@@ -1,11 +1,10 @@
 //! The Pi extension is embedded beside the adapter that owns Pi argv, then
 //! installed from immutable source into Demi's XDG data directory.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
 
@@ -52,7 +51,6 @@ const SOURCES: &[(&str, &[u8])] = &[
     ),
     ("util.ts", include_bytes!("../../../../bridge/src/util.ts")),
 ];
-static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Install the bridge and return its entry point. Existing files must already
 /// be regular, byte-identical and 0600: refuse mismatches without replacing or
@@ -104,58 +102,24 @@ fn private_dir(path: &Path) -> Result<(), String> {
 }
 
 fn write_or_verify(dir: &Path, name: &str, expected: &[u8]) -> Result<(), String> {
-    let destination = dir.join(name);
-    match fs::symlink_metadata(&destination) {
-        Ok(meta) => {
-            if !meta.file_type().is_file() {
-                return Err(format!(
-                    "demi bridge: installed {} is not a regular file",
-                    destination.display()
-                ));
+    let path = dir.join(name);
+    let inspect = || path.symlink_metadata();
+    let meta = inspect()
+        .or_else(|error| {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
             }
-            verify_contents(&destination, expected)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            atomic_write(dir, &destination, name, expected)?;
-            verify_contents(&destination, expected)
-        }
-        Err(e) => Err(format!(
-            "demi bridge: inspect installed file {}: {e}",
-            destination.display()
-        )),
+            install_missing(dir, &path, expected)?;
+            inspect()
+        })
+        .map_err(|e| format!("demi bridge: inspect or install {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "demi bridge: installed {} is not a regular file",
+            path.display()
+        ));
     }
-}
-
-fn atomic_write(dir: &Path, destination: &Path, name: &str, contents: &[u8]) -> Result<(), String> {
-    let temp = dir.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    let write_result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(|e| format!("create temporary bridge file {}: {e}", temp.display()))?;
-        file.write_all(contents)
-            .map_err(|e| format!("write temporary bridge file {}: {e}", temp.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("flush temporary bridge file {}: {e}", temp.display()))?;
-        drop(file);
-        fs::rename(&temp, destination)
-            .map_err(|e| format!("install bridge file {}: {e}", destination.display()))?;
-        Ok::<_, String>(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    write_result
-}
-
-fn verify_contents(path: &Path, expected: &[u8]) -> Result<(), String> {
-    let contents = fs::read(path)
+    let contents = fs::read(&path)
         .map_err(|e| format!("demi bridge: verify installed file {}: {e}", path.display()))?;
     if contents != expected {
         return Err(format!(
@@ -163,19 +127,26 @@ fn verify_contents(path: &Path, expected: &[u8]) -> Result<(), String> {
             path.display()
         ));
     }
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        format!(
-            "demi bridge: inspect installed file {}: {e}",
-            path.display()
-        )
-    })?;
-    if !meta.file_type().is_file() || meta.permissions().mode() & 0o777 != 0o600 {
+    let meta = inspect().map_err(|e| format!("demi bridge: inspect {}: {e}", path.display()))?;
+    if !meta.is_file() || meta.permissions().mode() & 0o777 != 0o600 {
         return Err(format!(
             "demi bridge: installed file {} is not a private 0600 file",
             path.display()
         ));
     }
     Ok(())
+}
+
+/// A racing installer may win; the caller verifies its file just like our own.
+fn install_missing(dir: &Path, path: &Path, expected: &[u8]) -> io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(expected)?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error),
+    }
 }
 
 #[cfg(test)]
@@ -237,12 +208,16 @@ mod tests {
 
     #[test]
     fn refuses_a_modified_content_addressed_install() {
-        for &(name, _) in SOURCES {
+        for &(name, expected) in SOURCES {
             let temp = tempfile::tempdir().unwrap();
             let data = temp.path().join("data").join("demi");
             let index = install(&data).unwrap();
             let path = index.parent().unwrap().join(name);
             fs::write(&path, "modified extension").unwrap();
+            // Simulate another creator winning after the installer's NotFound check.
+            let inode = path.metadata().unwrap().ino();
+            install_missing(path.parent().unwrap(), &path, expected).unwrap();
+            assert_eq!(path.metadata().unwrap().ino(), inode);
             let error = install(&data).unwrap_err();
             assert!(error.contains(&path.display().to_string()), "{error}");
             assert!(

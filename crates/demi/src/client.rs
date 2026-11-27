@@ -858,12 +858,7 @@ mod tests {
         };
         assert_eq!(timeouts.reply("agents.list"), TEST_TIMEOUT);
         let mut client = Client::from_stream(client_stream, timeouts).unwrap();
-        let result = client
-            .compact(demi_protocol::control::CompactParams {
-                id: AgentId::from("agent"),
-                instructions: None,
-            })
-            .unwrap();
+        let result = client.compact(AgentId::from("agent"), None).unwrap();
         assert_eq!(result.tokens_before, Some(9));
         assert!(!client.poisoned);
         daemon.join().unwrap();

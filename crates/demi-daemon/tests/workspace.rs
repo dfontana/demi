@@ -534,141 +534,41 @@ fn refusals() {
     ));
 }
 
-/// Probe and update like the daemon does before a turn.
-fn update(sb: &Sandbox, plan: &workspace::Plan) -> Option<demi_protocol::workspace::KeptEdits> {
-    let op = sb.jj.stale_since(&plan.path).unwrap().expect("stale");
-    sb.jj.update_stale(&plan.path, &plan.name, &op).unwrap()
-}
-
-/// Runs the kept commit's restore command in the workspace, exactly as the
-/// agent is told to, and returns the files it changed in `@`.
-fn follow(
-    sb: &Sandbox,
-    plan: &workspace::Plan,
-    kept: &demi_protocol::workspace::KeptEdits,
-) -> Vec<String> {
-    let at = sb.sh(
-        &plan.path,
-        "jj",
-        &["log", "--no-graph", "-r", "@", "-T", "commit_id"],
-    );
-    sb.sh(&plan.path, "sh", &["-c", &workspace::restore_command(kept)]);
-    let changed = sb.sh(
-        &plan.path,
-        "jj",
-        &["diff", "--name-only", "--from", &at, "--to", "@"],
-    );
-    changed.lines().map(str::to_owned).collect()
-}
-
-/// M3-02: the owner rewrites an agent's working-copy commit from their own
-/// workspace; the agent's workspace goes stale until `update-stale`.
 #[test]
-fn stale_workspace_is_detected_and_updated() {
+fn neither_forget_path_can_unregister_a_stale_workspace() {
     let sb = Sandbox::new();
     let repo = sb.repo("proj", false);
     let plan = workspace::plan(&sb.workspaces, &repo, "s1", "demi-s1".into(), Some("main"));
-    let created = sb.jj.create_from(&plan, &plan.repo).unwrap();
-    assert!(
+    sb.jj.create_from(&plan, &plan.repo).unwrap();
+    fs::write(plan.path.join("done.txt"), "agent\n").unwrap();
+    sb.jj.snapshot(&plan.path).unwrap();
+    sb.sh(
+        &repo,
+        "jj",
+        &["squash", "--from", "demi-s1@", "--into", "@"],
+    );
+    fs::write(plan.path.join("late.txt"), "unsaved\n").unwrap();
+    for error in [
+        sb.jj.forget(&sb.workspaces, &plan, true, true).unwrap_err(),
         sb.jj
-            .workspace_names(&repo)
-            .unwrap()
-            .contains(&"demi-s1".to_owned())
-    );
-    assert!(sb.jj.stale_since(&plan.path).unwrap().is_none());
-
-    // Clean case: the edit was snapshotted before the owner squashed it out.
-    fs::write(plan.path.join("b.txt"), "agent\n").unwrap();
-    sb.jj.snapshot(&plan.path).unwrap();
-    sb.sh(
-        &repo,
-        "jj",
-        &["squash", "--from", "demi-s1@", "--into", "@"],
-    );
-    let err = sb
-        .jj
-        .diffstat(&plan.path, &created.base_commit)
-        .unwrap_err();
-    assert!(err.is_stale(), "{err}");
-    assert!(err.stale_op().is_some(), "{err}");
-    assert_eq!(update(&sb, &plan), None);
-    assert!(sb.jj.stale_since(&plan.path).unwrap().is_none());
-    assert!(
-        !plan.path.join("b.txt").exists(),
-        "the edit moved to the owner"
+            .forget_failed_create(&sb.workspaces, &plan, true)
+            .unwrap_err(),
+    ] {
+        assert!(error.is_stale(), "{error}");
+        assert!(error.to_string().contains(plan.path.to_str().unwrap()));
+    }
+    assert!(sb.jj.workspace_names(&repo).unwrap().contains(&plan.name));
+    assert_eq!(
+        fs::read_to_string(plan.path.join("late.txt")).unwrap(),
+        "unsaved\n"
     );
 
-    // Squash-out with an unsaved edit: jj keeps the old commit (with the
-    // file the owner already took) plus the edit; only the edit is reported
-    // and following the command brings back only it.
-    fs::write(plan.path.join("c.txt"), "x\n").unwrap();
-    sb.jj.snapshot(&plan.path).unwrap();
-    sb.sh(
-        &repo,
-        "jj",
-        &["squash", "--from", "demi-s1@", "--into", "@"],
-    );
-    fs::write(plan.path.join("d.txt"), "unsaved\n").unwrap();
-    let kept = update(&sb, &plan).expect("kept");
-    assert_eq!(kept.files, ["d.txt"]);
-    let all = sb.sh(
-        &repo,
-        "jj",
-        &[
-            "--ignore-working-copy",
-            "diff",
-            "--name-only",
-            "-r",
-            &kept.commit,
-        ],
-    );
-    assert!(
-        all.contains("c.txt"),
-        "the kept commit also holds landed work: {all}"
-    );
-    assert_eq!(follow(&sb, &plan, &kept), ["d.txt"]);
-    assert!(!plan.path.join("c.txt").exists());
-
-    // Rebase case: the kept commit is a divergent sibling sharing the new
-    // `@`'s change id; it is still found and named by commit id. Paths with
-    // spaces are quoted.
-    fs::write(plan.path.join("g.txt"), "z\n").unwrap();
-    sb.jj.snapshot(&plan.path).unwrap();
-    fs::write(repo.join("owner.txt"), "owner\n").unwrap();
-    sb.sh(&repo, "jj", &["commit", "-m", "owner work"]);
-    sb.sh(&repo, "jj", &["rebase", "-r", "demi-s1@", "-d", "@-"]);
-    fs::write(plan.path.join("h.txt"), "unsaved\n").unwrap();
-    fs::write(plan.path.join("sp ace.txt"), "unsaved\n").unwrap();
-    let kept = update(&sb, &plan).expect("kept");
-    assert_eq!(kept.files, ["h.txt", "sp ace.txt"]);
-    let divergent = sb.sh(
-        &repo,
-        "jj",
-        &[
-            "--ignore-working-copy",
-            "log",
-            "--no-graph",
-            "-r",
-            &kept.commit,
-            "-T",
-            "divergent",
-        ],
-    );
-    assert_eq!(divergent, "true");
-    assert_eq!(follow(&sb, &plan, &kept), ["h.txt", "sp ace.txt"]);
-
-    // A stale Demi-owned workspace can still be forgotten and deleted.
-    fs::write(plan.path.join("f.txt"), "y\n").unwrap();
-    sb.jj.snapshot(&plan.path).unwrap();
-    sb.sh(
-        &repo,
-        "jj",
-        &["squash", "--from", "demi-s1@", "--into", "@"],
-    );
-    fs::write(plan.path.join("e.txt"), "unsaved\n").unwrap();
-    sb.jj.forget(&sb.workspaces, &plan, true, true).unwrap();
+    sb.sh(&plan.path, "jj", &["workspace", "update-stale"]);
+    sb.jj
+        .forget_failed_create(&sb.workspaces, &plan, true)
+        .unwrap();
     assert!(!plan.path.exists());
-    let all = sb.sh(
+    let kept = sb.sh(
         &repo,
         "jj",
         &[
@@ -678,14 +578,14 @@ fn stale_workspace_is_detected_and_updated() {
             "-r",
             "all()",
             "-T",
-            "change_id ++ \"\\n\"",
+            "commit_id",
             "--",
-            "e.txt",
+            "late.txt",
         ],
     );
     assert!(
-        !all.trim().is_empty(),
-        "the unsaved edit survives as a commit"
+        !kept.is_empty(),
+        "owner can inspect the edit kept by native jj"
     );
 }
 

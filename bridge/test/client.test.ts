@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BridgeDeadlineError, BridgeDisconnectedError, BridgeRpcError, BridgeStaleEpochError, BridgeUncertainError, createBridgeClient } from "../src/client.ts";
@@ -52,11 +51,16 @@ class Peer {
 }
 
 async function withPeer(handler: PeerHandler, run: (peer: Peer) => Promise<void>): Promise<void> {
-  const directory = await mkdtemp(join(tmpdir(), "demi-bridge-peer-"));
+  // Test the Unix socket in a short private runtime directory, like demid.
+  const directory = await mkdtemp("/tmp/demi-bridge-peer-");
   const peer = new Peer(join(directory, "demid.sock"), handler);
-  await peer.listen();
-  try { await run(peer); }
-  finally { await peer.close(); await rm(directory, { recursive: true, force: true }); }
+  try {
+    await peer.listen();
+    try { await run(peer); }
+    finally { await peer.close(); }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 }
 
 async function until(predicate: () => boolean, message: string): Promise<void> {

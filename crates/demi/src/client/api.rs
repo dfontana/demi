@@ -13,11 +13,15 @@ use demi_protocol::control::{
 };
 use demi_protocol::daemon::{
     AgentDetail, DaemonStatus, DirectorCreateParams, Disposition, Empty, IdParams, InterruptResult,
-    RequestsListParams, ResolveParams, RespondParams, SendParams, SpawnResult, StopParams,
-    SubscribeParams, TuiPresenceParams, method,
+    RequestsListParams, ResolveParams, RespondParams, SendMode, SendParams, SpawnResult, StopMode,
+    StopParams, SubscribeParams, TuiPresenceParams, method,
 };
-use demi_protocol::history::{RemoveParams, RemoveResult, TranscriptPage, TranscriptParams};
-use demi_protocol::interaction::InteractionRequest;
+use demi_protocol::history::{
+    RemoveParams, RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptParams,
+    TranscriptPosition,
+};
+use demi_protocol::ids::RequestId;
+use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
 use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -131,23 +135,55 @@ impl Client {
         self.request(method::AGENTS_SPAWN, &params, "decode spawn result")
     }
 
-    pub(crate) fn send(&mut self, params: SendParams) -> CallResult<Disposition> {
+    pub(crate) fn send(
+        &mut self,
+        id: AgentId,
+        text: String,
+        mode: SendMode,
+    ) -> CallResult<Disposition> {
+        let params = SendParams {
+            id,
+            text,
+            mode,
+            origin: None,
+        };
         self.request(method::AGENTS_SEND, &params, "decode send result")
     }
 
-    pub(crate) fn stop(&mut self, params: StopParams) -> CallResult<Empty> {
+    pub(crate) fn stop(&mut self, id: AgentId, mode: StopMode) -> CallResult<Empty> {
+        let params = StopParams { id, mode };
         self.request(method::AGENTS_STOP, &params, "decode stop result")
     }
 
-    pub(crate) fn remove(&mut self, params: RemoveParams) -> CallResult<RemoveResult> {
+    pub(crate) fn remove(
+        &mut self,
+        id: AgentId,
+        workspace: RemoveWorkspace,
+    ) -> CallResult<RemoveResult> {
+        let params = RemoveParams { id, workspace };
         self.request(method::AGENTS_REMOVE, &params, "decode remove result")
     }
 
-    pub(crate) fn compact(&mut self, params: CompactParams) -> CallResult<CompactResult> {
+    pub(crate) fn compact(
+        &mut self,
+        id: AgentId,
+        instructions: Option<String>,
+    ) -> CallResult<CompactResult> {
+        let params = CompactParams { id, instructions };
         self.request(method::AGENTS_COMPACT, &params, "decode compact result")
     }
 
-    pub(crate) fn configure(&mut self, params: ConfigureParams) -> CallResult<ConfigureResult> {
+    pub(crate) fn configure(
+        &mut self,
+        id: AgentId,
+        model: Option<String>,
+        thinking: Option<String>,
+    ) -> CallResult<ConfigureResult> {
+        let params = ConfigureParams {
+            id,
+            model,
+            thinking,
+        };
         self.request(method::AGENTS_CONFIGURE, &params, "decode configure result")
     }
 
@@ -155,7 +191,13 @@ impl Client {
         self.request(method::AGENTS_CONTROL, &params, "decode session control")
     }
 
-    pub(crate) fn transcript(&mut self, params: TranscriptParams) -> CallResult<TranscriptPage> {
+    pub(crate) fn transcript(
+        &mut self,
+        id: AgentId,
+        before: Option<TranscriptPosition>,
+        limit: Option<usize>,
+    ) -> CallResult<TranscriptPage> {
+        let params = TranscriptParams { id, before, limit };
         self.request(method::TRANSCRIPT_GET, &params, "decode transcript")
     }
 
@@ -166,7 +208,15 @@ impl Client {
         self.request(method::REQUESTS_LIST, &params, "decode inbox")
     }
 
-    pub(crate) fn respond(&mut self, params: RespondParams) -> CallResult<Empty> {
+    pub(crate) fn respond(
+        &mut self,
+        request_id: RequestId,
+        response: InteractionResponse,
+    ) -> CallResult<Empty> {
+        let params = RespondParams {
+            request_id,
+            response,
+        };
         self.request(method::REQUESTS_RESPOND, &params, "decode response")
     }
 

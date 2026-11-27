@@ -502,22 +502,9 @@ impl Registry {
 }
 
 fn parent_summary(parent_id: &AgentId, summary: RepoThreadSummary) -> BoardThreadSummary {
-    let RepoThreadSummary {
-        thread_id,
-        topic,
-        title,
-        created_at,
-        updated_at,
-        reply_count,
-    } = summary;
     BoardThreadSummary {
         parent_id: parent_id.clone(),
-        thread_id,
-        topic,
-        title,
-        created_at,
-        updated_at,
-        reply_count,
+        summary,
     }
 }
 
@@ -1091,7 +1078,7 @@ mod tests {
             .boards_threads(Some(&child.id), threads(parent.id.clone(), None))
             .unwrap();
         assert_eq!(listed.items.len(), 1);
-        assert_eq!(listed.items[0].thread_id, posted.thread_id);
+        assert_eq!(listed.items[0].summary.thread_id, posted.thread_id);
 
         let detail = reg
             .boards_thread(
@@ -1210,7 +1197,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(detail.thread.reply_count, 1);
+        assert_eq!(detail.thread.summary.reply_count, 1);
         assert_eq!(detail.replies.items[0].author.id, child.id);
         assert_eq!(detail.replies.items[0].author.name, child.name);
         assert_eq!(detail.replies.items[0].body, "reply");
@@ -1350,8 +1337,8 @@ mod tests {
             .unwrap();
         assert_eq!(first.items.len(), 2);
         assert!(first.next.is_some());
-        assert_eq!(first.items[0].thread_id, roots[2].thread_id);
-        assert_eq!(first.items[1].thread_id, roots[1].thread_id);
+        assert_eq!(first.items[0].summary.thread_id, roots[2].thread_id);
+        assert_eq!(first.items[1].summary.thread_id, roots[1].thread_id);
         let second = reg
             .boards_threads(
                 Some(&parent.id),
@@ -1363,7 +1350,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(second.items.len(), 1);
-        assert_eq!(second.items[0].thread_id, roots[0].thread_id);
+        assert_eq!(second.items[0].summary.thread_id, roots[0].thread_id);
         assert!(second.next.is_none());
 
         let cross_cursor = reg

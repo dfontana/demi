@@ -14,25 +14,6 @@
 
 use serde_json::{Map, Value};
 
-/// Keywords that only validate or annotate; TypeScript can't express them.
-const IGNORED: &[&str] = &[
-    "description",
-    "title",
-    "default",
-    "format",
-    "minimum",
-    "maximum",
-    "minLength",
-    "maxLength",
-    "minItems",
-    "maxItems",
-    "not",
-    "unevaluatedProperties",
-    "discriminator",
-    "$schema",
-    "$defs",
-];
-
 /// `bridge/src/protocol.ts` for the current schema.
 pub fn typescript() -> String {
     from_schema(&crate::schema::value())
@@ -55,30 +36,29 @@ pub fn from_schema(schema: &Value) -> String {
         crate::delivery::MAX_WAIT_MS,
         crate::delivery::RESULT_TEXT_CAP
     ));
-    let defs = schema["$defs"].as_object().expect("schema has $defs");
-    for (name, node) in defs {
+    let emit = Emitter(schema["$defs"].as_object().expect("schema has $defs"));
+    // The root is not itself exported, but check its schema too.
+    let root = schema
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "$schema" | "$defs" | "x-daemon-methods"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    emit.project(&Value::Object(root), 0);
+    for (name, node) in emit.0 {
         out.push('\n');
         doc(&mut out, node, 0);
-        let ty = convert(node);
-        let lines = union_lines(node, &ty);
-        match &ty {
-            Ty::Object { .. } => {
-                out.push_str(&format!("export interface {name} {}\n", render(&ty, 0)));
-            }
-            _ if lines.len() > 1 => {
-                out.push_str(&format!("export type {name} =\n"));
-                for (i, (doc, member)) in lines.iter().enumerate() {
-                    if let Some(d) = doc {
-                        comment(&mut out, d, 1);
-                    }
-                    out.push_str(&format!("  | {}", render_in(member, 1, Ctx::Union)));
-                    out.push_str(if i + 1 == lines.len() { ";\n" } else { "\n" });
-                }
-            }
-            _ => out.push_str(&format!("export type {name} = {};\n", render(&ty, 0))),
+        let (form, ty) = emit.project(node, 0);
+        if form == Form::Object {
+            out.push_str(&format!("export interface {name} {ty}\n"));
+        } else {
+            let gap = if ty.starts_with('\n') { "" } else { " " };
+            out.push_str(&format!("export type {name} ={gap}{ty};\n"));
         }
     }
-    if let Some(methods) = schema.get("x-daemon-methods").and_then(Value::as_object) {
+    if let Some(methods) = schema.get("x-daemon-methods") {
+        let methods = methods.as_object().expect("method catalogue object");
         out.push_str("\n/** Daemon methods the bridge calls (`schema::BRIDGE_METHODS`). */\nexport const method = {\n");
         for (wire, entry) in methods {
             out.push_str(&format!(
@@ -92,8 +72,8 @@ pub fn from_schema(schema: &Value) -> String {
             out.push_str(&format!(
                 "  {}: {{ params: {}; result: {} }};\n",
                 json_string(wire),
-                render(&convert(&entry["params"]), 1),
-                render(&convert(&entry["result"]), 1)
+                emit.project(&entry["params"], 1).1,
+                emit.project(&entry["result"], 1).1
             ));
         }
         out.push_str(
@@ -133,303 +113,229 @@ fn json_string(s: &str) -> String {
     Value::String(s.into()).to_string()
 }
 
-/// A union definition's members, one per line, each with its branch's
-/// description when the definition is a bare `oneOf`/`anyOf`.
-fn union_lines(node: &Value, ty: &Ty) -> Vec<(Option<String>, Ty)> {
-    let Ty::Union(members) = ty else {
-        return Vec::new();
-    };
-    let bare = node.as_object().is_some_and(|o| {
-        o.keys().all(|k| {
-            ["oneOf", "anyOf", "description", "title", "discriminator"].contains(&k.as_str())
-        })
-    });
-    let branches = ["oneOf", "anyOf"]
-        .iter()
-        .find_map(|k| node.get(k).and_then(Value::as_array));
-    let Some(branches) = branches.filter(|_| bare) else {
-        return members.iter().map(|m| (None, m.clone())).collect();
-    };
-    let mut lines: Vec<(Option<String>, Ty)> = Vec::new();
-    for branch in branches {
-        let mut doc = branch
-            .get("description")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let flat = match convert(branch) {
-            Ty::Union(inner) => inner,
-            other => vec![other],
-        };
-        for member in flat {
-            if !lines.iter().any(|(_, m)| *m == member) {
-                lines.push((doc.take(), member));
-            }
-        }
-    }
-    lines
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum Ty {
-    Unknown,
-    Prim(&'static str),
-    /// A JSON literal.
-    Lit(String),
-    Ref(String),
-    Array(Box<Ty>),
-    Object {
-        props: Vec<Prop>,
-        index: Option<Box<Ty>>,
-    },
-    Union(Vec<Ty>),
-    Inter(Vec<Ty>),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct Prop {
-    name: String,
-    optional: bool,
-    ty: Ty,
-    doc: Option<String>,
-}
-
-fn convert(node: &Value) -> Ty {
-    let obj = match node {
-        Value::Bool(true) => return Ty::Unknown,
-        Value::Bool(false) => return Ty::Prim("never"),
-        Value::Object(o) => o,
-        other => panic!("unexpected schema node {other}"),
-    };
-    for key in obj.keys() {
-        let known = IGNORED.contains(&key.as_str())
-            || key.starts_with("x-")
-            || [
-                "$ref",
-                "const",
-                "enum",
-                "type",
-                "properties",
-                "required",
-                "additionalProperties",
-                "items",
-                "oneOf",
-                "anyOf",
-                "allOf",
-            ]
-            .contains(&key.as_str());
-        assert!(known, "unsupported JSON Schema keyword `{key}` in {node}");
-    }
-
-    let mut parts = Vec::new();
-    if let Some(r) = obj.get("$ref") {
-        let r = r.as_str().expect("$ref is a string");
-        let name = r.strip_prefix("#/$defs/").expect("$ref points into $defs");
-        parts.push(Ty::Ref(name.to_owned()));
-    }
-    if let Some(c) = obj.get("const") {
-        parts.push(Ty::Lit(c.to_string()));
-    } else if let Some(e) = obj.get("enum") {
-        let lits = e.as_array().expect("enum is an array");
-        parts.push(union(lits.iter().map(|v| Ty::Lit(v.to_string())).collect()));
-    } else if let Some(t) = obj.get("type") {
-        let types: Vec<&str> = match t {
-            Value::String(s) => vec![s],
-            Value::Array(a) => a.iter().map(|v| v.as_str().expect("type name")).collect(),
-            other => panic!("unexpected type {other}"),
-        };
-        // An object part that only restates `type: object` next to a `$ref`
-        // or a union adds nothing.
-        let bare = !obj.contains_key("properties") && !obj.contains_key("additionalProperties");
-        let others = obj.contains_key("$ref")
-            || obj.contains_key("oneOf")
-            || obj.contains_key("anyOf")
-            || obj.contains_key("allOf");
-        let mut alts = Vec::new();
-        for t in types {
-            match t {
-                "object" if bare && others && alts.is_empty() => {}
-                "object" => alts.push(object(obj)),
-                "array" => alts.push(Ty::Array(Box::new(
-                    obj.get("items").map(convert).unwrap_or(Ty::Unknown),
-                ))),
-                "string" => alts.push(Ty::Prim("string")),
-                "integer" | "number" => alts.push(Ty::Prim("number")),
-                "boolean" => alts.push(Ty::Prim("boolean")),
-                "null" => alts.push(Ty::Prim("null")),
-                other => panic!("unexpected type {other}"),
-            }
-        }
-        if !alts.is_empty() {
-            parts.push(union(alts));
-        }
-    } else if obj.contains_key("properties") {
-        parts.push(object(obj));
-    }
-    for key in ["oneOf", "anyOf"] {
-        if let Some(branches) = obj.get(key) {
-            let branches = branches.as_array().expect("branches are an array");
-            parts.push(union(branches.iter().map(convert).collect()));
-        }
-    }
-    if let Some(all) = obj.get("allOf") {
-        parts.extend(
-            all.as_array()
-                .expect("allOf is an array")
-                .iter()
-                .map(convert),
-        );
-    }
-
-    match parts.len() {
-        0 => Ty::Unknown,
-        1 => parts.pop().expect("one part"),
-        _ => {
-            // The discriminant object reads best first: `{ kind: "x" } & X`.
-            parts.sort_by_key(|p| !matches!(p, Ty::Object { .. }));
-            Ty::Inter(parts)
-        }
-    }
-}
-
-fn object(obj: &Map<String, Value>) -> Ty {
-    let required: Vec<&str> = obj
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|r| r.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    let props: Vec<Prop> = obj
-        .get("properties")
-        .and_then(Value::as_object)
-        .map(|props| {
-            props
-                .iter()
-                .map(|(name, schema)| Prop {
-                    name: name.clone(),
-                    optional: !required.contains(&name.as_str()),
-                    ty: convert(schema),
-                    doc: schema
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let index = match obj.get("additionalProperties") {
-        Some(Value::Bool(false)) if props.is_empty() => Some(Box::new(Ty::Prim("never"))),
-        None | Some(Value::Bool(false)) => None,
-        Some(schema) => Some(Box::new(convert(schema))),
-    };
-    Ty::Object { props, index }
-}
-
-/// A flattened, de-duplicated union; one member stands alone.
-fn union(members: Vec<Ty>) -> Ty {
-    let mut out: Vec<Ty> = Vec::new();
-    for m in members {
-        let flat = match m {
-            Ty::Union(inner) => inner,
-            other => vec![other],
-        };
-        for m in flat {
-            if !out.contains(&m) {
-                out.push(m);
-            }
-        }
-    }
-    if out.len() == 1 {
-        out.pop().expect("one member")
-    } else {
-        Ty::Union(out)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Ctx {
-    Top,
+/// Only the outer syntax matters once a child is emitted: objects can be
+/// interfaces, and a union needs parentheses as an intersection operand.
+#[derive(PartialEq)]
+enum Form {
+    Object,
     Union,
-    Inter,
-    Array,
+    Intersection,
+    Other,
+}
+type Rendered = (Form, String);
+
+fn combine(mut parts: Vec<Rendered>, form: Form) -> Rendered {
+    let union = form == Form::Union;
+    match parts.len() {
+        0 => return (Form::Other, if union { "never" } else { "unknown" }.into()),
+        1 => return parts.pop().unwrap(),
+        _ => {}
+    }
+    let text = parts
+        .into_iter()
+        .map(|(form, ty)| {
+            if !union && form == Form::Union {
+                format!("({ty})")
+            } else {
+                ty
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(if union { " | " } else { " & " });
+    (form, text)
 }
 
-fn render(ty: &Ty, indent: usize) -> String {
-    render_in(ty, indent, Ctx::Top)
-}
+struct Emitter<'a>(&'a Map<String, Value>);
 
-fn render_in(ty: &Ty, indent: usize, ctx: Ctx) -> String {
-    match ty {
-        Ty::Unknown => "unknown".into(),
-        Ty::Prim(p) => (*p).into(),
-        Ty::Lit(l) => l.clone(),
-        Ty::Ref(r) => r.clone(),
-        Ty::Array(inner) => format!("{}[]", render_in(inner, indent, Ctx::Array)),
-        Ty::Union(members) => {
-            let s = members
-                .iter()
-                .map(|m| render_in(m, indent, Ctx::Union))
-                .collect::<Vec<_>>()
-                .join(" | ");
-            if matches!(ctx, Ctx::Inter | Ctx::Array) {
-                format!("({s})")
-            } else {
-                s
+impl Emitter<'_> {
+    fn project(&self, node: &Value, indent: usize) -> Rendered {
+        if let Some(b) = node.as_bool() {
+            return (Form::Other, if b { "unknown" } else { "never" }.into());
+        }
+        let obj = node
+            .as_object()
+            .expect("expected a schema object or boolean");
+        for key in obj.keys() {
+            match key.as_str() {
+                "$ref"
+                | "type"
+                | "enum"
+                | "const"
+                | "properties"
+                | "required"
+                | "additionalProperties"
+                | "items"
+                | "oneOf"
+                | "anyOf"
+                | "allOf"
+                | "not"
+                | "unevaluatedProperties"
+                | "description"
+                | "title"
+                | "default"
+                | "format"
+                | "minimum"
+                | "maximum"
+                | "minLength"
+                | "maxLength"
+                | "minItems"
+                | "maxItems"
+                | "discriminator"
+                | "x-side"
+                | "x-method"
+                | "x-deserialize-default-on-error"
+                | "x-deserialize-skip-invalid-items" => {}
+                _ => panic!("unsupported JSON Schema keyword `{key}` in {node}"),
             }
         }
-        Ty::Inter(parts) => {
-            let s = parts
-                .iter()
-                .map(|p| render_in(p, indent, Ctx::Inter))
-                .collect::<Vec<_>>()
-                .join(" & ");
-            if ctx == Ctx::Array {
-                format!("({s})")
-            } else {
-                s
+        // These constrain validation, not the emitted type. Still reject
+        // unknown schema vocabulary inside either constraint.
+        for key in ["not", "unevaluatedProperties"] {
+            if let Some(child) = obj.get(key) {
+                self.project(child, indent + 1);
             }
         }
-        Ty::Object { props, index } => {
-            if props.is_empty() {
-                let value = index.as_deref().unwrap_or(&Ty::Unknown);
-                return format!("{{ [key: string]: {} }}", render(value, indent));
+        // Don't let an unfamiliar combination bypass a nested schema (e.g.
+        // `items` alongside a string enum) and silently accept its keywords.
+        for (key, expected) in [
+            ("properties", "object"),
+            ("additionalProperties", "object"),
+            ("items", "array"),
+        ] {
+            if obj.contains_key(key) {
+                let applicable = match obj.get("type") {
+                    None => expected == "object",
+                    Some(Value::Array(ts)) => ts.iter().any(|t| t == expected),
+                    Some(t) => t == expected,
+                };
+                assert!(
+                    applicable && !obj.contains_key("const") && !obj.contains_key("enum"),
+                    "unsupported {key} combination in {node}"
+                );
             }
-            // Top-level interfaces always take the block form.
-            let nested = !(ctx == Ctx::Top && indent == 0);
-            if nested && index.is_none() && props.iter().all(|p| p.doc.is_none()) {
-                let one_line = props
+        }
+        let mut parts = Vec::new();
+        if let Some(c) = obj.get("const") {
+            parts.push((Form::Other, c.to_string()));
+        } else if let Some(e) = obj.get("enum") {
+            let values = e
+                .as_array()
+                .expect("enum array")
+                .iter()
+                .map(|v| (Form::Other, v.to_string()))
+                .collect();
+            parts.push(combine(values, Form::Union));
+        } else if let Some(t) = obj.get("type") {
+            let types = t.as_array().map_or(std::slice::from_ref(t), Vec::as_slice);
+            // Don't intersect a bare `type: object` annotation with a
+            // more specific object supplied by a reference or combinator.
+            let restated = types.len() == 1
+                && !obj.contains_key("properties")
+                && !obj.contains_key("additionalProperties")
+                && ["$ref", "oneOf", "anyOf", "allOf"]
                     .iter()
-                    .map(|p| {
-                        let opt = if p.optional { "?" } else { "" };
-                        format!("{}{opt}: {}", prop_name(&p.name), render(&p.ty, indent))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                if one_line.len() <= 60 && !one_line.contains('\n') {
-                    return format!("{{ {one_line} }}");
-                }
+                    .any(|k| obj.contains_key(*k));
+            let mut alts = Vec::new();
+            for t in types {
+                alts.push(match t.as_str().expect("type name") {
+                    "object" if restated => continue,
+                    "object" => self.object(node, indent),
+                    "array" => {
+                        let (form, item) = obj.get("items").map_or_else(
+                            || (Form::Other, "unknown".into()),
+                            |v| self.project(v, indent + 1),
+                        );
+                        let array = match form {
+                            Form::Union | Form::Intersection => format!("({item})[]"),
+                            _ => format!("{item}[]"),
+                        };
+                        (Form::Other, array)
+                    }
+                    "integer" | "number" => (Form::Other, "number".into()),
+                    t @ ("string" | "boolean" | "null") => (Form::Other, t.into()),
+                    other => panic!("unexpected type {other}"),
+                });
             }
-            let pad = "  ".repeat(indent + 1);
-            let mut s = String::from("{\n");
-            for p in props {
-                if let Some(d) = &p.doc {
-                    comment(&mut s, d, indent + 1);
-                }
-                let opt = if p.optional { "?" } else { "" };
-                s.push_str(&format!(
-                    "{pad}{}{opt}: {};\n",
-                    prop_name(&p.name),
-                    render(&p.ty, indent + 1)
-                ));
+            if !alts.is_empty() {
+                parts.push(combine(alts, Form::Union));
             }
-            if let Some(value) = index {
-                s.push_str(&format!(
-                    "{pad}[key: string]: {};\n",
-                    render(value, indent + 1)
-                ));
-            }
-            s.push_str(&"  ".repeat(indent));
-            s.push('}');
-            s
+        } else if obj.contains_key("properties") || obj.contains_key("additionalProperties") {
+            parts.push(self.object(node, indent));
         }
+        if let Some(r) = obj.get("$ref") {
+            let name = r
+                .as_str()
+                .and_then(|s| s.strip_prefix("#/$defs/"))
+                .expect("local $ref");
+            assert!(self.0.contains_key(name), "unresolved $ref {name}");
+            parts.push((Form::Other, name.to_owned()));
+        }
+        for key in ["oneOf", "anyOf", "allOf"] {
+            if let Some(branches) = obj.get(key) {
+                let branches = branches.as_array().expect("schema branches");
+                let mut members = Vec::new();
+                let mut lines = String::new();
+                for branch in branches {
+                    let member = self.project(branch, indent + 1);
+                    if indent == 0 && key != "allOf" {
+                        lines.push('\n');
+                        doc(&mut lines, branch, 1);
+                        lines.push_str("  | ");
+                        lines.push_str(&member.1);
+                    } else {
+                        members.push(member);
+                    }
+                }
+                if lines.is_empty() {
+                    parts.push(combine(
+                        members,
+                        if key == "allOf" {
+                            Form::Intersection
+                        } else {
+                            Form::Union
+                        },
+                    ));
+                } else {
+                    parts.push((Form::Union, lines));
+                }
+            }
+        }
+        combine(parts, Form::Intersection)
+    }
+
+    fn object(&self, node: &Value, indent: usize) -> Rendered {
+        let props = node
+            .get("properties")
+            .map(|v| v.as_object().expect("properties object"));
+        let additional = node.get("additionalProperties");
+        let Some(props) = props.filter(|p| !p.is_empty()) else {
+            let item =
+                additional.map_or_else(|| "unknown".into(), |v| self.project(v, indent + 1).1);
+            return (Form::Object, format!("{{ [key: string]: {item} }}"));
+        };
+        let pad = "  ".repeat(indent + 1);
+        let required = node
+            .get("required")
+            .map(|v| v.as_array().expect("required array"));
+        let mut s = String::from("{\n");
+        for (name, child) in props {
+            doc(&mut s, child, indent + 1);
+            let opt =
+                if required.is_some_and(|r| r.iter().any(|v| v.as_str() == Some(name.as_str()))) {
+                    ""
+                } else {
+                    "?"
+                };
+            let ty = self.project(child, indent + 1).1;
+            s.push_str(&format!("{pad}{}{opt}: {ty};\n", prop_name(name)));
+        }
+        if let Some(index) = additional.filter(|v| v.as_bool() != Some(false)) {
+            let ty = self.project(index, indent + 1).1;
+            s.push_str(&format!("{pad}[key: string]: {ty};\n"));
+        }
+        s.push_str(&"  ".repeat(indent));
+        s.push('}');
+        (Form::Object, s)
     }
 }
 
@@ -445,12 +351,9 @@ fn prop_name(name: &str) -> String {
 }
 
 fn doc(out: &mut String, node: &Value, indent: usize) {
-    if let Some(d) = node.get("description").and_then(Value::as_str) {
-        comment(out, d, indent);
-    }
-}
-
-fn comment(out: &mut String, text: &str, indent: usize) {
+    let Some(text) = node.get("description").and_then(Value::as_str) else {
+        return;
+    };
     let pad = "  ".repeat(indent);
     let text = text.replace("*/", "*\\/");
     let lines: Vec<&str> = text.lines().collect();
@@ -488,25 +391,47 @@ mod tests {
             ts(json!({"A": {"type": "object", "properties": {
                 "x": {"type": "string"},
                 "y-z": {"type": ["integer", "null"]},
-                "m": {"type": "object", "additionalProperties": {"$ref": "#/$defs/B"}},
-                "l": {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/B"}, {"type": "null"}]}}
+                "m": {"type": "object", "additionalProperties": {"$ref": "#/$defs/A"}},
+                "l": {"type": "array", "items": {"anyOf": [{"$ref": "#/$defs/A"}, {"type": "null"}]}}
             }, "required": ["x", "m"]}})),
             "export interface A {\n  x: string;\n  \"y-z\"?: number | null;\n  \
-             m: { [key: string]: B };\n  l?: (B | null)[];\n}\n"
+             m: { [key: string]: A };\n  l?: (A | null)[];\n}\n"
         );
     }
 
     #[test]
     fn tagged_variants_intersect_their_payload() {
+        let out = ts(json!({"Payload": {"type":"object"}, "E": {"oneOf": [
+            {"type": "string", "enum": ["a", "b"]},
+            {"description": "Payload.", "type": "object",
+             "properties": {"kind": {"type": "string", "const": "c"}},
+             "$ref": "#/$defs/Payload", "required": ["kind"]}
+        ]}}));
+        assert!(out.contains("export type E =\n  | \"a\" | \"b\"\n  /** Payload. */\n  | {\n    kind: \"c\";\n  } & Payload;\n"));
+    }
+
+    #[test]
+    fn intersections_keep_nullable_collections_grouped() {
+        let out = ts(json!({"A": {"allOf": [
+            {"type":["array", "null"], "items":true},
+            {"type":["object", "null"], "additionalProperties":false}
+        ]}}));
         assert_eq!(
-            ts(json!({"E": {"oneOf": [
-                {"type": "string", "enum": ["a", "b"]},
-                {"description": "Payload.", "type": "object",
-                 "properties": {"kind": {"type": "string", "const": "c"}},
-                 "$ref": "#/$defs/C", "required": ["kind"]}
-            ]}})),
-            "export type E =\n  | \"a\"\n  | \"b\"\n  /** Payload. */\n  | { kind: \"c\" } & C;\n"
+            out,
+            "export type A = (unknown[] | null) & ({ [key: string]: never } | null);\n"
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "unresolved $ref Missing")]
+    fn unresolved_refs_fail_loudly() {
+        ts(json!({"A": {"$ref":"#/$defs/Missing"}}));
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported JSON Schema keyword `x-new-wire-shape`")]
+    fn unfamiliar_extensions_inside_constraints_fail_loudly() {
+        ts(json!({"A": {"not": {"x-new-wire-shape": true}}}));
     }
 
     #[test]
