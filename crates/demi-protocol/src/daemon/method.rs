@@ -64,6 +64,7 @@ methods! {
     AGENTS_REMOVE: "agents.remove", RemoveParams => RemoveResult;
     AGENTS_RESUME: "agents.resume", IdParams => Empty;
     WORKSPACES_DIFF: "workspaces.diff", IdParams => String;
+    WORKSPACES_REVIEW_TARGET: "workspaces.reviewTarget", ReviewTargetParams => ReviewTarget;
     WORKSPACES_FORGET: "workspaces.forget", ForgetWorkspaceParams => ForgetWorkspaceResult;
     CACHE_LIST: "cache.list", Empty => CacheListResult;
     CACHE_PRUNE: "cache.prune", CachePruneParams => CachePruneResult;

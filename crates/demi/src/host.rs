@@ -18,7 +18,7 @@ use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 
 use crate::client::{CallError, CallResult};
-use crate::{Client, attach};
+use crate::{Client, attach, review::ReviewSlot};
 
 #[cfg(test)]
 mod tests;
@@ -27,6 +27,7 @@ pub(super) struct TuiHost {
     paths: Paths,
     client: Option<Client>,
     presence: Option<TuiPresenceParams>,
+    review: ReviewSlot,
 }
 
 impl TuiHost {
@@ -35,6 +36,7 @@ impl TuiHost {
             paths,
             client: None,
             presence: None,
+            review: ReviewSlot::default(),
         }
     }
 
@@ -232,8 +234,14 @@ impl demi_tui::Host for TuiHost {
     }
 
     fn action(&mut self, action: demi_tui::HostAction) -> Result<Box<dyn demi_tui::ActionJob>> {
-        let demi_tui::HostAction::Attach(id) = action;
-        Ok(Box::new(attach::TuiAttach::new(self.paths.clone(), id)))
+        Ok(match action {
+            demi_tui::HostAction::Attach(id) => {
+                Box::new(attach::TuiAttach::new(self.paths.clone(), id))
+            }
+            demi_tui::HostAction::Review(id, operation) => {
+                self.review.job(self.paths.clone(), id, operation)
+            }
+        })
     }
 
     fn presence(&mut self, presence: TuiPresenceParams) -> Result<()> {

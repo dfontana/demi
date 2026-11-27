@@ -11,7 +11,7 @@ mod terminal;
 mod worker;
 
 pub use app::{
-    ActionJob, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction, Snapshot,
-    Subscription, resume_all_order, run,
+    ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
+    ReviewAction, ReviewNotes, Snapshot, Subscription, resume_all_order, run,
 };
 pub use terminal::with_terminal_suspended;

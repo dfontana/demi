@@ -6,13 +6,14 @@ mod keys;
 mod mouse;
 mod rail;
 mod remove;
+mod review;
 mod sync;
 mod text;
 mod tree;
 
 pub use host::{
-    ActionJob, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction, Snapshot,
-    Subscription,
+    ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
+    ReviewAction, ReviewNotes, Snapshot, Subscription,
 };
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
@@ -102,7 +103,7 @@ const INBOX_LIST_WIDTH_PERCENT: u16 = 35;
 const INBOX_DETAIL_WIDTH_PERCENT: u16 = 100 - INBOX_LIST_WIDTH_PERCENT;
 const INBOX_PROMPT_HEIGHT_PERCENT: u16 = 40;
 const LEADER_POPUP_WIDTH: u16 = 62;
-const LEADER_POPUP_HEIGHT: u16 = 8;
+const LEADER_POPUP_HEIGHT: u16 = 2 + help::LEADER.len().div_ceil(2) as u16;
 const TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS: u16 = 2;
 const PAGE_ROWS: usize = 10;
 const WHEEL_ROWS: usize = 3;
@@ -206,6 +207,7 @@ struct Foreground {
 /// worker; `events` arrive from the action's own thread.
 struct PendingAction {
     agent: AgentId,
+    attach: bool,
     request: Option<HostAction>,
     events: Option<Receiver<ActionEvent>>,
     ready: bool,
@@ -602,6 +604,7 @@ struct App {
     selected: Option<AgentId>,
     editor_agent: Option<AgentId>,
     drafts: HashMap<AgentId, AgentDraft>,
+    review: review::ReviewUi,
     /// The last selected agent in each independent root conversation.
     root_selection: HashMap<AgentId, AgentId>,
     /// A successful create receipt can precede its subscribed row update.
@@ -688,6 +691,7 @@ impl Default for App {
             selected: None,
             editor_agent: None,
             drafts: HashMap::new(),
+            review: review::ReviewUi::default(),
             root_selection: HashMap::new(),
             pending_root_focus: None,
             transcript_context: HashMap::new(),
@@ -991,7 +995,7 @@ impl App {
                 let _ = foreground.done.send(result);
                 self.finish_terminal_handoff();
                 self.title_request_count = None;
-                self.set_status("Foreground command returned; confirming with demid…".into());
+                self.set_status("Foreground command returned; checking status…".into());
                 self.dirty = true;
                 repaint_all(terminal).map_err(|e| format!("redraw after host action: {e}"))?;
             }
@@ -1052,8 +1056,14 @@ impl App {
                                 .map_err(|e| format!("redraw after external command: {e}"))?;
                         }
                     }
-                    Event::Mouse(mouse) => self.mouse(mouse.kind, mouse.column, mouse.row),
-                    Event::Paste(text) => self.paste(&text),
+                    Event::Mouse(mouse) if !self.review.visible() => {
+                        self.mouse(mouse.kind, mouse.column, mouse.row);
+                    }
+                    Event::Paste(text) => {
+                        if !self.review.paste(&text) {
+                            self.paste(&text);
+                        }
+                    }
                     Event::Resize(_, _) => self.terminal_resized(),
                     Event::FocusLost => self.rail.cancel_click(),
                     _ => {}
@@ -1064,20 +1074,27 @@ impl App {
 
     fn start_action(&mut self, action: HostAction) {
         self.transcript_drag = None;
-        let HostAction::Attach(agent) = &action;
+        let (agent, attach) = match &action {
+            HostAction::Attach(agent) => (agent, true),
+            HostAction::Review(agent, _) => (agent, false),
+        };
         if let Some(pending) = &self.action {
+            let verb = if pending.attach { "attach" } else { "review" };
             self.set_status(format!(
-                "attach: {} is already pending; not started again",
+                "{verb}: {} is already pending; not started again",
                 self.agent_name(&pending.agent)
             ));
             return;
         }
-        self.set_status(format!(
-            "attach: waiting for {}'s turn to settle — ctrl+c interrupts it",
-            self.agent_name(agent)
-        ));
+        let name = self.agent_name(agent);
+        self.set_status(if attach {
+            format!("attach: waiting for {name}'s turn to settle — ctrl+c interrupts it")
+        } else {
+            format!("Checking external review for {name}…")
+        });
         self.action = Some(PendingAction {
             agent: agent.clone(),
+            attach,
             request: Some(action),
             events: None,
             ready: false,
@@ -1093,7 +1110,7 @@ impl App {
 
     /// Printed after the terminal is restored when `q` left an attach behind.
     fn exit_notice(&self) -> Option<String> {
-        let pending = self.action.as_ref()?;
+        let pending = self.action.as_ref().filter(|pending| pending.attach)?;
         let name = self.agent_name(&pending.agent);
         Some(if pending.ready {
             format!(
@@ -1234,6 +1251,7 @@ impl App {
         }
         self.draw_remove(frame, area);
         self.draw_director_create(frame, area);
+        self.draw_review(frame, area);
     }
 
     fn draw_director_create(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {

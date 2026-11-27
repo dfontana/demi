@@ -1086,6 +1086,187 @@ fn kitty_graphics_abandoned_apc_replays_owner_input_while_idle() {
 }
 
 #[test]
+fn external_review_detaches_resumes_and_stages_saved_notes_without_sending() {
+    let mut world = World::new();
+    let repo = world.init_repo("review-repo", "seed.txt", "base\n", true);
+    let fake_mux = world.path("fake zmx.sh");
+    fs::write(
+        &fake_mux,
+        r#"
+set -eu
+case "$1" in
+  list)
+    for session in "$ZMX_DIR"/r-*; do [ ! -f "$session" ] || basename "$session"; done
+    ;;
+  attach)
+    session="$ZMX_DIR/$2"
+    shift 2
+    if [ -f "$session" ]; then
+      rm "$session"
+      if test -f "$HOME/lose-review-on-attach"; then "$@"; fi
+    else
+      "$@"
+      : > "$session"
+    fi
+    ;;
+  *) exit 99 ;;
+esac
+"#,
+    )
+    .unwrap();
+    world.extra_env.push((
+        "DEMI_ZMX_COMMAND".into(),
+        json!(["/bin/sh", fake_mux]).to_string(),
+    ));
+    let fake_viewer = world.path("fake tuicr.sh");
+    fs::write(&fake_viewer, r#"
+set -eu
+case "$1 $2" in
+  'review list')
+    if test -f "$HOME/wrong-session" || ! test -f "$HOME/viewer-argv"; then
+      printf '[]\n'
+    else
+      printf '[{"slug":"repo@main/commits/a..b","kind":"local","path":"%s/notes.json"}]\n' "$HOME"
+    fi
+    ;;
+  'review comments')
+    test "$3" = --session
+    test "$4" = "$HOME/notes.json"
+    printf '%s\n' '[{"id":"note-1","path":"seed.txt","start_line":1,"end_line":1,"side":"old","lifecycle_state":"local_draft","content":"Keep this edge case."}]'
+    ;;
+  '--no-update-check -r')
+    printf '%s\n' "$PWD" "$3" > "$HOME/viewer-argv"
+    printf 'tuicr-session: repo@main/commits/a..b\n' >&2
+    ;;
+  *) exit 99 ;;
+esac
+"#).unwrap();
+    world.config(format!(
+        "[review]\ncommand = {}\n",
+        json!(["/bin/sh", fake_viewer])
+    ));
+    world.expect_prompt("review my change", "lead ready");
+    world.ok(&[
+        "dispatch",
+        "--cwd",
+        repo.to_str().unwrap(),
+        "--isolated",
+        "--base",
+        "main",
+        "--name",
+        "review-lead",
+        "review my change",
+    ]);
+    let lead = world.until("review-lead", "settled with diffstat", |row| {
+        row["status"] == "idle" && row["diffstat"].is_object()
+    });
+    let id = lead["id"].as_str().unwrap();
+    let cwd = PathBuf::from(lead["cwd"].as_str().unwrap());
+    let base = lead["workspaceBase"].as_str().unwrap();
+    let pid = pi_pid(&world, id, 1);
+    fs::write(cwd.join("seed.txt"), "updated\n").unwrap();
+    let tip = world.jj(&cwd, &["log", "--no-graph", "-r", "@", "-T", "commit_id"]);
+    fs::write(cwd.join("seed.txt"), "unsnapshotted newer edit\n").unwrap();
+    let response = world
+        .client()
+        .ok("workspaces.reviewTarget", json!({"id": id, "tip":tip}));
+    assert_eq!(
+        world.jj(
+            &cwd,
+            &[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                "@",
+                "-T",
+                "commit_id"
+            ]
+        ),
+        tip
+    );
+    assert_eq!(response["base"], base);
+    assert_eq!(response["tip"], tip);
+    for invalid in [base, &tip[..12], "@"] {
+        assert!(
+            world
+                .client()
+                .request("workspaces.reviewTarget", json!({"id":id, "tip":invalid}))
+                .is_err()
+        );
+    }
+
+    let mut terminal = TuiPty::spawn(&world, 29, 144, &[]);
+    wait_shown(&mut terminal, "review-lead");
+    terminal.key(b"j e");
+    wait_shown(&mut terminal, "Paste the handoff");
+    terminal.send(format!("{tip}\r").as_bytes());
+    wait_shown(&mut terminal, "Review detached");
+    let invocation = fs::read_to_string(world.path("home/viewer-argv")).unwrap();
+    assert_eq!(
+        invocation,
+        format!("{}\ncommit_id({base})..commit_id({tip})\n", cwd.display())
+    );
+    assert_eq!(pi_pid(&world, id, 1), pid, "review changed Pi writer");
+
+    terminal.key(b" e\r");
+    wait_shown(&mut terminal, "Review viewer ended");
+    terminal.key(b" e\r");
+    wait_shown(&mut terminal, "Review viewer is closed");
+    fs::write(world.path("home/wrong-session"), "fail closed").unwrap();
+    terminal.key(b" E");
+    wait_shown(&mut terminal, "No exact saved session");
+    fs::remove_file(world.path("home/wrong-session")).unwrap();
+
+    terminal.send(b"iexisting draft");
+    terminal.key(pty::ESC);
+    terminal.key(b" E");
+    wait_shown(&mut terminal, "seed.txt (old 1)");
+    terminal.key(b"a");
+    wait_shown(&mut terminal, "Chat draft retained");
+    terminal.key(pty::ESC);
+    wait_shown(&mut terminal, "existing draft");
+    world.expect_prompt("existing draft", "draft sent");
+    terminal.key(b"\r");
+    wait_shown(&mut terminal, "draft sent");
+
+    terminal.key(b" E");
+    wait_shown(&mut terminal, "Keep this edge case.");
+    terminal.key(b"a");
+    wait_shown(&mut terminal, "Review notes staged");
+    let expected = format!(
+        "Review feedback from tuicr session opened for JJ {base}..{tip}\n\nLine locations are viewer-relative; tuicr does not export the commit subset for each note. Verify the anchors before editing.\n\nseed.txt (old 1)\nKeep this edge case."
+    );
+    let before = world.ok(&["show", "review-lead"]);
+    assert!(!before.contains("Keep this edge case."));
+    world.expect_prompt(&expected, "review feedback received");
+    terminal.key(b"\r");
+    wait_shown(&mut terminal, "review feedback received");
+    terminal.key(b" E");
+    wait_shown(&mut terminal, "No new saved review notes");
+    assert_eq!(pi_pid(&world, id, 1), pid);
+
+    // A matching saved path from before a new launch is not an attestation.
+    terminal.key(b" e");
+    wait_shown(&mut terminal, "Paste the handoff");
+    terminal.send(format!("{tip}\r").as_bytes());
+    wait_shown(&mut terminal, "Review file predated this launch");
+    terminal.key(b" E");
+    wait_shown(
+        &mut terminal,
+        "Review failed: Review file predated this launch",
+    );
+    fs::write(
+        world.path("home/lose-review-on-attach"),
+        "after list, before attach",
+    )
+    .unwrap();
+    terminal.key(b" e\r");
+    wait_shown(&mut terminal, "Review viewer is no longer available");
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
 fn quitting_during_an_attach_wait_explains_the_retained_lease() {
     let (world, peer, mut terminal) = adversarial_world("attach-quit", 28, 110);
     terminal.key(b" a");

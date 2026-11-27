@@ -614,8 +614,13 @@ impl App {
                 Some(Foreground { action, done })
             }
             ActionEvent::Done(result) => {
+                let label = if pending.attach { "Attach" } else { "Review" };
                 self.action = None;
-                self.set_status(result.unwrap_or_else(|error| format!("Attach failed: {error}")));
+                match result {
+                    Ok(super::ActionOutput::Status(status)) => self.set_status(status),
+                    Ok(super::ActionOutput::Review(notes)) => self.show_review_notes(notes),
+                    Err(error) => self.set_status(format!("{label} failed: {error}")),
+                }
                 self.dirty = true;
                 None
             }
@@ -898,8 +903,12 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    self.action = None;
-                    self.set_status(format!("Attach failed: {error}"));
+                    let label = if self.action.take().is_some_and(|a| a.attach) {
+                        "Attach"
+                    } else {
+                        "Review"
+                    };
+                    self.set_status(format!("{label} failed: {error}"));
                 }
             },
         }
@@ -912,7 +921,7 @@ impl App {
         let result = result.map(|cleared| self.restore_queue(&id, cleared));
         match (&self.action, result) {
             (_, Err(error)) => self.report(Err(error)),
-            (Some(pending), Ok(n)) if !pending.ready => {
+            (Some(pending), Ok(n)) if pending.attach && !pending.ready => {
                 let restored = if n == 0 {
                     String::new()
                 } else {

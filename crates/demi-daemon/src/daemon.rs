@@ -573,6 +573,37 @@ impl Daemon {
         Ok(Some(diff))
     }
 
+    pub(crate) async fn review_target(
+        self: &Arc<Self>,
+        agent: &AgentRecord,
+        tip: String,
+    ) -> Result<demi_protocol::workspace::ReviewTarget> {
+        let (ws, _guard) = self
+            .lock_launch_workspace(agent)
+            .await?
+            .ok_or("Select the original managed project lead")?;
+        if ws.project_lead_id.as_ref() != Some(&agent.id)
+            || ws.creator_id.as_ref() != Some(&agent.id)
+        {
+            return Err("Select the original managed project lead".into());
+        }
+        let base = ws.base_commit.ok_or("Workspace has no pinned base")?;
+        let target = demi_protocol::workspace::ReviewTarget {
+            workspace_id: ws.id,
+            cwd: ws.path,
+            base,
+            tip,
+        };
+        let jj = self.cfg.jj.clone();
+        tokio::task::spawn_blocking(move || {
+            jj.verify_review_range(&target.cwd, &target.base, &target.tip)
+                .map_err(|error| error.to_string())?;
+            Ok(target)
+        })
+        .await
+        .map_err(ctx("review target verification"))?
+    }
+
     fn publish_workspace_rows(&self, id: &WorkspaceId) {
         if let Ok(agents) = self.reg.agents() {
             for a in agents

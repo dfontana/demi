@@ -253,6 +253,39 @@ pub(crate) fn settings_from_env() -> Result<Settings> {
     read_settings(&config_path()?)
 }
 
+/// Client-only configuration: a single argv prefix implementing the tuicr CLI.
+pub fn external_review_command() -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct ClientConfig {
+        review: Option<ReviewConfig>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ReviewConfig {
+        command: Vec<String>,
+    }
+
+    let path = config_path()?;
+    let missing = || "Set [review] command = [\"tuicr\"] in Demi's config.toml".to_owned();
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            missing()
+        } else {
+            format!("read {}: {error}", path.display())
+        }
+    })?;
+    let parsed: ClientConfig =
+        toml::from_str(&text).map_err(|error| config_parse_error(&path, &text, &error))?;
+    let command = parsed.review.ok_or_else(missing)?.command;
+    if command
+        .first()
+        .is_none_or(|program| program.trim().is_empty())
+    {
+        return Err(missing());
+    }
+    Ok(command)
+}
+
 pub fn logs_from_env() -> Result<Logs> {
     Ok(settings_from_env()?.logs)
 }

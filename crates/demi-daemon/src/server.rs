@@ -1146,6 +1146,14 @@ async fn call(
                 .map_err(refused)?
                 .ok_or_else(|| refused(format!("agent {} has no workspace", p.id)))?)
         }
+        rpc_method::WORKSPACES_REVIEW_TARGET => {
+            if !is_owner_client(caller_kind, caller_id.as_ref()) {
+                return Err(refused("external review target verification is owner-only"));
+            }
+            let p: demi_protocol::workspace::ReviewTargetParams = params(p)?;
+            let agent = agent(d, &p.id)?;
+            ok(d.review_target(&agent, p.tip).await.map_err(refused)?)
+        }
         rpc_method::WORKSPACES_FORGET => {
             let p: ForgetWorkspaceParams = params(p)?;
             let (target, workspace) = agent_workspace(d, &p.id)?;

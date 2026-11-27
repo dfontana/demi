@@ -362,6 +362,36 @@ impl Jj {
         })
     }
 
+    /// Verify the chain that tuicr will interpret as parent(oldest)..newest.
+    pub(crate) fn verify_review_range(&self, path: &Path, base: &str, tip: &str) -> Result<()> {
+        let full_id =
+            |id: &str| id.len() == 40 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !full_id(base) || !full_id(tip) || base == tip {
+            return Err(Error::BadBase(
+                "Review requires distinct full commit IDs".into(),
+            ));
+        }
+        let range = format!("commit_id({base})..commit_id({tip})");
+        let chain = self.query(
+            path,
+            [
+                "log",
+                "--no-graph",
+                "--reversed",
+                "-r",
+                &range,
+                "-T",
+                r#"commit_id ++ " " ++ parents.map(|p| p.commit_id()).join(" ") ++ "\n""#,
+            ],
+        )?;
+        if !review_chain(&chain, base, tip) {
+            return Err(Error::BadBase(
+                "Review requires a linear range from the pinned base to the tip".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Snapshot the working copy and return its diff from the pinned base.
     pub fn diff(&self, path: &Path, base_commit: &str) -> Result<String> {
         self.run(
@@ -603,6 +633,20 @@ fn canonical(path: &Path) -> PathBuf {
     crate::util::canonical_with_missing_tail(path).unwrap_or_else(|| path.to_owned())
 }
 
+fn review_chain(chain: &str, base: &str, tip: &str) -> bool {
+    let mut expected_parent = base;
+    for line in chain.lines() {
+        let Some((commit, parent)) = line.split_once(' ') else {
+            return false;
+        };
+        if parent != expected_parent || commit.is_empty() {
+            return false;
+        }
+        expected_parent = commit;
+    }
+    expected_parent == tip && base != tip
+}
+
 /// The directory must be strictly inside the workspaces root by plain path
 /// components, under a parent that resolves inside the root, and not itself a
 /// symlink. This is checked before jj is allowed to create it as well as before
@@ -777,6 +821,16 @@ fn count(git_diff: &str) -> Diffstat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_chain_requires_the_exact_single_parent_route() {
+        assert!(review_chain("a base\nb a\ntip b\n", "base", "tip"));
+        assert!(review_chain("tip base\n", "base", "tip"));
+        assert!(!review_chain("", "base", "tip"));
+        assert!(!review_chain("tip other\n", "base", "tip"));
+        assert!(!review_chain("a base\ntip a side\n", "base", "tip"));
+        assert!(!review_chain("a base\nb a\n", "base", "tip"));
+    }
 
     #[test]
     fn slugs_are_stable_and_distinct() {

@@ -16,6 +16,7 @@ mod commands;
 mod exec;
 mod host;
 mod repo_board;
+mod review;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -270,6 +271,7 @@ fn write_stdout(args: std::fmt::Arguments<'_>) {
 fn internal(args: &[String]) -> Option<i32> {
     match args.get(1)?.as_str() {
         ATTACH_EXEC_COMMAND => Some(exec::main(&args[2..])),
+        review::VIEWER_ENTRY => Some(exit_code(review::viewer_entry(&args[2..]))),
         _ => None,
     }
 }

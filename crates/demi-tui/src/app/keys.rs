@@ -38,6 +38,9 @@ impl App {
         self.transcript_drag = None;
         self.sync_editor_agent();
         self.tree_free_scroll = false;
+        if self.review.visible() {
+            return self.review_key(key);
+        }
         if self.director_create.is_some() {
             self.director_create_key(key);
             return None;
@@ -157,7 +160,7 @@ impl App {
             };
             if let Some(id) = target {
                 if !self.mutation_pending {
-                    self.interrupt_during_attach = self.action.is_some();
+                    self.interrupt_during_attach = self.action.as_ref().is_some_and(|a| a.attach);
                 }
                 self.queue(Work::Interrupt(id));
             } else {
@@ -370,6 +373,8 @@ impl App {
         match (binding.action, self.selected.clone()) {
             (
                 LeaderAction::Attach
+                | LeaderAction::Review
+                | LeaderAction::ReviewNotes
                 | LeaderAction::Park
                 | LeaderAction::Kill
                 | LeaderAction::Resume,
@@ -379,6 +384,13 @@ impl App {
                 None
             }
             (LeaderAction::Attach, Some(id)) => Some(HostAction::Attach(id)),
+            (LeaderAction::Review, Some(id)) => {
+                self.open_review(id);
+                None
+            }
+            (LeaderAction::ReviewNotes, Some(id)) => {
+                Some(HostAction::Review(id, super::ReviewAction::Import))
+            }
             (LeaderAction::NewDirector, _) => {
                 self.open_director_create();
                 None

@@ -10,6 +10,8 @@ use super::{LEADER_POPUP_HEIGHT, LEADER_POPUP_WIDTH};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeaderAction {
     Attach,
+    Review,
+    ReviewNotes,
     NewDirector,
     Inbox,
     Park,
@@ -59,6 +61,8 @@ impl LeaderBinding {
 /// the which-key popup, not in help (DESIGN §12).
 pub(super) const LEADER: &[LeaderBinding] = &[
     LeaderBinding::new('a', false, LeaderAction::Attach, "attach"),
+    LeaderBinding::new('e', false, LeaderAction::Review, "external review"),
+    LeaderBinding::new('E', false, LeaderAction::ReviewNotes, "import review notes"),
     LeaderBinding::new('n', false, LeaderAction::NewDirector, "new root"),
     LeaderBinding::new('r', false, LeaderAction::Inbox, "inbox"),
     LeaderBinding::new('s', false, LeaderAction::Park, "park"),

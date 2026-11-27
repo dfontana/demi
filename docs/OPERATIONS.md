@@ -18,6 +18,56 @@ The optional name affects the primary director, not its Pi `/name` label or peer
 - Pi session files and linked workspaces are under `$XDG_DATA_HOME/demi` (default `~/.local/share/demi`). Logs and build caches are not substitutes for session files or source backups.
 - The socket and Demi's zmx runtime default to `/tmp/demi-$UID`. If overriding with `DEMI_RUNTIME_DIR`, keep the path short. For alternate executables or wrappers, set `DEMI_PI_COMMAND` and `DEMI_ZMX_COMMAND` as nonempty JSON argv arrays in the daemon environment, not shell snippets.
 
+## External review
+
+Enable one external reviewer in the **TUI client's** `$XDG_CONFIG_HOME/demi/config.toml`
+(default `~/.config/demi/config.toml`). Use an argv array, not a shell snippet.
+The executable must implement the [tuicr 0.30 CLI](https://github.com/agavra/tuicr/blob/v0.30.0/docs/CLI.md)
+including its startup marker and saved-review JSON commands. Use the executable
+or a launcher prefix, not additional viewer scope flags. Hunk is not supported
+by this contract. Use zmx 1.0.2 (the TUI reads the existing `DEMI_ZMX_COMMAND`
+argv override when set); no daemon configuration change is needed.
+
+```toml
+[review]
+command = ["tuicr"]
+```
+
+1. Select the original isolated project lead. Press `space e`, paste the full
+   **tip** commit ID from the lead's handoff, then Enter. Demi verifies a
+   nonempty, linear range from the recorded dispatch base. This is **native
+   JJ input**, not a frozen patch file: tuicr can snapshot the lead's working
+   copy or auto-update a stale copy if JJ is configured to do so. The
+   comparison uses the specified commits, not the current `@`.
+2. In tuicr, `c` then Enter saves a note. **`Ctrl+\` detaches back to Demi**
+   without closing tuicr. **`space e` then empty Enter resumes** the same
+   live viewer. **`:wq` closes** tuicr and preserves saved notes. The lead's
+   chat process is not attached or paused. Use a direct tty; an outer zmx
+   may intercept the detach key. In that case, or if your SSH/mobile client
+   can't send the chord, use a separate pane/tab and tuicr's manual export.
+3. On the same lead, `space E` previews saved notes in Demi, even after the
+   viewer closes. Press `a` to put them in an **empty** chat draft; an
+   existing draft is never overwritten. Use the ordinary chat Send to
+   deliver them as the owner. Import, detach, and quit do not send anything.
+   Demi does not stage the same saved note ID twice in that TUI; for an
+   intentional resend or an edited note already staged, use manual export.
+
+tuicr owns its saved notes and display rules (including `.tuicrignore`).
+Its JSON reports viewer paths and old/new line ranges, but not the commit
+subset behind each note or both paths of a rename. Demi labels these anchors
+as viewer-relative, not verified line numbers in the pinned endpoints. For
+exact attribution, check the lines in tuicr and describe the relevant commit
+or rename in the comment.
+
+Demi remembers one review per TUI. It does not adopt pre-existing saved
+files that the tool cannot attest to the full range, or restore/replay
+reviews on restart. Use tuicr's **Sessions** or manual export for those
+notes, and before replacing a review whose notes you still need. A detached
+viewer can survive closing Demi; from a separate terminal, list it with
+`ZMX_DIR=<Demi runtime>/review-zmx zmx list --short`. Only attach to the
+exact live name shown (unset `ZMX_SESSION` and `ZMX_SESSION_PREFIX`); quit
+in tuicr rather than opening a missing name. No cleanup deletes tuicr data.
+
 ## Upgrade an existing runtime
 
 An ordinary `demi daemon restart` interrupts headless work. A stable interactive attachment can remain in zmx. Reopen clients and explicitly resume the headless agents you want to continue; don't reissue the interrupted prompt blindly.
