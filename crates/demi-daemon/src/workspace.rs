@@ -11,7 +11,6 @@
 //! workspace snapshots the owner's working copy, as any jj command would.
 
 use std::ffi::OsStr;
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,98 +41,48 @@ impl BoardStore {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// The directory is not inside a jj repository.
+    #[error("{0} is not in a jj repository")]
     NotJj(PathBuf),
+    #[error(
+        "workspace {0} is stale; run `jj workspace update-stale` there, inspect any divergent commit containing unsaved edits, then retry"
+    )]
     Stale(PathBuf),
     /// The base revset doesn't resolve to exactly one commit.
+    #[error("bad base revision: {0}")]
     BadBase(String),
-    Jj {
-        args: String,
-        stderr: String,
-    },
+    #[error("jj {args} failed: {}", .stderr.trim())]
+    Jj { args: String, stderr: String },
+    #[error("{0}")]
     Io(std::io::Error),
     /// Refused to delete a directory Demi doesn't own.
+    #[error("refusing to delete {0}: not a Demi-created workspace")]
     NotOwned(PathBuf),
     /// The recorded jj workspace name now belongs to another directory.
-    NameReused {
-        name: String,
-        root: PathBuf,
-    },
+    #[error("jj workspace {name} is now registered at {root}; refusing to touch it")]
+    NameReused { name: String, root: PathBuf },
     /// The workspace name is no longer registered in its recorded store.
-    NotRegistered {
-        name: String,
-        path: PathBuf,
-    },
+    #[error("jj workspace {name} is not registered at {path}; refusing to use it")]
+    NotRegistered { name: String, path: PathBuf },
     /// The workspace's recorded path resolves to a different jj store.
+    #[error("jj workspace {path} belongs to store {actual}, not recorded store {expected}")]
     WrongStore {
         path: PathBuf,
         expected: PathBuf,
         actual: PathBuf,
     },
     /// The launch cwd is no longer a directory in the recorded workspace.
+    #[error(
+        "launch cwd {cwd} resolves to jj workspace {actual}, not recorded workspace {expected}"
+    )]
     WrongWorkspaceRoot {
         cwd: PathBuf,
         expected: PathBuf,
         actual: PathBuf,
     },
 }
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::NotJj(p) => write!(f, "{} is not in a jj repository", p.display()),
-            Error::Stale(path) => write!(
-                f,
-                "workspace {} is stale; run `jj workspace update-stale` there, inspect any divergent commit containing unsaved edits, then retry",
-                path.display()
-            ),
-            Error::BadBase(m) => write!(f, "bad base revision: {m}"),
-            Error::Jj { args, stderr } => write!(f, "jj {args} failed: {}", stderr.trim()),
-            Error::Io(e) => write!(f, "{e}"),
-            Error::NotOwned(p) => write!(
-                f,
-                "refusing to delete {}: not a Demi-created workspace",
-                p.display()
-            ),
-            Error::NameReused { name, root } => write!(
-                f,
-                "jj workspace {name} is now registered at {}; refusing to touch it",
-                root.display()
-            ),
-            Error::NotRegistered { name, path } => write!(
-                f,
-                "jj workspace {name} is not registered at {}; refusing to use it",
-                path.display()
-            ),
-            Error::WrongStore {
-                path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "jj workspace {} belongs to store {}, not recorded store {}",
-                path.display(),
-                actual.display(),
-                expected.display()
-            ),
-            Error::WrongWorkspaceRoot {
-                cwd,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "launch cwd {} resolves to jj workspace {}, not recorded workspace {}",
-                cwd.display(),
-                actual.display(),
-                expected.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
 
 impl Error {
     pub fn is_stale(&self) -> bool {
@@ -651,20 +600,7 @@ pub(crate) fn path_is_absent(path: &Path) -> bool {
 /// deleted directory still compares equal to jj's resolved record of it
 /// (jj stores roots resolved; macOS `/var` is a symlink to `/private/var`).
 fn canonical(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut base = path;
-    loop {
-        if let Ok(resolved) = std::fs::canonicalize(base) {
-            return rest.iter().rev().fold(resolved, |p, c| p.join(c));
-        }
-        match (base.parent(), base.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                base = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
+    crate::util::canonical_with_missing_tail(path).unwrap_or_else(|| path.to_owned())
 }
 
 /// The directory must be strictly inside the workspaces root by plain path

@@ -4,9 +4,8 @@
 //! A new generation may replace the pointer only after the old one's proof is
 //! durable. Never delete the lock inode, including during a handoff.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -40,18 +39,12 @@ fn blocked(message: impl Into<String>) -> io::Error {
 
 fn lock(file: File) -> io::Result<File> {
     loop {
-        // SAFETY: file owns a valid fd. Closing this fd, not LOCK_UN, lets a
-        // fork/exec successor retain the same flock on this open description.
-        #[allow(unsafe_code)]
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result == 0 {
-            return Ok(file);
-        }
-        let error = io::Error::last_os_error();
-        match error.kind() {
-            io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::WouldBlock => return Err(blocked("shim.lock held")),
-            _ => return Err(error),
+        // Close, never unlock: the guard inherits this open file description.
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => return Err(blocked("shim.lock held")),
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(TryLockError::Error(e)) => return Err(e),
         }
     }
 }

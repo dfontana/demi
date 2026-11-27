@@ -1,7 +1,7 @@
 //! The ordered, two-way launch journal. Legacy launch logs use the same format.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -118,57 +118,42 @@ pub fn parse_record(line: &[u8]) -> Option<Record> {
 /// Malformed records and an unterminated tail are skipped. Opening failures
 /// are returned immediately; later read failures are yielded by the iterator.
 pub fn records(path: &Path) -> io::Result<impl Iterator<Item = io::Result<Record>>> {
-    Ok(RecordIter {
-        reader: BufReader::new(File::open(path)?),
-        buf: Vec::new(),
-        done: false,
-    })
+    Ok(whole_records(
+        BufReader::new(File::open(path)?),
+        MAX_RECORD + MAX_ENVELOPE,
+    ))
 }
 
-struct RecordIter {
-    reader: BufReader<File>,
-    buf: Vec<u8>,
-    done: bool,
-}
-
-impl Iterator for RecordIter {
-    type Item = io::Result<Record>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
+fn whole_records(reader: impl BufRead, limit: usize) -> impl Iterator<Item = io::Result<Record>> {
+    // skip_until returns a count, not whether it reached LF or EOF. Once
+    // EOF is observed, don't read later appends as a new line of this pass.
+    let mut reader = reader.chain(io::empty());
+    let window = (limit + 1) as u64; // Include the LF at the exact cap.
+    let mut buf = Vec::new();
+    let mut next = move || -> io::Result<Option<Record>> {
+        loop {
+            buf.clear();
+            let n = reader.by_ref().take(window).read_until(b'\n', &mut buf)?;
+            if let Some(body) = buf.strip_suffix(b"\n") {
+                if let Some(record) = parse_record(body) {
+                    return Ok(Some(record));
+                }
+            } else if n as u64 == window {
+                reader.skip_until(b'\n')?;
+            } else {
+                return Ok(None); // EOF, including a torn final record.
+            }
+        }
+    };
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
             return None;
         }
-        loop {
-            self.buf.clear();
-            let mut oversized = false;
-            loop {
-                let chunk = match self.reader.fill_buf() {
-                    Ok([]) => {
-                        self.done = true;
-                        return None;
-                    } // EOF, including a torn tail.
-                    Ok(chunk) => chunk,
-                    Err(error) => {
-                        self.done = true;
-                        return Some(Err(error));
-                    }
-                };
-                let lf = chunk.iter().position(|&byte| byte == b'\n');
-                let len = lf.unwrap_or(chunk.len());
-                oversized |= self.buf.len() + len > MAX_RECORD + MAX_ENVELOPE;
-                if !oversized {
-                    self.buf.extend_from_slice(&chunk[..len]);
-                }
-                self.reader.consume(len + usize::from(lf.is_some()));
-                if lf.is_some() {
-                    break;
-                }
-            }
-            if !oversized && let Some(record) = parse_record(&self.buf) {
-                return Some(Ok(record));
-            }
-        }
-    }
+        let item = next().transpose();
+        done = !matches!(item, Some(Ok(_)));
+        item
+    })
 }
 
 /// Every whole record after `after` in a launch's log file (a torn tail is
@@ -249,6 +234,15 @@ mod tests {
     }
 
     #[test]
+    fn exactly_at_cap_is_kept_and_oversized_windows_resume_at_lf() {
+        let bytes = b"1\to\t0\t\xff\r\n2\to\t0\tabc\n3\to\t0\t01234567890123456789\n4\to\t0\tok\n5\to\t0\tt";
+        let mut it = whole_records(BufReader::with_capacity(2, &bytes[..]), 8);
+        assert_eq!(it.next().unwrap().unwrap().body, b"\xff\r");
+        assert_eq!(it.next().unwrap().unwrap().seq, 4);
+        assert!(it.next().is_none());
+    }
+
+    #[test]
     fn preserves_open_and_read_error_policy() {
         let dir = tempfile::tempdir().unwrap();
         let invalid = std::path::Path::new("\0");
@@ -257,6 +251,13 @@ mod tests {
 
         let mut directory_records = records(dir.path()).unwrap();
         assert!(directory_records.next().unwrap().is_err());
+        assert!(directory_records.next().is_none());
+
+        // Fail after consuming the prefix, while skipping an oversized line.
+        let broken = BufReader::new(File::open(dir.path()).unwrap());
+        let mut oversized = whole_records(b"too long".as_slice().chain(broken), 3);
+        assert!(oversized.next().unwrap().is_err());
+        assert!(oversized.next().is_none());
         assert!(
             read_log(dir.path(), 0)
                 .unwrap_err()

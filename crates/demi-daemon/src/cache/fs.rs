@@ -83,6 +83,27 @@ pub(crate) fn canonical_with_missing(path: &Path) -> Result<PathBuf> {
     }
 }
 
+fn open_component(
+    parent: &impl AsFd,
+    name: &OsStr,
+    create: bool,
+    label: impl std::fmt::Display,
+) -> Result<OwnedFd> {
+    let open = || openat(parent, name, DIR_FLAGS, Mode::empty());
+    match open() {
+        Err(Errno::ENOENT) if create => {
+            match mkdirat(parent, name, Mode::S_IRWXU) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(e) => return Err(format!("create cache directory {label}: {e}")),
+            }
+            open().map_err(|e| format!("open cache directory {label}: {e}"))
+        }
+        result => {
+            result.map_err(|e| format!("open cache directory {label} without following links: {e}"))
+        }
+    }
+}
+
 /// Open an absolute directory path one component at a time. When requested,
 /// missing components are created with 0700. `device` applies only beneath
 /// this path's initial directory descriptor, not to unrelated ancestors such
@@ -103,28 +124,7 @@ pub(crate) fn open_dir_path(path: &Path, create: bool, device: Option<u64>) -> R
                 return Err(format!("non-normal cache path: {}", path.display()));
             }
         };
-        let next = match openat(&fd, name, DIR_FLAGS, Mode::empty()) {
-            Ok(next) => next,
-            Err(Errno::ENOENT) if create => {
-                match mkdirat(&fd, name, Mode::from_bits_truncate(0o700)) {
-                    Ok(()) | Err(Errno::EEXIST) => {}
-                    Err(error) => {
-                        return Err(format!(
-                            "create cache directory {}: {error}",
-                            path.display()
-                        ));
-                    }
-                }
-                openat(&fd, name, DIR_FLAGS, Mode::empty())
-                    .map_err(|error| format!("open cache directory {}: {error}", path.display()))?
-            }
-            Err(error) => {
-                return Err(format!(
-                    "open cache directory {} without following links: {error}",
-                    path.display()
-                ));
-            }
-        };
+        let next = open_component(&fd, name, create, path.display())?;
         let stat = fstat(&next).map_err(|e| format!("stat cache directory: {e}"))?;
         check_directory(&stat, &path.display().to_string())?;
         fd = next;
@@ -152,23 +152,7 @@ pub(crate) fn open_private_child(
     parent_device: u64,
     create: bool,
 ) -> Result<OwnedFd> {
-    let child = match openat(parent, name, DIR_FLAGS, Mode::empty()) {
-        Ok(child) => child,
-        Err(Errno::ENOENT) if create => {
-            match mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
-                Ok(()) | Err(Errno::EEXIST) => {}
-                Err(error) => return Err(format!("create cache directory {:?}: {error}", name)),
-            }
-            openat(parent, name, DIR_FLAGS, Mode::empty())
-                .map_err(|error| format!("open cache directory {:?}: {error}", name))?
-        }
-        Err(error) => {
-            return Err(format!(
-                "open cache directory {:?} without following links: {error}",
-                name
-            ));
-        }
-    };
+    let child = open_component(parent, name, create, format_args!("{name:?}"))?;
     let stat = fstat(&child).map_err(|e| format!("stat cache directory: {e}"))?;
     check_private_directory(&stat, &format!("cache directory {:?}", name))?;
     let identity = Identity::from_stat(&stat);
@@ -633,6 +617,8 @@ mod tests {
         symlink(&outside, root.join("scope")).unwrap();
         let root_fd = open_dir_path(&root, false, None).unwrap();
         let root_id = identity(&root_fd).unwrap();
+        assert!(open_dir_path(&root.join("scope"), true, None).is_err());
+        assert!(open_private_child(&root_fd, OsStr::new("scope"), root_id.device, true).is_err());
         let symlink_stat =
             fstatat(&root_fd, OsStr::new("scope"), AtFlags::AT_SYMLINK_NOFOLLOW).unwrap();
         assert!(

@@ -4,43 +4,20 @@
 //! validation that depends on agent topology, and persistence belong to the
 //! daemon; callers cannot supply an author override.
 
-use crate::ids::{AgentId, Timestamp};
+use crate::ids::{AgentId, Timestamp, string_id};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-macro_rules! board_id {
-    ($(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[derive(
-            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
-        )]
-        #[serde(transparent)]
-        pub struct $name(pub String);
-
-        impl From<&str> for $name {
-            fn from(value: &str) -> Self {
-                Self(value.to_owned())
-            }
-        }
-
-        impl std::fmt::Display for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(&self.0)
-            }
-        }
-    };
-}
-
-board_id!(
+string_id!(
     /// A board-local thread ID (an opaque ULID).
     ThreadId
 );
-board_id!(
+string_id!(
     /// A board-local post ID (an opaque ULID).
     PostId
 );
 
-board_id!(
+string_id!(
     /// A daemon-issued opaque repository board key. Not a path or an agent ID.
     RepoBoardId
 );

@@ -626,6 +626,21 @@ fn r17_indent_selected_lines() {
     );
 }
 #[test]
+fn indent_edits_shared_and_adjacent_cursor_lines_once() {
+    use helix_core::{Range, Selection};
+
+    let mut ed = Editor::new("abcdef\nxyz\nuntouched");
+    ed.set_sel(Selection::new(
+        vec![Range::new(0, 1), Range::new(3, 4), Range::new(7, 8)].into(),
+        1,
+    ));
+    ed.indent(super::IndentAction::Indent);
+    assert_eq!(ed.text(), "  abcdef\n  xyz\nuntouched");
+    ed.indent(super::IndentAction::Unindent);
+    assert_eq!(ed.text(), "abcdef\nxyz\nuntouched");
+}
+
+#[test]
 fn r18_star_sets_search_from_selection_without_moving() {
     check(
         "foo bar foo baz",

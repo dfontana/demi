@@ -1041,24 +1041,14 @@ impl Registry {
         repo: Option<&Path>,
         intent: Option<&crate::admission::LaunchIntent>,
     ) -> Result<()> {
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
+        let lifecycle = if intent.is_some() {
+            Lifecycle::Queued
+        } else {
+            Lifecycle::Starting
+        };
+        self.transition_admission(id, &lifecycle, RunStatus::Starting, |tx| {
             tx.execute("DELETE FROM admissions WHERE agent_id = ?1", [&id.0])?;
-            Self::insert_admission_on(&tx, id, repo, intent)?;
-            tx.execute(
-                "UPDATE agents SET lifecycle = ?1, run_status = ?2, updated_at = ?3 WHERE id = ?4",
-                params![
-                    to_json(&if intent.is_some() {
-                        Lifecycle::Queued
-                    } else {
-                        Lifecycle::Starting
-                    }),
-                    to_json(&RunStatus::Starting),
-                    now_epoch_ms(),
-                    id.0
-                ],
-            )?;
-            tx.commit()
+            Self::insert_admission_on(tx, id, repo, intent)
         })
     }
 
@@ -1136,26 +1126,33 @@ impl Registry {
     }
 
     pub(crate) fn clear_admission(&self, id: &AgentId, lifecycle: &Lifecycle) -> Result<()> {
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
+        let status = if *lifecycle == Lifecycle::Starting {
+            RunStatus::Starting
+        } else {
+            RunStatus::Idle
+        };
+        self.transition_admission(id, lifecycle, status, |tx| {
             tx.execute(
                 "UPDATE admissions SET intent = NULL WHERE agent_id = ?1",
                 [&id.0],
-            )?;
+            )
+        })
+    }
+
+    fn transition_admission(
+        &self,
+        id: &AgentId,
+        lifecycle: &Lifecycle,
+        status: RunStatus,
+        mutate: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<usize>,
+    ) -> Result<()> {
+        self.with_tx(|tx| {
+            mutate(tx)?;
             tx.execute(
-                "UPDATE agents SET lifecycle = ?1, updated_at = ?2, run_status = ?4 WHERE id = ?3",
-                params![
-                    to_json(lifecycle),
-                    now_epoch_ms(),
-                    id.0,
-                    to_json(&if *lifecycle == Lifecycle::Starting {
-                        RunStatus::Starting
-                    } else {
-                        RunStatus::Idle
-                    })
-                ],
+                "UPDATE agents SET lifecycle = ?1, run_status = ?2, updated_at = ?3 WHERE id = ?4",
+                params![to_json(lifecycle), to_json(&status), now_epoch_ms(), id.0],
             )?;
-            tx.commit()
+            Ok(())
         })
     }
 

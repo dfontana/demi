@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode as CrosstermKeyCode, KeyEvent, KeyModifiers};
 use demi_render::theme;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
@@ -261,13 +261,11 @@ pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16)
     let inner = block.inner(modal);
     frame.render_widget(Clear, modal);
     frame.render_widget(block, modal);
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(widths[0] as u16 + 1),
-            Constraint::Length(widths[1] as u16),
-        ])
-        .split(inner);
+    let columns = Layout::horizontal([
+        Constraint::Length(widths[0] as u16 + 1),
+        Constraint::Length(widths[1] as u16),
+    ])
+    .split(inner);
     for (area, lines) in columns.iter().zip(lines) {
         frame.render_widget(Paragraph::new(lines), *area);
     }

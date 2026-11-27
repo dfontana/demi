@@ -3,7 +3,7 @@
 use crate::{
     daemon::{Config, Daemon},
     registry::AgentRecord,
-    util::{Result, ctx, now, ulid},
+    util::{Result, canonical_with_missing_tail, ctx, lexical_normalize, now, ulid},
     writer::{self, Proof},
 };
 use demi_adapters::driver::Launch;
@@ -16,7 +16,6 @@ use demi_protocol::{env, ids::AgentId};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -356,42 +355,13 @@ fn stale_temp_vars(
 /// absent paths; the latter catches paths reaching a Demi scope through a
 /// symlink alias.
 fn path_is_within(candidate: &Path, root: &Path) -> bool {
-    if lexical_absolute(candidate)
-        .zip(lexical_absolute(root))
-        .is_some_and(|(candidate, root)| candidate.starts_with(root))
-    {
-        return true;
+    if !candidate.is_absolute() || !root.is_absolute() {
+        return false;
     }
-    canonical_with_missing_tail(candidate)
-        .zip(canonical_with_missing_tail(root))
-        .is_some_and(|(candidate, root)| candidate.starts_with(root))
-}
-
-fn lexical_absolute(path: &Path) -> Option<PathBuf> {
-    path.is_absolute()
-        .then(|| crate::util::lexical_normalize(path))
-}
-
-fn canonical_with_missing_tail(path: &Path) -> Option<PathBuf> {
-    if !path.is_absolute() {
-        return None;
-    }
-    if let Ok(canonical) = fs::canonicalize(path) {
-        return Some(canonical);
-    }
-    let mut cursor = path;
-    let mut tail: Vec<OsString> = Vec::new();
-    loop {
-        if let Ok(canonical) = fs::canonicalize(cursor) {
-            let mut resolved = canonical;
-            for component in tail.iter().rev() {
-                resolved.push(component);
-            }
-            return Some(resolved);
-        }
-        tail.push(cursor.file_name()?.to_os_string());
-        cursor = cursor.parent()?;
-    }
+    lexical_normalize(candidate).starts_with(lexical_normalize(root))
+        || canonical_with_missing_tail(candidate)
+            .zip(canonical_with_missing_tail(root))
+            .is_some_and(|(candidate, root)| candidate.starts_with(root))
 }
 
 fn zmx(cfg: &Config) -> Result<Command> {
@@ -712,7 +682,7 @@ mod tests {
         let inherited = BTreeMap::from([
             (env::TMPDIR.into(), cache.join("tmp/not-yet-created")),
             (env::TMP.into(), owner_temp),
-            (env::TEMP.into(), alias.join("tmp")),
+            (env::TEMP.into(), alias.join("tmp/missing/deeper")),
             (env::CACHE_DIR.into(), previous.clone()),
             (env::SCRATCH_DIR.into(), cache.join("scratch")),
         ]);

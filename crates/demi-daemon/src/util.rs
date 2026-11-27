@@ -15,6 +15,20 @@ pub(crate) fn canonicalize_or_keep(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
+/// Resolve the longest canonicalizable ancestor, preserving the suffix as
+/// written. This is for comparing paths, not verifying a cache's identity.
+pub(crate) fn canonical_with_missing_tail(mut path: &Path) -> Option<PathBuf> {
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(mut resolved) = std::fs::canonicalize(path) {
+            resolved.extend(tail.into_iter().rev());
+            return Some(resolved);
+        }
+        tail.push(path.file_name()?);
+        path = path.parent()?;
+    }
+}
+
 /// Creates `dir` and its parents; the Demi-owned levels are 0700.
 pub(crate) fn private_dirs(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(ctx("mkdir"))?;

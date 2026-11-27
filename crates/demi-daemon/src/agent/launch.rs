@@ -163,26 +163,17 @@ impl Actor {
             return Err(error);
         }
         self.launch().await?;
-        let followups = intent.followups;
-        if let Some(Prompt { text, mode, origin }) = intent.prompt {
-            // Delayed admission must do the same dynamic slash preflight as
-            // an immediate send; attach-only commands never become model text.
-            // No prompt has been submitted yet on this fresh launch. A refused
-            // preflight must not strand its row in Starting forever.
-            if text.trim_start().starts_with('/') {
-                self.set_run_status(RunStatus::Idle)?;
-                self.d.publish_row(&self.id);
-            }
-            self.send_running_staged(text, mode, origin, Disposition::Sent)
-                .await;
-        } else {
+        // A promptless launch is idle. Also publish idle before the first slash
+        // preflight so refusal can't strand the row in Starting.
+        if intent
+            .prompt
+            .as_ref()
+            .is_none_or(|p| p.text.trim_start().starts_with('/'))
+        {
             self.set_run_status(RunStatus::Idle)?;
             self.d.publish_row(&self.id);
         }
-        // Messages sent while queued (or held by a queued stop) follow in
-        // order, with their senders' modes, as if they had arrived just
-        // after the launch prompt.
-        for Prompt { text, mode, origin } in followups {
+        for Prompt { text, mode, origin } in intent.prompt.into_iter().chain(intent.followups) {
             self.send_running_staged(text, mode, origin, Disposition::Sent)
                 .await;
         }

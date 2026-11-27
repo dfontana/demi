@@ -178,7 +178,9 @@ pub(crate) struct Settings {
 
 /// `[director]`: settings specific to director roots, not worker agents
 /// (DESIGN §10).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+// Preserve the config diagnostic for a non-table director value.
+#[serde(default, deny_unknown_fields, expecting = "struct RawDirector")]
 pub struct Director {
     /// Explicit primary director name. Unset preserves the primary's name;
     /// a new primary defaults to `director`. Peer names are set at creation.
@@ -186,13 +188,6 @@ pub struct Director {
     /// Pi tools the director runs without (`--exclude-tools`), e.g. an
     /// in-process subagent tool so it delegates only through Demi.
     pub exclude_tools: Vec<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct RawDirector {
-    name: Option<String>,
-    exclude_tools: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -224,7 +219,7 @@ struct FileConfig {
     defaults: RawDefaults,
     launch: RawEnvTable,
     repos: BTreeMap<String, RawEnvTable>,
-    director: RawDirector,
+    director: Director,
 }
 
 // Keep the push endpoint/topic daemon-local, not in the public hello schema.
@@ -273,7 +268,7 @@ pub(crate) fn read_settings(path: &Path) -> Result<Settings> {
         toml::from_str::<FileConfig>(&text).map_err(|e| config_parse_error(path, &text, &e))?;
     let defaults = parse_defaults(parsed.defaults).map_err(ctx(&context))?;
     let launch_env = parse_launch_env(parsed.launch, parsed.repos).map_err(ctx(&context))?;
-    let director = parse_director(parsed.director).map_err(ctx(&context))?;
+    let director = validate_director(parsed.director).map_err(ctx(&context))?;
     Ok(Settings {
         logs: parsed.logs,
         limits: parsed.limits,
@@ -341,13 +336,13 @@ fn inside_ntfy(text: &str, span: Option<std::ops::Range<usize>>) -> bool {
     matches!((span, ntfy), (Some(span), Some(ntfy)) if ntfy.contains(&span.start))
 }
 
-fn parse_director(raw: RawDirector) -> Result<Director> {
-    if let Some(name) = &raw.name
+fn validate_director(director: Director) -> Result<Director> {
+    if let Some(name) = &director.name
         && (name.trim().is_empty() || name.trim() != name || name.chars().any(char::is_control))
     {
         return Err("director.name: use a non-empty name without surrounding whitespace or control characters".into());
     }
-    for name in &raw.exclude_tools {
+    for name in &director.exclude_tools {
         if name.is_empty() || name.contains(',') || name.chars().any(char::is_whitespace) {
             return Err(format!(
                 "director.exclude_tools: invalid tool name `{name}`"
@@ -367,10 +362,7 @@ fn parse_director(raw: RawDirector) -> Result<Director> {
             });
         }
     }
-    Ok(Director {
-        name: raw.name,
-        exclude_tools: raw.exclude_tools,
-    })
+    Ok(director)
 }
 
 /// Pi's `--exclude-tools` matching: an exact name, or a pattern in which
@@ -1151,6 +1143,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         assert_eq!(read_settings(&path).unwrap().director.name, None);
+        std::fs::write(&path, "director = 17").unwrap();
+        let error = read_settings(&path).unwrap_err();
+        assert!(error.ends_with("expected struct RawDirector"), "{error}");
         for name in ["Demi", "Demi the director", "Деми", "director"] {
             std::fs::write(&path, format!("[director]\nname = '{name}'\n")).unwrap();
             assert_eq!(

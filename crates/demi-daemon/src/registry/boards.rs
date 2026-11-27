@@ -81,46 +81,23 @@ CREATE INDEX IF NOT EXISTS board_posts_thread_order
   ON board_posts(parent_id, thread_id, seq);
 "#;
 
-#[derive(Debug)]
 struct ThreadData {
-    thread_id: String,
-    topic: String,
-    title: String,
+    summary: RepoThreadSummary,
     root_post_id: String,
-    created_at: i64,
-    updated_at: i64,
-    reply_count: i64,
 }
 
 impl ThreadData {
-    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+    fn from_row(row: &Row<'_>) -> BoardResult<Self> {
         Ok(Self {
-            thread_id: row.get(0)?,
-            topic: row.get(1)?,
-            title: row.get(2)?,
-            root_post_id: row.get(3)?,
-            created_at: row.get(4)?,
-            updated_at: row.get(5)?,
-            reply_count: row.get(6)?,
-        })
-    }
-
-    fn validate(&self) -> BoardResult<()> {
-        topic_from_db(&self.topic)?;
-        timestamp_from_db(self.created_at)?;
-        timestamp_from_db(self.updated_at)?;
-        u32::try_from(self.reply_count).map_err(|_| BoardError::Internal)?;
-        Ok(())
-    }
-
-    fn summary(&self) -> BoardResult<RepoThreadSummary> {
-        Ok(RepoThreadSummary {
-            thread_id: ThreadId(self.thread_id.clone()),
-            topic: topic_from_db(&self.topic)?,
-            title: self.title.clone(),
-            created_at: timestamp_from_db(self.created_at)?,
-            updated_at: timestamp_from_db(self.updated_at)?,
-            reply_count: u32::try_from(self.reply_count).map_err(|_| BoardError::Internal)?,
+            summary: RepoThreadSummary {
+                thread_id: ThreadId(db(row.get(0))?),
+                topic: topic_from_db(&db(row.get::<_, String>(1))?)?,
+                title: db(row.get(2))?,
+                created_at: timestamp_from_db(db(row.get(4))?)?,
+                updated_at: timestamp_from_db(db(row.get(5))?)?,
+                reply_count: db(row.get(6))?,
+            },
+            root_post_id: db(row.get(3))?,
         })
     }
 }
@@ -250,26 +227,18 @@ impl Registry {
                  WHERE parent_id = ?1 AND (?2 IS NULL OR seq < ?2)
                  ORDER BY seq DESC LIMIT ?3",
             ))?;
-            let rows =
-                db(statement.query_map(params![key, after, limit + 1], ThreadData::from_row))?;
-            let mut rows = db(rows.collect::<rusqlite::Result<Vec<_>>>())?;
-            drop(statement);
-            for row in &rows {
-                row.validate()?;
+            let mut rows = db(statement.query(params![key, after, limit + 1]))?;
+            let mut items = Vec::new();
+            while let Some(row) = db(rows.next())? {
+                // Decode the lookahead too: corruption must not become a valid next cursor.
+                items.push(ThreadData::from_row(row)?.summary);
             }
-            let has_more = rows.len() > limit as usize;
-            if has_more {
-                rows.truncate(limit as usize);
-            }
-            let next = if has_more {
-                Some(rows.last().ok_or(BoardError::Internal)?.thread_id.clone())
+            let next = if items.len() > limit as usize {
+                items.truncate(limit as usize);
+                items.last().map(|summary| summary.thread_id.0.clone())
             } else {
                 None
             };
-            let items = rows
-                .iter()
-                .map(ThreadData::summary)
-                .collect::<BoardResult<Vec<_>>>()?;
             Ok(BoardPage { items, next })
         })
     }
@@ -365,7 +334,7 @@ impl Registry {
                 .map(PostData::decode)
                 .collect::<BoardResult<Vec<_>>>()?;
             Ok(BoardThreadPage {
-                thread: thread.summary()?,
+                thread: thread.summary,
                 root,
                 replies: BoardPage {
                     items: replies,
@@ -436,7 +405,7 @@ impl Registry {
             let at_db = timestamp_to_db(at)?;
             let post_id = PostId(crate::util::ulid());
 
-            match draft {
+            let (thread_id, body, is_reply) = match draft {
                 NormalizedDraft::Root {
                     topic, title, body, ..
                 } => {
@@ -454,49 +423,40 @@ impl Registry {
                             at_db
                         ],
                     ))?;
-                    insert_post(
-                        tx,
-                        NewPost {
-                            key,
-                            thread_id: &thread_id,
-                            post_id: &post_id,
-                            client_key,
-                            author: &author,
-                            body: &body,
-                            mentions_json: &mentions_json,
-                            created_at: at_db,
-                        },
-                    )?;
-                    Ok(RepoPostReceipt { thread_id, post_id })
+                    (thread_id, body, false)
                 }
                 NormalizedDraft::Reply {
                     thread_id, body, ..
-                } => {
-                    insert_post(
-                        tx,
-                        NewPost {
-                            key,
-                            thread_id: &thread_id,
-                            post_id: &post_id,
-                            client_key,
-                            author: &author,
-                            body: &body,
-                            mentions_json: &mentions_json,
-                            created_at: at_db,
-                        },
-                    )?;
-                    let changed = db(tx.execute(
-                        "UPDATE board_threads
-                         SET updated_at = ?1, reply_count = reply_count + 1
-                         WHERE parent_id = ?2 AND thread_id = ?3",
-                        params![at_db, key, thread_id.0],
-                    ))?;
-                    if changed != 1 {
-                        return Err(BoardError::Internal);
-                    }
-                    Ok(RepoPostReceipt { thread_id, post_id })
+                } => (thread_id, body, true),
+            };
+            db(tx.execute(
+                "INSERT INTO board_posts(parent_id, thread_id, post_id, client_key, author_id,
+                     author_name, body, mentions_snapshot, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    key,
+                    thread_id.0,
+                    post_id.0,
+                    client_key,
+                    author.id.0,
+                    author.name,
+                    body,
+                    mentions_json,
+                    at_db
+                ],
+            ))?;
+            if is_reply {
+                let changed = db(tx.execute(
+                    "UPDATE board_threads
+                     SET updated_at = ?1, reply_count = reply_count + 1
+                     WHERE parent_id = ?2 AND thread_id = ?3",
+                    params![at_db, key, thread_id.0],
+                ))?;
+                if changed != 1 {
+                    return Err(BoardError::Internal);
                 }
             }
+            Ok(RepoPostReceipt { thread_id, post_id })
         })
     }
 }
@@ -532,20 +492,13 @@ fn thread_on(
     key: &str,
     thread_id: &ThreadId,
 ) -> BoardResult<Option<ThreadData>> {
-    let data = db(tx
-        .query_row(
-            "SELECT thread_id, topic, title, root_post_id, created_at,
-                    updated_at, reply_count
-             FROM board_threads WHERE parent_id = ?1 AND thread_id = ?2",
-            params![key, thread_id.0],
-            ThreadData::from_row,
-        )
-        .optional())?;
-    data.map(|data| {
-        data.validate()?;
-        Ok(data)
-    })
-    .transpose()
+    let mut statement = db(tx.prepare(
+        "SELECT thread_id, topic, title, root_post_id, created_at,
+                updated_at, reply_count
+         FROM board_threads WHERE parent_id = ?1 AND thread_id = ?2",
+    ))?;
+    let mut rows = db(statement.query(params![key, thread_id.0]))?;
+    db(rows.next())?.map(ThreadData::from_row).transpose()
 }
 
 fn post_on(
@@ -632,48 +585,6 @@ fn duplicate_receipt(
         thread_id: ThreadId(existing.thread_id),
         post_id: PostId(existing.post_id),
     }))
-}
-
-/// One `board_posts` row, as written by [`insert_post`].
-struct NewPost<'a> {
-    key: &'a str,
-    thread_id: &'a ThreadId,
-    post_id: &'a PostId,
-    client_key: &'a str,
-    author: &'a BoardAgent,
-    body: &'a str,
-    mentions_json: &'a str,
-    created_at: i64,
-}
-
-fn insert_post(tx: &Transaction<'_>, post: NewPost<'_>) -> BoardResult<()> {
-    let NewPost {
-        key,
-        thread_id,
-        post_id,
-        client_key,
-        author,
-        body,
-        mentions_json,
-        created_at,
-    } = post;
-    db(tx.execute(
-        "INSERT INTO board_posts(parent_id, thread_id, post_id, client_key, author_id,
-             author_name, body, mentions_snapshot, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            key,
-            thread_id.0,
-            post_id.0,
-            client_key,
-            author.id.0,
-            author.name,
-            body,
-            mentions_json,
-            created_at
-        ],
-    ))?;
-    Ok(())
 }
 
 fn normalize_draft(draft: &BoardDraft) -> BoardResult<NormalizedDraft> {
@@ -1292,6 +1203,43 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_reply_count_update_rolls_back_the_post() {
+        let (_dir, reg) = temp_registry();
+        let parent = agent("parent", "API", None, Role::Worker);
+        reg.insert_agent(&parent).unwrap();
+        let thread = reg
+            .boards_post(
+                Some(&parent.id),
+                root(parent.id.clone(), "root", "Title", "Body", vec![]),
+            )
+            .unwrap();
+        reg.with(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER skip_count BEFORE UPDATE ON board_threads
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+        })
+        .unwrap();
+        let reply = BoardPostParams {
+            parent_id: parent.id.clone(),
+            client_key: "reply".into(),
+            draft: BoardDraft::Reply {
+                thread_id: thread.thread_id,
+                body: "Reply".into(),
+                mention_ids: vec![],
+            },
+        };
+        assert_eq!(
+            reg.boards_post(Some(&parent.id), reply),
+            Err(BoardError::Internal)
+        );
+        let posts: i64 = reg
+            .with(|c| c.query_row("SELECT count(*) FROM board_posts", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(posts, 1, "only the original root committed");
+    }
+
+    #[test]
     fn pages_are_bound_to_parent_and_preserve_creation_and_reply_order() {
         let (_dir, reg) = temp_registry();
         let parent = agent("parent", "API", None, Role::Worker);
@@ -1421,5 +1369,20 @@ mod tests {
             reg.boards_threads(Some(&parent.id), threads(parent.id.clone(), Some(0))),
             Err(BoardError::InvalidParams(_))
         ));
+
+        // roots[0] is only the lookahead on a page of two. It must still decode.
+        for (at, topic) in [(-1, "contract"), (0, "unknown")] {
+            reg.with(|c| {
+                c.execute(
+                    "UPDATE board_threads SET created_at=?1, topic=?2 WHERE thread_id=?3",
+                    params![at, topic, roots[0].thread_id.0],
+                )
+            })
+            .unwrap();
+            assert_eq!(
+                reg.boards_threads(Some(&parent.id), threads(parent.id.clone(), Some(2))),
+                Err(BoardError::Internal)
+            );
+        }
     }
 }

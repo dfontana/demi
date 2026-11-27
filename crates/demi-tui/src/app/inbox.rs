@@ -8,7 +8,7 @@ use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyModifiers};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
 use demi_render::theme;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
@@ -306,23 +306,15 @@ impl App {
         let inner = outer.inner(area);
         frame.render_widget(outer, area);
         let parts = if narrow_detail {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(0), Constraint::Min(1)])
-                .split(inner)
+            Layout::vertical([Constraint::Length(0), Constraint::Min(1)]).split(inner)
         } else if narrow {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(0)])
-                .split(inner)
+            Layout::vertical([Constraint::Min(1), Constraint::Length(0)]).split(inner)
         } else {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([
-                    Constraint::Percentage(INBOX_LIST_WIDTH_PERCENT),
-                    Constraint::Percentage(INBOX_DETAIL_WIDTH_PERCENT),
-                ])
-                .split(inner)
+            Layout::horizontal([
+                Constraint::Percentage(INBOX_LIST_WIDTH_PERCENT),
+                Constraint::Percentage(INBOX_DETAIL_WIDTH_PERCENT),
+            ])
+            .split(inner)
         };
         let list_block = if narrow {
             Block::default()
@@ -391,14 +383,12 @@ impl App {
             frame.render_widget(Paragraph::new("No open requests"), detail);
             return;
         };
-        let content = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Percentage(INBOX_PROMPT_HEIGHT_PERCENT),
-                Constraint::Length(1),
-                Constraint::Min(3),
-            ])
-            .split(detail);
+        let content = Layout::vertical([
+            Constraint::Percentage(INBOX_PROMPT_HEIGHT_PERCENT),
+            Constraint::Length(1),
+            Constraint::Min(3),
+        ])
+        .split(detail);
         let mut detail_lines: Vec<_> = Vec::new();
         if narrow_detail {
             let asker = self

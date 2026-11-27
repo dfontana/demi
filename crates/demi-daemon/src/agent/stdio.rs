@@ -29,8 +29,7 @@ pub(super) enum WriteTag {
 }
 
 struct Pending {
-    framed: Vec<u8>,
-    offset: usize,
+    framed: io::Cursor<Vec<u8>>,
     tag: Option<WriteTag>,
 }
 
@@ -158,8 +157,7 @@ impl Stdio {
         body.push(b'\n');
         self.pending_bytes += body.len();
         self.pending.push_back(Pending {
-            framed: body,
-            offset: 0,
+            framed: io::Cursor::new(body),
             tag,
         });
     }
@@ -225,9 +223,11 @@ impl Stdio {
                 }
                 PipeEvent::Stderr(read)
             }
-            written = async { write_pending(self.stdin.as_mut().unwrap(), self.pending.front_mut().unwrap()).await }, if self.stdin.is_some() && !self.pending.is_empty() => {
+            written = async {
+                self.stdin.as_mut().unwrap().write_all_buf(&mut self.pending.front_mut().unwrap().framed).await
+            }, if self.stdin.is_some() && !self.pending.is_empty() => {
                 let sent = self.pending.pop_front().unwrap();
-                self.pending_bytes -= sent.framed.len();
+                self.pending_bytes -= sent.framed.get_ref().len();
                 if written.is_err() || (self.closing_input && !self.input_pending()) { self.stdin = None; }
                 PipeEvent::Write(written, sent.tag)
             }
@@ -237,17 +237,6 @@ impl Stdio {
             }
         }
     }
-}
-
-async fn write_pending(writer: &mut Writer, pending: &mut Pending) -> io::Result<()> {
-    while pending.offset < pending.framed.len() {
-        let n = writer.write(&pending.framed[pending.offset..]).await?;
-        if n == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        pending.offset += n;
-    }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -362,6 +351,31 @@ mod tests {
         assert_eq!(bytes.pending_bytes, INPUT_BYTES);
         bytes.set_external_staged(true);
         assert_eq!(bytes.check_staged_input("x"), Err(InputError::Full));
+    }
+
+    #[tokio::test]
+    async fn partial_write_resumes_without_releasing_bytes_or_repeating_the_prefix() {
+        let (mut pipes, _dir) = empty_stdio();
+        let (input, mut receiver) = tokio::io::duplex(3);
+        pipes.stdin = Some(Box::pin(input));
+        pipes.drop_drains();
+        pipes.push(b"abcde".to_vec(), Some(WriteTag::Answer("id".into())));
+        pipes.close_input();
+        tokio::select! {
+            biased;
+            _ = pipes.next() => panic!("the whole frame did not fit"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(pipes.pending_bytes, 6);
+        assert_eq!(pipes.pending[0].framed.position(), 3);
+        let mut bytes = Vec::new();
+        let (event, n) = tokio::join!(pipes.next(), receiver.read_to_end(&mut bytes));
+        assert_eq!(n.unwrap(), 6);
+        assert_eq!(bytes, b"abcde\n");
+        assert!(
+            matches!(event, PipeEvent::Write(Ok(()), Some(WriteTag::Answer(id))) if id == "id")
+        );
+        assert_eq!(pipes.pending_bytes, 0);
     }
 
     #[tokio::test]

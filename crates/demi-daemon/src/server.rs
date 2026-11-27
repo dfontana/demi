@@ -170,14 +170,15 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let mut tui_registration = None;
     let mut tasks = Vec::new();
     let mut registration = None;
-    let (bridge_tx, mut bridge_rx) = mpsc::unbounded_channel::<crate::delivery::BridgeBatch>();
+    let mut bridge_rx: Option<mpsc::UnboundedReceiver<crate::delivery::BridgeBatch>> = None;
     // Original typed reservations, scoped to this connection's claim tokens.
     let mut bridge_acks = HashMap::<String, crate::delivery::BridgeBatch>::new();
     loop {
         // read_until is cancellation-safe but preserves partial bytes in buf.
         tokio::select! {
             read = r.read_until(b'\n', &mut buf) => match read { Ok(0) | Err(_) => break, Ok(_) => {} },
-            Some(batch) = bridge_rx.recv() => {
+            // Before a bridge hello or after the superseded receiver drains, only read RPCs.
+            Some(batch) = async { bridge_rx.as_mut()?.recv().await } => {
                 let token = loop {
                     let candidate = crate::util::ulid();
                     if !bridge_acks.contains_key(&candidate) {
@@ -231,17 +232,10 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                                 }
                                 ClientKind::Bridge => {
                                     if let Some(agent) = &caller_id {
-                                        let (guard, mut rx) =
+                                        let (guard, rx) =
                                             crate::delivery::bridge(d.clone(), agent.clone());
                                         registration = Some(guard);
-                                        let tx = bridge_tx.clone();
-                                        tasks.push(tokio::spawn(async move {
-                                            while let Some(batch) = rx.recv().await {
-                                                if tx.send(batch).is_err() {
-                                                    break;
-                                                }
-                                            }
-                                        }));
+                                        bridge_rx = Some(rx);
                                     }
                                 }
                                 ClientKind::Cli | ClientKind::Tui | ClientKind::Mcp => {}

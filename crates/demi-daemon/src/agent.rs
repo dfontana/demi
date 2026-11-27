@@ -75,39 +75,23 @@ const ATTACH_LEASE_REFUSAL: &str = "attach lease owns the session";
 const DIRECTOR_ATTACH_REFUSAL: &str =
     "director has an active attach lease; return it to Demi before replacing its session";
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum AttachReleaseError {
+    #[error("no active attach lease")]
     NoActiveLease,
+    #[error("too late to cancel: the turn settled and the handoff is under way")]
     TooLate,
     /// A harness holds the session lock; `agent` names the agent to attach.
-    SessionLocked {
-        agent: String,
-    },
-    ZmxSessionLive {
-        session: String,
-    },
+    #[error(
+        "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi attach {agent}`, otherwise the handoff is still finishing: retry in a moment"
+    )]
+    SessionLocked { agent: String },
+    #[error("zmx session {session} is live; attach and quit Pi first")]
+    ZmxSessionLive { session: String },
+    #[error("lease lost")]
     LeaseLost,
+    #[error("{0}")]
     ProofUnavailable(String),
-}
-
-impl std::fmt::Display for AttachReleaseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoActiveLease => f.write_str("no active attach lease"),
-            Self::TooLate => {
-                f.write_str("too late to cancel: the turn settled and the handoff is under way")
-            }
-            Self::SessionLocked { agent } => write!(
-                f,
-                "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi attach {agent}`, otherwise the handoff is still finishing: retry in a moment"
-            ),
-            Self::ZmxSessionLive { session } => {
-                write!(f, "zmx session {session} is live; attach and quit Pi first")
-            }
-            Self::LeaseLost => f.write_str("lease lost"),
-            Self::ProofUnavailable(message) => f.write_str(message),
-        }
-    }
 }
 
 pub enum Cmd {

@@ -23,6 +23,7 @@ macro_rules! string_id {
         }
     };
 }
+pub(crate) use string_id;
 
 string_id!(
     /// A ULID assigned by demid; stable for the agent's whole life.

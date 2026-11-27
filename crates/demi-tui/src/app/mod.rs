@@ -52,7 +52,7 @@ use demi_render::theme;
 use demi_render::{Kitty, TranscriptView};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
@@ -1164,19 +1164,15 @@ impl App {
             self.rail.cancel_click();
         }
         let show_rail = side_chat && self.rail.collapsed;
-        let (tree_area, right_area) = if narrow {
-            (Rect::default(), body)
+        let [tree_area, right_area] = if narrow {
+            [Rect::default(), body]
         } else {
             let split = if show_rail {
                 rail::WIDTH
             } else {
                 side_tree_width(area.width, self.rail.preview_width().or(self.tree_width))
             };
-            let cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Length(split), Constraint::Min(1)])
-                .split(body);
-            (cols[0], cols[1])
+            Layout::horizontal([Constraint::Length(split), Constraint::Min(1)]).areas(body)
         };
         if !narrow {
             if show_rail {
@@ -1682,22 +1678,13 @@ fn drop_added_newline(original: &str, mut edited: String) -> String {
 }
 
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - height) / 2),
-            Constraint::Percentage(height),
-            Constraint::Percentage((100 - height) / 2),
-        ])
-        .split(area);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - width) / 2),
-            Constraint::Percentage(width),
-            Constraint::Percentage((100 - width) / 2),
-        ])
-        .split(vertical[1])[1]
+    let constraints = |size| {
+        let margin = Constraint::Percentage((100 - size) / 2);
+        [margin, Constraint::Percentage(size), margin]
+    };
+    let [_, row, _] = Layout::vertical(constraints(height)).areas(area);
+    let [_, center, _] = Layout::horizontal(constraints(width)).areas(row);
+    center
 }
 
 fn input_border(focus: Focus, editor: &Editor) -> Style {

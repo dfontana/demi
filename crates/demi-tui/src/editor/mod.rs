@@ -926,19 +926,11 @@ impl Editor {
     /// `indent` / `unindent`, by two spaces; blank lines are skipped.
     fn indent(&mut self, action: IndentAction) {
         let text = self.doc.slice(..);
-        let mut lines: Vec<usize> = self
-            .sel
-            .iter()
-            .flat_map(|r| {
-                let (a, b) = r.line_range(text);
-                a..=b
-            })
-            .collect();
-        lines.sort_unstable();
-        lines.dedup();
         let unit = INDENT.len();
-        let changes: Vec<_> = lines
-            .into_iter()
+        let changes = self
+            .sel
+            .line_ranges(text)
+            .flat_map(|(start, end)| start..=end)
             .filter_map(|l| {
                 let line = text.line(l);
                 let s = text.line_to_char(l);
@@ -960,9 +952,8 @@ impl Editor {
                     }
                     (pos > 0).then_some((s, s + pos, None))
                 }
-            })
-            .collect();
-        let tx = Transaction::change(&self.doc, changes.into_iter());
+            });
+        let tx = Transaction::change(&self.doc, changes);
         self.apply(tx);
         self.exit_select();
     }
