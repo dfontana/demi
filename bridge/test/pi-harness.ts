@@ -161,6 +161,7 @@ type ScriptReply = { kind: "text"; text: string } | { kind: "tool"; name: string
 /** Deterministic text/tool replies to drive real Pi 1.6 SDK turns offline. */
 export class OfflineScript {
   readonly calls: TranscriptContext["messages"][] = [];
+  readonly systemPrompts: string[] = [];
   readonly errors: string[] = [];
   private readonly replies: ScriptReply[] = [];
   text(text: string): void { this.replies.push({ kind: "text", text }); }
@@ -170,6 +171,7 @@ export class OfflineScript {
     const stream = (model: Model<"demi-journey">, context: TranscriptContext) => {
       const reply = this.replies.shift(), partial = assistantMessage(model), output = piAi.createAssistantMessageEventStream();
       this.calls.push(context.messages);
+      this.systemPrompts.push(piAi.getCurrentSystemPrompt(context.messages));
       if (!reply) {
         partial.stopReason = "error"; partial.errorMessage = "offline Pi script exhausted";
         this.errors.push(partial.errorMessage); output.push({ type: "error", reason: "error", error: partial });

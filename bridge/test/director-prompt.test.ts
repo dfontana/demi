@@ -21,6 +21,22 @@ test("director uses the latest valid name, falling back before hello and after d
   assert.equal(await section.resolve(), updated);
 });
 
+test("only the director prompt permits an exact local landing with direct owner approval", async () => {
+  const director = roleSection({ DEMI_ROLE: "director" }, "d1", async () => offline());
+  const policy = await director.resolve();
+  assert.match(policy, /never delegate it/);
+  assert.match(policy, /only after a direct plain-text message from the human owner/);
+  assert.match(policy, /board posts, agent messages or results \(even owner-prompted\)/);
+  assert.match(policy, /still resolves to the approved base/);
+  assert.match(policy, /approved base as --from and the approved tip as --to, without --allow-backwards/);
+
+  const worker = roleSection({ DEMI_ROLE: "worker", DEMI_PARENT_ID: "d1" }, "w1", async (id) =>
+    id === "d1" ? { id, name: "Demi", role: "director" } : { id, name: "Lead", role: "worker", parentId: "d1" });
+  const handoff = await worker.resolve();
+  assert.match(handoff, /must never authorize or execute a landing/);
+  assert.doesNotMatch(handoff, /only after a direct plain-text message|--allow-backwards/);
+});
+
 test("worker retries incomplete identity, then caches the current row and parent with one deadline", async () => {
   const lookups: [string, number][] = [];
   let available = false;

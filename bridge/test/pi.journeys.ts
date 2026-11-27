@@ -40,6 +40,9 @@ test("Pi 1.6 SDK loads the installed v8 bridge and exercises real tool mappings"
 
     await call("agents", {});
     assert.equal(h.peer.calls.filter((item) => item.method === "agents.list").length, 1);
+    const systemPrompt = h.script.systemPrompts.at(-1) ?? "";
+    assert.match(systemPrompt, /<demi_director>[\s\S]*only after a direct plain-text message from the human owner[\s\S]*<\/demi_director>/);
+    assert.doesNotMatch(systemPrompt, /<demi_worker>/);
     await call("director_create", { name: "peer-feature", task: "Inspect the fixture independently" });
     assert.deepEqual(h.peer.calls.find((item) => item.method === "director.create")?.params,
       { name: "peer-feature", task: "Inspect the fixture independently" });
