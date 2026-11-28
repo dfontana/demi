@@ -618,7 +618,9 @@ impl App {
                 self.action = None;
                 match result {
                     Ok(super::ActionOutput::Status(status)) => self.set_status(status),
-                    Ok(super::ActionOutput::Review(notes)) => self.show_review_notes(notes),
+                    Ok(super::ActionOutput::Review(status, notes)) => {
+                        self.offer_review_notes(status, notes);
+                    }
                     Err(error) => self.set_status(format!("{label} failed: {error}")),
                 }
                 self.dirty = true;

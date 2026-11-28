@@ -38,9 +38,6 @@ impl App {
         self.transcript_drag = None;
         self.sync_editor_agent();
         self.tree_free_scroll = false;
-        if self.review.visible() {
-            return self.review_key(key);
-        }
         if self.director_create.is_some() {
             self.director_create_key(key);
             return None;
@@ -374,7 +371,6 @@ impl App {
             (
                 LeaderAction::Attach
                 | LeaderAction::Review
-                | LeaderAction::ReviewNotes
                 | LeaderAction::Park
                 | LeaderAction::Kill
                 | LeaderAction::Resume,
@@ -385,11 +381,21 @@ impl App {
             }
             (LeaderAction::Attach, Some(id)) => Some(HostAction::Attach(id)),
             (LeaderAction::Review, Some(id)) => {
-                self.open_review(id);
-                None
-            }
-            (LeaderAction::ReviewNotes, Some(id)) => {
-                Some(HostAction::Review(id, super::ReviewAction::Import))
+                let workspace = self
+                    .agents
+                    .iter()
+                    .find(|row| {
+                        row.id == id
+                            && row.workspace_project_lead.as_ref() == Some(&id)
+                            && row.workspace_creator.as_ref() == Some(&id)
+                    })
+                    .and_then(|row| row.workspace_id.clone());
+                if let Some(workspace) = workspace {
+                    Some(HostAction::Review(id, workspace))
+                } else {
+                    self.set_status("Select the original managed project lead".into());
+                    None
+                }
             }
             (LeaderAction::NewDirector, _) => {
                 self.open_director_create();

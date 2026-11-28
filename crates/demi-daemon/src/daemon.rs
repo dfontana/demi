@@ -576,8 +576,8 @@ impl Daemon {
     pub(crate) async fn review_target(
         self: &Arc<Self>,
         agent: &AgentRecord,
-        tip: String,
-    ) -> Result<demi_protocol::workspace::ReviewTarget> {
+        existing_workspace: Option<demi_protocol::ids::WorkspaceId>,
+    ) -> Result<Option<demi_protocol::workspace::ReviewTarget>> {
         let (ws, _guard) = self
             .lock_launch_workspace(agent)
             .await?
@@ -587,18 +587,25 @@ impl Daemon {
         {
             return Err("Select the original managed project lead".into());
         }
-        let base = ws.base_commit.ok_or("Workspace has no pinned base")?;
-        let target = demi_protocol::workspace::ReviewTarget {
-            workspace_id: ws.id,
-            cwd: ws.path,
-            base,
-            tip,
-        };
+        if let Some(expected) = existing_workspace {
+            return if ws.id == expected {
+                Ok(None)
+            } else {
+                Err("The lead's registered review workspace changed".into())
+            };
+        }
+        let dispatch_base = ws.base_commit.ok_or("Workspace has no pinned base")?;
         let jj = self.cfg.jj.clone();
         tokio::task::spawn_blocking(move || {
-            jj.verify_review_range(&target.cwd, &target.base, &target.tip)
+            let (base, tip) = jj
+                .review_range(&ws.path, &dispatch_base)
                 .map_err(|error| error.to_string())?;
-            Ok(target)
+            Ok(Some(demi_protocol::workspace::ReviewTarget {
+                workspace_id: ws.id,
+                cwd: ws.path,
+                base,
+                tip,
+            }))
         })
         .await
         .map_err(ctx("review target verification"))?

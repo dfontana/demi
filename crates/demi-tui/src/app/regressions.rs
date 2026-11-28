@@ -2979,9 +2979,9 @@ impl ActionJob for FakeJob {
             Ok(())
         }))
     }
-    fn finish(&mut self, result: Result<(), String>) -> Result<String, String> {
+    fn finish(&mut self, result: Result<(), String>) -> Result<ActionOutput, String> {
         self.events.send("finish").unwrap();
-        result.map(|()| "lease retained".into())
+        result.map(|()| ActionOutput::Status("lease retained".into()))
     }
 }
 impl Host for FakeHost {

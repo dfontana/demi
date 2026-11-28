@@ -4,12 +4,15 @@ use crate::ids::{AgentId, WorkspaceId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Verify an explicit review tip in a project lead's registered workspace.
+/// Resolve the unlanded review range in a project's registered lead workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewTargetParams {
     pub id: AgentId,
-    pub tip: String,
+    /// For a live viewer or its saved notes, revalidate the same workspace
+    /// without selecting a new range. Success returns null.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_workspace: Option<WorkspaceId>,
 }
 
 /// Read-only verification result, not a publication or an active review record.

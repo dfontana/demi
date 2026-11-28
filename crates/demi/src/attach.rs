@@ -242,9 +242,9 @@ impl demi_tui::ActionJob for TuiAttach {
         }
     }
 
-    fn finish(&mut self, command: Result<()>) -> Result<String> {
+    fn finish(&mut self, command: Result<()>) -> Result<demi_tui::ActionOutput> {
         let Some((client, lease_id)) = &mut self.lease else {
-            return command.map(|()| String::new());
+            return command.map(|()| demi_tui::ActionOutput::Status(String::new()));
         };
         let end = client.attach_end(&self.id, lease_id).map_err(String::from);
         let (status, command) = conclude(command, end)?;
@@ -253,7 +253,7 @@ impl demi_tui::ActionJob for TuiAttach {
             message = format!("{message} Demi: {detail}");
         }
         command
-            .map(|()| message.clone())
+            .map(|()| demi_tui::ActionOutput::Status(message.clone()))
             .map_err(|error| format!("{error}; {message}"))
     }
 }

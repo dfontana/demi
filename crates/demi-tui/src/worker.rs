@@ -351,10 +351,6 @@ impl Worker {
 pub(crate) fn spawn_action(mut job: Box<dyn ActionJob>) -> Result<Receiver<ActionEvent>, String> {
     let (tx, events) = mpsc::channel();
     spawn_named("demi-action", "host action", move || {
-        if let Some(done) = job.background() {
-            let _ = tx.send(ActionEvent::Done(done));
-            return;
-        }
         let done = match job.prepare() {
             Ok(foreground) => {
                 let (result_tx, result) = mpsc::channel();
@@ -364,7 +360,7 @@ pub(crate) fn spawn_action(mut job: Box<dyn ActionJob>) -> Result<Receiver<Actio
                 let Ok(result) = result.recv() else {
                     return;
                 };
-                job.finish(result).map(ActionOutput::Status)
+                job.finish(result)
             }
             Err(error) => Err(error),
         };

@@ -14,7 +14,7 @@ use demi_daemon::util::Result;
 use demi_protocol::daemon::method;
 use demi_protocol::ids::AgentId;
 use demi_protocol::workspace::{ReviewTarget, ReviewTargetParams};
-use demi_tui::{ActionJob, ActionOutput, ForegroundAction, ReviewAction, ReviewNotes};
+use demi_tui::{ActionJob, ActionOutput, ForegroundAction, ReviewNotes};
 use serde::Deserialize;
 
 use crate::Client;
@@ -109,12 +109,10 @@ impl Session {
     fn foreground(&self, start: bool) -> Result<ForegroundAction> {
         let mut cmd = self.zmx_command()?;
         let exe = std::env::current_exe().map_err(|e| format!("locate Demi: {e}"))?;
-        cmd.current_dir(&self.target.cwd)
-            .args(["attach", &self.name])
-            .arg(exe)
-            .arg(VIEWER_ENTRY);
+        cmd.args(["attach", &self.name]).arg(exe).arg(VIEWER_ENTRY);
         if start {
-            cmd.arg(&self.marker)
+            cmd.current_dir(&self.target.cwd)
+                .arg(&self.marker)
                 .args(&self.viewer)
                 .args(["--no-update-check", "-r"])
                 .arg(format!(
@@ -144,15 +142,12 @@ impl Session {
             return Err("Viewer did not announce a valid tuicr session; notes not imported".into());
         }
         let path = session_path(session_list(&self.viewer, &self.target.cwd)?, slug)?;
-        if self.existing_paths.contains(&path) {
-            return Err("Review file predated this launch; use tuicr's manual export".into());
-        }
-        if self
-            .binding
-            .as_ref()
-            .is_some_and(|(old_slug, old_path)| old_slug != slug || old_path != &path)
-        {
-            return Err("Saved review identity changed; notes not imported".into());
+        if let Some((old_slug, old_path)) = &self.binding {
+            if old_slug != slug || old_path != &path {
+                return Err("Saved review identity changed; notes not added".into());
+            }
+        } else if self.existing_paths.contains(&path) {
+            return Err("Saved review predated this Demi review; notes remain in tuicr".into());
         }
         self.binding = Some((slug.into(), path.clone()));
         Ok(path)
@@ -163,7 +158,8 @@ struct Job {
     slot: Arc<Mutex<Option<Session>>>,
     paths: Paths,
     lead: AgentId,
-    operation: ReviewAction,
+    workspace: demi_protocol::ids::WorkspaceId,
+    resuming: bool,
 }
 
 impl ReviewSlot {
@@ -171,118 +167,115 @@ impl ReviewSlot {
         &self,
         paths: Paths,
         lead: AgentId,
-        operation: ReviewAction,
+        workspace: demi_protocol::ids::WorkspaceId,
     ) -> Box<dyn ActionJob> {
         Box::new(Job {
             slot: self.0.clone(),
             paths,
             lead,
-            operation,
+            workspace,
+            resuming: false,
+        })
+    }
+}
+
+impl Session {
+    fn saved_notes(&mut self) -> Result<ReviewNotes> {
+        let path = self.bind()?;
+        let json = capture(
+            command(&self.viewer)?
+                .current_dir(&self.target.cwd)
+                .args(["review", "comments", "--session"])
+                .arg(&path),
+            "read saved review notes",
+        )?;
+        let ReviewTarget { base, tip, .. } = &self.target;
+        Ok(ReviewNotes {
+            lead: self.lead.clone(),
+            workspace: self.target.workspace_id.clone(),
+            context: path,
+            heading: format!(
+                "Review feedback from tuicr session opened for JJ {base}..{tip}\n\nLine locations are viewer-relative; tuicr does not export each note's commit subset or the old path of a rename. Verify the anchors before editing."
+            ),
+            notes: parse_notes(&json)?,
         })
     }
 }
 
 impl Job {
-    fn verify(&self, tip: String) -> Result<ReviewTarget> {
-        let mut client = Client::connect(&self.paths)?;
-        client
+    fn review_target(&self, existing: bool) -> Result<Option<ReviewTarget>> {
+        Client::connect(&self.paths)?
             .request(
-                method::WORKSPACES_REVIEW_TARGET,
+                method::WORKSPACES_UNLANDED_REVIEW_TARGET,
                 &ReviewTargetParams {
                     id: self.lead.clone(),
-                    tip,
+                    existing_workspace: existing.then(|| self.workspace.clone()),
                 },
                 "verify external review target",
             )
             .map_err(String::from)
     }
-
-    fn existing<'a>(&self, slot: &'a mut Option<Session>) -> Result<&'a mut Session> {
-        let session = slot
-            .as_mut()
-            .filter(|session| session.lead == self.lead)
-            .ok_or("No review for this lead; open one with space e and the full tip")?;
-        if self.verify(session.target.tip.clone())? != session.target {
-            return Err("The lead's registered workspace or review context changed".into());
-        }
-        Ok(session)
-    }
-
-    fn import(&self) -> Result<ActionOutput> {
-        let mut slot = self.slot.lock().map_err(|_| "Review state unavailable")?;
-        let session = self.existing(&mut slot)?;
-        let path = session.bind()?;
-        let mut cmd = command(&session.viewer)?;
-        let json = capture(
-            cmd.current_dir(&session.target.cwd)
-                .args(["review", "comments", "--session"])
-                .arg(path),
-            "read saved review notes",
-        )?;
-        let notes = parse_notes(&json)?;
-        Ok(ActionOutput::Review(ReviewNotes {
-            lead: session.lead.clone(),
-            base: session.target.base.clone(),
-            tip: session.target.tip.clone(),
-            notes,
-        }))
-    }
 }
 
 impl ActionJob for Job {
-    fn background(&mut self) -> Option<Result<ActionOutput>> {
-        matches!(self.operation, ReviewAction::Import).then(|| self.import())
-    }
-
     fn prepare(&mut self) -> Result<ForegroundAction> {
-        let ReviewAction::Open { tip } = &self.operation else {
-            return Err("Expected external review launch".into());
-        };
         let mut slot = self.slot.lock().map_err(|_| "Review state unavailable")?;
-        if let Some(tip) = tip {
-            if let Some(current) = &*slot
-                && current.is_live()?
-            {
-                return Err("Another review viewer is live; resume it with empty Enter and quit it before opening a new one".into());
+        if let Some(current) = &*slot
+            && current.is_live()?
+        {
+            if current.lead != self.lead {
+                return Err(
+                    "A review for another lead is still open; return to that lead to finish it"
+                        .into(),
+                );
             }
-            let target = self.verify(tip.clone())?;
-            let session = Session::new(&self.paths, self.lead.clone(), target)?;
-            let foreground = session.foreground(true)?;
-            *slot = Some(session);
-            return Ok(foreground);
+            if current.target.workspace_id != self.workspace {
+                return Err(
+                    "The lead's registered workspace changed; existing viewer not resumed".into(),
+                );
+            }
+            self.review_target(true)?;
+            self.resuming = true;
+            return current.foreground(false);
         }
-        let session = self.existing(&mut slot)?;
-        if !session.is_live()? {
-            return Err("Review viewer is closed; space E can still import its saved notes".into());
+        let target = self
+            .review_target(false)?
+            .ok_or("No review range returned")?;
+        if target.workspace_id != self.workspace {
+            return Err("The lead's registered workspace changed; review not opened".into());
         }
-        session.foreground(false)
+        let mut session = Session::new(&self.paths, self.lead.clone(), target)?;
+        if let Some(prior) = slot.as_ref()
+            && prior.lead == session.lead
+            && prior.target == session.target
+        {
+            // Reopen only a file this client already bound for this exact range.
+            session.binding.clone_from(&prior.binding);
+        }
+        let foreground = session.foreground(true)?;
+        *slot = Some(session);
+        Ok(foreground)
     }
 
-    fn finish(&mut self, result: Result<()>) -> Result<String> {
+    fn finish(&mut self, result: Result<()>) -> Result<ActionOutput> {
         let mut slot = self.slot.lock().map_err(|_| "Review state unavailable")?;
         let session = slot.as_mut().ok_or("Review state unavailable")?;
         let live = session.is_live();
-        if let Err(error) = result {
-            if matches!(self.operation, ReviewAction::Open { tip: None })
-                && matches!(live, Ok(false))
-            {
-                return Err(format!(
-                    "Review viewer is no longer available; space E can still read saved notes ({error})"
-                ));
-            }
-            return Err(error);
+        if self.resuming && result.is_err() && matches!(live, Ok(false)) {
+            return Err("Review viewer is no longer available; no new viewer was started".into());
         }
-        let live = live?;
-        let import = session.bind();
-        let state = if live {
-            "Review detached; space e, empty Enter resumes"
+        result?;
+        let status = if live? {
+            "Review detached; space e resumes"
         } else {
             "Review viewer ended"
         };
-        Ok(match import {
-            Ok(_) => format!("{state}; space E imports saved notes"),
-            Err(error) => format!("{state}; import unavailable: {error}"),
-        })
+        Ok(
+            match self.review_target(true).and_then(|_| session.saved_notes()) {
+                Ok(notes) => ActionOutput::Review(status.into(), notes),
+                Err(error) => ActionOutput::Status(format!("{status}; notes not added: {error}")),
+            },
+        )
     }
 }
 

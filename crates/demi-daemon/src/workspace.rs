@@ -362,34 +362,65 @@ impl Jj {
         })
     }
 
-    /// Verify the chain that tuicr will interpret as parent(oldest)..newest.
-    pub(crate) fn verify_review_range(&self, path: &Path, base: &str, tip: &str) -> Result<()> {
-        let full_id =
-            |id: &str| id.len() == 40 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if !full_id(base) || !full_id(tip) || base == tip {
-            return Err(Error::BadBase(
-                "Review requires distinct full commit IDs".into(),
-            ));
-        }
-        let range = format!("commit_id({base})..commit_id({tip})");
-        let chain = self.query(
+    /// Derive the currently unlanded stack without snapshotting the workspace.
+    pub(crate) fn review_range(
+        &self,
+        path: &Path,
+        dispatch_base: &str,
+    ) -> Result<(String, String)> {
+        let no_target = || Error::BadBase("No unique local trunk bookmark for this review".into());
+        let trunk = self.query(
+            path,
+            [
+                "log", "--no-graph", "-r", "trunk()", "-T",
+                r#"commit_id ++ "\n" ++ local_bookmarks.map(|b| b.name() ++ "\t" ++ b.conflict() ++ "\n").join("") ++ remote_bookmarks.map(|b| b.name() ++ "\t" ++ b.conflict() ++ "\n").join("")"#,
+            ],
+        )?;
+        let name = review_trunk_name(&trunk).ok_or_else(no_target)?;
+        // trunk() can name a stale remote bookmark. Its corresponding local
+        // bookmark, not the remote commit, is the landing boundary.
+        let quoted = serde_json::to_string(name).map_err(|_| no_target())?;
+        let check = format!(
+            r#"commit_id ++ " " ++ conflict ++ " " ++ local_bookmarks.filter(|b| b.name() == {quoted} && !b.conflict()).len() ++ "\n""#
+        );
+        let base = self.query(
             path,
             [
                 "log",
                 "--no-graph",
-                "--reversed",
                 "-r",
-                &range,
+                &format!("bookmarks(exact:{quoted})"),
                 "-T",
-                r#"commit_id ++ " " ++ parents.map(|p| p.commit_id()).join(" ") ++ "\n""#,
+                &check,
             ],
         )?;
-        if !review_chain(&chain, base, tip) {
+        let base = base
+            .trim_end()
+            .strip_suffix(" false 1")
+            .filter(|id| full_commit_id(id))
+            .ok_or_else(no_target)?;
+        let head = self.resolve(path, "@")?;
+        if !full_commit_id(dispatch_base) || !full_commit_id(&head) {
             return Err(Error::BadBase(
-                "Review requires a linear range from the pinned base to the tip".into(),
+                "Missing recorded review workspace history".into(),
             ));
         }
-        Ok(())
+        let base_expr = format!("commit_id({base})");
+        let dispatch_expr = format!("commit_id({dispatch_base})");
+        self.resolve(path, &format!("{dispatch_expr} & ::{base_expr}"))
+            .map_err(|_| {
+                Error::BadBase("The workspace dispatch base is not on current local trunk".into())
+            })?;
+        let chain = self.query(
+            path,
+            [
+                "log", "--no-graph", "--reversed", "-r",
+                &format!("{base_expr}..commit_id({head})"), "-T",
+                r#"commit_id ++ " " ++ empty ++ " " ++ conflict ++ " " ++ parents.map(|p| p.commit_id()).join(" ") ++ "\n""#,
+            ],
+        )?;
+        let tip = review_tip(&chain, base, &head)?;
+        Ok((base.to_owned(), tip.to_owned()))
     }
 
     /// Snapshot the working copy and return its diff from the pinned base.
@@ -633,18 +664,61 @@ fn canonical(path: &Path) -> PathBuf {
     crate::util::canonical_with_missing_tail(path).unwrap_or_else(|| path.to_owned())
 }
 
-fn review_chain(chain: &str, base: &str, tip: &str) -> bool {
-    let mut expected_parent = base;
-    for line in chain.lines() {
-        let Some((commit, parent)) = line.split_once(' ') else {
-            return false;
-        };
-        if parent != expected_parent || commit.is_empty() {
-            return false;
-        }
-        expected_parent = commit;
+fn full_commit_id(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn review_trunk_name(output: &str) -> Option<&str> {
+    let mut lines = output.lines();
+    if !full_commit_id(lines.next()?) {
+        return None;
     }
-    expected_parent == tip && base != tip
+    let mut name = None;
+    for line in lines {
+        let candidate = line.strip_suffix("\tfalse")?;
+        if candidate.is_empty()
+            || candidate.chars().any(char::is_control)
+            || name.is_some_and(|chosen| chosen != candidate)
+        {
+            return None;
+        }
+        name = Some(candidate);
+    }
+    name
+}
+
+fn review_tip<'a>(chain: &'a str, base: &str, head: &str) -> Result<&'a str> {
+    let invalid = || {
+        Error::BadBase(
+            "Review needs a linear, conflict-free stack based on current local trunk".into(),
+        )
+    };
+    let mut parent = base;
+    let mut tip = None;
+    for line in chain.lines() {
+        let mut columns = line.split(' ');
+        let (Some(commit), Some(empty), Some("false"), Some(actual_parent), None) = (
+            columns.next(),
+            columns.next(),
+            columns.next(),
+            columns.next(),
+            columns.next(),
+        ) else {
+            return Err(invalid());
+        };
+        if actual_parent != parent || !full_commit_id(commit) || !matches!(empty, "true" | "false")
+        {
+            return Err(invalid());
+        }
+        if empty == "false" {
+            tip = Some(commit);
+        }
+        parent = commit;
+    }
+    if !chain.is_empty() && parent != head {
+        return Err(invalid());
+    }
+    tip.ok_or_else(|| Error::BadBase("No recorded unlanded changes to review".into()))
 }
 
 /// The directory must be strictly inside the workspaces root by plain path
@@ -823,13 +897,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn review_chain_requires_the_exact_single_parent_route() {
-        assert!(review_chain("a base\nb a\ntip b\n", "base", "tip"));
-        assert!(review_chain("tip base\n", "base", "tip"));
-        assert!(!review_chain("", "base", "tip"));
-        assert!(!review_chain("tip other\n", "base", "tip"));
-        assert!(!review_chain("a base\ntip a side\n", "base", "tip"));
-        assert!(!review_chain("a base\nb a\n", "base", "tip"));
+    fn review_skips_only_trailing_empty_commits_and_rejects_unverified_history() {
+        let base = "a".repeat(40);
+        let tip = "b".repeat(40);
+        let head = "c".repeat(40);
+        let prefix = format!("{tip} false false {base}\n");
+        assert_eq!(review_tip(&prefix, &base, &tip).unwrap(), tip);
+        assert_eq!(
+            review_tip(&format!("{prefix}{head} true false {tip}\n"), &base, &head).unwrap(),
+            tip
+        );
+        assert!(review_tip(&format!("{prefix}{head} true true {tip}\n"), &base, &head).is_err());
+        assert!(
+            review_tip(
+                &format!("{prefix}{head} false false {tip} {base}\n"),
+                &base,
+                &head
+            )
+            .is_err()
+        );
+        assert!(review_tip(&prefix, &base, &head).is_err());
+        assert!(
+            review_tip(&format!("{head} true false {base}\n"), &base, &head)
+                .unwrap_err()
+                .to_string()
+                .contains("No recorded unlanded")
+        );
+    }
+
+    #[test]
+    fn review_trunk_must_name_one_unconflicted_bookmark() {
+        let id = "b".repeat(40);
+        assert_eq!(
+            review_trunk_name(&format!("{id}\nmain\tfalse\nmain\tfalse\n")),
+            Some("main")
+        );
+        assert_eq!(
+            review_trunk_name(&format!("{id}\nmain\tfalse\nother\tfalse\n")),
+            None
+        );
+        assert_eq!(review_trunk_name(&format!("{id}\nmain\ttrue\n")), None);
+        assert_eq!(review_trunk_name(&format!("{id}\n{id}\n")), None);
     }
 
     #[test]

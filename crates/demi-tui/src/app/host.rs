@@ -59,27 +59,21 @@ pub trait Subscription: Send {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAction {
     Attach(AgentId),
-    Review(AgentId, ReviewAction),
+    Review(AgentId, demi_protocol::ids::WorkspaceId),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReviewAction {
-    Open { tip: Option<String> },
-    Import,
-}
-
-/// Generic text at the host boundary; rendering does not know the review tool's schema.
-#[derive(Debug)]
+/// Generic text at the host boundary; rendering does not know the viewer's schema.
 pub struct ReviewNotes {
     pub lead: AgentId,
-    pub base: String,
-    pub tip: String,
+    pub workspace: demi_protocol::ids::WorkspaceId,
+    pub context: std::path::PathBuf,
+    pub heading: String,
     pub notes: Vec<(String, String)>,
 }
 
 pub enum ActionOutput {
     Status(String),
-    Review(ReviewNotes),
+    Review(String, ReviewNotes),
 }
 
 /// Operations supplied by the `demi` host. Keep daemon transport and CLI
@@ -149,16 +143,12 @@ pub trait Host {
 /// A host action that may wait, e.g. attach waiting for a turn to settle.
 /// Pushed updates, hydration and interrupts continue meanwhile.
 pub trait ActionJob: Send {
-    /// Output from an action that does not need the terminal, e.g. a note import.
-    fn background(&mut self) -> Option<Result<ActionOutput, String>> {
-        None
-    }
     /// May block. Only the returned interactive foreground command runs with
     /// the terminal suspended.
     fn prepare(&mut self) -> Result<ForegroundAction, String>;
     /// Called once with the foreground command's result, without retries
-    /// (e.g. the lease notification). Returns the status-line message.
-    fn finish(&mut self, result: Result<(), String>) -> Result<String, String>;
+    /// (e.g. the lease notification or a draft to offer on viewer return).
+    fn finish(&mut self, result: Result<(), String>) -> Result<ActionOutput, String>;
 }
 
 pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>;

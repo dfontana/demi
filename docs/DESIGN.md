@@ -56,6 +56,8 @@ Use jj linked workspaces, not git worktrees or automatic repository conversion. 
 
 The original lead owns the candidate lineage: account for subordinate work, reap disposable descendants, and keep the lead workspace for the owner. Report the exact base and tip commits with evidence and limits. This is a handoff, not a Demi verification or approval. No worker can authorize or execute a landing.
 
+External review is an owner TUI convenience, not a landing or approval mechanism. It resolves a linear unlanded stack from recorded JJ state and the verified local trunk bookmark, or resumes the same live viewer. Review uses a separate terminal session and never acquires the Pi lease. Saved notes may fill an empty chat draft; delivery is still explicit owner Send.
+
 The owner can land directly or explicitly authorize the director by direct message to move one named local bookmark in the identified repository from the reviewed base to the exact reviewed tip. Board posts, worker results and review acceptance do not count. Before execution the director rechecks the retained workspace and the clean, linear, conflict-free stack and requires a forward move from the unchanged bookmark. Drift requires a fresh review and authorization. The role prompt is a behavior policy, not a tool or daemon permission check: ordinary jj guards the bookmark move, not the message's provenance or the whole check-and-move sequence. No push, deploy or other ref update follows from that approval.
 
 Demi checks workspace freshness without auto-updating it. Let jj reconcile a stale working copy in the affected workspace, then inspect any separately preserved edits before retrying; a destructive operation must not repair and delete the directory in the same step.

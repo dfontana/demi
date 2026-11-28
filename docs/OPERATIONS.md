@@ -33,24 +33,27 @@ argv override when set); no daemon configuration change is needed.
 command = ["tuicr"]
 ```
 
-1. Select the original isolated project lead. Press `space e`, paste the full
-   **tip** commit ID from the lead's handoff, then Enter. Demi verifies a
-   nonempty, linear range from the recorded dispatch base. This is **native
-   JJ input**, not a frozen patch file: tuicr can snapshot the lead's working
-   copy or auto-update a stale copy if JJ is configured to do so. The
-   comparison uses the specified commits, not the current `@`.
-2. In tuicr, `c` then Enter saves a note. **`Ctrl+\` detaches back to Demi**
-   without closing tuicr. **`space e` then empty Enter resumes** the same
-   live viewer. **`:wq` closes** tuicr and preserves saved notes. The lead's
-   chat process is not attached or paused. Use a direct tty; an outer zmx
-   may intercept the detach key. In that case, or if your SSH/mobile client
-   can't send the chord, use a separate pane/tab and tuicr's manual export.
-3. On the same lead, `space E` previews saved notes in Demi, even after the
-   viewer closes. Press `a` to put them in an **empty** chat draft; an
-   existing draft is never overwritten. Use the ordinary chat Send to
-   deliver them as the owner. Import, detach, and quit do not send anything.
-   Demi does not stage the same saved note ID twice in that TUI; for an
-   intentional resend or an edited note already staged, use manual export.
+1. Select the original isolated project lead and press **`space e`**. This
+   resumes that lead's live viewer, or opens the recorded unlanded JJ stack.
+   Demi uses the current local bookmark identified by the repository's
+   `trunk()` and requires a linear, conflict-free stack on that bookmark.
+   The dispatch base must already be in the bookmark's history; Demi does
+   not guess a base for a diverged stack. It omits trailing empty commits
+   and reports when nothing is unlanded or
+   no safe target can be identified. Demi does not snapshot: unsnapshotted
+   files are not in the comparison. Tuicr receives the resolved commit IDs,
+   but its native JJ commands can snapshot or auto-update a stale checkout.
+2. In tuicr, put the cursor on a changed line, press `c`, write a note and
+   press Enter. **`Ctrl+\`** detaches to Demi; **`space e`** resumes.
+   **`:wq`** closes the viewer and leaves saved notes
+   in tuicr. The lead's Pi session is not attached or paused. Use a direct
+   tty; an outer zmx or an SSH/mobile client may intercept the detach chord.
+3. On return, new or edited notes from that saved review are added to an
+   **empty** chat draft for the selected lead. Demi leaves existing drafts
+   alone and reports if notes stayed in tuicr. Returning from the same
+   review again can pick up those notes once the draft is empty. Use ordinary
+   chat **Send** to deliver feedback; opening, detaching and quitting do not
+   send anything or wake the lead.
 
 tuicr owns its saved notes and display rules (including `.tuicrignore`).
 Its JSON reports viewer paths and old/new line ranges, but not the commit
@@ -59,10 +62,9 @@ as viewer-relative, not verified line numbers in the pinned endpoints. For
 exact attribution, check the lines in tuicr and describe the relevant commit
 or rename in the comment.
 
-Demi remembers one review per TUI. It does not adopt pre-existing saved
-files that the tool cannot attest to the full range, or restore/replay
-reviews on restart. Use tuicr's **Sessions** or manual export for those
-notes, and before replacing a review whose notes you still need. A detached
+Demi remembers one review per TUI, including the exact saved file it bound
+for its last range. It does not adopt unknown pre-existing reviews or
+restore reviews on restart. Saved notes still belong to tuicr. A detached
 viewer can survive closing Demi; from a separate terminal, list it with
 `ZMX_DIR=<Demi runtime>/review-zmx zmx list --short`. Only attach to the
 exact live name shown (unset `ZMX_SESSION` and `ZMX_SESSION_PREFIX`); quit

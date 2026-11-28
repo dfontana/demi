@@ -238,8 +238,8 @@ impl demi_tui::Host for TuiHost {
             demi_tui::HostAction::Attach(id) => {
                 Box::new(attach::TuiAttach::new(self.paths.clone(), id))
             }
-            demi_tui::HostAction::Review(id, operation) => {
-                self.review.job(self.paths.clone(), id, operation)
+            demi_tui::HostAction::Review(id, workspace) => {
+                self.review.job(self.paths.clone(), id, workspace)
             }
         })
     }

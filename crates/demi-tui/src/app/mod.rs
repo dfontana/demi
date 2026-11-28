@@ -13,7 +13,7 @@ mod tree;
 
 pub use host::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    ReviewAction, ReviewNotes, Snapshot, Subscription,
+    ReviewNotes, Snapshot, Subscription,
 };
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
@@ -604,7 +604,8 @@ struct App {
     selected: Option<AgentId>,
     editor_agent: Option<AgentId>,
     drafts: HashMap<AgentId, AgentDraft>,
-    review: review::ReviewUi,
+    staged_review_notes:
+        HashMap<(demi_protocol::ids::WorkspaceId, std::path::PathBuf, String), String>,
     /// The last selected agent in each independent root conversation.
     root_selection: HashMap<AgentId, AgentId>,
     /// A successful create receipt can precede its subscribed row update.
@@ -691,7 +692,7 @@ impl Default for App {
             selected: None,
             editor_agent: None,
             drafts: HashMap::new(),
-            review: review::ReviewUi::default(),
+            staged_review_notes: HashMap::new(),
             root_selection: HashMap::new(),
             pending_root_focus: None,
             transcript_context: HashMap::new(),
@@ -1056,14 +1057,8 @@ impl App {
                                 .map_err(|e| format!("redraw after external command: {e}"))?;
                         }
                     }
-                    Event::Mouse(mouse) if !self.review.visible() => {
-                        self.mouse(mouse.kind, mouse.column, mouse.row);
-                    }
-                    Event::Paste(text) => {
-                        if !self.review.paste(&text) {
-                            self.paste(&text);
-                        }
-                    }
+                    Event::Mouse(mouse) => self.mouse(mouse.kind, mouse.column, mouse.row),
+                    Event::Paste(text) => self.paste(&text),
                     Event::Resize(_, _) => self.terminal_resized(),
                     Event::FocusLost => self.rail.cancel_click(),
                     _ => {}
@@ -1251,7 +1246,6 @@ impl App {
         }
         self.draw_remove(frame, area);
         self.draw_director_create(frame, area);
-        self.draw_review(frame, area);
     }
 
     fn draw_director_create(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
