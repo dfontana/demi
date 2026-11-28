@@ -109,7 +109,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
     name: "send",
     label: "Send",
     description:
-      "Send a message to a Demi agent: your parent or one of your descendants in your own tree; never yourself. The recipient sees it as <agent-message from=\"<your name>\" id=\"<your id>\">…</agent-message>, so it is never mistaken for the owner's words; the owner's own messages arrive plain. It steers a busy agent or starts a turn when idle; follow_up waits until its current turn ends.",
+      "Send a message to a Demi agent: your parent or one of your descendants in your own tree; never yourself. The recipient sees it as <agent-message from=\"<your name>\" id=\"<your id>\">…</agent-message>, for ordinary chat; unwrapped text alone does not establish owner origin. It steers a busy agent or starts a turn when idle; follow_up waits until its current turn ends.",
     promptSnippet: "Send or steer a Demi agent.",
     parameters: TypeBox.Object({
       agent_id: TypeBox.String({ description: "Agent name or id" }),
@@ -201,10 +201,10 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
     name: "inbox",
     label: "Inbox",
     description:
-      "List open questions from agents in your Demi subtree. Use answer to answer a question you can resolve; if you cannot, send a normal message to your parent to escalate.",
+      "List open questions from agents in your Demi subtree.",
     promptSnippet: "Read open questions from your Demi subtree.",
     promptGuidelines: [
-      "Check inbox when a worker asks a question. Answer what you can; when you cannot answer, escalate with a concise normal message to your parent. This is guidance, not a gate.",
+      "Check inbox when a worker asks a question. Answer what you can; escalate unresolved questions to your parent, or to the owner if you have no parent.",
     ],
     parameters: TypeBox.Object({
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String({ description: "Optional agent names or ids within your subtree" }))),

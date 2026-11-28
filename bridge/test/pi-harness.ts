@@ -219,13 +219,14 @@ export interface PiJourneyHarness {
   close(): Promise<void>;
 }
 
-export async function createPiJourneyHarness(): Promise<PiJourneyHarness> {
+export async function createPiJourneyHarness(role: "director" | "worker" = "director"): Promise<PiJourneyHarness> {
   const piRoot = findPiRoot();
   assert.equal(JSON.parse(readFileSync(join(piRoot, "package.json"), "utf8")).version, PI_VERSION);
   const root = await mkdtemp(join(tmpdir(), "demi-pi-journey-"));
   const home = join(root, "home"), dataHome = join(root, "xdg-data"), agentDir = join(dataHome, "pi", "agent");
   const cwd = join(root, "work"), socketPath = join(root, "demi.sock");
   await Promise.all([mkdir(home, { recursive: true }), mkdir(agentDir, { recursive: true }), mkdir(cwd, { recursive: true })]);
+  const agentId = `pi-journey-${role}`;
   const savedEnv = saveEnvironment(), savedProviders = (globalThis as Record<symbol, unknown>)[ENV_PROVIDERS];
   const previousFetch = globalThis.fetch, networkCalls: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -234,15 +235,16 @@ export async function createPiJourneyHarness(): Promise<PiJourneyHarness> {
   Object.assign(process.env, {
     HOME: home, XDG_CONFIG_HOME: join(root, "xdg-config"), XDG_DATA_HOME: dataHome,
     XDG_CACHE_HOME: join(root, "xdg-cache"), XDG_STATE_HOME: join(root, "xdg-state"), PI_CODING_AGENT_DIR: agentDir,
-    DEMI_AGENT_ID: "pi-journey-director", DEMI_SOCKET: socketPath, DEMI_ROLE: "director", DEMI_PARENT_ID: "",
-    DEMI_DEPTH: "0", DEMI_HEADLESS: "1", DEMI_RUNTIME_DIR: join(root, "runtime"),
+    DEMI_AGENT_ID: agentId, DEMI_SOCKET: socketPath, DEMI_ROLE: role, DEMI_PARENT_ID: "",
+    DEMI_DEPTH: role === "director" ? "0" : "1", DEMI_HEADLESS: "1", DEMI_RUNTIME_DIR: join(root, "runtime"),
   });
   (globalThis as Record<symbol, unknown>)[ENV_PROVIDERS] = new Map([["journey", () => ({ PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT: "journey-env-snapshot" })]]);
 
   const peer = new JourneyPeer(socketPath);
   const cleanup = async () => {
     await peer.close(); globalThis.fetch = previousFetch; restoreEnvironment(savedEnv);
-    restoreProviderRegistry(savedProviders); await rm(root, { recursive: true, force: true });
+    // Pi may still finish writing its scratch auth file during teardown.
+    restoreProviderRegistry(savedProviders); await rm(root, { recursive: true, force: true, maxRetries: 3 });
   };
   let session: AgentSession | undefined;
   try {
@@ -262,7 +264,8 @@ export async function createPiJourneyHarness(): Promise<PiJourneyHarness> {
     });
     await resourceLoader.reload();
     session = (await sdk.createAgentSession({ cwd, agentDir, model: JOURNEY_MODEL, thinkingLevel: "off", modelRuntime,
-      settingsManager, resourceLoader, sessionManager: sdk.SessionManager.inMemory(cwd), tools: [...BRIDGE_TOOLS] })).session;
+      settingsManager, resourceLoader, sessionManager: sdk.SessionManager.inMemory(cwd),
+      tools: BRIDGE_TOOLS.filter((name) => name !== "director_create" || role === "director") })).session;
     const extensionErrors: ExtensionError[] = [];
     await session.bindExtensions({ onError(error) { extensionErrors.push(error); } });
     await waitFor(() => peer.bridgeHellos.length === 1, "installed bridge did not start");

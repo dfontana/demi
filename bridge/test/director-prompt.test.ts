@@ -21,20 +21,21 @@ test("director uses the latest valid name, falling back before hello and after d
   assert.equal(await section.resolve(), updated);
 });
 
-test("only the director prompt permits an exact local landing with direct owner approval", async () => {
+test("director and worker share scoped owner authority without sharing roles", async () => {
   const director = roleSection({ DEMI_ROLE: "director" }, "d1", async () => offline());
-  const policy = await director.resolve();
-  assert.match(policy, /never delegate it/);
-  assert.match(policy, /only after a direct plain-text message from the human owner/);
-  assert.match(policy, /board posts, agent messages or results \(even owner-prompted\)/);
-  assert.match(policy, /still resolves to the approved base/);
-  assert.match(policy, /approved base as --from and the approved tip as --to, without --allow-backwards/);
+  const worker = roleSection({ DEMI_ROLE: "worker", DEMI_PARENT_ID: "d1" }, "w1", async () => offline());
+  assert.equal(worker.key, "demi_worker");
 
-  const worker = roleSection({ DEMI_ROLE: "worker", DEMI_PARENT_ID: "d1" }, "w1", async (id) =>
-    id === "d1" ? { id, name: "Demi", role: "director" } : { id, name: "Lead", role: "worker", parentId: "d1" });
-  const handoff = await worker.resolve();
-  assert.match(handoff, /must never authorize or execute a landing/);
-  assert.doesNotMatch(handoff, /only after a direct plain-text message|--allow-backwards/);
+  const [directorRole, directorCoordination, authority] = (await director.resolve()).split("\n\n");
+  const [workerRole, handoff, workerCoordination, workerAuthority] = (await worker.resolve()).split("\n\n");
+  assert.match(directorRole!, /director of this Demi conversation/);
+  assert.match(workerRole!, /Demi worker.*Your parent is id d1/);
+  assert.match(handoff!, /full pinned base.*full snapshotted tip/);
+  assert.equal(workerCoordination, directorCoordination);
+  assert.match(directorCoordination!, /worker ID and turn/);
+  assert.equal(workerAuthority, authority);
+  assert.match(authority!, /direct instruction or explicit standing delegation.*within its scope.*remote changes/);
+  assert.match(authority!, /Don't ask for approval again/);
 });
 
 test("worker retries incomplete identity, then caches the current row and parent with one deadline", async () => {

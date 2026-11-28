@@ -5,6 +5,22 @@ import { BRIDGE_TOOLS, createPiJourneyHarness, waitFor } from "./pi-harness.ts";
 const NO_EXPANSION = { expandPromptTemplates: false } as const;
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+test("Pi injects owner authority for a worker without director capabilities", async () => {
+  const h = await createPiJourneyHarness("worker");
+  try {
+    h.script.text("Done.");
+    await h.session.prompt("Inspect the fixture.", NO_EXPANSION);
+    const systemPrompt = h.script.systemPrompts.at(-1) ?? "";
+    assert.match(systemPrompt, /<demi_worker>[\s\S]*explicit standing delegation[\s\S]*<\/demi_worker>/);
+    assert.doesNotMatch(systemPrompt, /<demi_director>/);
+    assert.ok(!h.session.getAllTools().some(({ name }) => name === "director_create"));
+    assert.deepEqual(h.extensionErrors, []);
+    h.assertOffline();
+  } finally {
+    await h.close();
+  }
+});
+
 test("Pi 1.6 SDK loads the installed v8 bridge and exercises real tool mappings", async () => {
   const h = await createPiJourneyHarness();
   try {
@@ -41,7 +57,7 @@ test("Pi 1.6 SDK loads the installed v8 bridge and exercises real tool mappings"
     await call("agents", {});
     assert.equal(h.peer.calls.filter((item) => item.method === "agents.list").length, 1);
     const systemPrompt = h.script.systemPrompts.at(-1) ?? "";
-    assert.match(systemPrompt, /<demi_director>[\s\S]*only after a direct plain-text message from the human owner[\s\S]*<\/demi_director>/);
+    assert.match(systemPrompt, /<demi_director>[\s\S]*explicit standing delegation[\s\S]*<\/demi_director>/);
     assert.doesNotMatch(systemPrompt, /<demi_worker>/);
     await call("director_create", { name: "peer-feature", task: "Inspect the fixture independently" });
     assert.deepEqual(h.peer.calls.find((item) => item.method === "director.create")?.params,
