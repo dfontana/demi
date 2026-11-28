@@ -1,4 +1,5 @@
 use super::ring::Ring;
+use super::send::InputPolicy;
 use super::{Actor, PI_EXITED_BEFORE_REPLY, Stdio};
 use crate::admission::{LaunchIntent, Prompt};
 use crate::journal::Journal;
@@ -173,9 +174,8 @@ impl Actor {
             self.set_run_status(RunStatus::Idle)?;
             self.d.publish_row(&self.id);
         }
-        for Prompt { text, mode, origin } in intent.prompt.into_iter().chain(intent.followups) {
-            self.send_running_staged(text, mode, origin, Disposition::Sent)
-                .await;
+        for prompt in intent.prompt.into_iter().chain(intent.followups) {
+            self.send_running(prompt, Disposition::Sent, None, InputPolicy::Staged);
         }
         Ok(())
     }

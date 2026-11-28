@@ -5,7 +5,7 @@ use super::tree::resume_all_order;
 use super::{
     App, AtState, DirectorCreateDialog, ExternalEditorTarget, Focus, HISTORY, LEADER_TIMEOUT,
     Listing, NO_AGENT_SELECTED, NO_THINKING_LEVELS, PAGE_ROWS, PATH_CHOICE, PATH_WAITING,
-    PendingSubmit, PickerKind, SLASH_LOADING, SLASH_WAITING, StatusKind,
+    PickerKind, SLASH_LOADING, SLASH_WAITING, StatusKind, Submission,
     TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS, UNKNOWN_LEADER_KEY, is_slash_command_prefix, owner_queued,
 };
 use crate::editor::{Outcome, SubmitKind};
@@ -738,7 +738,11 @@ impl App {
                         .cloned()
                 {
                     let revision = self.editor_revision;
-                    self.run_slash_command(id, text, SendMode::Auto, revision, command, "");
+                    self.run_slash_command(
+                        Submission::new(id, text, SendMode::Auto, revision),
+                        command,
+                        "",
+                    );
                     if self.mutation_pending {
                         self.popup.picker_load = Some(revision);
                     }
@@ -756,20 +760,16 @@ impl App {
                     SubmitKind::Default => SendMode::Auto,
                     SubmitKind::FollowUp => SendMode::FollowUp,
                 };
-                let text = self.editor.text();
-                if text.trim().is_empty() {
+                let submission =
+                    Submission::new(id, self.editor.text(), mode, self.editor_revision);
+                if submission.text.trim().is_empty() {
                     self.set_status("Message is empty".into());
                 } else if self.popup.picker_load.is_some() && self.mutation_pending {
                     // Typed straight through `/thinking high`: run it once the
                     // picker's load returns, rather than refusing it.
-                    self.popup.submit_after_picker = Some(PendingSubmit {
-                        agent: id,
-                        text,
-                        mode,
-                        revision: self.editor_revision,
-                    });
+                    self.popup.submit_after_picker = Some(submission);
                 } else {
-                    self.submit_input(id, text, mode, self.editor_revision);
+                    self.submit_input(submission);
                 }
             }
             Outcome::Escape => self.focus = Focus::Tree,
@@ -814,75 +814,53 @@ impl App {
         true
     }
 
-    pub(super) fn submit_input(
-        &mut self,
-        id: AgentId,
-        text: String,
-        mode: SendMode,
-        revision: u64,
-    ) {
+    pub(super) fn submit_input(&mut self, submission: Submission) {
+        let text = &submission.text;
+        let id = &submission.id;
         if text.trim_start().starts_with('!') {
             self.set_status("Pi shell commands are attach-only; use `space a`".into());
             self.dirty = true;
             return;
         }
         let history = self.history.entry(id.clone()).or_default();
-        if history.last() != Some(&text) {
+        if history.last() != Some(text) {
             history.push(text.clone());
             if history.len() > HISTORY {
                 history.remove(0);
             }
         }
         self.history_pos = None;
-        if slash_parts(&text).is_some() && !self.commands.contains_key(&id) {
-            self.popup.deferred_slash = Some(PendingSubmit {
-                agent: id,
-                text,
-                mode,
-                revision,
-            });
+        if slash_parts(text).is_some() && !self.commands.contains_key(id) {
+            self.popup.deferred_slash = Some(submission);
             self.commands_due = true;
             self.set_status_kind(StatusKind::SlashWaiting, SLASH_WAITING.into());
             self.dirty = true;
             return;
         }
-        if let Some((name, arguments)) = slash_parts(&text)
+        if let Some((name, arguments)) = slash_parts(text)
             && let Some(command) = self
                 .commands
-                .get(&id)
+                .get(id)
                 .and_then(|commands| commands.iter().find(|command| command.name == name))
                 .cloned()
         {
             let arguments = arguments.to_owned();
-            self.run_slash_command(id, text, mode, revision, command, &arguments);
+            self.run_slash_command(submission, command, &arguments);
             return;
         }
-        self.queue(Work::Send {
-            id,
-            text,
-            mode,
-            revision,
-        });
+        self.queue(Work::Send(submission));
     }
 
     fn run_slash_command(
         &mut self,
-        id: AgentId,
-        text: String,
-        mode: SendMode,
-        revision: u64,
+        submission: Submission,
         command: AgentCommand,
         arguments: &str,
     ) {
-        let name = self.agent_name(&id);
+        let name = self.agent_name(&submission.id);
         match command.action {
             CommandAction::Prompt => {
-                self.queue(Work::Send {
-                    id,
-                    text,
-                    mode,
-                    revision,
-                });
+                self.queue(Work::Send(submission));
             }
             CommandAction::AttachOnly => {
                 self.set_status(format!(
@@ -895,9 +873,9 @@ impl App {
                 let instructions = (!arguments.is_empty()).then(|| arguments.to_owned());
                 self.queue_lifecycle(
                     Work::Compact {
-                        id,
+                        id: submission.id,
                         instructions,
-                        revision,
+                        revision: submission.revision,
                     },
                     format!("Compacting {name}…"),
                 );
@@ -912,9 +890,9 @@ impl App {
                     };
                     (
                         Work::Models {
-                            id,
+                            id: submission.id,
                             kind,
-                            revision: Some(revision),
+                            revision: Some(submission.revision),
                             cycle: false,
                         },
                         format!("Loading {noun} for {name}…"),
@@ -928,10 +906,10 @@ impl App {
                     };
                     (
                         Work::Configure {
-                            id,
+                            id: submission.id,
                             model: model_arg,
                             thinking,
-                            revision: Some(revision),
+                            revision: Some(submission.revision),
                         },
                         status,
                     )
@@ -948,9 +926,9 @@ impl App {
                 };
                 self.queue_lifecycle(
                     Work::Control {
-                        id,
+                        id: submission.id,
                         action,
-                        revision,
+                        revision: submission.revision,
                     },
                     format!("Updating {name}'s session name…"),
                 );
@@ -971,9 +949,9 @@ impl App {
                 };
                 self.queue_lifecycle(
                     Work::Control {
-                        id,
+                        id: submission.id,
                         action,
-                        revision,
+                        revision: submission.revision,
                     },
                     format!("Running /{} for {name}…", command.name),
                 );

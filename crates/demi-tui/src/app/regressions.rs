@@ -423,7 +423,12 @@ fn deferred_slash_catalog_replaces_only_waiting_kinds_not_lookalike_messages() {
         for text in ["reworded catalog wait", SLASH_WAITING] {
             let mut app = app();
             app.editor.set_text("/custom");
-            app.submit_input("agent-a".into(), "/custom".into(), SendMode::Auto, 0);
+            app.submit_input(Submission::new(
+                "agent-a".into(),
+                "/custom".into(),
+                SendMode::Auto,
+                0,
+            ));
             assert_eq!(app.status_kind, StatusKind::SlashWaiting);
             app.editor.set_text("/custom edited");
             app.editor_revision += 1;
@@ -458,14 +463,19 @@ fn deferred_slash_catalog_replaces_only_waiting_kinds_not_lookalike_messages() {
 fn rewording_a_deferred_slash_wait_still_runs_the_unchanged_command_once() {
     let mut app = app();
     app.editor.set_text("/custom");
-    app.submit_input("agent-a".into(), "/custom".into(), SendMode::FollowUp, 0);
+    app.submit_input(Submission::new(
+        "agent-a".into(),
+        "/custom".into(),
+        SendMode::FollowUp,
+        0,
+    ));
     app.status = "Reworded catalog wait".into();
     app.complete(Completion::Commands {
         id: "agent-a".into(),
         result: Ok(Vec::new()),
     });
     assert!(
-        matches!(app.pending, Some(Work::Send { ref text, mode: SendMode::FollowUp, revision: 0, .. }) if text == "/custom")
+        matches!(app.pending, Some(Work::Send(Submission { ref text, mode: SendMode::FollowUp, revision: 0, .. })) if text == "/custom")
     );
     assert_eq!(app.status_kind, StatusKind::Message);
     assert_eq!(app.editor.text(), "/custom");
@@ -624,7 +634,12 @@ fn spinner_throbber_and_mail_lead_the_footer_at_every_width() {
 fn successful_send_and_inbox_response_clear_only_the_transient_pending_notice() {
     let mut sent = app();
     sent.editor.set_text("prompt");
-    sent.submit_input("agent-a".into(), "prompt".into(), SendMode::Auto, 0);
+    sent.submit_input(Submission::new(
+        "agent-a".into(),
+        "prompt".into(),
+        SendMode::Auto,
+        0,
+    ));
     sent.complete(Completion::Sent {
         id: "agent-a".into(),
         revision: 0,
@@ -657,7 +672,12 @@ fn successful_send_and_inbox_response_clear_only_the_transient_pending_notice() 
 
     let mut newer_status = app();
     newer_status.editor.set_text("prompt");
-    newer_status.submit_input("agent-a".into(), "prompt".into(), SendMode::Auto, 0);
+    newer_status.submit_input(Submission::new(
+        "agent-a".into(),
+        "prompt".into(),
+        SendMode::Auto,
+        0,
+    ));
     newer_status.set_status("A newer actionable status".into());
     newer_status.complete(Completion::Sent {
         id: "agent-a".into(),
@@ -688,7 +708,7 @@ fn accepted_send_clears_its_draft_without_undoing_an_earlier_esc() {
     app.focus = Focus::Input;
     app.paste("first message");
     app.key(code(CrosstermKeyCode::Enter));
-    let Some(Work::Send { revision, text, .. }) = app.pending.take() else {
+    let Some(Work::Send(Submission { revision, text, .. })) = app.pending.take() else {
         panic!("Enter did not queue the draft")
     };
     assert_eq!(text, "first message");
@@ -731,7 +751,7 @@ fn typing_after_enter_survives_the_accepted_reply_of_the_earlier_send() {
     app.focus = Focus::Input;
     app.paste("first message");
     app.key(code(CrosstermKeyCode::Enter));
-    let Some(Work::Send { revision, text, .. }) = app.pending.take() else {
+    let Some(Work::Send(Submission { revision, text, .. })) = app.pending.take() else {
         panic!("Enter did not queue the draft")
     };
 
@@ -813,12 +833,12 @@ fn accepted_inbox_answer_clears_its_form_without_undoing_an_earlier_esc() {
 fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_errors() {
     let mut app = app();
     app.editor.set_text("keep this draft");
-    app.submit_input(
+    app.submit_input(Submission::new(
         "agent-a".into(),
         "keep this draft".into(),
         SendMode::Auto,
         0,
-    );
+    ));
     assert!(app.spinner_active());
     app.complete(Completion::Sent {
         id: "agent-a".into(),
@@ -1251,7 +1271,7 @@ fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
     );
 
     app.key(code(CrosstermKeyCode::Enter));
-    let Some(Work::Send { id, text, .. }) = app.pending.take() else {
+    let Some(Work::Send(Submission { id, text, .. })) = app.pending.take() else {
         panic!("Enter did not send the current agent's draft")
     };
     assert_eq!(id, AgentId::from("w2"));
@@ -1381,7 +1401,7 @@ fn up_in_a_wrapped_draft_moves_a_visual_row_even_with_history() {
     app.editor.set_text("sent");
     app.editor_revision += 1;
     app.key(code(CrosstermKeyCode::Enter));
-    assert!(matches!(app.pending.take(), Some(Work::Send { .. })));
+    assert!(matches!(app.pending.take(), Some(Work::Send(_))));
     app.mutation_pending = false;
     app.editor = Editor::new("abcdefghij");
     let mut terminal = Terminal::new(TestBackend::new(12, 20)).unwrap();
@@ -5244,7 +5264,7 @@ fn forwarded_slash_command_with_arguments_is_consumed_only_if_queued() {
     app.mutation_pending = false;
     app.key(code(CrosstermKeyCode::Enter));
     assert!(
-        matches!(app.pending.take(), Some(Work::Send { text, .. }) if text == "/review keep the plan")
+        matches!(app.pending.take(), Some(Work::Send(Submission { text, .. })) if text == "/review keep the plan")
     );
     assert!(app.editor.text().is_empty());
 }
@@ -5366,7 +5386,7 @@ fn up_recalls_messages_sent_to_this_agent_and_down_returns_to_empty() {
         app.editor.set_text(text);
         app.editor_revision += 1;
         app.key(code(CrosstermKeyCode::Enter));
-        assert!(matches!(app.pending.take(), Some(Work::Send { .. })));
+        assert!(matches!(app.pending.take(), Some(Work::Send(_))));
         app.mutation_pending = false;
         app.editor.clear();
     }
@@ -5757,7 +5777,9 @@ fn path_popup_empty_and_loading_keep_wait_escape_and_send_behavior() {
             app.popup.listings.clear();
         }
         app.key(code(CrosstermKeyCode::Enter));
-        assert!(matches!(app.pending, Some(Work::Send { ref text, .. }) if text == "@"));
+        assert!(
+            matches!(app.pending, Some(Work::Send(Submission { ref text, .. })) if text == "@")
+        );
     }
 }
 
@@ -5948,7 +5970,7 @@ fn esc_closes_the_at_popup_and_other_inputs_do_not_open_it() {
     let mut app = at_app(root.path());
     type_text(&mut app, "@x");
     app.key(code(CrosstermKeyCode::Enter));
-    assert!(matches!(app.pending.take(), Some(Work::Send { .. })));
+    assert!(matches!(app.pending.take(), Some(Work::Send(_))));
 }
 
 #[test]
@@ -5984,7 +6006,7 @@ fn a_recalled_message_resends_instead_of_completing_a_path() {
     listed(&mut app);
     assert!(app.at_query().is_none(), "no popup on a recalled entry");
     app.key(code(CrosstermKeyCode::Enter));
-    let Some(Work::Send { text, .. }) = app.pending.take() else {
+    let Some(Work::Send(Submission { text, .. })) = app.pending.take() else {
         panic!("enter resends the recalled message");
     };
     assert_eq!(text, "look at @src");

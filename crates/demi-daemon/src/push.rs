@@ -252,21 +252,18 @@ struct IdleKey {
     work: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ErrorKey {
-    director: AgentId,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RunKey {
     launch: u32,
-    run: u64,
-    // Historical results with no observed run-start retain their own turn
-    // identity rather than borrowing the current run's key.
-    settled_turn: Option<u32>,
+    generation: u64,
 }
 
-#[derive(Default)]
-struct RunAttention {
-    run: u64,
-    error: Option<(Alert, ErrorKey)>,
-    completed: Option<(u32, ErrorKey)>,
+/// Error deduplication is local to one director's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ErrorKey {
+    Run(RunKey),
+    /// A persisted result with no observed run identity.
+    Historical(u32),
 }
 
 struct Snapshot {
@@ -323,7 +320,9 @@ impl Phase {
 #[derive(Default)]
 struct State {
     phase: Phase,
-    runs: HashMap<AgentId, RunAttention>,
+    run_generation: u64,
+    latched_error: Option<(Alert, RunKey)>,
+    completed_run: Option<(u32, RunKey)>,
     work: u64,
     questions_sent: HashSet<String>,
     errors_sent: HashSet<ErrorKey>,
@@ -342,51 +341,34 @@ struct ServiceState {
 }
 
 impl State {
-    fn error(&self, snapshot: &Snapshot) -> Option<Alert> {
-        let latched = self
-            .runs
-            .get(&snapshot.director)
-            .and_then(|run| run.error.as_ref());
-        if snapshot.error.is_some() && latched.is_some_and(|(_, key)| key.launch != snapshot.launch)
-        {
-            return snapshot.error;
-        }
-        let latched = latched.map(|(alert, _)| *alert);
-        if snapshot.error == Some(Alert::RateLimited) || latched == Some(Alert::RateLimited) {
-            Some(Alert::RateLimited)
-        } else {
-            latched
-                .or(snapshot.error)
-                .or(snapshot.persisted_error.then_some(Alert::Error))
+    fn run_key(&self, launch: u32) -> RunKey {
+        RunKey {
+            launch,
+            generation: self.run_generation,
         }
     }
 
-    fn error_key(&self, snapshot: &Snapshot) -> ErrorKey {
-        let run = self.runs.get(&snapshot.director);
-        if let Some((_, key)) = run.and_then(|run| run.error.as_ref())
+    fn error(&self, snapshot: &Snapshot) -> Option<(Alert, ErrorKey)> {
+        if let Some((latched, key)) = self.latched_error
             && (snapshot.error.is_none() || key.launch == snapshot.launch)
         {
-            return key.clone();
-        }
-        if snapshot.error.is_some() {
-            return ErrorKey {
-                director: snapshot.director.clone(),
-                launch: snapshot.launch,
-                run: run.map_or(0, |run| run.run),
-                settled_turn: None,
+            let alert = if snapshot.error == Some(Alert::RateLimited) {
+                Alert::RateLimited
+            } else {
+                latched
             };
+            return Some((alert, ErrorKey::Run(key)));
         }
-        if let Some((turn, key)) = run.and_then(|run| run.completed.as_ref())
-            && *turn == snapshot.turn
-        {
-            return key.clone();
+        if let Some(alert) = snapshot.error {
+            return Some((alert, ErrorKey::Run(self.run_key(snapshot.launch))));
         }
-        ErrorKey {
-            director: snapshot.director.clone(),
-            launch: 0,
-            run: 0,
-            settled_turn: Some(snapshot.turn),
-        }
+        snapshot.persisted_error.then(|| {
+            let key = match self.completed_run {
+                Some((turn, key)) if turn == snapshot.turn => ErrorKey::Run(key),
+                _ => ErrorKey::Historical(snapshot.turn),
+            };
+            (Alert::Error, key)
+        })
     }
 
     fn idle_key(&self, snapshot: &Snapshot) -> IdleKey {
@@ -403,8 +385,8 @@ impl State {
         };
         self.questions_sent
             .extend(snapshot.questions.iter().cloned());
-        if self.error(snapshot).is_some() {
-            self.errors_sent.insert(self.error_key(snapshot));
+        if let Some((_, key)) = self.error(snapshot) {
+            self.errors_sent.insert(key);
         }
         // Live activity from any already-restored tree member is never
         // historical, even when it precedes the root's baseline. Replay never
@@ -443,8 +425,8 @@ impl State {
         if new_question {
             alerts.push(Alert::Question);
         }
-        if let Some(error) = self.error(snapshot)
-            && self.errors_sent.insert(self.error_key(snapshot))
+        if let Some((error, key)) = self.error(snapshot)
+            && self.errors_sent.insert(key)
         {
             alerts.push(error);
         }
@@ -680,9 +662,8 @@ impl PushService {
         root_state.work = root_state.work.wrapping_add(1);
         root_state.idle_since = None;
         if record.id == director.id {
-            let run = root_state.runs.entry(agent.clone()).or_default();
-            run.run = generation;
-            run.error = None;
+            root_state.run_generation = generation;
+            root_state.latched_error = None;
         }
     }
 
@@ -704,16 +685,7 @@ impl PushService {
             return;
         }
         let root_state = state.roots.entry(agent.clone()).or_default();
-        let run = root_state.runs.entry(agent.clone()).or_default();
-        run.completed = Some((
-            result.turn,
-            ErrorKey {
-                director: agent.clone(),
-                launch,
-                run: run.run,
-                settled_turn: None,
-            },
-        ));
+        root_state.completed_run = Some((result.turn, root_state.run_key(launch)));
     }
 
     /// Called only for live normalized events, never historical replay.
@@ -771,24 +743,14 @@ impl PushService {
         if record.id != director.id {
             return;
         }
-        let run = root_state.runs.entry(agent.clone()).or_default();
         // Work status includes manual compaction, not just an agent run.
         // Only the driver's explicit run-start generation may reset identity.
         if let Some(error) = error
-            && !run
-                .error
-                .as_ref()
-                .is_some_and(|(alert, key)| *alert == Alert::RateLimited && key.launch == launch)
+            && !root_state
+                .latched_error
+                .is_some_and(|(alert, key)| alert == Alert::RateLimited && key.launch == launch)
         {
-            run.error = Some((
-                error,
-                ErrorKey {
-                    director: agent.clone(),
-                    launch,
-                    run: run.run,
-                    settled_turn: None,
-                },
-            ));
+            root_state.latched_error = Some((error, root_state.run_key(launch)));
         }
     }
 

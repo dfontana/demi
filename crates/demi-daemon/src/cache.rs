@@ -425,56 +425,42 @@ fn open_record_parent(record: &CacheScopeRecord) -> Result<std::os::fd::OwnedFd>
     Ok(root)
 }
 
-fn entry_for_record(record: &CacheScopeRecord) -> CacheEntry {
-    let mut blockers = Vec::new();
-    let allocated_bytes = match record.state {
-        CacheScopeState::Creating => match open_record_parent(record)
-            .and_then(|parent| fs::entry_identity(&parent, OsStr::new(&record.leaf_name)))
-        {
-            Ok(None) => None,
-            Ok(Some(_)) => {
-                blockers.push(
-                    "cache creation has an unproved leaf; refusing adoption or deletion".into(),
-                );
-                None
-            }
-            Err(error) => {
-                blockers.push(error);
-                None
-            }
-        },
-        CacheScopeState::Ready | CacheScopeState::PendingDelete => match record
-            .leaf_identity
-            .ok_or_else(|| format!("cache scope {} has no leaf identity", record.scope_id))
-            .and_then(|identity| {
-                let parent = open_record_parent(record)?;
-                let Some((actual, is_dir)) =
-                    fs::entry_identity(&parent, OsStr::new(&record.leaf_name))?
-                else {
-                    return Ok(None);
-                };
-                if actual != identity || !is_dir {
-                    return Err(format!(
-                        "cache scope {} leaf identity changed",
-                        record.scope_id
-                    ));
+fn inspect_record(record: &CacheScopeRecord) -> Result<Option<u64>> {
+    let name = OsStr::new(&record.leaf_name);
+    let identity = match record.state {
+        CacheScopeState::Creating => {
+            let parent = open_record_parent(record)?;
+            return match fs::entry_identity(&parent, name)? {
+                None => Ok(None),
+                Some(_) => {
+                    Err("cache creation has an unproved leaf; refusing adoption or deletion".into())
                 }
-                let leaf = fs::open_leaf(
-                    &parent,
-                    OsStr::new(&record.leaf_name),
-                    record.base_identity.device,
-                    identity,
-                    "cache scope",
-                )?;
-                witness::verify(&leaf, scope_generation(record)?)?;
-                fs::allocated_bytes(leaf, record.base_identity.device).map(Some)
-            }) {
-            Ok(allocated) => allocated,
-            Err(error) => {
-                blockers.push(error);
-                None
-            }
-        },
+            };
+        }
+        CacheScopeState::Ready | CacheScopeState::PendingDelete => record
+            .leaf_identity
+            .ok_or_else(|| format!("cache scope {} has no leaf identity", record.scope_id))?,
+    };
+    let parent = open_record_parent(record)?;
+    let Some((actual, is_dir)) = fs::entry_identity(&parent, name)? else {
+        return Ok(None);
+    };
+    if actual != identity || !is_dir {
+        return Err(format!(
+            "cache scope {} leaf identity changed",
+            record.scope_id
+        ));
+    }
+    let device = record.base_identity.device;
+    let leaf = fs::open_leaf(&parent, name, device, identity, "cache scope")?;
+    witness::verify(&leaf, scope_generation(record)?)?;
+    fs::allocated_bytes(leaf, device).map(Some)
+}
+
+fn entry_for_record(record: &CacheScopeRecord) -> CacheEntry {
+    let (allocated_bytes, blockers) = match inspect_record(record) {
+        Ok(bytes) => (bytes, Vec::new()),
+        Err(error) => (None, vec![error]),
     };
     CacheEntry {
         scope_id: record.scope_id.clone(),
@@ -499,16 +485,7 @@ pub(crate) async fn list(d: &Daemon) -> Result<CacheListResult> {
     .map_err(crate::util::ctx("cache inventory task"))?;
     let configured_root = configured_cache_base(d)?;
     for (record, entry) in records.iter().zip(&mut entries) {
-        if record.base_path != configured_root {
-            entry.blockers.push(format!(
-                "recorded under historical cache root {}; current XDG cache root is {}",
-                record.base_path.display(),
-                configured_root.display()
-            ));
-        }
-        entry.blockers.extend(cache_claim_blockers(d, record)?);
-        entry.blockers.sort();
-        entry.blockers.dedup();
+        add_inventory_blockers(d, record, entry, &configured_root)?;
     }
     Ok(CacheListResult { entries })
 }
@@ -543,17 +520,7 @@ pub(crate) async fn prune(d: &Daemon, scope_id: &str, apply: bool) -> Result<Cac
     let mut entry = tokio::task::spawn_blocking(move || entry_for_record(&record_for_fs))
         .await
         .map_err(crate::util::ctx("cache inspection task"))?;
-    let configured_root = configured_cache_base(d)?;
-    if record.base_path != configured_root {
-        entry.blockers.push(format!(
-            "recorded under historical cache root {}; current XDG cache root is {}",
-            record.base_path.display(),
-            configured_root.display()
-        ));
-    }
-    entry.blockers.extend(cache_claim_blockers(d, &record)?);
-    entry.blockers.sort();
-    entry.blockers.dedup();
+    add_inventory_blockers(d, &record, &mut entry, &configured_cache_base(d)?)?;
     if !apply {
         return Ok(CachePruneResult {
             entry,
@@ -622,6 +589,25 @@ fn prove_creation_leaf_absent(record: &CacheScopeRecord) -> Result<()> {
             record.scope_id
         ));
     }
+    Ok(())
+}
+
+fn add_inventory_blockers(
+    d: &Daemon,
+    record: &CacheScopeRecord,
+    entry: &mut CacheEntry,
+    configured_root: &Path,
+) -> Result<()> {
+    if record.base_path != configured_root {
+        entry.blockers.push(format!(
+            "recorded under historical cache root {}; current XDG cache root is {}",
+            record.base_path.display(),
+            configured_root.display()
+        ));
+    }
+    entry.blockers.extend(cache_claim_blockers(d, record)?);
+    entry.blockers.sort();
+    entry.blockers.dedup();
     Ok(())
 }
 

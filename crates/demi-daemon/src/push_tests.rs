@@ -47,6 +47,7 @@ fn snapshot_for(service: &PushService, d: &Daemon, director: &AgentId) -> Option
         .roots
         .get(director)
         .and_then(|state| state.error(&snapshot))
+        .map(|(alert, _)| alert)
         .or_else(|| (!snapshot.questions.is_empty()).then_some(Alert::Question))
         .or_else(|| snapshot.idle.then_some(Alert::Idle))
 }
@@ -59,6 +60,49 @@ fn snapshot(service: &PushService, d: &Daemon) -> Option<Alert> {
         .into_iter()
         .find(|agent| agent.is_root_director())?;
     snapshot_for(service, d, &director.id)
+}
+
+#[test]
+fn error_identity_follows_the_latched_launch_or_the_settled_turn() {
+    use Alert::{Error, RateLimited};
+    use ErrorKey::{Historical, Run};
+
+    let temp = tempfile::tempdir().unwrap();
+    let d = configured(temp.path());
+    let mut snapshot = PushService::default()
+        .condition(&d, &director(&d).id)
+        .unwrap()
+        .unwrap();
+    let mut state = State {
+        run_generation: 7,
+        ..State::default()
+    };
+    let observed = state.run_key(3);
+    state.latched_error = Some((RateLimited, observed));
+    snapshot.error = Some(Error);
+    snapshot.launch = 3;
+    assert_eq!(state.error(&snapshot), Some((RateLimited, Run(observed))));
+    state.latched_error = Some((Error, observed));
+    snapshot.error = Some(RateLimited);
+    assert_eq!(state.error(&snapshot), Some((RateLimited, Run(observed))));
+
+    snapshot.launch = 4;
+    state.latched_error = Some((RateLimited, observed));
+    snapshot.error = Some(Error);
+    assert_eq!(state.error(&snapshot), Some((Error, Run(state.run_key(4)))));
+    // A transient notice without a current snapshot error keeps its observed identity.
+    snapshot.error = None;
+    assert_eq!(state.error(&snapshot), Some((RateLimited, Run(observed))));
+
+    state.latched_error = None;
+    state.completed_run = Some((12, observed));
+    snapshot.persisted_error = true;
+    snapshot.turn = 12;
+    assert_eq!(state.error(&snapshot), Some((Error, Run(observed))));
+    snapshot.turn = 13;
+    assert_eq!(state.error(&snapshot), Some((Error, Historical(13))));
+    snapshot.persisted_error = false;
+    assert_eq!(state.error(&snapshot), None);
 }
 
 #[test]

@@ -411,7 +411,9 @@ fn rate_limited_director_relaunches_on_owner_send_at_full_capacity() {
     c.until(&d, "rate limited", |r| {
         r["lifecycle"]["state"] == "stopped" && r["lifecycle"]["reason"] == "rate_limited"
     });
-    wait_for_child_exit(pi_pid(&w, &d, 1));
+    // The stopped row precedes guard shutdown; a dead child can still be
+    // awaiting daemon classification. Wait for this launch's exit receipt.
+    assert!(wait(|| w.agent_dir(&d).join("exit.1.json").exists()));
     assert_eq!(c.row(&queued)["lifecycle"]["state"], "queued");
 
     let resume = common::pi_resume_text(&w, &d, 1, "the previous turn stopped on a rate limit");

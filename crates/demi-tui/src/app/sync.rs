@@ -3,8 +3,8 @@ use super::text::{session_summary, slash_parts};
 use super::tree::lifecycle_name;
 use super::{
     ACTION_PENDING_STATUS, AgentDraft, App, DirectorCreateDialog, Focus, Foreground, Hydration,
-    Link, NO_THINKING_LEVELS, NOTES_PER_TURN, PendingSubmit, Picker, PickerKind, RECONNECT,
-    StatusKind, TranscriptContext, clipboard_unavailable, disconnected_status,
+    Link, NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerKind, RECONNECT, StatusKind,
+    TranscriptContext, clipboard_unavailable, disconnected_status,
 };
 use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
 use demi_protocol::agent::{Lifecycle, Role};
@@ -430,15 +430,14 @@ impl App {
                 revision: Some(revision),
                 ..
             } => Some((id, *revision)),
-            Work::Send {
-                id, text, revision, ..
-            } if slash_parts(text).is_some_and(|(name, _)| {
-                self.commands
-                    .get(id)
-                    .is_some_and(|commands| commands.iter().any(|command| command.name == name))
-            }) =>
+            Work::Send(submission)
+                if slash_parts(&submission.text).is_some_and(|(name, _)| {
+                    self.commands
+                        .get(&submission.id)
+                        .is_some_and(|commands| commands.iter().any(|command| command.name == name))
+                }) =>
             {
-                Some((id, *revision))
+                Some((&submission.id, submission.revision))
             }
             _ => None,
         };
@@ -802,21 +801,15 @@ impl App {
                 let deferred = self
                     .popup
                     .deferred_slash
-                    .take_if(|deferred| deferred.agent == id);
+                    .take_if(|deferred| deferred.id == id);
                 match result {
                     Ok(commands) => {
                         self.commands.insert(id.clone(), commands);
-                        if let Some(PendingSubmit {
-                            text,
-                            mode,
-                            revision,
-                            ..
-                        }) = deferred
-                        {
+                        if let Some(submission) = deferred {
                             let selected_draft = self.selected.as_ref() == Some(&id)
                                 && self.editor_agent.as_ref() == Some(&id);
-                            if selected_draft && self.editor_revision == revision {
-                                self.submit_input(id, text, mode, revision);
+                            if selected_draft && self.editor_revision == submission.revision {
+                                self.submit_input(submission);
                             } else if self.status_kind == StatusKind::SlashWaiting {
                                 // Keep an edited draft actionable, but clear a switched-away notice.
                                 self.set_status(
@@ -998,15 +991,11 @@ impl App {
             return;
         }
         self.popup.picker_load = None;
-        if let Some(PendingSubmit {
-            agent: owner,
-            text,
-            mode,
-            revision: submitted,
-        }) = self.popup.submit_after_picker.take()
-        {
-            if self.editor_agent.as_ref() == Some(&owner) && self.editor_revision == submitted {
-                self.submit_input(owner, text, mode, submitted);
+        if let Some(submission) = self.popup.submit_after_picker.take() {
+            if self.editor_agent.as_ref() == Some(&submission.id)
+                && self.editor_revision == submission.revision
+            {
+                self.submit_input(submission);
             }
             return;
         }

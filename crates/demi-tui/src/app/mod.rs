@@ -349,12 +349,23 @@ impl TranscriptContext {
     }
 }
 
-/// A submitted command waiting for an asynchronous command or picker result.
-struct PendingSubmit {
-    agent: AgentId,
-    text: String,
-    mode: SendMode,
-    revision: u64,
+/// The originating draft and delivery mode travel together through deferred submission and send.
+pub(crate) struct Submission {
+    pub(crate) id: AgentId,
+    pub(crate) text: String,
+    pub(crate) mode: SendMode,
+    pub(crate) revision: u64,
+}
+
+impl Submission {
+    fn new(id: AgentId, text: String, mode: SendMode, revision: u64) -> Self {
+        Self {
+            id,
+            text,
+            mode,
+            revision,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -518,7 +529,7 @@ struct PopupState {
     /// A slash input submitted before its agent's catalog arrived. It runs
     /// against the catalog once loaded if the draft is still unchanged, so a
     /// built-in never reaches the model as prompt text.
-    deferred_slash: Option<PendingSubmit>,
+    deferred_slash: Option<Submission>,
     picker: Option<Picker>,
     /// The highlighted row of the slash-command popup, and whether the
     /// owner chose it (↑/↓ or a click) rather than it being the default.
@@ -527,7 +538,7 @@ struct PopupState {
     /// The draft revision of a picker load started by typing a space.
     picker_load: Option<u64>,
     /// A command submitted while that load was in flight; it runs instead.
-    submit_after_picker: Option<PendingSubmit>,
+    submit_after_picker: Option<Submission>,
     /// `@` completion: the home `~/` means, the directory the TUI started in
     /// (the director's own cwd is empty, so it completes from here), listings
     /// by source (kept only while the popup is open), the last ranking, and
@@ -1909,7 +1920,12 @@ mod tests {
         app.sync_editor_agent();
         app.editor.set_text(text);
         app.editor_revision = revision;
-        app.submit_input(id.clone(), text.to_owned(), SendMode::Auto, revision);
+        app.submit_input(Submission::new(
+            id.clone(),
+            text.to_owned(),
+            SendMode::Auto,
+            revision,
+        ));
     }
 
     #[test]

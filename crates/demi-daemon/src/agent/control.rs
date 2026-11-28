@@ -1,16 +1,17 @@
+use super::send::InputPolicy;
 use super::{AGENT_NOT_RUNNING, Actor, WriteTag, answer, reply_error};
+use crate::admission::Prompt;
 use crate::registry::Reported;
 use crate::util::Result;
 use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::ControlResponse;
 use demi_protocol::agent::RunStatus;
-use demi_protocol::daemon::{Disposition, SendMode};
-use demi_protocol::meta::Origin;
+use demi_protocol::daemon::Disposition;
 use tokio::sync::oneshot;
 
 use demi_protocol::control::AgentCommand;
 use demi_protocol::control::{
-    AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelInfo, ModelsResult,
+    AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -21,17 +22,14 @@ pub(super) enum PendingControl {
     },
     Commands(oneshot::Sender<Result<Vec<AgentCommand>>>),
     SendPreflight {
-        text: String,
-        mode: SendMode,
-        origin: Origin,
+        prompt: Prompt,
         disposition: Disposition,
         reply: Option<oneshot::Sender<Result<Disposition>>>,
     },
     Compact(oneshot::Sender<Result<CompactResult>>),
     Models {
         reply: oneshot::Sender<Result<ModelsResult>>,
-        models: Option<Vec<ModelInfo>>,
-        thinking_levels: Option<Vec<String>>,
+        result: ModelsResult,
     },
     Configure {
         reply: oneshot::Sender<Result<ConfigureResult>>,
@@ -67,6 +65,15 @@ impl Actor {
         cmd: HarnessCommand,
         pending: PendingControl,
     ) -> Result<()> {
+        self.write_control_in(cmd, pending, InputPolicy::Direct)
+    }
+
+    pub(super) fn write_control_in(
+        &mut self,
+        cmd: HarnessCommand,
+        pending: PendingControl,
+        policy: InputPolicy,
+    ) -> Result<()> {
         let encoded = match self.codec.as_mut() {
             Some(codec) if self.conn.is_some() => codec.encode(&cmd),
             _ => Err(AGENT_NOT_RUNNING.into()),
@@ -83,12 +90,18 @@ impl Actor {
             fail_control(pending, error.clone());
             return Err(error);
         };
+        // Hold later staged lines until this slash preflight produces its prompt or refusal.
+        let barrier = (policy == InputPolicy::Staged
+            && matches!(pending, PendingControl::SendPreflight { .. }))
+        .then(|| request_id.clone());
         self.receipts.controls.insert(request_id.clone(), pending);
         let prompt = matches!(cmd, HarnessCommand::Send { .. }).then_some(request_id.as_str());
         let result = self.queue_lines(
             encoded.lines,
             Some(WriteTag::Control(request_id.clone())),
             prompt,
+            policy,
+            barrier,
         );
         if let Err(error) = &result {
             self.fail_control_write(&request_id, error.clone());
@@ -162,8 +175,7 @@ impl Actor {
     pub(super) async fn models(&mut self, reply: oneshot::Sender<Result<ModelsResult>>) {
         let pending = PendingControl::Models {
             reply,
-            models: None,
-            thinking_levels: None,
+            result: ModelsResult::default(),
         };
         if let Err(error) = self.write_control(HarnessCommand::GetModels, pending).await {
             eprintln!("demid: {}: model discovery: {error}", self.id);
@@ -234,20 +246,19 @@ impl Actor {
             }
             (
                 PendingControl::SendPreflight {
-                    text,
-                    mode,
-                    origin,
+                    prompt,
                     disposition,
                     reply,
                 },
                 ControlResponse::Commands(commands),
             ) => {
                 self.commands = Some(commands.clone());
-                if let Err(error) = self.validate_prompt_with_commands(&text, &commands) {
+                if let Err(error) = self.validate_prompt_with_commands(&prompt.text, &commands) {
                     answer(reply, Err(error));
                     return;
                 }
                 let pending = PendingControl::Prompt { reply, disposition };
+                let Prompt { text, mode, origin } = prompt;
                 let _ = self
                     .write_control(HarnessCommand::Send { text, mode, origin }, pending)
                     .await;
@@ -255,56 +266,29 @@ impl Actor {
             (PendingControl::Compact(reply), ControlResponse::Compact(result)) => {
                 let _ = reply.send(Ok(result));
             }
-            (
-                PendingControl::Models {
-                    reply,
-                    models: _,
-                    thinking_levels,
-                },
-                ControlResponse::Models(models),
-            ) => {
-                let pending = PendingControl::Models {
-                    reply,
-                    models: Some(models),
-                    thinking_levels,
+            (PendingControl::Models { reply, mut result }, response) => {
+                let next = match response {
+                    ControlResponse::Models(models) => {
+                        result.models = models;
+                        HarnessCommand::GetThinkingLevels
+                    }
+                    ControlResponse::ThinkingLevels(levels) => {
+                        result.thinking_levels = levels;
+                        HarnessCommand::GetState
+                    }
+                    ControlResponse::SessionState {
+                        model, thinking, ..
+                    } => {
+                        result.current_model = model;
+                        result.thinking = thinking;
+                        let _ = reply.send(Ok(result));
+                        return;
+                    }
+                    _ => return reply_error(reply, "unexpected Pi control response"),
                 };
                 let _ = self
-                    .write_control(HarnessCommand::GetThinkingLevels, pending)
+                    .write_control(next, PendingControl::Models { reply, result })
                     .await;
-            }
-            (
-                PendingControl::Models {
-                    reply,
-                    models,
-                    thinking_levels: _,
-                },
-                ControlResponse::ThinkingLevels(levels),
-            ) => {
-                let pending = PendingControl::Models {
-                    reply,
-                    models,
-                    thinking_levels: Some(levels),
-                };
-                let _ = self.write_control(HarnessCommand::GetState, pending).await;
-            }
-            (
-                PendingControl::Models {
-                    reply,
-                    models,
-                    thinking_levels,
-                },
-                ControlResponse::SessionState {
-                    model,
-                    thinking,
-                    session_name: _,
-                },
-            ) => {
-                let _ = reply.send(Ok(ModelsResult {
-                    models: models.unwrap_or_default(),
-                    thinking_levels: thinking_levels.unwrap_or_default(),
-                    current_model: model,
-                    thinking,
-                }));
             }
             (
                 PendingControl::Configure {

@@ -832,6 +832,7 @@ dependencies = [
  "etcetera",
  "nix 0.31.3",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

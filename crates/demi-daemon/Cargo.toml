@@ -22,6 +22,7 @@ toml = "=0.8.23"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process", "signal"] }
 tempfile.workspace = true
 thiserror.workspace = true
+rustix = { workspace = true, features = ["event", "process", "stdio"] }
 
 [lints]
 workspace = true

@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::admission::LaunchIntent;
+use crate::admission::{LaunchIntent, Prompt};
 use crate::attach::Lease;
 use crate::history::Live;
 use demi_adapters::command::HarnessCommand;
@@ -390,10 +390,6 @@ struct Actor {
     launch: u32,
     codec: Option<Box<dyn Driver>>,
     conn: Option<Stdio>,
-    /// Scoped marker for enqueueing work already accepted by admission.
-    stage_input: bool,
-    /// The next staged command is a slash preflight whose response gates FIFO.
-    stage_barrier_next: bool,
     staged_input: VecDeque<StagedInput>,
     staged_waiting: Option<String>,
     transcript: Transcript,
@@ -450,8 +446,6 @@ impl Actor {
             launch: 0,
             codec: None,
             conn: None,
-            stage_input: false,
-            stage_barrier_next: false,
             staged_input: VecDeque::new(),
             staged_waiting: None,
             transcript: Transcript::default(),
@@ -714,7 +708,7 @@ impl Actor {
                 mode,
                 origin,
                 reply,
-            } => self.send(text, mode, origin, reply).await,
+            } => self.send(Prompt { text, mode, origin }, reply).await,
             Cmd::Interrupt { reply } => {
                 if let Err(e) = self.interrupt(Some(reply)).await {
                     eprintln!("demid: {}: interrupt: {e}", self.id);

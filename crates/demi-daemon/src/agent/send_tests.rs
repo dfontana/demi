@@ -1,5 +1,6 @@
 //! Focused coverage for send receipts and shared relaunch admission.
 use super::connected_actor::ConnectedActor;
+use super::send::InputPolicy;
 use super::*;
 use demi_adapters::driver::ControlResponse;
 use demi_protocol::control::AgentCommand;
@@ -18,15 +19,16 @@ fn prompt_command(name: &str, action: CommandAction) -> AgentCommand {
 #[tokio::test]
 async fn accepted_staged_prompt_is_not_journaled_until_pipe_enqueue() {
     let mut world = ConnectedActor::new("staged-prompt");
-    world
-        .actor
-        .send_running_staged(
-            "accepted prompt".into(),
-            SendMode::Auto,
-            Origin::Demi,
-            Disposition::Sent,
-        )
-        .await;
+    world.actor.send_running(
+        Prompt {
+            text: "accepted prompt".into(),
+            mode: SendMode::Auto,
+            origin: Origin::Demi,
+        },
+        Disposition::Sent,
+        None,
+        InputPolicy::Staged,
+    );
 
     assert!(
         crate::journal::read_log(&world.journal, 0)
@@ -62,10 +64,16 @@ async fn attach_waits_for_staged_preflight_and_following_prompts() {
         false,
     ));
     for text in ["/custom continue", "after preflight"] {
-        world
-            .actor
-            .send_running_staged(text.into(), SendMode::Auto, Origin::Demi, Disposition::Sent)
-            .await;
+        world.actor.send_running(
+            Prompt {
+                text: text.into(),
+                mode: SendMode::Auto,
+                origin: Origin::Demi,
+            },
+            Disposition::Sent,
+            None,
+            InputPolicy::Staged,
+        );
     }
 
     // The fake driver's last sample is idle, and no prompt has reached the
@@ -121,16 +129,16 @@ async fn attach_waits_for_staged_preflight_and_following_prompts() {
 #[tokio::test]
 async fn no_reply_send_preflight_validates_then_writes_follow_up() {
     let mut world = ConnectedActor::new("send-test");
-    world
-        .actor
-        .send_running(
-            "/custom continue".into(),
-            SendMode::FollowUp,
-            Origin::Demi,
-            Disposition::Sent,
-            None,
-        )
-        .await;
+    world.actor.send_running(
+        Prompt {
+            text: "/custom continue".into(),
+            mode: SendMode::FollowUp,
+            origin: Origin::Demi,
+        },
+        Disposition::Sent,
+        None,
+        InputPolicy::Direct,
+    );
 
     let logged = crate::journal::read_log(&world.journal, 0).unwrap();
     assert_eq!(logged.len(), 1);

@@ -17,7 +17,11 @@ use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::libc;
 use nix::sys::signal::{self, SigAction, SigHandler, SigSet, SigmaskHow, Signal};
 use nix::sys::stat::Mode;
-use nix::unistd::{Pid, mkfifo};
+use nix::unistd::mkfifo;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::retry_on_intr;
+use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
 use tokio::io::AsyncReadExt;
 use tokio::net::unix::pipe::Receiver;
 use tokio::process::{Child, Command};
@@ -362,7 +366,7 @@ pub unsafe fn entry(args: impl IntoIterator<Item = OsString>) -> io::Result<Exit
             // lifeline or Pi exit decides when to clean up the group.
             let _ = send(&mut ready, &packet);
             drop(ready);
-            let pid = Pid::from_raw(child.id() as i32);
+            let pid = Pid::from_child(&child);
             if stdio.is_ok() {
                 supervise(pid, &life)?;
             } else {
@@ -382,20 +386,9 @@ pub unsafe fn entry(args: impl IntoIterator<Item = OsString>) -> io::Result<Exit
 }
 
 fn discard_stdio(null: &File) -> io::Result<()> {
-    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
-        loop {
-            // SAFETY: null stays open; only the private guard's stdio changes.
-            #[allow(unsafe_code)]
-            let res = unsafe { libc::dup2(null.as_raw_fd(), fd) };
-            if res >= 0 {
-                break;
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
+    retry_on_intr(|| dup2_stdin(null))?;
+    retry_on_intr(|| dup2_stdout(null))?;
+    retry_on_intr(|| dup2_stderr(null))?;
     Ok(())
 }
 
@@ -407,31 +400,23 @@ fn failure_packet(error: &io::Error) -> [u8; 5] {
 }
 
 fn group_signal(pid: Pid, signal: Signal) -> io::Result<()> {
-    match signal::killpg(pid, signal) {
+    match signal::killpg(nix::unistd::Pid::from_raw(pid.as_raw_pid()), signal) {
         Ok(()) | Err(Errno::ESRCH) => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
 
 fn supervise(pid: Pid, life: &File) -> io::Result<()> {
+    let timeout = Timespec::try_from(STEP).expect("guard poll interval fits timespec");
+    let mut fds = [PollFd::new(life, PollFlags::IN)];
     loop {
         if observe_exit(pid, false)? {
             return group_signal(pid, Signal::SIGKILL);
         }
-        let mut fd = libc::pollfd {
-            fd: life.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: fd is a valid single-entry poll array for this call.
-        #[allow(unsafe_code)]
-        let n = unsafe { libc::poll(&mut fd, 1, STEP.as_millis() as libc::c_int) };
-        if n > 0 {
-            // EOF (or unexpected data, or a broken lifeline).
-            return stop(pid);
-        }
-        if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return stop(pid);
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => {}
+            // EOF, unexpected data, or a broken lifeline.
+            _ => return stop(pid),
         }
     }
 }
@@ -465,24 +450,9 @@ fn observe_with_grace(pid: Pid, grace: Duration) -> io::Result<bool> {
 }
 
 fn observe_exit(pid: Pid, block: bool) -> io::Result<bool> {
-    // nix's waitid wrapper is not exposed on macOS; the POSIX libc API and
-    // options are available unchanged on macOS and Linux.
-    let flags = libc::WEXITED | libc::WNOWAIT | if block { 0 } else { libc::WNOHANG };
-    loop {
-        // SAFETY: waitid writes one siginfo_t. Starting with a zeroed buffer
-        // also allows implementations to leave it unchanged on WNOHANG.
-        #[allow(unsafe_code)]
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            if libc::waitid(libc::P_PID, pid.as_raw() as libc::id_t, &mut info, flags) == 0 {
-                return Ok(info.si_pid() != 0);
-            }
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
+    let mut flags = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    flags.set(WaitIdOptions::NOHANG, !block);
+    Ok(retry_on_intr(|| waitid(WaitId::Pid(pid), flags))?.is_some())
 }
 
 #[cfg(test)]

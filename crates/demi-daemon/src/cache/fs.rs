@@ -4,7 +4,7 @@
 //! to the recorded namespace and scope descriptors and never follows a link.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -292,6 +292,48 @@ fn allocated(stat: &FileStat) -> u64 {
     (stat.st_blocks.max(0) as u64).saturating_mul(512)
 }
 
+// Snapshot names before processing any entry, including before the first unlink.
+fn directory_entries(fd: OwnedFd) -> Result<(Dir, Vec<CString>)> {
+    let mut dir = Dir::from_fd(fd).map_err(|e| format!("read cache directory: {e}"))?;
+    let mut names = Vec::new();
+    for entry in dir.iter() {
+        let entry = entry.map_err(|e| format!("read cache directory entry: {e}"))?;
+        let name = entry.file_name();
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            names.push(name.to_owned());
+        }
+    }
+    Ok((dir, names))
+}
+
+fn inspect_entry(dir: &Dir, name: &CStr, device: u64) -> Result<(FileStat, Identity)> {
+    let stat = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|e| format!("stat cache entry {name:?}: {e}"))?;
+    let id = Identity::from_stat(&stat);
+    if id.device != device {
+        return Err(format!(
+            "cache entry {name:?} crosses a filesystem boundary"
+        ));
+    }
+    Ok((stat, id))
+}
+
+fn open_checked_child(
+    dir: &Dir,
+    name: &CStr,
+    expected: Identity,
+    operation: &str,
+) -> Result<OwnedFd> {
+    let child = openat(dir, name, DIR_FLAGS, Mode::empty())
+        .map_err(|e| format!("open cache directory {name:?} without following links: {e}"))?;
+    if identity(&child)? != expected {
+        return Err(format!(
+            "cache directory {name:?} changed during {operation}"
+        ));
+    }
+    Ok(child)
+}
+
 fn scan_dir(
     fd: OwnedFd,
     root_device: u64,
@@ -299,28 +341,9 @@ fn scan_dir(
     seen_objects: &mut HashSet<Identity>,
     total: &mut u64,
 ) -> Result<()> {
-    let mut dir = Dir::from_fd(fd).map_err(|e| format!("read cache directory: {e}"))?;
-    let entries = dir
-        .iter()
-        .map(|entry| {
-            entry
-                .map(|entry| entry.file_name().to_owned())
-                .map_err(|e| format!("read cache directory entry: {e}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (dir, entries) = directory_entries(fd)?;
     for name in entries {
-        if name.to_bytes() == b"." || name.to_bytes() == b".." {
-            continue;
-        }
-        let stat = fstatat(&dir, name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
-            .map_err(|e| format!("stat cache entry {:?}: {e}", name))?;
-        let id = Identity::from_stat(&stat);
-        if id.device != root_device {
-            return Err(format!(
-                "cache entry {:?} crosses a filesystem boundary",
-                name
-            ));
-        }
+        let (stat, id) = inspect_entry(&dir, &name, root_device)?;
         let kind = SFlag::from_bits_truncate(stat.st_mode);
         if seen_objects.insert(id) {
             *total = total.saturating_add(allocated(&stat));
@@ -329,21 +352,7 @@ fn scan_dir(
             if !seen_dirs.insert(id) {
                 return Err(format!("cache directory alias at {:?}", name));
             }
-            let child = openat(&dir, name.as_c_str(), DIR_FLAGS, Mode::empty()).map_err(|e| {
-                format!(
-                    "open cache directory {:?} without following links: {e}",
-                    name
-                )
-            })?;
-            if Identity::from_stat(
-                &fstat(&child).map_err(|e| format!("stat cache directory: {e}"))?,
-            ) != id
-            {
-                return Err(format!(
-                    "cache directory {:?} changed during inventory",
-                    name
-                ));
-            }
+            let child = open_checked_child(&dir, &name, id, "inventory")?;
             scan_dir(child, root_device, seen_dirs, seen_objects, total)?;
         }
     }
@@ -410,49 +419,19 @@ fn clear_dir(
     keep_witness: bool,
 ) -> Result<Dir> {
     make_owner_writable(&fd, "cache directory")?;
-    let mut dir = Dir::from_fd(fd).map_err(|e| format!("read cache directory: {e}"))?;
-    let entries = dir
-        .iter()
-        .map(|entry| {
-            entry
-                .map(|entry| entry.file_name().to_owned())
-                .map_err(|e| format!("read cache directory entry: {e}"))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (dir, entries) = directory_entries(fd)?;
     for name in entries {
-        if name.to_bytes() == b"."
-            || name.to_bytes() == b".."
-            || keep_witness && name.to_bytes() == super::witness::NAME.as_bytes()
-        {
+        if keep_witness && name.to_bytes() == super::witness::NAME.as_bytes() {
             continue;
         }
-        let stat = fstatat(&dir, name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
-            .map_err(|e| format!("stat cache entry {:?}: {e}", name))?;
-        let id = Identity::from_stat(&stat);
-        if id.device != root_device {
-            return Err(format!(
-                "cache entry {:?} crosses a filesystem boundary",
-                name
-            ));
-        }
+        let (stat, id) = inspect_entry(&dir, &name, root_device)?;
         let kind = SFlag::from_bits_truncate(stat.st_mode);
         if kind == SFlag::S_IFDIR {
             if !seen_dirs.insert(id) {
                 return Err(format!("cache directory alias at {:?}", name));
             }
             make_child_owner_writable(&dir, OsStr::from_bytes(name.as_bytes()), &stat)?;
-            let child = openat(&dir, name.as_c_str(), DIR_FLAGS, Mode::empty()).map_err(|e| {
-                format!(
-                    "open cache directory {:?} without following links: {e}",
-                    name
-                )
-            })?;
-            if Identity::from_stat(
-                &fstat(&child).map_err(|e| format!("stat cache directory: {e}"))?,
-            ) != id
-            {
-                return Err(format!("cache directory {:?} changed during pruning", name));
-            }
+            let child = open_checked_child(&dir, &name, id, "pruning")?;
             clear_dir(child, root_device, seen_dirs, false)?;
             let current = fstatat(&dir, name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
                 .map_err(|e| format!("recheck cache directory {:?}: {e}", name))?;
@@ -544,7 +523,11 @@ mod tests {
         .unwrap();
         let leaf_id = identity(&leaf_fd).unwrap();
         crate::cache::witness::create(&leaf_fd, GEN).unwrap();
-        drop(leaf_fd);
+        allocated_bytes(leaf_fd, base_id.device).unwrap();
+        assert_eq!(
+            std::fs::metadata(&readonly).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
 
         remove_leaf(&parent, OsStr::new("WS1"), leaf_id, base_id.device, GEN).unwrap();
         assert!(!leaf.exists());

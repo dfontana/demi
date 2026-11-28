@@ -10,14 +10,14 @@ use demi_protocol::agent::Lifecycle;
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
-use demi_protocol::daemon::{Notification, SendMode, SpawnResult, StopMode, TuiPresenceParams};
+use demi_protocol::daemon::{Notification, SpawnResult, StopMode, TuiPresenceParams};
 use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    PickerKind, RemoveChoice, Snapshot, Subscription,
+    PickerKind, RemoveChoice, Snapshot, Submission, Subscription,
 };
 use crate::files::{self, Entry, Source};
 
@@ -41,12 +41,7 @@ pub(crate) enum Work {
         id: AgentId,
         before: Option<TranscriptPosition>,
     },
-    Send {
-        id: AgentId,
-        text: String,
-        mode: SendMode,
-        revision: u64,
-    },
+    Send(Submission),
     Interrupt(AgentId),
     /// Take the agent's queued messages back without interrupting it.
     Dequeue(AgentId),
@@ -236,19 +231,11 @@ impl Worker {
                         let result = host.transcript(&id, before);
                         Completion::Hydrated { id, before, result }
                     }
-                    Work::Send {
-                        id,
-                        text,
-                        mode,
-                        revision,
-                    } => {
-                        let result = host.send(&id, text, mode);
-                        Completion::Sent {
-                            id,
-                            revision,
-                            result,
-                        }
-                    }
+                    Work::Send(submission) => Completion::Sent {
+                        result: host.send(&submission.id, submission.text, submission.mode),
+                        id: submission.id,
+                        revision: submission.revision,
+                    },
                     Work::Interrupt(id) => Completion::Interrupted {
                         result: host.interrupt(&id),
                         id,

@@ -18,6 +18,13 @@ use super::{
 };
 use demi_protocol::control::AgentCommand;
 
+/// Input already accepted by admission may wait in the actor FIFO for pipe capacity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputPolicy {
+    Direct,
+    Staged,
+}
+
 impl Actor {
     /// Cancel dialogs, clear the queue and abort; `reply` gets the cleared
     /// texts once the harness reports them (or none if it exits first).
@@ -88,9 +95,13 @@ impl Actor {
         match ready {
             Ok((id, line)) => {
                 self.receipts.delivery.insert(id.clone(), reply);
-                if let Err(error) =
-                    self.queue_lines(vec![line], Some(WriteTag::Delivery(id.clone())), Some(&id))
-                {
+                if let Err(error) = self.queue_lines(
+                    vec![line],
+                    Some(WriteTag::Delivery(id.clone())),
+                    Some(&id),
+                    InputPolicy::Direct,
+                    None,
+                ) {
                     self.write_receipt(WriteTag::Delivery(id), Err(error));
                 }
             }
@@ -118,13 +129,18 @@ impl Actor {
         } else {
             None
         };
-        let stage_control = matches!(&cmd, HarnessCommand::Interrupt | HarnessCommand::Dequeue)
-            && (!self.staged_input.is_empty() || self.staged_waiting.is_some());
-        let previous = self.stage_input;
-        self.stage_input |= stage_control;
-        let result = self.queue_lines(encoded.lines, tag, prompt);
-        self.stage_input = previous;
-        result
+        let policy = if matches!(&cmd, HarnessCommand::Interrupt | HarnessCommand::Dequeue)
+            && self.has_staged_input()
+        {
+            InputPolicy::Staged
+        } else {
+            InputPolicy::Direct
+        };
+        self.queue_lines(encoded.lines, tag, prompt, policy, None)
+    }
+
+    fn has_staged_input(&self) -> bool {
+        !self.staged_input.is_empty() || self.staged_waiting.is_some()
     }
 
     pub(super) fn queue_lines(
@@ -132,15 +148,17 @@ impl Actor {
         lines: Vec<String>,
         mut tag: Option<WriteTag>,
         prompt: Option<&str>,
+        policy: InputPolicy,
+        barrier_after: Option<String>,
     ) -> Result<()> {
         self.d.require_open()?;
         let conn = self.conn.as_ref().ok_or(AGENT_NOT_RUNNING)?;
-        let has_staged = !self.staged_input.is_empty() || self.staged_waiting.is_some();
+        let has_staged = self.has_staged_input();
         let front = has_staged
             && self.staged_waiting.is_some()
             && prompt.is_some()
             && matches!(tag.as_ref(), Some(WriteTag::Control(_)));
-        let stage = self.stage_input || (has_staged && prompt.is_some());
+        let stage = policy != InputPolicy::Direct || (has_staged && prompt.is_some());
         if !stage {
             if has_staged {
                 return Err(InputError::Full.message().into());
@@ -150,17 +168,6 @@ impl Actor {
             for line in &lines {
                 conn.validate_input(std::slice::from_ref(line))
                     .map_err(|error| error.message())?;
-            }
-            let barrier_after = if self.stage_barrier_next {
-                match tag.as_ref() {
-                    Some(WriteTag::Control(id)) => Some(id.clone()),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if barrier_after.is_some() {
-                self.stage_barrier_next = false;
             }
             let request = match tag.as_ref() {
                 Some(WriteTag::Answer(native)) => self
@@ -384,9 +391,7 @@ impl Actor {
     /// gets the resume message ahead of the text, as `resume` would send.
     pub(super) async fn send(
         &mut self,
-        mut text: String,
-        mode: SendMode,
-        origin: Origin,
+        mut prompt: Prompt,
         reply: oneshot::Sender<Result<Disposition>>,
     ) {
         let mut held = Vec::new();
@@ -396,19 +401,14 @@ impl Actor {
             }
             let mut disposition = Disposition::Sent;
             if self.conn.is_none() {
-                self.validate_prompt(&text)?;
+                self.validate_prompt(&prompt.text)?;
                 let rec = self.record()?;
                 match rec.lifecycle {
                     Lifecycle::Attached => return Err("the agent is attached".into()),
                     Lifecycle::Queued => {
                         // Held in the durable intent and delivered after
                         // admission; the sender is told it queued.
-                        let prompt = Prompt {
-                            text: text.clone(),
-                            mode,
-                            origin,
-                        };
-                        if self.d.add_queued_prompt(&self.id, prompt)? {
+                        if self.d.add_queued_prompt(&self.id, prompt.clone())? {
                             return Ok(Disposition::Queued);
                         }
                         return Err(
@@ -428,13 +428,8 @@ impl Actor {
                     .flatten()
                     .filter(|_| resume.is_none());
                 if let Some(resume) = &resume {
-                    text = format!("{resume}\n\n{text}");
+                    prompt.text = format!("{resume}\n\n{}", prompt.text);
                 }
-                let own = Prompt {
-                    text: text.clone(),
-                    mode,
-                    origin,
-                };
                 let repo = self.d.writer_repo(&rec).await?;
                 let intent = match task {
                     Some(task) => LaunchIntent {
@@ -443,10 +438,10 @@ impl Actor {
                             mode: SendMode::Auto,
                             origin: Origin::Demi,
                         }),
-                        followups: vec![own],
+                        followups: vec![prompt.clone()],
                     },
                     None => LaunchIntent {
-                        prompt: Some(own),
+                        prompt: Some(prompt.clone()),
                         followups: Vec::new(),
                     },
                 };
@@ -483,111 +478,50 @@ impl Actor {
                 let _ = reply.send(Ok(Disposition::Queued));
             }
             Ok(disposition) => {
-                let follows_staged = disposition == Disposition::Relaunched || !held.is_empty();
-                for Prompt { text, mode, origin } in held {
-                    self.send_running_staged(text, mode, origin, Disposition::Sent)
-                        .await;
-                }
-                if follows_staged {
-                    self.send_running_staged_with_reply(
-                        text,
-                        mode,
-                        origin,
-                        disposition,
-                        Some(reply),
-                    )
-                    .await;
+                let policy = if disposition == Disposition::Relaunched || !held.is_empty() {
+                    InputPolicy::Staged
                 } else {
-                    self.send_running(text, mode, origin, disposition, Some(reply))
-                        .await;
+                    InputPolicy::Direct
+                };
+                for p in held {
+                    self.send_running(p, Disposition::Sent, None, InputPolicy::Staged);
                 }
+                self.send_running(prompt, disposition, Some(reply), policy);
             }
         }
     }
 
-    pub(super) async fn send_running(
+    pub(super) fn send_running(
         &mut self,
-        text: String,
-        mode: SendMode,
-        origin: Origin,
+        prompt: Prompt,
         disposition: Disposition,
         reply: Option<oneshot::Sender<Result<Disposition>>>,
+        policy: InputPolicy,
     ) {
-        self.send_running_ordered(text, mode, origin, disposition, reply, false)
-            .await;
-    }
-
-    pub(super) async fn send_running_staged(
-        &mut self,
-        text: String,
-        mode: SendMode,
-        origin: Origin,
-        disposition: Disposition,
-    ) {
-        self.send_running_staged_with_reply(text, mode, origin, disposition, None)
-            .await;
-    }
-
-    async fn send_running_staged_with_reply(
-        &mut self,
-        text: String,
-        mode: SendMode,
-        origin: Origin,
-        disposition: Disposition,
-        reply: Option<oneshot::Sender<Result<Disposition>>>,
-    ) {
-        let preflight = text.trim_start().starts_with('/') && self.commands.is_none();
-        let previous = self.stage_input;
-        self.stage_input = true;
-        if preflight {
-            self.stage_barrier_next = true;
-        }
-        self.send_running_ordered(text, mode, origin, disposition, reply, true)
-            .await;
-        self.stage_input = previous;
-        // A permanent encoding/closed-input refusal never reaches queue_lines
-        // to consume this barrier marker.
-        if preflight {
-            self.stage_barrier_next = false;
-        }
-    }
-
-    async fn send_running_ordered(
-        &mut self,
-        text: String,
-        mode: SendMode,
-        origin: Origin,
-        disposition: Disposition,
-        reply: Option<oneshot::Sender<Result<Disposition>>>,
-        staged: bool,
-    ) {
-        if !staged && (!self.staged_input.is_empty() || self.staged_waiting.is_some()) {
+        if policy == InputPolicy::Direct && self.has_staged_input() {
             answer(reply, Err(InputError::Full.message().into()));
             return;
         }
-        if text.trim_start().starts_with('/') && self.commands.is_none() {
+        if prompt.text.trim_start().starts_with('/') && self.commands.is_none() {
             let pending = PendingControl::SendPreflight {
-                text,
-                mode,
-                origin,
+                prompt,
                 disposition,
                 reply,
             };
-            let result = self
-                .write_control(HarnessCommand::GetCommands, pending)
-                .await;
-            if let Err(error) = result {
+            if let Err(error) = self.write_control_in(HarnessCommand::GetCommands, pending, policy)
+            {
                 eprintln!("demid: {}: send preflight: {error}", self.id);
             }
         } else {
-            if let Err(error) = self.validate_prompt(&text) {
+            if let Err(error) = self.validate_prompt(&prompt.text) {
                 answer(reply, Err(error));
                 return;
             }
             let pending = PendingControl::Prompt { reply, disposition };
-            let command = HarnessCommand::Send { text, mode, origin };
-            let result = self.write_control(command, pending).await;
-            if let Err(error) = result {
+            let Prompt { text, mode, origin } = prompt;
+            if let Err(error) =
+                self.write_control_in(HarnessCommand::Send { text, mode, origin }, pending, policy)
+            {
                 eprintln!("demid: {}: send: {error}", self.id);
             }
         }

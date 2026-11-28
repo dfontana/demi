@@ -910,13 +910,25 @@ async fn call(
         return Err(refused("cache management is owner-only"));
     }
     match method {
-        rpc_method::BOARDS_THREADS => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
-        rpc_method::BOARDS_THREAD => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
-        rpc_method::BOARDS_POST => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
-        rpc_method::BOARDS_REPOS => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
-        rpc_method::BOARDS_REPO_THREADS => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
-        rpc_method::BOARDS_REPO_THREAD => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
-        rpc_method::BOARDS_REPO_POST => board_rpc::call(&d.reg, method, p, caller_id.as_ref()),
+        rpc_method::BOARDS_THREADS => {
+            board_rpc::call(p, |p| d.reg.boards_threads(caller_id.as_ref(), p))
+        }
+        rpc_method::BOARDS_THREAD => {
+            board_rpc::call(p, |p| d.reg.boards_thread(caller_id.as_ref(), p))
+        }
+        rpc_method::BOARDS_POST => board_rpc::call(p, |p| d.reg.boards_post(caller_id.as_ref(), p)),
+        rpc_method::BOARDS_REPOS => {
+            board_rpc::call(p, |_: Empty| d.reg.board_repos(caller_id.as_ref()))
+        }
+        rpc_method::BOARDS_REPO_THREADS => {
+            board_rpc::call(p, |p| d.reg.repo_threads(caller_id.as_ref(), p))
+        }
+        rpc_method::BOARDS_REPO_THREAD => {
+            board_rpc::call(p, |p| d.reg.repo_thread(caller_id.as_ref(), p))
+        }
+        rpc_method::BOARDS_REPO_POST => {
+            board_rpc::call(p, |p| d.reg.repo_post(caller_id.as_ref(), p))
+        }
         rpc_method::DAEMON_STATUS => {
             let agents = visible_agents(d, caller_id.as_ref())?;
             let running = agents

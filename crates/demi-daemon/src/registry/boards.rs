@@ -150,21 +150,6 @@ struct DuplicatePost {
     title: String,
 }
 
-#[derive(Debug)]
-enum NormalizedDraft {
-    Root {
-        topic: BoardTopic,
-        title: String,
-        body: String,
-        mention_ids: Vec<AgentId>,
-    },
-    Reply {
-        thread_id: ThreadId,
-        body: String,
-        mention_ids: Vec<AgentId>,
-    },
-}
-
 impl Registry {
     pub(crate) fn boards_threads(
         &self,
@@ -353,7 +338,7 @@ impl Registry {
             caller,
             Scope::Parent(&params.parent_id),
             &params.client_key,
-            &params.draft,
+            params.draft,
         )?;
         Ok(BoardPostReceipt {
             parent_id: params.parent_id,
@@ -367,7 +352,7 @@ impl Registry {
         caller: Option<&AgentId>,
         p: RepoPostParams,
     ) -> BoardResult<RepoPostReceipt> {
-        self.post(caller, Scope::Repo(&p.repo_id), &p.client_key, &p.draft)
+        self.post(caller, Scope::Repo(&p.repo_id), &p.client_key, p.draft)
     }
 
     fn post(
@@ -375,7 +360,7 @@ impl Registry {
         caller: Option<&AgentId>,
         scope: Scope<'_>,
         client_key: &str,
-        draft: &BoardDraft,
+        mut draft: BoardDraft,
     ) -> BoardResult<RepoPostReceipt> {
         with_transaction(self, |tx| {
             let author = scope
@@ -383,17 +368,18 @@ impl Registry {
                 .ok_or(BoardError::Internal)?;
             let key = scope.key();
             validate_client_key(client_key)?;
-            let draft = normalize_draft(draft)?;
+            normalize_draft(&mut draft)?;
             if let Some(receipt) = duplicate_receipt(tx, key, &author, client_key, &draft)? {
                 return Ok(receipt);
             }
 
-            if let NormalizedDraft::Reply { thread_id, .. } = &draft {
+            if let BoardDraft::Reply { thread_id, .. } = &draft {
                 thread_on(tx, key, thread_id)?.ok_or_else(unavailable)?;
             }
             let mention_ids = match &draft {
-                NormalizedDraft::Root { mention_ids, .. }
-                | NormalizedDraft::Reply { mention_ids, .. } => mention_ids,
+                BoardDraft::Root { mention_ids, .. } | BoardDraft::Reply { mention_ids, .. } => {
+                    mention_ids
+                }
             };
             let mentions = mention_ids
                 .iter()
@@ -406,7 +392,7 @@ impl Registry {
             let post_id = PostId(crate::util::ulid());
 
             let (thread_id, body, is_reply) = match draft {
-                NormalizedDraft::Root {
+                BoardDraft::Root {
                     topic, title, body, ..
                 } => {
                     let thread_id = ThreadId(crate::util::ulid());
@@ -425,7 +411,7 @@ impl Registry {
                     ))?;
                     (thread_id, body, false)
                 }
-                NormalizedDraft::Reply {
+                BoardDraft::Reply {
                     thread_id, body, ..
                 } => (thread_id, body, true),
             };
@@ -524,7 +510,7 @@ fn duplicate_receipt(
     key: &str,
     author: &BoardAgent,
     client_key: &str,
-    draft: &NormalizedDraft,
+    draft: &BoardDraft,
 ) -> BoardResult<Option<RepoPostReceipt>> {
     let existing: Option<DuplicatePost> = db(tx
         .query_row(
@@ -555,7 +541,7 @@ fn duplicate_receipt(
         serde_json::from_str(&existing.mentions).map_err(|_| BoardError::Internal)?;
     let snapshot_ids: Vec<AgentId> = snapshots.into_iter().map(|agent| agent.id).collect();
     let matches = match draft {
-        NormalizedDraft::Root {
+        BoardDraft::Root {
             topic,
             title,
             body,
@@ -567,7 +553,7 @@ fn duplicate_receipt(
                 && existing.body == *body
                 && snapshot_ids == *mention_ids
         }
-        NormalizedDraft::Reply {
+        BoardDraft::Reply {
             thread_id,
             body,
             mention_ids,
@@ -587,29 +573,24 @@ fn duplicate_receipt(
     }))
 }
 
-fn normalize_draft(draft: &BoardDraft) -> BoardResult<NormalizedDraft> {
-    match draft {
+fn normalize_draft(draft: &mut BoardDraft) -> BoardResult<()> {
+    let (body, mentions) = match draft {
         BoardDraft::Root {
-            topic,
             title,
             body,
             mention_ids,
-        } => Ok(NormalizedDraft::Root {
-            topic: *topic,
-            title: normalize_title(title)?,
-            body: normalize_body(body)?,
-            mention_ids: normalize_mentions(mention_ids)?,
-        }),
+            ..
+        } => {
+            *title = normalize_title(title)?;
+            (body, mention_ids)
+        }
         BoardDraft::Reply {
-            thread_id,
-            body,
-            mention_ids,
-        } => Ok(NormalizedDraft::Reply {
-            thread_id: thread_id.clone(),
-            body: normalize_body(body)?,
-            mention_ids: normalize_mentions(mention_ids)?,
-        }),
-    }
+            body, mention_ids, ..
+        } => (body, mention_ids),
+    };
+    *body = normalize_body(body)?;
+    *mentions = normalize_mentions(mentions)?;
+    Ok(())
 }
 
 fn normalize_title(title: &str) -> BoardResult<String> {
