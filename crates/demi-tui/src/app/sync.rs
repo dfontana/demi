@@ -75,6 +75,14 @@ impl App {
 
     fn agents_changed(&mut self) {
         let existing: HashSet<AgentId> = self.agents.iter().map(|agent| agent.id.clone()).collect();
+        if self
+            .inbox
+            .awaiting_custom_step
+            .as_ref()
+            .is_some_and(|(agent, _)| !existing.contains(agent))
+        {
+            self.inbox.awaiting_custom_step = None;
+        }
         self.root_selection
             .retain(|root, selected| existing.contains(root) && existing.contains(selected));
         self.transcript_context
@@ -291,6 +299,21 @@ impl App {
 
     pub(super) fn event(&mut self, e: EventEnvelope) {
         match &e.event {
+            AgentEvent::Status { status, .. }
+                if !status.is_starting_or_mid_turn()
+                    && self
+                        .inbox
+                        .awaiting_custom_step
+                        .as_ref()
+                        .is_some_and(|(agent, _)| *agent == e.agent_id) =>
+            {
+                self.inbox.awaiting_custom_step = None;
+                if self.focus == Focus::Inbox && self.inbox.requests.is_empty() {
+                    self.focus = self.prior_focus;
+                    self.inbox.detail_open = false;
+                }
+                self.dirty = true;
+            }
             AgentEvent::InteractionOpen(req)
                 if !self.inbox.requests.iter().any(|r| r.id == req.id) =>
             {
@@ -714,9 +737,18 @@ impl App {
                     self.inbox.editor.set_text("");
                     self.inbox.revision += 1;
                 }
-                // Answering the last open request returns to where the owner
-                // came from rather than leaving them on an empty inbox.
+                let expects_successor = self
+                    .inbox
+                    .awaiting_custom_step
+                    .as_ref()
+                    .is_some_and(|(_, from)| *from == id);
+                if result.is_err() && expects_successor {
+                    self.inbox.awaiting_custom_step = None;
+                }
+                // Only a final answer closes the inbox. The next step of a
+                // custom answer may open after this response is acknowledged.
                 if result.is_ok()
+                    && !expects_successor
                     && self.focus == Focus::Inbox
                     && self.inbox.requests.iter().all(|r| r.id == id)
                 {

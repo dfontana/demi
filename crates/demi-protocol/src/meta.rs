@@ -3,7 +3,7 @@
 //! ACP reserves `_meta` for implementation extensions; other keys in the same
 //! map are preserved untouched.
 
-use crate::acp::Meta;
+use crate::{acp::Meta, ids::RequestId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,12 @@ pub struct DemiMeta {
     /// The harness auto-resolves this request after the timeout (Pi dialogs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// The offered choice that opens a separate free-text request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_answer_option: Option<String>,
+    /// The request replaced by this step of a custom-answer flow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues_request: Option<RequestId>,
 }
 
 impl DemiMeta {

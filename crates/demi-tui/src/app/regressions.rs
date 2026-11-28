@@ -918,6 +918,76 @@ fn inbox_refresh_preserves_identity_across_reordering_and_resets_on_removal() {
 }
 
 #[test]
+fn inbox_custom_successor_never_overrides_a_manual_request_switch() {
+    use demi_protocol::interaction::RequestBody;
+    use demi_protocol::meta::DemiMeta;
+
+    fn with_meta(mut request: InteractionRequest, meta: DemiMeta) -> InteractionRequest {
+        let RequestBody::Elicitation(form) = &mut request.body else {
+            unreachable!();
+        };
+        meta.write(&mut form.meta);
+        request
+    }
+
+    for switch in [false, true] {
+        let mut app = app();
+        let choices = with_meta(
+            request(
+                "A",
+                "agent-a",
+                json!({"type":"string","enum":["Listed", "Custom"]}),
+            ),
+            DemiMeta {
+                custom_answer_option: Some("Custom".into()),
+                ..DemiMeta::default()
+            },
+        );
+        let input = with_meta(
+            request("custom", "agent-a", json!({"type":"string"})),
+            DemiMeta {
+                continues_request: Some(choices.id.clone()),
+                ..DemiMeta::default()
+            },
+        );
+        let unrelated = text_request("B", "agent-b");
+        app.apply_snapshot(Ok(snapshot(vec![choices.clone(), unrelated.clone()])));
+        app.open_inbox();
+        app.key(key('j'));
+        app.key(code(CrosstermKeyCode::Enter));
+        let Some(Work::Respond { id, revision, .. }) = app.pending.take() else {
+            panic!("no response to the offered choice");
+        };
+        assert_eq!(id, choices.id);
+        if switch {
+            app.key(KeyEvent::new(CrosstermKeyCode::Right, KeyModifiers::ALT));
+            type_text(&mut app, " unrelated draft");
+        }
+        // The successor can precede completion; it must be matched by ID,
+        // not by list position or the fact that another form is also text.
+        app.apply_snapshot(Ok(snapshot(vec![unrelated, input])));
+        if !switch {
+            assert!(app.inbox_editor_active() && app.inbox.editor.is_inserting());
+            type_text(&mut app, "custom draft");
+        }
+        app.complete(Completion::Responded {
+            id,
+            revision,
+            result: Ok(()),
+        });
+        assert_eq!(app.focus, Focus::Inbox);
+        let (expected, draft) = if switch {
+            ("B", "default-B unrelated draft")
+        } else {
+            ("custom", "custom draft")
+        };
+        assert_eq!(app.inbox.request, Some(expected.into()));
+        assert_eq!(app.inbox.editor.text(), draft);
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
 fn inbox_list_rows_render_request_messages() {
     let mut app = app();
     app.inbox.requests = vec![request(

@@ -1430,6 +1430,82 @@ fn tui_sends_from_editor_and_restores_the_terminal() {
 }
 
 #[test]
+fn inbox_custom_answer_stays_focused_and_escape_returns_to_choices() {
+    custom_answer_journey(110);
+    custom_answer_journey(65);
+}
+
+fn custom_answer_journey(columns: u16) {
+    let world = World::new();
+    let first_input = world.pi_gate("select acknowledged before custom input opens");
+    let options = json!([
+        "1. red — Choose red.",
+        "2. blue — Choose blue.",
+        "3. Type something."
+    ]);
+    let select = |id| {
+        json!({"type":"extension_ui_request","id":id,"method":"select",
+        "title":"[Color] Which color?\n\n--- 1. red preview ---\nA preview", "options":options})
+    };
+    let input = |id| {
+        json!({"type":"extension_ui_request","id":id,"method":"input",
+        "title":"[Color] Which color?\n\n1. red — Choose red.\n2. blue — Choose blue.\n\nType your answer:", "placeholder":""})
+    };
+    world.scripted(json!({"reusable":common::pi_telemetry(),"steps":[
+        {"expect":{"type":"prompt","message":"ask for a color","streamingBehavior":"steer"},"emit":[
+            {"reply":{"success":true,"data":{"disposition":"started"}}},
+            {"record":{"type":"agent_start"}},
+            {"record":{"type":"tool_execution_start","toolName":"ask_user_question","toolCallId":"ask"}},
+            {"record":select("first-select")}
+        ]},
+        {"expect":{"type":"extension_ui_response","id":"first-select","value":options[2]},
+            "emit":[{"wait":first_input.path()}, {"record":input("first-input")}]}, 
+        {"expect":{"type":"extension_ui_response","id":"first-input","cancelled":true},
+            "emit":[{"record":select("second-select")}]},
+        {"expect":{"type":"extension_ui_response","id":"second-select","value":options[2]},
+            "emit":[{"record":input("second-input")}]},
+        {"expect":{"type":"extension_ui_response","id":"second-input","value":"forest green"},"emit":[
+            {"record":{"type":"tool_execution_end","toolName":"ask_user_question","toolCallId":"ask","result":{}}},
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":false}}
+        ]}
+    ]}));
+    world.ok(&["dispatch", "ask for a color"]);
+    world.until("w1", "question is open", |r| r["openRequests"] == 1);
+    let mut tui = TuiPty::spawn(&world, 30, columns, &[]);
+    wait_shown(&mut tui, "inbox 1");
+    tui.send(b"r");
+    if columns == 65 {
+        wait_shown(&mut tui, "Enter open");
+        tui.send(b"\r");
+    }
+    wait_shown(&mut tui, "A preview");
+    tui.send(b"jj\r");
+    let release = first_input.wait_for_peer();
+    tui.wait_for("inbox stays visible after acknowledgment", WAIT, |t| {
+        t.shown("Waiting for the next question step") && !t.shown("Action pending")
+    });
+    release.release();
+    wait_shown(&mut tui, "Type your answer:");
+    tui.send(b"discard this draft");
+    wait_shown(&mut tui, "discard this draft");
+    tui.send(pty::ESC);
+    wait_shown(&mut tui, "A preview");
+    assert!(!tui.shown("discard this draft"));
+    tui.send(b"\r"); // The custom option is still selected.
+    wait_shown(&mut tui, "Type your answer:");
+    assert!(!tui.shown("discard this draft"));
+    tui.send(b"forest green\r");
+    tui.wait_for("final answer leaves the inbox", WAIT, |t| {
+        t.shown("inbox 0") && !t.shown("Type your answer:")
+    });
+    world.idle("w1");
+    tui.quit();
+    assert_terminal_restored(&world, &tui);
+    world.check_script_exit("w1");
+}
+
+#[test]
 fn tui_starts_the_global_director_and_fresh_sessions_preserve_children_and_history() {
     global_director_journey("director");
     global_director_journey("Demi");

@@ -487,6 +487,8 @@ struct InboxState {
     /// The wheel moved the inbox list without changing its selection.
     free_scroll: bool,
     detail_open: bool,
+    /// The custom-answer step just sent; only its explicit successor can take focus.
+    awaiting_custom_step: Option<(AgentId, RequestId)>,
     prompt_scroll: u16,
     choice_index: usize,
     choice_scroll: usize,

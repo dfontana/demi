@@ -102,6 +102,65 @@ struct Dialog {
     options: Vec<String>,
     /// Pi resolves the dialog itself at this time, with no event.
     deadline: Option<Timestamp>,
+    custom_question: Option<CustomQuestion>,
+}
+
+/// The ask-user-question RPC fallback uses a numbered select and a separate
+/// input. Preview text is appended only to the select prompt.
+#[derive(Debug, Clone)]
+struct CustomQuestion {
+    title: String,
+    options: Vec<String>,
+}
+
+impl CustomQuestion {
+    fn from_select(title: &str, options: &[String]) -> Option<Self> {
+        let (last, regular) = options.split_last()?;
+        let numbered = |i| format!("{}. ", i + 1);
+        let sentinel = last.strip_prefix(&numbered(regular.len()))?;
+        // Ordinary rows have descriptions; the toolkit's localized custom
+        // row is the only one that does not. Don't depend on English copy.
+        (!sentinel.is_empty()
+            && !sentinel.contains(" — ")
+            && (2..=4).contains(&regular.len())
+            && regular.iter().enumerate().all(|(i, row)| {
+                row.strip_prefix(&numbered(i))
+                    .is_some_and(|s| s.contains(" — "))
+            }))
+        .then(|| Self {
+            title: title.into(),
+            options: options.to_vec(),
+        })
+    }
+
+    fn matches(
+        &self,
+        method: Method,
+        title: &str,
+        options: &[String],
+        placeholder: &Value,
+    ) -> bool {
+        match method {
+            Method::Select => title == self.title && options == self.options,
+            Method::Input => {
+                let prompt = self
+                    .title
+                    .split_once("\n\n--- ")
+                    .filter(|(_, block)| {
+                        block
+                            .lines()
+                            .next()
+                            .is_some_and(|line| line.ends_with(" preview ---"))
+                    })
+                    .map_or(self.title.as_str(), |(p, _)| p);
+                placeholder.as_str().unwrap_or_default().is_empty()
+                    && title
+                        .strip_prefix(prompt)
+                        .is_some_and(|rest| rest.starts_with("\n\n"))
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +190,8 @@ pub struct PiCodec {
     messages: u64,
     tools: HashMap<String, Tool>,
     dialogs: BTreeMap<String, Dialog>,
+    /// A custom-answer step expected after a recorded Pi dialog response.
+    question_continuation: Option<(RequestId, Method, CustomQuestion)>,
     status: Option<(RunStatus, Option<String>)>,
     running: bool,
     /// Pi's `started` receipt arrived and its `agent_start` has not: the run
@@ -235,6 +296,7 @@ impl PiCodec {
             messages: 0,
             tools: HashMap::new(),
             dialogs: BTreeMap::new(),
+            question_continuation: None,
             status: None,
             running: false,
             starting: false,
@@ -376,6 +438,7 @@ impl PiCodec {
     /// Marks unfinished tool calls failed (interrupt, crash): DESIGN §6
     /// "always close tool items".
     fn close_tools(&mut self, out: &mut Vec<Decoded>) {
+        self.question_continuation = None;
         let mut ids: Vec<String> = self.tools.drain().map(|(id, _)| id).collect();
         ids.sort();
         for id in ids {
@@ -467,8 +530,29 @@ impl PiCodec {
         }
         if r["type"] == wire::EXTENSION_UI_RESPONSE
             && let Some(native) = r["id"].as_str()
-            && self.dialogs.remove(native).is_some()
+            && let Some(dialog) = self.dialogs.remove(native)
         {
+            if let Some(question) = dialog.custom_question {
+                let next = match dialog.method {
+                    Method::Select
+                        if question
+                            .options
+                            .last()
+                            .is_some_and(|option| r["value"] == *option) =>
+                    {
+                        Some(Method::Input)
+                    }
+                    Method::Input
+                        if r["cancelled"] == true
+                            || r["value"].as_str().is_some_and(|s| s.trim().is_empty()) =>
+                    {
+                        Some(Method::Select)
+                    }
+                    _ => None,
+                };
+                self.question_continuation =
+                    next.map(|method| (self.request_id(native), method, question));
+            }
             let outcome = if r["cancelled"] == true {
                 CloseOutcome::Cancelled
             } else {
@@ -1013,6 +1097,12 @@ impl PiCodec {
         let failed = r["isError"].as_bool().unwrap_or(false);
         let result = &r["result"];
         let tool = self.tools.remove(&id);
+        if tool
+            .as_ref()
+            .is_some_and(|tool| tool.name == "ask_user_question")
+        {
+            self.question_continuation = None;
+        }
         let diffs = tool
             .as_ref()
             .map(|t| edit_diffs(&t.name, &t.args, &self.cwd))
@@ -1182,9 +1272,33 @@ impl PiCodec {
                 )
             }
         };
+        let continuation = self
+            .question_continuation
+            .take()
+            .filter(|(_, expected, question)| {
+                *expected == method && question.matches(method, title, &options, &r["placeholder"])
+            });
+        let (continues_request, custom_question) = match continuation {
+            Some((id, _, question)) => (Some(id), Some(question)),
+            None => (
+                None,
+                (method == Method::Select
+                    && self
+                        .tools
+                        .values()
+                        .any(|tool| tool.name == "ask_user_question"))
+                .then(|| CustomQuestion::from_select(title, &options))
+                .flatten(),
+            ),
+        };
         let meta = DemiMeta {
             multiline: (method == Method::Editor).then_some(true),
             timeout_ms: r["timeout"].as_u64(),
+            custom_answer_option: custom_question
+                .as_ref()
+                .filter(|_| method == Method::Select)
+                .and_then(|question| question.options.last().cloned()),
+            continues_request,
             ..Default::default()
         };
         let scope = ElicitationSessionScope::new(self.session_id.clone());
@@ -1198,6 +1312,7 @@ impl PiCodec {
                 method,
                 options,
                 deadline,
+                custom_question,
             },
         );
         Self::event(

@@ -7,6 +7,7 @@ use crate::worker::{Work, Worker};
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyModifiers};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
+use demi_protocol::meta::DemiMeta;
 use demi_render::theme;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
@@ -35,15 +36,29 @@ impl App {
         self.prior_focus = self.focus;
         self.focus = Focus::Inbox;
         self.inbox.detail_open = false;
+        self.inbox.awaiting_custom_step = None;
         self.clamp_inbox();
     }
 
     pub(super) fn clamp_inbox(&mut self) {
-        self.inbox.index = self
+        let successor = self
             .inbox
-            .request
+            .awaiting_custom_step
             .as_ref()
-            .and_then(|id| self.inbox.requests.iter().position(|r| &r.id == id))
+            .and_then(|(agent, from)| {
+                (self.focus == Focus::Inbox).then_some(())?;
+                self.inbox.requests.iter().position(|request| {
+                    &request.agent_id == agent
+                        && request_meta(request).continues_request.as_ref() == Some(from)
+                })
+            });
+        self.inbox.index = successor
+            .or_else(|| {
+                self.inbox
+                    .request
+                    .as_ref()
+                    .and_then(|id| self.inbox.requests.iter().position(|r| &r.id == id))
+            })
             .unwrap_or(0);
         self.refresh_form();
         let identity = self
@@ -55,13 +70,22 @@ impl App {
             self.reset_inbox_editor();
         }
         self.inbox.choice_index = self.selected_form().map_or(0, |form| {
-            self.inbox
-                .choice_index
-                .min(form.choices.len().saturating_sub(1))
+            if successor.is_some() {
+                form.custom_choice.unwrap_or(0)
+            } else {
+                self.inbox
+                    .choice_index
+                    .min(form.choices.len().saturating_sub(1))
+            }
         });
+        if successor.is_some() {
+            self.inbox.awaiting_custom_step = None;
+            self.inbox.detail_open = true;
+        }
     }
 
     pub(super) fn change_request(&mut self, step: isize) {
+        self.inbox.awaiting_custom_step = None;
         if self.inbox.requests.is_empty() {
             return;
         }
@@ -99,6 +123,9 @@ impl App {
         if matches!(key.code, CrosstermKeyCode::Tab | CrosstermKeyCode::BackTab)
             && self.shared_key(key)
         {
+            if key.code == CrosstermKeyCode::Tab {
+                self.inbox.awaiting_custom_step = None;
+            }
             return;
         }
         if self.hit_rects.narrow && !self.inbox.detail_open {
@@ -123,8 +150,9 @@ impl App {
         true
     }
 
-    /// Esc closes a narrow request's detail, otherwise leaves the inbox.
+    /// Esc outside a custom input closes narrow detail or leaves the inbox.
     fn inbox_escape(&mut self) {
+        self.inbox.awaiting_custom_step = None;
         if self.hit_rects.narrow && self.inbox.detail_open {
             self.inbox.detail_open = false;
         } else {
@@ -147,6 +175,19 @@ impl App {
     }
 
     fn inbox_detail_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
+        if self.inbox.awaiting_custom_step.is_some() {
+            // Do not route text typed during the RPC gap to another request.
+            self.inbox_common_key(key);
+            return;
+        }
+        if key.code == CrosstermKeyCode::Esc
+            && self
+                .selected_form()
+                .is_some_and(|form| form.is_custom_input)
+        {
+            self.answer_inbox(true);
+            return;
+        }
         let text_form = self.inbox_editor_active();
         if self.hit_rects.narrow
             && self.inbox.detail_open
@@ -236,6 +277,9 @@ impl App {
     }
 
     pub(super) fn answer_inbox(&mut self, cancel: bool) {
+        if self.inbox.awaiting_custom_step.is_some() {
+            return;
+        }
         let Some(request) = self.inbox.requests.get(self.inbox.index) else {
             return;
         };
@@ -257,11 +301,20 @@ impl App {
         match response_for(request, answer, cancel) {
             Ok(response) => {
                 let request_id = request.id.clone();
-                self.queue(Work::Respond {
-                    id: request_id,
+                let agent_id = request.agent_id.clone();
+                let expects_successor = if form.is_custom_input {
+                    cancel || self.inbox.editor.text().trim().is_empty()
+                } else {
+                    !cancel && form.custom_choice == Some(self.inbox.choice_index)
+                };
+                if self.queue(Work::Respond {
+                    id: request_id.clone(),
                     response,
                     revision: self.inbox.revision,
-                });
+                }) && expects_successor
+                {
+                    self.inbox.awaiting_custom_step = Some((agent_id, request_id));
+                }
             }
             Err(error) => self.set_status(format!("Cannot encode inbox response: {error}")),
         }
@@ -282,7 +335,8 @@ impl App {
     }
 
     pub(super) fn inbox_editor_active(&self) -> bool {
-        self.selected_form().is_some_and(|form| form.is_text)
+        self.inbox.awaiting_custom_step.is_none()
+            && self.selected_form().is_some_and(|form| form.is_text)
     }
 
     pub(super) fn draw_inbox(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -294,7 +348,18 @@ impl App {
             (true, false) => {
                 format!(" Inbox {position}/{total} · j/k select · Enter open · Esc back ")
             }
-            (true, true) => format!(" Request {position}/{total} · Esc list "),
+            (true, true) => {
+                let back = if self.inbox.awaiting_custom_step.is_none()
+                    && self
+                        .selected_form()
+                        .is_some_and(|form| form.is_custom_input)
+                {
+                    "choices"
+                } else {
+                    "list"
+                };
+                format!(" Request {position}/{total} · Esc {back} ")
+            }
             (false, _) => {
                 format!(" Inbox {position}/{total} · alt+←/→ request · ctrl+x cancel · esc back ")
             }
@@ -379,6 +444,13 @@ impl App {
         if narrow && !self.inbox.detail_open {
             return;
         }
+        if self.inbox.awaiting_custom_step.is_some() {
+            frame.render_widget(
+                Paragraph::new("Waiting for the next question step…"),
+                detail,
+            );
+            return;
+        }
         let Some(form) = self.selected_form() else {
             frame.render_widget(Paragraph::new("No open requests"), detail);
             return;
@@ -436,7 +508,9 @@ impl App {
         );
         // How to answer this form; ctrl+x cancels every kind (the status
         // stays in the footer).
-        let hint = if form.is_text {
+        let hint = if form.is_custom_input {
+            "enter submit · esc choices"
+        } else if form.is_text {
             "enter submit · ctrl+x cancel"
         } else {
             "j/k choose · enter answer · ctrl+x cancel"
@@ -511,6 +585,15 @@ pub(super) struct RequestForm {
     pub(super) initial_text: Option<String>,
     pub(super) is_text: bool,
     pub(super) boolean: bool,
+    custom_choice: Option<usize>,
+    is_custom_input: bool,
+}
+
+fn request_meta(request: &InteractionRequest) -> DemiMeta {
+    match &request.body {
+        RequestBody::Elicitation(elicitation) => DemiMeta::read(elicitation.meta.as_ref()),
+        RequestBody::Permission(_) => DemiMeta::default(),
+    }
 }
 
 impl RequestForm {
@@ -536,6 +619,8 @@ impl RequestForm {
                     initial_text: None,
                     is_text: false,
                     boolean: false,
+                    custom_choice: None,
+                    is_custom_input: false,
                 }
             }
             RequestBody::Elicitation(elicitation) => {
@@ -583,6 +668,10 @@ impl RequestForm {
                     is_text = true;
                     initial_text = property["default"].as_str().map(str::to_owned);
                 }
+                let meta = request_meta(request);
+                let custom_choice = meta
+                    .custom_answer_option
+                    .and_then(|option| choices.iter().position(|choice| choice.value == option));
                 RequestForm {
                     message: request_message(request),
                     hint: property["description"].as_str().map(str::to_owned),
@@ -590,6 +679,8 @@ impl RequestForm {
                     initial_text,
                     is_text,
                     boolean,
+                    custom_choice,
+                    is_custom_input: is_text && meta.continues_request.is_some(),
                 }
             }
         }

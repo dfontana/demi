@@ -127,6 +127,7 @@ impl App {
             let index =
                 self.inbox.scroll + y.saturating_sub(self.hit_rects.inbox_list_rect.y) as usize;
             if index < self.inbox.requests.len() {
+                self.inbox.awaiting_custom_step = None;
                 if index != self.inbox.index {
                     self.inbox.index = index;
                     self.refresh_form();
