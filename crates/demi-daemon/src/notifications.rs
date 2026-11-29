@@ -419,8 +419,8 @@ mod tests {
         d.reg.save_lease(&agent, &lease).unwrap();
 
         assert!(d.notifications.no_listening_parent(&d, &worker.id));
-        let (first, _first_rx) = crate::delivery::bridge(d.clone(), agent.clone());
-        let (second, _second_rx) = crate::delivery::bridge(d.clone(), agent.clone());
+        let (first, _first_rx, _) = crate::delivery::bridge(d.clone(), agent.clone());
+        let (second, _second_rx, _) = crate::delivery::bridge(d.clone(), agent.clone());
         assert!(!d.notifications.no_listening_parent(&d, &worker.id));
         assert!(crate::delivery::listening_parent(&d, &agent).unwrap());
 
@@ -434,8 +434,8 @@ mod tests {
         assert!(d.notifications.no_listening_parent(&d, &worker.id));
         assert!(!crate::delivery::listening_parent(&d, &agent).unwrap());
 
-        let (older, _older_rx) = crate::delivery::bridge(d.clone(), agent.clone());
-        let (newer, _newer_rx) = crate::delivery::bridge(d.clone(), agent.clone());
+        let (older, _older_rx, _) = crate::delivery::bridge(d.clone(), agent.clone());
+        let (newer, _newer_rx, _) = crate::delivery::bridge(d.clone(), agent.clone());
         assert!(crate::delivery::listening_parent(&d, &agent).unwrap());
         drop(newer);
         assert!(

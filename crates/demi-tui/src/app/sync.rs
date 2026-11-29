@@ -293,7 +293,9 @@ impl App {
                 }
             }
             // Bridge-only pushes; the TUI never subscribes to them.
-            Notification::Lagged | Notification::BridgeClaim(_) => {}
+            Notification::Lagged
+            | Notification::BridgeClaim(_)
+            | Notification::BridgeModelScope(_) => {}
         }
     }
 
@@ -1031,21 +1033,38 @@ impl App {
             }
             return;
         }
-        if self.focus == Focus::Board {
-            self.popup.picker = None;
-            return;
-        }
-        let Some(revision) = revision.filter(|revision| *revision == self.editor_revision) else {
-            // The draft moved on (e.g. arguments typed): no picker.
-            self.set_status(String::new());
-            return;
+        let (query, picker_revision) = if kind == PickerKind::Model {
+            let Some(load) = self.take_model_picker_load() else {
+                return;
+            };
+            if load.agent != id || Some(load.revision) != revision {
+                return;
+            }
+            let Some(query) = self.model_query_for(&id) else {
+                return;
+            };
+            (query, self.editor_revision)
+        } else {
+            if self.focus == Focus::Board {
+                self.popup.picker = None;
+                return;
+            }
+            let Some(revision) = revision.filter(|revision| *revision == self.editor_revision)
+            else {
+                // Thinking retains its original exact-revision behavior.
+                self.set_status(String::new());
+                return;
+            };
+            (String::new(), revision)
         };
         match result {
             Ok(models) if self.selected.as_ref() == Some(&id) => {
-                let picker = Picker::new(id, kind, models, revision);
-                if picker.options.is_empty() {
+                let picker = Picker::new(id, kind, models, query, picker_revision);
+                if picker.all_options.is_empty() {
                     self.set_status(match kind {
-                        PickerKind::Model => "No models are configured in Pi".into(),
+                        PickerKind::Model => {
+                            "No Pi scoped models; configure enabledModels in Pi".into()
+                        }
                         PickerKind::Thinking => NO_THINKING_LEVELS.into(),
                     });
                 } else {
@@ -1070,6 +1089,7 @@ impl App {
         }
         self.commands_due = self.selected.is_some();
         self.popup.picker = None;
+        self.take_model_picker_load();
 
         let was_unbound = self.editor_agent.is_none();
         if let Some(previous) = self.editor_agent.take() {

@@ -39,7 +39,14 @@ impl App {
         if self.help {
             return;
         }
-        if self.focus == Focus::Input {
+        if self
+            .popup
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.kind == super::PickerKind::Model)
+        {
+            self.paste_model_picker_query(text);
+        } else if self.focus == Focus::Input {
             self.editor.paste(text);
             self.editor_revision += 1;
         } else if self.focus == Focus::Inbox

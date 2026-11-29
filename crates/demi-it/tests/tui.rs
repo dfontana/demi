@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 mod common;
 #[path = "common/pty.rs"]
 mod pty;
-use common::{BIN, WAIT, World};
+use common::{BIN, Client, WAIT, World};
 use common::{pi_pid, process_alive};
 use pty::{ScriptedPeer, TuiPty, kill_pid, terminal_mode, wait_for_world};
 
@@ -1891,25 +1891,11 @@ fn tui_rail_switches_real_peer_threads_and_restores_the_descendant_draft() {
 fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
     let world = World::new();
     let gate = world.pi_gate("compact");
-    let mut model_case = vec![
-        pi_reply(
-            json!({"type":"get_available_models"}),
-            json!({"models":[
-                {"provider":"fake","id":"fake-1","name":"Fake Model One"},
-                {"provider":"fake","id":"fake-2","name":"Fake Model Two"}
-            ]}),
-        ),
-        pi_reply(
-            json!({"type":"get_available_thinking_levels"}),
-            json!({"levels":["off","minimal","low","medium","high"]}),
-        ),
-    ];
-    model_case.extend(state_case("fake/fake-1"));
     let mut configure_case = vec![pi_reply(
-        json!({"type":"set_model","provider":"fake","modelId":"fake-2"}),
-        json!({"provider":"fake","id":"fake-2","name":"Fake Model Two"}),
+        json!({"type":"set_model","provider":"openai","modelId":"gpt-6-sol"}),
+        json!({"provider":"openai","id":"gpt-6-sol","name":"Sol"}),
     )];
-    configure_case.extend(state_case("fake/fake-2"));
+    configure_case.extend(state_case("openai/gpt-6-sol"));
     world.scripted_role(
         "director",
         strict_pi_script(
@@ -1940,7 +1926,6 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
                         ]
                     }),
                 ],
-                model_case,
                 configure_case,
             ],
         ),
@@ -2010,20 +1995,56 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
                 && t.shown("Compacted director")
         },
     );
-    terminal.send(b"/model\r");
-    terminal.wait_for("model picker", Duration::from_secs(8), |t| {
-        t.output()
-            .windows(b"fake/fake-1".len())
-            .any(|w| w == b"fake/fake-1")
-            && t.output()
-                .windows(b"fake/fake-2".len())
-                .any(|w| w == b"fake/fake-2")
-    });
-    terminal.key(b"\x1b[B\r");
+    let id = director["id"].as_str().unwrap();
+    let unavailable = world
+        .client()
+        .request("agents.scopedModels", json!({"id":id}))
+        .unwrap_err();
+    assert!(
+        unavailable["message"]
+            .as_str()
+            .unwrap()
+            .contains("scoped models unavailable")
+    );
+    let mut bridge = Client::connect(&world.runtime().join("demid.sock"));
+    bridge.ok(
+        "hello",
+        json!({"client":"bridge", "protocolVersion":demi_protocol::PROTOCOL_VERSION, "agentId":id}),
+    );
+
+    // Send the full sequence before the bridge replies: the query must work
+    // even when the keystrokes following Space beat model discovery.
+    terminal.send(b"/model s");
+    let query = bridge.line().expect("scoped model query");
+    assert_eq!(query["method"], "bridge.modelScope");
+    let token = &query["params"]["token"];
+    let scope = json!({"models":[
+        {"provider":"fake","id":"fake-1","name":"Fake Model One"},
+        {"provider":"openai","id":"gpt-6-base","name":"Base"},
+        {"provider":"openai","id":"gpt-6-sol","name":"Sol"}
+    ],"currentModel":"fake/fake-1"});
+    let rejected = world.client().request(
+        "bridge.modelScopeReply",
+        json!({"token":token,"scope":scope}),
+    );
+    assert!(
+        rejected.is_err(),
+        "a different connection cannot answer a scope query"
+    );
+    bridge.ok(
+        "bridge.modelScopeReply",
+        json!({"token":token,"scope":scope}),
+    );
+    wait_shown(&mut terminal, "openai/gpt-6-sol");
+    terminal.send(b"zzz");
+    wait_shown(&mut terminal, "No matching models");
+    terminal.send(b"\r\x7f\x7f\x7f");
+    wait_shown(&mut terminal, "openai/gpt-6-sol");
+    terminal.key(b"\r");
     terminal.wait_for(
         "selected model reported in the PTY",
         Duration::from_secs(10),
-        |t| t.shown("Configured director: model fake/fake-2"),
+        |t| t.shown("Configured director: model openai/gpt-6-sol"),
     );
     terminal.expect_signal_exit(Signal::SIGTERM);
     assert_eq!(world.idle("director")["lifecycle"]["state"], "running");

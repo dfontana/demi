@@ -491,6 +491,9 @@ function abortError(signal: AbortSignal): Error {
 function decodeNotification(record: RpcRecord): Notification | undefined {
   if (!Object.values(notification).some((name) => name === record.method)) return;
   if (record.method === notification.LAGGED) return { method: notification.LAGGED };
+  if (record.method === notification.BRIDGE_MODELSCOPE && isRecord(record.params) && typeof record.params.token === "string") {
+    return { method: notification.BRIDGE_MODELSCOPE, params: { token: record.params.token } };
+  }
   if (record.method === notification.BRIDGE_CLAIM && isRecord(record.params)) {
     const { kind, token, text } = record.params;
     if ((kind === "deliveries" || kind === "requests") && typeof token === "string" && typeof text === "string") {

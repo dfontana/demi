@@ -24,6 +24,11 @@ export type Notification =
   | {
     method: "bridge.claim";
     params: BridgeClaim;
+  }
+  /** Read the live Pi scope on this bridge connection, without changing it. */
+  | {
+    method: "bridge.modelScope";
+    params: ModelScopeQuery;
   };
 
 /** A ULID assigned by demid; stable for the agent's whole life. */
@@ -1323,6 +1328,10 @@ export interface BridgeClaim {
 /** The kind of typed reservation sent in a bridge claim. */
 export type BridgeClaimKind = "deliveries" | "requests";
 
+export interface ModelScopeQuery {
+  token: string;
+}
+
 /** The first call on every connection. */
 export interface Hello {
   client: ClientKind;
@@ -1623,6 +1632,18 @@ export interface Delivery {
 /** A result-delivery row id assigned by demid (DESIGN §5 Result delivery). */
 export type DeliveryId = string;
 
+export interface ModelInfo {
+  provider: string;
+  id: string;
+  name?: string | null;
+}
+
+/** The live target session's resolved model scope, not its available catalogue. */
+export interface ScopedModels {
+  models: ModelInfo[];
+  currentModel?: string | null;
+}
+
 export interface StopParams {
   id: AgentId;
   mode: StopMode;
@@ -1805,6 +1826,12 @@ export interface ElicitationAcceptAction {
 /** `bridge.ack`: accept exactly one claim held by this connection. */
 export interface BridgeAckParams {
   token: string;
+}
+
+export interface ModelScopeReply {
+  token: string;
+  /** Missing when the installed Pi API cannot report scoped models. */
+  scope?: ScopedModels | null;
 }
 
 /** `boards.threads`: a creation-ordered thread list for one parent node. */
@@ -1994,6 +2021,7 @@ export const method = {
   REQUESTS_LIST: "requests.list",
   REQUESTS_RESPOND: "requests.respond",
   BRIDGE_ACK: "bridge.ack",
+  BRIDGE_MODEL_SCOPE_REPLY: "bridge.modelScopeReply",
   BOARDS_THREADS: "boards.threads",
   BOARDS_THREAD: "boards.thread",
   BOARDS_POST: "boards.post",
@@ -2019,6 +2047,7 @@ export interface Methods {
   "requests.list": { params: RequestsListParams; result: InteractionRequest[] };
   "requests.respond": { params: RespondParams; result: Empty };
   "bridge.ack": { params: BridgeAckParams; result: Empty };
+  "bridge.modelScopeReply": { params: ModelScopeReply; result: Empty };
   "boards.threads": { params: BoardThreadsParams; result: BoardPage };
   "boards.thread": { params: BoardThreadParams; result: BoardThreadPage };
   "boards.post": { params: BoardPostParams; result: BoardPostReceipt };
@@ -2043,4 +2072,5 @@ export type IsolatedCallParams<M extends Method> = {} extends MethodParams<M>
 export const notification = {
   LAGGED: "lagged",
   BRIDGE_CLAIM: "bridge.claim",
+  BRIDGE_MODELSCOPE: "bridge.modelScope",
 } as const;

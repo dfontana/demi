@@ -1123,6 +1123,62 @@ fn cli_rpc_models_configuration_and_session_controls_use_literal_exchanges() {
 }
 
 #[test]
+fn scoped_model_queries_follow_the_target_and_never_fall_back() {
+    let mut w = World::new();
+    text_case(&w, "first agent", "first ready");
+    text_case(&w, "second agent", "second ready");
+    w.start();
+    let mut c = w.client();
+    let first = c.spawn_named(&w.path("work"), "first agent", "first");
+    let second = c.spawn_named(&w.path("work"), "second agent", "second");
+    c.idle(&first);
+    c.idle(&second);
+
+    let socket = w.runtime().join("demid.sock");
+    let connect = |id: &str| {
+        let mut bridge = Client::connect(&socket);
+        bridge.ok(
+            "hello",
+            json!({"client":"bridge","protocolVersion":PROTOCOL_VERSION,"agentId":id}),
+        );
+        bridge
+    };
+    let mut first_bridge = connect(&first);
+    let mut second_bridge = connect(&second);
+    let answer = |bridge: &mut Client, scope: &Value| {
+        let ask = bridge.line().expect("scope query on the target bridge");
+        assert_eq!(ask["method"], "bridge.modelScope");
+        bridge.ok(
+            "bridge.modelScopeReply",
+            json!({"token":ask["params"]["token"],"scope":scope}),
+        );
+    };
+    std::thread::scope(|s| {
+        let first_query =
+            s.spawn(|| Client::new(&socket).ok("agents.scopedModels", json!({"id":first})));
+        let second_query =
+            s.spawn(|| Client::new(&socket).ok("agents.scopedModels", json!({"id":second})));
+        let first_scope =
+            json!({"models":[{"provider":"fixture","id":"sol"}],"currentModel":"fixture/wire"});
+        let second_scope = json!({"models":[]});
+        answer(&mut first_bridge, &first_scope);
+        answer(&mut second_bridge, &second_scope);
+        assert_eq!(first_query.join().unwrap(), first_scope);
+        assert_eq!(second_query.join().unwrap(), second_scope);
+    });
+    // This bridge ignores the new request (as an older bridge would).
+    let error = c
+        .request("agents.scopedModels", json!({"id":first}))
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("scoped models unavailable")
+    );
+}
+
+#[test]
 fn dynamic_attach_only_command_is_refused_before_a_model_prompt() {
     let mut w = World::new();
     let mut telemetry = common::pi_telemetry();

@@ -151,6 +151,15 @@
         "$ref": "#/$defs/Empty"
       }
     },
+    "bridge.modelScopeReply": {
+      "constant": "BRIDGE_MODEL_SCOPE_REPLY",
+      "params": {
+        "$ref": "#/$defs/ModelScopeReply"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
     "boards.threads": {
       "constant": "BOARDS_THREADS",
       "params": {
@@ -245,6 +254,23 @@
             },
             "params": {
               "$ref": "#/$defs/BridgeClaim"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "description": "Read the live Pi scope on this bridge connection, without changing it.",
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "bridge.modelScope"
+            },
+            "params": {
+              "$ref": "#/$defs/ModelScopeQuery"
             }
           },
           "required": [
@@ -2820,6 +2846,17 @@
         "requests"
       ]
     },
+    "ModelScopeQuery": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "token"
+      ]
+    },
     "Hello": {
       "description": "The first call on every connection.",
       "type": "object",
@@ -3656,6 +3693,48 @@
       "description": "A result-delivery row id assigned by demid (DESIGN §5 Result delivery).",
       "type": "string"
     },
+    "ModelInfo": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "provider",
+        "id"
+      ]
+    },
+    "ScopedModels": {
+      "description": "The live target session's resolved model scope, not its available catalogue.",
+      "type": "object",
+      "properties": {
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ModelInfo"
+          }
+        },
+        "currentModel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "models"
+      ]
+    },
     "StopParams": {
       "type": "object",
       "properties": {
@@ -4073,6 +4152,28 @@
       "properties": {
         "token": {
           "type": "string"
+        }
+      },
+      "required": [
+        "token"
+      ]
+    },
+    "ModelScopeReply": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        },
+        "scope": {
+          "description": "Missing when the installed Pi API cannot report scoped models.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScopedModels"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

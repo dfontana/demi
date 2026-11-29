@@ -2,6 +2,8 @@
 
 Demi loads this extension only in its own Pi processes. There is no separate extension installation or runtime npm install; Pi supplies the extension API and TypeBox. For a breaking daemon/bridge upgrade, [quiesce the old runtime](../docs/OPERATIONS.md#upgrade-an-existing-runtime) first: a surviving Pi process does not replace its extension when demid restarts.
 
+Demi's `/model` picker asks the live, target agent's RPC bridge for its resolved Pi model scope. The additive `bridge.modelScope` query and `bridge.modelScopeReply` are scoped to that connection; they do not change the protocol version or affect other bridge operations. A missing, outdated or unresponsive bridge makes the picker unavailable; it never falls back to the provider catalogue. A Pi process surviving a daemon upgrade still has its old extension until reloaded or relaunched. The `demi model` CLI and `/thinking` picker keep their existing behavior.
+
 ## Generated contracts and checks
 
 The Rust method catalogue is authoritative. Export bridge-facing methods or notifications through the Rust schema generator; do not edit `src/protocol.ts` or the checked-in schema by hand. The schema describes tolerant Rust readers, not a guarantee that writers omit fields marked optional. `cargo test --workspace --locked` checks the generated snapshots and runs the Node tests (Node 22.19+).

@@ -1,10 +1,12 @@
 //! Result arbitration. Reservations are memory-only: loss of a connection or
 //! daemon releases them, never a persisted in-flight state that can strand work.
+//! The same live bridge registration routes read-only session scope queries.
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use demi_protocol::attach::LeaseState;
+use demi_protocol::control::ScopedModels;
 use demi_protocol::delivery::{BridgeClaim, BridgeClaimKind, Delivery, MAX_WAIT_MS, WaitParams};
 use demi_protocol::envelope;
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
@@ -26,7 +28,7 @@ struct State {
     waits: HashMap<u64, Scope>,
     reserved: HashSet<DeliveryId>,
     reserved_requests: HashSet<RequestId>,
-    bridges: HashMap<AgentId, (u64, mpsc::UnboundedSender<BridgeBatch>)>,
+    bridges: HashMap<AgentId, BridgeChannels>,
     /// Refused pushes (e.g. Pi refusing a prompt while compacting) retry
     /// after an exponential delay per parent instead of every pump tick.
     backoff: HashMap<AgentId, (tokio::time::Instant, Duration)>,
@@ -177,6 +179,15 @@ impl Drop for WaitRegistration {
             .remove(&self.id);
     }
 }
+pub(crate) type ScopeQuery = oneshot::Sender<Option<ScopedModels>>;
+pub(crate) const MAX_SCOPE_QUERIES: usize = 8;
+
+struct BridgeChannels {
+    id: u64,
+    pushes: mpsc::UnboundedSender<BridgeBatch>,
+    model_queries: mpsc::Sender<ScopeQuery>,
+}
+
 pub struct BridgeRegistration {
     d: Arc<Daemon>,
     agent: AgentId,
@@ -187,7 +198,7 @@ impl Drop for BridgeRegistration {
         let mut s = self.d.deliveries.state.lock().unwrap();
         if s.bridges
             .get(&self.agent)
-            .is_some_and(|(id, _)| *id == self.id)
+            .is_some_and(|bridge| bridge.id == self.id)
         {
             s.bridges.remove(&self.agent);
         }
@@ -277,12 +288,24 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
 pub fn bridge(
     d: Arc<Daemon>,
     agent: AgentId,
-) -> (BridgeRegistration, mpsc::UnboundedReceiver<BridgeBatch>) {
+) -> (
+    BridgeRegistration,
+    mpsc::UnboundedReceiver<BridgeBatch>,
+    mpsc::Receiver<ScopeQuery>,
+) {
     let (tx, rx) = mpsc::unbounded_channel();
+    let (model_queries, model_rx) = mpsc::channel(MAX_SCOPE_QUERIES);
     let mut s = d.deliveries.state.lock().unwrap();
     s.next += 1;
     let id = s.next;
-    s.bridges.insert(agent.clone(), (id, tx));
+    s.bridges.insert(
+        agent.clone(),
+        BridgeChannels {
+            id,
+            pushes: tx,
+            model_queries,
+        },
+    );
     (
         BridgeRegistration {
             d: d.clone(),
@@ -290,7 +313,46 @@ pub fn bridge(
             id,
         },
         rx,
+        model_rx,
     )
+}
+
+pub(crate) async fn scoped_models(d: &Daemon, agent: &AgentId) -> Result<ScopedModels> {
+    const UNAVAILABLE: &str =
+        "Pi scoped models unavailable for this agent (requires a live scoped-model bridge)";
+    if !d.rpc_live(agent)? {
+        return Err(UNAVAILABLE.into());
+    }
+    let (reply, rx) = oneshot::channel();
+    let id = {
+        let s = d.deliveries.state.lock().unwrap();
+        let bridge = s.bridges.get(agent).ok_or(UNAVAILABLE)?;
+        bridge
+            .model_queries
+            .try_send(reply)
+            .map_err(|_| UNAVAILABLE)?;
+        bridge.id
+    };
+    // An older bridge ignores this additive notification; do not fall back
+    // to Pi's full catalogue when it cannot answer.
+    let scope = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .flatten()
+        .ok_or(UNAVAILABLE)?;
+    if !d.rpc_live(agent)?
+        || d.deliveries
+            .state
+            .lock()
+            .unwrap()
+            .bridges
+            .get(agent)
+            .is_none_or(|bridge| bridge.id != id)
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(scope)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,7 +397,7 @@ pub(crate) fn listening_parent(d: &Daemon, parent: &AgentId) -> Result<bool> {
     let bridge_live = state
         .bridges
         .get(parent)
-        .is_some_and(|(_, tx)| !tx.is_closed());
+        .is_some_and(|bridge| !bridge.pushes.is_closed());
     recipient(d, parent, bridge_live).map(|recipient| recipient.is_some())
 }
 
@@ -427,7 +489,10 @@ fn push_target(d: &Daemon, s: &State, parent: &AgentId) -> Result<Option<PushTar
     if s.backing_off(parent) {
         return Ok(None);
     }
-    let bridge = s.bridges.get(parent).filter(|(_, tx)| !tx.is_closed());
+    let bridge = s
+        .bridges
+        .get(parent)
+        .filter(|bridge| !bridge.pushes.is_closed());
     Ok(match recipient(d, parent, bridge.is_some())? {
         // A busy parent gets everything that settled meanwhile at once,
         // as one new turn, once it is idle (DESIGN §5 Push).
@@ -438,7 +503,7 @@ fn push_target(d: &Daemon, s: &State, parent: &AgentId) -> Result<Option<PushTar
             None
         }
         Some(Recipient::Headless) => Some(PushTarget::Headless),
-        Some(Recipient::Bridge) => Some(PushTarget::Bridge(bridge.unwrap().1.clone())),
+        Some(Recipient::Bridge) => Some(PushTarget::Bridge(bridge.unwrap().pushes.clone())),
         None => None,
     })
 }
@@ -612,7 +677,8 @@ mod tests {
         let mut lease = crate::attach::Lease::new(&d.cfg, &parent, false);
         lease.status.state = LeaseState::Attached;
         d.reg.save_lease(&parent.id, &lease).unwrap();
-        bridge(d.clone(), parent.id)
+        let (registration, pushes, _) = bridge(d.clone(), parent.id);
+        (registration, pushes)
     }
 
     async fn reservations_released(d: &Daemon, results: bool, requests: bool) {

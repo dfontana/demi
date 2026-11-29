@@ -389,6 +389,7 @@ pub(crate) enum PickerKind {
     Thinking,
 }
 
+#[derive(Clone)]
 struct PickerOption {
     /// What is configured and shown: `provider/id`, or the thinking level.
     value: String,
@@ -401,14 +402,25 @@ struct PickerOption {
 struct Picker {
     agent: AgentId,
     kind: PickerKind,
+    /// The unfiltered choices; model query changes always rank from this list.
+    all_options: Vec<PickerOption>,
+    /// The visible choices after filtering (unchanged for thinking levels).
     options: Vec<PickerOption>,
+    query: String,
     index: usize,
+    unfiltered_index: usize,
     revision: u64,
 }
 
 impl Picker {
-    fn new(agent: AgentId, kind: PickerKind, models: ModelsResult, revision: u64) -> Self {
-        let (options, current): (Vec<PickerOption>, _) = match kind {
+    fn new(
+        agent: AgentId,
+        kind: PickerKind,
+        models: ModelsResult,
+        query: String,
+        revision: u64,
+    ) -> Self {
+        let (all_options, current): (Vec<PickerOption>, _) = match kind {
             PickerKind::Model => (
                 models
                     .models
@@ -434,18 +446,117 @@ impl Picker {
                 models.thinking,
             ),
         };
-        let index = current
+        let query = if kind == PickerKind::Model {
+            query
+        } else {
+            String::new()
+        };
+        let options = rank_model_options(&all_options, &query);
+        let unfiltered_index = current
             .as_deref()
-            .and_then(|current| options.iter().position(|option| option.value == current))
+            .and_then(|current| {
+                all_options
+                    .iter()
+                    .position(|option| option.value == current)
+            })
             .unwrap_or(0);
+        let index = if query.trim().is_empty() {
+            unfiltered_index
+        } else {
+            0
+        };
         Self {
             agent,
             kind,
+            all_options,
             options,
+            query,
             index,
+            unfiltered_index,
             revision,
         }
     }
+
+    fn set_query(&mut self, query: String) {
+        if self.kind != PickerKind::Model || self.query == query {
+            return;
+        }
+        self.query = query;
+        self.options = rank_model_options(&self.all_options, &self.query);
+        self.index = if self.query.trim().is_empty() {
+            self.unfiltered_index
+        } else {
+            0
+        };
+    }
+}
+
+/// Prefer an exact value or id, then id-token prefixes and fuzzy matches.
+/// Display names and provider text cannot outrank a model-id token prefix.
+fn rank_model_options(options: &[PickerOption], query: &str) -> Vec<PickerOption> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return options.to_vec();
+    }
+    let query_chars: Vec<char> = query.chars().collect();
+    let mut ranked: Vec<_> = options
+        .iter()
+        .enumerate()
+        .filter_map(|(order, option)| {
+            let model_id = option
+                .value
+                .split_once('/')
+                .map_or(option.value.as_str(), |(_, id)| id);
+            let model_id_lower = model_id.to_lowercase();
+            let value_lower = option.value.to_lowercase();
+            let score = if value_lower == query {
+                (0, 0, 0)
+            } else if model_id_lower == query {
+                (1, 0, 0)
+            } else {
+                model_id_lower
+                    .split(|ch: char| !ch.is_alphanumeric())
+                    .enumerate()
+                    .find_map(|(token, part)| {
+                        part.starts_with(&query)
+                            .then_some((2, token, part.chars().count()))
+                    })
+                    .or_else(|| {
+                        fuzzy_subsequence_score(&model_id_lower, &query_chars)
+                            .map(|(gaps, start)| (3, gaps, start))
+                    })
+                    .or_else(|| {
+                        fuzzy_subsequence_score(&value_lower, &query_chars)
+                            .map(|(gaps, start)| (4, gaps, start))
+                    })
+                    .or_else(|| {
+                        fuzzy_subsequence_score(&option.name.to_lowercase(), &query_chars)
+                            .map(|(gaps, start)| (5, gaps, start))
+                    })?
+            };
+            Some((score, order, option.clone()))
+        })
+        .collect();
+    ranked.sort_by_key(|(score, order, _)| (*score, *order));
+    ranked.into_iter().map(|(_, _, option)| option).collect()
+}
+
+fn fuzzy_subsequence_score(candidate: &str, query: &[char]) -> Option<(usize, usize)> {
+    let candidate: Vec<char> = candidate.chars().collect();
+    let mut first = None;
+    let mut last = 0;
+    let mut next = 0;
+    for needle in query {
+        let offset = candidate[next..].iter().position(|ch| ch == needle)?;
+        let at = next + offset;
+        first.get_or_insert(at);
+        last = at;
+        next = at + 1;
+    }
+    let Some(first) = first else {
+        return Some((0, 0));
+    };
+    Some((last - first + 1 - query.len(), first))
 }
 
 /// Behavior attached to the footer, independent of its displayed wording.
@@ -457,6 +568,7 @@ enum StatusKind {
     /// Any replacement status, key other than `y`, click or paste disarms it.
     ConfirmKill(AgentId),
     SlashWaiting,
+    ModelScopeLoading,
     PathChoice,
     PathWaiting,
 }
@@ -526,6 +638,12 @@ struct TranscriptState {
     frame_live: Option<HashSet<u32>>,
 }
 
+#[derive(Clone)]
+struct ModelPickerLoad {
+    agent: AgentId,
+    revision: u64,
+}
+
 #[derive(Default)]
 struct PopupState {
     /// A slash input submitted before its agent's catalog arrived. It runs
@@ -533,6 +651,9 @@ struct PopupState {
     /// built-in never reaches the model as prompt text.
     deferred_slash: Option<Submission>,
     picker: Option<Picker>,
+    /// A scope load stays eligible while its composer edits the `/model` query.
+    /// Leaving the composer or pressing Esc drops the intent, not the RPC.
+    model_picker_load: Option<ModelPickerLoad>,
     /// The highlighted row of the slash-command popup, and whether the
     /// owner chose it (↑/↓ or a click) rather than it being the default.
     slash_index: usize,
@@ -812,6 +933,43 @@ impl App {
         }
     }
 
+    fn model_query_for(&self, agent: &AgentId) -> Option<String> {
+        if self.focus != Focus::Input
+            || self.selected.as_ref() != Some(agent)
+            || self.editor_agent.as_ref() != Some(agent)
+            || self.help
+            || self.remove.is_some()
+            || self.director_create.is_some()
+            || self.leader_deadline.is_some()
+            || self.popup.picker.is_some()
+            || self.action.is_some()
+            || self.kill_armed()
+        {
+            return None;
+        }
+        model_query_from_draft(&self.editor.text())
+    }
+
+    fn take_model_picker_load(&mut self) -> Option<ModelPickerLoad> {
+        let load = self.popup.model_picker_load.take();
+        if self.status_kind == StatusKind::ModelScopeLoading {
+            self.set_status(String::new());
+            self.dirty = true;
+        }
+        load
+    }
+
+    fn reconcile_model_picker_load(&mut self) {
+        if self
+            .popup
+            .model_picker_load
+            .as_ref()
+            .is_some_and(|load| self.model_query_for(&load.agent).is_none())
+        {
+            self.take_model_picker_load();
+        }
+    }
+
     fn presence(&self) -> TuiPresenceParams {
         TuiPresenceParams {
             visible: self.visible,
@@ -1078,6 +1236,7 @@ impl App {
                     Event::FocusLost => self.rail.cancel_click(),
                     _ => {}
                 }
+                self.reconcile_model_picker_load();
             }
         }
     }
@@ -1623,9 +1782,13 @@ impl App {
         let modal = centered_rect(PICKER_WIDTH_PERCENT, PICKER_HEIGHT_PERCENT, area);
         frame.render_widget(Clear, modal);
         let title = match picker.kind {
-            PickerKind::Model => " Choose model · ↑/↓ move · enter select · esc cancel ",
+            PickerKind::Model if !picker.query.is_empty() => format!(
+                " Choose model · search: {} · ↑/↓ move · enter select · esc cancel ",
+                picker.query
+            ),
+            PickerKind::Model => " Choose model · ↑/↓ move · enter select · esc cancel ".into(),
             PickerKind::Thinking => {
-                " Choose thinking level · ↑/↓ move · enter select · esc cancel "
+                " Choose thinking level · ↑/↓ move · enter select · esc cancel ".into()
             }
         };
         let count = picker.options.len();
@@ -1635,7 +1798,13 @@ impl App {
             .border_style(theme::ACCENT);
         let inner = block.inner(modal);
         frame.render_widget(block, modal);
-        if count == 0 || inner.height == 0 {
+        if inner.height == 0 {
+            return;
+        }
+        if count == 0 {
+            if picker.kind == PickerKind::Model && !picker.all_options.is_empty() {
+                frame.render_widget(Paragraph::new("No matching models"), inner);
+            }
             return;
         }
         let visible = inner.height as usize;
@@ -1663,6 +1832,11 @@ impl App {
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(Text::from(lines)), inner);
     }
+}
+
+fn model_query_from_draft(text: &str) -> Option<String> {
+    let (name, arguments) = text::slash_parts(text)?;
+    (name == "model").then(|| arguments.chars().filter(|ch| !ch.is_control()).collect())
 }
 
 /// The model and thinking level in Pi's own `--model` notation,

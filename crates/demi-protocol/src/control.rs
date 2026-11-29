@@ -102,6 +102,29 @@ pub struct ModelInfo {
     pub name: Option<String>,
 }
 
+/// The live target session's resolved model scope, not its available catalogue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedModels {
+    pub models: Vec<ModelInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelScopeQuery {
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelScopeReply {
+    pub token: String,
+    /// Missing when the installed Pi API cannot report scoped models.
+    pub scope: Option<ScopedModels>,
+}
+
 /// `agents.models` result: what `agents.configure` can pick from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

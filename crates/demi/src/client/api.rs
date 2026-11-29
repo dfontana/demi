@@ -134,6 +134,13 @@ impl Client {
         self.by_id(method::AGENTS_MODELS, id, "decode models")
     }
 
+    pub(crate) fn scoped_models(
+        &mut self,
+        id: &AgentId,
+    ) -> CallResult<demi_protocol::control::ScopedModels> {
+        self.by_id(method::AGENTS_SCOPED_MODELS, id, "decode scoped models")
+    }
+
     pub(crate) fn attach_status(&mut self, id: &AgentId) -> CallResult<Option<AttachStatus>> {
         self.by_id(method::ATTACH_STATUS, id, "invalid attach.status response")
     }

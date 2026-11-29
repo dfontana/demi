@@ -57,6 +57,7 @@ methods! {
     AGENTS_COMPACT: "agents.compact", CompactParams => CompactResult;
     AGENTS_CONFIGURE: "agents.configure", ConfigureParams => ConfigureResult;
     AGENTS_MODELS: "agents.models", IdParams => ModelsResult;
+    AGENTS_SCOPED_MODELS: "agents.scopedModels", IdParams => ScopedModels;
     AGENTS_CONTROL: "agents.control", AgentControlParams => AgentControlResult;
     AGENTS_INTERRUPT: "agents.interrupt", IdParams => InterruptResult;
     AGENTS_DEQUEUE: "agents.dequeue", IdParams => InterruptResult;
@@ -77,6 +78,7 @@ methods! {
     REQUESTS_LIST: "requests.list", RequestsListParams => Vec<InteractionRequest>;
     REQUESTS_RESPOND: "requests.respond", RespondParams => Empty;
     BRIDGE_ACK: "bridge.ack", BridgeAckParams => Empty;
+    BRIDGE_MODEL_SCOPE_REPLY: "bridge.modelScopeReply", ModelScopeReply => Empty;
     MCP_CATALOG: "mcp.catalog", McpCatalogParams => Vec<McpCatalogEntry>;
     BOARDS_THREADS: "boards.threads", BoardThreadsParams => BoardPage<BoardThreadSummary>;
     BOARDS_THREAD: "boards.thread", BoardThreadParams => BoardThreadPage;

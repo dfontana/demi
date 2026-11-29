@@ -28,6 +28,7 @@ pub const BRIDGE_METHODS: &[&str] = &[
     method::REQUESTS_LIST,
     method::REQUESTS_RESPOND,
     method::BRIDGE_ACK,
+    method::BRIDGE_MODEL_SCOPE_REPLY,
     method::BOARDS_THREADS,
     method::BOARDS_THREAD,
     method::BOARDS_POST,
@@ -38,7 +39,11 @@ pub const BRIDGE_METHODS: &[&str] = &[
 ];
 
 /// Notifications the bridge handles; it ignores any other push.
-pub const BRIDGE_NOTIFICATIONS: &[&str] = &[notification::LAGGED, notification::BRIDGE_CLAIM];
+pub const BRIDGE_NOTIFICATIONS: &[&str] = &[
+    notification::LAGGED,
+    notification::BRIDGE_CLAIM,
+    notification::BRIDGE_MODEL_SCOPE,
+];
 
 /// Root of the exported schema: the bridge's notification union. Its
 /// methods are under `x-daemon-methods`.

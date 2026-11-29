@@ -307,7 +307,10 @@ impl Worker {
                         revision,
                         cycle,
                     } => Completion::Models {
-                        result: host.models(&id),
+                        result: match kind {
+                            PickerKind::Model => host.scoped_models(&id),
+                            PickerKind::Thinking => host.models(&id),
+                        },
                         id,
                         kind,
                         revision,

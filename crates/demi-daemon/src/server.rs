@@ -11,6 +11,7 @@ use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
 use demi_protocol::cache::CachePruneParams;
 use demi_protocol::control::{
     AgentControlParams, CommandAction, CommandSource, CompactParams, ConfigureParams,
+    ModelScopeQuery, ModelScopeReply,
 };
 use demi_protocol::daemon::{
     AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, Empty, Hello,
@@ -171,12 +172,24 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let mut tasks = Vec::new();
     let mut registration = None;
     let mut bridge_rx: Option<mpsc::UnboundedReceiver<crate::delivery::BridgeBatch>> = None;
+    let mut model_rx: Option<mpsc::Receiver<crate::delivery::ScopeQuery>> = None;
+    let mut model_queries = HashMap::<String, crate::delivery::ScopeQuery>::new();
     // Original typed reservations, scoped to this connection's claim tokens.
     let mut bridge_acks = HashMap::<String, crate::delivery::BridgeBatch>::new();
     loop {
         // read_until is cancellation-safe but preserves partial bytes in buf.
         tokio::select! {
             read = r.read_until(b'\n', &mut buf) => match read { Ok(0) | Err(_) => break, Ok(_) => {} },
+            Some(query) = async { model_rx.as_mut()?.recv().await } => {
+                model_queries.retain(|_, reply| !reply.is_closed());
+                if !query.is_closed() && model_queries.len() < crate::delivery::MAX_SCOPE_QUERIES {
+                    let token = crate::util::ulid();
+                    let push = Notification::BridgeModelScope(ModelScopeQuery { token: token.clone() });
+                    model_queries.insert(token, query);
+                    if out.send(line(&push).into()).await.is_err() { break }
+                }
+                continue;
+            }
             // Before a bridge hello or after the superseded receiver drains, only read RPCs.
             Some(batch) = async { bridge_rx.as_mut()?.recv().await } => {
                 let token = loop {
@@ -232,10 +245,11 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                                 }
                                 ClientKind::Bridge => {
                                     if let Some(agent) = &caller_id {
-                                        let (guard, rx) =
+                                        let (guard, rx, scope_rx) =
                                             crate::delivery::bridge(d.clone(), agent.clone());
                                         registration = Some(guard);
                                         bridge_rx = Some(rx);
+                                        model_rx = Some(scope_rx);
                                     }
                                 }
                                 ClientKind::Cli | ClientKind::Tui | ClientKind::Mcp => {}
@@ -286,6 +300,20 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             rpc_method::BRIDGE_ACK => {
                 let result = params::<BridgeAckParams>(req.params)
                     .and_then(|p| ack_bridge(registration.is_some(), &mut bridge_acks, &p.token));
+                reply(&out, id, result).await;
+            }
+            rpc_method::BRIDGE_MODEL_SCOPE_REPLY => {
+                let result = params::<ModelScopeReply>(req.params).and_then(|p| {
+                    let Some(query) = model_queries.remove(&p.token) else {
+                        return Err(refused(
+                            "no pending model scope query on this bridge connection",
+                        ));
+                    };
+                    query
+                        .send(p.scope)
+                        .map_err(|_| refused("model scope query expired"))?;
+                    ok(Empty::default())
+                });
                 reply(&out, id, result).await;
             }
             rpc_method::AGENTS_WAIT => {
@@ -447,9 +475,11 @@ async fn forward(
             }
             Notification::Row(r) => wanted(&r.id),
             Notification::RowRemoved(r) | Notification::Resync(r) => wanted(&r.id),
-            // Bridge claims go only to the target agent's bridge, never to
-            // ordinary event subscribers.
-            Notification::Lagged | Notification::BridgeClaim(_) => false,
+            // Bridge traffic goes only to the target agent's bridge, never
+            // to ordinary event subscribers.
+            Notification::Lagged
+            | Notification::BridgeClaim(_)
+            | Notification::BridgeModelScope(_) => false,
         };
         if forward && !send(&n) {
             return;
@@ -1102,6 +1132,13 @@ async fn call(
             let p: IdParams = params(p)?;
             visible_agent(d, caller_id.as_ref(), &p.id)?;
             ok(ask(d, &p.id, |reply| Cmd::Models { reply }).await?)
+        }
+        rpc_method::AGENTS_SCOPED_MODELS => {
+            let p: IdParams = params(p)?;
+            visible_agent(d, caller_id.as_ref(), &p.id)?;
+            ok(crate::delivery::scoped_models(d, &p.id)
+                .await
+                .map_err(refused)?)
         }
         rpc_method::AGENTS_CONTROL => {
             let p: AgentControlParams = params(p)?;

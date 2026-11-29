@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::AgentRow;
+use crate::control::ModelScopeQuery;
 use crate::delivery::BridgeClaim;
 use crate::event::{EventEnvelope, TranscriptEntry};
 use crate::ids::{AgentId, Cursor, RequestId};
@@ -188,6 +189,8 @@ notifications! {
     /// A typed delivery or request reservation for the bridge's own agent,
     /// pushed only to its live identity-bound bridge connection.
     BRIDGE_CLAIM: "bridge.claim" => BridgeClaim(BridgeClaim),
+    /// Read the live Pi scope on this bridge connection, without changing it.
+    BRIDGE_MODEL_SCOPE: "bridge.modelScope" => BridgeModelScope(ModelScopeQuery),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]

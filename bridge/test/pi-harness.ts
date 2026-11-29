@@ -57,9 +57,13 @@ export class JourneyPeer {
   dropBridgeConnections(): void { for (const socket of this.bridges) socket.destroy(); }
 
   async pushClaim(claim: Claim): Promise<void> {
+    await this.pushBridge("bridge.claim", claim);
+  }
+
+  async pushBridge(method: string, params: object): Promise<void> {
     const socket = this.bridgeSocket;
-    assert.ok(socket, "no connected bridge socket for claim push");
-    await new Promise<void>((resolve, reject) => socket.write(`${JSON.stringify({ method: "bridge.claim", params: claim })}\n`,
+    assert.ok(socket, "no connected bridge socket");
+    await new Promise<void>((resolve, reject) => socket.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`,
       (error) => error ? reject(error) : resolve()));
   }
 
@@ -123,6 +127,7 @@ export class JourneyPeer {
       case "agents.wait":
         if (this.holdWaitReply) { this.holdWaitReply = false; return; }
         this.reply(socket, request, { deliveries: [], renderedResults: "", ownerMessage: false }); return;
+      case "bridge.modelScopeReply": this.reply(socket, request, {}); return;
       case "bridge.ack": {
         const token = String(params.token ?? "<missing-token>"), accepted = !this.refusedAcks.has(token);
         this.acks.push({ token, accepted });
@@ -267,7 +272,7 @@ export async function createPiJourneyHarness(role: "director" | "worker" = "dire
       settingsManager, resourceLoader, sessionManager: sdk.SessionManager.inMemory(cwd),
       tools: BRIDGE_TOOLS.filter((name) => name !== "director_create" || role === "director") })).session;
     const extensionErrors: ExtensionError[] = [];
-    await session.bindExtensions({ onError(error) { extensionErrors.push(error); } });
+    await session.bindExtensions({ mode: "rpc", onError(error) { extensionErrors.push(error); } });
     await waitFor(() => peer.bridgeHellos.length === 1, "installed bridge did not start");
 
     const closeBridgeAndReload = async () => {

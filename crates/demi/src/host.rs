@@ -224,6 +224,15 @@ impl demi_tui::Host for TuiHost {
         self.rpc(|c| c.models(id))
     }
 
+    fn scoped_models(&mut self, id: &AgentId) -> Result<ModelsResult> {
+        let scope = self.rpc(|c| c.scoped_models(id))?;
+        Ok(ModelsResult {
+            models: scope.models,
+            current_model: scope.current_model,
+            ..ModelsResult::default()
+        })
+    }
+
     fn control(&mut self, id: &AgentId, action: AgentControl) -> Result<AgentControlResult> {
         self.rpc(|c| {
             c.control(AgentControlParams {

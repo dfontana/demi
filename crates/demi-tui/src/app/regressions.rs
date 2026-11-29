@@ -151,13 +151,14 @@ fn header_stats(agent: &AgentRow) -> String {
 }
 
 /// Keep the transition tables below explicit for every behavioral footer kind.
-fn status_kinds() -> [StatusKind; 7] {
+fn status_kinds() -> [StatusKind; 8] {
     [
         StatusKind::Message,
         StatusKind::Connecting,
         StatusKind::Disconnected,
         StatusKind::ConfirmKill("agent-a".into()),
         StatusKind::SlashWaiting,
+        StatusKind::ModelScopeLoading,
         StatusKind::PathChoice,
         StatusKind::PathWaiting,
     ]
@@ -298,6 +299,7 @@ fn reconnect_replaces_only_connection_status_kinds_regardless_of_wording() {
             StatusKind::Message
             | StatusKind::ConfirmKill(_)
             | StatusKind::SlashWaiting
+            | StatusKind::ModelScopeLoading
             | StatusKind::PathChoice
             | StatusKind::PathWaiting => false,
         };
@@ -384,7 +386,8 @@ fn input_clears_only_path_hint_kinds_regardless_of_wording() {
             | StatusKind::Connecting
             | StatusKind::Disconnected
             | StatusKind::ConfirmKill(_)
-            | StatusKind::SlashWaiting => false,
+            | StatusKind::SlashWaiting
+            | StatusKind::ModelScopeLoading => false,
         };
         for text in ["reworded hint", PATH_CHOICE, PATH_WAITING] {
             let mut app = app();
@@ -414,6 +417,7 @@ fn deferred_slash_catalog_replaces_only_waiting_kinds_not_lookalike_messages() {
         let replaced = match kind {
             StatusKind::SlashWaiting => true,
             StatusKind::Message
+            | StatusKind::ModelScopeLoading
             | StatusKind::Connecting
             | StatusKind::Disconnected
             | StatusKind::ConfirmKill(_)
@@ -3283,6 +3287,9 @@ impl Host for FakeHost {
     fn models(&mut self, _: &AgentId) -> Result<ModelsResult, String> {
         Err("model discovery is unavailable".into())
     }
+    fn scoped_models(&mut self, _: &AgentId) -> Result<ModelsResult, String> {
+        Err("scoped model discovery is unavailable".into())
+    }
     fn control(&mut self, _: &AgentId, _: AgentControl) -> Result<AgentControlResult, String> {
         Err("session control is unavailable".into())
     }
@@ -4013,6 +4020,7 @@ fn selected_picker_marker_keeps_its_exact_glyph_and_space() {
                     thinking: Some("high".into()),
                     ..thinking_levels()
                 },
+                String::new(),
                 0,
             )),
             ..PopupState::default()
@@ -5111,6 +5119,20 @@ fn picker_models() -> ModelsResult {
     .unwrap()
 }
 
+fn prefix_ranked_models() -> ModelsResult {
+    serde_json::from_value(json!({
+        "models": [
+            {"provider":"openai","id":"gpt-6-base","name":"GPT-6 Base","reasoning":true},
+            {"provider":"openai","id":"gpt-6-basic","name":"GPT-6 Basic","reasoning":true},
+            {"provider":"openai","id":"gpt-6-sol","name":"GPT-6 Sol","reasoning":true}
+        ],
+        "currentModel":"openai/gpt-6-base",
+        "thinkingLevels":["off","low","high"],
+        "thinking":"high"
+    }))
+    .unwrap()
+}
+
 fn open_picker(app: &mut App, name: &str, models: ModelsResult) -> u64 {
     type_text(app, &format!("/{name} "));
     let Some(Work::Models {
@@ -5130,6 +5152,244 @@ fn open_picker(app: &mut App, name: &str, models: ModelsResult) -> u64 {
         result: Ok(models),
     });
     revision
+}
+
+#[test]
+fn in_flight_model_typeahead_fuzzy_ranks_id_token_prefix_and_no_match_enter_is_safe() {
+    let mut app = slash_app();
+    type_text(&mut app, "/model ");
+    let Some(Work::Models {
+        id,
+        kind: PickerKind::Model,
+        revision: Some(revision),
+        cycle: false,
+    }) = app.pending.take()
+    else {
+        panic!("space starts scoped model discovery");
+    };
+    app.key(key('s'));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(
+        app.pending.is_none(),
+        "Enter waits for the picker, not configure"
+    );
+    assert!(app.mutation_pending);
+    app.complete(Completion::Models {
+        id,
+        kind: PickerKind::Model,
+        revision: Some(revision),
+        cycle: false,
+        result: Ok(prefix_ranked_models()),
+    });
+    let picker = app.popup.picker.as_ref().expect("typed query opens picker");
+    assert_eq!(picker.query, "s");
+    assert_eq!(picker.options[0].value, "openai/gpt-6-sol");
+    assert_eq!(picker.options[1].value, "openai/gpt-6-base");
+    assert_eq!(picker.options[2].value, "openai/gpt-6-basic");
+
+    type_text(&mut app, "zzz");
+    assert!(app.popup.picker.as_ref().unwrap().options.is_empty());
+    let rendered = screen(&mut app, 120, 30);
+    assert!(rendered.contains("No matching models"), "{rendered}");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(
+        app.popup.picker.is_some(),
+        "no-match Enter keeps search editable"
+    );
+    assert!(app.pending.is_none(), "no-match Enter queues no configure");
+
+    for _ in 0..3 {
+        app.key(code(CrosstermKeyCode::Backspace));
+    }
+    let picker = app.popup.picker.as_ref().unwrap();
+    assert_eq!(picker.query, "s");
+    assert_eq!(picker.options[0].value, "openai/gpt-6-sol");
+    app.key(code(CrosstermKeyCode::Down));
+    assert_eq!(app.popup.picker.as_ref().unwrap().index, 1);
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.popup.picker.as_ref().unwrap().index, 0);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(matches!(app.pending.take(), Some(Work::Configure {
+        model: Some(model), thinking: None, ..
+    }) if model == "openai/gpt-6-sol"));
+}
+
+#[test]
+fn model_picker_ranks_an_exact_id_or_value_before_an_earlier_variant() {
+    let models: ModelsResult = serde_json::from_value(json!({
+        "models":[
+            {"provider":"openai","id":"gpt-6-base"},
+            {"provider":"openai","id":"gpt-6-sol-mini"},
+            {"provider":"openai","id":"gpt-6-sol"}
+        ],
+        "currentModel":"openai/gpt-6-sol-mini",
+        "thinkingLevels":[]
+    }))
+    .unwrap();
+    let mut picker = Picker::new(
+        "agent-a".into(),
+        PickerKind::Model,
+        models,
+        String::new(),
+        0,
+    );
+    for query in ["gpt-6-sol", "OPENAI/gpt-6-sol"] {
+        picker.set_query(query.into());
+        assert_eq!(picker.options.len(), 2);
+        assert_eq!(picker.options[picker.index].value, "openai/gpt-6-sol");
+    }
+    picker.set_query(String::new());
+    assert_eq!(picker.options[picker.index].value, "openai/gpt-6-sol-mini");
+}
+
+#[test]
+fn delayed_model_picker_only_opens_for_its_original_composer() {
+    for (focus, help, replace_draft, intervening_event) in [
+        (Focus::Transcript, false, false, false),
+        (Focus::Inbox, false, false, false),
+        (Focus::Input, true, false, false),
+        (Focus::Input, false, true, false),
+        (Focus::Transcript, false, false, true),
+    ] {
+        let mut app = slash_app();
+        type_text(&mut app, "/model s");
+        let Some(Work::Models {
+            id,
+            kind,
+            revision,
+            cycle,
+        }) = app.pending.take()
+        else {
+            panic!("space starts scoped model discovery");
+        };
+        assert_eq!(app.status_kind, StatusKind::ModelScopeLoading);
+        app.focus = focus;
+        app.help = help;
+        if replace_draft {
+            app.editor.set_text("/copy");
+            app.editor_revision += 1;
+        }
+        if intervening_event {
+            // As in the event loop, leaving cancels the old intent even if
+            // the same composer regains focus before its RPC completes.
+            app.reconcile_model_picker_load();
+            app.focus = Focus::Input;
+            app.set_status("unrelated status".into());
+        }
+        let draft = app.editor.text();
+        app.complete(Completion::Models {
+            id,
+            kind,
+            revision,
+            cycle,
+            result: Ok(prefix_ranked_models()),
+        });
+        assert!(app.popup.picker.is_none());
+        assert!(app.popup.model_picker_load.is_none());
+        assert_eq!(app.editor.text(), draft);
+        assert_eq!(
+            app.status,
+            if intervening_event {
+                "unrelated status"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
+#[test]
+fn help_owns_escape_even_when_model_discovery_is_pending() {
+    let mut app = slash_app();
+    type_text(&mut app, "/model ");
+    assert!(app.popup.model_picker_load.is_some());
+    app.help = true;
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.help, "Escape closes the active help overlay");
+    assert_ne!(app.status, "Picker closed; draft retained");
+}
+
+#[test]
+fn model_picker_accepts_pasted_typeahead_before_reply_and_query_submission_seeds_search() {
+    let mut app = slash_app();
+    type_text(&mut app, "/model ");
+    let Some(Work::Models {
+        id,
+        kind,
+        revision,
+        cycle,
+    }) = app.pending.take()
+    else {
+        panic!("space starts scoped model discovery");
+    };
+    app.paste("sol");
+    app.key(code(CrosstermKeyCode::Enter));
+    app.complete(Completion::Models {
+        id,
+        kind,
+        revision,
+        cycle,
+        result: Ok(prefix_ranked_models()),
+    });
+    assert_eq!(app.popup.picker.as_ref().unwrap().query, "sol");
+    assert_eq!(
+        app.popup.picker.as_ref().unwrap().options[0].value,
+        "openai/gpt-6-sol"
+    );
+
+    let mut app = slash_app();
+    type_text(&mut app, "/model sol");
+    app.key(code(CrosstermKeyCode::Enter));
+    let Some(Work::Models {
+        id,
+        kind: PickerKind::Model,
+        revision,
+        cycle: false,
+    }) = app.pending.take()
+    else {
+        panic!("submitted `/model QUERY` opens a seeded picker, not direct configure");
+    };
+    app.complete(Completion::Models {
+        id,
+        kind: PickerKind::Model,
+        revision,
+        cycle: false,
+        result: Ok(prefix_ranked_models()),
+    });
+    assert_eq!(app.popup.picker.as_ref().unwrap().query, "sol");
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn escape_cancels_an_in_flight_model_picker_without_losing_the_query() {
+    let mut app = slash_app();
+    type_text(&mut app, "/model ");
+    let Some(Work::Models {
+        id,
+        kind,
+        revision,
+        cycle,
+    }) = app.pending.take()
+    else {
+        panic!("space starts scoped model discovery");
+    };
+    app.key(key('s'));
+    let draft = app.editor.text();
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.popup.model_picker_load.is_none());
+    assert_eq!(app.editor.text(), draft);
+    app.complete(Completion::Models {
+        id,
+        kind,
+        revision,
+        cycle,
+        result: Ok(prefix_ranked_models()),
+    });
+    assert!(
+        app.popup.picker.is_none(),
+        "late discovery cannot reopen a dismissed picker"
+    );
+    assert_eq!(app.editor.text(), draft);
 }
 
 #[test]
@@ -5231,7 +5491,10 @@ fn thinking_picker_materializes_levels_and_keeps_navigation_and_configure_payloa
 #[test]
 fn picker_refuses_its_empty_list_even_when_the_other_kind_has_options() {
     for (name, status) in [
-        ("model", "No models are configured in Pi"),
+        (
+            "model",
+            "No Pi scoped models; configure enabledModels in Pi",
+        ),
         ("thinking", "No thinking levels are available"),
     ] {
         let mut models = picker_models();
@@ -5295,41 +5558,86 @@ fn picker_configure_completion_never_restores_or_edits_the_draft() {
 }
 
 #[test]
-fn stale_picker_loads_do_not_open_over_an_edited_draft_or_another_agent() {
-    for name in ["model", "thinking"] {
-        for switch_agent in [false, true] {
-            let mut app = slash_app();
-            type_text(&mut app, &format!("/{name} "));
-            let Some(Work::Models {
-                id,
-                kind,
-                revision: Some(revision),
-                cycle,
-            }) = app.pending.take()
-            else {
-                panic!("picker load expected");
-            };
-            if switch_agent {
-                app.selected = Some("agent-b".into());
-                app.sync_editor_agent();
-                // A matching numeric revision on another agent is not the same draft.
-                app.editor_revision = revision;
-            } else {
-                app.key(key('x'));
-            }
-            let draft = app.editor.text();
-            app.complete(Completion::Models {
-                id,
-                kind,
-                revision: Some(revision),
-                cycle,
-                result: Ok(picker_models()),
-            });
-            assert!(app.popup.picker.is_none());
-            assert!(app.pending.is_none());
-            assert_eq!(app.editor.text(), draft);
-        }
-    }
+fn in_flight_model_typeahead_is_live_but_another_agent_cannot_take_the_picker() {
+    let mut app = slash_app();
+    type_text(&mut app, "/model ");
+    let Some(Work::Models {
+        id,
+        kind,
+        revision: Some(revision),
+        cycle,
+    }) = app.pending.take()
+    else {
+        panic!("picker load expected");
+    };
+    app.key(key('x'));
+    let draft = app.editor.text();
+    app.complete(Completion::Models {
+        id,
+        kind,
+        revision: Some(revision),
+        cycle,
+        result: Ok(picker_models()),
+    });
+    let picker = app.popup.picker.as_ref().expect("model query opens live");
+    assert_eq!(picker.query, "x");
+    assert!(
+        picker.options.is_empty(),
+        "unmatched query remains editable"
+    );
+    assert_eq!(app.editor.text(), draft);
+
+    let mut app = slash_app();
+    type_text(&mut app, "/model ");
+    let Some(Work::Models {
+        id,
+        kind,
+        revision: Some(revision),
+        cycle,
+    }) = app.pending.take()
+    else {
+        panic!("picker load expected");
+    };
+    app.selected = Some("agent-b".into());
+    app.sync_editor_agent();
+    // A matching numeric revision on another agent is not the same draft.
+    app.editor_revision = revision;
+    let draft = app.editor.text();
+    app.complete(Completion::Models {
+        id,
+        kind,
+        revision: Some(revision),
+        cycle,
+        result: Ok(picker_models()),
+    });
+    assert!(app.popup.picker.is_none());
+    assert_eq!(app.editor.text(), draft);
+}
+
+#[test]
+fn thinking_picker_load_still_rejects_a_changed_draft_and_defers_submit() {
+    let mut app = slash_app();
+    type_text(&mut app, "/thinking ");
+    let Some(Work::Models {
+        id,
+        kind,
+        revision: Some(revision),
+        cycle,
+    }) = app.pending.take()
+    else {
+        panic!("picker load expected");
+    };
+    app.key(key('x'));
+    let draft = app.editor.text();
+    app.complete(Completion::Models {
+        id,
+        kind,
+        revision: Some(revision),
+        cycle,
+        result: Ok(thinking_levels()),
+    });
+    assert!(app.popup.picker.is_none());
+    assert_eq!(app.editor.text(), draft);
 }
 
 #[test]

@@ -130,6 +130,8 @@ pub trait Host {
         thinking: Option<String>,
     ) -> Result<ConfigureResult, String>;
     fn models(&mut self, id: &AgentId) -> Result<ModelsResult, String>;
+    /// Models available to this agent's owner in the current launch scope.
+    fn scoped_models(&mut self, id: &AgentId) -> Result<ModelsResult, String>;
     fn control(&mut self, id: &AgentId, action: AgentControl)
     -> Result<AgentControlResult, String>;
     /// Create the job for an action without blocking: it is called on the

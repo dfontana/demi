@@ -5,6 +5,39 @@ import { BRIDGE_TOOLS, createPiJourneyHarness, waitFor } from "./pi-harness.ts";
 const NO_EXPANSION = { expandPromptTemplates: false } as const;
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+test("Pi 1.6 SDK bridge reports only the live session scope, including an empty scope", async () => {
+  const h = await createPiJourneyHarness();
+  try {
+    const current = h.session.model!;
+    assert.ok(current);
+    const askScope = async (token: string) => {
+      await h.peer.pushBridge("bridge.modelScope", { token });
+      const received = () => h.peer.calls.find(({ method, params }) => method === "bridge.modelScopeReply" && params.token === token);
+      await waitFor(() => Boolean(received()), "live scope query did not receive a bridge reply");
+      return received()!.params.scope;
+    };
+    const currentModel = `${current.provider}/${current.id}`;
+    assert.deepEqual(await askScope("empty"), { models: [], currentModel });
+    const scoped = { ...current, id: "journey-sol", name: "Offline Sol" };
+    h.session.setScopedModels([{ model: scoped, thinkingLevel: "high" }]);
+    assert.deepEqual(await askScope("scoped"), {
+      models: [{ provider: scoped.provider, id: scoped.id, name: scoped.name }],
+      currentModel,
+    }, "the unscoped current model and catalog metadata never become selectable");
+    h.peer.dropBridgeConnections();
+    await waitFor(() => h.peer.bridgeHellos.length === 2, "bridge reconnect did not receive hello");
+    h.session.setScopedModels([{ model: current }]);
+    assert.deepEqual(await askScope("changed"), {
+      models: [{ provider: current.provider, id: current.id, name: current.name }],
+      currentModel,
+    });
+    assert.deepEqual(h.extensionErrors, []);
+    h.assertOffline();
+  } finally {
+    await h.close();
+  }
+});
+
 test("Pi injects owner authority for a worker without director capabilities", async () => {
   const h = await createPiJourneyHarness("worker");
   try {

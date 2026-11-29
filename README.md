@@ -25,6 +25,8 @@ The client starts the daemon when needed. When updating an existing installation
 
 In the message composer, `Alt+Shift+S` or `Alt+Ctrl+S` sets aside one draft per agent until you restore it into an empty composer. Stashes are kept only while this TUI is open.
 
+In the input, type `/model ` and start typing to filter the selected agent's Pi scoped models; use ↑/↓ and Enter to choose, or Esc to keep the draft. If Pi has no resolved scope, the picker shows no choices. Configure `enabledModels` in Pi's settings, not in Demi.
+
 Use `?` outside the input for keys, Space for leader actions, and `demi --help` or `demi <command> --help` for the CLI. Set owner preferences in [Demi's config file](docs/OPERATIONS.md#configuration-and-state). See [build storage](docs/STORAGE.md) to configure Cargo output or clean up build files.
 
 [Design constraints](docs/DESIGN.md) · [Upstream integration notes](docs/REFERENCE.md) · [Contributing](AGENTS.md)

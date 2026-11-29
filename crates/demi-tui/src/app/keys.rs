@@ -6,7 +6,8 @@ use super::{
     App, AtState, DirectorCreateDialog, ExternalEditorTarget, Focus, HISTORY, LEADER_TIMEOUT,
     Listing, NO_AGENT_SELECTED, NO_THINKING_LEVELS, PAGE_ROWS, PATH_CHOICE, PATH_WAITING,
     PickerKind, SLASH_LOADING, SLASH_WAITING, StatusKind, Submission,
-    TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS, UNKNOWN_LEADER_KEY, is_slash_command_prefix, owner_queued,
+    TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS, UNKNOWN_LEADER_KEY, is_slash_command_prefix,
+    model_query_from_draft, owner_queued,
 };
 use crate::editor::{Outcome, SubmitKind};
 use crate::files;
@@ -49,6 +50,18 @@ impl App {
             } else {
                 self.board_key(key);
             }
+            return None;
+        }
+        if key.code == CrosstermKeyCode::Esc
+            && self
+                .popup
+                .model_picker_load
+                .as_ref()
+                .is_some_and(|load| self.model_query_for(&load.agent).is_some())
+        {
+            self.take_model_picker_load();
+            self.set_status("Picker closed; draft retained".into());
+            self.dirty = true;
             return None;
         }
         // Cancel the prefix before modal/focus routing, but let Esc continue to
@@ -194,22 +207,28 @@ impl App {
     }
 
     fn picker_key(&mut self, key: KeyEvent) -> bool {
+        if self.model_picker_query_key(key) {
+            return true;
+        }
         let Some(picker) = self.popup.picker.as_mut() else {
             return false;
         };
         let count = picker.options.len();
-        match key.code {
+        let code = match (picker.kind, key.code) {
+            (PickerKind::Thinking, CrosstermKeyCode::Char('k')) => CrosstermKeyCode::Up,
+            (PickerKind::Thinking, CrosstermKeyCode::Char('j')) => CrosstermKeyCode::Down,
+            (_, code) => code,
+        };
+        match code {
             CrosstermKeyCode::Esc => {
                 self.popup.picker = None;
                 self.set_status("Picker closed; draft retained".into());
             }
-            CrosstermKeyCode::Up | CrosstermKeyCode::Char('k') => {
-                picker.index = picker.index.saturating_sub(1);
-            }
-            CrosstermKeyCode::Down | CrosstermKeyCode::Char('j') => {
+            CrosstermKeyCode::Up => picker.index = picker.index.saturating_sub(1),
+            CrosstermKeyCode::Down => {
                 picker.index = picker.index.saturating_add(1).min(count.saturating_sub(1));
             }
-            CrosstermKeyCode::Enter => {
+            CrosstermKeyCode::Enter if count != 0 => {
                 let picker = self.popup.picker.take().expect("picker open");
                 let selected = &picker.options[picker.index];
                 let agent = self.agent_name(&picker.agent);
@@ -239,6 +258,54 @@ impl App {
         }
         self.dirty = true;
         true
+    }
+
+    fn model_picker_query_key(&mut self, key: KeyEvent) -> bool {
+        if !(key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) {
+            return false;
+        }
+        let Some(picker) = self
+            .popup
+            .picker
+            .as_ref()
+            .filter(|p| p.kind == PickerKind::Model)
+        else {
+            return false;
+        };
+        let mut query = picker.query.clone();
+        match key.code {
+            CrosstermKeyCode::Char(ch) => query.push(ch),
+            CrosstermKeyCode::Backspace => {
+                query.pop();
+            }
+            _ => return false,
+        }
+        self.update_model_picker_query(query);
+        true
+    }
+
+    pub(super) fn update_model_picker_query(&mut self, query: String) {
+        let Some(picker) = self.popup.picker.as_mut() else {
+            return;
+        };
+        let draft = format!("/model {query}");
+        picker.set_query(query);
+        if self.editor.text() != draft {
+            self.editor.set_text(&draft);
+            self.editor_revision += 1;
+        }
+        picker.revision = self.editor_revision;
+        self.dirty = true;
+    }
+
+    pub(super) fn paste_model_picker_query(&mut self, text: &str) {
+        let Some(picker) = self.popup.picker.as_ref() else {
+            return;
+        };
+        let mut query = picker.query.clone();
+        let pasted = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        query.extend(pasted.chars().filter(|ch| !ch.is_control()));
+        self.update_model_picker_query(query);
     }
 
     pub(super) fn shared_key(&mut self, key: KeyEvent) -> bool {
@@ -282,6 +349,7 @@ impl App {
         self.director_create = Some(DirectorCreateDialog::default());
         self.popup.picker = None;
         self.popup.picker_load = None;
+        self.take_model_picker_load();
         self.dirty = true;
     }
 
@@ -441,6 +509,7 @@ impl App {
                 self.board.open_repos();
                 self.popup.picker = None;
                 self.popup.picker_load = None;
+                self.take_model_picker_load();
                 self.focus = Focus::Board;
                 self.dirty = true;
                 None
@@ -513,6 +582,7 @@ impl App {
         self.board.open(row.id.clone(), row.name.clone());
         self.popup.picker = None;
         self.popup.picker_load = None;
+        self.take_model_picker_load();
         self.focus = Focus::Board;
         self.dirty = true;
     }
@@ -790,12 +860,13 @@ impl App {
                         .cloned()
                 {
                     let revision = self.editor_revision;
+                    let thinking_picker = command.action == CommandAction::Thinking;
                     self.run_slash_command(
                         Submission::new(id, text, SendMode::Auto, revision),
                         command,
                         "",
                     );
-                    if self.mutation_pending {
+                    if self.mutation_pending && thinking_picker {
                         self.popup.picker_load = Some(revision);
                     }
                     return;
@@ -816,6 +887,13 @@ impl App {
                     Submission::new(id, self.editor.text(), mode, self.editor_revision);
                 if submission.text.trim().is_empty() {
                     self.set_status("Message is empty".into());
+                } else if self.popup.model_picker_load.as_ref().is_some_and(|load| {
+                    load.agent == submission.id
+                        && model_query_from_draft(&submission.text).is_some()
+                        && self.mutation_pending
+                }) {
+                    // The current query will seed the pending picker. A key
+                    // pressed before choices are visible cannot select one.
                 } else if self.popup.picker_load.is_some() && self.mutation_pending {
                     // Typed straight through `/thinking high`: run it once the
                     // picker's load returns, rather than refusing it.
@@ -934,39 +1012,46 @@ impl App {
             }
             CommandAction::Model | CommandAction::Thinking => {
                 let model = matches!(command.action, CommandAction::Model);
-                let (work, status) = if arguments.is_empty() {
-                    let (kind, noun) = if model {
-                        (PickerKind::Model, "models")
-                    } else {
-                        (PickerKind::Thinking, "thinking levels")
+                if model {
+                    let revision = submission.revision;
+                    let id = submission.id.clone();
+                    let work = Work::Models {
+                        id: submission.id,
+                        kind: PickerKind::Model,
+                        revision: Some(revision),
+                        cycle: false,
                     };
-                    (
+                    if self.queue(work) {
+                        self.popup.model_picker_load = Some(super::ModelPickerLoad {
+                            agent: id,
+                            revision,
+                        });
+                        self.set_status_kind(
+                            StatusKind::ModelScopeLoading,
+                            format!("Loading models for {name}…"),
+                        );
+                    }
+                } else if arguments.is_empty() {
+                    self.queue_lifecycle(
                         Work::Models {
                             id: submission.id,
-                            kind,
+                            kind: PickerKind::Thinking,
                             revision: Some(submission.revision),
                             cycle: false,
                         },
-                        format!("Loading {noun} for {name}…"),
-                    )
+                        format!("Loading thinking levels for {name}…"),
+                    );
                 } else {
-                    let value = Some(arguments.to_owned());
-                    let (model_arg, thinking, status) = if model {
-                        (value, None, format!("Switching {name}'s model…"))
-                    } else {
-                        (None, value, format!("Changing {name}'s thinking level…"))
-                    };
-                    (
+                    self.queue_lifecycle(
                         Work::Configure {
                             id: submission.id,
-                            model: model_arg,
-                            thinking,
+                            model: None,
+                            thinking: Some(arguments.to_owned()),
                             revision: Some(submission.revision),
                         },
-                        status,
-                    )
-                };
-                self.queue_lifecycle(work, status);
+                        format!("Changing {name}'s thinking level…"),
+                    );
+                }
             }
             CommandAction::Name => {
                 let action = if arguments.is_empty() {

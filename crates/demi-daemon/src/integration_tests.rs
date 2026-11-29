@@ -105,7 +105,7 @@ fn notification_listener_matches_router_for_stopped_dead_parked_and_attached_par
 
     let mut lease = crate::attach::Lease::new(&d.cfg, &parent, false);
     d.reg.save_lease(&parent.id, &lease).unwrap();
-    let (bridge, receiver) = crate::delivery::bridge(d.clone(), parent.id.clone());
+    let (bridge, receiver, _) = crate::delivery::bridge(d.clone(), parent.id.clone());
     assert!(
         !crate::delivery::listening_parent(&d, &parent.id).unwrap(),
         "releasing lease cannot accept attached pushes"
