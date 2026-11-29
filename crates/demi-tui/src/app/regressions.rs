@@ -1306,6 +1306,113 @@ fn interrupt_returns_cleared_queue_to_the_draft() {
     assert_eq!(app.editor.text(), "fourth\n\nkeep trailing spaces  ");
 }
 
+fn stash_key() -> KeyEvent {
+    KeyEvent::new(
+        CrosstermKeyCode::Char('s'),
+        KeyModifiers::ALT | KeyModifiers::SHIFT,
+    )
+}
+
+#[test]
+fn prompt_stash_is_scoped_to_the_agent_even_through_undo_and_late_send() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("unsent A\n");
+    let before = app.editor_revision;
+    app.key(stash_key());
+    assert!(app.editor.text().is_empty());
+    assert_eq!(app.editor_revision, before + 1);
+    assert!(screen(&mut app, 110, 24).contains("● stashed"));
+
+    app.selected = Some("agent-b".into());
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(key('u'));
+    assert!(app.editor.text().is_empty(), "undo must not reach agent A");
+    assert!(!screen(&mut app, 110, 24).contains("● stashed"));
+    app.key(stash_key());
+    assert_eq!(app.status, "Nothing to stash");
+
+    app.key(key('i'));
+    app.paste("draft B");
+    app.key(stash_key());
+    app.selected = Some("agent-a".into());
+    app.key(stash_key());
+    assert_eq!(app.editor.text(), "unsent A\n");
+    assert!(app.editor.is_inserting());
+    app.complete(Completion::Sent {
+        id: "agent-a".into(),
+        revision: before,
+        result: Ok(()),
+    });
+    assert_eq!(app.editor.text(), "unsent A\n");
+    assert!(!screen(&mut app, 110, 24).contains("● stashed"));
+
+    app.selected = Some("agent-b".into());
+    app.key(stash_key());
+    assert_eq!(app.editor.text(), "draft B");
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn switching_agents_drops_pending_editor_commands_before_refocus() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("abc");
+    app.key(code(CrosstermKeyCode::Esc));
+    type_text(&mut app, "ggr");
+
+    app.focus = Focus::Tree;
+    app.key(key('j'));
+    app.key(key('k'));
+    app.key(key('i'));
+    assert_eq!(app.selected, Some("agent-a".into()));
+    assert_eq!(
+        app.editor.text(),
+        "abc",
+        "i must not finish a stale replacement"
+    );
+    assert!(app.editor.is_inserting());
+}
+
+#[test]
+fn prompt_stash_does_not_act_in_other_panes_overlays_or_on_key_repeat() {
+    let mut app = app();
+    app.editor.set_text("compose");
+    app.inbox.requests = vec![text_request("A", "agent-a")];
+    app.open_inbox();
+    app.key(stash_key());
+    assert_eq!(app.inbox.editor.text(), "default-A");
+    assert!(app.prompt_stashes.is_empty());
+
+    app.focus = Focus::Tree;
+    app.key(key(' '));
+    app.key(stash_key());
+    assert!(app.pending.is_none(), "must not route to leader park");
+
+    app.focus = Focus::Input;
+    app.help = true;
+    app.key(stash_key());
+    assert!(app.help);
+    app.help = false;
+    assert!(app.prompt_stashes.is_empty());
+    assert_eq!(app.editor.text(), "compose");
+
+    app.editor.set_text("   ");
+    app.key(stash_key());
+    assert_eq!(app.status, "Nothing to stash");
+    assert_eq!(app.editor.text(), "   ");
+    app.editor.set_text("compose");
+
+    app.key(stash_key());
+    let mut repeated = stash_key();
+    repeated.kind = KeyEventKind::Repeat;
+    app.key(repeated);
+    assert!(app.editor.text().is_empty());
+    app.key(stash_key());
+    assert_eq!(app.editor.text(), "compose");
+    assert!(app.pending.is_none());
+}
+
 #[test]
 fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
     let mut app = App {
@@ -1374,13 +1481,16 @@ fn pushed_selection_change_keeps_late_send_and_queue_results_with_their_agent() 
         result: Ok(()),
     });
     assert_eq!(app.editor.text(), "draft for b");
-    assert_eq!(app.drafts[&AgentId::from("agent-a")].text, "");
+    assert_eq!(app.drafts[&AgentId::from("agent-a")].editor.text(), "");
     app.complete(Completion::Interrupted {
         id: "agent-a".into(),
         result: Ok(vec!["queued for a".into()]),
     });
     assert_eq!(app.editor.text(), "draft for b");
-    assert_eq!(app.drafts[&AgentId::from("agent-a")].text, "queued for a");
+    assert_eq!(
+        app.drafts[&AgentId::from("agent-a")].editor.text(),
+        "queued for a"
+    );
 }
 
 #[test]
@@ -5458,7 +5568,7 @@ fn up_recalls_messages_sent_to_this_agent_and_down_returns_to_empty() {
         app.key(code(CrosstermKeyCode::Enter));
         assert!(matches!(app.pending.take(), Some(Work::Send(_))));
         app.mutation_pending = false;
-        app.editor.clear();
+        app.editor = Editor::default();
     }
     app.key(code(CrosstermKeyCode::Up));
     assert_eq!(app.editor.text(), "second");

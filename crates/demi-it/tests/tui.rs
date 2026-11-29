@@ -596,6 +596,70 @@ fn backspace_bytes_and_protocol_repeats_edit_once_per_event_across_terminal_susp
 }
 
 #[test]
+fn tui_stashes_a_prompt_for_an_interruption_with_legacy_and_kitty_keys() {
+    let (world, peer, mut terminal) = adversarial_world("stash", 28, 110);
+    const LEGACY_SHIFT_S: &[u8] = b"\x1bS";
+    const LEGACY_CTRL_S: &[u8] = b"\x1b\x13";
+    const KITTY_SHIFT_S: &[u8] = b"\x1b[115;4u";
+    const KITTY_ALT_CODE: &[u8] = b"\x1b[115:83;4u";
+    const KITTY_CTRL_S: &[u8] = b"\x1b[115;7u";
+
+    terminal.key(b"?");
+    wait_shown(&mut terminal, "alt+shift+s, alt+ctrl+s");
+    terminal.key(b"\x1b[27u");
+    terminal.key(b"i");
+    terminal.key(KITTY_CTRL_S);
+    wait_shown(&mut terminal, "Nothing to stash");
+
+    terminal.key(b"original answer");
+    terminal.key(LEGACY_SHIFT_S);
+    terminal.wait_for("stashed and cleared", WAIT, |t| {
+        t.shown("● stashed") && !t.shown("original answer")
+    });
+
+    terminal.key(b"\x1b[27u\x1b[27uji");
+    terminal.key(KITTY_CTRL_S);
+    wait_shown(&mut terminal, "Nothing to stash");
+    assert!(!terminal.shown("● stashed"));
+    assert!(!terminal.shown("original answer"));
+    terminal.key(b"\x1b[27u\x1b[27uki");
+    wait_shown(&mut terminal, "● stashed");
+
+    terminal.key(b"urgent aside");
+    terminal.key(KITTY_SHIFT_S);
+    wait_shown(&mut terminal, "Empty the editor to restore the stash");
+    assert!(terminal.shown("urgent aside"));
+    assert!(terminal.shown("● stashed"));
+    assert!(peer.sent().is_empty());
+
+    terminal.key(b"\r");
+    terminal.wait_for("only the aside was sent", WAIT, |t| {
+        peer.sent().len() == 1 && !t.shown("urgent aside")
+    });
+    assert_eq!(peer.sent()[0]["text"], "urgent aside");
+
+    for (restore, restash) in [
+        (LEGACY_CTRL_S, Some(KITTY_ALT_CODE)),
+        (KITTY_SHIFT_S, Some(KITTY_CTRL_S)),
+        (KITTY_CTRL_S, None),
+    ] {
+        terminal.key(restore);
+        terminal.wait_for("restored draft", WAIT, |t| {
+            t.shown("original answer") && !t.shown("● stashed")
+        });
+        if let Some(restash) = restash {
+            terminal.key(restash);
+            terminal.wait_for("stashed again", WAIT, |t| {
+                t.shown("● stashed") && !t.shown("original answer")
+            });
+        }
+    }
+    assert_eq!(peer.sent().len(), 1);
+    terminal.key(b"\x1b[27u\x1b[27u");
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
 fn freshly_typed_gw_selects_a_whole_word_and_changes_it_before_send() {
     let (world, peer, mut terminal) = adversarial_world("gw", 28, 110);
     terminal.key(b"ithe dog goes");

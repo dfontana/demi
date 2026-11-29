@@ -92,6 +92,34 @@ fn rendered_body(editor: &Editor, width: usize) -> Vec<String> {
 }
 
 #[test]
+fn prompt_stash_keeps_mode_selection_and_undo() {
+    let mut ed = Editor::new(" café\n  ");
+    press(&mut ed, "<esc>gglvll");
+    let text = ed.text();
+    let selection = ed.sel.clone();
+    assert_eq!(ed.mode(), Mode::Select);
+
+    let stash = ed.stash_prompt().unwrap();
+    assert_eq!(ed.mode(), Mode::Select);
+    assert_eq!(ed.text(), "");
+    press(&mut ed, "u");
+    assert_eq!(ed.text(), text);
+    assert_eq!(ed.sel, selection);
+    press(&mut ed, "U");
+    assert_eq!(ed.text(), "");
+
+    ed.restore_prompt(stash);
+    assert_eq!(ed.mode(), Mode::Select);
+    assert_eq!(ed.text(), text);
+    assert_eq!(ed.sel, selection);
+    press(&mut ed, "u");
+    assert_eq!(ed.text(), "");
+    press(&mut ed, "U");
+    assert_eq!(ed.text(), text);
+    assert_eq!(ed.sel, selection);
+}
+
+#[test]
 fn is_inserting_tracks_mode_without_changing_mode_api() {
     let mut ed = Editor::new("");
     assert!(ed.is_inserting());
@@ -1628,7 +1656,7 @@ fn external_editor_result_is_separately_undoable_and_cancels_prompts() {
 fn clear_resets_append_state_and_retains_literal_trailing_newlines() {
     let mut ed = Editor::new("abc");
     press(&mut ed, "<esc>gga");
-    ed.clear();
+    ed.set_text("");
     assert_eq!(ed.mode(), Mode::Insert);
     press(&mut ed, "x<esc>");
     assert_eq!(ed.cursor(), (0, 1));
@@ -1667,7 +1695,7 @@ fn editor_selection_offsets_are_scalar_and_keep_the_primary_internal() {
     let ranges = ed.selection_snapshot();
     assert_eq!(ranges, [(0, 4, 2)]);
     assert_eq!(ed.sel.primary_index(), 0);
-    ed.clear();
+    ed.set_text("");
     assert_eq!(ranges[0].1, 4);
     assert_eq!(
         ed.selection_snapshot()[0]

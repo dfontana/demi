@@ -23,6 +23,8 @@ The client starts the daemon when needed. When updating an existing installation
 4. Ask the original lead to fold and reap its disposable workers, keep its own workspace, and report the workspace path, full base and tip commit IDs, tests and known limits. Inspect that exact pair with jj, or open the lead's current unlanded stack with [external review](docs/OPERATIONS.md#external-review). `demi diff <agent>` shows a live workspace diff, not a pinned result.
 5. Land the reviewed stack yourself with jj, or directly ask the director or lead to do it. For a local landing, identify the repo, bookmark and reviewed base and tip. You can also authorize remote work, such as publishing a topic branch and opening a PR, in the same instruction or as a standing delegation. The agent verifies the target and acts within that scope; review acceptance alone is not approval. Quit the TUI with `q` from the tree.
 
+In the message composer, `Alt+Shift+S` or `Alt+Ctrl+S` sets aside one draft per agent until you restore it into an empty composer. Stashes are kept only while this TUI is open.
+
 Use `?` outside the input for keys, Space for leader actions, and `demi --help` or `demi <command> --help` for the CLI. Set owner preferences in [Demi's config file](docs/OPERATIONS.md#configuration-and-state). See [build storage](docs/STORAGE.md) to configure Cargo output or clean up build files.
 
 [Design constraints](docs/DESIGN.md) · [Upstream integration notes](docs/REFERENCE.md) · [Contributing](AGENTS.md)

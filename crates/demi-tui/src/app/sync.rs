@@ -1057,8 +1057,8 @@ impl App {
         }
     }
 
-    /// Switches the shared editor to the selected agent, keeping each draft
-    /// and revision bound to its owner.
+    /// Switches the composer to the selected agent. Keep the whole editor
+    /// with its draft so undo cannot pull another agent's text into this pane.
     pub(super) fn sync_editor_agent(&mut self) {
         if self.editor_agent == self.selected {
             return;
@@ -1073,10 +1073,11 @@ impl App {
 
         let was_unbound = self.editor_agent.is_none();
         if let Some(previous) = self.editor_agent.take() {
+            self.editor.finish_edit();
             self.drafts.insert(
                 previous,
                 AgentDraft {
-                    text: self.editor.text(),
+                    editor: std::mem::take(&mut self.editor),
                     revision: self.editor_revision,
                 },
             );
@@ -1084,14 +1085,13 @@ impl App {
 
         if let Some(next) = self.selected.clone() {
             if let Some(draft) = self.drafts.remove(&next) {
-                self.editor.set_text(&draft.text);
+                self.editor = draft.editor;
                 self.editor_revision = draft.revision;
             } else if !was_unbound {
-                self.editor.clear();
                 self.editor_revision = 0;
             }
         } else {
-            self.editor.clear();
+            self.editor = Default::default();
             self.editor_revision = 0;
         }
         self.editor_agent = self.selected.clone();
@@ -1101,17 +1101,15 @@ impl App {
     fn clear_sent_draft(&mut self, id: &AgentId, revision: u64) {
         if self.editor_agent.as_ref() == Some(id) {
             if self.editor_revision == revision {
-                // Not `Editor::clear`, which also enters Insert mode: an Esc
-                // pressed while this send was in flight left it, and a late
-                // reply must not undo it. A submit from Insert mode stays in
-                // Insert mode either way.
+                // Keep the mode: a late reply must not undo an Esc pressed
+                // while this send was in flight.
                 self.editor.set_text("");
                 self.editor_revision += 1;
             }
         } else if let Some(draft) = self.drafts.get_mut(id)
             && draft.revision == revision
         {
-            draft.text.clear();
+            draft.editor.set_text("");
             draft.revision += 1;
         }
     }
@@ -1122,33 +1120,21 @@ impl App {
             return 0;
         }
 
-        let active = self.editor_agent.as_ref() == Some(id);
-        let (mut draft, revision) = if active {
-            (self.editor.text(), self.editor_revision)
+        let (editor, revision) = if self.editor_agent.as_ref() == Some(id) {
+            (&mut self.editor, &mut self.editor_revision)
         } else {
-            let draft = self.drafts.remove(id).unwrap_or_default();
-            (draft.text, draft.revision)
+            let draft = self.drafts.entry(id.clone()).or_default();
+            (&mut draft.editor, &mut draft.revision)
         };
         // As in Pi: the queued messages first, then whatever was being typed.
+        let draft = editor.text();
         let mut restored = cleared.join("\n\n");
         if !draft.trim().is_empty() {
             restored.push_str("\n\n");
             restored.push_str(&draft);
         }
-        draft = restored;
-        let revision = revision + 1;
-        if active {
-            self.editor.set_text(&draft);
-            self.editor_revision = revision;
-        } else {
-            self.drafts.insert(
-                id.clone(),
-                AgentDraft {
-                    text: draft,
-                    revision,
-                },
-            );
-        }
+        editor.set_text(&restored);
+        *revision += 1;
         self.dirty = true;
         cleared.len()
     }

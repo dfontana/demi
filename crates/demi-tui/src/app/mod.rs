@@ -245,7 +245,7 @@ impl Default for Link {
 
 #[derive(Default)]
 struct AgentDraft {
-    text: String,
+    editor: Editor,
     revision: u64,
 }
 
@@ -617,6 +617,7 @@ struct App {
     selected: Option<AgentId>,
     editor_agent: Option<AgentId>,
     drafts: HashMap<AgentId, AgentDraft>,
+    prompt_stashes: HashMap<AgentId, editor::StashedPrompt>,
     staged_review_notes:
         HashMap<(demi_protocol::ids::WorkspaceId, std::path::PathBuf, String), String>,
     /// The last selected agent in each independent root conversation.
@@ -705,6 +706,7 @@ impl Default for App {
             selected: None,
             editor_agent: None,
             drafts: HashMap::new(),
+            prompt_stashes: HashMap::new(),
             staged_review_notes: HashMap::new(),
             root_selection: HashMap::new(),
             pending_root_focus: None,
@@ -1402,6 +1404,14 @@ impl App {
             frame.buffer_mut(),
             input_border(self.focus, &self.editor),
         );
+        if self.prompt_stashes.contains_key(&agent.id) && input_area.width >= 13 {
+            frame.buffer_mut().set_string(
+                input_area.x + 1,
+                input_area.y,
+                " ● stashed ",
+                theme::ACCENT,
+            );
+        }
         if self.focus == Focus::Inbox {
             // The inbox takes the main panel; the agent input remains visible
             // below it as another independently focusable pane.
@@ -1950,7 +1960,10 @@ mod tests {
         assert_eq!(app.editor_agent.as_ref(), Some(&selected));
         assert_eq!(app.editor.text(), "");
         assert_eq!(
-            app.drafts.get(&source).map(|draft| draft.text.as_str()),
+            app.drafts
+                .get(&source)
+                .map(|draft| draft.editor.text())
+                .as_deref(),
             Some("/custom")
         );
         assert!(app.popup.deferred_slash.is_none());

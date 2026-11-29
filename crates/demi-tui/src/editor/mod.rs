@@ -57,10 +57,8 @@ pub enum Outcome {
     Handled,
     /// Not the editor's key: offer it to the TUI keymap.
     Ignored,
-    /// `enter` / `alt+enter`: the host reads `text()` and sends it. `clear()`
-    /// empties the buffer and switches to Insert mode. When restoring state
-    /// asynchronously after an accepted request, use `set_text("")` to empty
-    /// the buffer without changing the mode.
+    /// `enter` / `alt+enter`: the host reads `text()` and sends it. An
+    /// accepted submission clears the draft without changing its mode.
     Submit(SubmitKind),
     /// `esc` in Normal mode: the host's to handle (interrupt, unfocus).
     Escape,
@@ -127,6 +125,12 @@ enum Pending {
 
 /// Owned `gw` labels (text, scalar offset) and an optional typed prefix.
 pub(crate) type JumpLabels = (Vec<(String, usize)>, Option<char>);
+
+/// A saved prompt's exact text and selection, not its mode or undo history.
+pub(crate) struct StashedPrompt {
+    text: String,
+    selection: Selection,
+}
 
 pub struct Editor {
     /// Always ends in a protected private CRLF sentinel.
@@ -238,9 +242,9 @@ impl Editor {
         self.replace(0, usize::MAX, text, usize::MAX);
     }
 
-    /// Closes the open undo group and drops pending state before an edit
-    /// that is its own undo group.
-    fn begin_edit(&mut self) {
+    /// Close the open undo group and drop transient commands before a
+    /// separate edit or when leaving this agent's draft.
+    pub(crate) fn finish_edit(&mut self) {
         self.reset_vertical_goal();
         self.cancel_pending();
         self.restore_cursor = false;
@@ -250,17 +254,37 @@ impl Editor {
     /// Replaces the chars `from..to` of the input with `text` and puts the
     /// cursor `cursor` chars into it (a completion); undoable.
     pub fn replace(&mut self, from: usize, to: usize, text: &str, cursor: usize) {
-        self.begin_edit();
+        self.finish_edit();
         let end = self.body().len_chars();
         let from = from.min(end);
         let to = to.clamp(from, end);
+        let cursor = from + cursor.min(text.chars().count());
+        self.replace_selected(from, to, text, Selection::point(cursor));
+    }
+
+    fn replace_selected(&mut self, from: usize, to: usize, text: &str, selection: Selection) {
         let tx = Transaction::change(
             &self.doc,
             [(from, to, Some(Tendril::from(text)))].into_iter(),
         );
-        let cursor = from + cursor.min(text.chars().count());
-        self.apply(tx.with_selection(Selection::point(cursor)));
+        self.apply(tx.with_selection(selection));
         self.commit();
+    }
+
+    pub(crate) fn stash_prompt(&mut self) -> Option<StashedPrompt> {
+        let text = self.text();
+        if text.trim().is_empty() {
+            return None;
+        }
+        self.finish_edit();
+        let selection = self.sel.clone();
+        self.replace_selected(0, self.body().len_chars(), "", Selection::point(0));
+        Some(StashedPrompt { text, selection })
+    }
+
+    pub(crate) fn restore_prompt(&mut self, prompt: StashedPrompt) {
+        self.finish_edit();
+        self.replace_selected(0, self.body().len_chars(), &prompt.text, prompt.selection);
     }
 
     /// Helix `paste_bracketed_value`: literal terminal paste with CRLF/CR/LF
@@ -270,7 +294,7 @@ impl Editor {
     /// No characters are dispatched as keys, and one paste is one undo group,
     /// isolated from typing before and after it.
     pub fn paste(&mut self, text: &str) {
-        self.begin_edit();
+        self.finish_edit();
         if text.is_empty() {
             return;
         }
@@ -299,15 +323,6 @@ impl Editor {
         self.apply(tx);
         self.commit();
         self.exit_select();
-    }
-
-    /// Empties the buffer and switches to Insert mode.
-    ///
-    /// When restoring state asynchronously after an accepted request, use
-    /// `set_text("")` to empty the buffer without changing the mode.
-    pub fn clear(&mut self) {
-        self.set_text("");
-        self.mode = Mode::Insert;
     }
 
     /// Mode indicator for the border: `INSERT`, `NORMAL`, `SELECT (n)`.

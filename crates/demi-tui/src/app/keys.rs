@@ -14,11 +14,12 @@ use crate::files::{AtToken, Entry, Query};
 use crate::terminal::input_key;
 use crate::worker::{Work, Worker, spawn_listing};
 use crossterm::event::KeyCode as CrosstermKeyCode;
-use crossterm::event::{KeyEvent, KeyModifiers};
+use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::Role;
 use demi_protocol::control::{AgentCommand, AgentControl, CommandAction, ModelsResult};
 use demi_protocol::daemon::{SendMode, StopMode};
 use demi_protocol::ids::AgentId;
+use std::collections::hash_map::Entry as MapEntry;
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
@@ -61,6 +62,7 @@ impl App {
             || self.route_alt_up(key)
             || self.route_interrupt_key(key)
             || self.route_help_key(key)
+            || self.route_prompt_stash(key)
         {
             return None;
         }
@@ -589,6 +591,50 @@ impl App {
             CrosstermKeyCode::Esc if self.hit_rects.narrow => self.focus = Focus::Tree,
             _ => {}
         }
+    }
+
+    fn route_prompt_stash(&mut self, key: KeyEvent) -> bool {
+        let alt = KeyModifiers::ALT;
+        // Legacy Alt+Shift+S and kitty alternate keys can arrive as uppercase
+        // S; crossterm drops the explicit Shift bit for kitty's alternate code.
+        if !matches!(key.code, CrosstermKeyCode::Char('s' | 'S'))
+            || !(key.modifiers == (alt | KeyModifiers::CONTROL)
+                || key.modifiers == (alt | KeyModifiers::SHIFT)
+                || (key.code == CrosstermKeyCode::Char('S') && key.modifiers == alt))
+        {
+            return false;
+        }
+        // Never reinterpret a modified S as the leader's unmodified `s`
+        // (park), or let it cancel a pending command in the inbox editor.
+        self.clear_leader();
+        if self.focus != Focus::Input || key.kind != KeyEventKind::Press {
+            return true;
+        }
+        let Some(id) = self.editor_agent.clone() else {
+            self.set_status(NO_AGENT_SELECTED.into());
+            return true;
+        };
+        match self.prompt_stashes.entry(id) {
+            MapEntry::Occupied(stash) if self.editor.text().is_empty() => {
+                self.editor.restore_prompt(stash.remove());
+            }
+            MapEntry::Occupied(_) => {
+                self.set_status("Empty the editor to restore the stash; both drafts kept".into());
+                return true;
+            }
+            MapEntry::Vacant(slot) => {
+                let Some(prompt) = self.editor.stash_prompt() else {
+                    self.set_status("Nothing to stash".into());
+                    return true;
+                };
+                slot.insert(prompt);
+            }
+        }
+        self.editor_revision += 1;
+        self.history_pos = None;
+        self.reset_popup_choice();
+        self.set_status(String::new());
+        true
     }
 
     pub(super) fn input_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {

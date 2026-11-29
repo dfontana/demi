@@ -118,6 +118,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("shift+enter, ctrl+j", "new line"),
             ("esc", "normal mode / leave input"),
             ("ctrl+g", "edit in $EDITOR"),
+            ("alt+shift+s, alt+ctrl+s", "stash / restore prompt"),
             ("/", "slash commands: ↑/↓ choose, tab complete"),
             ("@", "paths: ↑/↓ choose, tab/enter insert, esc close"),
             ("/model, /thinking + space", "open the picker"),
