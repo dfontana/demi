@@ -4,9 +4,21 @@
 
 ## Install and start
 
-Use the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml), a C build toolchain, and Pi on `PATH`. Use [jj](https://jj-vcs.github.io/jj/) for linked workspaces and [zmx](https://github.com/neurosnap/zmx) for interactive attach. On macOS, install the Xcode Command Line Tools for the C build dependencies. Linux and macOS are the supported targets; a Linux test is not a real-Mac check.
+Put Pi on `PATH`, along with [jj](https://jj-vcs.github.io/jj/) for linked workspaces and [zmx](https://github.com/neurosnap/zmx) for interactive attach.
 
-From this checkout, for a fresh install:
+The [private GitHub releases](https://github.com/dfontana/demi/releases) provide `demi` for Linux x64 and ARM64 (glibc 2.39 or newer, the Ubuntu 24.04 baseline; not Alpine/musl), and for Apple Silicon on macOS (built and CLI-smoke-tested on macOS 15 runners). Extract the matching archive and put its `demi` binary on `PATH`, or use [mise](https://mise.jdx.dev/):
+
+```sh
+mise use --global github:dfontana/demi@latest
+mise exec -- demi --version
+mise exec -- demi
+```
+
+**macOS known issue in v0.0.1:** Stopping or attaching to an agent may leave its writer cleanup unproven, blocking later work on that session. Do not bypass the writer fence. Use Linux if you need reliable stop or attach behavior.
+
+The mise GitHub backend needs a [GitHub credential](https://mise.jdx.dev/dev-tools/github-tokens.html) with read access to this private repository's contents (for example, an existing credential supplied via `MISE_GITHUB_TOKEN`). Anonymous access won't work. If mise isn't authenticated, download the archive from GitHub while signed in.
+
+For older Linux distributions, Intel Macs, or development, build from a checkout with the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) and a C build toolchain (Xcode Command Line Tools on macOS):
 
 ```sh
 cargo install --locked --path crates/demi
@@ -29,4 +41,4 @@ In the input, type `/model ` and start typing to filter the selected agent's Pi 
 
 Use `?` outside the input for keys, Space for leader actions, and `demi --help` or `demi <command> --help` for the CLI. Set owner preferences in [Demi's config file](docs/OPERATIONS.md#configuration-and-state). See [build storage](docs/STORAGE.md) to configure Cargo output or clean up build files.
 
-[Design constraints](docs/DESIGN.md) · [Upstream integration notes](docs/REFERENCE.md) · [Contributing](AGENTS.md)
+[Cut a release](docs/OPERATIONS.md#cut-a-release) · [Design constraints](docs/DESIGN.md) · [Upstream integration notes](docs/REFERENCE.md) · [Contributing](AGENTS.md)

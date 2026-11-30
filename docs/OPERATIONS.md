@@ -84,6 +84,32 @@ For a **breaking protocol or writer-lifecycle upgrade**, first use the **old** r
 
 The former feature-review CLI, TUI view, bridge tool and RPCs have been removed without replacement in protocol 8, which refuses older clients and bridges. Upgrade the daemon and CLI/TUI together and relaunch Pi with the matching embedded bridge. Remove `publish_feature_handoff` from any explicit tool selections or scripts that reference it. Any legacy `reviews.db` and its SQLite sidecars in the state directory are left untouched and unused; preserve them together in a quiesced backup if you need the old records.
 
+## Cut a release
+
+1. Set `[workspace.package].version` in `Cargo.toml` to the next stable version (`MAJOR.MINOR.PATCH`) and refresh `Cargo.lock`. Wait for the [release workflow](../.github/workflows/release.yml) on the PR to pass the full workspace suite on Linux x64 and to build and smoke-test all three native archives, then land the reviewed change on `dfontana/demi`'s `main`.
+2. As the repository owner, confirm that `origin` is `dfontana/demi`, that `main@origin` is the reviewed release commit, and that the version hasn't already been tagged or released. Create and push only the matching lightweight tag, e.g. for version `0.0.1`:
+
+   ```sh
+   jj git fetch --remote origin
+   jj log -r main@origin
+   jj tag set v0.0.1 -r main@origin
+   jj git push --remote origin --tag v0.0.1
+   ```
+
+3. Watch the `release` Actions run for the tag. The publish job requires the tag to point directly at the tested commit on canonical `main` history. For `v0.0.1` it also verifies the draft contains the macOS writer guard warning. Verify that the [release](https://github.com/dfontana/demi/releases) is published, not a draft or prerelease, and has exactly these assets (each contains only `demi` at the archive root):
+
+   - `demi-x86_64-unknown-linux-gnu.tar.gz`
+   - `demi-aarch64-unknown-linux-gnu.tar.gz`
+   - `demi-aarch64-apple-darwin.tar.gz`
+
+   If mise is authenticated, smoke-test the exact published version: `mise exec github:dfontana/demi@0.0.1 -- demi --version` should print `demi 0.0.1`.
+
+This workflow publishes only on canonical owner tag pushes; PRs and manual runs just build and upload workflow artifacts. Publishing uses the same repository's workflow token, with write access only in the publish job. No custom secret is required. The repository and release downloads remain private.
+
+Don't pre-create a release, move a release tag, or edit assets during a run. The workflow will not overwrite an existing draft or release. If a failed run left a draft, verify it belongs to that run, delete **only the draft** (keep the tag), then rerun the failed job. Fix a bad published release with a new version and tag.
+
+The Linux artifacts use glibc because that is the native build and test environment; a static musl build and its runtime behavior (including clipboard and bundled SQLite) aren't verified. Ubuntu 24.04 is the supported prebuilt baseline; build from source on older distributions or other libc environments rather than assuming binary compatibility.
+
 ## Remove an agent or a workspace
 
 Stop the agent and deal with children and other workspace users first. A standalone owner forget can leave dormant agents without a usable workspace; combined removal refuses other registered users even while dormant. Inspect or preserve the work before selecting destruction:

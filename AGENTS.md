@@ -9,7 +9,7 @@
 ## Design constraints
 
 - **Demi is a dispatcher, not a harness.** Never add an agent loop, provider client, tool implementation, prompt/context management or compaction. Those belong in Pi, Claude Code or a harness extension.
-- Linux and macOS are equally first-class; no Windows. You develop on Linux; macOS is verified by the owner's real-Mac check (there is no CI, by the owner's choice). Write no hand-written OS-specific code paths (`cfg(target_os)`): use cross-Unix crates (`nix` POSIX APIs, `notify-rust`, `arboard`, tokio). Use XDG paths on both OSes. If an OS-specific branch seems unavoidable, stop and raise it with the owner.
+- Linux and macOS are equally first-class; no Windows. You develop on Linux; the release workflow runs the full test suite on Linux x64 and builds and smoke-tests archives on the three native runners. The owner's real-Mac check is still required for interactive macOS validation. Write no hand-written OS-specific code paths (`cfg(target_os)`): use cross-Unix crates (`nix` POSIX APIs, `notify-rust`, `arboard`, tokio). Use XDG paths on both OSes. If an OS-specific branch seems unavoidable, stop and raise it with the owner.
 - Respect the [architecture boundary](docs/DESIGN.md#3-architecture-boundary). Only `demi-adapters` knows harness wire formats, and rendering sees only `demi-protocol` types. The Pi bridge stays thin and uses types generated from the Rust schema.
 - Harness session files are the truth. One writer per session (the attach lease). Never replay or auto-resume work. Persist intent before external work, and reconcile on start.
 - Every jj command Demi runs sets `snapshot.auto-update-stale=false`. Never delete a directory Demi didn't create.
@@ -30,7 +30,7 @@ node bridge/node_modules/typescript/bin/tsc -p bridge  # provision first (bridge
 
 Use the toolchain pinned in `rust-toolchain.toml`; set `RUSTUP_TOOLCHAIN` to that pin if the shell exports a different version. Keep the pin and `Cargo.lock` checked in. Never share a Cargo target between jj working copies: Cargo can then run another checkout's test binaries. Keep disposable output outside the working copy; use the launch's [cache directory](docs/STORAGE.md) when available.
 
-Check codecs against fixtures, the daemon and writer lifecycle against the fake harness, workspace behavior in disposable jj repos, and the TUI in a PTY. Tests must not need credentials or the network, or touch the owner's real repos, harness sessions or Demi state. Use temporary HOME/XDG state. Live harness calls and fixture recording need explicit owner authorization. Never commit databases, credentials, process logs or build output. Only real-Mac evidence counts as a macOS runtime check.
+Check codecs against fixtures, the daemon and writer lifecycle against the fake harness, workspace behavior in disposable jj repos, and the TUI in a PTY. Tests must not need credentials or the network, or touch the owner's real repos, harness sessions or Demi state. Use temporary HOME/XDG state. Live harness calls and fixture recording need explicit owner authorization. Never commit databases, credentials, process logs or build output. Report hosted macOS build and smoke-test evidence separately from the owner's interactive macOS runtime check.
 
 For docs-only changes, validate links and claims against the source; do not build or launch live agents just to substantiate existing behavior.
 
