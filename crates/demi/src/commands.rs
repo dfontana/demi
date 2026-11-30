@@ -505,7 +505,7 @@ fn stop(c: &mut Client, a: &AgentRow, kill: bool) -> Result<()> {
 
 fn resume(c: &mut Client, agents: Vec<String>, all: bool) -> Result<()> {
     if !all {
-        return each_agent(c, agents, "resumed", resume_one);
+        return each_agent(c, agents, "resumed", |c, a| resume_one(c, a, true));
     }
     let rows = c.agents()?;
     let targets = demi_tui::resume_all_order(&rows)
@@ -522,11 +522,11 @@ fn resume(c: &mut Client, agents: Vec<String>, all: bool) -> Result<()> {
     if targets.is_empty() {
         outln!("no interrupted or rate-limited agents");
     }
-    each_target(c, targets, "resumed", resume_one)
+    each_target(c, targets, "resumed", |c, a| resume_one(c, a, false))
 }
 
-fn resume_one(c: &mut Client, a: &AgentRow) -> Result<()> {
-    c.resume(&a.id)?;
+fn resume_one(c: &mut Client, a: &AgentRow, repair: bool) -> Result<()> {
+    c.resume(&a.id, repair)?;
     resumed_line(c, a)
 }
 

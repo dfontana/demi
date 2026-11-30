@@ -62,7 +62,7 @@ methods! {
     AGENTS_DEQUEUE: "agents.dequeue", IdParams => InterruptResult;
     AGENTS_STOP: "agents.stop", StopParams => Empty;
     AGENTS_REMOVE: "agents.remove", RemoveParams => RemoveResult;
-    AGENTS_RESUME: "agents.resume", IdParams => Empty;
+    AGENTS_RESUME: "agents.resume", ResumeParams => Empty;
     WORKSPACES_DIFF: "workspaces.diff", IdParams => String;
     WORKSPACES_UNLANDED_REVIEW_TARGET: "workspaces.unlandedReviewTarget", ReviewTargetParams => Option<ReviewTarget>;
     WORKSPACES_FORGET: "workspaces.forget", ForgetWorkspaceParams => ForgetWorkspaceResult;

@@ -18,6 +18,8 @@ const MAX_GENERATION: usize = 128;
 pub enum Proof {
     NoSpawn,
     Reaped,
+    GroupGone,
+    OwnerVerifiedStopped,
 }
 
 impl Proof {
@@ -25,6 +27,8 @@ impl Proof {
         match self {
             Self::NoSpawn => "no-spawn",
             Self::Reaped => "reaped",
+            Self::GroupGone => "group-gone",
+            Self::OwnerVerifiedStopped => "owner-verified-stopped",
         }
     }
 }
@@ -69,6 +73,11 @@ fn open_lock(agent_dir: &Path, create: bool) -> io::Result<File> {
 /// Raw, nonblocking flock; use `acquire` if the caller intends to start a writer.
 pub fn try_lock(agent_dir: &Path) -> io::Result<File> {
     lock(open_lock(agent_dir, true)?)
+}
+
+/// Recovery must never manufacture a missing lock inode.
+pub(crate) fn lock_existing(agent_dir: &Path) -> io::Result<File> {
+    lock(open_lock(agent_dir, false)?)
 }
 
 /// A lock-only liveness probe. A free lock does NOT imply it is safe to write.
@@ -130,7 +139,7 @@ pub(crate) fn validate_generation(generation: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn read_record(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> io::Result<Option<String>> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -146,14 +155,19 @@ fn read_record(path: &Path) -> io::Result<Option<String>> {
         ));
     }
     let mut record = String::new();
-    file.take((MAX_GENERATION + 32) as u64)
-        .read_to_string(&mut record)?;
+    file.take((limit + 1) as u64).read_to_string(&mut record)?;
+    if record.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized writer record",
+        ));
+    }
     Ok(Some(record))
 }
 
 /// The durable may-start pointer, including completed generations.
 pub fn active_generation(agent_dir: &Path) -> io::Result<Option<String>> {
-    read_record(&agent_dir.join(MAY_START))?
+    read_bounded(&agent_dir.join(MAY_START), MAX_GENERATION + 1)?
         .map(|record| {
             let generation = record.strip_suffix('\n').ok_or_else(|| {
                 io::Error::new(
@@ -175,10 +189,20 @@ fn proof_path(agent_dir: &Path, generation: &str) -> PathBuf {
 /// Inspect an exact generation regardless of what generation is currently armed.
 pub fn proof(agent_dir: &Path, generation: &str) -> io::Result<Option<Proof>> {
     validate_generation(generation)?;
-    let Some(text) = read_record(&proof_path(agent_dir, generation))? else {
+    let Some(text) = read_bounded(&proof_path(agent_dir, generation), MAX_GENERATION + 32)? else {
         return Ok(None);
     };
-    for kind in [Proof::NoSpawn, Proof::Reaped] {
+    for kind in [
+        Proof::NoSpawn,
+        Proof::Reaped,
+        Proof::GroupGone,
+        Proof::OwnerVerifiedStopped,
+    ] {
+        if matches!(kind, Proof::GroupGone | Proof::OwnerVerifiedStopped)
+            && !generation.starts_with("headless-")
+        {
+            continue;
+        }
         if text == format!("{generation} {}\n", kind.as_str()) {
             return Ok(Some(kind));
         }

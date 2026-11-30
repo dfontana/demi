@@ -115,8 +115,15 @@ impl Client {
         self.by_id(method::AGENTS_DEQUEUE, id, "decode dequeue")
     }
 
-    pub(crate) fn resume(&mut self, id: &AgentId) -> CallResult<Empty> {
-        self.by_id(method::AGENTS_RESUME, id, "decode resume")
+    pub(crate) fn resume(&mut self, id: &AgentId, repair: bool) -> CallResult<Empty> {
+        self.request(
+            method::AGENTS_RESUME,
+            &demi_protocol::daemon::ResumeParams {
+                id: id.clone(),
+                repair,
+            },
+            "decode resume",
+        )
     }
 
     pub(crate) fn commands(&mut self, id: &AgentId) -> CallResult<Vec<AgentCommand>> {

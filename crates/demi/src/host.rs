@@ -191,8 +191,8 @@ impl demi_tui::Host for TuiHost {
         self.rpc(|c| c.agent(id)).map(|r| r.row.lifecycle)
     }
 
-    fn resume(&mut self, id: &AgentId) -> Result<()> {
-        self.rpc(|c| c.resume(id)).map(drop)
+    fn resume(&mut self, id: &AgentId, repair: bool) -> Result<()> {
+        self.rpc(|c| c.resume(id, repair)).map(drop)
     }
 
     fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace) -> Result<RemoveResult> {

@@ -142,6 +142,7 @@ pub enum Cmd {
         reply: oneshot::Sender<Result<()>>,
     },
     Resume {
+        repair: bool,
         reply: oneshot::Sender<Result<()>>,
     },
     Transcript {
@@ -205,7 +206,7 @@ impl Cmd {
             Self::Deliver { reply, .. }
             | Self::Respond { reply, .. }
             | Self::Stop { reply, .. }
-            | Self::Resume { reply } => reply_error(reply, error),
+            | Self::Resume { reply, .. } => reply_error(reply, error),
             Self::Compact { reply, .. } => reply_error(reply, error),
             Self::Configure { reply, .. } => reply_error(reply, error),
             Self::Models { reply } => reply_error(reply, error),
@@ -757,8 +758,8 @@ impl Actor {
             }
             Cmd::Stop { mode, reply } => self.stop(mode, None, Some(reply)).await,
             Cmd::RetireDirector { reply } => self.retire_director(reply).await,
-            Cmd::Resume { reply } => {
-                let _ = reply.send(self.resume().await);
+            Cmd::Resume { repair, reply } => {
+                let _ = reply.send(self.resume(repair).await);
             }
             Cmd::Transcript {
                 before,

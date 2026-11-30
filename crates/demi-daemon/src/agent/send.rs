@@ -560,7 +560,7 @@ impl Actor {
 
     /// Relaunches a stopped agent. An agent cut off mid-turn gets the resume
     /// message (DESIGN §4 Resume); nothing is replayed.
-    pub(super) async fn resume(&mut self) -> Result<()> {
+    pub(super) async fn resume(&mut self, repair: bool) -> Result<()> {
         if self.conn.is_some() {
             // A rate-limit stop shows `stopped` before Pi has exited.
             return Err(if self.stopping.is_some() {
@@ -575,6 +575,9 @@ impl Actor {
             Lifecycle::Attached | Lifecycle::Queued | Lifecycle::Starting
         ) {
             return Err("the agent is not stopped".into());
+        }
+        if repair && matches!(rec.lifecycle, Lifecycle::Interrupted { .. }) {
+            crate::recovery::targeted(&self.d, &rec, self.launch)?;
         }
         let resume = self.resume_text(&rec).or_else(|| {
             // A cancelled, never-launched dispatch still has its original task.

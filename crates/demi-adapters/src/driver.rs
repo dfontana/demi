@@ -48,6 +48,10 @@ pub enum ControlResponse {
 
 pub trait Harness: Debug + Send + Sync {
     fn id(&self) -> HarnessId;
+    /// Whether this configuration launches the standard Pi writer directly.
+    fn direct_pi(&self) -> bool {
+        false
+    }
     /// The session a new agent starts on.
     fn new_session(&self, agent: &AgentId) -> SessionRef;
     /// The harness argv for one launch. Prepares what the launch needs on

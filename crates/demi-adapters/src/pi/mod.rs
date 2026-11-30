@@ -18,4 +18,4 @@ pub use codec::{
     DEFAULT_RATE_LIMIT_PATTERNS, Decoded, EncodeError, MAX_IMAGE_BASE64, PiCodec, PiResponse,
 };
 pub use commands::{builtin_commands, validate_prompt};
-pub use harness::{PiHarness, validate_thinking, validate_tools};
+pub use harness::{PiHarness, matches_headless_session, validate_thinking, validate_tools};

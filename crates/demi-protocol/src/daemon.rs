@@ -215,6 +215,15 @@ pub struct IdParams {
     pub id: AgentId,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeParams {
+    pub id: AgentId,
+    /// Opt-in from a targeted owner CLI/TUI action, never resume-all.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair: bool,
+}
+
 /// `agents.resolve`: an agent by exact name, else by a unique id prefix
 /// (case-insensitive). Names are unique; a prefix matching several agents is
 /// refused (DESIGN §5).

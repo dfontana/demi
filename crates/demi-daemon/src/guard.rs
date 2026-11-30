@@ -356,7 +356,11 @@ pub unsafe fn entry(args: impl IntoIterator<Item = OsString>) -> io::Result<Exit
     })();
     match start {
         Ok((mut child, null)) => {
-            let stdio = discard_stdio(&null);
+            // A killed guard can lose the flock before Pi exits. Record the
+            // actual child's group before announcing success. If publishing
+            // fails, take the ordinary stop/reap failure path below.
+            let stdio = crate::recovery::witness(&lock, &agent_dir, &generation, child.id())
+                .and_then(|()| discard_stdio(&null));
             let mut packet = [0; 5];
             packet[0] = EXEC_OK;
             if let Err(error) = &stdio {

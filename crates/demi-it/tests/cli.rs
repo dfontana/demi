@@ -718,6 +718,157 @@ fn daemon_sigterm_drains_the_guard_before_releasing_writer_authority() {
 }
 
 #[test]
+fn legacy_no_pid_requires_exact_offline_evidence_and_targeted_owner() {
+    use std::os::unix::fs::MetadataExt;
+    let mut w = World::sandbox();
+    w.start_daemon(&[]);
+    w.expect_prompt("legacy repair", "history anchor");
+    w.ok(&["dispatch", "legacy repair"]);
+    let row = w.idle("w1");
+    let id = row["id"].as_str().unwrap();
+    let child = pi_pid(&w, id, 1);
+    let dir = w.agent_dir(id);
+    w.kill_daemon();
+    wait_for_child_exit(child);
+    let proof = dir.join("writer.headless-1.proof");
+    assert!(wait(|| proof.exists()));
+    // Reconstruct a legacy unproved fence *after* observing the fixture exit.
+    fs::remove_file(&proof).unwrap();
+    fs::remove_file(dir.join("writer.headless-1.group.json")).unwrap();
+    w.start_daemon(&[]);
+    assert_eq!(w.row("w1")["lifecycle"]["state"], "interrupted");
+    let refused = w.demi(&["resume", "w1"]);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("no group witness"));
+    let lock = fs::File::open(dir.join("shim.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let meta = lock.metadata().unwrap();
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(dir.join("launch.1.json")).unwrap()).unwrap();
+    let argv = manifest["argv"].as_array().unwrap();
+    let session = &argv[argv.iter().position(|s| s == "--session").unwrap() + 1];
+    let attested = dir.join("writer.headless-1.owner-attestation.json");
+    let mut receipt = json!({"agent_id":id,"generation":"headless-1","session_file":session,"lock_dev":meta.dev(),"lock_ino":meta.ino(),"finding":"owner-verified-stopped"});
+    fs::write(&attested, receipt.to_string()).unwrap();
+    assert!(!w.demi(&["resume", "w1"]).status.success());
+    drop(lock);
+    assert!(!w.demi(&["resume", "--all"]).status.success());
+    assert!(
+        w.agent_client(id)
+            .request("agents.resume", json!({"id":id,"repair":true}))
+            .is_err()
+    );
+    receipt["generation"] = json!("headless-2");
+    fs::write(&attested, receipt.to_string()).unwrap();
+    assert!(!w.demi(&["resume", "w1"]).status.success());
+    receipt["generation"] = json!("headless-1");
+    fs::write(&attested, receipt.to_string()).unwrap();
+    // A corrupt group record is not "no record"; never fall through to legacy.
+    let group = dir.join("writer.headless-1.group.json");
+    fs::write(&group, "{broken").unwrap();
+    assert!(!w.demi(&["resume", "w1"]).status.success());
+    fs::remove_file(group).unwrap();
+    let lock_path = dir.join("shim.lock");
+    let original = dir.join("saved.lock");
+    fs::rename(&lock_path, &original).unwrap();
+    assert!(!w.demi(&["resume", "w1"]).status.success());
+    assert!(
+        !lock_path.exists(),
+        "repair must not create a replacement lock"
+    );
+    fs::File::create(&lock_path).unwrap();
+    assert!(!w.demi(&["resume", "w1"]).status.success());
+    fs::rename(original, lock_path).unwrap();
+    assert!(!proof.exists());
+    assert!(!dir.join("launch.2.json").exists());
+    w.ok(&["resume", "w1"]);
+    w.idle("w1");
+    assert_eq!(
+        fs::read_to_string(proof).unwrap(),
+        "headless-1 owner-verified-stopped\n"
+    );
+    assert!(w.ok(&["show", "w1"]).contains("history anchor"));
+}
+
+#[test]
+fn targeted_resume_refuses_live_orphan_then_proves_group_gone() {
+    let mut w = World::sandbox();
+    // Present the fake peer as a direct (exec, not daemonizing) Pi command.
+    use std::os::unix::fs::PermissionsExt;
+    let pi = w.path("pi");
+    fs::write(
+        &pi,
+        format!("#!/bin/sh\necho \"$PPID\" > \"$HOME/guard-$DEMI_AGENT_ID\"\nexec '{}' scripted-pi \"$@\"\n", BIN),
+    )
+    .unwrap();
+    fs::set_permissions(&pi, fs::Permissions::from_mode(0o700)).unwrap();
+    w.extra_env.extend([
+        (
+            "PATH".into(),
+            format!(
+                "{}:{}",
+                w.path("").display(),
+                std::env::var("PATH").unwrap()
+            ),
+        ),
+        ("DEMI_PI_COMMAND".into(), r#"["pi"]"#.into()),
+    ]);
+    w.start_daemon(&[]);
+    let gate = w.pi_gate("keep orphan alive after stdin EOF");
+    let mut exchange = common::pi_text_exchange("orphan case", "persisted");
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"wait":gate.path()}));
+    w.expect_case("worker", vec![exchange]);
+    w.ok(&["dispatch", "orphan case"]);
+    let row = w.idle("w1");
+    let id = row["id"].as_str().unwrap();
+    let dir = w.agent_dir(id);
+    let child = Pid::from_raw(pi_pid(&w, id, 1));
+    let guard: i32 = fs::read_to_string(w.path(&format!("home/guard-{id}")))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let daemon = w.daemon.as_ref().unwrap().id() as i32;
+    // This peer waits on a separate fixture socket even after stdin EOF.
+    let release = gate.wait_for_peer();
+    kill(Pid::from_raw(daemon), Signal::SIGSTOP).unwrap();
+    kill(Pid::from_raw(guard), Signal::SIGKILL).unwrap();
+    w.kill_daemon();
+    w.start_daemon(&[]);
+    assert_eq!(w.row("w1")["lifecycle"]["state"], "interrupted");
+    assert!(common::process_alive(child.as_raw()));
+    let refused = w.demi(&["resume", "w1"]);
+    assert!(!refused.status.success());
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert!(reason.contains("PID or group is live"), "{reason}");
+    assert!(!dir.join("writer.headless-1.proof").exists());
+    release.release();
+    wait_for_child_exit(child.as_raw());
+    // Do not interpret even vanished PIDs in a missing process domain.
+    let group = dir.join("writer.headless-1.group.json");
+    let witness = fs::read(&group).unwrap();
+    let mut ambiguous: Value = serde_json::from_slice(&witness).unwrap();
+    ambiguous["domain"] = Value::Null;
+    fs::write(&group, ambiguous.to_string()).unwrap();
+    assert!(!w.demi(&["resume", "w1"]).status.success());
+    fs::write(group, witness).unwrap();
+    assert!(!w.demi(&["resume", "--all"]).status.success());
+    assert!(!dir.join("launch.2.json").exists());
+    w.ok(&["resume", "w1"]);
+    w.idle("w1");
+    assert_eq!(
+        fs::read_to_string(dir.join("writer.headless-1.proof")).unwrap(),
+        "headless-1 group-gone\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("writer.may-start")).unwrap(),
+        "headless-2\n"
+    );
+}
+
+#[test]
 fn cli_crash_history_resume_park_remove_journey() {
     let world = World::sandbox();
     let reply = "persisted history anchor";

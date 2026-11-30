@@ -74,6 +74,27 @@ fn tools_with_bridge(tools: &str, role: Role) -> String {
     result.join(",")
 }
 
+/// Recognize the unambiguous session selection emitted by our RPC launcher.
+pub fn matches_headless_session(argv: &[String], session: &Path) -> bool {
+    let Some(file) = session.to_str() else {
+        return false;
+    };
+    let Some(dir) = session.parent().and_then(Path::to_str) else {
+        return false;
+    };
+    session.is_absolute()
+        && ["--mode", "--session", "--session-dir"].iter().all(|flag| {
+            argv.iter()
+                .filter(|arg| arg.split('=').next() == Some(flag))
+                .count()
+                == 1
+        })
+        && argv
+            .windows(6)
+            .skip(1)
+            .any(|args| args == ["--mode", "rpc", "--session", file, "--session-dir", dir])
+}
+
 #[derive(Debug, Clone)]
 pub struct PiHarness {
     /// The Pi command; Demi appends `--mode rpc --session …`.
@@ -102,6 +123,9 @@ impl PiHarness {
 }
 
 impl Harness for PiHarness {
+    fn direct_pi(&self) -> bool {
+        self.command == ["pi"]
+    }
     fn validate_thinking(&self, level: &str) -> Result<(), String> {
         validate_thinking(level)
     }

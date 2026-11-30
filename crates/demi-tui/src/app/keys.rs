@@ -423,7 +423,13 @@ impl App {
             }
             (LeaderAction::Resume, Some(id)) => {
                 let status = format!("Resuming {}…", self.agent_name(&id));
-                self.queue_lifecycle(Work::Resume(vec![id]), status);
+                self.queue_lifecycle(
+                    Work::Resume {
+                        ids: vec![id],
+                        repair: true,
+                    },
+                    status,
+                );
                 None
             }
             (LeaderAction::Board, _) => {
@@ -540,7 +546,7 @@ impl App {
             return;
         }
         let status = format!("Resuming {} agent(s)…", ids.len());
-        self.queue_lifecycle(Work::Resume(ids), status);
+        self.queue_lifecycle(Work::Resume { ids, repair: false }, status);
     }
 
     fn tree_key(&mut self, key: KeyEvent) {

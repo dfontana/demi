@@ -1145,9 +1145,10 @@ async fn call(
             .await?)
         }
         rpc_method::AGENTS_RESUME => {
-            let p: IdParams = params(p)?;
+            let p: demi_protocol::daemon::ResumeParams = params(p)?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "resume")?;
-            ask(d, &p.id, |reply| Cmd::Resume { reply }).await?;
+            let repair = p.repair && is_owner_client(caller_kind, caller_id.as_ref());
+            ask(d, &p.id, |reply| Cmd::Resume { repair, reply }).await?;
             ok(json!({}))
         }
         rpc_method::WORKSPACES_DIFF => {

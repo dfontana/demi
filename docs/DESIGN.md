@@ -24,7 +24,7 @@ The daemon owns headless runs so closing a client doesn't kill the work. **Harne
 
 **Daemon restart and resume:** do not adopt headless writers, replay possibly consumed commands, or resume interrupted or rate-limited turns automatically. A turn may have changed files or performed other side effects before it was interrupted; an explicit continuation must re-check them. Normal admission of previously queued work is not replay. Parking idle workers releases harness processes without discarding their sessions.
 
-**Writer proof:** another writer must not enter a session merely because a lock became free or a PID vanished. A killed helper can lose its lock while its child survives. Insist on positive, generation-specific proof of no spawn or cleanup. An unresolved writer blocks competing writes and destructive cleanup; don't override it based on a process listing. See [attach](../crates/demi-daemon/ATTACH.md).
+**Writer proof:** another writer must not enter a session merely because a lock became free or a PID vanished. A killed helper can lose its lock while its child survives. Insist on positive, generation-specific proof. A targeted owner resume can also establish absence of the recorded headless Pi process and group, or consume evidence from an independently verified offline cutover. Neither is a reap receipt. An unresolved writer blocks competing writes and destructive cleanup; don't override it based on a process listing. See [attach](../crates/demi-daemon/ATTACH.md).
 
 **Filesystem:** sockets use a short runtime path to avoid Unix socket length limits, not a tool's temp directory. [State and build output](OPERATIONS.md#configuration-and-state) have different lifecycles; disposable paths are never backups.
 

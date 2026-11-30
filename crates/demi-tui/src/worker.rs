@@ -52,7 +52,10 @@ pub(crate) enum Work {
         before: Option<Lifecycle>,
     },
     /// Resume each agent in order; a refusal does not stop the rest.
-    Resume(Vec<AgentId>),
+    Resume {
+        ids: Vec<AgentId>,
+        repair: bool,
+    },
     /// Remove a stopped agent, doing `choice` with its workspace.
     Remove {
         id: AgentId,
@@ -250,10 +253,10 @@ impl Worker {
                         mode,
                         before,
                     },
-                    Work::Resume(ids) => Completion::Resumed(
+                    Work::Resume { ids, repair } => Completion::Resumed(
                         ids.into_iter()
                             .map(|id| {
-                                let result = host.resume(&id);
+                                let result = host.resume(&id, repair);
                                 (id, result)
                             })
                             .collect(),

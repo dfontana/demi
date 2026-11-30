@@ -1834,8 +1834,10 @@ fn leader_inbox_help_and_resume_all_do_not_require_a_selection() {
         } else if event == key('?') {
             assert!(app.help && app.pending.is_none());
         } else {
-            assert!(matches!(app.pending, Some(Work::Resume(ref ids))
-                if ids == &[AgentId::from("agent-b")]));
+            assert!(
+                matches!(app.pending, Some(Work::Resume { ref ids, repair: false })
+                if ids == &[AgentId::from("agent-b")])
+            );
             assert_eq!(app.status, "Resuming 1 agent(s)…");
         }
     }
@@ -3245,7 +3247,7 @@ impl Host for FakeHost {
             StopMode::Kill => Lifecycle::Stopped(demi_protocol::agent::StopReason::User),
         })
     }
-    fn resume(&mut self, id: &AgentId) -> Result<(), String> {
+    fn resume(&mut self, id: &AgentId, _repair: bool) -> Result<(), String> {
         self.events.send("resume").unwrap();
         if id.0 == "agent-b" {
             Err("the agent is running".into())
@@ -4712,8 +4714,10 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     app.key(key(' '));
     app.key(ctrl('r'));
     assert_eq!(app.status, "Resuming 4 agent(s)…");
-    assert!(matches!(&app.pending, Some(Work::Resume(ids))
-        if ids.iter().map(|id| id.0.as_str()).eq(["agent-d", "agent-b", "agent-c", "agent-a"])));
+    assert!(
+        matches!(&app.pending, Some(Work::Resume { ids, repair: false })
+        if ids.iter().map(|id| id.0.as_str()).eq(["agent-d", "agent-b", "agent-c", "agent-a"]))
+    );
     pump_until(&mut app, &worker, |a| !a.mutation_pending);
     assert_eq!(
         app.status,

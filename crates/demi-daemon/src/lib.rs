@@ -18,6 +18,7 @@ mod notifications;
 pub mod paths;
 mod pi_agent_dir;
 mod push;
+mod recovery;
 mod registry;
 mod server;
 pub mod util;
