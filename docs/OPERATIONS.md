@@ -86,7 +86,7 @@ The former feature-review CLI, TUI view, bridge tool and RPCs have been removed 
 
 ## Cut a release
 
-1. Set `[workspace.package].version` in `Cargo.toml` to the next stable version (`MAJOR.MINOR.PATCH`) and refresh `Cargo.lock`. Wait for the [release workflow](../.github/workflows/release.yml) on the PR to test and build all three native targets, then land the reviewed change on `dfontana/demi`'s `main`.
+1. Set `[workspace.package].version` in `Cargo.toml` to the next stable version (`MAJOR.MINOR.PATCH`) and refresh `Cargo.lock`. Wait for the [release workflow](../.github/workflows/release.yml) on the PR to pass the full workspace suite on Linux x64 and to build and smoke-test all three native archives, then land the reviewed change on `dfontana/demi`'s `main`.
 2. As the repository owner, confirm that `origin` is `dfontana/demi`, that `main@origin` is the reviewed release commit, and that the version hasn't already been tagged or released. Create and push only the matching lightweight tag, e.g. for version `0.0.1`:
 
    ```sh
@@ -96,7 +96,7 @@ The former feature-review CLI, TUI view, bridge tool and RPCs have been removed 
    jj git push --remote origin --tag v0.0.1
    ```
 
-3. Watch the `release` Actions run for the tag. The publish job requires the tag to point directly at the tested commit on canonical `main` history. Verify that the [release](https://github.com/dfontana/demi/releases) is published, not a draft or prerelease, and has exactly these assets (each contains only `demi` at the archive root):
+3. Watch the `release` Actions run for the tag. The publish job requires the tag to point directly at the tested commit on canonical `main` history. For `v0.0.1` it also verifies the draft contains the macOS writer guard warning. Verify that the [release](https://github.com/dfontana/demi/releases) is published, not a draft or prerelease, and has exactly these assets (each contains only `demi` at the archive root):
 
    - `demi-x86_64-unknown-linux-gnu.tar.gz`
    - `demi-aarch64-unknown-linux-gnu.tar.gz`

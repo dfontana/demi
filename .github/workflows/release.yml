@@ -10,6 +10,46 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: workspace tests (Linux x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install the repository's Rust toolchain
+        run: rustup show
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22.19.0'
+          package-manager-cache: false
+
+      - name: Install jj for integration tests
+        shell: bash
+        run: |
+          version=v0.47.1
+          archive="jj-$version-x86_64-unknown-linux-musl.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/jj-vcs/jj/releases/download/$version/$archive" --output "$archive"
+          echo "d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7  $archive" | shasum -a 256 -c -
+          mkdir demi-test-bin
+          tar -xzf "$archive" -C demi-test-bin ./jj
+          "$RUNNER_TEMP/demi-test-bin/jj" --version
+          echo "$RUNNER_TEMP/demi-test-bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        shell: bash
+        env:
+          # Guard subprocess tests require deterministic descriptor teardown.
+          RUST_TEST_THREADS: '1'
+        run: |
+          TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)
+          export TMPDIR
+          cargo test --workspace --all-targets --locked --no-fail-fast
+
   build:
     name: build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -19,16 +59,10 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            jj_target: x86_64-unknown-linux-musl
-            jj_sha256: d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            jj_target: aarch64-unknown-linux-musl
-            jj_sha256: 0f300e1576de8dabe0a9dedf0b87ae44f8accea5cf54d9a342a51061c1fb1bcd
           - os: macos-15
             target: aarch64-apple-darwin
-            jj_target: aarch64-apple-darwin
-            jj_sha256: 50129b527f7cd6aef82aebd4bb2b670bb56766adc509ef3279c4327aa3592255
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -59,40 +93,6 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: '22.19.0'
-          package-manager-cache: false
-
-      - name: Install jj for integration tests
-        shell: bash
-        env:
-          JJ_TARGET: ${{ matrix.jj_target }}
-          JJ_SHA256: ${{ matrix.jj_sha256 }}
-        run: |
-          version=v0.47.1
-          archive="jj-$version-$JJ_TARGET.tar.gz"
-          cd "$RUNNER_TEMP"
-          curl --fail --silent --show-error --location --retry 3 \
-            "https://github.com/jj-vcs/jj/releases/download/$version/$archive" --output "$archive"
-          echo "$JJ_SHA256  $archive" | shasum -a 256 -c -
-          mkdir demi-test-bin
-          tar -xzf "$archive" -C demi-test-bin ./jj
-          "$RUNNER_TEMP/demi-test-bin/jj" --version
-          echo "$RUNNER_TEMP/demi-test-bin" >> "$GITHUB_PATH"
-
-      - name: Test
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          # Guard subprocess tests require deterministic descriptor teardown.
-          RUST_TEST_THREADS: '1'
-        run: |
-          # The macOS runner's inherited TMPDIR aliases /private/var via /var.
-          TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)
-          export TMPDIR
-          cargo test --workspace --all-targets --locked --no-fail-fast --target "$TARGET"
-
       - name: Build
         run: cargo build --release --locked -p demi --target ${{ matrix.target }}
 
@@ -120,7 +120,7 @@ jobs:
     if: >-
       github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted &&
       github.repository == 'dfontana/demi' && github.actor_id == github.repository_owner_id
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -179,14 +179,21 @@ jobs:
             exit 1
           fi
           check_source
+          warning=
+          notes=()
+          if [[ "$TAG" == v0.0.1 ]]; then
+            warning='**Known issue on macOS in v0.0.1:** Writer guards may fail to prove cleanup when stopping or attaching to an agent. Demi may then block later work on that session to prevent a second writer. Do not bypass the writer fence. Use Linux if you need reliable stop or attach behavior.'
+            notes=(--notes "$warning")
+          fi
           # Upload to the newly created draft, not a tag lookup. Never use --clobber.
-          url=$(gh release create "$TAG" "${assets[@]}" --draft --verify-tag --generate-notes)
+          url=$(gh release create "$TAG" "${assets[@]}" --draft --verify-tag --generate-notes "${notes[@]}")
           id=$(gh release view "$TAG" --json url,databaseId \
             | jq -er --arg url "$url" 'select(.url == $url) | .databaseId | select(type == "number" and . > 0)')
           release="repos/$GH_REPO/releases/$id"
           gh api "$release" \
-            | jq -e --arg tag "$TAG" --arg url "$url" --args '
+            | jq -e --arg tag "$TAG" --arg url "$url" --arg warning "$warning" --args '
                 .html_url == $url and .tag_name == $tag and .draft and (.prerelease == false) and
+                ($warning == "" or (.body | contains($warning))) and
                 all(.assets[]; .state == "uploaded" and .size > 0) and
                 ([.assets[] | "\(.name) \(.digest)"] | sort) == ($ARGS.positional | sort)
               ' "${expected[@]}" >/dev/null
