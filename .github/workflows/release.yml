@@ -1,0 +1,197 @@
+name: release
+
+on:
+  pull_request:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            jj_target: x86_64-unknown-linux-musl
+            jj_sha256: d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            jj_target: aarch64-unknown-linux-musl
+            jj_sha256: 0f300e1576de8dabe0a9dedf0b87ae44f8accea5cf54d9a342a51061c1fb1bcd
+          - os: macos-15
+            target: aarch64-apple-darwin
+            jj_target: aarch64-apple-darwin
+            jj_sha256: 50129b527f7cd6aef82aebd4bb2b670bb56766adc509ef3279c4327aa3592255
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install the repository's Rust toolchain
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup show
+          rustup target add "$TARGET"
+          rustc -vV | grep -Fx "host: $TARGET"
+
+      - name: Check version
+        id: version
+        shell: bash
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -er '. as $workspace | [.packages[] | select(.name == "demi") | .version][0] as $v |
+                select(all($workspace.packages[]; .version == $v)) | $v')
+          stable='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$version" =~ $stable || ( -n "$TAG" && "$TAG" != "v$version" ) ]]; then
+            echo "Expected a stable tag v$version matching the workspace version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '22.19.0'
+          package-manager-cache: false
+
+      - name: Install jj for integration tests
+        shell: bash
+        env:
+          JJ_TARGET: ${{ matrix.jj_target }}
+          JJ_SHA256: ${{ matrix.jj_sha256 }}
+        run: |
+          version=v0.47.1
+          archive="jj-$version-$JJ_TARGET.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/jj-vcs/jj/releases/download/$version/$archive" --output "$archive"
+          echo "$JJ_SHA256  $archive" | shasum -a 256 -c -
+          mkdir demi-test-bin
+          tar -xzf "$archive" -C demi-test-bin ./jj
+          "$RUNNER_TEMP/demi-test-bin/jj" --version
+          echo "$RUNNER_TEMP/demi-test-bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          # Guard subprocess tests require deterministic descriptor teardown.
+          RUST_TEST_THREADS: '1'
+        run: |
+          # The macOS runner's inherited TMPDIR aliases /private/var via /var.
+          TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)
+          export TMPDIR
+          cargo test --workspace --all-targets --locked --no-fail-fast --target "$TARGET"
+
+      - name: Build
+        run: cargo build --release --locked -p demi --target ${{ matrix.target }}
+
+      - name: Package and smoke-test the archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          archive="demi-$TARGET.tar.gz"
+          tar -czf "$archive" -C "${CARGO_TARGET_DIR:-target}/$TARGET/release" demi
+          smoke=$(mktemp -d "$RUNNER_TEMP/demi-smoke.XXXXXX")
+          tar -xzf "$archive" -C "$smoke"
+          [[ $("$smoke/demi" --version) == "demi $VERSION" ]]
+          "$smoke/demi" --help >/dev/null
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: demi-${{ matrix.target }}
+          path: demi-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    if: >-
+      github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted &&
+      github.repository == 'dfontana/demi' && github.actor_id == github.repository_owner_id
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/demi-dist
+
+      - name: Publish complete release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: dfontana/demi
+          TAG: ${{ github.ref_name }}
+          DIST: ${{ runner.temp }}/demi-dist
+        run: |
+          targets=(aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu)
+          shopt -s nullglob dotglob
+          downloaded=("$DIST"/*)
+          if ((${#downloaded[@]} != ${#targets[@]})); then
+            echo "Unexpected number of downloaded artifacts" >&2
+            exit 1
+          fi
+          assets=() expected=()
+          for target in "${targets[@]}"; do
+            archive="demi-$target.tar.gz"
+            dir="$DIST/demi-$target"
+            entries=("$dir"/*)
+            file="$dir/$archive"
+            if ((${#entries[@]} != 1)) || [[ ! -f "$file" || -L "$file" || ! -s "$file" ]]; then
+              echo "Expected only a non-empty archive at $file" >&2
+              exit 1
+            fi
+            members=$(tar -tzf "$file")
+            if [[ "$members" != demi ]]; then
+              echo "Expected only the demi binary in $file" >&2
+              exit 1
+            fi
+            assets+=("$file")
+            digest=$(sha256sum "$file")
+            expected+=("$archive sha256:${digest%% *}")
+          done
+
+          check_source() {
+            gh api "repos/$GH_REPO/git/ref/tags/$TAG" \
+              | jq -e --arg sha "$GITHUB_SHA" '.object | .type == "commit" and .sha == $sha' >/dev/null
+            gh api "repos/$GH_REPO/compare/$GITHUB_SHA...main" \
+              | jq -e '.status == "identical" or .status == "ahead"' >/dev/null
+          }
+          if ! gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" \
+            | jq -e --arg tag "$TAG" 'length > 0 and all(.[][]; .tag_name != $tag)' >/dev/null; then
+            echo "Could not confirm that $TAG has no existing release or draft" >&2
+            exit 1
+          fi
+          check_source
+          # Upload to the newly created draft, not a tag lookup. Never use --clobber.
+          url=$(gh release create "$TAG" "${assets[@]}" --draft --verify-tag --generate-notes)
+          id=$(gh release view "$TAG" --json url,databaseId \
+            | jq -er --arg url "$url" 'select(.url == $url) | .databaseId | select(type == "number" and . > 0)')
+          release="repos/$GH_REPO/releases/$id"
+          gh api "$release" \
+            | jq -e --arg tag "$TAG" --arg url "$url" --args '
+                .html_url == $url and .tag_name == $tag and .draft and (.prerelease == false) and
+                all(.assets[]; .state == "uploaded" and .size > 0) and
+                ([.assets[] | "\(.name) \(.digest)"] | sort) == ($ARGS.positional | sort)
+              ' "${expected[@]}" >/dev/null
+          check_source
+          # Publish the verified draft by ID, without replacing any asset.
+          gh api --method PATCH "$release" -F draft=false \
+            | jq -e --arg tag "$TAG" '.tag_name == $tag and (.draft == false) and (.prerelease == false)' >/dev/null
+          echo "Published $url"
