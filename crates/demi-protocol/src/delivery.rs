@@ -104,6 +104,10 @@ pub struct ResultParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentResult {
+    /// The final live assistant message in this agent's normalized transcript.
+    /// Absent on older or uncorrelated turns. Never match by text alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<String>,
     pub id: AgentId,
     pub name: String,
     /// The agent's settled turns, counted from 1.

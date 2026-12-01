@@ -3249,6 +3249,187 @@
         "name"
       ]
     },
+    "DeliveryId": {
+      "description": "A result-delivery row id assigned by demid (DESIGN §5 Result delivery).",
+      "type": "string"
+    },
+    "AgentResult": {
+      "type": "object",
+      "properties": {
+        "sourceMessageId": {
+          "description": "The final live assistant message in this agent's normalized transcript.\nAbsent on older or uncorrelated turns. Never match by text alone.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "turn": {
+          "description": "The agent's settled turns, counted from 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/TurnStatus"
+        },
+        "text": {
+          "description": "The turn's final assistant text.",
+          "type": "string"
+        },
+        "truncated": {
+          "description": "`text` was cut at [`RESULT_TEXT_CAP`] bytes.",
+          "type": "boolean"
+        },
+        "error": {
+          "description": "The harness's error message for an `error` or `rate_limited` turn.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "description": "The harness session holding the full transcript.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ownerPrompt": {
+          "description": "The owner (a human client) prompted or steered this turn: an excerpt\nof their latest message in it ([`owner_prompt_excerpt`]). Absent for a\nturn only agents and Demi prompted, or one typed inside an attached Pi.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settledAt": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "turn",
+        "status",
+        "text",
+        "truncated",
+        "settledAt"
+      ]
+    },
+    "TurnStatus": {
+      "description": "How a worker's turn settled; the `status` of an `<agent-result>` block.",
+      "oneOf": [
+        {
+          "description": "The turn ended normally.",
+          "type": "string",
+          "const": "done"
+        },
+        {
+          "description": "The turn ended with a harness or provider error.",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "The turn was interrupted on request (`agents.interrupt`, park, kill).",
+          "type": "string",
+          "const": "aborted"
+        },
+        {
+          "description": "The agent stopped rate-limited (M2-13).",
+          "type": "string",
+          "const": "rate_limited"
+        },
+        {
+          "description": "The harness process died mid-turn (lifecycle `interrupted`).",
+          "type": "string",
+          "const": "interrupted"
+        }
+      ]
+    },
+    "SessionRef": {
+      "description": "Where the harness keeps the session. Harness session files are the truth;\nDemi only records the reference and passes it on every launch.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "session_file": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "const": "pi"
+            }
+          },
+          "required": [
+            "harness",
+            "session_file"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "const": "claude"
+            }
+          },
+          "required": [
+            "harness",
+            "session_id",
+            "cwd"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "harness": {
+              "type": "string",
+              "const": "acp"
+            }
+          },
+          "required": [
+            "harness",
+            "agent",
+            "session_id",
+            "cwd"
+          ]
+        }
+      ]
+    },
     "AgentDetail": {
       "type": "object",
       "properties": {
@@ -3601,176 +3782,6 @@
         "id"
       ]
     },
-    "AgentResult": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "name": {
-          "type": "string"
-        },
-        "turn": {
-          "description": "The agent's settled turns, counted from 1.",
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        },
-        "status": {
-          "$ref": "#/$defs/TurnStatus"
-        },
-        "text": {
-          "description": "The turn's final assistant text.",
-          "type": "string"
-        },
-        "truncated": {
-          "description": "`text` was cut at [`RESULT_TEXT_CAP`] bytes.",
-          "type": "boolean"
-        },
-        "error": {
-          "description": "The harness's error message for an `error` or `rate_limited` turn.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "usage": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/UsageSnapshot"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "session": {
-          "description": "The harness session holding the full transcript.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SessionRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "ownerPrompt": {
-          "description": "The owner (a human client) prompted or steered this turn: an excerpt\nof their latest message in it ([`owner_prompt_excerpt`]). Absent for a\nturn only agents and Demi prompted, or one typed inside an attached Pi.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "settledAt": {
-          "$ref": "#/$defs/Timestamp"
-        }
-      },
-      "required": [
-        "id",
-        "name",
-        "turn",
-        "status",
-        "text",
-        "truncated",
-        "settledAt"
-      ]
-    },
-    "TurnStatus": {
-      "description": "How a worker's turn settled; the `status` of an `<agent-result>` block.",
-      "oneOf": [
-        {
-          "description": "The turn ended normally.",
-          "type": "string",
-          "const": "done"
-        },
-        {
-          "description": "The turn ended with a harness or provider error.",
-          "type": "string",
-          "const": "error"
-        },
-        {
-          "description": "The turn was interrupted on request (`agents.interrupt`, park, kill).",
-          "type": "string",
-          "const": "aborted"
-        },
-        {
-          "description": "The agent stopped rate-limited (M2-13).",
-          "type": "string",
-          "const": "rate_limited"
-        },
-        {
-          "description": "The harness process died mid-turn (lifecycle `interrupted`).",
-          "type": "string",
-          "const": "interrupted"
-        }
-      ]
-    },
-    "SessionRef": {
-      "description": "Where the harness keeps the session. Harness session files are the truth;\nDemi only records the reference and passes it on every launch.",
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "session_file": {
-              "type": "string"
-            },
-            "harness": {
-              "type": "string",
-              "const": "pi"
-            }
-          },
-          "required": [
-            "harness",
-            "session_file"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "session_id": {
-              "type": "string"
-            },
-            "cwd": {
-              "type": "string"
-            },
-            "harness": {
-              "type": "string",
-              "const": "claude"
-            }
-          },
-          "required": [
-            "harness",
-            "session_id",
-            "cwd"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "agent": {
-              "type": "string"
-            },
-            "session_id": {
-              "type": "string"
-            },
-            "cwd": {
-              "type": "string"
-            },
-            "harness": {
-              "type": "string",
-              "const": "acp"
-            }
-          },
-          "required": [
-            "harness",
-            "agent",
-            "session_id",
-            "cwd"
-          ]
-        }
-      ]
-    },
     "WaitParams": {
       "description": "`agents.wait`: block until a covered worker has a pending result, or the\ntimeout passes. A result returned here is claimed and not pushed again.",
       "type": "object",
@@ -3897,10 +3908,6 @@
         "truncated",
         "settledAt"
       ]
-    },
-    "DeliveryId": {
-      "description": "A result-delivery row id assigned by demid (DESIGN §5 Result delivery).",
-      "type": "string"
     },
     "ModelInfo": {
       "type": "object",

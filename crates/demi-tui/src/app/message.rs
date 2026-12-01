@@ -63,6 +63,10 @@ impl MessageToast {
         self.overlay.is_some()
     }
 
+    pub(super) fn preview(&self) -> Rect {
+        self.preview
+    }
+
     pub(super) fn close(&mut self) {
         self.overlay = None;
     }

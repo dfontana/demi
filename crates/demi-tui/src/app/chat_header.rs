@@ -325,6 +325,14 @@ impl App {
             return;
         }
         let root = self.chat_root();
+        match control {
+            Control::Root => self.refresh_directors_new_in_picker(),
+            Control::Project => {
+                if let Some(root) = &root {
+                    self.project_replies_changed(root.clone());
+                }
+            }
+        }
         let (selected, mut entries): (_, Vec<_>) = match control {
             Control::Root => (
                 root.clone(),
@@ -524,17 +532,28 @@ impl App {
         agent: &AgentRow,
         mut address: [Span<'static>; 2],
         model: Span<'static>,
-        status: Vec<Span<'static>>,
+        mut status: Vec<Span<'static>>,
     ) -> Vec<Line<'static>> {
         self.chat_header.layout = Some(area);
         let root = self.chat_root();
-        let project = root
+        let project_row = root
             .as_ref()
-            .map(|root| {
-                self.project_child(root, &agent.id)
-                    .map_or("General", |row| row.name.as_str())
-            })
-            .unwrap_or("Projects");
+            .and_then(|root| self.project_child(root, &agent.id));
+        let project = project_row.map_or(
+            if root.is_some() {
+                "General"
+            } else {
+                "Projects"
+            },
+            |row| row.name.as_str(),
+        );
+        let history_gap = project_row.is_some_and(|row| self.project_history_incomplete(&row.id));
+        let project_new = root.as_ref().is_some_and(|root| self.project_has_new(root));
+        let project = if project_new {
+            format!("New · {}", safe_inline(project))
+        } else {
+            safe_inline(project)
+        };
         let controls: Vec<_> = [
             (
                 Control::Root,
@@ -545,7 +564,7 @@ impl App {
             ),
             (
                 Control::Project,
-                safe_inline(project),
+                project,
                 PROJECT_PILL,
                 Focus::Projects,
                 self.has_projects_control(),
@@ -562,8 +581,18 @@ impl App {
             .sum();
         let first_width = controls_width + address_width + model.width();
         let wrapped = area.height >= 2 && !controls.is_empty() && first_width > width;
-        let state = format!(" {}", super::status_label(agent));
-        let mut compact_status = vec![Span::styled(state, theme::MUTED)];
+        let gap = super::project_attention::PROJECT_HISTORY_GAP;
+        if history_gap {
+            status.insert(0, Span::styled(format!("{gap} · "), theme::ATTENTION));
+        }
+        let mut compact_status = if history_gap {
+            vec![Span::styled(format!(" {gap}"), theme::ATTENTION)]
+        } else {
+            vec![Span::styled(
+                format!(" {}", super::status_label(agent)),
+                theme::MUTED,
+            )]
+        };
         if agent.workspace_stale {
             compact_status.push(Span::styled(" · stale", theme::ATTENTION));
         }
@@ -582,6 +611,7 @@ impl App {
         let mut x = 0;
         let compact = budget < controls.len() * 6;
         for (i, (control, name, style, focus, _)) in controls.iter().enumerate() {
+            let mark_gap = *control == Control::Project && history_gap && wrapped && !show_summary;
             let style = if self.focus == *focus {
                 style.add_modifier(Modifier::UNDERLINED)
             } else {
@@ -590,9 +620,19 @@ impl App {
             let text = if compact {
                 // Retain both visibly focusable controls when even a padded
                 // ellipsis would not fit. Each still owns its own hit target.
-                let name = if *control == Control::Root { "D" } else { "P" };
+                let name = match (*control, project_new) {
+                    (Control::Root, _) => "D",
+                    (Control::Project, true) => "*",
+                    (Control::Project, false) => "P",
+                };
                 if budget >= controls.len() * 2 {
-                    format!("{name}▾")
+                    if mark_gap {
+                        format!("{name}!")
+                    } else {
+                        format!("{name}▾")
+                    }
+                } else if mark_gap {
+                    "!".into()
                 } else {
                     name.into()
                 }
@@ -603,8 +643,26 @@ impl App {
                     // Avoid letting a long recipient consume the other pill.
                     name_width = name_width.min(budget.saturating_sub(10) / 2);
                 }
-                let label = shorten_name(name, name_width);
-                format!(" {label} ▾ ")
+                let gap_mark = if mark_gap && name_width > 1 {
+                    "! "
+                } else if mark_gap && name_width == 1 {
+                    "!"
+                } else {
+                    ""
+                };
+                let name_width = name_width.saturating_sub(gap_mark.len());
+                let label = if name_width == 0 {
+                    String::new()
+                } else if *control == Control::Project && project_new && name_width < 4 {
+                    if name_width >= 3 {
+                        "New".into()
+                    } else {
+                        "*".into()
+                    }
+                } else {
+                    shorten_name(name, name_width)
+                };
+                format!(" {gap_mark}{label} ▾ ")
             };
             let pill = Span::styled(text, style);
             let pill_width = pill.width();
@@ -717,8 +775,30 @@ impl App {
                     } else {
                         String::new()
                     };
-                    let room = usize::from(inner.width)
-                        .saturating_sub(marker.width() + prefix.width() + badge.width());
+                    let has_new = match picker.control {
+                        Control::Project => entry
+                            .root
+                            .as_ref()
+                            .is_some_and(|root| self.lead_has_new(root, id)),
+                        Control::Root => self.project_has_new(id),
+                    };
+                    let new_badge = if has_new { " New" } else { "" };
+                    let room = usize::from(inner.width).saturating_sub(
+                        marker.width() + prefix.width() + badge.width() + new_badge.width(),
+                    );
+                    let gap_badge = if picker.control == Control::Project
+                        && self.project_history_incomplete(id)
+                    {
+                        let full = format!(" · {}", super::project_attention::PROJECT_HISTORY_GAP);
+                        if room >= full.width() + name.width().min(8) {
+                            full
+                        } else {
+                            " !".into()
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let room = room.saturating_sub(gap_badge.width());
                     let status = if status.width() + 3 + name.width().min(16) <= room {
                         format!(" · {status}")
                     } else {
@@ -733,8 +813,18 @@ impl App {
                         };
                         Line::from(vec![
                             Span::styled(format!("{marker}{prefix}{name}"), name_style),
+                            Span::styled(new_badge, theme::ATTENTION_BOLD),
+                            Span::styled(gap_badge, theme::ATTENTION),
                             Span::styled(status, project_status_style(agent)),
                             Span::styled(badge, theme::ATTENTION_BOLD),
+                        ])
+                    } else if has_new {
+                        Line::from(vec![
+                            Span::styled(
+                                format!("{marker}{prefix}{name}{status}{badge}"),
+                                selection_style,
+                            ),
+                            Span::styled(new_badge, theme::ATTENTION_BOLD),
                         ])
                     } else {
                         Line::styled(

@@ -73,6 +73,10 @@ fn settlement_is_final_text_and_aggregate_usage_not_agent_end_or_intermediate_re
     let mut c = PiCodec::new("w1".into(), 1, "session", "/unused");
     decode(&mut c, json!({"type":"agent_start"}));
     for (text, input) in [("intermediate", 3), ("final ✓", 7)] {
+        decode(
+            &mut c,
+            json!({"type":"message_start", "message":{"role":"assistant"}}),
+        );
         let out = decode(
             &mut c,
             json!({"type":"message_end", "message":{"role":"assistant", "content":[{"type":"text","text":text}], "usage":{"input":input,"output":2,"cacheRead":4,"cacheWrite":1,"cost":{"total":0.25}}, "stopReason":"stop"}}),
@@ -89,6 +93,7 @@ fn settlement_is_final_text_and_aggregate_usage_not_agent_end_or_intermediate_re
     let settled = settlements(&out);
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].text, "final ✓");
+    assert_eq!(settled[0].source_message_id.as_deref(), Some("L1m2"));
     assert_eq!(settled[0].status, TurnStatus::Done);
     let usage = settled[0].usage.as_ref().unwrap();
     assert_eq!(
@@ -107,5 +112,6 @@ fn settlement_is_final_text_and_aggregate_usage_not_agent_end_or_intermediate_re
     let s = settlements(&out).remove(0);
     assert_eq!(s.status, TurnStatus::Aborted);
     assert!(s.text.is_empty());
+    assert!(s.source_message_id.is_none());
     assert!(s.usage.is_none());
 }

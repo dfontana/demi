@@ -4,6 +4,7 @@ import { createBridgeClient } from "./client.ts";
 import { registerRolePrompt } from "./director-prompt.ts";
 import { registerNativePanels, validPanelLaunch } from "./panels.ts";
 import { method, notification } from "./protocol.ts";
+import { registerProjectOrigin } from "./project-origin.ts";
 
 export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<void> {
   const agentId = process.env.DEMI_AGENT_ID?.trim();
@@ -19,6 +20,7 @@ export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<voi
   const client = createBridgeClient({ socketPath, agentId, panelLaunch: () => rpcSession ? launch : undefined,
     log: (message) => process.stderr.write(`${message}\n`) });
   if (validPanelLaunch(launch)) registerNativePanels(pi, client, launch);
+  registerProjectOrigin(pi, process.env.DEMI_ROLE === "director");
   pi.on("session_start", (_event, ctx) => {
     if (closed) return;
     rpcSession = ctx.mode === "rpc" ? ctx : undefined;

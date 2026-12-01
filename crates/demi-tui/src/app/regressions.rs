@@ -4382,7 +4382,7 @@ fn unavailable_history_is_visible_and_a_failed_page_reconnects_instead_of_stalli
     let mut missing = page(vec![], None, None);
     missing.unavailable_launches = vec![1, 2];
     app.hydrated(None, missing);
-    assert!(app.status.contains("History unavailable") && app.status.contains("[1, 2]"));
+    assert!(app.status.contains("History incomplete") && app.status.contains("[1, 2]"));
     app.complete(Completion::Hydrated {
         id: "agent-a".into(),
         before: None,

@@ -1,0 +1,304 @@
+//! Prove the *opening* user message of a correlated RPC-started run. Pi 1.7
+//! ignores `_meta`; it is a local journal annotation, not a Pi message field.
+//! Pi emits the RPC `started` receipt just before calling `agent.prompt`,
+//! which can still fail if overlapping preflights raced for the agent loop.
+//! The bridge witnesses *every* actual run preparation and its first loop
+//! start. An unbroken startup epoch with exactly one outstanding preparation
+//! ties that receipt to that loop. Its opening user message must be intact.
+//! Queued sends, overlap and unrecognized sequences stay raw.
+
+use demi_protocol::ids::AgentId;
+use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::wire;
+
+const STATUS_KEY: &str = "demi.project_origin.v1";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Marker {
+    kind: MarkerKind,
+    epoch: String,
+    attempt: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MarkerKind {
+    Ready,
+    Prepared,
+    Running,
+    Settled,
+    Fenced,
+}
+
+#[derive(Default)]
+pub(super) struct ProjectWitness {
+    state: WitnessState,
+}
+
+#[derive(Default)]
+enum WitnessState {
+    #[default]
+    New,
+    Active {
+        epoch: String,
+        attempt: u32,
+        phase: WitnessPhase,
+    },
+    Disabled,
+}
+
+#[derive(Clone, Copy)]
+enum WitnessPhase {
+    Idle,
+    Prepared,
+    Starting,
+    Running,
+    Settling,
+}
+
+impl ProjectWitness {
+    pub(super) fn next_attempt(&self) -> Option<u32> {
+        match self.state {
+            WitnessState::Active {
+                attempt,
+                phase: WitnessPhase::Idle,
+                ..
+            } => attempt.checked_add(1),
+            _ => None,
+        }
+    }
+
+    pub(super) fn disable(&mut self) {
+        self.state = WitnessState::Disabled;
+    }
+
+    /// Consume the private journal markers without exposing them to clients.
+    pub(super) fn marker(&mut self, r: &Value, prompt: &mut Option<ProjectPrompt>) -> bool {
+        if r["type"] != "extension_ui_request"
+            || r["method"] != "setStatus"
+            || r["statusKey"] != STATUS_KEY
+        {
+            return false;
+        }
+        let parsed = r["statusText"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Marker>(text).ok());
+        if let Some(marker) = parsed
+            && self.apply_marker(&marker)
+        {
+            ProjectPrompt::marker(prompt, marker);
+            return true;
+        }
+        self.disable();
+        *prompt = None;
+        true
+    }
+
+    fn apply_marker(&mut self, marker: &Marker) -> bool {
+        match (&mut self.state, &marker.kind) {
+            (WitnessState::New, MarkerKind::Ready)
+                if marker.attempt == 0 && !marker.epoch.is_empty() && marker.epoch.len() <= 64 =>
+            {
+                self.state = WitnessState::Active {
+                    epoch: marker.epoch.clone(),
+                    attempt: 0,
+                    phase: WitnessPhase::Idle,
+                };
+                true
+            }
+            (
+                WitnessState::Active {
+                    epoch,
+                    attempt,
+                    phase,
+                },
+                kind,
+            ) if epoch == &marker.epoch => {
+                *phase = match (*phase, kind) {
+                    (WitnessPhase::Idle, MarkerKind::Prepared)
+                        if attempt.checked_add(1) == Some(marker.attempt) =>
+                    {
+                        *attempt = marker.attempt;
+                        WitnessPhase::Prepared
+                    }
+                    (WitnessPhase::Prepared, MarkerKind::Running) if *attempt == marker.attempt => {
+                        WitnessPhase::Starting
+                    }
+                    (WitnessPhase::Running, MarkerKind::Settled) if *attempt == marker.attempt => {
+                        WitnessPhase::Settling
+                    }
+                    _ => return false,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The bridge's settle hook runs *before* the public native record. Do not
+    /// allow another candidate in that gap, or trust missing/reordered edges.
+    pub(super) fn native_edge(&mut self, r: &Value, prompt: &mut Option<ProjectPrompt>) {
+        match (r["type"].as_str(), &mut self.state) {
+            (
+                Some("agent_start"),
+                WitnessState::Active {
+                    phase: phase @ WitnessPhase::Starting,
+                    ..
+                },
+            ) => {
+                *phase = WitnessPhase::Running;
+            }
+            (
+                Some("agent_start"),
+                WitnessState::Active {
+                    phase: WitnessPhase::Running,
+                    ..
+                },
+            ) => {}
+            (
+                Some("agent_settled"),
+                WitnessState::Active {
+                    phase: phase @ WitnessPhase::Settling,
+                    ..
+                },
+            ) => {
+                *phase = WitnessPhase::Idle;
+            }
+            (Some("agent_start" | "agent_settled"), _) => {
+                self.disable();
+                *prompt = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) struct ProjectPrompt {
+    id: String,
+    text: String,
+    provenance: ProjectResultProvenance,
+    phase: Phase,
+}
+
+enum Phase {
+    Prepared(u32),
+    Receipt(u32),
+    Running(u32),
+    AgentStart,
+    TurnStart,
+    Opening { allow_system: bool },
+    SystemEnd(u64),
+    UserEnd(u64),
+}
+
+/// Read-only probes may interleave with the run edges without affecting them.
+pub(super) fn read_only(command: &Value) -> bool {
+    matches!(
+        command.as_str(),
+        Some(wire::GET_STATE | wire::GET_SESSION_STATS | wire::GET_COMMANDS)
+    )
+}
+
+impl ProjectPrompt {
+    pub(super) fn from_input(
+        root: &AgentId,
+        r: &Value,
+        id: &str,
+        text: &str,
+        attempt: u32,
+    ) -> Option<Self> {
+        let meta: DemiMeta = serde_json::from_value(r["_meta"]["demi"].clone()).ok()?;
+        let provenance = meta.project_result?;
+        if meta.origin != Some(Origin::Demi)
+            || &provenance.root_id != root
+            || &provenance.lead_id == root
+            || r["streamingBehavior"] != "followUp"
+            || !r["images"].is_null()
+        {
+            return None;
+        }
+        Some(Self {
+            id: id.to_owned(),
+            text: text.to_owned(),
+            provenance,
+            phase: Phase::Prepared(attempt),
+        })
+    }
+
+    fn marker(slot: &mut Option<Self>, marker: Marker) {
+        let Some(mut pending) = slot.take() else {
+            return;
+        };
+        pending.phase = match (pending.phase, marker.kind) {
+            (Phase::Prepared(attempt), MarkerKind::Prepared) if attempt == marker.attempt => {
+                Phase::Receipt(attempt)
+            }
+            (Phase::Running(attempt), MarkerKind::Running) if attempt == marker.attempt => {
+                Phase::AgentStart
+            }
+            _ => return,
+        };
+        *slot = Some(pending);
+    }
+
+    pub(super) fn observe(slot: &mut Option<Self>, r: &Value) -> Option<ProjectResultProvenance> {
+        let mut pending = slot.take()?;
+        let kind = r["type"].as_str()?;
+        let msg = &r["message"];
+        pending.phase = match (pending.phase, kind) {
+            (phase, "response") if read_only(&r["command"]) => phase,
+            (phase, "entry_appended")
+                if matches!(
+                    r["entry"]["type"].as_str(),
+                    Some("model_change" | "thinking_level_change")
+                ) =>
+            {
+                phase
+            }
+            (Phase::Receipt(attempt), "response")
+                if r["command"] == wire::PROMPT
+                    && r["id"] == pending.id
+                    && r["success"] == true
+                    && r["data"]["disposition"] == "started" =>
+            {
+                Phase::Running(attempt)
+            }
+            (Phase::AgentStart, "agent_start") => Phase::TurnStart,
+            (Phase::TurnStart, "turn_start") => Phase::Opening { allow_system: true },
+            (Phase::Opening { allow_system: true }, "message_start") if msg["role"] == "system" => {
+                Phase::SystemEnd(msg["timestamp"].as_u64()?)
+            }
+            (Phase::SystemEnd(at), "message_end")
+                if msg["role"] == "system" && msg["timestamp"].as_u64() == Some(at) =>
+            {
+                Phase::Opening {
+                    allow_system: false,
+                }
+            }
+            (Phase::Opening { .. }, "message_start") if intact_user(msg, &pending.text) => {
+                Phase::UserEnd(msg["timestamp"].as_u64()?)
+            }
+            (Phase::UserEnd(at), "message_end")
+                if msg["timestamp"].as_u64() == Some(at) && intact_user(msg, &pending.text) =>
+            {
+                return Some(pending.provenance);
+            }
+            _ => return None,
+        };
+        *slot = Some(pending);
+        None
+    }
+}
+
+// A consistency check on the already-correlated opening message, not an
+// envelope classifier. Images or rewritten content make the item ambiguous.
+fn intact_user(msg: &Value, text: &str) -> bool {
+    msg["role"] == "user"
+        && msg["content"].as_array().is_some_and(
+            |blocks| matches!(&blocks[..], [b] if b["type"] == "text" && b["text"] == text),
+        )
+}

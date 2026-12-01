@@ -1446,6 +1446,72 @@ export interface DirectorCreateParams {
   repoKeys?: string[];
 }
 
+/** A result-delivery row id assigned by demid (DESIGN §5 Result delivery). */
+export type DeliveryId = string;
+
+export interface AgentResult {
+  /**
+   * The final live assistant message in this agent's normalized transcript.
+   * Absent on older or uncorrelated turns. Never match by text alone.
+   */
+  sourceMessageId?: string | null;
+  id: AgentId;
+  name: string;
+  /** The agent's settled turns, counted from 1. */
+  turn: number;
+  status: TurnStatus;
+  /** The turn's final assistant text. */
+  text: string;
+  /** `text` was cut at [`RESULT_TEXT_CAP`] bytes. */
+  truncated: boolean;
+  /** The harness's error message for an `error` or `rate_limited` turn. */
+  error?: string | null;
+  usage?: UsageSnapshot | null;
+  /** The harness session holding the full transcript. */
+  session?: SessionRef | null;
+  /**
+   * The owner (a human client) prompted or steered this turn: an excerpt
+   * of their latest message in it ([`owner_prompt_excerpt`]). Absent for a
+   * turn only agents and Demi prompted, or one typed inside an attached Pi.
+   */
+  ownerPrompt?: string | null;
+  settledAt: Timestamp;
+}
+
+/** How a worker's turn settled; the `status` of an `<agent-result>` block. */
+export type TurnStatus =
+  /** The turn ended normally. */
+  | "done"
+  /** The turn ended with a harness or provider error. */
+  | "error"
+  /** The turn was interrupted on request (`agents.interrupt`, park, kill). */
+  | "aborted"
+  /** The agent stopped rate-limited (M2-13). */
+  | "rate_limited"
+  /** The harness process died mid-turn (lifecycle `interrupted`). */
+  | "interrupted";
+
+/**
+ * Where the harness keeps the session. Harness session files are the truth;
+ * Demi only records the reference and passes it on every launch.
+ */
+export type SessionRef =
+  | {
+    session_file: string;
+    harness: "pi";
+  }
+  | {
+    session_id: string;
+    cwd: string;
+    harness: "claude";
+  }
+  | {
+    agent: string;
+    session_id: string;
+    cwd: string;
+    harness: "acp";
+  };
+
 export interface AgentDetail {
   row: AgentRow;
   requests: InteractionRequest[];
@@ -1558,64 +1624,6 @@ export interface ResultParams {
   full?: boolean;
 }
 
-export interface AgentResult {
-  id: AgentId;
-  name: string;
-  /** The agent's settled turns, counted from 1. */
-  turn: number;
-  status: TurnStatus;
-  /** The turn's final assistant text. */
-  text: string;
-  /** `text` was cut at [`RESULT_TEXT_CAP`] bytes. */
-  truncated: boolean;
-  /** The harness's error message for an `error` or `rate_limited` turn. */
-  error?: string | null;
-  usage?: UsageSnapshot | null;
-  /** The harness session holding the full transcript. */
-  session?: SessionRef | null;
-  /**
-   * The owner (a human client) prompted or steered this turn: an excerpt
-   * of their latest message in it ([`owner_prompt_excerpt`]). Absent for a
-   * turn only agents and Demi prompted, or one typed inside an attached Pi.
-   */
-  ownerPrompt?: string | null;
-  settledAt: Timestamp;
-}
-
-/** How a worker's turn settled; the `status` of an `<agent-result>` block. */
-export type TurnStatus =
-  /** The turn ended normally. */
-  | "done"
-  /** The turn ended with a harness or provider error. */
-  | "error"
-  /** The turn was interrupted on request (`agents.interrupt`, park, kill). */
-  | "aborted"
-  /** The agent stopped rate-limited (M2-13). */
-  | "rate_limited"
-  /** The harness process died mid-turn (lifecycle `interrupted`). */
-  | "interrupted";
-
-/**
- * Where the harness keeps the session. Harness session files are the truth;
- * Demi only records the reference and passes it on every launch.
- */
-export type SessionRef =
-  | {
-    session_file: string;
-    harness: "pi";
-  }
-  | {
-    session_id: string;
-    cwd: string;
-    harness: "claude";
-  }
-  | {
-    agent: string;
-    session_id: string;
-    cwd: string;
-    harness: "acp";
-  };
-
 /**
  * `agents.wait`: block until a covered worker has a pending result, or the
  * timeout passes. A result returned here is claimed and not pushed again.
@@ -1675,9 +1683,6 @@ export interface Delivery {
   ownerPrompt?: string | null;
   settledAt: Timestamp;
 }
-
-/** A result-delivery row id assigned by demid (DESIGN §5 Result delivery). */
-export type DeliveryId = string;
 
 export interface ModelInfo {
   provider: string;

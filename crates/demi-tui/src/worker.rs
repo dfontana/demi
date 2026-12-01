@@ -14,6 +14,7 @@ use demi_protocol::daemon::{Notification, SpawnResult, StopMode, TuiPresencePara
 use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
+use demi_protocol::project::{LeadRepliesParams, LeadReplyPage, SeeLeadRepliesParams};
 
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
@@ -37,6 +38,9 @@ pub(crate) enum Work {
         generation: u64,
         request: BoardRead,
     },
+    NewLeadReplies(AgentId),
+    LeadReplies(LeadRepliesParams),
+    SeeLeadReplies(SeeLeadRepliesParams),
     Hydrate {
         id: AgentId,
         before: Option<TranscriptPosition>,
@@ -118,6 +122,18 @@ pub(crate) enum Completion {
         generation: u64,
         request: BoardRead,
         result: Result<BoardReadResult, String>,
+    },
+    NewLeadReplies {
+        root: AgentId,
+        result: Result<Vec<AgentId>, String>,
+    },
+    LeadReplies {
+        params: LeadRepliesParams,
+        result: Result<LeadReplyPage, String>,
+    },
+    SawLeadReplies {
+        params: SeeLeadRepliesParams,
+        result: Result<(), String>,
     },
     Hydrated {
         id: AgentId,
@@ -244,6 +260,18 @@ impl Worker {
                         generation,
                         result: host.board_read(request.clone()),
                         request,
+                    },
+                    Work::NewLeadReplies(root) => Completion::NewLeadReplies {
+                        result: host.new_lead_replies(&root),
+                        root,
+                    },
+                    Work::LeadReplies(params) => Completion::LeadReplies {
+                        result: host.lead_replies(params.clone()),
+                        params,
+                    },
+                    Work::SeeLeadReplies(params) => Completion::SawLeadReplies {
+                        result: host.see_lead_replies(params.clone()),
+                        params,
                     },
                     Work::Hydrate { id, before } => {
                         let result = host.transcript(&id, before);

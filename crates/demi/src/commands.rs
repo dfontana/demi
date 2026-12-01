@@ -626,7 +626,7 @@ fn show(c: &mut Client, agent: String) -> Result<()> {
         };
         for n in unavailable {
             eprintln!(
-                "launch {n}'s log expired after {days} days (logs.retention_days); {session} still has it"
+                "launch {n}'s history is incomplete (log missing or damaged; retention {days} days). Check {session} for the original conversation."
             );
         }
     }

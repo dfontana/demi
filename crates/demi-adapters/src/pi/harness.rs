@@ -360,6 +360,10 @@ impl Driver for PiDriver {
         self.codec.next_deadline()
     }
 
+    fn history_gap(&mut self) {
+        self.codec.history_gap();
+    }
+
     fn finish(&mut self) -> Vec<AgentEvent> {
         self.codec.finish()
     }

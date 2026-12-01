@@ -78,7 +78,12 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     ),
     (
         "Transcript",
-        &[("j/k, ↑/↓", "scroll"), (",/.", "prev/next expandable row")],
+        &[
+            ("j/k, ↑/↓", "scroll"),
+            (",/.", "prev/next expandable row"),
+            ("v", "General: quiet / all activity"),
+            ("r", "lead live tail: read New replies"),
+        ],
     ),
     (
         "Chat header",

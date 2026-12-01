@@ -38,7 +38,8 @@ pub struct TranscriptPage {
     pub transcript: TranscriptResult,
     /// Pass this as `before` for the preceding page. None means exhausted.
     pub before: Option<TranscriptPosition>,
-    /// Missing/pruned launch logs encountered while looking for this page.
+    /// Missing or demonstrably incomplete launch logs encountered while looking
+    /// for this page. Available transcript rows are still included.
     pub unavailable_launches: Vec<u32>,
 }
 

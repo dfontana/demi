@@ -23,7 +23,8 @@ impl App {
             return;
         }
         self.transcript_drag = None;
-        if self.quit_confirmation.is_some() || self.message.is_open() {
+        if self.quit_confirmation.is_some() || self.message.is_open() || self.project_reader_open()
+        {
             return;
         }
         if self.kill_armed() {
@@ -152,7 +153,7 @@ impl App {
             self.message_mouse(kind, at, now);
             return;
         }
-        if self.drag_mouse(kind, x, y, now) {
+        if self.project_reader_mouse(kind, at) || self.drag_mouse(kind, x, y, now) {
             return;
         }
         if self.message_mouse(kind, at, now) || self.chat_header_mouse(kind, at) {

@@ -144,6 +144,8 @@ pub enum Output {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settlement {
+    /// Normalized assistant entry for this final message, when the live stream identified it.
+    pub source_message_id: Option<String>,
     pub text: String,
     pub status: TurnStatus,
     /// The error message of an `Error`/`RateLimited` turn.
@@ -165,6 +167,10 @@ pub trait Driver: Send {
     /// Requests whose deadline passed by `now`.
     fn expire(&mut self, now: Timestamp) -> Vec<AgentEvent>;
     fn next_deadline(&self) -> Option<Timestamp>;
+    /// Query-time replay detected a discontinuity in this launch journal.
+    /// Preserve displayable history, but fence identities and provenance
+    /// that depend on a complete sequence of records.
+    fn history_gap(&mut self) {}
     /// The harness is gone: close what it left open.
     fn finish(&mut self) -> Vec<AgentEvent>;
     /// Optional normalized policy inputs for adapters. Harness wire formats

@@ -24,7 +24,7 @@ use demi_protocol::ids::{AgentId, RequestId, Timestamp};
 use demi_protocol::interaction::{
     CloseOutcome, InteractionRequest, InteractionResponse, RequestBody,
 };
-use demi_protocol::meta::{DemiMeta, Origin};
+use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
 use serde_json::{Value, json};
 
 use super::harness::PiSessionStats;
@@ -32,6 +32,9 @@ use super::{RECORD_CAP_LABEL, wire};
 use crate::command::{HarnessCommand, SendMode};
 use crate::tools::{Class, classify_pi, describe_pi, pi_dispatch_result_title};
 use serde::Deserialize;
+
+mod project_result;
+use project_result::{ProjectPrompt, ProjectWitness};
 
 /// The form property that carries a dialog's answer.
 pub(crate) const ANSWER: &str = "answer";
@@ -188,6 +191,7 @@ pub struct PiCodec {
     /// Assistant message being streamed.
     message: Option<String>,
     messages: u64,
+    history_incomplete: bool,
     tools: HashMap<String, Tool>,
     dialogs: BTreeMap<String, Dialog>,
     /// A custom-answer step expected after a recorded Pi dialog response.
@@ -206,12 +210,15 @@ pub struct PiCodec {
     /// Input handlers/auth can await while Pi still reports idle.
     pending_prompts: HashSet<String>,
     prompt_origins: Vec<PromptAttribution>,
+    project_prompt: Option<ProjectPrompt>,
+    project_witness: ProjectWitness,
     /// State requests written after all prompt receipts and the last run edge.
     idle_checks: HashSet<String>,
     idle_confirmed: bool,
     /// Errors held until `agent_settled` distinguishes failure from abort.
     pending_errors: Vec<String>,
     final_text: String,
+    final_message_id: Option<String>,
     turn_usage: Option<UsageSnapshot>,
     /// Lowercase substring patterns supplied by config.
     rate_limit_patterns: Vec<String>,
@@ -294,6 +301,7 @@ impl PiCodec {
             cwd: cwd.into(),
             message: None,
             messages: 0,
+            history_incomplete: false,
             tools: HashMap::new(),
             dialogs: BTreeMap::new(),
             question_continuation: None,
@@ -304,10 +312,13 @@ impl PiCodec {
             run_generation: 0,
             pending_prompts: HashSet::new(),
             prompt_origins: Vec::new(),
+            project_prompt: None,
+            project_witness: ProjectWitness::default(),
             idle_checks: HashSet::new(),
             idle_confirmed: false,
             pending_errors: Vec::new(),
             final_text: String::new(),
+            final_message_id: None,
             turn_usage: None,
             rate_limit_patterns: DEFAULT_RATE_LIMIT_PATTERNS
                 .iter()
@@ -429,6 +440,8 @@ impl PiCodec {
         self.running = false;
         self.starting = false;
         self.pending_prompts.clear();
+        self.project_prompt = None;
+        self.project_witness.disable();
         self.idle_checks.clear();
         self.idle_confirmed = false;
         self.pending_errors.clear();
@@ -450,6 +463,17 @@ impl PiCodec {
         }
     }
 
+    /// Keep rendering history after a skipped journal record, but never
+    /// confuse the now-unreliable synthetic IDs with the live stream's IDs.
+    /// The skipped record could also have been a competing prompt or witness.
+    pub fn history_gap(&mut self) {
+        self.history_incomplete = true;
+        self.message = None;
+        self.final_message_id = None;
+        self.project_prompt = None;
+        self.project_witness.disable();
+    }
+
     /// Decodes one stdout record (without its LF).
     pub fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Decoded> {
         let rec = serde_json::from_slice(line)
@@ -464,6 +488,8 @@ impl PiCodec {
         if rec["type"].is_string() {
             self.record(&rec, at, &mut out);
         } else {
+            self.project_prompt = None;
+            self.project_witness.disable();
             out.push(Decoded::Event(AgentEvent::Raw(rec)));
         }
         out
@@ -474,6 +500,8 @@ impl PiCodec {
     /// skipped: it repeats the run's messages, which were already streamed,
     /// and `agent_settled` ends the turn. Anything else becomes a warning.
     pub fn decode_oversized(&mut self, head: &[u8], bytes: u64, at: Timestamp) -> Vec<Decoded> {
+        self.project_prompt = None;
+        self.project_witness.disable();
         let mut out = Vec::new();
         self.expire_into(at, &mut out);
         if !head.starts_with(br#"{"type":"agent_end""#) {
@@ -496,8 +524,16 @@ impl PiCodec {
         let mut out = Vec::new();
         self.expire_into(at, &mut out);
         let Ok(r) = serde_json::from_slice::<Value>(line) else {
+            self.project_prompt = None;
+            self.project_witness.disable();
             return events_only(out);
         };
+        let had_project_prompt = self.project_prompt.is_some();
+        if !project_result::read_only(&r["type"]) {
+            // Any competing input, including an identical owner send or a
+            // clear/abort, makes the proof fail open. Leave legacy accounting alone.
+            self.project_prompt = None;
+        }
         // Keep allocating past every id already sent, even after a restart.
         if let Some(n) = r["id"]
             .as_str()
@@ -511,6 +547,16 @@ impl PiCodec {
         {
             self.idle_confirmed = false;
             self.idle_checks.clear();
+            if !had_project_prompt
+                && !self.run_open
+                && !self.is_busy()
+                && self.prompt_origins.is_empty()
+                && let Some(attempt) = self.project_witness.next_attempt()
+                && let Some(text) = r["message"].as_str()
+            {
+                self.project_prompt =
+                    ProjectPrompt::from_input(&self.agent_id, &r, id, text, attempt);
+            }
             self.pending_prompts.insert(id.to_owned());
             if let Some(text) = r["message"].as_str() {
                 self.prompt_origins.push(PromptAttribution {
@@ -599,6 +645,12 @@ impl PiCodec {
     }
 
     fn record(&mut self, r: &Value, at: Timestamp, out: &mut Vec<Decoded>) {
+        if self.project_witness.marker(r, &mut self.project_prompt) {
+            return;
+        }
+        self.project_witness
+            .native_edge(r, &mut self.project_prompt);
+        let project_result = ProjectPrompt::observe(&mut self.project_prompt, r);
         let s = |k: &str| r[k].as_str();
         match s("type").unwrap_or_default() {
             "agent_start" => {
@@ -607,6 +659,8 @@ impl PiCodec {
                 self.idle_checks.clear();
                 if !self.running {
                     self.final_text.clear();
+                    self.final_message_id = None;
+                    self.message = None;
                     self.turn_usage = None;
                 }
                 self.running = true;
@@ -615,7 +669,7 @@ impl PiCodec {
             }
             "agent_settled" => self.agent_settled(r, at, out),
             "message_start" => self.message_start(&r["message"]),
-            "message_end" => self.message_end(&r["message"], out),
+            "message_end" => self.message_end(&r["message"], project_result, out),
             "message_update" => self.message_update(&r["assistantMessageEvent"], out),
             "tool_execution_start" => self.tool_start(r, out),
             "tool_execution_update" => self.tool_update(r, out),
@@ -737,6 +791,7 @@ impl PiCodec {
         };
         out.push(Decoded::Settled(crate::driver::Settlement {
             text: std::mem::take(&mut self.final_text),
+            source_message_id: self.final_message_id.take(),
             status,
             error,
             usage: self.turn_usage.take().map(|mut u| {
@@ -877,21 +932,31 @@ impl PiCodec {
         Self::event(out, AgentEvent::Queue(queued));
     }
 
+    fn next_message_id(&mut self, role: char) -> String {
+        self.messages += 1;
+        let prefix = if self.history_incomplete { "gap:" } else { "" };
+        format!("{prefix}L{}{role}{}", self.launch, self.messages)
+    }
+
     fn message_start(&mut self, m: &Value) {
         if m["role"] == "assistant" {
-            self.messages += 1;
-            self.message = Some(format!("L{}m{}", self.launch, self.messages));
+            self.message = Some(self.next_message_id('m'));
             if let (Some(p), Some(id)) = (m["provider"].as_str(), m["model"].as_str()) {
                 self.model = Some(format!("{p}/{id}"));
             }
         }
     }
 
-    fn message_end(&mut self, m: &Value, out: &mut Vec<Decoded>) {
+    fn message_end(
+        &mut self,
+        m: &Value,
+        project_result: Option<ProjectResultProvenance>,
+        out: &mut Vec<Decoded>,
+    ) {
         match m["role"].as_str() {
             // User messages are emitted once, complete, from message_end.
             Some("user") => {
-                self.messages += 1;
+                let message_id = MessageId::new(self.next_message_id('u'));
                 let text = text_of(&m["content"]);
                 let origin = match self.take_prompt_origin(&text) {
                     Some((id, origin)) => {
@@ -900,11 +965,11 @@ impl PiCodec {
                     }
                     None => None,
                 };
-                let message_id = MessageId::new(format!("L{}u{}", self.launch, self.messages));
                 let chunk = ContentChunk::new(text_block(text))
                     .message_id(message_id.clone())
                     .meta(with_meta(&DemiMeta {
                         origin,
+                        project_result,
                         ..Default::default()
                     }));
                 Self::update(out, SessionUpdate::UserMessageChunk(chunk));
@@ -943,7 +1008,7 @@ impl PiCodec {
                         .to_owned();
                     self.add_error(error);
                 }
-                self.message = None;
+                self.final_message_id = self.message.take().filter(|_| !self.history_incomplete);
             }
             // The session's system prompt, tool results (covered by tool
             // events) and extension messages are not transcript text.
@@ -1366,17 +1431,15 @@ impl PiCodec {
             // rejects a busy prompt without it. `steer`/`follow_up` on an
             // idle agent only queue (S3).
             HarnessCommand::Send { text, mode, origin } => {
-                let behavior = match mode {
-                    SendMode::Auto | SendMode::Steer => "steer",
-                    SendMode::FollowUp => "followUp",
-                };
-                // `_meta` is a shim-log annotation, NOT a supported Pi
-                // passthrough. decode_input correlates it to normalized users.
-                let mut v = self.simple(wire::PROMPT);
-                v["message"] = json!(text);
-                v["streamingBehavior"] = json!(behavior);
-                v["_meta"] = json!({"demi": {"origin": origin}});
-                vec![v]
+                vec![self.prompt(text, *mode, *origin, None)]
+            }
+            HarnessCommand::DeliverProjectResult { text, provenance } => {
+                vec![self.prompt(
+                    text,
+                    SendMode::FollowUp,
+                    Origin::Demi,
+                    Some(provenance.clone()),
+                )]
             }
             // `abort` neither cancels a pending dialog nor runs queued
             // follow-ups, so cancel dialogs and clear the queue first.
@@ -1463,6 +1526,29 @@ impl PiCodec {
             lines: values.iter().map(Value::to_string).collect(),
             response_ids,
         })
+    }
+
+    fn prompt(
+        &mut self,
+        text: &str,
+        mode: SendMode,
+        origin: Origin,
+        project_result: Option<ProjectResultProvenance>,
+    ) -> Value {
+        let behavior = match mode {
+            SendMode::Auto | SendMode::Steer => "steer",
+            SendMode::FollowUp => "followUp",
+        };
+        // `_meta` is a shim-log annotation, NOT a supported Pi passthrough.
+        let mut v = self.simple(wire::PROMPT);
+        v["message"] = json!(text);
+        v["streamingBehavior"] = json!(behavior);
+        v["_meta"] = json!({"demi": DemiMeta {
+            origin: Some(origin),
+            project_result,
+            ..Default::default()
+        }});
+        v
     }
 
     fn simple(&mut self, kind: &str) -> Value {

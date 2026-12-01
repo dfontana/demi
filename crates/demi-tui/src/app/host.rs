@@ -13,6 +13,7 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
+use demi_protocol::project::{LeadRepliesParams, LeadReplyPage, SeeLeadRepliesParams};
 use std::collections::BTreeMap;
 
 /// Agent rows and the open inbox, fetched once per subscription; pushed
@@ -99,6 +100,16 @@ pub trait Host {
     }
     /// Fetch one bounded board view on demand; boards are never pushed.
     fn board_read(&mut self, request: BoardRead) -> Result<BoardReadResult, String>;
+    /// Non-claiming durable New status for a director's project leads.
+    fn new_lead_replies(&mut self, _: &AgentId) -> Result<Vec<AgentId>, String> {
+        Err("Project replies unavailable".into())
+    }
+    fn lead_replies(&mut self, _: LeadRepliesParams) -> Result<LeadReplyPage, String> {
+        Err("Project replies unavailable".into())
+    }
+    fn see_lead_replies(&mut self, _: SeeLeadRepliesParams) -> Result<(), String> {
+        Err("Project replies unavailable".into())
+    }
     /// The newest transcript page, or the page before `before`.
     fn transcript(
         &mut self,

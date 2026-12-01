@@ -17,6 +17,9 @@ use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, Tran
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
+use demi_protocol::project::{
+    self, LeadRepliesParams, LeadReplyPage, NewLeadRepliesParams, SeeLeadRepliesParams,
+};
 
 use crate::client::{CallError, CallResult};
 use crate::{Client, attach, review::ReviewSlot};
@@ -61,6 +64,15 @@ impl TuiHost {
         }
         result
     }
+}
+
+fn require_lead_replies(client: &Client) -> CallResult<()> {
+    if !client.has_capability(project::CAPABILITY) {
+        return Err(CallError::message(
+            "Lead reply attention unavailable (daemon does not advertise project.lead-replies.v1)",
+        ));
+    }
+    Ok(())
 }
 
 /// The push stream has its own connection, read on the TUI's reader thread.
@@ -170,6 +182,42 @@ impl demi_tui::Host for TuiHost {
                     )
                     .map(|page| BoardReadResult::RepoThread(Box::new(page))),
             }
+        })
+    }
+
+    fn new_lead_replies(&mut self, root_id: &AgentId) -> Result<Vec<AgentId>> {
+        self.rpc(|c| {
+            require_lead_replies(c)?;
+            c.request(
+                demi_protocol::daemon::method::PROJECT_NEW_LEAD_REPLIES,
+                &NewLeadRepliesParams {
+                    root_id: root_id.clone(),
+                },
+                "decode new lead replies",
+            )
+        })
+    }
+
+    fn lead_replies(&mut self, params: LeadRepliesParams) -> Result<LeadReplyPage> {
+        self.rpc(|c| {
+            require_lead_replies(c)?;
+            c.request(
+                demi_protocol::daemon::method::PROJECT_LEAD_REPLIES,
+                &params,
+                "decode lead replies",
+            )
+        })
+    }
+
+    fn see_lead_replies(&mut self, params: SeeLeadRepliesParams) -> Result<()> {
+        self.rpc(|c| {
+            require_lead_replies(c)?;
+            c.request::<_, demi_protocol::daemon::Empty>(
+                demi_protocol::daemon::method::PROJECT_SEE_LEAD_REPLIES,
+                &params,
+                "decode lead reply receipt",
+            )
+            .map(drop)
         })
     }
 

@@ -6,9 +6,9 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, KeyCode,
-    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -57,6 +57,7 @@ fn restore_terminal() {
         out,
         PopKeyboardEnhancementFlags,
         DisableMouseCapture,
+        DisableFocusChange,
         DisableBracketedPaste,
         LeaveAlternateScreen
     );
@@ -72,6 +73,7 @@ fn initialize_terminal() -> io::Result<()> {
         out,
         EnterAlternateScreen,
         EnableMouseCapture,
+        EnableFocusChange,
         EnableBracketedPaste,
         PushKeyboardEnhancementFlags(
             KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
@@ -113,8 +115,8 @@ impl Drop for ResumeGuard {
     }
 }
 
-/// Temporarily leave raw mode, the alternate screen, mouse capture and kitty
-/// keyboard flags while a host runs an inline command. The terminal is
+/// Temporarily leave raw mode, the alternate screen, mouse capture, focus
+/// reporting and kitty keyboard flags while a host runs an inline command. The terminal is
 /// restored after success, failure, or unwinding. If no Demi terminal is
 /// active this simply runs the closure.
 pub fn with_terminal_suspended<T>(f: impl FnOnce() -> T) -> io::Result<T> {

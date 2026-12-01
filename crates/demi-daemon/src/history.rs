@@ -49,6 +49,14 @@ pub(crate) fn select(
 struct Reduced {
     transcript: Transcript,
     cursor: Option<Cursor>,
+    incomplete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    Missing,
+    Incomplete,
+    Complete,
 }
 
 /// What a logged record decoded to, at its cursor.
@@ -59,26 +67,31 @@ enum Step {
     Event(AgentEvent),
 }
 
-/// Decodes one launch log in order, exactly as the actor does, cursors
-/// included. A `finished` launch also gets the driver's closing events.
-/// `f` returns false to stop. Ok(false): the log is missing.
+/// Decode one launch log in order with the actor's cursors. A finished
+/// launch also gets the driver's closing events. A gap fences later proof,
+/// not display of the records that remain. `f` returns false to stop early.
 fn walk(
     path: &Path,
     mut driver: Box<dyn Driver>,
     n: u32,
-    finished: bool,
+    finished_last_seq: Option<u64>,
     mut f: impl FnMut(Cursor, Timestamp, Step) -> bool,
-) -> Result<bool> {
+) -> Result<Coverage> {
     let records = match journal::records(path) {
         Ok(records) => records,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Coverage::Missing),
         Err(e) => return Err(format!("history {}: {e}", path.display())),
     };
+    let mut coverage = Coverage::Complete;
     let mut last: Option<Cursor> = None;
-    let mut last_seq = 0;
+    let mut last_seq = 0u64;
     let mut last_at = Timestamp(0);
     for record in records {
         let r = record.map_err(ctx("history read"))?;
+        if coverage == Coverage::Complete && last_seq.checked_add(1) != Some(r.seq) {
+            driver.history_gap();
+            coverage = Coverage::Incomplete;
+        }
         // Snapshots first in their record, as in the actor.
         let mut steps = Vec::new();
         let mut events = Vec::new();
@@ -119,13 +132,19 @@ fn walk(
             };
             last = Some(cursor);
             if !f(cursor, r.at, step) {
-                return Ok(true);
+                return Ok(coverage);
             }
         }
         last_seq = r.seq;
         last_at = r.at;
     }
-    if finished {
+    if let Some(expected) = finished_last_seq {
+        // The registry checkpoint is a lower bound: a crash may have
+        // left more complete records on disk, but not fewer.
+        if coverage == Coverage::Complete && last_seq < expected {
+            driver.history_gap();
+            coverage = Coverage::Incomplete;
+        }
         for e in driver.finish() {
             let idx = last.filter(|c| c.seq == last_seq).map_or(0, |c| c.idx + 1);
             let cursor = Cursor {
@@ -139,15 +158,16 @@ fn walk(
             }
         }
     }
-    Ok(true)
+    Ok(coverage)
 }
 
-fn replay(path: &Path, driver: Box<dyn Driver>, n: u32) -> Result<Option<Reduced>> {
+fn replay(path: &Path, driver: Box<dyn Driver>, n: u32, last_seq: u64) -> Result<Option<Reduced>> {
     let mut reduced = Reduced {
         transcript: Transcript::default(),
         cursor: None,
+        incomplete: false,
     };
-    let found = walk(path, driver, n, true, |cursor, at, step| {
+    let coverage = walk(path, driver, n, Some(last_seq), |cursor, at, step| {
         match step {
             Step::Hydrated(h) => {
                 for e in h {
@@ -160,7 +180,8 @@ fn replay(path: &Path, driver: Box<dyn Driver>, n: u32) -> Result<Option<Reduced
         reduced.cursor = Some(cursor);
         true
     })?;
-    Ok(found.then_some(reduced))
+    reduced.incomplete = coverage == Coverage::Incomplete;
+    Ok((coverage != Coverage::Missing).then_some(reduced))
 }
 
 /// Builds the log path and the launch-configured reducer used for one history
@@ -183,7 +204,7 @@ fn launch_driver(
 /// Streams the agent's events after `since` from its launch logs, for a
 /// subscriber the ring no longer covers. The latest launch counts as
 /// finished once its live reader is gone. `f` returns false to stop. Ok(false):
-/// a log that had records is gone (pruned), so the events can't be served.
+/// events aren't exhaustive because a required journal is missing or incomplete.
 pub(crate) fn events_after(
     d: &Daemon,
     rec: &AgentRecord,
@@ -200,24 +221,32 @@ pub(crate) fn events_after(
             .is_some_and(|handle| handle.rpc_live());
         let finished = launch.exit.is_some() || launch.n < latest || !live;
         let (path, driver) = launch_driver(d, rec, &dir, launch.n);
-        let found = walk(&path, driver, launch.n, finished, |cursor, at, step| {
-            if cursor <= since {
-                return true;
-            }
-            let event = match step {
-                Step::Hydrated(_) => AgentEvent::Hydrated,
-                Step::Event(e) => e,
-            };
-            open = f(EventEnvelope {
-                agent_id: rec.id.clone(),
-                cursor,
-                at,
-                event,
-            });
-            open
-        })?;
-        // A launch that never logged a record loses nothing.
-        if !found && launch.last_seq > 0 {
+        let coverage = walk(
+            &path,
+            driver,
+            launch.n,
+            finished.then_some(launch.last_seq),
+            |cursor, at, step| {
+                if cursor <= since {
+                    return true;
+                }
+                let event = match step {
+                    Step::Hydrated(_) => AgentEvent::Hydrated,
+                    Step::Event(e) => e,
+                };
+                open = f(EventEnvelope {
+                    agent_id: rec.id.clone(),
+                    cursor,
+                    at,
+                    event,
+                });
+                open
+            },
+        )?;
+        // A missing launch that never logged a record loses nothing.
+        if coverage == Coverage::Incomplete
+            || (coverage == Coverage::Missing && launch.last_seq > 0)
+        {
             return Ok(false);
         }
         if !open {
@@ -256,10 +285,13 @@ pub(crate) fn page(
         }
         let agent_dir = d.cfg.paths.agent_dir(&rec.id);
         let (path, driver) = launch_driver(d, &rec, &agent_dir, launch.n);
-        let Some(reduced) = replay(&path, driver, launch.n)? else {
+        let Some(reduced) = replay(&path, driver, launch.n, launch.last_seq)? else {
             unavailable.push(launch.n);
             continue;
         };
+        if reduced.incomplete {
+            unavailable.push(launch.n);
+        }
         if cursor.is_none() {
             cursor = reduced.cursor;
         }
@@ -368,7 +400,7 @@ mod tests {
         std::fs::write(&log, text).unwrap();
         let mut marker = None;
         let mut closes = Vec::new();
-        walk(&log, driver(), 1, true, |cursor, _, step| {
+        walk(&log, driver(), 1, Some(5), |cursor, _, step| {
             match step {
                 Step::Hydrated(h) => {
                     assert!(h.is_empty(), "an empty session");
@@ -403,7 +435,8 @@ mod tests {
                 }
             );
         }
-        let reduced = replay(&log, driver(), 1).unwrap().unwrap();
+        let reduced = replay(&log, driver(), 1, 5).unwrap().unwrap();
+        assert!(!reduced.incomplete);
         assert_eq!(reduced.cursor, Some(closes.last().unwrap().0));
     }
 
@@ -425,20 +458,186 @@ mod tests {
         )
         .unwrap();
         let mut events = Vec::new();
-        let found = walk(&log, driver(), 1, false, |c, _, step| {
+        let coverage = walk(&log, driver(), 1, None, |c, _, step| {
             events.push((c, matches!(step, Step::Hydrated(_))));
             true
         });
-        assert!(found.unwrap());
+        assert_eq!(coverage.unwrap(), Coverage::Complete);
         let at = Cursor {
             launch: 1,
             seq: 2,
             idx: 0,
         };
         assert_eq!(events, [(at, true)]);
-        let reduced = replay(&log, driver(), 1).unwrap().unwrap();
+        let reduced = replay(&log, driver(), 1, 2).unwrap().unwrap();
+        assert!(!reduced.incomplete);
         assert_eq!(reduced.cursor, Some(at));
         assert_eq!(reduced.transcript.entries().len(), 1);
+    }
+
+    #[test]
+    fn skipped_journal_record_fences_proof_in_transcript_and_event_replay() {
+        use std::sync::Arc;
+
+        use demi_adapters::command::HarnessCommand;
+        use demi_protocol::acp::{ContentBlock, SessionUpdate};
+        use demi_protocol::meta::{DemiMeta, ProjectResultProvenance};
+
+        fn text_row(update: &SessionUpdate) -> Option<(&str, Option<String>, bool)> {
+            let (SessionUpdate::UserMessageChunk(chunk) | SessionUpdate::AgentMessageChunk(chunk)) =
+                update
+            else {
+                return None;
+            };
+            let ContentBlock::Text(content) = &chunk.content else {
+                return None;
+            };
+            Some((
+                &content.text,
+                chunk.message_id.as_ref().map(ToString::to_string),
+                DemiMeta::read(chunk.meta.as_ref()).project_result.is_some(),
+            ))
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut d = crate::daemon::test_support::daemon(temp.path());
+        Arc::get_mut(&mut d).unwrap().cfg.harness =
+            Arc::new(PiHarness::from_env(temp.path()).unwrap());
+        let root = crate::daemon::test_support::director_record("root".into());
+        d.reg.insert_agent(&root).unwrap();
+        d.reg.insert_launch(&root.id, 1).unwrap();
+        let dir = d.cfg.paths.agent_dir(&root.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (log, mut driver) = launch_driver(&d, &root, &dir, 1);
+        let body = "<agent-result>raw reply</agent-result>";
+        let encoded = driver
+            .encode(&HarnessCommand::DeliverProjectResult {
+                text: body.into(),
+                provenance: ProjectResultProvenance {
+                    root_id: root.id.clone(),
+                    lead_id: "lead".into(),
+                },
+            })
+            .unwrap();
+        let marker = |kind: &str, attempt: u32| {
+            json!({"type":"extension_ui_request","method":"setStatus","statusKey":"demi.project_origin.v1",
+                   "statusText":json!({"kind":kind,"epoch":"fixture-epoch","attempt":attempt}).to_string()})
+        };
+        let user = json!({"role":"user","timestamp":3,"content":[{"type":"text","text":body}]});
+        let assistant = json!({"role":"assistant","content":[{"type":"text","text":"assistant"}]});
+        let records = [
+            (
+                'o',
+                json!({"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"prefix"}]}}),
+            ),
+            ('t', json!(null)),
+            ('o', marker("ready", 0)),
+            ('i', serde_json::from_str(&encoded.lines[0]).unwrap()),
+            ('o', marker("prepared", 1)),
+            (
+                'o',
+                json!({"type":"response","command":"prompt","id":encoded.response_ids[0],"success":true,
+                        "data":{"disposition":"started"}}),
+            ),
+            ('o', marker("running", 1)),
+            ('o', json!({"type":"agent_start"})),
+            ('o', json!({"type":"turn_start"})),
+            ('o', json!({"type":"message_start","message":user})),
+            ('o', json!({"type":"message_end","message":user})),
+            ('o', json!({"type":"message_start","message":assistant})),
+            (
+                'o',
+                json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"assistant"}}),
+            ),
+            ('o', json!({"type":"message_end","message":assistant})),
+            ('o', json!({"type":"agent_settled","aborted":false})),
+        ];
+        d.reg
+            .set_last_seq(&root.id, 1, records.len() as u64)
+            .unwrap();
+        let mut intact_assistant = None;
+        for (skip, tail) in [(false, false), (true, false), (false, true)] {
+            let mut journal = String::new();
+            for (i, (dir, body)) in records.iter().enumerate() {
+                use std::fmt::Write as _;
+                let seq = i + 1;
+                if tail && seq == records.len() {
+                    break;
+                }
+                if skip && seq == 2 {
+                    // The line reader skips this bad envelope, retaining later rows.
+                    writeln!(journal, "2\ttorn-record").unwrap();
+                } else {
+                    writeln!(journal, "{seq}\t{dir}\t{seq}\t{body}").unwrap();
+                }
+            }
+            std::fs::write(&log, journal).unwrap();
+            let page = page(&d, root.clone(), None, 20, None).unwrap();
+            assert_eq!(!page.unavailable_launches.is_empty(), skip || tail);
+            let rows: Vec<_> = page
+                .transcript
+                .entries
+                .iter()
+                .filter_map(|e| text_row(&e.update))
+                .collect();
+            let [prefix, raw, reply] = rows.as_slice() else {
+                panic!("expected all displayable messages: {rows:?}");
+            };
+            assert_eq!([prefix.0, raw.0, reply.0], ["prefix", body, "assistant"]);
+            assert_eq!(
+                raw.2, !skip,
+                "display proof survives only the intact prefix"
+            );
+            if skip {
+                assert_ne!(
+                    reply.1, intact_assistant,
+                    "post-gap ID cannot match a live result"
+                );
+            } else if !tail {
+                assert!(reply.1.is_some());
+                intact_assistant.clone_from(&reply.1);
+            }
+
+            // Even when the subscriber's cursor is *after* the skipped record,
+            // replay must fence proof before forwarding later chunks, then resync.
+            let mut events = Vec::new();
+            let complete = events_after(
+                &d,
+                &root,
+                Cursor {
+                    launch: 1,
+                    seq: 3,
+                    idx: 0,
+                },
+                |e| {
+                    events.push(e);
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(complete, !skip && !tail);
+            let streamed: Vec<_> = events
+                .iter()
+                .filter_map(|e| match &e.event {
+                    AgentEvent::Update(update) => text_row(update),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(streamed.as_slice(), &rows[1..]);
+        }
+    }
+
+    #[test]
+    fn missing_prefix_is_incomplete_without_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = PiHarness::from_env(dir.path()).unwrap();
+        let driver = harness.driver(AgentId::from("a"), 1, dir.path().to_owned());
+        let log = dir.path().join("events.1.log");
+        std::fs::write(&log, "2\tt\t2\t\n").unwrap();
+        assert_eq!(
+            walk(&log, driver, 1, None, |_, _, _| true).unwrap(),
+            Coverage::Incomplete
+        );
     }
 
     #[test]
@@ -448,13 +647,16 @@ mod tests {
         let driver = || harness.driver(AgentId::from("a"), 1, dir.path().to_owned());
 
         let missing = dir.path().join("missing.log");
-        assert!(!walk(&missing, driver(), 1, false, |_, _, _| true).unwrap());
+        assert_eq!(
+            walk(&missing, driver(), 1, None, |_, _, _| true).unwrap(),
+            Coverage::Missing
+        );
 
         let invalid = std::path::Path::new("\0");
-        let error = walk(invalid, driver(), 1, false, |_, _, _| true).unwrap_err();
+        let error = walk(invalid, driver(), 1, None, |_, _, _| true).unwrap_err();
         assert!(error.starts_with("history "), "{error}");
 
-        let error = walk(dir.path(), driver(), 1, false, |_, _, _| true).unwrap_err();
+        let error = walk(dir.path(), driver(), 1, None, |_, _, _| true).unwrap_err();
         assert!(error.starts_with("history read: "), "{error}");
     }
 }

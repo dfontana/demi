@@ -212,6 +212,7 @@ impl Actor {
         };
         let mut requeue = Vec::new();
         let mut cleared = Vec::new();
+        let mut settled = false;
         // Receipts are answered once this record's events (a `started`
         // receipt's running status) are persisted and published.
         let mut receipts = Vec::new();
@@ -265,6 +266,7 @@ impl Actor {
                                 self.fail_transport(error);
                                 return;
                             }
+                            settled = true;
                             self.d.push.settled(&self.d, &self.id, self.launch);
                         }
                         Output::Hydrated(Ok(h)) => {
@@ -353,7 +355,16 @@ impl Actor {
         if live_ui_changed {
             self.d.publish_row(&self.id);
         }
+        let publish_settlement = settled
+            && !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Status { .. }));
         self.emit_record_events(&r, events, None);
+        // Settlement can change the project projection even with a deduped
+        // status. Publish a row invalidation without a second push/status edge.
+        if publish_settlement {
+            self.d.publish_replayed_row(&self.id);
+        }
         if rate_limited {
             self.begin_rate_limit_stop();
         }

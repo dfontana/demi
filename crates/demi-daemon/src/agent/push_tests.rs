@@ -59,6 +59,24 @@ async fn prompt(a: &mut Actor, seq: u64) {
     feed(a, seq, Dir::In, line).await;
 }
 
+#[tokio::test]
+async fn settlement_without_status_still_invalidates_the_worker_row_after_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = pi_worker(temp.path());
+    let settled = json!({"type":"agent_settled","aborted":false});
+    // A second outcome at the already-published Idle state exercises the
+    // driver's status deduplication independently of the durable settlement.
+    feed(&mut a, 1, Dir::Out, settled.clone()).await;
+    let mut notes = a.d.bus.subscribe();
+    feed(&mut a, 2, Dir::Out, settled).await;
+    assert_eq!(a.d.reg.result(&a.id, false).unwrap().unwrap().turn, 2);
+    assert!(matches!(notes.try_recv(), Ok(Notification::Row(row)) if row.id == a.id));
+    assert!(matches!(
+        notes.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
+
 fn row_status(a: &Actor) -> RunStatus {
     a.d.reg.agent(&a.id).unwrap().unwrap().run_status
 }

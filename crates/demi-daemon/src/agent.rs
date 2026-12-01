@@ -42,7 +42,7 @@ use demi_protocol::daemon::{Disposition, IdParams, Notification, SendMode, StopM
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, Timestamp};
 use demi_protocol::interaction::InteractionResponse;
-use demi_protocol::meta::Origin;
+use demi_protocol::meta::{Origin, ProjectResultProvenance};
 use demi_protocol::transcript::Transcript;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -103,6 +103,7 @@ pub enum Cmd {
     /// Result push: completes only at a correlated harness receipt.
     Deliver {
         text: String,
+        provenance: Option<ProjectResultProvenance>,
         reply: oneshot::Sender<Result<()>>,
     },
     AttachBegin {
@@ -751,7 +752,11 @@ impl Actor {
                 crate::panel::dispatch(&self.d, target, *query, self.launch, live, panel_available);
             }
             Cmd::Admitted(_) => unreachable!(),
-            Cmd::Deliver { text, reply } => self.deliver(text, reply).await,
+            Cmd::Deliver {
+                text,
+                provenance,
+                reply,
+            } => self.deliver(text, provenance, reply).await,
             Cmd::AttachBegin { force, reply } => self.attach_begin(force, reply).await,
             Cmd::AttachEnd { lease_id, reply } => {
                 // Detach is NOT release; observe the interactive exit now

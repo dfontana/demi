@@ -6,8 +6,8 @@
 use super::*;
 #[cfg(feature = "codegen")]
 use crate::{
-    agent::*, attach::*, board::*, cache::*, control::*, delivery::*, history::*, interaction::*,
-    mcp::*, panel::*, workspace::*,
+    agent::*, attach::*, board::*, cache::*, control::*, delivery::*, history::*, ids::AgentId,
+    interaction::*, mcp::*, panel::*, project::*, workspace::*,
 };
 
 macro_rules! methods {
@@ -46,6 +46,9 @@ methods! {
     DIRECTOR_NEW: "director.new", Empty => SpawnResult;
     DIRECTOR_CREATE: "director.create", DirectorCreateParams => SpawnResult;
     DIRECTOR_REPOS: "director.repos", Empty => Vec<DirectorRepo>;
+    PROJECT_NEW_LEAD_REPLIES: "project.newLeadReplies", NewLeadRepliesParams => Vec<AgentId>;
+    PROJECT_LEAD_REPLIES: "project.leadReplies", LeadRepliesParams => LeadReplyPage;
+    PROJECT_SEE_LEAD_REPLIES: "project.seeLeadReplies", SeeLeadRepliesParams => Empty;
     AGENTS_LIST: "agents.list", Empty => Vec<AgentRow>;
     AGENTS_GET: "agents.get", IdParams => AgentDetail;
     AGENTS_RESOLVE: "agents.resolve", ResolveParams => AgentRow;

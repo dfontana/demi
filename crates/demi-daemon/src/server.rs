@@ -28,6 +28,7 @@ use demi_protocol::meta::Origin;
 use demi_protocol::panel::{
     BridgePanelReply, BridgePanelSettle, PanelCall, PanelOp, PanelRefusal, PanelReply,
 };
+use demi_protocol::project::{self, NewLeadRepliesParams};
 use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -702,6 +703,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
             "director.threads.v1".into(),
             "director.repo-choices.v1".into(),
             "boards.repo.v1".into(),
+            project::CAPABILITY.into(),
         ],
         notification_settings: d.cfg.notify,
     };
@@ -1091,7 +1093,30 @@ async fn call(
     {
         return Err(refused("cache management is owner-only"));
     }
+    if matches!(
+        method,
+        rpc_method::PROJECT_NEW_LEAD_REPLIES
+            | rpc_method::PROJECT_LEAD_REPLIES
+            | rpc_method::PROJECT_SEE_LEAD_REPLIES
+    ) && !is_owner_client(caller_kind, caller_id.as_ref())
+    {
+        return Err(refused("lead reply attention is owner-only"));
+    }
     match method {
+        rpc_method::PROJECT_NEW_LEAD_REPLIES => {
+            let p: NewLeadRepliesParams = params(p)?;
+            ok(d.reg.new_lead_replies(&p.root_id).map_err(refused)?)
+        }
+        rpc_method::PROJECT_LEAD_REPLIES => ok(d.reg.lead_replies(params(p)?).map_err(refused)?),
+        rpc_method::PROJECT_SEE_LEAD_REPLIES => {
+            let p = params::<project::SeeLeadRepliesParams>(p)?;
+            if d.reg.see_lead_replies(&p).map_err(refused)? {
+                // Owner event subscribers refetch the authoritative New state.
+                // This ordinary row has no attention payload and doesn't run ntfy.
+                d.publish_replayed_row(&p.lead_id);
+            }
+            ok(Empty::default())
+        }
         rpc_method::BOARDS_THREADS => {
             board_rpc::call(p, |p| d.reg.boards_threads(caller_id.as_ref(), p))
         }
@@ -1555,7 +1580,10 @@ mod tests {
         let mut request = serde_json::to_vec(&request).unwrap();
         request.push(b'\n');
         reader.get_mut().write_all(&request).await.unwrap();
+        read_rpc_line(reader).await
+    }
 
+    async fn read_rpc_line<T: DeserializeOwned>(reader: &mut BufReader<UnixStream>) -> T {
         let mut response = Vec::new();
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -1623,6 +1651,154 @@ mod tests {
 
         drop(client);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lead_reply_transport_exposes_only_non_consuming_owner_attention() {
+        use crate::daemon::test_support::{director_record, record, scratch_daemon, settle};
+        use demi_protocol::agent::RunStatus;
+        use demi_protocol::delivery::TurnStatus;
+
+        let (temp, d) = scratch_daemon();
+        let root = director_record("root".into());
+        let mut lead = record("lead".into());
+        lead.parent_id = Some(root.id.clone());
+        lead.spec.parent_id = lead.parent_id.clone();
+        // The owner may see the first reply after the next turn starts.
+        lead.lifecycle = Lifecycle::Running;
+        lead.run_status = RunStatus::Thinking;
+        for agent in [&root, &lead] {
+            d.reg.insert_agent(agent).unwrap();
+        }
+        settle(&d.reg, &lead, 1, TurnStatus::Done, "display me");
+        let pending = d.reg.pending_deliveries().unwrap();
+
+        for kind in ["cli", "tui", "bridge", "mcp"] {
+            let (server, mut client) =
+                connected_rpc(d.clone(), temp.path().join(format!("bound-{kind}.sock"))).await;
+            let response = rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":1, "method":rpc_method::HELLO,
+                    "params":{"client":kind, "agentId":root.id, "protocolVersion":PROTOCOL_VERSION}}),
+            )
+            .await;
+            assert!(response.error.is_none());
+            for method in [
+                rpc_method::PROJECT_NEW_LEAD_REPLIES,
+                rpc_method::PROJECT_LEAD_REPLIES,
+                rpc_method::PROJECT_SEE_LEAD_REPLIES,
+            ] {
+                let response = rpc(
+                    &mut client,
+                    json!({"jsonrpc":"2.0", "id":2, "method":method, "params":null}),
+                )
+                .await;
+                let error = response.error.unwrap();
+                assert_eq!(error.code, RpcError::REFUSED);
+                assert!(error.message.contains("owner-only"));
+            }
+            drop(client);
+            server.await.unwrap();
+        }
+
+        let (server, mut client) = connected_rpc(d.clone(), temp.path().join("owner.sock")).await;
+        let hello = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":1, "method":rpc_method::HELLO,
+                "params":{"client":"tui", "protocolVersion":PROTOCOL_VERSION}}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(project::CAPABILITY))
+        );
+        let (watch_server, mut watcher) =
+            connected_rpc(d.clone(), temp.path().join("watch.sock")).await;
+        let hello = rpc(
+            &mut watcher,
+            json!({"jsonrpc":"2.0", "id":1, "method":rpc_method::HELLO,
+                "params":{"client":"tui", "protocolVersion":PROTOCOL_VERSION}}),
+        )
+        .await;
+        assert!(hello.error.is_none());
+        let sub = rpc(
+            &mut watcher,
+            json!({"jsonrpc":"2.0", "id":2, "method":rpc_method::EVENTS_SUBSCRIBE,
+                "params":{"ids":[lead.id]}}),
+        )
+        .await;
+        assert!(sub.error.is_none());
+        let expected = Notification::Row(d.reg.row(&lead).unwrap());
+
+        for round in 0..3 {
+            let seen = round == 2;
+            let new = rpc(
+                &mut watcher,
+                json!({"jsonrpc":"2.0", "id":2, "method":rpc_method::PROJECT_NEW_LEAD_REPLIES,
+                    "params":{"rootId":root.id}}),
+            )
+            .await
+            .result
+            .unwrap();
+            assert_eq!(new, if seen { json!([]) } else { json!([lead.id]) });
+            let page = rpc(
+                &mut watcher,
+                json!({"jsonrpc":"2.0", "id":3, "method":rpc_method::PROJECT_LEAD_REPLIES,
+                    "params":{"rootId":root.id, "leadId":lead.id}}),
+            )
+            .await
+            .result
+            .unwrap();
+            let page: project::LeadReplyPage = serde_json::from_value(page).unwrap();
+            if seen {
+                assert!(page.replies.is_empty());
+            } else {
+                assert_eq!(page.replies.len(), 1);
+                assert_eq!(page.replies[0].id, pending[0].id);
+                assert_eq!(page.replies[0].result.text, "display me");
+                assert_eq!(page.replies[0].result.id, lead.id);
+            }
+            // The independent writer acknowledges the reply only after the
+            // second non-consuming read. A refused batch does not invalidate.
+            if round == 1 {
+                use tokio::sync::broadcast::error::TryRecvError;
+
+                let mut nudges = d.bus.subscribe();
+                let bad = rpc(
+                    &mut client,
+                    json!({"jsonrpc":"2.0", "id":4, "method":rpc_method::PROJECT_SEE_LEAD_REPLIES,
+                        "params":{"rootId":root.id, "leadId":lead.id, "ids":[pending[0].id, "foreign"]}}),
+                )
+                .await;
+                assert_eq!(bad.error.unwrap().code, RpcError::REFUSED);
+                assert_eq!(nudges.try_recv(), Err(TryRecvError::Empty));
+                for _ in 0..2 {
+                    let response = rpc(
+                        &mut client,
+                        json!({"jsonrpc":"2.0", "id":4, "method":rpc_method::PROJECT_SEE_LEAD_REPLIES,
+                            "params":{"rootId":root.id, "leadId":lead.id, "ids":[pending[0].id]}}),
+                    )
+                    .await;
+                    assert_eq!(response.result.unwrap(), json!({}));
+                }
+                assert_eq!(nudges.try_recv().unwrap(), expected);
+                assert_eq!(nudges.try_recv(), Err(TryRecvError::Empty));
+                let received: Notification = read_rpc_line(&mut watcher).await;
+                assert_eq!(received, expected);
+                // The next iteration uses a fresh New query, not the row itself.
+            }
+        }
+        drop(watcher);
+        watch_server.await.unwrap();
+        drop(client);
+        server.await.unwrap();
+        assert_eq!(d.reg.pending_deliveries().unwrap(), pending);
+        assert!(d.existing_handle(&root.id).is_none());
+        assert!(d.existing_handle(&lead.id).is_none());
     }
 
     #[tokio::test]

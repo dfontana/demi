@@ -1,5 +1,6 @@
 mod board;
 mod chat_header;
+mod general;
 mod help;
 mod host;
 mod inbox;
@@ -7,6 +8,7 @@ mod keys;
 mod message;
 mod mouse;
 mod panel;
+mod project_attention;
 mod remove;
 mod review;
 mod sync;
@@ -805,9 +807,12 @@ struct App {
     editor: Editor,
     inbox: InboxState,
     chat_header: chat_header::ChatHeader,
+    project_attention: project_attention::ProjectAttention,
     board: BoardState,
     panels: panel::Panels,
     transcript: TranscriptState,
+    /// Owners can switch any director to All activity without changing who receives input.
+    raw_general: HashSet<AgentId>,
     transcript_drag: Option<TranscriptDrag>,
     copied_until: Option<Instant>,
     clipboard: Box<dyn TextClipboard>,
@@ -884,9 +889,11 @@ impl Default for App {
             editor: Editor::default(),
             inbox,
             chat_header: chat_header::ChatHeader::default(),
+            project_attention: project_attention::ProjectAttention::default(),
             board: BoardState::default(),
             panels: Default::default(),
             transcript,
+            raw_general: HashSet::new(),
             transcript_drag: None,
             copied_until: None,
             clipboard: Box::<SystemClipboard>::default(),
@@ -1062,6 +1069,7 @@ impl App {
     /// Caller-specific title invalidation and terminal error handling stay at
     /// the call sites; only visibility/presence and image bookkeeping is shared.
     fn begin_terminal_handoff(&mut self, worker: Option<&Worker>) {
+        self.close_project_reader();
         self.visible = false;
         self.link.reported_presence = None;
         if let Some(worker) = worker {
@@ -1205,6 +1213,7 @@ impl App {
     }
 
     fn terminal_resized(&mut self) {
+        self.invalidate_project_hits();
         self.panels.reset_review();
         self.hit_rects = HitRects::default();
         self.transcript_drag = None;
@@ -1300,7 +1309,8 @@ impl App {
                     Event::Mouse(mouse) => self.mouse(mouse.kind, mouse.column, mouse.row),
                     Event::Paste(text) => self.paste(&text),
                     Event::Resize(_, _) => self.terminal_resized(),
-                    _ => {}
+                    Event::FocusGained => self.project_terminal_focus(true),
+                    Event::FocusLost => self.project_terminal_focus(false),
                 }
                 if self.quit {
                     self.visible = false;
@@ -1419,6 +1429,7 @@ impl App {
         let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
         self.hit_rects = HitRects::default();
+        self.invalidate_project_hits();
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
         self.chat_header.clear_buttons();
@@ -1469,10 +1480,29 @@ impl App {
         // Hints follow the status; with no status they lead, without a
         // dangling separator.
         let mut hints = Vec::new();
-        if !typing && !self.chat_header.is_open() {
+        if !typing && !self.chat_header.is_open() && !self.project_reader_open() {
             hints.push("? help");
         }
-        if self.global_shortcuts_available() && !self.chat_header.is_open() {
+        if self.focus == Focus::Transcript
+            && !self.chat_header.is_open()
+            && self.transcript.view.project_mail_count() > 0
+        {
+            hints.push(
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| self.raw_general.contains(id))
+                {
+                    "v quiet General"
+                } else {
+                    "v all activity"
+                },
+            );
+        }
+        if self.global_shortcuts_available()
+            && !self.chat_header.is_open()
+            && !self.project_reader_open()
+        {
             hints.push("q quit");
         }
         if !hints.is_empty() {
@@ -1529,9 +1559,21 @@ impl App {
             )
         };
         self.draw_chat_picker(frame, chooser);
+        let reply_area = if transcript.height >= 5 {
+            transcript
+        } else {
+            Rect::new(
+                body.x,
+                body.y + below_header,
+                body.width,
+                body.height - below_header,
+            )
+        };
+        self.draw_project_reader(frame, reply_area);
         self.draw_remove(frame, area);
         self.draw_director_create(frame, area);
         self.draw_quit_confirmation(frame, area);
+        self.capture_project_frame(frame);
     }
 
     fn draw_quit_confirmation(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -1682,6 +1724,7 @@ impl App {
             self.hit_rects.transcript_inner = Rect::default();
             return;
         };
+        self.configure_general(&agent);
         // Sizing and vertical navigation share the same width as drawing.
         self.editor
             .set_viewport_width(editor::content_width(area.width));
@@ -1868,6 +1911,14 @@ impl App {
             format!("{} · {percent} · {cost} · {tokens}", status_label(agent)),
             theme::MUTED,
         )];
+        if director && self.transcript.view.project_mail_count() > 0 {
+            let mode = if self.raw_general.contains(&agent.id) {
+                "All activity"
+            } else {
+                "Quiet General"
+            };
+            second.insert(0, Span::styled(format!("{mode} · "), theme::ACCENT));
+        }
         if !director {
             second.push(Span::raw(format!(" · {diff}")));
         }
@@ -1896,6 +1947,11 @@ impl App {
             area.width.saturating_sub(2),
             area.height,
         );
+        let tail = self.project_tail_row(frame.area(), inner);
+        let inner = Rect {
+            height: inner.height - u16::from(tail.is_some()),
+            ..inner
+        };
         self.hit_rects.transcript_inner = inner;
         let height = inner.height as usize;
         self.transcript.view.graphics = self.transcript.kitty;
@@ -1915,6 +1971,7 @@ impl App {
         self.transcript.previous_max = max_scroll;
         if self.transcript.kitty.is_some()
             && !self.chat_header.is_open()
+            && !self.project_reader_open()
             && !self.message.is_open()
             && self.quit_confirmation.is_none()
         {
@@ -1952,6 +2009,7 @@ impl App {
                 toast,
             );
         }
+        self.draw_project_tail(frame, tail);
     }
 
     fn draw_picker(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {

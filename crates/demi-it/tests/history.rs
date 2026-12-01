@@ -499,7 +499,7 @@ fn configured_zero_retention_prunes_finished_artifacts_but_preserves_fresh_live_
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
-        "launch 1's log expired after 0 days (logs.retention_days); Pi's session file still has it\n"
+        "launch 1's history is incomplete (log missing or damaged; retention 0 days). Check Pi's session file for the original conversation.\n"
     );
     expect_task(&w, "fresh live");
     let fresh = c.spawn_named(&w.path("work"), "fresh live", "fresh");

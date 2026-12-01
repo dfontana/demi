@@ -119,6 +119,77 @@ fn cached_classes_preserve_owner_notice_spacing_and_block_hits() {
 }
 
 #[test]
+fn full_item_extents_are_nonempty_and_viewport_relative() {
+    let mut v = view(vec![
+        ItemBody::User("start".into()),
+        ItemBody::Assistant("one\n\ntwo".into()),
+        ItemBody::Assistant("last".into()),
+    ]);
+    assert_eq!(plain(v.layout(20)), ["start", "", "one", "", "two", "last"]);
+    assert_eq!(v.fully_visible_items(4).collect::<Vec<_>>(), [(0, 0..1)]);
+    v.scroll = 1;
+    assert_eq!(v.fully_visible_items(4).collect::<Vec<_>>(), [(1, 1..4)]);
+    v.scroll = 3;
+    assert_eq!(v.fully_visible_items(3).collect::<Vec<_>>(), [(2, 2..3)]);
+    assert_eq!(v.fully_visible_items(0).count(), 0);
+    v.layout(0);
+    assert_eq!(v.fully_visible_items(20).count(), 0);
+}
+
+#[test]
+fn quiet_general_keeps_raw_ids_and_does_not_classify_text_or_director_speech() {
+    let root = AgentId::from("director");
+    let lead = AgentId::from("atlas");
+    let meta = DemiMeta {
+        origin: Some(Origin::Demi),
+        project_result: Some(ProjectResultProvenance {
+            root_id: root.clone(),
+            lead_id: lead.clone(),
+        }),
+        ..Default::default()
+    };
+    let body = "identical project activity";
+    let make = |user: bool, meta: &DemiMeta| {
+        let mut c = ContentChunk::new(ContentBlock::Text(TextContent::new(body)));
+        meta.write(&mut c.meta);
+        TranscriptEntry {
+            at: Timestamp(1),
+            update: if user {
+                SessionUpdate::UserMessageChunk(c)
+            } else {
+                SessionUpdate::AgentMessageChunk(c)
+            },
+        }
+    };
+    let entries = [
+        make(true, &meta),
+        make(true, &DemiMeta::default()),
+        make(false, &meta),
+    ];
+    let mut v = TranscriptView::from_entries(&entries);
+    let ids = |v: &mut TranscriptView| {
+        v.layout(40);
+        v.fully_visible_items(30)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&mut v), [0, 1, 2]);
+    v.general_scope(Some((&root, [lead.clone()].into(), false)));
+    assert_eq!(ids(&mut v), [1, 2]);
+    assert_eq!(v.project_mail_count(), 1);
+    v.general_scope(Some((&root, [lead.clone()].into(), true)));
+    assert_eq!(ids(&mut v), [0, 1, 2]);
+    v.general_scope(Some((&lead, [lead.clone()].into(), false)));
+    assert_eq!(ids(&mut v), [0, 1, 2]);
+    v.general_scope(Some((&root, HashSet::new(), false)));
+    assert_eq!(ids(&mut v), [0, 1, 2]);
+    v.general_scope(Some((&root, [lead].into(), false)));
+    v.sync(&[make(true, &DemiMeta::default())]);
+    assert_eq!(ids(&mut v), [0]);
+    assert_eq!(v.project_mail_count(), 0);
+}
+
+#[test]
 fn cached_image_placements_survive_reflatten_and_clear_at_zero_width() {
     // The adapter fixture's 1×1 PNG: no file or terminal access.
     let mut v = view(vec![

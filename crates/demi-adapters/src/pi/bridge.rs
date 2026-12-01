@@ -54,6 +54,10 @@ const SOURCES: &[(&str, &[u8])] = &[
         "panels.ts",
         include_bytes!("../../../../bridge/src/panels.ts"),
     ),
+    (
+        "project-origin.ts",
+        include_bytes!("../../../../bridge/src/project-origin.ts"),
+    ),
 ];
 
 /// Install the bridge and return its entry point. Existing files must already

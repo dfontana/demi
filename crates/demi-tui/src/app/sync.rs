@@ -52,6 +52,7 @@ impl App {
                 }
                 self.inbox.known_requests = known_requests;
                 self.note_requests(true);
+                self.refresh_project_attention();
             }
             Err(error) => {
                 self.link.snapshot_inflight = false;
@@ -69,6 +70,7 @@ impl App {
             status
         };
         self.dismiss_panel();
+        self.close_project_reader();
         self.link.feed = None;
         if self.link.state != Link::Subscribing {
             self.link.state = Link::Down(Instant::now() + RECONNECT);
@@ -122,6 +124,7 @@ impl App {
         self.sync_editor_agent();
         self.commands
             .retain(|id, _| self.agents.iter().any(|agent| &agent.id == id));
+        self.prune_project_attention();
         if self.focus == Focus::Board
             && self
                 .board
@@ -218,6 +221,7 @@ impl App {
             for n in notes {
                 if n == Notification::Lagged {
                     // Not a lost daemon: resubscribe at once.
+                    self.close_project_reader();
                     self.link.feed = None;
                     self.link.state = Link::Down(Instant::now());
                     self.dirty = true; // clear stale footer activity before resubscribing
@@ -242,6 +246,13 @@ impl App {
         match n {
             Notification::Event(e) => self.event(e),
             Notification::Row(row) => {
+                // Settlement and another owner's mark both publish the
+                // actual row. It can be identical, including on a running lead.
+                if row.role == Role::Worker
+                    && let Some(root) = &row.parent_id
+                {
+                    self.project_replies_changed(root.clone());
+                }
                 if self
                     .agents
                     .iter()
@@ -288,6 +299,8 @@ impl App {
                 self.dirty = true;
             }
             Notification::Resync(p) => {
+                self.note_project_gap(&p.id);
+                self.refresh_project_attention();
                 if self.transcript.agent.as_ref() == Some(&p.id) {
                     self.set_status("Event history unavailable; refreshing transcript…".into());
                     self.dirty = true;
@@ -369,7 +382,7 @@ impl App {
     pub(super) fn hydrated(&mut self, before: Option<TranscriptPosition>, page: TranscriptPage) {
         let unavailable = (!page.unavailable_launches.is_empty()).then(|| {
             format!(
-                "History unavailable for launches {:?} (logs expired)",
+                "History incomplete for launches {:?} (missing or incomplete logs)",
                 page.unavailable_launches
             )
         });
@@ -379,6 +392,11 @@ impl App {
                 || self.transcript.older != before
             {
                 return;
+            }
+            if unavailable.is_some()
+                && let Some(id) = self.transcript.agent.clone()
+            {
+                self.note_project_gap(&id);
             }
             let added = page.transcript.entries.len();
             let width = self.hit_rects.transcript_inner.width as usize;
@@ -440,6 +458,9 @@ impl App {
             self.event(e);
         }
         if let Some(notice) = unavailable {
+            if let Some(id) = self.transcript.agent.clone() {
+                self.note_project_gap(&id);
+            }
             self.set_status(notice);
             self.dirty = true;
         }
@@ -493,6 +514,7 @@ impl App {
 
     pub(super) fn pump(&mut self, worker: &Worker) -> Option<Foreground> {
         self.sync_editor_agent();
+        self.reconcile_project_attention();
         self.refresh_listings();
         self.check_panel_target();
         if let Some(foreground) = self.action_event() {
@@ -572,7 +594,7 @@ impl App {
                 before: self.transcript.older,
             })
         } else {
-            None
+            self.project_work()
         };
         if let Some(work) = work {
             let snapshot = matches!(&work, Work::Snapshot);
@@ -595,7 +617,11 @@ impl App {
                     if matches!(work, Work::BoardRead { .. }) {
                         self.board.retry_due();
                     }
-                    self.report(Err("Host worker unavailable".into()));
+                    if let Work::SeeLeadReplies(params) = work {
+                        self.project_receipt_done(params, Err("Host worker unavailable".into()));
+                    } else {
+                        self.report(Err("Host worker unavailable".into()));
+                    }
                 }
             }
         }
@@ -716,6 +742,11 @@ impl App {
             } => {
                 self.board.complete(generation, request, result);
                 self.dirty = true;
+            }
+            Completion::NewLeadReplies { root, result } => self.project_new_loaded(root, result),
+            Completion::LeadReplies { params, result } => self.project_page_loaded(params, result),
+            Completion::SawLeadReplies { params, result } => {
+                self.project_receipt_done(params, result)
             }
             Completion::Hydrated { id, before, result }
                 if self.transcript.agent.as_ref() == Some(&id) =>

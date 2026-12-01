@@ -5,7 +5,10 @@ use crate::model::{Item, ItemBody, ItemId, Level};
 use crate::selection::{CopyRow, Row};
 use crate::theme;
 use crate::wrap::{wrap_rows, wrap_rows_indent};
+use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::event::TranscriptEntry;
+use demi_protocol::ids::AgentId;
+use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
@@ -53,6 +56,10 @@ pub struct TranscriptView {
     /// Mermaid blocks draw as images. `None` keeps text placeholders.
     pub graphics: Option<Kitty>,
     cache: HashMap<ItemId, Rendered>,
+    // Only daemon-attributed, pure project result mail can leave the layout.
+    // Stable source item IDs remain shared with copying, focus and paging.
+    project_mail: HashMap<ItemId, ProjectResultProvenance>,
+    general: Option<GeneralScope>,
     /// The entries the items were last built from (see [`Self::sync`]).
     entries: Vec<TranscriptEntry>,
     rows: Vec<Line<'static>>,
@@ -60,6 +67,33 @@ pub struct TranscriptView {
     placed: Vec<Placed>,
     /// What `rows` was last built from; an unchanged view skips re-flattening.
     stamp: Option<Stamp>,
+}
+
+#[derive(PartialEq)]
+struct GeneralScope {
+    root: AgentId,
+    leads: HashSet<AgentId>,
+    raw: bool,
+}
+
+impl GeneralScope {
+    fn includes(&self, source: &ProjectResultProvenance) -> bool {
+        self.root == source.root_id && self.leads.contains(&source.lead_id)
+    }
+}
+
+fn verified_project_mail(e: &TranscriptEntry) -> Option<ProjectResultProvenance> {
+    let SessionUpdate::UserMessageChunk(chunk) = &e.update else {
+        return None;
+    };
+    if !matches!(chunk.content, ContentBlock::Text(_)) {
+        return None;
+    }
+    let meta = DemiMeta::read(chunk.meta.as_ref());
+    if meta.origin != Some(Origin::Demi) {
+        return None;
+    }
+    meta.project_result
 }
 
 #[derive(PartialEq)]
@@ -179,10 +213,12 @@ impl TranscriptView {
             self.entries.clear();
             self.items.clear();
             self.cache.clear();
+            self.project_mail.clear();
+            self.stamp = None;
         }
         for (i, e) in entries.iter().enumerate() {
             match self.entries.get(i) {
-                Some(old) if old == e => {}
+                Some(old) if old == e => continue,
                 Some(_) => {
                     let rev = self.items[i].rev + 1;
                     self.items[i] = crate::acp::item(i as ItemId, rev, e);
@@ -193,7 +229,42 @@ impl TranscriptView {
                     self.entries.push(e.clone());
                 }
             }
+            if let Some(source) = verified_project_mail(e) {
+                self.project_mail.insert(i as ItemId, source);
+            } else {
+                self.project_mail.remove(&(i as ItemId));
+            }
         }
+    }
+
+    /// Restrict the quiet projection to results of *current* leads of the
+    /// selected root. Other transcript consumers see raw source by default.
+    pub fn general_scope(&mut self, scope: Option<(&AgentId, HashSet<AgentId>, bool)>) {
+        let next = scope.map(|(root, leads, raw)| GeneralScope {
+            root: root.clone(),
+            leads,
+            raw,
+        });
+        if next != self.general {
+            self.general = next;
+            self.stamp = None;
+            if self.focused.is_some_and(|id| self.project_hidden(id)) {
+                self.focused = None;
+            }
+        }
+    }
+
+    fn project_hidden(&self, id: ItemId) -> bool {
+        self.general
+            .as_ref()
+            .is_some_and(|s| !s.raw && self.project_mail.get(&id).is_some_and(|p| s.includes(p)))
+    }
+
+    /// Number of source rows affected by toggling this General view.
+    pub fn project_mail_count(&self) -> usize {
+        self.general.as_ref().map_or(0, |s| {
+            self.project_mail.values().filter(|p| s.includes(p)).count()
+        })
     }
 
     /// Re-flatten (cheap: cached per item by revision/width/view state).
@@ -230,6 +301,9 @@ impl TranscriptView {
         let mut previous = None;
         let mut after_owner = false;
         for item in &self.items {
+            if self.project_hidden(item.id) {
+                continue;
+            }
             // A notice between prose and a block doesn't hide the change; the
             // owner's own messages always get a blank row above and below.
             let here = class(&item.body);
@@ -291,6 +365,20 @@ impl TranscriptView {
                 .extend(entry.lines.iter().map(|row| row.copy.clone()));
         }
         &self.rows
+    }
+
+    /// Nonempty items whose complete laid-out rows fit in this viewport. Caller
+    /// must separately establish that these rows were actually drawn/uncovered.
+    pub fn fully_visible_items(
+        &self,
+        height: usize,
+    ) -> impl Iterator<Item = (ItemId, std::ops::Range<usize>)> + '_ {
+        let bottom = self.scroll.saturating_add(height);
+        self.placed.iter().filter_map(move |p| {
+            let end = p.start.saturating_add(p.len);
+            (p.len != 0 && p.start >= self.scroll && end <= bottom)
+                .then(|| (p.id, p.start - self.scroll..end - self.scroll))
+        })
     }
 
     pub fn visible(&self, height: usize) -> &[Line<'static>] {

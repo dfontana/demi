@@ -67,7 +67,7 @@ impl App {
             self.director_create_key(key);
             return None;
         }
-        if self.route_chat_picker_key(key) {
+        if self.route_chat_picker_key(key) || self.project_reader_key(key) {
             return None;
         }
         if self.focus == Focus::Board {
@@ -723,6 +723,7 @@ impl App {
                     as usize;
                 self.transcript.view.focus_step(step == '.', height);
             }
+            CrosstermKeyCode::Char('v') if key.modifiers.is_empty() => self.toggle_general(),
             CrosstermKeyCode::Enter => self.transcript.view.toggle_focused(),
             CrosstermKeyCode::Char('i') => self.focus_input(),
             _ => {}

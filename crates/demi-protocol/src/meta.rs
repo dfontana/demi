@@ -3,7 +3,10 @@
 //! ACP reserves `_meta` for implementation extensions; other keys in the same
 //! map are preserved untouched.
 
-use crate::{acp::Meta, ids::RequestId};
+use crate::{
+    acp::Meta,
+    ids::{AgentId, RequestId},
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +39,15 @@ pub enum ExtraToolKind {
     Question,
 }
 
+/// Display-only source of a headless result batch, not proof the lead or
+/// owner has read it. Absent unless the entire message belongs to this lane.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectResultProvenance {
+    pub root_id: AgentId,
+    pub lead_id: AgentId,
+}
+
 /// Fields ACP lacks. Every field is optional so that unknown or older
 /// payloads still decode.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -43,6 +55,8 @@ pub enum ExtraToolKind {
 pub struct DemiMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_result: Option<ProjectResultProvenance>,
     /// Text inputs that want a multi-line editor (Pi `editor` dialogs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiline: Option<bool>,

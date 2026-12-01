@@ -7,10 +7,13 @@ use std::time::Duration;
 
 use demi_protocol::attach::LeaseState;
 use demi_protocol::control::ScopedModels;
-use demi_protocol::delivery::{BridgeClaim, BridgeClaimKind, Delivery, MAX_WAIT_MS, WaitParams};
+use demi_protocol::delivery::{
+    BridgeClaim, BridgeClaimKind, Delivery, MAX_WAIT_MS, TurnStatus, WaitParams,
+};
 use demi_protocol::envelope;
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
 use demi_protocol::interaction::RoutedRequest;
+use demi_protocol::meta::ProjectResultProvenance;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::Cmd;
@@ -429,6 +432,33 @@ impl PushClaim {
         )
     }
 
+    /// Optional display metadata for a headless push, never a delivery gate.
+    fn project_result(&self, parent: &AgentId) -> Option<ProjectResultProvenance> {
+        if self.requests.is_some() {
+            return None;
+        }
+        let claim = self.results.as_ref()?;
+        let lead = &claim.deliveries.first()?.worker_id;
+        if claim.deliveries.iter().any(|row| {
+            row.parent_id.as_ref() != Some(parent)
+                || &row.worker_id != lead
+                || row.status != TurnStatus::Done
+                || row.error.is_some()
+        }) {
+            return None;
+        }
+        // Settle-time proof rejects pending legacy and reparented rows.
+        claim
+            .d
+            .reg
+            .all_in_live_lead_lane(parent, lead, &claim.ids())
+            .unwrap_or(false)
+            .then(|| ProjectResultProvenance {
+                root_id: parent.clone(),
+                lead_id: lead.clone(),
+            })
+    }
+
     fn commit(&self) {
         if let Some(claim) = &self.results
             && let Err(e) = claim.commit(DeliveryState::Delivered)
@@ -527,6 +557,7 @@ fn push_batch(d: Arc<Daemon>, parent: AgentId, target: PushTarget, claim: PushCl
                         if h.tx
                             .send(Cmd::Deliver {
                                 text: claim.text(),
+                                provenance: claim.project_result(&parent),
                                 reply,
                             })
                             .is_ok() =>
@@ -614,8 +645,8 @@ pub fn queued_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::test_support::{record, scratch_daemon};
-    use demi_protocol::{delivery::TurnStatus, ids::Timestamp};
+    use crate::daemon::test_support::{director_record, record, scratch_daemon, settle};
+    use demi_protocol::ids::Timestamp;
 
     #[test]
     fn queued_agent_messages_read_as_their_sender_and_body() {
@@ -661,6 +692,65 @@ mod tests {
             request: crate::daemon::test_support::question(id, &"W1".into(), 1),
             agent_name: "worker".into(),
         }
+    }
+
+    #[test]
+    fn only_pure_new_successes_from_one_live_lead_are_project_result_mail() {
+        let (_temp, d) = scratch_daemon();
+        let root = director_record("root".into());
+        d.reg.insert_agent(&root).unwrap();
+        let lead = |id: &str| {
+            let mut row = record(id.into());
+            row.parent_id = Some(root.id.clone());
+            row.spec.parent_id = row.parent_id.clone();
+            d.reg.insert_agent(&row).unwrap();
+            row
+        };
+        let l = lead("lead");
+        let peer = lead("peer");
+        settle(&d.reg, &l, 1, TurnStatus::Done, "one");
+        settle(&d.reg, &l, 2, TurnStatus::Done, "two");
+        settle(&d.reg, &peer, 1, TurnStatus::Done, "another lead");
+        settle(&d.reg, &l, 3, TurnStatus::Error, "failed");
+        settle(&d.reg, &l, 4, TurnStatus::Done, "");
+        let rows = d.reg.pending_deliveries().unwrap();
+        let claim = |deliveries: Vec<Delivery>, requests| PushClaim {
+            results: Some(Claim {
+                d: d.clone(),
+                deliveries,
+                owner_message: false,
+            }),
+            requests,
+        };
+        let both = claim(rows[..2].to_vec(), None);
+        assert_eq!(
+            both.project_result(&root.id),
+            Some(ProjectResultProvenance {
+                root_id: root.id.clone(),
+                lead_id: l.id,
+            })
+        );
+        assert_eq!(both.text(), envelope::format_batch(&rows[..2], &[]));
+        assert_eq!(both.project_result(&"unknown".into()), None);
+        for incompatible in &rows[2..] {
+            assert_eq!(
+                claim(vec![rows[0].clone(), incompatible.clone()], None).project_result(&root.id),
+                None
+            );
+        }
+        let mut missing = rows[0].clone();
+        missing.id = "missing-settlement-time-proof".into();
+        assert_eq!(claim(vec![missing], None).project_result(&root.id), None);
+        let requests = vec![routed_request("request")];
+        let mixed = claim(
+            rows[..2].to_vec(),
+            Some(RequestClaim {
+                d: d.clone(),
+                requests: requests.clone(),
+            }),
+        );
+        assert_eq!(mixed.project_result(&root.id), None);
+        assert_eq!(mixed.text(), envelope::format_batch(&rows[..2], &requests));
     }
 
     fn seed_pushes(d: &Arc<Daemon>) -> (BridgeRegistration, mpsc::UnboundedReceiver<BridgeBatch>) {

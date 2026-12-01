@@ -8,7 +8,7 @@ use demi_adapters::command::HarnessCommand;
 use demi_protocol::agent::{Lifecycle, RunStatus, StopReason};
 use demi_protocol::control::{CommandAction, CommandSource};
 use demi_protocol::daemon::{Disposition, SendMode};
-use demi_protocol::meta::Origin;
+use demi_protocol::meta::{Origin, ProjectResultProvenance};
 use tokio::sync::oneshot;
 
 use super::stdio::InputError;
@@ -60,7 +60,12 @@ impl Actor {
         }
     }
 
-    pub(super) async fn deliver(&mut self, text: String, reply: oneshot::Sender<Result<()>>) {
+    pub(super) async fn deliver(
+        &mut self,
+        text: String,
+        provenance: Option<ProjectResultProvenance>,
+        reply: oneshot::Sender<Result<()>>,
+    ) {
         let ready = async {
             if self.stopping.is_some() {
                 return Err(AGENT_STOPPING.into());
@@ -78,11 +83,15 @@ impl Actor {
                 self.check_workspace_fresh().await?;
             }
             let codec = self.codec.as_mut().ok_or(AGENT_NOT_RUNNING)?;
-            let encoded = codec.encode(&HarnessCommand::Send {
-                text,
-                mode: SendMode::FollowUp,
-                origin: Origin::Demi,
-            })?;
+            let command = match provenance {
+                Some(provenance) => HarnessCommand::DeliverProjectResult { text, provenance },
+                None => HarnessCommand::Send {
+                    text,
+                    mode: SendMode::FollowUp,
+                    origin: Origin::Demi,
+                },
+            };
+            let encoded = codec.encode(&command)?;
             if encoded.lines.len() != 1 {
                 return Err("delivery requires one correlated send".into());
             }

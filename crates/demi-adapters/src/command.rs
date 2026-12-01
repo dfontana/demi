@@ -1,7 +1,7 @@
 //! Commands the daemon sends to an agent, independent of harness.
 
 use demi_protocol::interaction::InteractionResponse;
-use demi_protocol::meta::Origin;
+use demi_protocol::meta::{Origin, ProjectResultProvenance};
 
 pub use demi_protocol::daemon::SendMode;
 
@@ -12,7 +12,13 @@ pub enum HarnessCommand {
         mode: SendMode,
         origin: Origin,
     },
-    /// Cancel open dialogs, clear queued messages and abort the turn.
+    /// Same follow-up prompt as `Send`; the adapter may journal display-only
+    /// provenance if it can also prove which transcript message consumed it.
+    DeliverProjectResult {
+        text: String,
+        provenance: ProjectResultProvenance,
+    },
+    /// Cancel open dialogs, clear queued messages and abort the turn;
     Interrupt,
     /// Clear queued messages without aborting the turn; their texts come
     /// back like an interrupt's (Pi's alt+up "edit queued messages").
