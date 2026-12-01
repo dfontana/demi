@@ -28,6 +28,8 @@ pub const BRIDGE_METHODS: &[&str] = &[
     method::REQUESTS_LIST,
     method::REQUESTS_RESPOND,
     method::BRIDGE_ACK,
+    method::BRIDGE_PANEL_REPLY,
+    method::BRIDGE_PANEL_SETTLE,
     method::BRIDGE_MODEL_SCOPE_REPLY,
     method::BOARDS_THREADS,
     method::BOARDS_THREAD,
@@ -43,6 +45,7 @@ pub const BRIDGE_NOTIFICATIONS: &[&str] = &[
     notification::LAGGED,
     notification::BRIDGE_CLAIM,
     notification::BRIDGE_MODEL_SCOPE,
+    notification::BRIDGE_PANEL,
 ];
 
 /// Root of the exported schema: the bridge's notification union. Its

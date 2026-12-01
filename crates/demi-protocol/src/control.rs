@@ -34,6 +34,8 @@ pub enum CommandAction {
     Session,
     Export,
     Copy,
+    /// Owner-selected, exact live projection; never a harness prompt.
+    NativePanel,
     /// Requires the harness's own interactive screen.
     AttachOnly,
 }
@@ -48,6 +50,16 @@ pub struct AgentCommand {
     pub description: Option<String>,
     pub source: CommandSource,
     pub action: CommandAction,
+}
+impl AgentCommand {
+    /// A native offer may only overlay one exact, extension-owned Pi invocation.
+    pub fn unique_extension(commands: &[Self], invocation: &str) -> bool {
+        let mut matches = commands.iter().filter(|c| c.name == invocation);
+        matches
+            .next()
+            .is_some_and(|c| c.source == CommandSource::Extension)
+            && matches.next().is_none()
+    }
 }
 
 /// `agents.compact`: ask the harness to compact the session now.

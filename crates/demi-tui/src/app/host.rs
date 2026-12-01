@@ -117,6 +117,24 @@ pub trait Host {
     /// `agents.remove`: demid enforces every removal rule.
     fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace) -> Result<RemoveResult, String>;
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
+    /// Invalidate precisely the command connection that opened the view, even
+    /// if its worker is blocked awaiting Apply. Never start another call.
+    fn panel_disconnect(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
+    fn open_panel(
+        &mut self,
+        _: &AgentId,
+        _: &str,
+    ) -> Result<demi_protocol::panel::PanelReply, String> {
+        Err("Native panel unavailable".into())
+    }
+    fn panel(
+        &mut self,
+        _: demi_protocol::panel::PanelCall,
+    ) -> Result<demi_protocol::panel::PanelReply, String> {
+        Err("Native panel unavailable".into())
+    }
     fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>, String>;
     fn compact(
         &mut self,

@@ -126,6 +126,22 @@ impl Client {
         )
     }
 
+    pub(crate) fn panel(
+        &mut self,
+        call: &demi_protocol::panel::PanelCall,
+    ) -> CallResult<demi_protocol::panel::PanelReply> {
+        if !self.has_capability(demi_protocol::panel::CAPABILITY) {
+            return Err(CallError::message("Native panels unavailable"));
+        }
+        let reply: demi_protocol::panel::PanelReply =
+            self.request(method::PANEL_CALL, call, "decode panel response")?;
+        if reply.valid() {
+            Ok(reply)
+        } else {
+            Err(CallError::message("Invalid panel response"))
+        }
+    }
+
     pub(crate) fn commands(&mut self, id: &AgentId) -> CallResult<Vec<AgentCommand>> {
         self.by_id(method::AGENTS_COMMANDS, id, "decode slash commands")
     }

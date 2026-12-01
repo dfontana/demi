@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS agents(
   run_status TEXT NOT NULL, last_status_before_interrupt TEXT, usage TEXT,
   stop_intent TEXT, spec TEXT NOT NULL, created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS panel_intent(
+  slot INTEGER PRIMARY KEY CHECK(slot=1), agent_id TEXT NOT NULL,
+  launch INTEGER NOT NULL, job TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS admissions(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, agent_id TEXT NOT NULL UNIQUE,
   repo_root TEXT, intent TEXT);
@@ -462,6 +465,45 @@ impl Registry {
         conn.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get::<_, i64>(0))
             .map(|n| n == 0)
             .map_err(ctx("count agents"))
+    }
+
+    pub(crate) fn panel_intent(&self) -> Result<Option<(AgentId, u32, String)>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT agent_id,launch,job FROM panel_intent WHERE slot=1",
+                [],
+                |r| Ok((AgentId(r.get(0)?), r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+        })
+    }
+    pub(crate) fn begin_panel_intent(
+        &self,
+        agent: &AgentId,
+        launch: u32,
+        job: &str,
+    ) -> Result<bool> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO panel_intent(slot,agent_id,launch,job) VALUES(1,?1,?2,?3)",
+                params![agent.0, launch, job],
+            )
+            .map(|n| n == 1)
+        })
+    }
+    pub(crate) fn finish_panel_intent(
+        &self,
+        agent: &AgentId,
+        launch: u32,
+        job: &str,
+    ) -> Result<bool> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM panel_intent WHERE slot=1 AND agent_id=?1 AND launch=?2 AND job=?3",
+                params![agent.0, launch, job],
+            )
+            .map(|n| n == 1)
+        })
     }
 
     fn exec(&self, sql: &str, params: impl rusqlite::Params) -> Result<()> {

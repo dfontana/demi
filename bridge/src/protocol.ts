@@ -29,6 +29,10 @@ export type Notification =
   | {
     method: "bridge.modelScope";
     params: ModelScopeQuery;
+  }
+  | {
+    method: "bridge.panel";
+    params: BridgePanelCall;
   };
 
 /** A ULID assigned by demid; stable for the agent's whole life. */
@@ -1332,10 +1336,53 @@ export interface ModelScopeQuery {
   token: string;
 }
 
+export interface BridgePanelCall {
+  token: string;
+  launch: number;
+  op: PanelOp;
+  /** Supplied only with Apply: independent of the lifetime of the view. */
+  job?: string | null;
+}
+
+export type PanelOp =
+  | {
+    kind: "catalog";
+  }
+  | {
+    route: string;
+    kind: "open";
+  }
+  | {
+    instance: string;
+    kind: "read";
+  }
+  | {
+    instance: string;
+    rev: number;
+    actionRef: string;
+    kind: "prepare";
+  }
+  | {
+    instance: string;
+    plan: string;
+    kind: "apply";
+  }
+  | {
+    instance: string;
+    job: string;
+    kind: "cancelJob";
+  }
+  | {
+    instance: string;
+    kind: "close";
+  };
+
 /** The first call on every connection. */
 export interface Hello {
   client: ClientKind;
   protocolVersion: number;
+  /** Opt-in launch fence, present only in a panel-capable headless bridge. */
+  panelLaunch?: number | null;
   /**
    * The calling agent (`DEMI_AGENT_ID`), sent by the bridge, `demi mcp`,
    * or an inherited `demi` CLI so demid can attribute calls.
@@ -1823,6 +1870,103 @@ export interface ElicitationAcceptAction {
   content?: { [key: string]: ElicitationContentValue } | null;
 }
 
+export type PanelReply =
+  | {
+    routes: PanelRoute[];
+    kind: "catalog";
+  }
+  | {
+    view: PanelView;
+    kind: "view";
+  }
+  | {
+    prepared: PanelPrepared;
+    kind: "prepared";
+  }
+  | {
+    job: PanelJob;
+    kind: "job";
+  }
+  | {
+    kind: "closed";
+  }
+  | {
+    reason: PanelRefusal;
+    kind: "refused";
+  };
+
+export interface PanelRoute {
+  invocation: string;
+  /** None if a previously discovered target route is no longer live. */
+  route?: string | null;
+}
+
+export interface PanelView {
+  instance: string;
+  rev: number;
+  title: string;
+  summary?: string | null;
+  rows: PanelRow[];
+  actions: PanelAction[];
+  job?: PanelJob | null;
+}
+
+export interface PanelRow {
+  id: string;
+  group?: string | null;
+  label: string;
+  state?: string | null;
+  details: PanelDetail[];
+  actions: PanelAction[];
+}
+
+export interface PanelDetail {
+  label: string;
+  value: string;
+}
+
+export interface PanelAction {
+  actionRef: string;
+  label: string;
+  disabledReason?: string | null;
+  /** One explicitly opted-in primary row toggle, invoked with Space. */
+  direct?: boolean;
+  /** Optional uppercase shortcut for this row or the entire panel. Panel-wide keys cannot shadow any row key. */
+  key?: string;
+}
+
+export interface PanelJob {
+  job: string;
+  phase: PanelPhase;
+  canCancel: boolean;
+}
+
+export type PanelPhase = "pending" | "working" | "waitingForBrowser" | "succeeded" | "noChange" | "partial" | "failed" | "unknown" | "cancelled";
+
+export interface PanelPrepared {
+  instance: string;
+  rev: number;
+  plan: string;
+  review: PanelReview;
+}
+
+export interface PanelReview {
+  change: string;
+  location: string;
+}
+
+export type PanelRefusal = "unavailable" | "stale" | "invalid" | "busy" | "unsupported" | "unknown";
+
+export interface BridgePanelReply {
+  token: string;
+  reply: PanelReply;
+}
+
+export interface BridgePanelSettle {
+  job: string;
+  phase: PanelPhase;
+}
+
 /** `bridge.ack`: accept exactly one claim held by this connection. */
 export interface BridgeAckParams {
   token: string;
@@ -2020,6 +2164,8 @@ export const method = {
   AGENTS_REMOVE: "agents.remove",
   REQUESTS_LIST: "requests.list",
   REQUESTS_RESPOND: "requests.respond",
+  BRIDGE_PANEL_REPLY: "bridge.panelReply",
+  BRIDGE_PANEL_SETTLE: "bridge.panelSettle",
   BRIDGE_ACK: "bridge.ack",
   BRIDGE_MODEL_SCOPE_REPLY: "bridge.modelScopeReply",
   BOARDS_THREADS: "boards.threads",
@@ -2046,6 +2192,8 @@ export interface Methods {
   "agents.remove": { params: RemoveParams; result: RemoveResult };
   "requests.list": { params: RequestsListParams; result: InteractionRequest[] };
   "requests.respond": { params: RespondParams; result: Empty };
+  "bridge.panelReply": { params: BridgePanelReply; result: Empty };
+  "bridge.panelSettle": { params: BridgePanelSettle; result: Empty };
   "bridge.ack": { params: BridgeAckParams; result: Empty };
   "bridge.modelScopeReply": { params: ModelScopeReply; result: Empty };
   "boards.threads": { params: BoardThreadsParams; result: BoardPage };
@@ -2073,4 +2221,5 @@ export const notification = {
   LAGGED: "lagged",
   BRIDGE_CLAIM: "bridge.claim",
   BRIDGE_MODELSCOPE: "bridge.modelScope",
+  BRIDGE_PANEL: "bridge.panel",
 } as const;

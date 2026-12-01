@@ -257,6 +257,7 @@ pub(crate) fn env(
             .map(|p| p.0.clone())
             .unwrap_or_default(),
     );
+    env.insert(env::PANEL_LAUNCH.into(), String::new());
     env.insert(env::HEADLESS.into(), if headless { "1" } else { "" }.into());
     Ok(env)
 }

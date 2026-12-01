@@ -25,6 +25,9 @@ use demi_protocol::ids::{AgentId, Cursor};
 
 use demi_protocol::mcp::McpCatalogParams;
 use demi_protocol::meta::Origin;
+use demi_protocol::panel::{
+    BridgePanelReply, BridgePanelSettle, PanelCall, PanelOp, PanelRefusal, PanelReply,
+};
 use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -121,6 +124,9 @@ pub async fn serve(d: Arc<Daemon>, listener: UnixListener) {
 /// Lines queued for one client. Bounded: a subscriber that falls this far
 /// behind is told it lagged and dropped, rather than buffered without limit.
 const OUTBOX: usize = 4096;
+// Private demid UDS ingress, not the harness stdout or journal. Keep ordinary
+// payloads much larger than the separate 64 KiB panel limit.
+const MAX_RPC_LINE: usize = 16 * 1024 * 1024;
 
 fn response(id: Value, result: RpcResult) -> String {
     let (result, error) = match result {
@@ -138,11 +144,16 @@ fn response(id: Value, result: RpcResult) -> String {
 
 struct Out {
     text: String,
+    panel: Option<crate::panel::WireFence>,
     claim: Option<crate::delivery::Claim>,
 }
 impl From<String> for Out {
     fn from(text: String) -> Self {
-        Self { text, claim: None }
+        Self {
+            text,
+            claim: None,
+            panel: None,
+        }
     }
 }
 
@@ -150,9 +161,30 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let (r, mut w) = s.into_split();
     let (out, mut rx) = mpsc::channel::<Out>(OUTBOX);
     let writer = tokio::spawn(async move {
-        while let Some(Out { mut text, claim }) = rx.recv().await {
+        while let Some(Out {
+            mut text,
+            claim,
+            mut panel,
+        }) = rx.recv().await
+        {
             text.push('\n');
-            if w.write_all(text.as_bytes()).await.is_err() {
+            let mut bytes = text.as_bytes();
+            if let Some(fence) = &mut panel {
+                let first = loop {
+                    if w.writable().await.is_err() {
+                        return;
+                    }
+                    match fence.first_write(|| w.try_write(bytes)) {
+                        Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        None => break None,
+                        Some(Ok(0) | Err(_)) => return,
+                        Some(Ok(n)) => break Some(n),
+                    }
+                };
+                let Some(n) = first else { continue };
+                bytes = &bytes[n..];
+            }
+            if w.write_all(bytes).await.is_err() {
                 break;
             }
             if let Some(claim) = claim
@@ -173,13 +205,39 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
     let mut registration = None;
     let mut bridge_rx: Option<mpsc::UnboundedReceiver<crate::delivery::BridgeBatch>> = None;
     let mut model_rx: Option<mpsc::Receiver<crate::delivery::ScopeQuery>> = None;
+    let owner_panel = crate::panel::Owner::default();
+    let controller = owner_panel.life.clone();
+    let owner_panel = Arc::new(tokio::sync::Mutex::new(owner_panel));
+    let mut panel_registration: Option<crate::panel::Registration> = None;
+    let mut panel_rx: Option<mpsc::Receiver<crate::panel::Query>> = None;
+    let mut panel_queries = HashMap::<String, crate::panel::Pending>::new();
+    let mut admitted_job: Option<String> = None;
     let mut model_queries = HashMap::<String, crate::delivery::ScopeQuery>::new();
     // Original typed reservations, scoped to this connection's claim tokens.
     let mut bridge_acks = HashMap::<String, crate::delivery::BridgeBatch>::new();
     loop {
         // read_until is cancellation-safe but preserves partial bytes in buf.
         tokio::select! {
-            read = r.read_until(b'\n', &mut buf) => match read { Ok(0) | Err(_) => break, Ok(_) => {} },
+            read = async {
+                let left = MAX_RPC_LINE.saturating_sub(buf.len()) as u64;
+                tokio::io::AsyncReadExt::take(&mut r,left).read_until(b'\n', &mut buf).await
+            } => match read { Ok(0) | Err(_) => break, Ok(_) if buf.last()!=Some(&b'\n') => break, Ok(_) => {} },
+            Some(q) = async { panel_rx.as_mut()?.recv().await } => {
+                panel_queries.retain(|_,q| !q.is_closed());
+                let apply = matches!(q.wire.op, PanelOp::Apply{..});
+                let t = &panel_registration.as_ref().expect("panel channel has registration").target;
+                // Release a provably unforwarded intent; never clear on write
+                // timeout/disconnect after the notification entered the outbox.
+                if !d.panels.current(t) || !d.rpc_live(&t.agent).unwrap_or(false) || (q.reply.is_closed() && !matches!(q.wire.op, PanelOp::Close{..})) || panel_queries.len() >= crate::panel::MAX_PENDING {
+                    q.reply.send(crate::panel::refused(PanelRefusal::Unavailable));
+                    continue
+                }
+                if apply { admitted_job=q.wire.job.clone(); }
+                panel_queries.insert(q.wire.token.clone(),q.reply);
+                let push=line(&Notification::BridgePanel(q.wire));
+                if out.try_send(Out{text:push,claim:None,panel:q.fence}).is_err() {break}
+                continue;
+            }
             Some(query) = async { model_rx.as_mut()?.recv().await } => {
                 model_queries.retain(|_, reply| !reply.is_closed());
                 if !query.is_closed() && model_queries.len() < crate::delivery::MAX_SCOPE_QUERIES {
@@ -247,6 +305,12 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                                     if let Some(agent) = &caller_id {
                                         let (guard, rx, scope_rx) =
                                             crate::delivery::bridge(d.clone(), agent.clone());
+                                        if let Some((guard, rx)) =
+                                            crate::panel::Hub::register(&d, agent, h.panel_launch)
+                                        {
+                                            panel_registration = Some(guard);
+                                            panel_rx = Some(rx);
+                                        }
                                         registration = Some(guard);
                                         bridge_rx = Some(rx);
                                         model_rx = Some(scope_rx);
@@ -297,6 +361,89 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     tasks.push(tokio::spawn(forward(d.clone(), p, rx, out.clone())));
                 }
             }
+            rpc_method::PANEL_CALL => {
+                if caller_kind != Some(ClientKind::Tui) || caller_id.is_some() {
+                    reply(
+                        &out,
+                        id,
+                        Err(refused("panels require an owner TUI connection")),
+                    )
+                    .await;
+                    continue;
+                }
+                let Ok(call) = serde_json::from_value::<PanelCall>(req.params) else {
+                    reply(&out, id, Err(refused("invalid panel request"))).await;
+                    continue;
+                };
+                if let PanelOp::Close { instance } = &call.op {
+                    let result = if controller.close(&call.agent_id, instance) {
+                        if let Ok(mut owner) = owner_panel.try_lock() {
+                            owner.reap_closed();
+                        }
+                        PanelReply::Closed
+                    } else {
+                        crate::panel::refused(PanelRefusal::Stale)
+                    };
+                    reply(&out, id, ok(result)).await;
+                    continue;
+                }
+                let Ok(mut owner) = owner_panel.clone().try_lock_owned() else {
+                    reply(&out, id, ok(crate::panel::refused(PanelRefusal::Busy))).await;
+                    continue;
+                };
+                let (out, d) = (out.clone(), d.clone());
+                tasks.push(tokio::spawn(async move {
+                    let result = owner.call(&d, call).await;
+                    owner.reap_closed();
+                    reply(&out, id, ok(result)).await;
+                }));
+            }
+            rpc_method::BRIDGE_PANEL_REPLY => {
+                let result = (|| {
+                    let t = &panel_registration
+                        .as_ref()
+                        .ok_or_else(|| refused("not a panel bridge"))?
+                        .target;
+                    if !d.panels.current(t)
+                        || serde_json::to_vec(&req.params)
+                            .map_or(true, |p| p.len() > demi_protocol::panel::MAX_BYTES + 256)
+                    {
+                        return Err(refused("invalid panel reply"));
+                    }
+                    let p: BridgePanelReply = serde_json::from_value(req.params)
+                        .map_err(|_| refused("invalid panel reply"))?;
+                    if !p.reply.valid() {
+                        return Err(refused("invalid panel reply"));
+                    }
+                    let tx = panel_queries
+                        .remove(&p.token)
+                        .ok_or_else(|| refused("no matching panel request"))?;
+                    tx.send(p.reply);
+                    ok(Empty::default())
+                })();
+                reply(&out, id, result).await;
+            }
+            rpc_method::BRIDGE_PANEL_SETTLE => {
+                let result = (|| {
+                    let t = &panel_registration
+                        .as_ref()
+                        .ok_or_else(|| refused("not a panel bridge"))?
+                        .target;
+                    let p: BridgePanelSettle = serde_json::from_value(req.params)
+                        .map_err(|_| refused("invalid panel settlement"))?;
+                    if admitted_job.as_deref() != Some(&p.job)
+                        || !p.phase.terminal()
+                        || p.phase == demi_protocol::panel::PanelPhase::Unknown
+                    {
+                        return Err(refused("no matching settled panel job"));
+                    }
+                    crate::panel::settle(&d, t, &p.job)
+                        .map_err(|_| refused("no matching panel intent"))?;
+                    admitted_job = None;
+                    ok(Empty::default())
+                })();
+                reply(&out, id, result).await;
+            }
             rpc_method::BRIDGE_ACK => {
                 let result = params::<BridgeAckParams>(req.params)
                     .and_then(|p| ack_bridge(registration.is_some(), &mut bridge_acks, &p.token));
@@ -331,6 +478,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                         };
                         let message = match result {
                             Ok(claim) => Out {
+                                panel: None,
                                 text: response(
                                     id,
                                     ok(WaitResult {
@@ -362,6 +510,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
         }
         tasks.retain(|t| !t.is_finished());
     }
+    controller.disconnect(); // synchronously revoke every not-yet-written Apply
     for t in tasks {
         t.abort();
     }
@@ -479,7 +628,8 @@ async fn forward(
             // to ordinary event subscribers.
             Notification::Lagged
             | Notification::BridgeClaim(_)
-            | Notification::BridgeModelScope(_) => false,
+            | Notification::BridgeModelScope(_)
+            | Notification::BridgePanel(_) => false,
         };
         if forward && !send(&n) {
             return;
@@ -547,6 +697,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         protocol_version: PROTOCOL_VERSION,
         capabilities: vec![
             "attach.pi.zmx".into(),
+            demi_protocol::panel::CAPABILITY.into(),
             "boards.v1".into(),
             "director.threads.v1".into(),
             "director.repo-choices.v1".into(),
@@ -688,6 +839,7 @@ async fn attribute_message(
     target: &AgentId,
     text: String,
 ) -> std::result::Result<String, RpcError> {
+    d.panels.check_prompt(target, &text).map_err(refused)?;
     let Some(caller_id) = caller_id else {
         return Ok(text);
     };
@@ -1413,6 +1565,32 @@ mod tests {
         .unwrap()
         .unwrap();
         serde_json::from_slice(&response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reserved_panel_slash_never_gets_attributed_or_wakes_a_parked_target() {
+        use crate::daemon::test_support::{record, scratch_daemon};
+        let (dir, d) = scratch_daemon();
+        let parent = record("parent".into());
+        let mut child = record("child".into());
+        child.parent_id = Some(parent.id.clone());
+        d.panels.test_discovered(&child.id);
+        assert!(d.panels.check_prompt(&parent.id, "/inventory").is_ok());
+        assert!(d.panels.check_prompt(&child.id, "/ordinary").is_ok());
+        d.reg.insert_agent(&parent).unwrap();
+        d.reg.insert_agent(&child).unwrap();
+        for (kind, identity) in [("cli", None), ("bridge", Some(&parent.id))] {
+            let (server, mut client) =
+                connected_rpc(d.clone(), dir.path().join(format!("{kind}.sock"))).await;
+            let hello=rpc(&mut client,json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"client":kind,"protocolVersion":PROTOCOL_VERSION,"agentId":identity}})).await;
+            assert!(hello.error.is_none());
+            let reply=rpc(&mut client,json!({"jsonrpc":"2.0","id":2,"method":"agents.send","params":{"id":child.id,"text":"  /inventory reset","mode":"auto"}})).await;
+            assert!(reply.error.unwrap().message.contains("owner-TUI only"));
+            drop(client);
+            server.await.unwrap();
+        }
+        assert!(d.existing_handle(&child.id).is_none());
+        assert!(d.reg.launches(&child.id).unwrap().is_empty());
     }
 
     #[tokio::test]

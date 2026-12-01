@@ -7,6 +7,71 @@ use std::os::unix::net::UnixListener;
 use std::time::Duration;
 
 #[test]
+fn fresh_tui_keeps_remembered_panel_unavailable_instead_of_running_stock_compact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths {
+        runtime: tmp.path().join("rt"),
+        state: tmp.path().join("state"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir(&paths.runtime).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for (method, result) in [
+            (
+                "hello",
+                json!({"daemonVersion":"fixture","protocolVersion":PROTOCOL_VERSION,"capabilities":["panel.v1"]}),
+            ),
+            (
+                "agents.commands",
+                json!([{"name":"compact","source":"builtin","action":"compact"}]),
+            ),
+            (
+                "panel.call",
+                json!({"kind":"catalog","routes":[{"invocation":"compact","route":null}]}),
+            ),
+        ] {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            writeln!(
+                stream,
+                "{}",
+                json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            reader.read_line(&mut String::new()).unwrap(),
+            0,
+            "no stock compact or panel open was sent"
+        );
+    });
+    let mut host = TuiHost::new(paths);
+    let id = AgentId::from("AAA");
+    let commands = host.commands(&id).unwrap();
+    assert_eq!(
+        commands[0].action,
+        demi_protocol::control::CommandAction::NativePanel
+    );
+    assert_eq!(
+        host.open_panel(&id, "compact").unwrap(),
+        PanelReply::Refused {
+            reason: demi_protocol::panel::PanelRefusal::Unavailable
+        }
+    );
+    drop(host);
+    peer.join().unwrap();
+}
+
+#[test]
 fn board_reads_require_the_advertised_capability_and_use_the_selected_parent_scope() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths {

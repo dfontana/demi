@@ -148,6 +148,7 @@ pub struct Daemon {
     repo_locks: Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>,
     pub started: Instant,
     pub deliveries: crate::delivery::Router,
+    pub(crate) panels: crate::panel::Hub,
 }
 
 impl Daemon {
@@ -200,6 +201,7 @@ impl Daemon {
 
     pub(crate) fn begin_shutdown(&self) {
         let _gate = self.admission.lock().unwrap();
+        self.panels.close();
         self.shutdown.send_replace(true);
     }
 
@@ -245,7 +247,8 @@ impl Daemon {
                 return Err("the primary director cannot be removed; use `demi director new` to preserve its history".into());
             }
         }
-        if crate::history::protected(self, id)?
+        if crate::panel::fenced(self, id)?
+            || crate::history::protected(self, id)?
             || matches!(
                 rec.lifecycle,
                 Lifecycle::Starting | Lifecycle::Queued | Lifecycle::Running | Lifecycle::Attached
@@ -1803,6 +1806,7 @@ pub fn run(cfg: Config) -> Result<()> {
             repo_locks: Mutex::default(),
             started: Instant::now(),
             deliveries: crate::delivery::Router::default(),
+            panels: Default::default(),
         });
         tokio::select! {
             biased;

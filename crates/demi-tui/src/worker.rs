@@ -67,6 +67,15 @@ pub(crate) enum Work {
         revision: u64,
     },
     Commands(AgentId),
+    OpenPanel {
+        generation: u64,
+        id: AgentId,
+        invocation: String,
+    },
+    Panel {
+        generation: u64,
+        call: demi_protocol::panel::PanelCall,
+    },
     Compact {
         id: AgentId,
         instructions: Option<String>,
@@ -151,6 +160,12 @@ pub(crate) enum Completion {
     Commands {
         id: AgentId,
         result: Result<Vec<AgentCommand>, String>,
+    },
+    Panel {
+        generation: u64,
+
+        disconnect: Option<Box<dyn FnOnce() + Send>>,
+        result: Result<demi_protocol::panel::PanelReply, String>,
     },
     Compacted {
         id: AgentId,
@@ -278,6 +293,22 @@ impl Worker {
                             result,
                         }
                     }
+                    Work::OpenPanel {
+                        generation,
+                        id,
+                        invocation,
+                    } => Completion::Panel {
+                        generation,
+
+                        result: host.open_panel(&id, &invocation),
+                        disconnect: host.panel_disconnect(),
+                    },
+                    Work::Panel { generation, call } => Completion::Panel {
+                        generation,
+
+                        disconnect: None,
+                        result: host.panel(call),
+                    },
                     Work::Commands(id) => Completion::Commands {
                         result: host.commands(&id),
                         id,

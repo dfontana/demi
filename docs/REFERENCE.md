@@ -14,6 +14,10 @@ These are the upstream assumptions worth rechecking when changing an integration
 
 Recheck the installed Pi package's RPC, session-format, extension and CLI docs and its implementation when changing a pin. The [recorded inputs](../fixtures/pi/README.md) are Pi 1.2.0; the [supplemental fixtures](../crates/demi-adapters/tests/fixtures/README.md) are crafted, and the [bridge SDK journeys](../bridge/README.md) exercise Pi 1.6.0 offline. These are evidence for the named inputs, not a version support matrix.
 
+## Opt-in native panels
+
+Stock Pi RPC offers plain status and line widgets plus a small set of standard dialogs. It does not serialize `ctx.ui.custom` factories or `setWidget` factories, and `get_commands` is an invocation catalogue, not a management view. [Native panels](PANELS.md) are a separate, additive bridge protocol for extensions opting in inside the selected live writer. Pi 1.7’s extension API `getCommands()` and RPC `get_commands` expose the resolved `invocationName` (`name:1`, `name:2` for collisions). The bridge checks the exact invocation and `sourceInfo.path` in-process; no source path is part of the panel wire protocol. Use exclusive attach for an unmodified interactive manager.
+
 ## MCP extension
 
 Demi's MCP selection expects the owner's Pi `mcp` extension convention, not Pi's built-in MCP CLI. An explicit list passes `--mcp` with comma-separated names; an empty argument means none. For inherit, the bridge snapshots environment from providers registered under `Symbol.for("pi-extensions.subagent.environment-providers.v1")`; the extension's `PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT` communicates enabled server names and config identities, not credentials. Demi doesn't invent the parent's MCP state when no provider supplies it.

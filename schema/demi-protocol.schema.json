@@ -142,6 +142,24 @@
         "$ref": "#/$defs/Empty"
       }
     },
+    "bridge.panelReply": {
+      "constant": "BRIDGE_PANEL_REPLY",
+      "params": {
+        "$ref": "#/$defs/BridgePanelReply"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    "bridge.panelSettle": {
+      "constant": "BRIDGE_PANEL_SETTLE",
+      "params": {
+        "$ref": "#/$defs/BridgePanelSettle"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
     "bridge.ack": {
       "constant": "BRIDGE_ACK",
       "params": {
@@ -271,6 +289,22 @@
             },
             "params": {
               "$ref": "#/$defs/ModelScopeQuery"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "method": {
+              "type": "string",
+              "const": "bridge.panel"
+            },
+            "params": {
+              "$ref": "#/$defs/BridgePanelCall"
             }
           },
           "required": [
@@ -2857,6 +2891,172 @@
         "token"
       ]
     },
+    "BridgePanelCall": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        },
+        "launch": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "op": {
+          "$ref": "#/$defs/PanelOp"
+        },
+        "job": {
+          "description": "Supplied only with Apply: independent of the lifetime of the view.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "token",
+        "launch",
+        "op"
+      ]
+    },
+    "PanelOp": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "catalog"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "route": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "open"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "route"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "instance": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "read"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "instance"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "instance": {
+              "type": "string"
+            },
+            "rev": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "actionRef": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "prepare"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "instance",
+            "rev",
+            "actionRef"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "instance": {
+              "type": "string"
+            },
+            "plan": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "apply"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "instance",
+            "plan"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "instance": {
+              "type": "string"
+            },
+            "job": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "cancelJob"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "instance",
+            "job"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "instance": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "close"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "instance"
+          ]
+        }
+      ]
+    },
     "Hello": {
       "description": "The first call on every connection.",
       "type": "object",
@@ -2866,6 +3066,15 @@
         },
         "protocolVersion": {
           "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "panelLaunch": {
+          "description": "Opt-in launch fence, present only in a panel-capable headless bridge.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint32",
           "minimum": 0
         },
@@ -4145,6 +4354,389 @@
           }
         }
       }
+    },
+    "PanelReply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "routes": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/PanelRoute"
+              }
+            },
+            "kind": {
+              "type": "string",
+              "const": "catalog"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "routes"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "view": {
+              "$ref": "#/$defs/PanelView"
+            },
+            "kind": {
+              "type": "string",
+              "const": "view"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "view"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "prepared": {
+              "$ref": "#/$defs/PanelPrepared"
+            },
+            "kind": {
+              "type": "string",
+              "const": "prepared"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "prepared"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "job": {
+              "$ref": "#/$defs/PanelJob"
+            },
+            "kind": {
+              "type": "string",
+              "const": "job"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "job"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "closed"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reason": {
+              "$ref": "#/$defs/PanelRefusal"
+            },
+            "kind": {
+              "type": "string",
+              "const": "refused"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "reason"
+          ]
+        }
+      ]
+    },
+    "PanelRoute": {
+      "type": "object",
+      "properties": {
+        "invocation": {
+          "type": "string"
+        },
+        "route": {
+          "description": "None if a previously discovered target route is no longer live.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "invocation"
+      ]
+    },
+    "PanelView": {
+      "type": "object",
+      "properties": {
+        "instance": {
+          "type": "string"
+        },
+        "rev": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "title": {
+          "type": "string"
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PanelRow"
+          }
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PanelAction"
+          }
+        },
+        "job": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PanelJob"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "instance",
+        "rev",
+        "title",
+        "rows",
+        "actions"
+      ]
+    },
+    "PanelRow": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "state": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "details": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PanelDetail"
+          }
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PanelAction"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "details",
+        "actions"
+      ]
+    },
+    "PanelDetail": {
+      "type": "object",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "value"
+      ]
+    },
+    "PanelAction": {
+      "type": "object",
+      "properties": {
+        "actionRef": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "disabledReason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "direct": {
+          "description": "One explicitly opted-in primary row toggle, invoked with Space.",
+          "type": "boolean"
+        },
+        "key": {
+          "description": "Optional uppercase shortcut for this row or the entire panel. Panel-wide keys cannot shadow any row key.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "actionRef",
+        "label"
+      ]
+    },
+    "PanelJob": {
+      "type": "object",
+      "properties": {
+        "job": {
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/PanelPhase"
+        },
+        "canCancel": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "job",
+        "phase",
+        "canCancel"
+      ]
+    },
+    "PanelPhase": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "working",
+        "waitingForBrowser",
+        "succeeded",
+        "noChange",
+        "partial",
+        "failed",
+        "unknown",
+        "cancelled"
+      ]
+    },
+    "PanelPrepared": {
+      "type": "object",
+      "properties": {
+        "instance": {
+          "type": "string"
+        },
+        "rev": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "plan": {
+          "type": "string"
+        },
+        "review": {
+          "$ref": "#/$defs/PanelReview"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "instance",
+        "rev",
+        "plan",
+        "review"
+      ]
+    },
+    "PanelReview": {
+      "type": "object",
+      "properties": {
+        "change": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "change",
+        "location"
+      ]
+    },
+    "PanelRefusal": {
+      "type": "string",
+      "enum": [
+        "unavailable",
+        "stale",
+        "invalid",
+        "busy",
+        "unsupported",
+        "unknown"
+      ]
+    },
+    "BridgePanelReply": {
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string"
+        },
+        "reply": {
+          "$ref": "#/$defs/PanelReply"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "token",
+        "reply"
+      ]
+    },
+    "BridgePanelSettle": {
+      "type": "object",
+      "properties": {
+        "job": {
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/$defs/PanelPhase"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "job",
+        "phase"
+      ]
     },
     "BridgeAckParams": {
       "description": "`bridge.ack`: accept exactly one claim held by this connection.",

@@ -16,6 +16,7 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
+use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
 
 use crate::client::{CallError, CallResult};
 use crate::{Client, attach, review::ReviewSlot};
@@ -28,6 +29,7 @@ pub(super) struct TuiHost {
     client: Option<Client>,
     presence: Option<TuiPresenceParams>,
     review: ReviewSlot,
+    panel_routes: BTreeMap<AgentId, BTreeMap<String, Option<String>>>,
 }
 
 impl TuiHost {
@@ -37,6 +39,7 @@ impl TuiHost {
             client: None,
             presence: None,
             review: ReviewSlot::default(),
+            panel_routes: BTreeMap::new(),
         }
     }
 
@@ -52,7 +55,9 @@ impl TuiHost {
         if result.is_err() {
             // The next call reconnects and says hello again; never replay the
             // failed operation, even when it might already have taken effect.
-            self.client = None;
+            if let Some(mut old) = self.client.take() {
+                old.close();
+            }
         }
         result
     }
@@ -75,7 +80,9 @@ impl demi_tui::Host for TuiHost {
     ) -> Result<Box<dyn demi_tui::Subscription>> {
         let mut client = Client::connect_tui(&self.paths)?;
         client.subscribe(SubscribeParams { ids: None, since })?;
-        self.client = None;
+        if let Some(mut old) = self.client.take() {
+            old.close();
+        }
         Ok(Box::new(Subscription(client)))
     }
 
@@ -204,7 +211,84 @@ impl demi_tui::Host for TuiHost {
     }
 
     fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>> {
-        self.rpc(|c| c.commands(id))
+        use demi_protocol::control::{CommandAction, CommandSource};
+        let (mut commands, routes) = self.rpc(|c| {
+            let commands = c.commands(id)?;
+            let routes = if c.has_capability(demi_protocol::panel::CAPABILITY) {
+                match c.panel(&PanelCall {
+                    agent_id: id.clone(),
+                    op: PanelOp::Catalog,
+                })? {
+                    PanelReply::Catalog { routes } => routes,
+                    _ => {
+                        return Err(CallError::message(
+                            "Native catalogue unavailable; no slash command sent",
+                        ));
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            Ok((commands, routes))
+        })?;
+        let known = self.panel_routes.entry(id.clone()).or_default();
+        for handle in known.values_mut() {
+            *handle = None;
+        }
+        for r in routes {
+            // The daemon already proved this name belonged to a native route.
+            // A fresh owner must retain it even if Pi now reports a built-in
+            // with that spelling. Only a live, matching extension can open.
+            let bound = AgentCommand::unique_extension(&commands, &r.invocation);
+            known.insert(r.invocation, r.route.filter(|_| bound));
+        }
+        // Remember previously reserved invocations even across socket changes.
+        for (name, route) in known {
+            let description = Some(
+                if route.is_some() {
+                    "Open native panel"
+                } else {
+                    "Native panel unavailable; attach with space a"
+                }
+                .into(),
+            );
+            if let Some(command) = commands.iter_mut().find(|c| c.name == *name) {
+                command.action = CommandAction::NativePanel;
+                command.description = description;
+            } else {
+                commands.push(AgentCommand {
+                    name: name.clone(),
+                    source: CommandSource::Extension,
+                    action: CommandAction::NativePanel,
+                    description,
+                });
+            }
+        }
+        Ok(commands)
+    }
+
+    fn panel_disconnect(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        self.client.as_ref()?.panel_disconnect()
+    }
+    fn open_panel(&mut self, id: &AgentId, name: &str) -> Result<PanelReply> {
+        let Some(route) = self
+            .panel_routes
+            .get(id)
+            .and_then(|routes| routes.get(name))
+            .cloned()
+            .flatten()
+        else {
+            return Ok(PanelReply::Refused {
+                reason: demi_protocol::panel::PanelRefusal::Unavailable,
+            });
+        };
+        self.panel(PanelCall {
+            agent_id: id.clone(),
+            op: PanelOp::Open { route },
+        })
+    }
+    fn panel(&mut self, call: PanelCall) -> Result<PanelReply> {
+        self.rpc(|c| c.panel(&call))
     }
 
     fn compact(&mut self, id: &AgentId, instructions: Option<String>) -> Result<CompactResult> {

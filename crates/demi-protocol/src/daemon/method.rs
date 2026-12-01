@@ -7,7 +7,7 @@ use super::*;
 #[cfg(feature = "codegen")]
 use crate::{
     agent::*, attach::*, board::*, cache::*, control::*, delivery::*, history::*, interaction::*,
-    mcp::*, workspace::*,
+    mcp::*, panel::*, workspace::*,
 };
 
 macro_rules! methods {
@@ -77,6 +77,9 @@ methods! {
     EVENTS_SUBSCRIBE: "events.subscribe", SubscribeParams => Empty;
     REQUESTS_LIST: "requests.list", RequestsListParams => Vec<InteractionRequest>;
     REQUESTS_RESPOND: "requests.respond", RespondParams => Empty;
+    PANEL_CALL: "panel.call", PanelCall => PanelReply;
+    BRIDGE_PANEL_REPLY: "bridge.panelReply", BridgePanelReply => Empty;
+    BRIDGE_PANEL_SETTLE: "bridge.panelSettle", BridgePanelSettle => Empty;
     BRIDGE_ACK: "bridge.ack", BridgeAckParams => Empty;
     BRIDGE_MODEL_SCOPE_REPLY: "bridge.modelScopeReply", ModelScopeReply => Empty;
     MCP_CATALOG: "mcp.catalog", McpCatalogParams => Vec<McpCatalogEntry>;

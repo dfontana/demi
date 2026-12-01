@@ -50,6 +50,10 @@ const SOURCES: &[(&str, &[u8])] = &[
         include_bytes!("../../../../bridge/src/acked-push.ts"),
     ),
     ("util.ts", include_bytes!("../../../../bridge/src/util.ts")),
+    (
+        "panels.ts",
+        include_bytes!("../../../../bridge/src/panels.ts"),
+    ),
 ];
 
 /// Install the bridge and return its entry point. Existing files must already

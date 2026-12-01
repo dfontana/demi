@@ -4,6 +4,7 @@ mod host;
 mod inbox;
 mod keys;
 mod mouse;
+mod panel;
 mod rail;
 mod remove;
 mod review;
@@ -747,6 +748,7 @@ struct App {
     editor: Editor,
     inbox: InboxState,
     board: BoardState,
+    panels: panel::Panels,
     transcript: TranscriptState,
     transcript_drag: Option<TranscriptDrag>,
     /// The side tree's width set by dragging its border; this session only.
@@ -832,6 +834,7 @@ impl Default for App {
             editor: Editor::default(),
             inbox,
             board: BoardState::default(),
+            panels: Default::default(),
             transcript,
             transcript_drag: None,
             tree_width: None,
@@ -1138,6 +1141,7 @@ impl App {
     }
 
     fn terminal_resized(&mut self) {
+        self.panels.reset_review();
         self.transcript_drag = None;
         self.rail.cancel_click();
         self.rail.clear_hits();
@@ -1592,10 +1596,14 @@ impl App {
         }
         if let Some(cursor) = cursor
             && self.focus == Focus::Input
+            && !self.panels.active()
         {
             frame.set_cursor_position(cursor);
         }
-        if self.focus == Focus::Input {
+        if self.panels.active() {
+            self.hit_rects.slash_popup = None;
+            self.draw_panel(frame, input_area, transcript_area.y);
+        } else if self.focus == Focus::Input {
             self.draw_slash_popup(frame, input_area);
         } else {
             self.hit_rects.slash_popup = None;

@@ -15,6 +15,7 @@ mod history;
 mod journal;
 mod mcp;
 mod notifications;
+mod panel;
 pub mod paths;
 mod pi_agent_dir;
 mod push;

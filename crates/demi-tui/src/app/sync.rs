@@ -63,6 +63,12 @@ impl App {
 
     /// The subscription is gone: subscribe again from the last cursor.
     pub(super) fn lost(&mut self, status: String) {
+        let status = if self.panels.possible() {
+            format!("{status} · Panel outcome unknown; verify before another decision")
+        } else {
+            status
+        };
+        self.dismiss_panel();
         self.link.feed = None;
         if self.link.state != Link::Subscribing {
             self.link.state = Link::Down(Instant::now() + RECONNECT);
@@ -295,7 +301,8 @@ impl App {
             // Bridge-only pushes; the TUI never subscribes to them.
             Notification::Lagged
             | Notification::BridgeClaim(_)
-            | Notification::BridgeModelScope(_) => {}
+            | Notification::BridgeModelScope(_)
+            | Notification::BridgePanel(_) => {}
         }
     }
 
@@ -491,6 +498,7 @@ impl App {
     pub(super) fn pump(&mut self, worker: &Worker) -> Option<Foreground> {
         self.sync_editor_agent();
         self.refresh_listings();
+        self.check_panel_target();
         if let Some(foreground) = self.action_event() {
             return Some(foreground);
         }
@@ -548,7 +556,10 @@ impl App {
             Some(Work::Presence(self.presence()))
         } else if std::mem::take(&mut self.link.lists_due) {
             Some(Work::Snapshot)
+        } else if let Some(work) = self.panel_work() {
+            Some(work)
         } else if self.commands_due
+            && !self.panels.active()
             && let Some(id) = self.selected.clone()
         {
             self.commands_due = false;
@@ -831,6 +842,11 @@ impl App {
                 });
                 self.dirty = true;
             }
+            Completion::Panel {
+                generation,
+                disconnect,
+                result,
+            } => self.panel_reply(generation, disconnect, result),
             Completion::Commands { id, result } => {
                 let deferred = self
                     .popup

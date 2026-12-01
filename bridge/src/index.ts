@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { registerAckedPush } from "./acked-push.ts";
 import { createBridgeClient } from "./client.ts";
 import { registerRolePrompt } from "./director-prompt.ts";
+import { registerNativePanels, validPanelLaunch } from "./panels.ts";
 import { method, notification } from "./protocol.ts";
 
 export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<void> {
@@ -11,9 +12,13 @@ export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<voi
 
   // Pi supplies TypeBox. Resolve schemas before binding any session hooks.
   const { registerDemiTools } = await import("./tools.ts");
-  const client = createBridgeClient({ socketPath, agentId, log: (message) => process.stderr.write(`${message}\n`) });
+  const rawLaunch = process.env.DEMI_PANEL_LAUNCH;
+  const launch = rawLaunch && /^[1-9][0-9]{0,9}$/.test(rawLaunch) ? Number(rawLaunch) : undefined;
   let closed = false;
   let rpcSession: ExtensionContext | undefined;
+  const client = createBridgeClient({ socketPath, agentId, panelLaunch: () => rpcSession ? launch : undefined,
+    log: (message) => process.stderr.write(`${message}\n`) });
+  if (validPanelLaunch(launch)) registerNativePanels(pi, client, launch);
   pi.on("session_start", (_event, ctx) => {
     if (closed) return;
     rpcSession = ctx.mode === "rpc" ? ctx : undefined;

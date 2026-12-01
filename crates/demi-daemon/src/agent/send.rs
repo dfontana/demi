@@ -368,6 +368,7 @@ impl Actor {
         text: &str,
         commands: &[AgentCommand],
     ) -> Result<()> {
+        self.d.panels.check_prompt(&self.id, text)?;
         let name = text
             .trim_start()
             .strip_prefix('/')
@@ -396,6 +397,7 @@ impl Actor {
     ) {
         let mut held = Vec::new();
         let result = async {
+            self.d.panels.check_prompt(&self.id, &prompt.text)?;
             if self.stopping.is_some() {
                 return Err(AGENT_STOPPING.into());
             }
@@ -498,6 +500,10 @@ impl Actor {
         reply: Option<oneshot::Sender<Result<Disposition>>>,
         policy: InputPolicy,
     ) {
+        if let Err(e) = self.d.panels.check_prompt(&self.id, &prompt.text) {
+            answer(reply, Err(e));
+            return;
+        }
         if policy == InputPolicy::Direct && self.has_staged_input() {
             answer(reply, Err(InputError::Full.message().into()));
             return;
@@ -578,6 +584,9 @@ impl Actor {
         }
         if repair && matches!(rec.lifecycle, Lifecycle::Interrupted { .. }) {
             crate::recovery::targeted(&self.d, &rec, self.launch)?;
+        }
+        if crate::panel::fenced(&self.d, &self.id)? {
+            return Err("panel job lacks settlement or exact writer proof".into());
         }
         let resume = self.resume_text(&rec).or_else(|| {
             // A cancelled, never-launched dispatch still has its original task.

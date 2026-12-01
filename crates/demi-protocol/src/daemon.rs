@@ -39,6 +39,9 @@ pub enum ClientKind {
 pub struct Hello {
     pub client: ClientKind,
     pub protocol_version: u32,
+    /// Opt-in launch fence, present only in a panel-capable headless bridge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_launch: Option<u32>,
     /// The calling agent (`DEMI_AGENT_ID`), sent by the bridge, `demi mcp`,
     /// or an inherited `demi` CLI so demid can attribute calls.
     /// Absent for human clients without a Demi agent environment.
@@ -191,6 +194,7 @@ notifications! {
     BRIDGE_CLAIM: "bridge.claim" => BridgeClaim(BridgeClaim),
     /// Read the live Pi scope on this bridge connection, without changing it.
     BRIDGE_MODEL_SCOPE: "bridge.modelScope" => BridgeModelScope(ModelScopeQuery),
+    BRIDGE_PANEL: "bridge.panel" => BridgePanel(crate::panel::BridgePanelCall),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]

@@ -65,6 +65,16 @@ impl Actor {
         reply: Option<oneshot::Sender<Result<()>>>,
     ) {
         if mode == StopMode::Park {
+            if crate::panel::fenced(&self.d, &self.id).unwrap_or(true) {
+                answer(
+                    reply,
+                    Err(
+                        "panel job in progress or outcome unknown; settle or stop its writer"
+                            .into(),
+                    ),
+                );
+                return;
+            }
             match self.record() {
                 Ok(record) if record.role == Role::Director => {
                     answer(
@@ -104,6 +114,9 @@ impl Actor {
             }
             answer(reply, Ok(()));
             return;
+        }
+        if mode == StopMode::Kill {
+            self.d.panels.revoke(&self.id, self.launch);
         }
         if let Some(s) = self.stopping.as_mut() {
             if let Some(reply) = reply {
@@ -190,6 +203,7 @@ impl Actor {
         if self.stopping.is_some() {
             return;
         }
+        self.d.panels.revoke(&self.id, self.launch);
         let terminal_lifecycle = Lifecycle::Stopped(StopReason::RateLimited { resets_at: None });
         self.set_lifecycle(terminal_lifecycle.clone());
         self.persist_stop(Some(StopMode::Park));

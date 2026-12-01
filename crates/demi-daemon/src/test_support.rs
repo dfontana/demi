@@ -86,6 +86,7 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
         repo_locks: Mutex::default(),
         started: Instant::now(),
         deliveries: crate::delivery::Router::default(),
+        panels: Default::default(),
     })
 }
 

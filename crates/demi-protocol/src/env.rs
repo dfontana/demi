@@ -18,6 +18,8 @@ pub const RUNTIME_DIR: &str = "DEMI_RUNTIME_DIR";
 pub const PARENT_ID: &str = "DEMI_PARENT_ID";
 /// `1` for a headless launch, empty when attached.
 pub const HEADLESS: &str = "DEMI_HEADLESS";
+/// Writer generation for live headless panel registration; empty when attached.
+pub const PANEL_LAUNCH: &str = "DEMI_PANEL_LAUNCH";
 /// The agent's cache directory (DESIGN §4). A launch without one removes any
 /// value inherited from demid's own environment.
 pub const CACHE_DIR: &str = "DEMI_CACHE_DIR";

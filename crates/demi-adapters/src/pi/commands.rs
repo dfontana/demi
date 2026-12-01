@@ -167,7 +167,7 @@ pub fn validate_prompt(text: &str) -> Result<(), String> {
     let name = command.split_ascii_whitespace().next().unwrap_or_default();
     let info = builtin_commands().into_iter().find(|c| c.name == name);
     match info.map(|c| c.action) {
-        Some(CommandAction::AttachOnly) => Err(format!(
+        Some(CommandAction::AttachOnly | CommandAction::NativePanel) => Err(format!(
             "Pi command `/{name}` needs Pi's TUI; attach with `space a`"
         )),
         Some(CommandAction::Compact) => {

@@ -36,6 +36,9 @@ impl App {
         worker: Option<&Worker>,
     ) -> Option<HostAction> {
         let key = input_key(key)?;
+        if self.panel_key(key) {
+            return None;
+        }
         self.finish_sidebar_click();
         self.transcript_drag = None;
         self.sync_editor_agent();
@@ -326,7 +329,7 @@ impl App {
         true
     }
 
-    fn clear_leader(&mut self) {
+    pub(super) fn clear_leader(&mut self) {
         self.leader_deadline = None;
         self.dirty = true;
     }
@@ -943,6 +946,22 @@ impl App {
             self.dirty = true;
             return;
         }
+        if let Some((name, args)) = slash_parts(text)
+            && self.commands.get(id).is_some_and(|cs| {
+                cs.iter()
+                    .any(|c| c.name == name && c.action == CommandAction::NativePanel)
+            })
+        {
+            self.begin_panel(id.clone(), name, args);
+            return;
+        }
+        if slash_parts(text).is_some() && !self.commands.contains_key(id) {
+            self.popup.deferred_slash = Some(submission);
+            self.commands_due = true;
+            self.set_status_kind(StatusKind::SlashWaiting, SLASH_WAITING.into());
+            self.dirty = true;
+            return;
+        }
         let history = self.history.entry(id.clone()).or_default();
         if history.last() != Some(text) {
             history.push(text.clone());
@@ -951,13 +970,6 @@ impl App {
             }
         }
         self.history_pos = None;
-        if slash_parts(text).is_some() && !self.commands.contains_key(id) {
-            self.popup.deferred_slash = Some(submission);
-            self.commands_due = true;
-            self.set_status_kind(StatusKind::SlashWaiting, SLASH_WAITING.into());
-            self.dirty = true;
-            return;
-        }
         if let Some((name, arguments)) = slash_parts(text)
             && let Some(command) = self
                 .commands
@@ -980,6 +992,7 @@ impl App {
     ) {
         let name = self.agent_name(&submission.id);
         match command.action {
+            CommandAction::NativePanel => self.begin_panel(submission.id, &command.name, arguments),
             CommandAction::Prompt => {
                 self.queue(Work::Send(submission));
             }
@@ -1255,6 +1268,16 @@ impl App {
             }
             prefix
         };
+        if !extend
+            && let Some(id) = self.selected.clone()
+            && self.commands.get(&id).is_some_and(|cs| {
+                cs.iter()
+                    .any(|c| c.name == name && c.action == CommandAction::NativePanel)
+            })
+        {
+            self.begin_panel(id, &name, "");
+            return false;
+        }
         let completed = format!("/{name}");
         if self.editor.text() != completed {
             self.editor.set_text(&completed);

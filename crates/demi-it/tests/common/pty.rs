@@ -308,6 +308,12 @@ impl TuiPty {
         }
     }
 
+    #[allow(dead_code, reason = "used by the native panel PTY suite")]
+    pub fn cursor_cell(&self) -> Option<(u16, u16)> {
+        let screen = self.parser.screen();
+        (!screen.hide_cursor()).then(|| screen.cursor_position())
+    }
+
     pub fn screen(&self) -> String {
         self.screen_rows().join("\n")
     }

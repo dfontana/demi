@@ -213,6 +213,7 @@ impl Client {
 
     fn hello_as(&mut self, paths: &Paths, kind: ClientKind) -> Result<()> {
         let hello = Hello {
+            panel_launch: None,
             client: kind,
             protocol_version: PROTOCOL_VERSION,
             desktop_environment: (kind == ClientKind::Tui).then(|| DesktopEnvironment {
@@ -393,7 +394,14 @@ impl Client {
         }
     }
 
-    fn close(&mut self) {
+    pub(crate) fn panel_disconnect(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let socket = self.r.try_clone().ok()?;
+        Some(Box::new(move || {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }))
+    }
+
+    pub(crate) fn close(&mut self) {
         self.poisoned = true;
         let _ = self.r.shutdown(Shutdown::Both);
         let _ = self.w.shutdown(Shutdown::Both);

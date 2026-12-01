@@ -17,6 +17,51 @@ fn prompt_command(name: &str, action: CommandAction) -> AgentCommand {
 }
 
 #[tokio::test]
+async fn reserved_panel_send_refused_before_live_preflight_and_after_staged_catalogue() {
+    let mut world = ConnectedActor::new("panel-send");
+    world.actor.d.panels.test_discovered(&world.actor.id);
+    let prompt = Prompt {
+        text: "/inventory local".into(),
+        mode: SendMode::Auto,
+        origin: Origin::Demi,
+    };
+    let (reply, rx) = oneshot::channel();
+    world.actor.send_running(
+        prompt.clone(),
+        Disposition::Sent,
+        Some(reply),
+        InputPolicy::Staged,
+    );
+    assert!(rx.await.unwrap().unwrap_err().contains("owner-TUI only"));
+    let (reply, rx) = oneshot::channel();
+    world.actor.receipts.controls.insert(
+        "pending".into(),
+        PendingControl::SendPreflight {
+            prompt,
+            disposition: Disposition::Sent,
+            reply: Some(reply),
+        },
+    );
+    world
+        .actor
+        .control_response(
+            "pending".into(),
+            Ok(ControlResponse::Commands(vec![prompt_command(
+                "inventory",
+                CommandAction::Prompt,
+            )])),
+        )
+        .await;
+    assert!(rx.await.unwrap().unwrap_err().contains("owner-TUI only"));
+    assert!(world.encoded.lock().unwrap().is_empty());
+    assert!(
+        crate::journal::read_log(&world.journal, 0)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn accepted_staged_prompt_is_not_journaled_until_pipe_enqueue() {
     let mut world = ConnectedActor::new("staged-prompt");
     world.actor.send_running(

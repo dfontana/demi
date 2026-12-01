@@ -25,6 +25,7 @@ pub mod ids;
 pub mod interaction;
 pub mod mcp;
 pub mod meta;
+pub mod panel;
 #[cfg(feature = "codegen")]
 pub mod schema;
 pub mod transcript;

@@ -4,6 +4,7 @@ import {
   type CallParams, type Hello, type Method, type MethodParams, type MethodResult,
   type Notification, type WaitParams, type WaitResult,
 } from "./protocol.ts";
+import { decodePanelCall, validPanelLaunch } from "./panels.ts";
 import { describe, isRecord } from "./util.ts";
 
 const DEFAULT_RECONNECT_INITIAL_MS = 250;
@@ -65,6 +66,8 @@ export interface BridgeClient {
 export interface BridgeClientOptions {
   socketPath: string;
   agentId: string;
+  /** Present only when the extension is running in the reserved headless RPC launch. */
+  panelLaunch?: () => number | undefined;
   log?: (message: string) => void;
   reconnectInitialMs?: number;
   reconnectMaxMs?: number;
@@ -377,9 +380,11 @@ class JsonRpcBridgeClient implements BridgeClient {
     if (!this.active || this.connection) return;
     try {
       let connection!: RpcConnection;
+      const panelLaunch = this.options.panelLaunch?.();
       connection = new RpcConnection({
         socketPath: this.options.socketPath,
-        hello: { client: "bridge", protocolVersion: PROTOCOL_VERSION, agentId: this.options.agentId },
+        hello: { client: "bridge", protocolVersion: PROTOCOL_VERSION, agentId: this.options.agentId,
+          panelLaunch: validPanelLaunch(panelLaunch) ? panelLaunch : undefined },
         source: "daemon",
         log: (message) => this.log(message),
         connected: () => { if (this.connection === connection) this.socketEpoch = ++this.nextEpoch; },
@@ -491,6 +496,10 @@ function abortError(signal: AbortSignal): Error {
 function decodeNotification(record: RpcRecord): Notification | undefined {
   if (!Object.values(notification).some((name) => name === record.method)) return;
   if (record.method === notification.LAGGED) return { method: notification.LAGGED };
+  if (record.method === notification.BRIDGE_PANEL) {
+    const params = decodePanelCall(record.params);
+    return params && { method: notification.BRIDGE_PANEL, params };
+  }
   if (record.method === notification.BRIDGE_MODELSCOPE && isRecord(record.params) && typeof record.params.token === "string") {
     return { method: notification.BRIDGE_MODELSCOPE, params: { token: record.params.token } };
   }

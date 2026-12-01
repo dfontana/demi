@@ -95,6 +95,10 @@ pub(crate) enum AttachReleaseError {
 }
 
 pub enum Cmd {
+    Panel {
+        target: crate::panel::Target,
+        query: Box<crate::panel::Query>,
+    },
     Admitted(LaunchIntent),
     /// Result push: completes only at a correlated harness receipt.
     Deliver {
@@ -196,6 +200,11 @@ impl Cmd {
             | Self::AttachRelease { .. }
             | Self::Transcript { .. }) => return Some(c),
             c @ (Self::Respond { .. } | Self::Interrupt { .. }) if during_wait => return Some(c),
+            Self::Panel { query, .. } => {
+                query.reply.send(crate::panel::refused(
+                    demi_protocol::panel::PanelRefusal::Unavailable,
+                ));
+            }
             Self::Send { reply, .. } => reply_error(reply, error),
             Self::Commands { reply } => {
                 let _ = reply.send(Ok(builtin_commands()));
@@ -592,6 +601,7 @@ impl Actor {
     }
 
     fn stop_writer(&mut self) {
+        self.d.panels.revoke(&self.id, self.launch);
         self.rpc_live.store(false, Ordering::Relaxed);
         if let Some(conn) = self.conn.as_mut() {
             conn.stop();
@@ -673,7 +683,7 @@ impl Actor {
         }
         // Control work (including future result-delivery commands) breaks
         // continuous idleness. A passive transcript page does not.
-        if !matches!(&c, Cmd::Transcript { .. }) {
+        if !matches!(&c, Cmd::Transcript { .. } | Cmd::Panel { .. }) {
             self.idle_since = None;
         }
         // While a default attach waits, dialogs stay answerable and an
@@ -685,7 +695,61 @@ impl Actor {
         else {
             return;
         };
+        // Serialize possible effects and competing writer lifecycle/control.
+        // Kill remains available, but only a positive writer proof releases an
+        // unknown effect. Reading a snapshot is not an interrupt or a send.
+        let fenced = crate::panel::fenced(&self.d, &self.id).unwrap_or(true);
+        let c = if fenced {
+            match c {
+                Cmd::Send { reply, .. } => {
+                    return reply_error(reply, "panel job in progress or outcome unknown");
+                }
+                Cmd::Interrupt { reply } | Cmd::Dequeue { reply } => {
+                    return reply_error(reply, "panel job in progress or outcome unknown");
+                }
+                c @ Cmd::Resume { repair: true, .. }
+                    if self.conn.is_none()
+                        && crate::panel::repairable(&self.d, &self.id, self.launch) =>
+                {
+                    c
+                }
+                Cmd::Deliver { reply, .. }
+                | Cmd::RetireDirector { reply }
+                | Cmd::Resume { reply, .. }
+                | Cmd::Respond { reply, .. } => {
+                    return reply_error(reply, "panel job in progress or outcome unknown");
+                }
+                Cmd::Configure { reply, .. } => {
+                    return reply_error(reply, "panel job in progress or outcome unknown");
+                }
+                Cmd::Compact { reply, .. } => {
+                    return reply_error(reply, "panel job in progress or outcome unknown");
+                }
+                Cmd::Control { reply, .. } => {
+                    return reply_error(reply, "panel job in progress or outcome unknown");
+                }
+                Cmd::AttachBegin { reply, .. } => {
+                    return reply_error(
+                        reply,
+                        "panel job in progress or outcome unknown; settle or stop its writer",
+                    );
+                }
+                c => c,
+            }
+        } else {
+            c
+        };
         match c {
+            Cmd::Panel { target, query } => {
+                let live = self.conn.is_some()
+                    && self.stopping.is_none()
+                    && !self.d.closing()
+                    && self.rpc_live.load(Ordering::Relaxed);
+                // Panel gestures are not chat turns. Pending chat input and
+                // streaming do not occupy the panel lane.
+                let panel_available = !fenced && !self.attach.awaiting_hydrate;
+                crate::panel::dispatch(&self.d, target, *query, self.launch, live, panel_available);
+            }
             Cmd::Admitted(_) => unreachable!(),
             Cmd::Deliver { text, reply } => self.deliver(text, reply).await,
             Cmd::AttachBegin { force, reply } => self.attach_begin(force, reply).await,

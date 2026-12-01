@@ -17,6 +17,9 @@ fn wheel(scroll: usize, kind: MouseEventKind) -> usize {
 
 impl App {
     pub(super) fn paste(&mut self, text: &str) {
+        if self.panel_paste(text) {
+            return;
+        }
         self.finish_sidebar_click();
         self.transcript_drag = None;
         if self.kill_armed() {
@@ -56,6 +59,9 @@ impl App {
     }
 
     pub(super) fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
+        if self.panels.active() {
+            return;
+        }
         self.mouse_at(kind, x, y, Instant::now());
     }
 
