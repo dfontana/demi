@@ -6,21 +6,11 @@ use demi_render::selection::selected_text;
 use ratatui::layout::Position;
 use std::time::Instant;
 
-/// A list scroll offset moved one wheel notch (`kind` is a wheel event).
-fn wheel(scroll: usize, kind: MouseEventKind) -> usize {
-    if kind == MouseEventKind::ScrollDown {
-        scroll.saturating_add(WHEEL_ROWS)
-    } else {
-        scroll.saturating_sub(WHEEL_ROWS)
-    }
-}
-
 impl App {
     pub(super) fn paste(&mut self, text: &str) {
         if self.panel_paste(text) {
             return;
         }
-        self.finish_sidebar_click();
         self.transcript_drag = None;
         if self.kill_armed() {
             self.cancel_kill();
@@ -39,7 +29,7 @@ impl App {
             return;
         }
         self.sync_editor_agent();
-        if self.help {
+        if self.help || self.chat_header.is_open() {
             return;
         }
         if self
@@ -67,33 +57,20 @@ impl App {
 
     pub(super) fn mouse_at(&mut self, kind: MouseEventKind, x: u16, y: u16, now: Instant) {
         if self.kill_armed() {
-            self.rail.cancel_click();
             self.transcript_drag = None;
-            self.tree_resizing = false;
             self.cancel_kill();
             return;
         }
         if self.remove_dialog_swallows_pointer(matches!(kind, MouseEventKind::Down(Left))) {
-            self.rail.cancel_click();
             self.transcript_drag = None;
-            self.tree_resizing = false;
             return;
         }
         // Modal overlays own the screen; clicks never reach the panes behind.
         if self.director_create.is_some() || self.help || self.popup.picker.is_some() {
-            self.rail.cancel_click();
             self.transcript_drag = None;
-            self.tree_resizing = false;
             return;
         }
-        if self.leader_deadline.is_some() || !self.side_tree_has_chat() {
-            self.rail.cancel_click();
-        } else if self.rail_mouse(kind, Position::new(x, y), now) {
-            self.transcript_drag = None;
-            self.tree_resizing = false;
-            return;
-        }
-        if self.resize_tree(kind, x, y) {
+        if self.chat_header_mouse(kind, Position::new(x, y)) {
             return;
         }
         if self.drag_mouse(kind, x, y, now) {
@@ -116,16 +93,6 @@ impl App {
                     }
                     self.dirty = true;
                 }
-                MouseEventKind::Down(Left)
-                    if self.hit_rects.tree_rect.contains(Position::new(x, y)) =>
-                {
-                    let row = self.tree_scroll
-                        + y.saturating_sub(self.hit_rects.tree_rect.y + 1) as usize;
-                    if let Some(tree) = self.visible_agents().get(row) {
-                        self.selected = Some(tree.row.id.clone());
-                        self.open_board();
-                    }
-                }
                 _ => {}
             }
             return;
@@ -145,30 +112,9 @@ impl App {
             }
             return;
         }
-        if matches!(kind, MouseEventKind::Down(_)) {
-            self.tree_free_scroll = false;
-        }
         match kind {
             MouseEventKind::Down(Left) => {
-                if self.hit_rects.tree_rect.contains(Position::new(x, y)) {
-                    // Only drawn rows select: the borders (the bottom one
-                    // shows the selected name) just focus the tree.
-                    let tree = self.hit_rects.tree_rect;
-                    let on_row = y > tree.y && y + 1 < tree.bottom();
-                    let row = self.tree_scroll + y.saturating_sub(tree.y + 1) as usize;
-                    if let Some(tree) = self.visible_agents().get(row).filter(|_| on_row) {
-                        self.selected = Some(tree.row.id.clone());
-                        // On a narrow terminal a tap opens the agent: only one
-                        // pane shows, so selecting alone would change nothing.
-                        self.focus = if self.hit_rects.narrow {
-                            Focus::Transcript
-                        } else {
-                            Focus::Tree
-                        };
-                    } else {
-                        self.focus = Focus::Tree;
-                    }
-                } else if self.transcript_visible(x, y) {
+                if self.transcript_visible(x, y) {
                     // The toast is chrome, not transcript text. A new drag dismisses it.
                     if self.copied_until.take().is_some()
                         && y == self.hit_rects.transcript_inner.y
@@ -200,12 +146,6 @@ impl App {
                     self.focus = Focus::Input;
                 }
             }
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
-                if self.hit_rects.tree_rect.contains(Position::new(x, y)) =>
-            {
-                self.tree_scroll = wheel(self.tree_scroll, kind);
-                self.tree_free_scroll = true;
-            }
             MouseEventKind::ScrollDown if self.transcript_visible(x, y) => {
                 self.transcript.view.scroll += WHEEL_ROWS;
             }
@@ -213,49 +153,6 @@ impl App {
                 self.scroll_up(WHEEL_ROWS);
             }
             _ => {}
-        }
-    }
-
-    /// A left-button drag from the side tree's right border sets its width
-    /// for this session. Returns whether the event was the resize's.
-    fn resize_tree(&mut self, kind: MouseEventKind, x: u16, y: u16) -> bool {
-        let tree = self.hit_rects.tree_rect;
-        match kind {
-            MouseEventKind::Down(Left)
-                if !self.hit_rects.narrow
-                    && tree.width > 0
-                    && x + 1 == tree.right()
-                    && (tree.y..tree.bottom()).contains(&y) =>
-            {
-                self.transcript_drag = None;
-                self.tree_resizing = true;
-                self.focus = Focus::Tree;
-                self.dirty = true;
-                true
-            }
-            MouseEventKind::Drag(Left) | MouseEventKind::Up(Left) if self.tree_resizing => {
-                // The narrow layout has no divider: drop the gesture.
-                if self.hit_rects.narrow {
-                    self.tree_resizing = false;
-                    return true;
-                }
-                // The release point counts too: terminals may report no
-                // motion between press and release.
-                let width = (x + 1).saturating_sub(tree.x);
-                if self.tree_width != Some(width) {
-                    self.tree_width = Some(width);
-                    self.dirty = true;
-                }
-                if matches!(kind, MouseEventKind::Up(Left)) {
-                    self.tree_resizing = false;
-                }
-                true
-            }
-            MouseEventKind::Moved => false,
-            _ => {
-                self.tree_resizing = false;
-                false
-            }
         }
     }
 

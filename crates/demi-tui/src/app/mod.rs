@@ -1,11 +1,11 @@
 mod board;
+mod chat_header;
 mod help;
 mod host;
 mod inbox;
 mod keys;
 mod mouse;
 mod panel;
-mod rail;
 mod remove;
 mod review;
 mod sync;
@@ -26,8 +26,8 @@ use inbox::RequestForm;
 use inbox::{request_message, response_for};
 use text::{compact, plain_text};
 #[cfg(test)]
-use tree::{natural_cmp, status_glyph};
-use tree::{status_label, working};
+use tree::status_glyph;
+use tree::status_label;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use crate::editor::{self, Editor};
 use crossterm::event::{self, Event};
-use demi_protocol::agent::{AgentRow, HarnessId, Role};
+use demi_protocol::agent::{AgentRow, Role};
 use demi_protocol::control::{AgentCommand, ModelsResult};
 use demi_protocol::daemon::{Notification, SendMode, TuiPresenceParams};
 use demi_protocol::event::{EventEnvelope, QueuedMessage, TranscriptEntry, WidgetPlacement};
@@ -55,7 +55,7 @@ use demi_render::{Kitty, TranscriptView};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
@@ -80,7 +80,13 @@ const COPIED_STATUS: &str = "Copied to clipboard";
 fn clipboard_unavailable(error: impl std::fmt::Display) -> String {
     format!("Clipboard unavailable: {error}")
 }
-const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_FRAMES: [&str; 4] = ["◰", "◳", "◲", "◱"];
+const SPINNER_IDLE: &str = "□";
+const SPINNER_RUNNING_STYLE: Style = Style::new()
+    .fg(Color::Rgb(144, 122, 169)) // Rosé Pine Dawn iris, shown as the inverted background
+    .bg(Color::Black)
+    .add_modifier(Modifier::BOLD.union(Modifier::REVERSED));
+const MCP_STATUS_KEY: &str = "mcp";
 /// How soon a lost subscription is retried.
 const RECONNECT: Duration = Duration::from_millis(500);
 /// Notifications applied per loop turn, so keys stay responsive in a burst.
@@ -89,13 +95,22 @@ const NOTES_PER_TURN: usize = 4096;
 const HISTORY: usize = 100;
 /// Rows either completion popup shows at once.
 const POPUP_ROWS: usize = 8;
-const NARROW_LAYOUT_BREAKPOINT: u16 = 92;
-const TREE_MIN_WIDTH: u16 = 25;
-const TREE_MAX_WIDTH: u16 = 56;
-/// Columns a dragged tree border always leaves the agent pane.
-const AGENT_PANE_MIN_WIDTH: u16 = 40;
 const AGENT_HEADER_HEIGHT: u16 = 2;
-const AGENT_LAYOUT_BASE_HEIGHT: u16 = 4;
+
+fn workspace_header_label(agent: &AgentRow) -> Option<String> {
+    match (&agent.workspace_id, &agent.jj_workspace) {
+        (_, Some(jj)) => Some(format!("ws:{jj}@")),
+        (Some(w), None) => Some(format!("ws:{w}")),
+        (None, None) => None,
+    }
+}
+
+fn has_header_location(agent: &AgentRow) -> bool {
+    agent.role != Role::Director
+        && (agent.workspace_id.is_some()
+            || agent.jj_workspace.is_some()
+            || !agent.cwd.as_os_str().is_empty())
+}
 const EDITOR_MAX_CONTENT_ROWS: u16 = 5;
 const EDITOR_MIN_HEIGHT: u16 = 3;
 const PICKER_WIDTH_PERCENT: u16 = 76;
@@ -369,8 +384,9 @@ impl Submission {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
-    Tree,
     Transcript,
+    Directors,
+    Projects,
     Input,
     Inbox,
     Board,
@@ -672,13 +688,9 @@ struct PopupState {
 
 #[derive(Default)]
 struct HitRects {
-    tree_rect: Rect,
     board_rect: Rect,
     board_content: Rect,
-    /// The last draw used the narrow layout, where one main pane shows at a
-    /// time: the agent tree or inbox when focused, otherwise the transcript.
-    narrow: bool,
-    /// The last draw hid the transcript behind another narrow pane, so
+    /// The last draw hid the transcript behind Inbox or a native panel, so
     /// `transcript_inner` is stale and must not take clicks.
     transcript_hidden: bool,
     transcript_inner: Rect,
@@ -747,15 +759,11 @@ struct App {
     prior_focus: Focus,
     editor: Editor,
     inbox: InboxState,
+    chat_header: chat_header::ChatHeader,
     board: BoardState,
     panels: panel::Panels,
     transcript: TranscriptState,
     transcript_drag: Option<TranscriptDrag>,
-    /// The side tree's width set by dragging its border; this session only.
-    tree_width: Option<u16>,
-    /// A left-button drag that started on the side tree's right border.
-    tree_resizing: bool,
-    rail: rail::DirectorRail,
     copied_until: Option<Instant>,
     clipboard: Box<dyn TextClipboard>,
     /// Each agent's slash-command catalog, and whether to fetch the
@@ -775,8 +783,6 @@ struct App {
     popup: PopupState,
     hit_rects: HitRects,
     link: LinkState,
-    collapsed: HashSet<AgentId>,
-    tree_scroll: usize,
     editor_revision: u64,
     pending: Option<Work>,
     busy: bool,
@@ -789,10 +795,6 @@ struct App {
     interrupt_during_attach: bool,
     dirty: bool,
     leader_deadline: Option<Instant>,
-    /// The wheel moved the tree's viewport on its own: drawing leaves it
-    /// there instead of snapping back to the selection until the next key
-    /// or click.
-    tree_free_scroll: bool,
     visible: bool,
     title_request_count: Option<usize>,
     status: String,
@@ -829,17 +831,15 @@ impl Default for App {
             root_selection: HashMap::new(),
             pending_root_focus: None,
             transcript_context: HashMap::new(),
-            focus: Focus::Tree,
-            prior_focus: Focus::Tree,
+            focus: Focus::Transcript,
+            prior_focus: Focus::Transcript,
             editor: Editor::default(),
             inbox,
+            chat_header: chat_header::ChatHeader::default(),
             board: BoardState::default(),
             panels: Default::default(),
             transcript,
             transcript_drag: None,
-            tree_width: None,
-            tree_resizing: false,
-            rail: rail::DirectorRail::default(),
             copied_until: None,
             clipboard: Box::<SystemClipboard>::default(),
             commands: HashMap::new(),
@@ -853,8 +853,6 @@ impl Default for App {
             popup,
             hit_rects: HitRects::default(),
             link,
-            collapsed: HashSet::new(),
-            tree_scroll: 0,
             editor_revision: 0,
             pending: None,
             busy: false,
@@ -867,7 +865,6 @@ impl Default for App {
             interrupt_during_attach: false,
             dirty: true,
             leader_deadline: None,
-            tree_free_scroll: false,
             visible: true,
             title_request_count: None,
             status: "Connecting to demid…".into(),
@@ -880,7 +877,7 @@ impl Default for App {
     }
 }
 
-/// Run the TUI until `q` is pressed in the tree. A normal quit never stops
+/// Run the TUI until `q` is pressed in the transcript. A normal quit never stops
 /// agents; the daemon and shims continue independently.
 pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
     prewarm_common_syntax();
@@ -989,7 +986,6 @@ impl App {
     /// Caller-specific title invalidation and terminal error handling stay at
     /// the call sites; only visibility/presence and image bookkeeping is shared.
     fn begin_terminal_handoff(&mut self, worker: Option<&Worker>) {
-        self.rail.cancel_click();
         self.visible = false;
         self.link.reported_presence = None;
         if let Some(worker) = worker {
@@ -1064,24 +1060,23 @@ impl App {
         self.inbox.bell_enabled && self.visible && self.selected.as_ref() != Some(agent)
     }
 
-    /// The footer spinner runs while a TUI request is pending, or while the
-    /// focused agent or a director is working. Rows count only while
-    /// connected and after the reconnect snapshot, so stale rows never spin.
-    fn spinner_active(&self) -> bool {
-        let pending = self.mutation_pending || self.action.as_ref().is_some_and(|a| !a.ready);
-        let fresh = self.link.connected && !self.link.lists_due && !self.link.snapshot_inflight;
-        pending
-            || fresh
-                && self.agents.iter().any(|row| {
-                    (row.role == Role::Director || self.selected.as_ref() == Some(&row.id))
-                        && working(row)
-                })
+    /// Only confirmed work in the selected director's tree animates. Local
+    /// mutations keep their separate status text, and stale rows never count.
+    fn footer_activity(&self) -> Option<usize> {
+        if self.link.state != Link::Up
+            || !self.link.connected
+            || self.link.lists_due
+            || self.link.snapshot_inflight
+        {
+            return None;
+        }
+        self.director_tree_activity()
     }
 
     /// Advance the compact footer spinner from a supplied monotonic instant.
     /// Returns true only when a visible frame changed; idle calls are inert.
     fn tick_spinner(&mut self, now: Instant) -> bool {
-        if !self.spinner_active() {
+        if self.footer_activity().is_none() {
             self.spinner_next_tick = None;
             self.spinner_frame = 0;
             return false;
@@ -1091,11 +1086,6 @@ impl App {
         }
         self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
         true
-    }
-
-    fn spinner_glyph(&self) -> Option<&'static str> {
-        self.spinner_active()
-            .then(|| SPINNER_FRAMES[self.spinner_frame])
     }
 
     fn mail_pulse_active(&self) -> bool {
@@ -1131,20 +1121,18 @@ impl App {
     }
 
     fn mail_style(&self) -> Style {
-        if self.inbox.requests.is_empty() {
-            theme::MUTED
-        } else if self.mail_pulse_frame {
+        if !self.inbox.requests.is_empty() && self.mail_pulse_frame {
             theme::MAIL_FLASH
         } else {
-            theme::ATTENTION_BOLD
+            theme::FOOTER_BADGE
         }
     }
 
     fn terminal_resized(&mut self) {
         self.panels.reset_review();
         self.transcript_drag = None;
-        self.rail.cancel_click();
-        self.rail.clear_hits();
+        self.chat_header.clear_buttons();
+        self.chat_header.clear_picker_hits();
         // ratatui clears the screen on resize, including kitty images. Refit
         // to the new cell dimensions and transmit visible images again.
         if self.transcript.kitty.is_some() {
@@ -1160,7 +1148,6 @@ impl App {
         mut late_reply: graphics::LateReply,
     ) -> Result<(), String> {
         loop {
-            self.expire_sidebar_click(Instant::now());
             if let Some(foreground) = self.pump(worker) {
                 self.begin_terminal_handoff(Some(worker));
                 let result = with_terminal_suspended(foreground.action)
@@ -1232,7 +1219,6 @@ impl App {
                     Event::Mouse(mouse) => self.mouse(mouse.kind, mouse.column, mouse.row),
                     Event::Paste(text) => self.paste(&text),
                     Event::Resize(_, _) => self.terminal_resized(),
-                    Event::FocusLost => self.rail.cancel_click(),
                     _ => {}
                 }
                 self.reconcile_model_picker_load();
@@ -1336,52 +1322,48 @@ impl App {
         let area = frame.area();
         let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
-        let narrow = area.width < NARROW_LAYOUT_BREAKPOINT;
-        self.hit_rects.narrow = narrow;
         self.hit_rects.transcript_hidden = false;
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
-        self.hit_rects.tree_rect = Rect::default();
-        self.rail.clear_hits();
-        let side_chat = !narrow && self.side_tree_has_chat();
-        if !side_chat {
-            self.rail.cancel_click();
-        }
-        let show_rail = side_chat && self.rail.collapsed;
-        let [tree_area, right_area] = if narrow || self.focus == Focus::Inbox {
-            [Rect::default(), body]
-        } else {
-            let split = if show_rail {
-                rail::WIDTH
-            } else {
-                side_tree_width(area.width, self.rail.preview_width().or(self.tree_width))
-            };
-            Layout::horizontal([Constraint::Length(split), Constraint::Min(1)]).areas(body)
-        };
-        if tree_area.width > 0 {
-            if show_rail {
-                self.draw_rail(frame, tree_area);
-            } else {
-                self.hit_rects.tree_rect = tree_area;
-                self.draw_tree(frame, tree_area);
-            }
-            if side_chat {
-                self.rail.area = tree_area;
-            }
-        }
+        self.chat_header.clear_buttons();
         self.hit_rects.board_rect = Rect::default();
         self.hit_rects.board_content = Rect::default();
         if self.focus == Focus::Board {
-            self.draw_board(frame, right_area);
+            self.draw_board(frame, body);
         } else {
-            self.draw_agent(frame, right_area);
+            self.draw_agent(frame, body);
         }
         // The throbber and the inbox glyph lead the footer at every width.
-        let mut lead = Vec::new();
-        if let Some(glyph) = self.spinner_glyph() {
-            lead.push(Span::styled(format!("{glyph} "), theme::ACCENT));
+        let indicator = match self.footer_activity() {
+            Some(workers) => {
+                let glyph = SPINNER_FRAMES[self.spinner_frame];
+                let count = workers.to_string();
+                // Keep space for the distinct Inbox glyph even at tiny widths.
+                let badge = if count.len() + 3 <= usize::from(footer.width) {
+                    format!("{glyph}{count}")
+                } else {
+                    glyph.to_owned()
+                };
+                Span::styled(badge, SPINNER_RUNNING_STYLE)
+            }
+            None => Span::styled(SPINNER_IDLE, theme::FOOTER_BADGE),
+        };
+        let width = usize::from(footer.width);
+        let gap = usize::from(width >= 3);
+        // Drop padding as a pair before losing either glyph or a count that
+        // fits. The gap between the badges isn't part of either badge.
+        let padded = width >= indicator.width() + gap + 5;
+        let indicator = if padded {
+            Span::styled(format!(" {} ", indicator.content), indicator.style)
+        } else {
+            indicator
+        };
+        let mut lead = vec![indicator];
+        if gap > 0 {
+            lead.push(Span::raw(" "));
         }
-        lead.push(Span::styled("✉", self.mail_style()));
+        let inbox_badge = if padded { " ◆ " } else { "◆" };
+        lead.push(Span::styled(inbox_badge, self.mail_style()));
         let mut footer_line = self.status.clone();
         let typing = match self.focus {
             Focus::Input => self.editor.is_inserting(),
@@ -1391,10 +1373,10 @@ impl App {
         // Hints follow the status; with no status they lead, without a
         // dangling separator.
         let mut hints = Vec::new();
-        if !typing {
+        if !typing && !self.chat_header.is_open() {
             hints.push("? help");
         }
-        if self.focus == Focus::Tree {
+        if self.focus == Focus::Transcript && !self.chat_header.is_open() {
             hints.push("q quit");
         }
         if !hints.is_empty() {
@@ -1407,6 +1389,20 @@ impl App {
             footer_line.insert(0, ' ');
         }
         lead.push(Span::styled(footer_line, theme::MUTED));
+        if let Some(raw) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.agents.iter().find(|row| &row.id == id))
+            .and_then(|row| row.extension_status.get(MCP_STATUS_KEY))
+        {
+            let mcp = Span::styled(board::safe_inline(&plain_text(raw)), theme::MUTED);
+            let left_width: usize = lead.iter().map(Span::width).sum();
+            let mcp_width = mcp.width();
+            let room = width.saturating_sub(left_width + mcp_width);
+            if room >= 2 && !mcp.content.trim().is_empty() {
+                lead.extend([Span::raw(" ".repeat(room)), mcp]);
+            }
+        }
         frame.render_widget(Paragraph::new(Line::from(lead)), footer);
         if self.help {
             self.help_scroll = draw_help(frame, area, self.help_scroll);
@@ -1416,6 +1412,25 @@ impl App {
         } else if self.leader_deadline.is_some() && !self.help {
             draw_leader(frame, area);
         }
+        let transcript = self.hit_rects.transcript_inner;
+        let below_header = self
+            .chat_header
+            .height()
+            .unwrap_or(AGENT_HEADER_HEIGHT)
+            .min(body.height);
+        let chooser = if transcript.height >= 3 {
+            transcript
+        } else {
+            // On a short terminal use the rows below the address; keep the
+            // recipient and its workspace line visible even when the composer is tall.
+            Rect::new(
+                body.x,
+                body.y + below_header,
+                body.width,
+                body.height - below_header,
+            )
+        };
+        self.draw_chat_picker(frame, chooser);
         self.draw_remove(frame, area);
         self.draw_director_create(frame, area);
     }
@@ -1506,12 +1521,6 @@ impl App {
                 self.draw_inbox(frame, area);
                 return;
             }
-            if self.hit_rects.narrow && self.focus == Focus::Tree && !self.agents.is_empty() {
-                self.hit_rects.tree_rect = area;
-                self.hit_rects.transcript_hidden = true;
-                self.draw_tree(frame, area);
-                return;
-            }
             frame.render_widget(
                 Paragraph::new("No agents yet. Dispatch one with `demi dispatch`.")
                     .block(Block::bordered().title(" Demi ")),
@@ -1523,18 +1532,31 @@ impl App {
         // Sizing and vertical navigation share the same width as drawing.
         self.editor
             .set_viewport_width(editor::content_width(area.width));
-        let editor_height =
-            editor::desired_height(&self.editor, area.width, EDITOR_MAX_CONTENT_ROWS).min(
-                area.height
-                    .saturating_sub(AGENT_LAYOUT_BASE_HEIGHT)
-                    .max(EDITOR_MIN_HEIGHT),
-            );
+        let desired_editor_height =
+            editor::desired_height(&self.editor, area.width, EDITOR_MAX_CONTENT_ROWS);
+        // The optional location must not consume the last interior row of a
+        // bordered panel or leave too little room for slash completion.
+        let location_min_viewport = 3;
+        let show_location = self.focus != Focus::Inbox
+            && has_header_location(&agent)
+            && area.height
+                >= AGENT_HEADER_HEIGHT + 1 + location_min_viewport + desired_editor_height;
+        let header_height = AGENT_HEADER_HEIGHT + u16::from(show_location);
+        let base_height = header_height
+            + if show_location {
+                location_min_viewport
+            } else {
+                2
+            };
+        let editor_height = desired_editor_height.min(
+            area.height
+                .saturating_sub(base_height)
+                .max(EDITOR_MIN_HEIGHT),
+        );
         let (above, below) = around_input(&agent);
         // Header, a minimal transcript and the input come first; the extras
         // share what is left, so a short pane never squeezes the input.
-        let budget = area
-            .height
-            .saturating_sub(AGENT_LAYOUT_BASE_HEIGHT + editor_height);
+        let budget = area.height.saturating_sub(base_height + editor_height);
         let below_height = (below.len() as u16).min((budget / 3).max(budget.min(1)));
         let above_height = (above.len() as u16).min(budget - below_height);
         let [
@@ -1544,7 +1566,7 @@ impl App {
             input_area,
             below_area,
         ] = Layout::vertical([
-            Constraint::Length(AGENT_HEADER_HEIGHT),
+            Constraint::Length(header_height),
             Constraint::Min(2),
             Constraint::Length(above_height),
             Constraint::Length(editor_height),
@@ -1576,13 +1598,6 @@ impl App {
             self.hit_rects.transcript_inner = Rect::default();
             self.hit_rects.slash_popup = None;
             self.draw_inbox(frame, header_area.union(transcript_area).union(above_area));
-        } else if self.hit_rects.narrow && self.focus == Focus::Tree {
-            // The tree takes the header's and the transcript's rows; the
-            // input stays below it.
-            let main = header_area.union(transcript_area);
-            self.hit_rects.tree_rect = main;
-            self.hit_rects.transcript_hidden = true;
-            self.draw_tree(frame, main);
         } else {
             self.draw_agent_header(frame, header_area, &agent);
             self.draw_transcript(frame, transcript_area);
@@ -1594,16 +1609,17 @@ impl App {
             frame.render_widget(Paragraph::new(above[skip..].to_vec()), above_area);
             frame.render_widget(Paragraph::new(below), below_area);
         }
+        let composer_active =
+            self.focus == Focus::Input && !self.panels.active() && !self.chat_header.is_open();
         if let Some(cursor) = cursor
-            && self.focus == Focus::Input
-            && !self.panels.active()
+            && composer_active
         {
             frame.set_cursor_position(cursor);
         }
         if self.panels.active() {
             self.hit_rects.slash_popup = None;
             self.draw_panel(frame, input_area, transcript_area.y);
-        } else if self.focus == Focus::Input {
+        } else if composer_active {
             self.draw_slash_popup(frame, input_area);
         } else {
             self.hit_rects.slash_popup = None;
@@ -1660,7 +1676,7 @@ impl App {
             draw_popup(frame, input, self.hit_rects.transcript_inner.y, title, rows);
     }
 
-    fn draw_agent_header(&self, frame: &mut ratatui::Frame<'_>, area: Rect, agent: &AgentRow) {
+    fn draw_agent_header(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, agent: &AgentRow) {
         let usage = agent.usage.as_ref();
         let cost = usage
             .and_then(|u| u.cost_usd)
@@ -1673,32 +1689,17 @@ impl App {
             || "tokens —".into(),
             |u| format!("↓{} ↑{}", compact(u.input), compact(u.output)),
         );
-        let harness = match &agent.harness {
-            HarnessId::Pi => "Pi".to_owned(),
-            HarnessId::Claude => "Claude".to_owned(),
-            HarnessId::Acp(name) => format!("ACP:{name}"),
-        };
         let model = model_label(agent);
-        let workspace = match (&agent.workspace_id, &agent.jj_workspace) {
-            (Some(_), Some(jj)) => format!("ws:{jj}@"),
-            (Some(w), None) => format!("ws:{w}"),
-            (None, _) => "shared".into(),
-        };
         let diff = agent.diffstat.map_or_else(
             || "diff —".into(),
             |d| format!("diff {} files +{} -{}", d.files, d.added, d.removed),
         );
         // The director has no project directory or workspace of its own.
         let director = agent.role == Role::Director;
-        let place = if director {
-            String::new()
-        } else {
-            format!(" · {workspace} · {}", agent.cwd.display())
-        };
-        let first = Line::from(vec![
-            Span::styled(agent.name.clone(), theme::SELECTED),
-            Span::raw(format!(" {harness} · {model}{place}")),
-        ]);
+        let address = [
+            Span::styled("to ", theme::MUTED),
+            Span::styled(board::safe_inline(&agent.name), theme::ACCENT),
+        ];
         // Cache counters remain in usage telemetry; omit them here so the
         // worker's diff and workspace warnings are not crowded off this row.
         let mut second = vec![Span::styled(
@@ -1711,8 +1712,18 @@ impl App {
         if agent.workspace_stale {
             second.push(Span::styled(" · stale", theme::ATTENTION));
         }
-        let second = Line::from(second);
-        frame.render_widget(Paragraph::new(vec![first, second]), area);
+        let model = Span::raw(format!(" · {model}"));
+        let mut lines = self.chat_header_lines(area, agent, address, model, second);
+        if area.height > AGENT_HEADER_HEIGHT && has_header_location(agent) {
+            let workspace = workspace_header_label(agent);
+            lines.push(chat_header::location_line(
+                workspace.as_deref(),
+                &agent.cwd,
+                self.popup.home.as_deref(),
+                usize::from(area.width),
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines), area);
     }
 
     fn draw_transcript(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -1740,7 +1751,7 @@ impl App {
             self.transcript.view.scroll = self.transcript.view.scroll.min(max_scroll);
         }
         self.transcript.previous_max = max_scroll;
-        if self.transcript.kitty.is_some() {
+        if self.transcript.kitty.is_some() && !self.chat_header.is_open() {
             self.transcript.frame_images = self.transcript.view.visible_images(height);
             self.transcript.frame_live = Some(self.transcript.view.image_ids());
         }
@@ -1976,34 +1987,20 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
             theme::MUTED,
         ));
     }
-    // The status line first, so a tall lower widget can't push it out.
+    // The remaining extension statuses come first so a tall lower widget
+    // can't push them out. MCP moved to the global footer.
+    let status: Vec<_> = agent
+        .extension_status
+        .iter()
+        .filter(|(key, _)| key.as_str() != MCP_STATUS_KEY)
+        .map(|(_, text)| plain_text(text))
+        .collect();
     let mut below = Vec::new();
-    if !agent.extension_status.is_empty() {
-        let status = agent
-            .extension_status
-            .values()
-            .map(|text| plain_text(text))
-            .collect::<Vec<_>>()
-            .join(" · ");
-        below.push(Line::styled(status, theme::MUTED));
+    if !status.is_empty() {
+        below.push(Line::styled(status.join(" · "), theme::MUTED));
     }
     below.extend(widget_lines(WidgetPlacement::BelowEditor));
     (above, below)
-}
-
-/// The side tree's width: a third of the screen within limits, or the
-/// dragged width, which may exceed the default maximum but always leaves
-/// the agent pane `AGENT_PANE_MIN_WIDTH` columns.
-fn side_tree_width(screen: u16, dragged: Option<u16>) -> u16 {
-    match dragged {
-        Some(width) => {
-            let max = screen
-                .saturating_sub(AGENT_PANE_MIN_WIDTH)
-                .max(TREE_MIN_WIDTH);
-            width.clamp(TREE_MIN_WIDTH, max)
-        }
-        None => (screen / 3).clamp(TREE_MIN_WIDTH, TREE_MAX_WIDTH),
-    }
 }
 
 #[cfg(test)]

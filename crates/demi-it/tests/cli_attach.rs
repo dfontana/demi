@@ -150,13 +150,13 @@ impl World {
 
     fn tui_attach(&self, expected_calls: usize) {
         let mut terminal = TuiPty::spawn(self, 28, 120, &[]);
-        terminal.wait_for("worker in tree", WAIT, |t| {
-            t.shown("w1") && t.shown("q quit")
+        terminal.wait_for("director chat", WAIT, |t| t.shown("to director ·"));
+        terminal.send(b"\t\t\r");
+        terminal.wait_for("worker in Projects", WAIT, |t| {
+            t.shown("Projects") && t.shown("w1")
         });
-        if !terminal.shown("w1 Pi") {
-            terminal.key(b"j");
-        }
-        terminal.wait_for("worker selected", WAIT, |t| t.shown("w1 Pi"));
+        terminal.key(b"j\r");
+        terminal.wait_for("worker selected", WAIT, |t| t.shown("to w1 ·"));
         terminal.send(b" a");
         const ENTER_ALT: &[u8] = b"\x1b[?1049h";
         const LEAVE_ALT: &[u8] = b"\x1b[?1049l";

@@ -888,6 +888,17 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
 }
 
 fn peer_rows(state: &PeerState) -> Value {
+    if state.mode == "spinner" {
+        return Value::Array(
+            [("w1", "director", 0, None), ("w2", "director", 0, None), ("lead", "worker", 1, Some("w1")), ("deep", "worker", 2, Some("lead"))]
+                .into_iter()
+                .map(|(id, role, depth, parent)| json!({
+                    "id":id,"name":id,"role":role,"depth":depth,"parentId":parent,
+                    "harness":"pi","cwd":state.root,"lifecycle":{"state":"running"},"status":"idle","openRequests":0
+                }))
+                .collect(),
+        );
+    }
     if state.mode == "narrow" {
         return Value::Array(
             [("w1", "director", 0, Value::Null), ("w2", "worker", 1, json!("w1")), ("w3", "worker", 2, json!("w2")), ("solo", "worker", 0, Value::Null)]

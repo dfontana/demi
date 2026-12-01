@@ -63,22 +63,23 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("esc", "back"),
             ("space", "leader key"),
             ("shift+tab", "cycle thinking level"),
-            ("i", "type a message (agents/chat)"),
+            ("i", "type a message"),
             ("?", "this help"),
             ("ctrl+c", "interrupt agent"),
-            ("q", "quit (agents pane)"),
-        ],
-    ),
-    (
-        "Agents",
-        &[
-            ("j/k, ↑/↓", "next/prev agent"),
-            ("h/l, ←/→", "fold/unfold subagents"),
+            ("q", "quit from transcript"),
         ],
     ),
     (
         "Transcript",
         &[("j/k, ↑/↓", "scroll"), (",/.", "prev/next expandable row")],
+    ),
+    (
+        "Chat header",
+        &[
+            ("enter", "open focused chooser"),
+            ("j/k, ↑/↓", "select a chat in the chooser"),
+            ("←/→", "collapse/expand a Projects branch"),
+        ],
     ),
     (
         "Message",
@@ -149,8 +150,8 @@ pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16)
     // otherwise one scrolling column, so no entry is ever clipped.
     let mut lines = [Vec::new(), Vec::new()];
     for (i, (section, keys)) in HELP.iter().enumerate() {
-        // Anywhere, Agents and Transcript left; Message, Board and Inbox right.
-        let column = usize::from(i >= 3);
+        // Anywhere and Transcript left; header, message, Board and Inbox right.
+        let column = usize::from(i >= 2);
         lines[column].push(Line::from(*section).bold());
         for (key, what) in *keys {
             lines[column].push(Line::from(vec![

@@ -1,13 +1,5 @@
 use demi_protocol::control::SessionStats;
 
-pub(super) fn dollars(cost: f64) -> String {
-    if cost < 10.0 {
-        format!("${cost:.2}")
-    } else {
-        format!("${cost:.0}")
-    }
-}
-
 /// Extension text without terminal escapes or control characters; Demi
 /// draws with its own styles.
 pub(super) fn plain_text(text: &str) -> String {

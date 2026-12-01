@@ -39,12 +39,13 @@ impl App {
         if self.panel_key(key) {
             return None;
         }
-        self.finish_sidebar_click();
         self.transcript_drag = None;
         self.sync_editor_agent();
-        self.tree_free_scroll = false;
         if self.director_create.is_some() {
             self.director_create_key(key);
+            return None;
+        }
+        if self.route_chat_picker_key(key) {
             return None;
         }
         if self.focus == Focus::Board {
@@ -110,8 +111,8 @@ impl App {
             Focus::Input => self.input_key(key, worker),
             Focus::Board => self.board_key(key),
             _ if self.shared_key(key) => {}
-            Focus::Tree => self.tree_key(key),
             Focus::Transcript => self.transcript_key(key),
+            Focus::Directors | Focus::Projects => self.chat_header_key(key),
         }
         None
     }
@@ -323,7 +324,7 @@ impl App {
             }
             CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus_input(),
-            CrosstermKeyCode::Char('q') if self.focus == Focus::Tree => self.quit = true,
+            CrosstermKeyCode::Char('q') if self.focus == Focus::Transcript => self.quit = true,
             _ => return false,
         }
         true
@@ -536,7 +537,7 @@ impl App {
             CrosstermKeyCode::Esc => {
                 if self.board.back() {
                     if !self.board.is_open() {
-                        self.focus = Focus::Tree;
+                        self.focus = Focus::Transcript;
                     }
                     self.dirty = true;
                 }
@@ -619,27 +620,6 @@ impl App {
         self.queue_lifecycle(Work::Resume { ids, repair: false }, status);
     }
 
-    fn tree_key(&mut self, key: KeyEvent) {
-        match key.code {
-            CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => self.move_tree(1),
-            CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.move_tree(-1),
-            CrosstermKeyCode::Enter => {
-                // Narrow terminals show one pane at a time: Enter opens the
-                // selected agent's transcript; h/l fold there.
-                if self.hit_rects.narrow {
-                    if self.selected.is_some() {
-                        self.focus = Focus::Transcript;
-                    }
-                } else {
-                    self.toggle_tree_row();
-                }
-            }
-            CrosstermKeyCode::Char('h') | CrosstermKeyCode::Left => self.fold_tree_row(true),
-            CrosstermKeyCode::Char('l') | CrosstermKeyCode::Right => self.fold_tree_row(false),
-            _ => {}
-        }
-    }
-
     fn transcript_key(&mut self, key: KeyEvent) {
         match key.code {
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
@@ -657,8 +637,6 @@ impl App {
             }
             CrosstermKeyCode::Enter => self.transcript.view.toggle_focused(),
             CrosstermKeyCode::Char('i') => self.focus_input(),
-            // Narrow terminals hide the tree behind the transcript.
-            CrosstermKeyCode::Esc if self.hit_rects.narrow => self.focus = Focus::Tree,
             _ => {}
         }
     }
@@ -896,7 +874,7 @@ impl App {
                     self.submit_input(submission);
                 }
             }
-            Outcome::Escape => self.focus = Focus::Tree,
+            Outcome::Escape => self.focus = Focus::Transcript,
             Outcome::ExternalEditor => {
                 self.edit_externally(ExternalEditorTarget::Input, worker);
             }
@@ -1100,18 +1078,19 @@ impl App {
         }
     }
 
-    /// Tab: tree → transcript → inbox → input. The inbox is skipped while it
-    /// has no requests; entering it remembers the pane Esc returns to.
+    /// Tab visits each visible header control independently, then Inbox and Input.
     fn cycle_focus(&mut self) {
         self.focus = match self.focus {
-            Focus::Tree => Focus::Transcript,
-            Focus::Transcript if self.inbox.requests.is_empty() => Focus::Input,
-            Focus::Transcript => {
+            Focus::Transcript if self.has_directors_control() => Focus::Directors,
+            Focus::Transcript | Focus::Directors if self.has_projects_control() => Focus::Projects,
+            Focus::Transcript | Focus::Directors | Focus::Projects
+                if !self.inbox.requests.is_empty() =>
+            {
                 self.open_inbox();
                 return;
             }
-            Focus::Inbox => Focus::Input,
-            Focus::Input | Focus::Board => Focus::Tree,
+            Focus::Transcript | Focus::Directors | Focus::Projects | Focus::Inbox => Focus::Input,
+            Focus::Input | Focus::Board => Focus::Transcript,
         };
     }
 

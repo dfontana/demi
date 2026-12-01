@@ -34,11 +34,9 @@ impl App {
         self.focus = Focus::Inbox;
         // The next draw gives Inbox the main view and redraws the separate
         // composer. Until then, none of the old chat hit targets apply.
-        self.hit_rects.tree_rect = Rect::default();
         self.hit_rects.input_rect = Rect::default();
         self.hit_rects.transcript_inner = Rect::default();
         self.hit_rects.slash_popup = None;
-        self.tree_resizing = false;
         self.inbox.detail_open = false;
         self.inbox.awaiting_custom_step = None;
         self.clamp_inbox();

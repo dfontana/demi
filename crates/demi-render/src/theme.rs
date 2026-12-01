@@ -42,11 +42,11 @@ pub const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
 pub(crate) const STRONG: Style = Style::new().add_modifier(Modifier::BOLD);
 /// Tool names.
 pub const TOOL_NAME: Style = Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD);
-/// The inbox indicator's bright phase: accent-color background with a legible foreground.
-pub const MAIL_FLASH: Style = Style::new()
-    .fg(Color::Black)
-    .bg(ACCENT_COLOR)
-    .add_modifier(Modifier::BOLD);
+// Rosé Pine Dawn overlay and text. The Inbox badge swaps them to flash.
+const DAWN_OVERLAY: Color = Color::Rgb(242, 233, 225);
+const DAWN_TEXT: Color = Color::Rgb(87, 82, 121);
+pub const FOOTER_BADGE: Style = Style::new().fg(DAWN_TEXT).bg(DAWN_OVERLAY);
+pub const MAIL_FLASH: Style = Style::new().fg(DAWN_OVERLAY).bg(DAWN_TEXT);
 pub const CODE: Style = ACCENT;
 /// The owner's turns and agent names; also the editor's normal-mode label.
 pub const OWNER: Style = ACCENT.add_modifier(Modifier::BOLD);

@@ -194,7 +194,7 @@ fn owner_journey(narrow: bool, toggle: bool) {
     );
     let (rows, columns) = if narrow { (14, 58) } else { (28, 100) };
     let mut tui = TuiPty::spawn(&world, rows, columns, &[("TERM", "xterm-256color")]);
-    shown(&mut tui, "D director");
+    shown(&mut tui, "to director ·");
     tui.send(b"i");
     shown(&mut tui, "visible history row 32");
     let before = tui.screen_rows();
@@ -222,9 +222,8 @@ fn owner_journey(narrow: bool, toggle: bool) {
         "{}",
         tui.screen()
     );
-    assert_eq!(
-        lines[top].find("Synthetic inventory").unwrap() > 10,
-        !narrow,
+    assert!(
+        lines[top].starts_with("┌ Synthetic inventory"),
         "{}",
         tui.screen()
     );
@@ -244,6 +243,12 @@ fn owner_journey(narrow: bool, toggle: bool) {
     );
     assert!(lines[picker_border].contains("┘"));
     assert!(lines[top].contains("↓/Enter browse"));
+    assert!(
+        lines[..top]
+            .iter()
+            .any(|line| line.contains("to director ·"))
+    );
+    assert!(!tui.shown("Agents ·") && !tui.shown("Threads"));
     assert!(tui.cursor_cell().is_some(), "filter is immediately active");
     if toggle {
         tui.key(b"RA ");
@@ -422,7 +427,7 @@ fn a_panel_action_finishes_during_an_active_turn_without_disturbing_its_queued_f
     let observed = Arc::new(Mutex::new(Vec::new()));
     let peer = start_bridge(bridge, observed.clone());
     let mut tui = TuiPty::spawn(&world, 28, 100, &[("TERM", "xterm-256color")]);
-    shown(&mut tui, "D director");
+    shown(&mut tui, "to director ·");
     tui.send(b"i/inventory\r");
     shown(&mut tui, "Synthetic inventory");
     tui.send(b"beta\x1b[B");
@@ -459,7 +464,7 @@ fn never_offered_extension_keeps_stock_pi_route_on_an_old_bridge() {
     // the matching extension. The slash route cannot be promoted by name.
     let _legacy = world.agent_client(&director);
     let mut tui = TuiPty::spawn(&world, 28, 100, &[("TERM", "xterm-256color")]);
-    shown(&mut tui, "D director");
+    shown(&mut tui, "to director ·");
     tui.send(b"i/inventory\r");
     shown(&mut tui, "Stock command was sent");
     assert_eq!(cli.idle(&director)["lifecycle"]["state"], "running");
@@ -475,7 +480,7 @@ fn discovered_native_selection_after_bridge_loss_is_not_sent_as_a_prompt() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let peer = start_bridge(bridge, observed.clone());
     let mut tui = TuiPty::spawn(&world, 28, 100, &[("TERM", "xterm-256color")]);
-    shown(&mut tui, "D director");
+    shown(&mut tui, "to director ·");
     tui.send(b"i/invent");
     shown(&mut tui, "Open native panel");
     let _replacement = world.agent_client(&director);
@@ -502,7 +507,7 @@ fn unmatched_bridge_claim_does_not_reserve_an_ordinary_prompt_template() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let peer = start_bridge(bridge, observed.clone());
     let mut tui = TuiPty::spawn(&world, 28, 100, &[("TERM", "xterm-256color")]);
-    shown(&mut tui, "D director");
+    shown(&mut tui, "to director ·");
     tui.send(b"i/inventory\r");
     shown(&mut tui, "Stock command was sent");
     tui.expect_signal_exit(nix::sys::signal::Signal::SIGTERM);

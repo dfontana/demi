@@ -333,7 +333,7 @@ def until(predicate, timeout=5):
         read_for(.03)
 try:
     until(lambda: b'wrapword' in data)
-    os.write(fd, b'\x1b[<0;2;3M\x1b[<32;60;16M')
+    os.write(fd, b'\x1b[<0;2;4M\x1b[<32;60;16M')
     read_for(.15)
     assert not pathlib.Path(path).exists(), 'copied before release'
     os.write(fd, b'\x1b[<0;60;16m')

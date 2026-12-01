@@ -128,10 +128,9 @@ impl App {
                 .is_some_and(|parent| !self.agents.iter().any(|agent| &agent.id == parent))
         {
             self.board.close();
-            self.focus = Focus::Tree;
+            self.focus = Focus::Transcript;
             self.set_status("Board parent is no longer registered".into());
         }
-        self.clamp_tree_scroll();
     }
 
     /// Rings for open questions not seen before. The first list only marks
@@ -220,6 +219,7 @@ impl App {
                     // Not a lost daemon: resubscribe at once.
                     self.link.feed = None;
                     self.link.state = Link::Down(Instant::now());
+                    self.dirty = true; // clear stale footer activity before resubscribing
                     break;
                 }
                 self.notify(n);
@@ -273,17 +273,12 @@ impl App {
                 self.dirty = true;
             }
             Notification::RowRemoved(p) => {
-                // Keep the place in the tree: the next row, else the one
-                // above, so removing worker after worker needs no navigation.
                 if self.selected.as_ref() == Some(&p.id) {
-                    let visible = self.visible_agents();
-                    let at = visible.iter().position(|t| t.row.id == p.id);
-                    self.selected = at.and_then(|i| {
-                        visible
-                            .get(i + 1)
-                            .or_else(|| i.checked_sub(1).and_then(|i| visible.get(i)))
-                            .map(|t| t.row.id.clone())
-                    });
+                    self.selected = self.director_root_for(&p.id).filter(|root| root != &p.id);
+                    // Don't leave typing active if a live update changes the recipient.
+                    if self.focus == Focus::Input {
+                        self.focus = Focus::Transcript;
+                    }
                 }
                 self.agents.retain(|r| r.id != p.id);
                 self.inbox.requests.retain(|r| r.agent_id != p.id);

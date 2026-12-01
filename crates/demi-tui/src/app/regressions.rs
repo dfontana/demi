@@ -1,4 +1,3 @@
-use super::tree::lifecycle_name;
 use super::*;
 use crate::editor::{self, Mode, Outcome};
 use crate::worker::Completion;
@@ -132,9 +131,9 @@ fn scroll_into_view_handles_rows_above_in_and_below_the_view() {
     assert_eq!(scroll, 3, "selection below the view becomes its last row");
 }
 
-fn header_lines(agent: &AgentRow, width: u16) -> [String; 2] {
-    let app = App::default();
-    let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+fn header_lines(agent: &AgentRow, width: u16) -> [String; 3] {
+    let mut app = App::default();
+    let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
     terminal
         .draw(|frame| app.draw_agent_header(frame, frame.area(), agent))
         .unwrap();
@@ -270,10 +269,6 @@ fn director_create_receipt_keeps_focus_across_unrelated_row_before_created_row()
         }),
     });
     assert_eq!(app.selected, Some("created-root".into()));
-    assert_eq!(
-        app.root_selection.get(&AgentId::from("primary")),
-        Some(&child.id)
-    );
 
     app.notify(Notification::Row(row("unrelated")));
     assert_eq!(app.selected, Some("created-root".into()));
@@ -284,10 +279,6 @@ fn director_create_receipt_keeps_focus_across_unrelated_row_before_created_row()
     app.notify(Notification::Row(created));
     assert_eq!(app.selected, Some("created-root".into()));
     assert_eq!(app.pending_root_focus, None);
-    assert_eq!(
-        app.root_selection.get(&AgentId::from("primary")),
-        Some(&child.id)
-    );
 }
 
 #[test]
@@ -561,78 +552,94 @@ fn release_events_do_not_reach_shortcuts_or_change_focus() {
             ..event
         });
         assert!(!app.quit);
-        assert!(app.focus == Focus::Tree);
+        assert_eq!(app.focus, Focus::Transcript);
         assert!(app.pending.is_none());
     }
 }
 
 #[test]
-fn queued_agents_are_visible_as_queued_in_the_tree() {
-    let mut app = app();
-    app.agents[0].lifecycle = Lifecycle::Queued;
-    app.agents[0].status = RunStatus::Starting;
-    let rendered = screen(&mut app, 160, 35);
-    let tree = rendered
-        .lines()
-        .find(|line| line.contains("agent-a") && line.contains("queued"));
-    assert!(tree.is_some(), "{rendered}");
-}
+fn footer_counts_confirmed_work_only_in_the_selected_directors_tree() {
+    let mut app = nested_app();
+    app.link.state = Link::Up;
+    let mut peer = row("peer");
+    peer.role = Role::Director;
+    peer.status = RunStatus::Thinking;
+    let mut peer_child = tree_agent("peer-child", "peer-child", Some("peer"));
+    peer_child.status = RunStatus::Tool;
+    app.agents.extend([peer, peer_child]);
+    app.agents[3].status = RunStatus::Compacting; // unrooted
+    assert_eq!(app.footer_activity(), None);
 
-#[test]
-fn spinner_tracks_selected_or_director_work_and_excludes_queued_or_settled_rows() {
-    let mut app = app();
-    let mut active = row("agent-a");
-    active.status = RunStatus::Thinking;
-    app.notify(Notification::Row(active));
-    assert!(app.spinner_active(), "active status should spin");
-
-    let mut queued = row("agent-a");
-    queued.lifecycle = Lifecycle::Queued;
-    queued.status = RunStatus::Starting;
-    app.notify(Notification::Row(queued));
-    assert!(!app.spinner_active(), "capacity-queued rows must not spin");
-
-    let mut terminal = row("agent-a");
-    terminal.lifecycle = Lifecycle::Exited;
-    terminal.status = RunStatus::Thinking;
-    app.notify(Notification::Row(terminal));
-    assert!(!app.spinner_active(), "non-running lifecycle must not spin");
-
-    let mut busy_other = row("agent-b");
-    busy_other.status = RunStatus::Thinking;
-    app.notify(Notification::Row(busy_other));
-    assert!(!app.spinner_active(), "unfocused busy rows must not spin");
-    app.selected = Some("agent-b".into());
-    assert!(
-        app.spinner_active(),
-        "switching focus follows the active row"
+    app.agents[0].status = RunStatus::Thinking;
+    assert_eq!(
+        app.footer_activity(),
+        Some(0),
+        "the root animates but is not counted"
+    );
+    app.agents[1].lifecycle = Lifecycle::Queued;
+    app.agents[1].status = RunStatus::Starting;
+    app.agents[2].lifecycle = Lifecycle::Stopped(demi_protocol::agent::StopReason::User);
+    app.agents[2].status = RunStatus::Thinking;
+    assert_eq!(
+        app.footer_activity(),
+        Some(0),
+        "queued and stopped descendants do not count"
     );
 
-    // The director's work shows whichever agent is focused.
-    let mut director = row("agent-a");
-    director.role = Role::Director;
-    director.status = RunStatus::Tool;
-    app.notify(Notification::Row(director));
-    app.notify(Notification::Row(row("agent-b")));
-    assert!(
-        app.spinner_active(),
-        "a working director spins while unfocused"
+    app.agents[0].status = RunStatus::Idle;
+    app.agents[2].lifecycle = Lifecycle::Running;
+    assert_eq!(
+        app.footer_activity(),
+        Some(1),
+        "working grandchild counts through a non-working parent"
+    );
+    app.agents[1].lifecycle = Lifecycle::Starting;
+    app.selected = Some("sub-1".into());
+    assert_eq!(
+        app.footer_activity(),
+        Some(2),
+        "focus on a deep worker still counts its whole tree"
+    );
+    app.selected = Some("peer-child".into());
+    assert_eq!(
+        app.footer_activity(),
+        Some(1),
+        "switching trees excludes prior activity"
+    );
+    app.selected = Some("solo".into());
+    assert_eq!(
+        app.footer_activity(),
+        None,
+        "no director is selected in an unrooted chat"
     );
 }
 
 #[test]
 fn spinner_throbber_and_mail_lead_the_footer_at_every_width() {
-    let mut app = app();
+    let mut app = nested_app();
+    app.link.state = Link::Up;
     app.agents[0].status = RunStatus::Thinking;
-    app.set_status("Review the agent's draft".into());
-    let rendered = screen(&mut app, 40, 12);
-    let header = rendered.lines().next().expect("header");
-    let footer = rendered.lines().last().expect("footer");
-    assert!(!header.contains('⠋') && !header.contains('✉'), "{header}");
-    assert!(
-        footer.starts_with("⠋ ✉ Review the agent's draft"),
-        "{footer}"
-    );
+    app.set_status("Error: draft retained".into());
+    for width in [2, 4, 7, 8, 40, 120] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let footer = row_text(buffer, 11);
+        let expected = match width {
+            2 => "◰◆",
+            4 | 7 => "◰0 ◆",
+            8 => " ◰0   ◆ ",
+            _ => " ◰0   ◆  Error: draft retained",
+        };
+        assert!(footer.starts_with(expected), "{width}: {footer}");
+        let activity = if width >= 8 { 0..4 } else { 0..1 };
+        for x in activity {
+            let cell = &buffer[(x, 11)];
+            assert_eq!(cell.fg, Color::Rgb(144, 122, 169));
+            assert_eq!(cell.bg, Color::Black);
+            assert!(cell.modifier.contains(Modifier::REVERSED));
+        }
+    }
 }
 
 #[test]
@@ -846,6 +853,8 @@ fn accepted_inbox_answer_clears_its_form_without_undoing_an_earlier_esc() {
 #[test]
 fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_errors() {
     let mut app = app();
+    app.link.state = Link::Up;
+    app.agents[0].role = Role::Director;
     app.editor.set_text("keep this draft");
     app.submit_input(Submission::new(
         "agent-a".into(),
@@ -853,13 +862,17 @@ fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_erro
         SendMode::Auto,
         0,
     ));
-    assert!(app.spinner_active());
+    assert_eq!(
+        app.footer_activity(),
+        None,
+        "an optimistic send is not confirmed work"
+    );
     app.complete(Completion::Sent {
         id: "agent-a".into(),
         revision: 0,
         result: Err("send failed".into()),
     });
-    assert!(!app.spinner_active());
+    assert_eq!(app.footer_activity(), None);
     assert!(
         app.status.starts_with("Error: send failed"),
         "{}",
@@ -868,12 +881,14 @@ fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_erro
     assert!(app.editor.text().contains("keep this draft"));
 
     let mut busy = row("agent-a");
+    busy.role = Role::Director;
     busy.status = RunStatus::Thinking;
     app.notify(Notification::Row(busy));
-    assert!(app.spinner_active());
+    assert_eq!(app.footer_activity(), Some(0));
     app.lost("Disconnected: test; reconnecting…".into());
-    assert!(
-        !app.spinner_active(),
+    assert_eq!(
+        app.footer_activity(),
+        None,
         "stale busy rows stop on connection loss"
     );
 }
@@ -881,26 +896,59 @@ fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_erro
 #[test]
 fn spinner_ticks_at_fixed_intervals_and_is_inert_when_idle_or_snapshot_stale() {
     let start = Instant::now();
-    let mut app = app();
+    let mut app = nested_app();
+    app.link.state = Link::Up;
     app.dirty = false;
     assert!(!app.tick_spinner(start));
     assert!(!app.dirty, "an idle tick must not request redraw");
 
-    app.agents[0].status = RunStatus::Thinking;
-    assert!(app.spinner_active());
-    assert!(!app.tick_spinner(start));
-    assert_eq!(app.spinner_glyph(), Some("⠋"));
-    assert!(!app.tick_spinner(start + Duration::from_millis(99)));
-    assert!(app.tick_spinner(start + Duration::from_millis(100)));
-    assert_eq!(app.spinner_glyph(), Some("⠙"));
+    app.agents[1].status = RunStatus::Thinking;
+    for (step, glyph) in ["◰", "◳", "◲", "◱", "◰"].into_iter().enumerate() {
+        let now = start + step as u32 * SPINNER_INTERVAL;
+        assert_eq!(app.tick_spinner(now), step != 0);
+        assert!(!app.tick_spinner(now + SPINNER_INTERVAL - Duration::from_millis(1)));
+        let view = screen(&mut app, 40, 12);
+        assert!(
+            view.lines()
+                .last()
+                .unwrap()
+                .starts_with(&format!(" {glyph}1   ◆ ")),
+            "{view}"
+        );
+    }
 
     app.link.lists_due = true;
-    assert!(!app.spinner_active(), "a reconnect waits for its new list");
+    assert_eq!(
+        app.footer_activity(),
+        None,
+        "a reconnect waits for its new list"
+    );
     app.link.lists_due = false;
     app.link.snapshot_inflight = true;
-    assert!(!app.spinner_active(), "old active rows are stale in flight");
+    assert_eq!(
+        app.footer_activity(),
+        None,
+        "old active rows are stale in flight"
+    );
+    assert!(!app.tick_spinner(start + 5 * SPINNER_INTERVAL));
+    assert_eq!(app.spinner_next_tick, None);
+    assert_eq!(app.spinner_frame, 0);
     app.link.snapshot_inflight = false;
-    assert!(app.spinner_active());
+    assert_eq!(app.footer_activity(), Some(1));
+
+    // A lagged subscription is stale even if the daemon connection itself
+    // remains live and a pending RPC delays the replacement snapshot.
+    let (tx, rx) = mpsc::channel();
+    app.link.feed = Some(rx);
+    app.mutation_pending = true;
+    app.dirty = false;
+    tx.send(Feed::Note(Notification::Lagged)).unwrap();
+    app.drain_feed();
+    assert!(app.link.connected);
+    assert!(app.dirty);
+    assert_eq!(app.footer_activity(), None);
+    let view = screen(&mut app, 40, 12);
+    assert!(view.lines().last().unwrap().starts_with(" □   ◆"), "{view}");
 }
 
 #[test]
@@ -1016,7 +1064,6 @@ fn inbox_list_rows_render_request_messages() {
         "agent-a",
         json!({"type":"string","default":"unused form"}),
     )];
-    app.hit_rects.narrow = true;
     let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
     terminal
         .draw(|frame| {
@@ -1258,39 +1305,36 @@ fn snapshot_request_accounting_replays_buffered_events_against_the_saved_baselin
 
 #[test]
 fn inbox_interrupt_targets_request_agent_and_cancel_is_unambiguous() {
-    for narrow in [false, true] {
-        let mut app = app();
-        app.inbox.requests = vec![text_request("B", "agent-b")];
-        app.open_inbox();
-        app.hit_rects.narrow = narrow;
-        app.key(code(CrosstermKeyCode::Enter));
-        app.key(ctrl('c'));
-        assert!(
-            matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b"))
-        );
-        app.mutation_pending = false;
-        let revision = app.inbox.revision;
-        type_text(&mut app, "[]x");
-        assert_eq!(app.inbox.editor.text(), "default-B[]x");
-        assert_eq!(app.inbox.revision, revision + 3);
-        assert_eq!(app.inbox.request, Some("B".into()));
-        assert!(app.pending.is_none());
-        app.key(ctrl('x'));
-        let Some(Work::Respond {
-            id,
-            response,
-            revision: sent_revision,
-        }) = app.pending
-        else {
-            panic!("no cancel")
-        };
-        assert_eq!(id, RequestId::from("B"));
-        assert_eq!(sent_revision, revision + 3);
-        assert_eq!(
-            serde_json::to_value(response).unwrap()["response"]["action"],
-            "cancel"
-        );
-    }
+    let mut app = app();
+    app.inbox.requests = vec![text_request("B", "agent-b")];
+    app.open_inbox();
+    app.key(code(CrosstermKeyCode::Enter));
+    app.key(ctrl('c'));
+    assert!(
+        matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b"))
+    );
+    app.mutation_pending = false;
+    let revision = app.inbox.revision;
+    type_text(&mut app, "[]x");
+    assert_eq!(app.inbox.editor.text(), "default-B[]x");
+    assert_eq!(app.inbox.revision, revision + 3);
+    assert_eq!(app.inbox.request, Some("B".into()));
+    assert!(app.pending.is_none());
+    app.key(ctrl('x'));
+    let Some(Work::Respond {
+        id,
+        response,
+        revision: sent_revision,
+    }) = app.pending
+    else {
+        panic!("no cancel")
+    };
+    assert_eq!(id, RequestId::from("B"));
+    assert_eq!(sent_revision, revision + 3);
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["response"]["action"],
+        "cancel"
+    );
 }
 
 #[test]
@@ -1384,9 +1428,10 @@ fn switching_agents_drops_pending_editor_commands_before_refocus() {
     app.key(code(CrosstermKeyCode::Esc));
     type_text(&mut app, "ggr");
 
-    app.focus = Focus::Tree;
-    app.key(key('j'));
-    app.key(key('k'));
+    app.selected = Some("agent-b".into());
+    app.sync_editor_agent();
+    app.selected = Some("agent-a".into());
+    app.sync_editor_agent();
     app.key(key('i'));
     assert_eq!(app.selected, Some("agent-a".into()));
     assert_eq!(
@@ -1407,7 +1452,7 @@ fn prompt_stash_does_not_act_in_other_panes_overlays_or_on_key_repeat() {
     assert_eq!(app.inbox.editor.text(), "default-A");
     assert!(app.prompt_stashes.is_empty());
 
-    app.focus = Focus::Tree;
+    app.focus = Focus::Directors;
     app.key(key(' '));
     app.key(stash_key());
     assert!(app.pending.is_none(), "must not route to leader park");
@@ -1453,9 +1498,8 @@ fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
     app.key(ctrl('c'));
     assert!(matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("w1")));
 
-    app.focus = Focus::Tree;
-    app.key(key('j'));
-    assert_eq!(app.selected, Some("w2".into()));
+    app.selected = Some("w2".into());
+    app.sync_editor_agent();
     app.focus = Focus::Input;
     app.paste("draft for w2");
 
@@ -1477,8 +1521,7 @@ fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
     assert_eq!(id, AgentId::from("w2"));
     assert_eq!(text, "draft for w2");
 
-    app.focus = Focus::Tree;
-    app.key(key('k'));
+    app.selected = Some("w1".into());
     app.sync_editor_agent();
     assert_eq!(app.selected, Some("w1".into()));
     assert_eq!(app.editor.text(), "queued for w1\n\ndraft for w1");
@@ -1564,32 +1607,29 @@ fn inbox_choice_shortcuts_still_work_without_hints() {
 
 #[test]
 fn inbox_editor_pending_replace_consumes_question_mark_before_global_help() {
-    for narrow in [false, true] {
-        let mut app = app();
-        app.inbox.requests = vec![text_request("A", "agent-a")];
-        app.open_inbox();
-        app.hit_rects.narrow = narrow;
-        app.key(code(CrosstermKeyCode::Enter));
-        let revision = app.inbox.revision;
+    let mut app = app();
+    app.inbox.requests = vec![text_request("A", "agent-a")];
+    app.open_inbox();
+    app.key(code(CrosstermKeyCode::Enter));
+    let revision = app.inbox.revision;
 
-        for key_event in [
-            code(CrosstermKeyCode::Esc),
-            key('g'),
-            key('h'),
-            key('r'),
-            key('?'),
-            key('Z'),
-        ] {
-            app.key(key_event);
-        }
-
-        assert!(!app.help);
-        assert_eq!(app.focus, Focus::Inbox);
-        assert!(app.inbox.detail_open);
-        assert_eq!(app.inbox.editor.text(), "?efault-A");
-        assert_eq!(app.inbox.revision, revision + 1);
-        assert!(app.pending.is_none());
+    for key_event in [
+        code(CrosstermKeyCode::Esc),
+        key('g'),
+        key('h'),
+        key('r'),
+        key('?'),
+        key('Z'),
+    ] {
+        app.key(key_event);
     }
+
+    assert!(!app.help);
+    assert_eq!(app.focus, Focus::Inbox);
+    assert!(app.inbox.detail_open);
+    assert_eq!(app.inbox.editor.text(), "?efault-A");
+    assert_eq!(app.inbox.revision, revision + 1);
+    assert!(app.pending.is_none());
 }
 
 #[test]
@@ -1704,10 +1744,10 @@ fn ignored_input_keys_fall_through_shared_host_routing() {
 #[test]
 fn leader_press_repeat_release_and_selection_route_in_every_pane() {
     for (kind, focus, ch) in [
-        (KeyEventKind::Press, Focus::Tree, 'a'),
-        (KeyEventKind::Repeat, Focus::Tree, 'a'),
-        (KeyEventKind::Press, Focus::Tree, 'k'),
-        (KeyEventKind::Repeat, Focus::Tree, 'k'),
+        (KeyEventKind::Press, Focus::Directors, 'a'),
+        (KeyEventKind::Repeat, Focus::Directors, 'a'),
+        (KeyEventKind::Press, Focus::Directors, 'k'),
+        (KeyEventKind::Repeat, Focus::Directors, 'k'),
         (KeyEventKind::Press, Focus::Inbox, 'k'),
     ] {
         {
@@ -1903,7 +1943,7 @@ fn leader_remaps_do_not_leave_old_aliases() {
         assert!(!app.help && !app.kill_armed() && app.pending.is_none());
     }
     app.key(key('r'));
-    assert_eq!(app.focus, Focus::Tree, "bare r no longer opens Inbox");
+    assert_eq!(app.focus, Focus::Transcript, "bare r no longer opens Inbox");
     app.key(key('?'));
     assert!(app.help, "bare ? still opens help");
 }
@@ -1998,7 +2038,6 @@ fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
     let mut app = app();
     let status = app.status.clone();
     app.focus = Focus::Transcript;
-    app.hit_rects.narrow = true;
     app.key(key(' '));
     assert!(app.leader_deadline.is_some());
 
@@ -2011,11 +2050,7 @@ fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
         app.status, status,
         "cancellation preserves unrelated status"
     );
-    assert_eq!(
-        app.focus,
-        Focus::Tree,
-        "Escape still reaches transcript handler"
-    );
+    assert_eq!(app.focus, Focus::Transcript, "Escape stays in transcript");
 }
 
 #[test]
@@ -2080,160 +2115,6 @@ fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scrol
 }
 
 #[test]
-fn visible_tree_rows_keep_natural_order_levels_and_orphans() {
-    let mut app = App {
-        agents: vec![
-            tree_agent("root", "director", None),
-            tree_agent("ten", "worker-10", Some("root")),
-            tree_agent("two", "worker-2", Some("root")),
-            tree_agent("two-later", "worker-2", Some("root")),
-            tree_agent("nested", "nested", Some("two")),
-            tree_agent("stray-child", "stray-child", Some("orphan")),
-            tree_agent("orphan", "orphan", Some("missing")),
-            tree_agent("cycle-a", "cycle-a", Some("cycle-b")),
-            tree_agent("cycle-b", "cycle-b", Some("cycle-a")),
-            tree_agent("cycle-child", "cycle-child", Some("cycle-a")),
-        ],
-        ..App::default()
-    };
-
-    let rows: Vec<_> = app
-        .visible_agents()
-        .iter()
-        .map(|tree| {
-            (
-                tree.row.id.0.as_str(),
-                tree.row.name.as_str(),
-                tree.level,
-                tree.has_children,
-            )
-        })
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            ("root", "director", 0, true),
-            ("two", "worker-2", 1, true),
-            ("nested", "nested", 2, false),
-            ("two-later", "worker-2", 1, false),
-            ("ten", "worker-10", 1, false),
-            ("stray-child", "stray-child", 1, false),
-            ("orphan", "orphan", 0, true),
-            ("cycle-a", "cycle-a", 10, true),
-            ("cycle-b", "cycle-b", 10, true),
-            ("cycle-child", "cycle-child", 10, false),
-        ]
-    );
-
-    app.collapsed.insert("root".into());
-    let names: Vec<_> = app
-        .visible_agents()
-        .iter()
-        .map(|tree| tree.row.id.0.as_str())
-        .collect();
-    assert_eq!(
-        names,
-        [
-            "root",
-            "stray-child",
-            "orphan",
-            "cycle-a",
-            "cycle-b",
-            "cycle-child"
-        ]
-    );
-
-    app.collapsed.clear();
-    app.collapsed.insert("orphan".into());
-    let names: Vec<_> = app
-        .visible_agents()
-        .iter()
-        .map(|tree| tree.row.id.0.as_str())
-        .collect();
-    assert!(!names.contains(&"stray-child"));
-    assert!(names.contains(&"orphan"));
-
-    app.collapsed.clear();
-    app.collapsed.insert("cycle-a".into());
-    let names: Vec<_> = app
-        .visible_agents()
-        .iter()
-        .map(|tree| tree.row.id.0.as_str())
-        .collect();
-    assert!(!names.contains(&"cycle-a"));
-    assert!(!names.contains(&"cycle-b"));
-    assert!(!names.contains(&"cycle-child"));
-}
-
-#[test]
-fn tree_click_selects_the_row_at_its_rendered_fallback_position() {
-    let mut app = App {
-        agents: vec![
-            tree_agent("child", "child", Some("orphan")),
-            tree_agent("root", "root", None),
-            tree_agent("orphan", "orphan", Some("missing")),
-        ],
-        selected: Some("root".into()),
-        focus: Focus::Tree,
-        ..App::default()
-    };
-    let rendered = screen(&mut app, 120, 14);
-    let (y, x) = tree_column(&rendered, "child");
-    app.mouse(
-        MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        x as u16,
-        y as u16,
-    );
-    app.mouse(
-        MouseEventKind::Up(crossterm::event::MouseButton::Left),
-        x as u16,
-        y as u16,
-    );
-    app.finish_sidebar_click();
-    assert_eq!(app.selected, Some("child".into()));
-
-    let rendered = screen(&mut app, 120, 14);
-    let (y, x) = tree_column(&rendered, "child");
-    let mut terminal = Terminal::new(TestBackend::new(120, 14)).unwrap();
-    terminal.draw(|frame| app.draw(frame)).unwrap();
-    assert!(
-        terminal.backend().buffer()[(x as u16, y as u16)]
-            .modifier
-            .contains(Modifier::REVERSED)
-    );
-}
-
-#[test]
-fn tree_ignores_removed_keys_and_retains_row_navigation() {
-    for width in [60, 120] {
-        let mut app = nested_app();
-        // Two rows need input, so the old J/K would change selection.
-        app.agents[2].open_requests = 1;
-        app.selected = Some("worker-1".into());
-        let initial = screen(&mut app, width, 16);
-        for event in [
-            key('g'),
-            key('J'),
-            key('K'),
-            code(CrosstermKeyCode::PageDown),
-            code(CrosstermKeyCode::PageUp),
-        ] {
-            app.key(event);
-            assert_eq!(app.selected, Some("worker-1".into()), "{event:?}");
-            assert_eq!(screen(&mut app, width, 16), initial, "{event:?}");
-        }
-        app.key(key('j'));
-        assert_eq!(app.selected, Some("sub-1".into()));
-        app.key(code(CrosstermKeyCode::Up));
-        assert_eq!(app.selected, Some("worker-1".into()));
-        app.key(key('k'));
-        assert_eq!(app.selected, Some("director".into()));
-        app.key(code(CrosstermKeyCode::Down));
-        assert_eq!(app.selected, Some("worker-1".into()));
-    }
-}
-
-#[test]
 fn transcript_ignores_page_keys_and_retains_row_scrolling() {
     let mut app = app();
     app.focus = Focus::Transcript;
@@ -2275,37 +2156,488 @@ fn nested_app() -> App {
     }
 }
 
-/// The column where `name` starts on the first tree row (a `│` row) naming it.
-fn tree_column(rendered: &str, name: &str) -> (usize, usize) {
-    rendered
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| l.starts_with('│'))
-        .find_map(|(y, l)| l.find(name).map(|byte| (y, l[..byte].chars().count())))
-        .unwrap_or_else(|| panic!("{name}: {rendered}"))
+#[test]
+fn tab_visits_directors_projects_inbox_input_and_transcript_in_order() {
+    let mut tui = nested_app();
+    tui.inbox.requests = vec![text_request("request-1", "worker-1")];
+    assert_eq!(tui.focus, Focus::Transcript, "chat is the initial focus");
+    for focus in [
+        Focus::Directors,
+        Focus::Projects,
+        Focus::Inbox,
+        Focus::Input,
+    ] {
+        tui.key(code(CrosstermKeyCode::Tab));
+        assert_eq!(tui.focus, focus);
+    }
+    tui.key(code(CrosstermKeyCode::Esc));
+    assert!(
+        !tui.editor.is_inserting(),
+        "leave Insert before cycling focus"
+    );
+    tui.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(tui.focus, Focus::Transcript);
+
+    let mut unrooted = app();
+    unrooted.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(unrooted.focus, Focus::Projects, "workers remain reachable");
+    unrooted.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(unrooted.focus, Focus::Input, "empty Inbox is skipped");
+
+    let mut empty = App::default();
+    empty.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(
+        empty.focus,
+        Focus::Input,
+        "no agents means no chooser panes"
+    );
 }
 
 #[test]
-fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layouts() {
+fn project_picker_orders_indented_deep_chats_and_can_open_the_exact_agent() {
+    let mut app = nested_app();
+    app.selected = Some("sub-1".into());
+    app.sync_editor_agent();
+    app.editor.set_text("deep draft");
+    app.inbox.requests = vec![text_request("request-1", "worker-1")];
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Directors);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Projects);
+    app.key(code(CrosstermKeyCode::Enter));
+
+    for width in [40, 120] {
+        let folded = screen(&mut app, width, 24);
+        assert!(folded.contains("› ▸ worker-1"), "{width}: {folded}");
+        assert!(!folded.contains("· sub-1"), "{width}: {folded}");
+        app.key(code(CrosstermKeyCode::Right));
+        let view = screen(&mut app, width, 24);
+        assert!(view.contains("to sub-1 ·"), "{width}: {view}");
+        assert!(view.contains("› ▾ worker-1"), "{width}: {view}");
+        let general = view.rfind("General").expect("General row");
+        let lead = view.rfind("worker-1").expect("project row");
+        let deep = view.rfind("sub-1").expect("deep row");
+        assert!(general < lead && lead < deep, "{width}: {view}");
+        app.key(code(CrosstermKeyCode::Left));
+        let collapsed = screen(&mut app, width, 24);
+        assert!(collapsed.contains("› ▸ worker-1"), "{width}: {collapsed}");
+        assert!(!collapsed.contains("· sub-1"), "{width}: {collapsed}");
+        assert_eq!(app.editor_agent, Some("sub-1".into()));
+    }
+
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(
+        app.focus,
+        Focus::Projects,
+        "Esc returns to the focused pill"
+    );
+    assert_eq!(app.editor.text(), "deep draft");
+    app.key(code(CrosstermKeyCode::Enter));
+    app.key(key('k'));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(
+        app.selected,
+        Some("director".into()),
+        "General is the director"
+    );
+    assert_eq!(app.focus, Focus::Transcript);
+
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Directors);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Projects);
+    app.key(code(CrosstermKeyCode::Enter));
+    app.key(key('j'));
+    app.key(code(CrosstermKeyCode::Right));
+    app.key(key('j'));
+    app.key(code(CrosstermKeyCode::Left));
+    app.key(code(CrosstermKeyCode::Right));
+    assert_eq!(
+        app.selected,
+        Some("director".into()),
+        "leaf arrows never pick a chat"
+    );
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.selected, Some("sub-1".into()));
+    assert_eq!(app.editor_agent, Some("sub-1".into()));
+    assert_eq!(app.focus, Focus::Transcript);
+    assert_eq!(
+        app.editor.text(),
+        "deep draft",
+        "deep draft follows its chat"
+    );
+    assert!(app.pending.is_none(), "chooser navigation never sends");
+}
+
+#[test]
+fn projects_mouse_expands_unrooted_branches_without_opening_the_parent_chat() {
+    let mut app = nested_app();
+    app.agents
+        .push(tree_agent("solo-child", "solo-child", Some("solo")));
+    app.key(code(CrosstermKeyCode::Tab));
+    app.key(code(CrosstermKeyCode::Tab));
+    app.key(code(CrosstermKeyCode::Enter));
+    let click = |app: &mut App, needle: &str| {
+        let view = screen(app, 40, 24);
+        let (y, line) = view
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains(needle))
+            .unwrap();
+        let x = line[..line.find(needle).unwrap()].chars().count();
+        assert!(app.chat_header_mouse(
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            ratatui::layout::Position::new(x as u16, y as u16)
+        ));
+    };
+    click(&mut app, "▸ solo");
+    assert!(app.chat_header.is_open());
+    assert_eq!(app.selected, Some("director".into()));
+    assert!(screen(&mut app, 40, 24).contains("    · solo-child"));
+    click(&mut app, "solo-child");
+    assert_eq!(app.editor_agent, Some("solo-child".into()));
+    assert!(!app.chat_header.is_open());
+}
+
+#[test]
+fn directors_picker_switches_to_a_real_peer_without_sending_the_composer() {
+    let mut app = nested_app();
+    let mut peer = row("peer");
+    peer.role = Role::Director;
+    app.agents.push(peer);
+    app.editor.set_text("director draft");
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Directors);
+    app.key(code(CrosstermKeyCode::Enter));
+    app.key(key('j'));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor_agent, Some("peer".into()));
+    assert_eq!(app.focus, Focus::Transcript);
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "", "the old recipient draft is not sent");
+}
+
+#[test]
+fn a_real_child_named_general_is_distinct_from_the_general_entry() {
+    let mut app = nested_app();
+    app.agents[1].name = "General".into();
+    app.key(code(CrosstermKeyCode::Tab));
+    app.key(code(CrosstermKeyCode::Tab));
+    app.key(code(CrosstermKeyCode::Enter));
+    let view = screen(&mut app, 40, 20);
+    assert!(view.rfind("General").is_some(), "{view}");
+    app.key(key('j'));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor_agent, Some("worker-1".into()));
+}
+
+#[test]
+fn projects_picker_preserves_old_tree_state_palette_and_selected_name() {
+    use demi_protocol::agent::StopReason;
+    let mut app = nested_app();
+    let cases = [
+        (
+            "busy-one",
+            Lifecycle::Running,
+            RunStatus::Thinking,
+            "thinking",
+            theme::RUNNING,
+            false,
+        ),
+        (
+            "busy-two",
+            Lifecycle::Running,
+            RunStatus::Tool,
+            "tool",
+            theme::RUNNING,
+            false,
+        ),
+        (
+            "idle-one",
+            Lifecycle::Running,
+            RunStatus::Idle,
+            "idle",
+            theme::MUTED,
+            false,
+        ),
+        (
+            "parked-one",
+            Lifecycle::Parked { auto: None },
+            RunStatus::Idle,
+            "parked",
+            theme::MUTED,
+            true,
+        ),
+        (
+            "stopped-one",
+            Lifecycle::Stopped(StopReason::User),
+            RunStatus::Idle,
+            "stopped",
+            theme::ATTENTION,
+            true,
+        ),
+        (
+            "interrupted-one",
+            Lifecycle::Interrupted { reason: None },
+            RunStatus::Idle,
+            "interrupted",
+            theme::ATTENTION,
+            true,
+        ),
+        (
+            "failed-one",
+            Lifecycle::Failed {
+                message: String::new(),
+            },
+            RunStatus::Idle,
+            "failed",
+            theme::FAILURE,
+            true,
+        ),
+        (
+            "waiting-one",
+            Lifecycle::Running,
+            RunStatus::WaitingInput,
+            "waiting",
+            theme::ATTENTION,
+            false,
+        ),
+    ];
+    for (name, lifecycle, status, ..) in &cases {
+        let mut agent = tree_agent(name, name, Some("director"));
+        agent.lifecycle = lifecycle.clone();
+        agent.status = *status;
+        app.agents.push(agent);
+    }
+    app.selected = Some("parked-one".into());
+    app.inbox.requests = vec![text_request("question", "parked-one")];
+    app.key(code(CrosstermKeyCode::Tab));
+    app.key(code(CrosstermKeyCode::Tab));
+    app.key(code(CrosstermKeyCode::Enter));
+    for width in [48, 120] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 26)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        for (name, _, _, word, style, dimmed) in &cases {
+            let row = (2..26)
+                .find(|&y| row_text(buffer, y).contains(&format!("· {name} · {word}")))
+                .unwrap_or_else(|| panic!("missing {name}: {}", buffer_rows(buffer).join("\n")));
+            let text = row_text(buffer, row);
+            let cell = |needle: &str| {
+                &buffer[(
+                    text[..text.rfind(needle).unwrap()].chars().count() as u16,
+                    row,
+                )]
+            };
+            let status = cell(&format!("· {word}"));
+            let expected = ratatui::buffer::Cell::default().set_style(*style).clone();
+            assert_eq!(
+                (status.fg, status.modifier),
+                (expected.fg, expected.modifier),
+                "{text}"
+            );
+            let name_cell = cell(name);
+            if *name == "parked-one" {
+                assert!(
+                    name_cell
+                        .modifier
+                        .contains(Modifier::BOLD | Modifier::REVERSED)
+                );
+                assert!(!name_cell.modifier.contains(Modifier::DIM));
+                assert_eq!(cell("?1").fg, Color::Yellow);
+            } else {
+                assert_eq!(
+                    name_cell.modifier.contains(Modifier::DIM),
+                    *dimmed,
+                    "{text}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn header_wraps_to_keep_the_model_visible_when_the_pills_fill_the_first_row() {
+    let mut app = nested_app();
+    app.agents[1].name = "implementation-01".into();
+    app.selected = Some(app.agents[1].id.clone());
+    let view = screen(&mut app, 64, 24);
+    let mut rows = view.lines();
+    assert!(
+        rows.next().unwrap().contains("implementation-01 ▾"),
+        "{view}"
+    );
+    assert!(
+        rows.next()
+            .unwrap()
+            .starts_with("to implementation-01 · default model"),
+        "{view}"
+    );
+}
+
+#[test]
+fn header_pills_keep_order_and_exact_focus_colors_at_narrow_and_wide_widths() {
+    let mut app = nested_app();
+    app.sync_editor_agent();
+    for width in [40, 120] {
+        for (focus, underlined) in [(Focus::Directors, "director"), (Focus::Projects, "General")] {
+            app.focus = focus;
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let locate = |needle: &str| {
+                (0..buffer.area.height)
+                    .find_map(|y| {
+                        let line = row_text(buffer, y);
+                        line.find(needle).map(|x| (y, x as u16))
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{needle} at {width} columns: {}",
+                            buffer_rows(buffer).join("\n")
+                        )
+                    })
+            };
+            let root = locate("director");
+            let project = locate("General");
+            let address = locate("to director");
+            assert!(
+                root < project && project < address,
+                "{width}: {}",
+                buffer_rows(buffer).join("\n")
+            );
+
+            let root_cell = &buffer[(root.1, root.0)];
+            assert_eq!(root_cell.fg, Color::Cyan, "{width}");
+            assert!(
+                root_cell
+                    .modifier
+                    .contains(Modifier::BOLD | Modifier::REVERSED)
+            );
+            assert_eq!(
+                root_cell.modifier.contains(Modifier::UNDERLINED),
+                underlined == "director",
+                "{width}: Directors focus underline"
+            );
+
+            let project_cell = &buffer[(project.1, project.0)];
+            assert_eq!(project_cell.fg, Color::Rgb(40, 105, 131), "{width}");
+            assert!(
+                project_cell
+                    .modifier
+                    .contains(Modifier::BOLD | Modifier::REVERSED)
+            );
+            assert_eq!(
+                project_cell.modifier.contains(Modifier::UNDERLINED),
+                underlined == "General",
+                "{width}: Projects focus underline"
+            );
+        }
+    }
+}
+
+#[test]
+fn deferred_native_panel_submission_cannot_be_overlapped_by_the_projects_pill() {
+    let mut app = nested_app();
+    app.focus = Focus::Input;
+    app.editor.set_text("/inventory");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.popup.deferred_slash.is_some());
+    assert_eq!(app.editor.text(), "/inventory");
+
+    app.focus = Focus::Projects;
+    app.key(code(CrosstermKeyCode::Enter));
+
+    assert_eq!(app.focus, Focus::Projects);
+    assert!(
+        !app.chat_header.is_open(),
+        "deferred command retains ownership"
+    );
+    assert_eq!(app.editor.text(), "/inventory");
+    assert!(app.popup.deferred_slash.is_some());
+}
+
+#[test]
+fn native_panel_keeps_owned_work_and_does_not_move_the_chat_cursor() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("/short");
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let chat_cursor = terminal.backend_mut().get_cursor_position().unwrap();
+
+    app.begin_panel("agent-a".into(), "fixture", "");
+    let Some(Work::OpenPanel { generation, .. }) = app.panel_work() else {
+        panic!("native panel must queue its open work");
+    };
+    let reply: demi_protocol::panel::PanelReply = serde_json::from_value(json!({
+        "kind":"view",
+        "view":{"instance":"v","rev":1,"title":"Fixture","rows":[
+            {"id":"x","label":"One","actions":[
+                {"actionRef":"toggle","label":"Enable","key":"Z","direct":true}
+            ],"details":[]}
+        ],"actions":[]}
+    }))
+    .unwrap();
+    app.panel_reply(generation, None, Ok(reply));
+
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let filter_cursor = terminal.backend_mut().get_cursor_position().unwrap();
+    assert_ne!(filter_cursor, chat_cursor);
+    assert!(
+        filter_cursor.y < app.hit_rects.input_rect.y,
+        "the panel owns the cursor while open"
+    );
+    let mut short = Terminal::new(TestBackend::new(80, 9)).unwrap();
+    short.draw(|frame| app.draw(frame)).unwrap();
+    let short_cursor = short.backend_mut().get_cursor_position().unwrap();
+    assert!(row_text(short.backend().buffer(), short_cursor.y).contains("Filter:"));
+    assert!(short_cursor.y < app.hit_rects.input_rect.y);
+    assert!(
+        !buffer_rows(short.backend().buffer())
+            .iter()
+            .any(|row| row.starts_with("/tmp"))
+    );
+
+    app.key(code(CrosstermKeyCode::Enter));
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    app.key(key('Z'));
+    assert!(matches!(
+        app.panel_work(),
+        Some(Work::Panel {
+            call: demi_protocol::panel::PanelCall {
+                op: demi_protocol::panel::PanelOp::Prepare { action_ref, .. },
+                ..
+            },
+            ..
+        }) if action_ref == "toggle"
+    ));
+    assert_eq!(app.editor.text(), "/short");
+    assert!(app.pending.is_none(), "panel keys cannot send the draft");
+    app.dismiss_panel();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert_eq!(
+        terminal.backend_mut().get_cursor_position().unwrap(),
+        chat_cursor
+    );
+}
+
+#[test]
+fn transcript_is_borderless_with_one_cell_gutters_at_narrow_and_wide_widths() {
     for (width, height) in [(120, 30), (60, 30)] {
-        let narrow = width < 92;
         let mut app = app();
         app.focus = Focus::Transcript;
         app.link.connected = false;
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
 
-        let pane_x = if narrow { 0 } else { (width / 3).clamp(25, 42) };
-        let pane_width = if narrow { width } else { width - pane_x };
-        let pane_y = 0;
-        let pane_height = height - 1;
-        let transcript_y = pane_y + 2;
-        let transcript_height = pane_height - 5; // header, input content and its two borders
         assert_eq!(
             app.hit_rects.transcript_inner,
-            Rect::new(pane_x + 1, transcript_y, pane_width - 2, transcript_height,),
-            "one-column side insets, with no top/bottom border rows ({width}x{height})"
+            Rect::new(1, 3, width - 2, app.hit_rects.transcript_inner.height,),
+            "one-cell side insets, no pane border, and a three-row worker header ({width}x{height})"
         );
+        assert_eq!(app.hit_rects.input_rect.x, 0);
+        assert_eq!(app.hit_rects.input_rect.width, width);
         assert_eq!(
             app.hit_rects.input_rect.y,
             app.hit_rects.transcript_inner.y + app.hit_rects.transcript_inner.height,
@@ -2318,11 +2650,11 @@ fn transcript_is_borderless_with_one_cell_gutters_and_full_height_in_both_layout
 
         let buffer = terminal.backend().buffer();
         for y in app.hit_rects.transcript_inner.y..app.hit_rects.input_rect.y {
-            assert_eq!(buffer[(pane_x, y)].symbol(), " ", "left frame at row {y}");
+            assert_eq!(buffer[(0, y)].symbol(), " ", "left gutter at row {y}");
             assert_eq!(
-                buffer[(pane_x + pane_width - 1, y)].symbol(),
+                buffer[(width - 1, y)].symbol(),
                 " ",
-                "right frame at row {y}"
+                "right gutter at row {y}"
             );
         }
         let footer = row_text(buffer, height - 1);
@@ -2464,7 +2796,6 @@ fn inbox_layout_is_single_pane_at_narrow_and_wide_widths() {
             !list.contains("default-A") && !list.contains("From "),
             "{list}"
         );
-        assert!(app.hit_rects.tree_rect.is_empty());
         assert!(app.hit_rects.input_rect.height >= 3);
         assert!(
             list.contains('╭'),
@@ -2564,80 +2895,101 @@ fn the_agent_header_leads_and_the_footer_leads_with_the_throbber_and_mail() {
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
         let row = |y: u16| row_text(buffer, y);
-        // No app name or identity row: the agent header is the first row,
-        // its name drawn as a tab.
-        assert!(row(0).contains("agent-a Pi · default model"), "{}", row(0));
+        // No app name or identity row: header pills and the chat address start
+        // on the first row.
+        assert!(row(0).contains("agent-a · default model"), "{}", row(0));
+        let projects = row(0).find("Projects").expect("Projects pill") as u16;
+        let pill = &buffer[(projects, 0)];
+        assert_eq!(pill.symbol(), "P");
+        assert_eq!(pill.fg, Color::Rgb(40, 105, 131));
+        assert!(pill.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
         let x = (0..width)
             .find(|&x| {
                 row(0)[..]
                     .chars()
                     .skip(x as usize)
                     .collect::<String>()
-                    .starts_with("agent-a Pi")
+                    .starts_with("to agent-a ·")
             })
             .unwrap();
         assert!(!row(0).contains("demi ·"), "{}", row(0));
-        let name = &buffer[(x, 0)];
+        let name = &buffer[(x + 3, 0)];
         assert_eq!(name.symbol(), "a");
         assert_eq!(name.fg, Color::Cyan);
-        assert!(name.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
-        assert!(!buffer[(x + 7, 0)].modifier.contains(Modifier::REVERSED));
-        assert!(row(17).starts_with("✉"), "{}", row(17));
+        assert!(
+            !name.modifier.contains(Modifier::REVERSED),
+            "the address is plain text, distinct from the header pill"
+        );
+        assert!(!buffer[(x + 10, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(row(17).starts_with(" □   ◆"), "{}", row(17));
+        assert_eq!(buffer[(0, 17)].fg, Color::Rgb(87, 82, 121));
     }
     app.inbox.requests = vec![text_request("waiting", "agent-a")];
     app.agents[0].name = "implementation-worker-with-a-very-long-name".into();
     let long_name = screen(&mut app, 40, 18);
     let footer = long_name.lines().last().unwrap();
-    assert!(footer.starts_with("✉"), "{long_name}");
+    assert!(footer.starts_with(" □   ◆"), "{long_name}");
     assert!(!footer.contains("inbox:1"), "{long_name}");
 }
 
 #[test]
-fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
+fn inbox_badge_pulses_independently_and_stops_for_stale_snapshots() {
     let mut app = app();
-    screen(&mut app, 60, 18);
-    assert_eq!(
-        app.mail_style(),
-        theme::MUTED,
-        "empty inbox uses muted gray"
-    );
-    assert!(!app.spinner_active());
-    assert_eq!(app.spinner_glyph(), None);
+    let overlay = Color::Rgb(242, 233, 225);
+    let ink = Color::Rgb(87, 82, 121);
+    let assert_badge = |app: &mut App, fg, bg| {
+        for width in [2, 3, 6, 7, 60] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 18)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let start = match width {
+                2 => 1,
+                3..=6 => 2,
+                _ => 5,
+            };
+            assert_eq!(buffer[(start, 17)].symbol(), "◆");
+            assert_eq!((buffer[(start, 17)].fg, buffer[(start, 17)].bg), (fg, bg));
+            if width >= 7 {
+                for x in [start - 1, start + 1] {
+                    let padding = &buffer[(x, 17)];
+                    assert_eq!(padding.symbol(), " ");
+                    assert_eq!((padding.fg, padding.bg), (fg, bg));
+                }
+                assert_ne!(buffer[(start - 2, 17)].bg, bg);
+            }
+            if width > 7 {
+                assert_ne!(buffer[(start + 2, 17)].bg, bg);
+            }
+            assert_ne!(buffer[(0, 0)].bg, bg, "the pulse stays in the footer");
+        }
+    };
+    assert_badge(&mut app, ink, overlay);
+    assert_eq!(app.footer_activity(), None);
 
     app.inbox.requests = vec![text_request("waiting", "agent-a")];
     app.agents
         .iter_mut()
         .for_each(|row| row.status = RunStatus::Idle);
-    app.hit_rects.narrow = true;
     app.link.state = Link::Up;
     let start = Instant::now();
     assert!(
         !app.tick_mail_pulse(start),
         "initial tick only arms the timer"
     );
-    assert_eq!(app.mail_style(), theme::ATTENTION_BOLD);
-    assert!(
-        !app.spinner_active(),
+    assert_badge(&mut app, ink, overlay);
+    assert_eq!(
+        app.footer_activity(),
+        None,
         "waiting requests do not spin the footer"
     );
-    assert_eq!(app.spinner_glyph(), None);
     assert!(!app.tick_mail_pulse(start + MAIL_PULSE_INTERVAL - Duration::from_millis(1)));
     assert!(app.tick_mail_pulse(start + MAIL_PULSE_INTERVAL));
-    assert_eq!(app.mail_style(), theme::MAIL_FLASH);
-    assert_eq!(theme::MAIL_FLASH.bg, theme::SELECTED.fg);
-    let mut terminal = Terminal::new(TestBackend::new(60, 18)).unwrap();
-    terminal.draw(|frame| app.draw(frame)).unwrap();
-    let buffer = terminal.backend().buffer();
-    assert_eq!(buffer[(0, 17)].symbol(), "✉");
-    assert_eq!(buffer[(0, 17)].bg, Color::Cyan);
-    assert_eq!(buffer[(0, 17)].fg, Color::Black);
-    assert_ne!(buffer[(1, 17)].bg, Color::Cyan, "only the glyph flashes");
-    assert_ne!(buffer[(0, 0)].bg, Color::Cyan, "no screen-wide flash");
-    assert!(!app.spinner_active());
+    assert_badge(&mut app, overlay, ink);
+    assert_eq!(app.footer_activity(), None);
     assert!(app.tick_mail_pulse(start + 2 * MAIL_PULSE_INTERVAL));
-    assert_eq!(app.mail_style(), theme::ATTENTION_BOLD);
+    assert_badge(&mut app, ink, overlay);
 
-    // Start stale while visibly in the cyan-background phase: stale gating must both
+    // Start stale while visibly in the inverted phase: stale gating must both
     // stop the pulse and reset its frame/timer independently.
     app.mail_pulse_frame = true;
     app.mail_pulse_next_tick = Some(start + 3 * MAIL_PULSE_INTERVAL);
@@ -2676,8 +3028,9 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
         "disconnection freezes at the reset phase"
     );
     assert_eq!(app.mail_pulse_next_tick, None);
-    assert!(
-        !app.spinner_active(),
+    assert_eq!(
+        app.footer_activity(),
+        None,
         "disconnection does not start work animation"
     );
 
@@ -2690,7 +3043,7 @@ fn mail_glyph_pulses_independently_while_idle_and_stops_for_stale_snapshots() {
 
 #[test]
 fn inbox_empty_and_choice_views_keep_common_help_and_escape_routing() {
-    for (narrow, detail) in [(true, false), (true, true), (false, false), (false, true)] {
+    for detail in [false, true] {
         for requests in [
             vec![],
             vec![request("A", "agent-b", json!({"type":"boolean"}))],
@@ -2699,7 +3052,6 @@ fn inbox_empty_and_choice_views_keep_common_help_and_escape_routing() {
             app.inbox.requests = requests;
             app.focus = Focus::Transcript;
             app.open_inbox();
-            app.hit_rects.narrow = narrow;
             app.inbox.detail_open = detail;
             let revision = app.inbox.revision;
             app.key(key('?'));
@@ -2731,10 +3083,6 @@ fn inbox_is_a_focusable_pane_and_participates_in_tab_cycle() {
     let rendered = screen(&mut app, 120, 30);
     assert!(rendered.contains("question-A"), "{rendered}");
     assert!(
-        app.hit_rects.tree_rect.is_empty(),
-        "Inbox uses the full main view"
-    );
-    assert!(
         app.hit_rects.input_rect.height >= 3,
         "the input remains visible"
     );
@@ -2743,29 +3091,34 @@ fn inbox_is_a_focusable_pane_and_participates_in_tab_cycle() {
     assert_eq!(app.focus, Focus::Input);
     app.key(code(CrosstermKeyCode::Esc));
     app.key(code(CrosstermKeyCode::Tab));
-    assert_eq!(app.focus, Focus::Tree);
-    app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.focus, Focus::Transcript);
+    app.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(app.focus, Focus::Projects);
     app.key(code(CrosstermKeyCode::Tab));
     assert_eq!(app.focus, Focus::Inbox);
     app.key(code(CrosstermKeyCode::Esc));
     assert_eq!(
         app.focus,
-        Focus::Transcript,
-        "Esc returns to the pane Tab entered it from, not where `space i` was last pressed"
+        Focus::Projects,
+        "Esc returns to the pane Tab entered it from"
     );
 }
 
 #[test]
-fn tab_skips_an_empty_inbox() {
-    let mut app = app();
-    app.focus = Focus::Transcript;
-    app.key(code(CrosstermKeyCode::Tab));
-    assert_eq!(app.focus, Focus::Input, "no requests: transcript → input");
-    app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
-    app.focus = Focus::Transcript;
-    app.key(code(CrosstermKeyCode::Tab));
-    assert_eq!(app.focus, Focus::Inbox);
+fn tab_skips_unavailable_chooser_panes_and_empty_inbox() {
+    let mut empty = App::default();
+    empty.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(empty.focus, Focus::Input, "no agents: transcript → input");
+
+    let mut tui = app();
+    tui.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(tui.focus, Focus::Projects, "workers remain reachable");
+    tui.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
+    tui.focus = Focus::Transcript;
+    tui.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(tui.focus, Focus::Projects, "Projects precedes Inbox");
+    tui.key(code(CrosstermKeyCode::Tab));
+    assert_eq!(tui.focus, Focus::Inbox);
 }
 
 #[test]
@@ -2820,7 +3173,7 @@ fn i_puts_an_input_left_in_normal_mode_back_in_insert() {
     app.key(key('i'));
     app.key(code(CrosstermKeyCode::Esc));
     assert_eq!(app.editor.mode(), Mode::Normal);
-    app.focus = Focus::Tree;
+    app.focus = Focus::Projects;
     app.key(key('i'));
     assert_eq!(app.focus, Focus::Input);
     type_text(&mut app, "abc");
@@ -2873,11 +3226,11 @@ fn editor_draw_uses_shared_theme_roles_and_the_callers_border() {
 #[test]
 fn footer_has_no_leading_separator_without_a_status() {
     let mut app = app();
-    app.focus = Focus::Tree;
+    app.focus = Focus::Transcript;
     app.set_status(String::new());
     let rendered = screen(&mut app, 100, 20);
-    let footer = rendered.lines().last().unwrap().trim_start();
-    assert!(footer.starts_with("✉ ? help · q quit"), "{footer:?}");
+    let footer = rendered.lines().last().unwrap();
+    assert!(footer.starts_with(" □   ◆  ? help · q quit"), "{footer:?}");
 }
 
 #[test]
@@ -2893,10 +3246,14 @@ fn wide_help_shows_every_entry_whole() {
     assert!(rendered.contains("space  leader key"), "{rendered}");
     assert!(rendered.contains("esc  back"), "{rendered}");
     assert_eq!(rendered.matches("esc ").count(), 1, "{rendered}");
+    assert_eq!(
+        rendered.matches("enter  open focused chooser").count(),
+        1,
+        "{rendered}"
+    );
     for omitted in [
         "/model",
         "/thinking",
-        "enter",
         "click",
         "wheel",
         "pgup",
@@ -2951,74 +3308,6 @@ fn inbox_ignores_wheel_and_click_without_losing_keyboard_selection() {
     }
 }
 
-#[test]
-fn wide_enter_still_folds_and_esc_keeps_the_transcript() {
-    let mut app = nested_app();
-    app.focus = Focus::Tree;
-    screen(&mut app, 120, 30);
-    app.key(code(CrosstermKeyCode::Enter));
-    assert_eq!(app.focus, Focus::Tree);
-    assert!(app.collapsed.contains(&AgentId::from("director")));
-    app.key(key('l'));
-    assert!(app.collapsed.is_empty());
-    app.focus = Focus::Transcript;
-    screen(&mut app, 120, 30);
-    app.key(code(CrosstermKeyCode::Esc));
-    assert_eq!(app.focus, Focus::Transcript);
-}
-
-#[test]
-fn the_wheel_scrolls_the_tree_in_both_layouts() {
-    for (width, height) in [(40, 14), (120, 14)] {
-        let mut app = app();
-        app.agents = (0..30).map(|n| row(&format!("agent-{n:02}"))).collect();
-        app.selected = Some("agent-00".into());
-        app.focus = Focus::Tree;
-        screen(&mut app, width, height);
-        let tree = app.hit_rects.tree_rect;
-        app.mouse(MouseEventKind::ScrollDown, tree.x + 2, tree.y + 2);
-        app.mouse(MouseEventKind::ScrollDown, tree.x + 2, tree.y + 2);
-        let rendered = screen(&mut app, width, height);
-        assert_eq!(app.tree_scroll, 6, "{width}: {rendered}");
-        assert!(rendered.contains("agent-06"), "{rendered}");
-        assert!(!rendered.contains("│· agent-00"), "{rendered}");
-        assert_eq!(
-            app.selected,
-            Some("agent-00".into()),
-            "the wheel only scrolls"
-        );
-        // A tap on a scrolled row picks the row drawn there.
-        let (y, x) = tree_column(&rendered, "agent-07");
-        app.mouse(
-            MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            x as u16,
-            y as u16,
-        );
-        app.mouse(
-            MouseEventKind::Up(crossterm::event::MouseButton::Left),
-            x as u16,
-            y as u16,
-        );
-        app.finish_sidebar_click();
-        assert_eq!(app.selected, Some("agent-07".into()), "{width}");
-        app.focus = Focus::Tree;
-        app.mouse(MouseEventKind::ScrollUp, tree.x + 2, tree.y + 2);
-        screen(&mut app, width, height);
-        assert_eq!(app.tree_scroll, 3, "{width}");
-        // A key brings the selection back into view.
-        for _ in 0..3 {
-            app.mouse(MouseEventKind::ScrollDown, tree.x + 2, tree.y + 2);
-        }
-        let rendered = screen(&mut app, width, height);
-        let in_tree =
-            |r: &str, name: &str| r.lines().any(|l| l.starts_with('│') && l.contains(name));
-        assert!(!in_tree(&rendered, "agent-07"), "{width}: {rendered}");
-        app.key(key('j'));
-        let rendered = screen(&mut app, width, height);
-        assert!(in_tree(&rendered, "agent-08"), "{width}: {rendered}");
-    }
-}
-
 /// The narrow one-column scrolling help is in demi-it
 /// tui.rs::narrow_terminal_shows_one_pane_at_a_time.
 #[test]
@@ -3026,33 +3315,20 @@ fn wide_help_shows_every_entry_in_two_columns() {
     let mut app = nested_app();
     app.help = true;
     let rendered = screen(&mut app, 120, 30);
-    assert!(rendered.contains("fold/unfold subagents"), "{rendered}");
+    assert!(
+        rendered.contains("select a chat in the chooser"),
+        "{rendered}"
+    );
     let columns = rendered
         .lines()
         .find(|line| line.contains("Anywhere"))
         .unwrap();
-    assert!(columns.contains("Message"), "{rendered}");
-}
-
-#[test]
-fn a_short_narrow_terminal_keeps_tree_rows_and_the_input() {
-    let mut app = nested_app();
-    app.focus = Focus::Tree;
-    app.editor.set_text("DRAFT-TEXT");
-    let rendered = screen(&mut app, 60, 12);
-    assert!(rendered.contains("director"), "{rendered}");
-    assert!(rendered.contains("DRAFT-TEXT"), "{rendered}");
+    assert!(columns.contains("Chat header"), "{rendered}");
+    assert!(rendered.contains("open focused chooser"), "{rendered}");
     assert!(
-        app.hit_rects.input_rect.height >= 3,
-        "{:?}",
-        app.hit_rects.input_rect
+        rendered.contains("select a chat in the chooser"),
+        "{rendered}"
     );
-    // Moving past the visible rows scrolls the tree.
-    for _ in 0..3 {
-        app.key(key('j'));
-    }
-    let rendered = screen(&mut app, 60, 12);
-    assert!(rendered.contains("solo"), "{rendered}");
 }
 
 fn popup_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
@@ -3098,10 +3374,10 @@ fn popup_hit_boundaries_keep_border_and_clipped_row_click_offsets_for_both_famil
     let root = tempfile::tempdir().unwrap();
     for paths in [false, true] {
         for (width, height, area, last_visible) in [
-            (120, 30, Rect::new(40, 16, 80, 10), 9),
+            (120, 30, Rect::new(0, 16, 120, 10), 9),
             (60, 20, Rect::new(0, 6, 60, 10), 9),
-            (120, 12, Rect::new(40, 2, 80, 6), 5),
-            (60, 12, Rect::new(0, 2, 60, 6), 5),
+            (120, 12, Rect::new(0, 3, 120, 5), 4),
+            (60, 12, Rect::new(0, 3, 60, 5), 4),
         ] {
             let mut clicks = vec![
                 (area.x + 2, area.y, Some(2)), // Top border retains its row-zero mapping.
@@ -3245,7 +3521,7 @@ fn slash_loading_status_and_popup_render_exactly() {
             )
         );
         let footer = row_text(buffer, height - 1);
-        assert_eq!(footer.trim_end(), "✉ Loading slash commands…");
+        assert_eq!(footer.trim_end(), " □   ◆  Loading slash commands…");
     }
 }
 
@@ -3457,7 +3733,7 @@ fn board_shortcut_and_keys_never_fall_through_to_message_or_interrupt_actions() 
     assert_eq!(app.focus, Focus::Board);
 
     app.key(code(CrosstermKeyCode::Esc));
-    assert_eq!(app.focus, Focus::Tree);
+    assert_eq!(app.focus, Focus::Transcript);
     assert!(!app.board.is_open());
 }
 
@@ -3999,114 +4275,6 @@ fn usage(percent: f32, cost: f64) -> Value {
 }
 
 #[test]
-fn tree_rows_preserve_names_selection_and_question_badges_under_metadata_pressure() {
-    let running = json!({"state":"running"});
-    let waiting = agent(
-        "w3",
-        running.clone(),
-        "waiting_input",
-        json!({"openRequests":1,"usage":usage(34.0, 1.23)["usage"].clone()}),
-    );
-    let mut app = App {
-        agents: vec![row("w1"), row("w2"), waiting],
-        selected: Some("w3".into()),
-        link: LinkState {
-            connected: true,
-            ..LinkState::default()
-        },
-        ..App::default()
-    };
-    for width in [100, 92] {
-        let text = screen(&mut app, width, 28);
-        let (row_index, line) = text
-            .lines()
-            .enumerate()
-            .find(|(_, line)| line.starts_with("│") && line.contains("w3"))
-            .expect("waiting worker name should remain visible in its tree row");
-        assert!(
-            line.contains("34%") && line.contains("$1.23") && line.contains("?1"),
-            "{width} columns: {line}"
-        );
-        let mut terminal = Terminal::new(TestBackend::new(width, 28)).unwrap();
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        let name_column = line[..line.find("w3").unwrap()].chars().count() as u16;
-        assert!(
-            terminal.backend().buffer()[(name_column, row_index as u16)]
-                .modifier
-                .contains(Modifier::REVERSED),
-            "selected name must retain its highlight at {width} columns: {line}"
-        );
-    }
-
-    let tool_agent = agent(
-        "w2",
-        running,
-        "tool",
-        json!({"openRequests":1,"usage":usage(34.0, 1.23)["usage"].clone()}),
-    );
-    app.agents = vec![row("w1"), tool_agent, row("w3")];
-    app.selected = Some("w2".into());
-    app.transcript.view = TranscriptView::new(vec![demi_render::model::Item {
-        id: 0,
-        rev: 0,
-        body: demi_render::model::ItemBody::Tool(demi_render::model::Tool {
-            name: "functions.web_search".into(),
-            kind: demi_render::model::ToolKind::Other,
-            params: String::new(),
-            status: demi_render::model::ToolStatus::Running,
-            output: vec![],
-            summary: None,
-        }),
-    }]);
-    for width in [100, 92] {
-        let text = screen(&mut app, width, 28);
-        let line = text
-            .lines()
-            .find(|line| line.starts_with("│") && line.contains("w2"))
-            .unwrap();
-        assert!(
-            line.contains("?1") && line.contains("34%") && line.contains("$1.23"),
-            "{width} columns: {line}"
-        );
-    }
-}
-
-#[test]
-fn tree_rows_keep_common_prefix_names_distinguishable_before_optional_metadata() {
-    let mut app = App {
-        agents: ["backend-impl", "backend-tests"]
-            .into_iter()
-            .map(|name| {
-                agent(
-                    name,
-                    json!({"state":"running"}),
-                    "waiting_input",
-                    json!({"depth":1,"openRequests":1,"usage":usage(38.0, 1.23)["usage"].clone()}),
-                )
-            })
-            .collect(),
-        selected: Some("backend-tests".into()),
-        link: LinkState {
-            connected: true,
-            ..LinkState::default()
-        },
-        ..App::default()
-    };
-    for width in [92, 100, 120, 150] {
-        let text = screen(&mut app, width, 28);
-        for name in ["backend-impl", "backend-tests"] {
-            // Truncated names keep their distinguishing characters.
-            let shown = if width >= 150 { name } else { &name[..9] };
-            let line = text
-                .lines()
-                .find(|line| line.starts_with('│') && line.contains(shown))
-                .unwrap_or_else(|| panic!("{name} missing at {width} columns: {text}"));
-            assert!(line.contains("?1"), "{width} columns: {line}");
-        }
-    }
-}
-
-#[test]
 fn help_overlay_blocks_mouse_selection_and_transcript_scrolling() {
     let mut app = app();
     app.agents = vec![row("w1"), row("w2"), row("w3")];
@@ -4123,7 +4291,7 @@ fn help_overlay_blocks_mouse_selection_and_transcript_scrolling() {
     );
 
     assert_eq!(app.selected, Some("w2".into()));
-    assert_eq!(app.focus, Focus::Tree);
+    assert_eq!(app.focus, Focus::Transcript);
     assert_eq!(app.transcript.view.scroll, 4);
 
     app.inbox.requests = vec![text_request("A", "agent-a")];
@@ -4175,70 +4343,6 @@ fn agent_status_glyphs_keep_their_exact_contextual_display() {
     assert_eq!(status_glyph(&agent), "◐");
     agent.status = RunStatus::Retrying;
     assert_eq!(status_glyph(&agent), "…");
-}
-
-#[test]
-fn tree_rows_show_activity_context_cost_and_questions_in_natural_order() {
-    let running = json!({"state":"running"});
-    let mut app = App {
-        agents: vec![
-            agent("w10", running.clone(), "idle", usage(12.0, 0.5)),
-            agent(
-                "w2",
-                running.clone(),
-                "waiting_input",
-                json!({"openRequests":2}),
-            ),
-            agent("w1", running.clone(), "tool", usage(34.4, 1.234)),
-            agent("w3", json!({"state":"parked"}), "idle", usage(80.0, 12.5)),
-        ],
-        selected: Some("w1".into()),
-        link: LinkState {
-            connected: true,
-            ..LinkState::default()
-        },
-        ..App::default()
-    };
-    let names: Vec<_> = app
-        .visible_agents()
-        .iter()
-        .map(|tree| tree.row.name.clone())
-        .collect();
-    assert_eq!(names, ["w1", "w2", "w3", "w10"]);
-    let rows = |app: &mut App| -> Vec<String> {
-        screen(app, 100, 10)
-            .lines()
-            .skip(1)
-            .take(4)
-            .map(|l| l.chars().take(33).collect::<String>())
-            .collect()
-    };
-    let text = rows(&mut app);
-    assert!(
-        text[0].contains("w1") && text[0].contains("⚙ tool     34% $1.23   "),
-        "{text:?}"
-    );
-    // Columns line up: activity, context, cost, then questions.
-    assert!(text[1].contains("? waiting…           ?2"), "{text:?}");
-    assert!(text[2].contains("○ parked   80%   $12   "), "{text:?}");
-    assert!(text[3].contains("○ idle     12% $0.50   "), "{text:?}");
-    assert!(!text.iter().any(|l| l.contains("running")), "{text:?}");
-    // The focused agent's running tool replaces the bare "tool".
-    app.transcript.view = TranscriptView::new(vec![demi_render::model::Item {
-        id: 0,
-        rev: 0,
-        body: demi_render::model::ItemBody::Tool(demi_render::model::Tool {
-            name: "bash".into(),
-            kind: demi_render::model::ToolKind::Execute,
-            params: "cargo test".into(),
-            status: demi_render::model::ToolStatus::Running,
-            output: vec![],
-            summary: None,
-        }),
-    }]);
-    assert!(rows(&mut app)[0].contains("⚙ bash     34%"));
-    assert_eq!(natural_cmp("a02b", "a2c"), std::cmp::Ordering::Less);
-    assert_eq!(natural_cmp("w9", "w10"), std::cmp::Ordering::Less);
 }
 
 fn opened(r: InteractionRequest, seq: u64) -> Notification {
@@ -4294,11 +4398,17 @@ fn a_new_open_question_rings_once() {
 #[test]
 fn footer_omits_the_active_pane_name() {
     let mut app = app();
-    for focus in [Focus::Tree, Focus::Transcript, Focus::Input, Focus::Inbox] {
+    for focus in [
+        Focus::Directors,
+        Focus::Projects,
+        Focus::Transcript,
+        Focus::Input,
+        Focus::Inbox,
+    ] {
         app.focus = focus;
         let text = screen(&mut app, 100, 30);
         let footer = text.lines().last().expect("footer");
-        for pane in ["TREE", "TRANSCRIPT", "INPUT", "INBOX"] {
+        for pane in ["DIRECTORS", "PROJECTS", "TRANSCRIPT", "INPUT", "INBOX"] {
             assert!(
                 !footer.contains(pane),
                 "{focus:?} footer contains {pane}: {footer}"
@@ -4318,6 +4428,7 @@ fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
     app.key(code(CrosstermKeyCode::Tab));
     let text = screen(&mut app, 100, 30);
     assert!(!text.lines().last().unwrap().contains("q quit"), "{text}");
+    app.focus = Focus::Transcript;
     app.key(key('?'));
     let mut page = screen(&mut app, 80, 24);
     let mut help_text = page.clone();
@@ -4545,18 +4656,24 @@ fn full_screen_uses_the_terminal_background_and_palette() {
         "- ",
         "+ ",
         "w2",
-        "⚙ bash",
+        "bash ◐ cargo test",
         "$0.31",
     ] {
         assert!(text.contains(want), "{want}: {text}");
     }
-    for cell in buffer.content() {
-        assert_eq!(cell.bg, Color::Reset, "background on {:?}", cell.symbol());
-        assert!(
-            !matches!(cell.fg, Color::Rgb(..)),
-            "RGB on {:?}",
-            cell.symbol()
-        );
+    // The chat body keeps terminal defaults; header pills deliberately use the
+    // theme palette (including RGB) and are covered by the pill-style test.
+    let body = app.hit_rects.transcript_inner;
+    for y in body.top()..body.bottom() {
+        for x in body.left()..body.right() {
+            let cell = &buffer[(x, y)];
+            assert_eq!(cell.bg, Color::Reset, "background on {:?}", cell.symbol());
+            assert!(
+                !matches!(cell.fg, Color::Rgb(..)),
+                "RGB on {:?}",
+                cell.symbol()
+            );
+        }
     }
 }
 
@@ -4626,63 +4743,15 @@ fn a_directors_mail_collapses_and_its_screen_keeps_the_terminal_background() {
         row("Dispatching") < mail && mail < row("flaky fixed"),
         "{text}"
     );
-    for cell in terminal.backend().buffer().content() {
-        assert_eq!(cell.bg, Color::Reset, "background on {:?}", cell.symbol());
-    }
-}
-
-#[test]
-fn stopped_agents_show_user_facing_reason_labels_in_the_tree() {
-    use demi_protocol::agent::StopReason;
-    use demi_protocol::ids::Timestamp;
-
-    for (reason, expected) in [
-        (StopReason::User, "stopped"),
-        (StopReason::RateLimited { resets_at: None }, "rate-limited"),
-        (
-            StopReason::RateLimited {
-                resets_at: Some(Timestamp(1_800_000_000_000)),
-            },
-            "rate-limited",
-        ),
-    ] {
-        let lifecycle = Lifecycle::Stopped(reason);
-        assert_eq!(lifecycle_name(&lifecycle), expected);
-        let mut stopped = agent(
-            "w1",
-            serde_json::to_value(&lifecycle).unwrap(),
-            "idle",
-            usage(34.0, 1.23),
-        );
-        if expected == "rate-limited" {
-            stopped.status = RunStatus::RateLimited;
-        }
-        let before = serde_json::to_value(&stopped).unwrap();
-        let mut app = App {
-            agents: vec![stopped],
-            selected: Some("w1".into()),
-            link: LinkState {
-                connected: true,
-                ..LinkState::default()
-            },
-            ..App::default()
-        };
-        for width in [40, 160] {
-            let text = screen(&mut app, width, 28);
-            let tree = text
-                .lines()
-                .find(|line| line.starts_with('│') && line.contains("w1"))
-                .expect("stopped agent's tree row");
-            assert!(tree.contains(expected), "{width} columns: {tree}");
-            assert!(
-                tree.contains("34%") && tree.contains("$1.23"),
-                "{width} columns: {tree}"
+    let body = app.hit_rects.transcript_inner;
+    for y in body.top()..body.bottom() {
+        for x in body.left()..body.right() {
+            assert_eq!(
+                terminal.backend().buffer()[(x, y)].bg,
+                Color::Reset,
+                "transcript background at {x},{y}"
             );
-            for debug in ["stopped:", "ratelimited", "resets_at", "timestamp("] {
-                assert!(!text.contains(debug), "{width} columns: {text}");
-            }
         }
-        assert_eq!(serde_json::to_value(&app.agents[0]).unwrap(), before);
     }
 }
 
@@ -4867,7 +4936,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
 }
 
 #[test]
-fn a_failed_agent_reads_failed_with_its_reason_not_starting() {
+fn a_failed_agent_reads_failed_instead_of_its_initial_turn_status() {
     // Rows from before the fix still carry the initial `starting` status.
     let failed = agent(
         "bad",
@@ -4885,9 +4954,12 @@ fn a_failed_agent_reads_failed_with_its_reason_not_starting() {
         ..App::default()
     };
     let text = screen(&mut app, 140, 28);
-    assert!(text.contains("failed: workspace: bad base"), "{text}");
     assert!(text.contains("failed · — · — · tokens —"), "{text}");
     assert!(!text.contains("starting"), "{text}");
+    assert!(
+        !text.contains("bad base"),
+        "header status omits lifecycle details"
+    );
 }
 
 fn commands(names: &[(&str, &str)]) -> Vec<AgentCommand> {
@@ -4979,15 +5051,20 @@ fn agent_header_shows_the_thinking_level_without_a_label() {
     agent.cwd = "/tmp/project".into();
     for role in [Role::Worker, Role::Director] {
         agent.role = role;
-        let first = &header_lines(&agent, 120)[0];
+        let [first, second, third] = header_lines(&agent, 120);
         assert!(
-            first.contains("scout Pi · openai-codex/gpt-6-luna:xhigh"),
+            first.contains("scout · openai-codex/gpt-6-luna:xhigh"),
             "{first}"
         );
         assert!(!first.contains("thinking"), "{first}");
+        assert!(!first.contains("ws:") && !second.contains("ws:"));
         assert_eq!(
-            first.contains("ws:demi-scout@ · /tmp/project"),
-            role == Role::Worker
+            third,
+            if role == Role::Worker {
+                "ws:demi-scout@ · /tmp/project"
+            } else {
+                ""
+            }
         );
     }
     agent.thinking = None;
@@ -5034,6 +5111,57 @@ fn agent_header_omits_cache_to_keep_diff_and_workspace_warnings_visible() {
             assert!(!cell.modifier.contains(Modifier::DIM), "{cell:?}");
         }
     }
+}
+
+#[test]
+fn worker_location_keeps_workspace_and_useful_path_suffix_below_routing() {
+    let mut app = nested_app();
+    app.popup.home = Some("/home/alex".into());
+    app.selected = Some("worker-1".into());
+    let worker = &mut app.agents[1];
+    worker.jj_workspace = Some("implementation-01".into());
+    worker.workspace_id = Some("ignored-id".into());
+    worker.cwd = "/home/alex/code/very-long-folder/项目/subproject".into();
+    for (width, expected) in [
+        (
+            120,
+            "ws:implementation-01@ · ~/code/very-long-folder/项目/subproject",
+        ),
+        (38, "ws:implementation-01@ · …目/subproject"),
+    ] {
+        let screen = screen(&mut app, width, 24);
+        let lines: Vec<_> = screen.lines().collect();
+        assert!(
+            lines[..2]
+                .iter()
+                .any(|line| line.contains("to worker-1 · default model")),
+            "{screen}"
+        );
+        // screen() exposes the continuation cells of double-width glyphs.
+        let displayed = lines[2]
+            .trim_end()
+            .replace("项 ", "项")
+            .replace("目 ", "目");
+        assert_eq!(displayed, expected, "{screen}");
+    }
+    for (cwd, expected) in [
+        ("/home/alex", "~"),
+        ("/home/alexandra/repo", "/home/alexandra/repo"),
+        ("/home/alex/../shared", "/home/alex/../shared"),
+        ("/srv/repo", "/srv/repo"),
+    ] {
+        app.agents[1].cwd = cwd.into();
+        let screen = screen(&mut app, 120, 24);
+        assert_eq!(
+            screen.lines().nth(2).unwrap().trim_end(),
+            format!("ws:implementation-01@ · {expected}")
+        );
+    }
+    app.agents[1].cwd.clear();
+    app.agents[1].workspace_id = None;
+    app.agents[1].jj_workspace = None;
+    screen(&mut app, 120, 24);
+    assert_eq!(app.hit_rects.transcript_inner.y, 2);
 }
 
 #[test]
@@ -5131,7 +5259,7 @@ fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
     app.editor.set_text("draft");
     // A real draft revision can reach any u64 value; None must not alias one.
     app.editor_revision = u64::MAX;
-    for focus in [Focus::Tree, Focus::Input] {
+    for focus in [Focus::Directors, Focus::Input] {
         app.focus = focus;
         app.key(KeyEvent::new(
             CrosstermKeyCode::BackTab,
@@ -5188,7 +5316,7 @@ fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
 }
 
 #[test]
-fn clicking_a_pane_focuses_it() {
+fn clicking_the_message_panes_focuses_input_or_transcript() {
     let mut app = app();
     screen(&mut app, 120, 30);
     let input = app.hit_rects.input_rect;
@@ -5205,23 +5333,6 @@ fn clicking_a_pane_focuses_it() {
         transcript.y + transcript.height - 1,
     );
     assert_eq!(app.focus, Focus::Transcript);
-    let tree = app.hit_rects.tree_rect;
-    app.mouse(
-        MouseEventKind::Down(crossterm::event::MouseButton::Left),
-        tree.x + 1,
-        tree.y + tree.height - 2,
-    );
-    app.mouse(
-        MouseEventKind::Up(crossterm::event::MouseButton::Left),
-        tree.x + 1,
-        tree.y + tree.height - 2,
-    );
-    app.finish_sidebar_click();
-    assert_eq!(
-        app.focus,
-        Focus::Tree,
-        "an empty tree row still focuses the tree"
-    );
 }
 
 fn thinking_levels() -> ModelsResult {
@@ -5954,32 +6065,6 @@ fn popup_clicks_keep_typing_focus() {
 }
 
 #[test]
-fn tree_indents_by_drawn_nesting_not_dispatch_depth() {
-    let mut app = app();
-    let mut director = row("director");
-    director.role = Role::Director;
-    let mut child = row("child");
-    child.parent_id = Some("director".into());
-    child.depth = 1;
-    let mut owners = row("owners-worker");
-    owners.depth = 1; // dispatched by the owner: depth 1, no parent row
-    app.agents = vec![director, child, owners];
-    app.selected = Some("director".into());
-    let rendered = screen(&mut app, 120, 20);
-    let line = |name: &str| {
-        rendered
-            .lines()
-            .filter(|l| l.starts_with('│'))
-            .find_map(|l| l.find(name).map(|byte| l[..byte].chars().count()))
-            .unwrap_or_else(|| panic!("{name}: {rendered}"))
-    };
-    // Name columns within the tree pane (its rows start with the border).
-    let director = line("D director") + "D ".len();
-    assert_eq!(line("owners-worker"), director, "{rendered}");
-    assert!(line("child") > director, "{rendered}");
-}
-
-#[test]
 fn up_recalls_messages_sent_to_this_agent_and_down_returns_to_empty() {
     let mut app = app();
     app.focus = Focus::Input;
@@ -6019,7 +6104,7 @@ fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
     let footer = 19;
-    let cell = &buffer[(2, footer)];
+    let cell = &buffer[(8, footer)];
     assert_eq!(cell.symbol(), "s");
     assert_eq!(
         cell.fg,
@@ -6030,7 +6115,7 @@ fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
 }
 
 #[test]
-fn agent_layout_maps_header_widgets_input_and_focused_panes_to_their_rectangles() {
+fn agent_layout_maps_header_widgets_and_input_across_the_full_width() {
     let agent = || {
         agent(
             "agent-a",
@@ -6047,19 +6132,12 @@ fn agent_layout_maps_header_widgets_input_and_focused_panes_to_their_rectangles(
     normal.agents[0] = agent();
     normal.focus = Focus::Transcript;
     let rendered = screen(&mut normal, 120, 30);
-    assert_eq!(normal.hit_rects.tree_rect, Rect::new(0, 0, 40, 29));
-    assert_eq!(normal.hit_rects.transcript_inner, Rect::new(41, 2, 78, 21));
-    assert_eq!(normal.hit_rects.input_rect, Rect::new(40, 24, 80, 3));
+    assert_eq!(normal.hit_rects.transcript_inner.x, 1);
+    assert_eq!(normal.hit_rects.transcript_inner.width, 118);
+    assert_eq!(normal.hit_rects.input_rect.x, 0);
+    assert_eq!(normal.hit_rects.input_rect.width, 120);
     let rows: Vec<_> = rendered.lines().collect();
-    assert!(
-        rows[0]
-            .chars()
-            .skip(40)
-            .collect::<String>()
-            .contains("agent-a"),
-        "agent header row: {}",
-        rows[0]
-    );
+    assert!(rows[0].contains("agent-a"), "agent header row: {}", rows[0]);
     assert!(rows[23].contains("ABOVE-AREA"), "above input: {}", rows[23]);
     assert!(
         rows[27].contains("STATUS-AREA"),
@@ -6072,36 +6150,24 @@ fn agent_layout_maps_header_widgets_input_and_focused_panes_to_their_rectangles(
         rows[28]
     );
 
-    let mut tree = app();
-    tree.agents[0] = agent();
-    tree.focus = Focus::Tree;
-    let rendered = screen(&mut tree, 60, 30);
-    assert_eq!(tree.hit_rects.tree_rect, Rect::new(0, 0, 60, 23));
-    assert_eq!(tree.hit_rects.input_rect, Rect::new(0, 24, 60, 3));
-    let rows: Vec<_> = rendered.lines().collect();
-    assert!(rows[0].contains("Agents"), "tree header: {}", rows[0]);
-    assert!(rows[23].contains("ABOVE-AREA"), "above input: {}", rows[23]);
-    assert!(
-        rows[27].contains("STATUS-AREA"),
-        "below input: {}",
-        rows[27]
-    );
-    assert!(
-        rows[28].contains("BELOW-AREA"),
-        "lower widget: {}",
-        rows[28]
-    );
+    let mut narrow = app();
+    narrow.agents[0] = agent();
+    let rendered = screen(&mut narrow, 40, 30);
+    assert_eq!(narrow.hit_rects.transcript_inner.x, 1);
+    assert_eq!(narrow.hit_rects.transcript_inner.width, 38);
+    assert_eq!(narrow.hit_rects.input_rect.x, 0);
+    assert_eq!(narrow.hit_rects.input_rect.width, 40);
+    assert!(rendered.contains("agent-a"), "narrow header: {rendered}");
+    assert!(rendered.contains("ABOVE-AREA") && rendered.contains("BELOW-AREA"));
 
     let mut inbox = app();
     inbox.agents[0] = agent();
     inbox.inbox.requests = vec![text_request("A", "agent-a")];
     inbox.open_inbox();
     let rendered = screen(&mut inbox, 60, 30);
-    assert_eq!(inbox.hit_rects.input_rect, Rect::new(0, 24, 60, 3));
-    assert!(
-        rendered.lines().nth(23).unwrap().starts_with('└'),
-        "{rendered}"
-    );
+    assert_eq!(inbox.hit_rects.input_rect.x, 0);
+    assert_eq!(inbox.hit_rects.input_rect.width, 60);
+    assert!(inbox.hit_rects.input_rect.height >= 3);
     assert!(rendered.contains("Inbox"), "{rendered}");
     assert!(rendered.contains("question-A"), "{rendered}");
     assert!(
@@ -6148,11 +6214,59 @@ fn queue_widgets_and_extension_status_render_around_the_input_like_pi() {
         "messages others queued fold into a count: {rendered}"
     );
     assert!(row("alt+↑ to edit your queued messages") < row("TIP-BELOW"));
-    assert!(
-        row("2 servers · 3 open") < row("TIP-BELOW"),
-        "status first: {rendered}"
-    );
+    assert!(row("3 open") < row("TIP-BELOW"), "status first: {rendered}");
+    assert_eq!(row("2 servers"), 29);
+    assert!(rendered.lines().last().unwrap().ends_with("2 servers"));
     assert!(!rendered.contains("[32m"), "escapes stripped: {rendered}");
+}
+
+#[test]
+fn footer_mcp_follows_selection_without_crowding_errors_or_adding_an_editor_row() {
+    let mut app = app();
+    app.agents[0].extension_status.insert(
+        "mcp".into(),
+        "\u{1b}[32mMCP ready: 12 tools\u{1b}[0m".into(),
+    );
+    app.agents[1]
+        .extension_status
+        .insert("mcp".into(), "MCP offline".into());
+    app.agents[0].widgets = serde_json::from_value(json!([
+        {"key":"tips","lines":["LOWER-WIDGET"],"placement":"below_editor"}
+    ]))
+    .unwrap();
+    let (_, below) = around_input(&app.agents[0]);
+    assert_eq!(
+        below,
+        vec![Line::from("LOWER-WIDGET")],
+        "MCP alone does not add a row"
+    );
+    app.set_status("Error: draft retained".into());
+    let wide = screen(&mut app, 100, 24);
+    assert!(
+        !wide.contains("MCP offline") && !wide.contains("[32m"),
+        "{wide}"
+    );
+    let line = wide.lines().last().unwrap();
+    assert!(line.ends_with("MCP ready: 12 tools"), "{line}");
+    assert!(
+        line.contains("Error: draft retained  ·  ? help · q quit"),
+        "{line}"
+    );
+    let narrow = screen(&mut app, 32, 24);
+    let footer = narrow.lines().last().unwrap();
+    assert!(
+        footer.starts_with(" □   ◆  Error: draft retained"),
+        "{footer}"
+    );
+    assert!(!narrow.contains("MCP ready"), "{narrow}");
+
+    app.selected = Some("agent-b".into());
+    let wide = screen(&mut app, 100, 24);
+    assert!(
+        wide.lines().last().unwrap().ends_with("MCP offline"),
+        "{wide}"
+    );
+    assert!(!wide.contains("MCP ready"), "{wide}");
 }
 
 #[test]
@@ -6174,11 +6288,11 @@ fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
     assert_eq!(app.editor.text(), "one\n\ntwo\n\ntyping");
     assert!(app.status.contains("2 queued message(s)"), "{}", app.status);
 
-    app.focus = Focus::Tree;
+    app.focus = Focus::Transcript;
     app.key(KeyEvent::new(CrosstermKeyCode::Up, KeyModifiers::ALT));
     assert!(
         matches!(app.pending.take(), Some(Work::Dequeue(_))),
-        "works from the tree too"
+        "works outside the composer too"
     );
     app.complete(Completion::Dequeued {
         id: "agent-a".into(),
@@ -6216,7 +6330,7 @@ fn a_short_pane_keeps_the_input_and_the_status_line() {
         json!({"state":"running"}),
         "thinking",
         json!({
-        "extensionStatus":{"mcp":"STATUS-LINE"},
+        "extensionStatus":{"other":"STATUS-LINE"},
         "widgets":[{"key":"big","lines":["W1","W2","W3","W4","W5","W6"],"placement":"above_editor"},
                    {"key":"low","lines":["L1","L2","L3","L4"],"placement":"below_editor"}],
         "queued":[{"text":"q1","followUp":true,"origin":"human"}]}),
@@ -7020,16 +7134,24 @@ fn removal_choices_stay_visible_on_a_short_narrow_screen() {
 }
 
 #[test]
-fn removing_the_selected_row_selects_its_neighbour() {
-    let mut app = app();
-    app.agents.push(row("agent-c"));
-    app.selected = Some("agent-b".into());
+fn removing_a_selected_chat_falls_back_to_its_director_then_a_snapshot_row() {
+    let mut director = row("director");
+    director.role = Role::Director;
+    let mut child = row("child");
+    child.parent_id = Some("director".into());
+    let mut app = App {
+        agents: vec![row("fallback"), director, child],
+        selected: Some("child".into()),
+        ..App::default()
+    };
+
     app.notify(Notification::RowRemoved(demi_protocol::daemon::IdParams {
-        id: "agent-b".into(),
+        id: "child".into(),
     }));
-    assert_eq!(app.selected.as_ref().unwrap().0, "agent-c");
+    assert_eq!(app.selected.as_ref().unwrap().0, "director");
+
     app.notify(Notification::RowRemoved(demi_protocol::daemon::IdParams {
-        id: "agent-c".into(),
+        id: "director".into(),
     }));
-    assert_eq!(app.selected.as_ref().unwrap().0, "agent-a");
+    assert_eq!(app.selected.as_ref().unwrap().0, "fallback");
 }
