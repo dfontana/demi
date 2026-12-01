@@ -13,7 +13,7 @@ mod layout;
 #[cfg(test)]
 mod tests;
 mod view;
-pub(crate) use view::{content_width, desired_height, draw};
+pub(crate) use view::{content_width, desired_height, draw, draw_inline};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use helix_core::doc_formatter::TextFormat;

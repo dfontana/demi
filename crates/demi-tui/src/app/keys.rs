@@ -81,18 +81,21 @@ impl App {
         }
 
         // A pending leader takes the next key in every pane, the inbox
-        // included, so `space x` can never reach an inbox form as `x`.
+        // included, so `space k` cannot move the inbox selection as `k`.
         if self.leader_deadline.is_some() && !self.expire_leader(Instant::now()) {
             self.clear_leader();
             return self.leader_key(key);
         }
 
-        // The global leader is available from the editor's Normal mode too;
-        // in Insert mode a space remains ordinary prompt text.
-        if self.focus == Focus::Input
-            && !self.editor.is_inserting()
-            && key.code == CrosstermKeyCode::Char(' ')
-        {
+        // The message editor reserves Space in Normal mode for the leader.
+        // The inbox list has no answer editor; in detail the editor keeps its
+        // usual first refusal, e.g. when replacing a character with a space.
+        let start_leader = match self.focus {
+            Focus::Input => !self.editor.is_inserting(),
+            Focus::Inbox => !self.inbox.detail_open,
+            _ => false,
+        };
+        if start_leader && key.code == CrosstermKeyCode::Char(' ') {
             self.leader_deadline = Some(Instant::now() + LEADER_TIMEOUT);
             self.dirty = true;
             return None;
@@ -317,8 +320,6 @@ impl App {
             }
             CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus_input(),
-            CrosstermKeyCode::Char('r') if self.focus != Focus::Inbox => self.open_inbox(),
-            CrosstermKeyCode::Char('g') => self.focus_director(),
             CrosstermKeyCode::Char('q') if self.focus == Focus::Tree => self.quit = true,
             _ => return false,
         }
@@ -524,10 +525,6 @@ impl App {
                 self.resume_all();
                 None
             }
-            (LeaderAction::Help, _) => {
-                self.help = true;
-                None
-            }
         }
     }
 
@@ -623,8 +620,6 @@ impl App {
         match key.code {
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => self.move_tree(1),
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.move_tree(-1),
-            CrosstermKeyCode::Char('J') => self.jump_needing_input(true),
-            CrosstermKeyCode::Char('K') => self.jump_needing_input(false),
             CrosstermKeyCode::Enter => {
                 // Narrow terminals show one pane at a time: Enter opens the
                 // selected agent's transcript; h/l fold there.
@@ -638,8 +633,6 @@ impl App {
             }
             CrosstermKeyCode::Char('h') | CrosstermKeyCode::Left => self.fold_tree_row(true),
             CrosstermKeyCode::Char('l') | CrosstermKeyCode::Right => self.fold_tree_row(false),
-            CrosstermKeyCode::PageUp => self.move_tree(-(PAGE_ROWS as isize)),
-            CrosstermKeyCode::PageDown => self.move_tree(PAGE_ROWS as isize),
             _ => {}
         }
     }
@@ -650,8 +643,6 @@ impl App {
                 self.transcript.view.scroll = self.transcript.view.scroll.saturating_add(1)
             }
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.scroll_up(1),
-            CrosstermKeyCode::PageDown => self.transcript.view.scroll += PAGE_ROWS,
-            CrosstermKeyCode::PageUp => self.scroll_up(PAGE_ROWS),
             CrosstermKeyCode::Char(step @ ('.' | ',')) => {
                 let height = self
                     .hit_rects
@@ -1103,10 +1094,8 @@ impl App {
             Focus::Tree => Focus::Transcript,
             Focus::Transcript if self.inbox.requests.is_empty() => Focus::Input,
             Focus::Transcript => {
-                self.prior_focus = Focus::Transcript;
-                self.inbox.detail_open = false;
-                self.clamp_inbox();
-                Focus::Inbox
+                self.open_inbox();
+                return;
             }
             Focus::Inbox => Focus::Input,
             Focus::Input | Focus::Board => Focus::Tree,

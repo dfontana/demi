@@ -40,58 +40,6 @@ impl App {
         self.clamp_tree_scroll();
     }
 
-    pub(super) fn jump_needing_input(&mut self, forward: bool) {
-        let visible = self.visible_agents();
-        let candidates: Vec<_> = visible
-            .iter()
-            .filter(|tree| tree.row.open_requests > 0 || tree.row.status == RunStatus::WaitingInput)
-            .collect();
-        if candidates.is_empty() {
-            return;
-        }
-        let current = self
-            .selected
-            .as_ref()
-            .and_then(|id| candidates.iter().position(|tree| &tree.row.id == id));
-        let next = match (current, forward) {
-            (None, _) => 0,
-            (Some(i), true) => (i + 1) % candidates.len(),
-            (Some(i), false) => (i + candidates.len() - 1) % candidates.len(),
-        };
-        self.selected = Some(candidates[next].row.id.clone());
-    }
-
-    /// Cycle through independent director roots, restoring the last focused
-    /// agent in each root's tree. A single root retains the previous `g`
-    /// behavior and focuses that director.
-    pub(super) fn focus_director(&mut self) {
-        let roots: Vec<AgentId> = self
-            .director_roots()
-            .into_iter()
-            .map(|root| root.id.clone())
-            .collect();
-        if roots.is_empty() {
-            return;
-        }
-        let current_root = self
-            .selected
-            .as_ref()
-            .and_then(|selected| self.director_root_for(selected));
-        if roots.len() == 1 {
-            if let (Some(selected), Some(root)) = (self.selected.as_ref(), current_root.as_ref()) {
-                self.root_selection.insert(root.clone(), selected.clone());
-            }
-            self.selected = Some(roots[0].clone());
-            self.clamp_tree_scroll();
-            return;
-        }
-        let next = current_root
-            .as_ref()
-            .and_then(|current| roots.iter().position(|root| root == current))
-            .map_or(0, |index| (index + 1) % roots.len());
-        self.select_director_thread(&roots[next]);
-    }
-
     /// Select a root thread. Re-selecting the current root preserves its
     /// focused descendant; switching roots remembers and restores each tree's
     /// last selected agent.

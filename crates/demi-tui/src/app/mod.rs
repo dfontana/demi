@@ -99,8 +99,6 @@ const EDITOR_MAX_CONTENT_ROWS: u16 = 5;
 const EDITOR_MIN_HEIGHT: u16 = 3;
 const PICKER_WIDTH_PERCENT: u16 = 76;
 const PICKER_HEIGHT_PERCENT: u16 = 70;
-const INBOX_LIST_WIDTH_PERCENT: u16 = 35;
-const INBOX_DETAIL_WIDTH_PERCENT: u16 = 100 - INBOX_LIST_WIDTH_PERCENT;
 const INBOX_PROMPT_HEIGHT_PERCENT: u16 = 40;
 const LEADER_POPUP_WIDTH: u16 = 62;
 const LEADER_POPUP_HEIGHT: u16 = 2 + help::LEADER.len().div_ceil(2) as u16;
@@ -596,8 +594,6 @@ struct InboxState {
     index: usize,
     request: Option<RequestId>,
     scroll: usize,
-    /// The wheel moved the inbox list without changing its selection.
-    free_scroll: bool,
     detail_open: bool,
     /// The custom-answer step just sent; only its explicit successor can take focus.
     awaiting_custom_step: Option<(AgentId, RequestId)>,
@@ -676,7 +672,6 @@ struct PopupState {
 #[derive(Default)]
 struct HitRects {
     tree_rect: Rect,
-    inbox_list_rect: Rect,
     board_rect: Rect,
     board_content: Rect,
     /// The last draw used the narrow layout, where one main pane shows at a
@@ -1343,14 +1338,13 @@ impl App {
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
         self.hit_rects.tree_rect = Rect::default();
-        self.hit_rects.inbox_list_rect = Rect::default();
         self.rail.clear_hits();
         let side_chat = !narrow && self.side_tree_has_chat();
         if !side_chat {
             self.rail.cancel_click();
         }
         let show_rail = side_chat && self.rail.collapsed;
-        let [tree_area, right_area] = if narrow {
+        let [tree_area, right_area] = if narrow || self.focus == Focus::Inbox {
             [Rect::default(), body]
         } else {
             let split = if show_rail {
@@ -1360,7 +1354,7 @@ impl App {
             };
             Layout::horizontal([Constraint::Length(split), Constraint::Min(1)]).areas(body)
         };
-        if !narrow {
+        if tree_area.width > 0 {
             if show_rail {
                 self.draw_rail(frame, tree_area);
             } else {

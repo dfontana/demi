@@ -109,7 +109,7 @@ impl App {
             Lifecycle::Queued | Lifecycle::Starting | Lifecycle::Running | Lifecycle::Attached
         ) {
             self.set_status(format!(
-                "Remove {name} refused: it is {}; stop it before removal (space s parks, space x kills)",
+                "Remove {name} refused: it is {}; stop it before removal (space p parks, space k kills)",
                 row.lifecycle.as_str()
             ));
             return;

@@ -229,19 +229,24 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
     terminal.wait_for("second question bell", Duration::from_secs(8), |t| {
         count_bytes(t.output(), b"\x07") == 2
     });
+    terminal.key(b"r");
+    assert!(
+        !terminal.shown("Compose reply"),
+        "bare r opened the Inbox:\n{}",
+        terminal.screen()
+    );
     terminal.key(b" ");
     wait_shown(&mut terminal, "Leader");
-    wait_shown(&mut terminal, "ctrl+r resume all");
     for action in [
         "a attach",
-        "r inbox",
-        "s park",
-        "x kill",
-        "R resume",
-        "ctrl+r resume all",
+        "i inbox",
+        "r resume",
+        "R resume all",
+        "p park",
+        "k kill",
+        "e external review",
         "b Agent board",
         "B Repo boards",
-        "? help",
         "d remove",
     ] {
         assert!(
@@ -250,14 +255,35 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
             terminal.screen()
         );
     }
-    assert!(!terminal.shown("v review"));
-    terminal.key(b"v");
+    for removed in ["s park", "x kill", "ctrl+r resume all"] {
+        assert!(
+            !terminal.shown(removed),
+            "stale leader binding {removed:?}:\n{}",
+            terminal.screen()
+        );
+    }
+    terminal.key(b"?");
     wait_shown(&mut terminal, "Unknown leader key");
     terminal.key(b"?");
     wait_shown(&mut terminal, "Keys");
-    assert!(terminal.shown("needing input"));
-    assert!(terminal.shown("Inbox"));
-    assert!(!terminal.shown("space a"));
+    assert!(terminal.shown("leader key"));
+    assert!(terminal.shown("select request or choice"));
+    for removed in [
+        "needing input",
+        "focus inbox pane",
+        "create a named peer director",
+        "space a",
+        "pgup",
+        "alt+enter",
+        "decline",
+        "return to previous pane",
+    ] {
+        assert!(
+            !terminal.shown(removed),
+            "stale help hint {removed:?}:\n{}",
+            terminal.screen()
+        );
+    }
     terminal.key(b"\x1b[27u");
     terminal.wait_for("help closed", Duration::from_secs(8), |t| !t.shown("Keys"));
     quit_case(&world, &mut terminal);
@@ -311,13 +337,17 @@ fn narrow_terminal_shows_one_pane_at_a_time() {
     }));
     wait_shown(&mut terminal, "inbox 2");
     terminal.key(b"\t");
-    terminal.wait_for("transcript pane focused", Duration::from_secs(8), |t| {
-        !t.shown("Agents") && t.shown("w1 Pi")
-    });
-    terminal.key(b"\t");
-    terminal.wait_for("inbox pane focused", Duration::from_secs(8), |t| {
-        t.shown("Inbox") && !t.shown("w1 Pi")
-    });
+    terminal.wait_for(
+        "transcript pane before Inbox",
+        Duration::from_secs(8),
+        |t| !t.shown("Agents") && t.shown("w1 Pi"),
+    );
+    terminal.key(b" i");
+    terminal.wait_for(
+        "inbox covers the narrow main view",
+        Duration::from_secs(8),
+        |t| t.shown("Inbox") && !t.shown("w1 Pi"),
+    );
     terminal.key(b"\r");
     for text in [
         "From w2",
@@ -368,7 +398,7 @@ fn narrow_terminal_shows_one_pane_at_a_time() {
         t.shown("w3 Pi") && !t.shown("Agents")
     });
     for cancel in [b"\x03".as_slice(), b"\x1b[<65;5;5M", b"\x1b[200~y\x1b[201~"] {
-        terminal.send(b" x");
+        terminal.send(b" k");
         wait_shown(&mut terminal, "Kill w3?");
         terminal.send(cancel);
         wait_shown(&mut terminal, "Kill w3 cancelled");
@@ -377,15 +407,16 @@ fn narrow_terminal_shows_one_pane_at_a_time() {
     assert!(peer.interrupts().is_empty());
     terminal.key(b"?");
     terminal.wait_for("help first column", Duration::from_secs(8), |t| {
-        t.shown("Keys") && t.shown("next pane / focus pane") && !t.shown("decline")
+        t.shown("Keys") && t.shown("leader key") && !t.shown("decline")
     });
     for _ in 0..60 {
         terminal.key(b"j");
     }
     terminal.wait_for("help last column", Duration::from_secs(8), |t| {
-        t.shown("decline")
-            && t.shown("return to previous pane")
-            && !t.shown("next pane / focus pane")
+        t.shown("select request or choice")
+            && !t.shown("decline")
+            && !t.shown("return to previous pane")
+            && !t.shown("focus pane")
     });
     terminal.key(b"\x1b[27u");
     terminal.wait_for("help closed", Duration::from_secs(8), |t| !t.shown("Keys"));
@@ -487,10 +518,14 @@ fn snapshot_race_keeps_rows_and_inbox_pushes_that_arrive_during_the_list_fetch()
     });
     assert_eq!(peer.call_count("agents.list"), 1);
     assert_eq!(peer.call_count("requests.list"), 1);
-    terminal.key(b"r");
+    terminal.key(b" i");
+    wait_shown(&mut terminal, "Inbox");
+    terminal.key(b"\r");
     terminal.wait_for("snapshot question", Duration::from_secs(8), |t| {
         t.shown("Compose reply R") && t.shown("default-R")
     });
+    // Insert → Normal → request list → the pane that opened Inbox.
+    terminal.key(b"\x1b[27u\x1b[27u\x1b[27u");
     quit_case(&world, &mut terminal);
 }
 
@@ -574,7 +609,9 @@ fn backspace_bytes_and_protocol_repeats_edit_once_per_event_across_terminal_susp
     }
 
     peer.open_request(ScriptedPeer::text_request("BS", "w1"));
-    terminal.key(b"\x1b[27u\x1b[27ur");
+    terminal.key(b"\x1b[27u\x1b[27u i");
+    wait_shown(&mut terminal, "Inbox");
+    terminal.key(b"\r");
     terminal.wait_for("inbox editor", Duration::from_secs(8), |t| {
         t.shown("default-BS")
     });
@@ -853,7 +890,7 @@ fn footer_spinner_animates_silent_requests_and_active_turns_then_clears() {
     peer.release_control(1);
     stopped(&mut terminal, "spinner control refused");
     assert!(!terminal.shown("/name Rejected"));
-    terminal.key(b"\x1b[27u\x1b[27u x");
+    terminal.key(b"\x1b[27u\x1b[27u k");
     stopped(&mut terminal, "Kill w1?");
     terminal.key(b"n");
     stopped(&mut terminal, "Kill w1 cancelled");
@@ -866,10 +903,56 @@ fn footer_spinner_animates_silent_requests_and_active_turns_then_clears() {
 #[test]
 fn inbox_refresh_resets_removed_request_draft_and_external_editor_redraws() {
     let (world, peer, mut terminal) = adversarial_world("inbox", 28, 110);
-    terminal.key(b"r");
+    terminal.key(b"iordinary prompt draft");
+    terminal.key(b"\x1b[27u\x1b[27u");
+    wait_shown(&mut terminal, "ordinary prompt draft");
+    terminal.key(b" i");
+    terminal.wait_for(
+        "Inbox covers wide main view and keeps composer",
+        Duration::from_secs(8),
+        |t| t.shown("Inbox") && t.shown("ordinary prompt draft") && !t.shown("w1 Pi"),
+    );
+    // Pointer input on the Inbox list (including a wheel event) cannot select
+    // or open a request; navigation is keyboard-only.
+    terminal.send(b"\x1b[<0;2;3M\x1b[<0;2;3m\x1b[<64;2;3M");
+    terminal.key(b"\r");
     terminal.wait_for("first request form", Duration::from_secs(8), |t| {
-        t.shown("Compose reply A")
+        t.shown("Compose reply A") && t.shown("From w1") && t.shown("ordinary prompt draft")
     });
+    terminal.key(b"\x1b[27u\x1b[27u");
+    terminal.wait_for(
+        "Escape returns to the Inbox list",
+        Duration::from_secs(8),
+        |t| {
+            t.shown("Inbox")
+                && t.shown("Compose reply B")
+                && !t.shown("From w1")
+                && t.shown("ordinary prompt draft")
+        },
+    );
+    // Clicking the separate ordinary composer restores message-input focus,
+    // while clicks and wheels inside the Inbox outline above were ignored.
+    let prompt_row = terminal
+        .screen_rows()
+        .iter()
+        .position(|row| row.contains("NORMAL"))
+        .expect("visible composer mode line");
+    let click_prompt = format!("\x1b[<0;3;{}M\x1b[<0;3;{}m", prompt_row + 1, prompt_row + 1);
+    terminal.send(click_prompt.as_bytes());
+    terminal.wait_for(
+        "ordinary composer receives pointer focus",
+        Duration::from_secs(8),
+        |t| !t.shown("Inbox") && t.shown("w1 Pi") && t.shown("ordinary prompt draft"),
+    );
+    terminal.key(b"\x1b[27u\x1b[27u i");
+    wait_shown(&mut terminal, "Inbox");
+    terminal.key(b"\r");
+    terminal.wait_for(
+        "request reopened after returning from composer",
+        Duration::from_secs(8),
+        |t| t.shown("Compose reply A") && t.shown("From w1"),
+    );
+    terminal.key(b"i");
     terminal.paste(b" DRAFT FOR A");
     wait_shown(&mut terminal, "default-A DRAFT FOR A");
     peer.close_request("A");
@@ -911,7 +994,9 @@ fn inbox_refresh_resets_removed_request_draft_and_external_editor_redraws() {
 #[test]
 fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() {
     let (world, peer, mut terminal) = adversarial_world("cancel", 28, 110);
-    terminal.key(b"r");
+    terminal.key(b" i");
+    wait_shown(&mut terminal, "Inbox");
+    terminal.key(b"\r");
     wait_shown(&mut terminal, "default-B");
     terminal.key(b"[]x");
     wait_shown(&mut terminal, "default-B[]x");
@@ -940,7 +1025,9 @@ fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() {
 #[test]
 fn inbox_pending_editor_command_gets_question_mark_before_help() {
     let (world, peer, mut terminal) = adversarial_world("inbox-help", 28, 110);
-    terminal.key(b"r");
+    terminal.key(b" i");
+    wait_shown(&mut terminal, "Inbox");
+    terminal.key(b"\r");
     terminal.wait_for("request editor", Duration::from_secs(8), |t| {
         t.shown("Compose reply B") && t.shown("default-B")
     });
@@ -1458,7 +1545,9 @@ fn tui_sends_from_editor_and_restores_the_terminal() {
     tui.wait_for("worker row and inbox", WAIT, |p| {
         p.shown("w1") && p.shown("inbox 1")
     });
-    tui.send(b"r");
+    tui.send(b" i");
+    wait_shown(&mut tui, "Inbox");
+    tui.send(b"\r");
     tui.wait_for("captured selection prompt", WAIT, |p| {
         p.shown("Which color?")
     });
@@ -1467,7 +1556,7 @@ fn tui_sends_from_editor_and_restores_the_terminal() {
         p.shown("inbox 0") && !p.shown("Which color?")
     });
     world.idle("w1");
-    tui.send(&[pty::ESC, b"j"].concat());
+    tui.send(&[pty::ESC, pty::ESC, b"j"].concat());
     tui.wait_for("answer visible in selected transcript", WAIT, |p| {
         p.shown("thanks for choosing blue")
     });
@@ -1538,11 +1627,9 @@ fn custom_answer_journey(columns: u16) {
     world.until("w1", "question is open", |r| r["openRequests"] == 1);
     let mut tui = TuiPty::spawn(&world, 30, columns, &[]);
     wait_shown(&mut tui, "inbox 1");
-    tui.send(b"r");
-    if columns == 65 {
-        wait_shown(&mut tui, "Enter open");
-        tui.send(b"\r");
-    }
+    tui.send(b" i");
+    wait_shown(&mut tui, "Inbox");
+    tui.send(b"\r");
     wait_shown(&mut tui, "A preview");
     tui.send(b"jj\r");
     let release = first_input.wait_for_peer();
@@ -1858,9 +1945,10 @@ fn tui_rail_switches_real_peer_threads_and_restores_the_descendant_draft() {
     let descendant_restored = |t: &TuiPty| {
         t.shown("rail-child Pi") && t.shown("Descendant draft") && !t.shown("Peer draft")
     };
-    tui.send(&[pty::ESC, pty::ESC, b"g"].concat());
+    // Switch back through the visible sidebar instead of the removed `g` key.
+    tui.send(PRIMARY_ROW);
     tui.wait_for(
-        "g restores the child and only its draft",
+        "sidebar restores the child and only its draft",
         WAIT,
         descendant_restored,
     );
@@ -2240,10 +2328,10 @@ fn tui_parks_kills_with_confirmation_resumes_and_resumes_all() {
     }
     let mut terminal = TuiPty::spawn(&world, 28, 140, &[]);
     wait_shown(&mut terminal, "w4");
-    terminal.send(b"j s");
+    terminal.send(b"j p");
     wait_for_world(&world, "w1", "parked", Duration::from_secs(10));
     wait_shown(&mut terminal, "Parked w1");
-    terminal.send(b"j x");
+    terminal.send(b"j k");
     wait_shown(
         &mut terminal,
         "Kill w2? It ends the process now. y confirms",
@@ -2251,10 +2339,10 @@ fn tui_parks_kills_with_confirmation_resumes_and_resumes_all() {
     terminal.key(b"n");
     wait_shown(&mut terminal, "Kill w2 cancelled");
     assert_eq!(world.row("w2")["lifecycle"]["state"], "running");
-    terminal.send(b" xy");
+    terminal.send(b" ky");
     wait_for_world(&world, "w2", "stopped", Duration::from_secs(10));
     wait_shown(&mut terminal, "Killed w2");
-    terminal.send(b"k xy");
+    terminal.send(b"k ky");
     wait_for_world(&world, "w1", "stopped", Duration::from_secs(10));
     wait_shown(&mut terminal, "Killed w1");
     let id = world.row("w3")["id"].as_str().unwrap().to_owned();
@@ -2263,15 +2351,15 @@ fn tui_parks_kills_with_confirmation_resumes_and_resumes_all() {
     let id = world.row("w4")["id"].as_str().unwrap().to_owned();
     kill_pid(pi_pid(&world, &id, 1), Signal::SIGKILL);
     wait_for_world(&world, "w4", "interrupted", Duration::from_secs(10));
-    terminal.send(b"jj R");
+    terminal.send(b"jj r");
     wait_for_world(&world, "w3", "running", Duration::from_secs(10));
     wait_shown(&mut terminal, "Resumed w3");
-    terminal.send(b" R");
+    terminal.send(b" r");
     wait_shown(&mut terminal, "Resume w3 refused: ");
     let id = world.row("w3")["id"].as_str().unwrap().to_owned();
     kill_pid(pi_pid(&world, &id, 2), Signal::SIGKILL);
     wait_for_world(&world, "w3", "interrupted", Duration::from_secs(10));
-    terminal.send(b" \x12");
+    terminal.send(b" R");
     wait_for_world(&world, "w3", "running", Duration::from_secs(10));
     wait_for_world(&world, "w4", "running", Duration::from_secs(10));
     wait_shown(&mut terminal, "Resumed all 2 agents");
@@ -2636,17 +2724,29 @@ fn tui_launches_named_peer_switches_transcripts_and_preserves_primary_without_pa
     terminal.wait_for("peer prompt and reply", WAIT, |t| t.shown("peer reply"));
     world.idle("Peer");
 
-    // Leave the Helix input with two Esc presses, cycle roots from the tree,
-    // and return to the selected root's input/transcript in the narrow layout.
-    terminal.send(&[pty::ESC, pty::ESC, b"gi"].concat());
+    // In the narrow layout, selecting a visible tree row opens its transcript.
+    let select_root = |terminal: &mut TuiPty, root: &str| {
+        wait_shown(terminal, "Agents");
+        let label = format!("D {root} ");
+        let row = terminal
+            .screen_rows()
+            .iter()
+            .position(|line| line.starts_with('│') && line.contains(&label))
+            .expect("visible director tree row")
+            + 1;
+        terminal.key(format!("\x1b[<0;4;{row}M\x1b[<0;4;{row}m").as_bytes());
+    };
+    terminal.key(&[pty::ESC, pty::ESC].concat());
+    select_root(&mut terminal, "director");
     terminal.wait_for("primary thread and its saved draft", WAIT, |t| {
         t.shown("primary reply") && t.shown("Primary draft")
     });
-    // The older root sorts before both: two g presses return from the primary to Peer.
-    terminal.send(&[pty::ESC, pty::ESC, b"ggi"].concat());
+    terminal.key(pty::ESC);
+    select_root(&mut terminal, "Peer");
     terminal.wait_for("peer transcript restored", WAIT, |t| {
         t.shown("peer reply") && t.shown("Peer Pi") && !t.shown("Primary draft")
     });
+    terminal.key(b"i");
 
     let primary = world.row("director");
     assert_eq!(primary["id"], primary_id);

@@ -8,7 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, Widget};
+use ratatui::widgets::{Block, BorderType, Widget};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::editor::layout::{
@@ -46,23 +46,41 @@ pub(crate) fn draw(
     buf: &mut Buffer,
     border: Style,
 ) -> Option<Position> {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .title_bottom(mode_line(editor));
+    let inner = block.inner(area);
+    block.render(area, buf);
+    draw_content(editor, inner, buf)
+}
+
+/// Draw an answer inside the inbox's existing outline.
+pub(crate) fn draw_inline(editor: &mut Editor, area: Rect, buf: &mut Buffer) -> Option<Position> {
+    let height = area.height.saturating_sub(1);
+    if area.height > 0 && area.width > 0 {
+        let mode_area = Rect::new(area.x, area.y + height, area.width, 1);
+        mode_line(editor).render(mode_area, buf);
+    }
+    let inner = Rect::new(area.x, area.y, area.width, height);
+    editor.set_viewport_width((inner.width as usize).saturating_sub(CURSOR_COLUMNS));
+    draw_content(editor, inner, buf)
+}
+
+fn mode_line(editor: &Editor) -> Line<'static> {
     let label = editor.mode_label();
     let label_style = match editor.mode() {
         Mode::Insert => theme::MUTED,
         Mode::Normal => theme::OWNER,
         Mode::Select => theme::EDITOR_SELECT_MODE,
     };
-    let bottom = match editor.prompt() {
+    match editor.prompt() {
         Some(prompt) => Line::from(format!(" s/ {prompt}█ ")).left_aligned(),
         None => Line::styled(format!(" {label} "), label_style).right_aligned(),
-    };
-    let block = Block::new()
-        .borders(Borders::ALL)
-        .border_style(border)
-        .title_bottom(bottom);
-    let inner = block.inner(area);
-    block.render(area, buf);
+    }
+}
 
+fn draw_content(editor: &Editor, inner: Rect, buf: &mut Buffer) -> Option<Position> {
     if inner.width == 0 || inner.height == 0 {
         return None;
     }

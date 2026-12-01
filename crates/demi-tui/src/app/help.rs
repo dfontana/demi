@@ -20,70 +20,50 @@ pub(super) enum LeaderAction {
     ResumeAll,
     Board,
     RepoBoards,
-    Help,
 }
 
 pub(super) struct LeaderBinding {
     key: char,
-    /// Whether Control is held; other modifiers don't matter.
-    ctrl: bool,
     pub(super) action: LeaderAction,
     label: &'static str,
 }
 
 impl LeaderBinding {
-    const fn new(key: char, ctrl: bool, action: LeaderAction, label: &'static str) -> Self {
-        Self {
-            key,
-            ctrl,
-            action,
-            label,
-        }
+    const fn new(key: char, action: LeaderAction, label: &'static str) -> Self {
+        Self { key, action, label }
     }
 
     pub(super) fn matches(&self, key: KeyEvent) -> bool {
         key.code == CrosstermKeyCode::Char(self.key)
-            && key.modifiers.contains(KeyModifiers::CONTROL) == self.ctrl
-    }
-
-    /// The key as the popup shows it: ` a ` for a single key, `ctrl+r `.
-    fn key_label(&self) -> String {
-        if self.ctrl {
-            format!("ctrl+{} ", self.key)
-        } else {
-            format!(" {} ", self.key)
-        }
+            && !key.modifiers.contains(KeyModifiers::CONTROL)
     }
 }
 
 /// The built-in leader bindings, in popup order. Leader actions live only in
 /// the which-key popup, not in help (DESIGN §12).
 pub(super) const LEADER: &[LeaderBinding] = &[
-    LeaderBinding::new('a', false, LeaderAction::Attach, "attach"),
-    LeaderBinding::new('e', false, LeaderAction::Review, "external review"),
-    LeaderBinding::new('n', false, LeaderAction::NewDirector, "new root"),
-    LeaderBinding::new('r', false, LeaderAction::Inbox, "inbox"),
-    LeaderBinding::new('s', false, LeaderAction::Park, "park"),
-    LeaderBinding::new('x', false, LeaderAction::Kill, "kill"),
-    LeaderBinding::new('R', false, LeaderAction::Resume, "resume"),
-    LeaderBinding::new('b', false, LeaderAction::Board, "Agent board"),
-    LeaderBinding::new('B', false, LeaderAction::RepoBoards, "Repo boards"),
-    LeaderBinding::new('r', true, LeaderAction::ResumeAll, "resume all"),
-    LeaderBinding::new('?', false, LeaderAction::Help, "help"),
-    LeaderBinding::new('d', false, LeaderAction::Remove, "remove"),
+    LeaderBinding::new('a', LeaderAction::Attach, "attach"),
+    LeaderBinding::new('e', LeaderAction::Review, "external review"),
+    LeaderBinding::new('n', LeaderAction::NewDirector, "new root"),
+    LeaderBinding::new('i', LeaderAction::Inbox, "inbox"),
+    LeaderBinding::new('r', LeaderAction::Resume, "resume"),
+    LeaderBinding::new('R', LeaderAction::ResumeAll, "resume all"),
+    LeaderBinding::new('p', LeaderAction::Park, "park"),
+    LeaderBinding::new('k', LeaderAction::Kill, "kill"),
+    LeaderBinding::new('b', LeaderAction::Board, "Agent board"),
+    LeaderBinding::new('B', LeaderAction::RepoBoards, "Repo boards"),
+    LeaderBinding::new('d', LeaderAction::Remove, "remove"),
 ];
 
-/// The help overlay's sections. The page step is `PAGE_ROWS` (a test keeps
-/// them in step).
 const HELP: &[(&str, &[(&str, &str)])] = &[
     (
-        "Anywhere (outside typing)",
+        "Anywhere (outside typing or Board)",
         &[
-            ("tab, click", "next pane / focus pane"),
-            ("space n", "create a named peer director"),
+            ("tab", "next pane"),
+            ("esc", "back"),
+            ("space", "leader key"),
             ("shift+tab", "cycle thinking level"),
-            ("i", "type a message"),
-            ("r", "focus inbox pane"),
+            ("i", "type a message (agents/chat)"),
             ("?", "this help"),
             ("ctrl+c", "interrupt agent"),
             ("q", "quit (agents pane)"),
@@ -92,56 +72,36 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "Agents",
         &[
-            ("j/k", "next/prev agent"),
-            ("J/K", "next/prev needing input"),
-            ("pgup/pgdn", "move 10 agents"),
-            ("enter", "fold (narrow: open transcript)"),
+            ("j/k, ↑/↓", "next/prev agent"),
             ("h/l, ←/→", "fold/unfold subagents"),
-            ("double-click sidebar", "toggle director rail (wide chat)"),
-            ("g", "next peer root (restores its selection)"),
         ],
     ),
     (
         "Transcript",
-        &[
-            ("j/k, pgup/pgdn", "scroll"),
-            (",/.", "prev/next expandable row"),
-            ("enter/click", "expand/collapse"),
-            ("esc", "back to agents (narrow)"),
-        ],
+        &[("j/k, ↑/↓", "scroll"), (",/.", "prev/next expandable row")],
     ),
     (
         "Message",
         &[
-            ("enter", "send"),
-            ("alt+enter", "send follow-up"),
-            ("shift+enter, ctrl+j", "new line"),
-            ("esc", "normal mode / leave input"),
+            ("ctrl+j", "new line"),
             ("ctrl+g", "edit in $EDITOR"),
             ("alt+shift+s, alt+ctrl+s", "stash / restore prompt"),
             ("/", "slash commands: ↑/↓ choose, tab complete"),
-            ("@", "paths: ↑/↓ choose, tab/enter insert, esc close"),
-            ("/model, /thinking + space", "open the picker"),
+            ("@", "paths: ↑/↓ choose, tab insert"),
         ],
     ),
     (
         "Board",
         &[
             ("j/k, ↑/↓", "select or scroll"),
-            ("enter", "open repository / thread / More…"),
             ("ctrl+r", "refresh from first page"),
-            ("esc", "back / close board"),
         ],
     ),
     (
         "Inbox",
         &[
-            ("j/k, enter", "choose/answer"),
-            ("y/n", "yes/no"),
-            ("x, ctrl+x", "decline"),
+            ("j/k, ↑/↓", "select request or choice"),
             ("alt+←/→", "prev/next request"),
-            ("wheel/click", "scroll/select request"),
-            ("esc", "return to previous pane"),
         ],
     ),
 ];
@@ -165,7 +125,7 @@ pub(super) fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect) {
         .map(|row| {
             let mut spans = Vec::new();
             for (column, binding) in row.iter().enumerate() {
-                spans.push(Span::styled(binding.key_label(), theme::ACCENT));
+                spans.push(Span::styled(format!(" {} ", binding.key), theme::ACCENT));
                 spans.push(if column == 0 && row.len() == 2 {
                     Span::raw(format!("{:<9}", binding.label))
                 } else {
@@ -189,7 +149,7 @@ pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16)
     // otherwise one scrolling column, so no entry is ever clipped.
     let mut lines = [Vec::new(), Vec::new()];
     for (i, (section, keys)) in HELP.iter().enumerate() {
-        // Anywhere, Agents and Transcript left; Message and Inbox right.
+        // Anywhere, Agents and Transcript left; Message, Board and Inbox right.
         let column = usize::from(i >= 3);
         lines[column].push(Line::from(*section).bold());
         for (key, what) in *keys {
@@ -221,7 +181,7 @@ pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16)
     let height = lines[0].len().max(lines[1].len()) + 2;
     if width > area.width as usize || height > area.height as usize {
         let modal = Rect::new(area.x, area.y, area.width, area.height);
-        let block = Block::bordered().title(" Keys · j/k scroll · esc closes ");
+        let block = Block::bordered().title(" Keys · j/k scroll ");
         let inner = block.inner(modal);
         let mut lines = Vec::new();
         for (section, keys) in HELP {
@@ -260,7 +220,7 @@ pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16)
         width,
         height,
     );
-    let block = Block::bordered().title(" Keys · esc / ? closes ");
+    let block = Block::bordered().title(" Keys ");
     let inner = block.inner(modal);
     frame.render_widget(Clear, modal);
     frame.render_widget(block, modal);

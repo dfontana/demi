@@ -49,10 +49,7 @@ impl App {
         } else if self.focus == Focus::Input {
             self.editor.paste(text);
             self.editor_revision += 1;
-        } else if self.focus == Focus::Inbox
-            && self.inbox_editor_active()
-            && (!self.hit_rects.narrow || self.inbox.detail_open)
-        {
+        } else if self.focus == Focus::Inbox && self.inbox_editor_active() {
             self.inbox.editor.paste(text);
             self.inbox.revision += 1;
         }
@@ -125,34 +122,6 @@ impl App {
                 }
                 _ => {}
             }
-            return;
-        }
-        if self.focus == Focus::Inbox
-            && let MouseEventKind::Down(Left) = kind
-            && self.hit_rects.inbox_list_rect.contains(Position::new(x, y))
-        {
-            let index =
-                self.inbox.scroll + y.saturating_sub(self.hit_rects.inbox_list_rect.y) as usize;
-            if index < self.inbox.requests.len() {
-                self.inbox.awaiting_custom_step = None;
-                if index != self.inbox.index {
-                    self.inbox.index = index;
-                    self.refresh_form();
-                    self.reset_inbox_editor();
-                } else {
-                    self.inbox.free_scroll = false;
-                }
-                self.dirty = true;
-            }
-            return;
-        }
-        if self.focus == Focus::Inbox
-            && matches!(kind, MouseEventKind::ScrollDown | MouseEventKind::ScrollUp)
-            && self.hit_rects.inbox_list_rect.contains(Position::new(x, y))
-        {
-            self.inbox.scroll = wheel(self.inbox.scroll, kind);
-            self.inbox.free_scroll = true;
-            self.dirty = true;
             return;
         }
         if let MouseEventKind::Down(Left) = kind

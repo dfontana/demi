@@ -97,7 +97,7 @@ fn peer_roots() -> Vec<AgentRow> {
 }
 
 #[test]
-fn peer_thread_switch_uses_natural_root_order_and_restores_each_selection() {
+fn peer_thread_switch_restores_each_selection() {
     let mut app = app(peer_roots(), "worker-2");
     app.select_director_thread(&AgentId::from("thread-2"));
     assert_eq!(
@@ -106,14 +106,10 @@ fn peer_thread_switch_uses_natural_root_order_and_restores_each_selection() {
         "same-root click preserves descendant"
     );
 
-    app.focus_director();
-    assert_eq!(
-        app.selected,
-        Some("thread-10".into()),
-        "natural ordering advances 2 → 10"
-    );
+    app.select_director_thread(&AgentId::from("thread-10"));
+    assert_eq!(app.selected, Some("thread-10".into()));
     app.selected = Some("worker-10".into());
-    app.focus_director();
+    app.select_director_thread(&AgentId::from("thread-2"));
     assert_eq!(
         app.selected,
         Some("worker-2".into()),
@@ -137,19 +133,6 @@ fn native_selection_changes_are_remembered_when_leaving_a_root() {
 
     app.select_director_thread(&AgentId::from("thread-2"));
     assert_eq!(app.selected, Some("worker-2".into()));
-}
-
-#[test]
-fn one_root_g_still_focuses_the_primary_director() {
-    let mut app = app(
-        vec![
-            agent("root", "Demi", None, json!({"role":"director"})),
-            agent("worker", "worker", Some("root"), json!({})),
-        ],
-        "worker",
-    );
-    app.focus_director();
-    assert_eq!(app.selected, Some("root".into()));
 }
 
 /// Draws the whole TUI; returns the buffer and the tree pane.

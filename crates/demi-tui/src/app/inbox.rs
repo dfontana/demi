@@ -1,7 +1,4 @@
-use super::{
-    App, ExternalEditorTarget, Focus, INBOX_DETAIL_WIDTH_PERCENT, INBOX_LIST_WIDTH_PERCENT,
-    INBOX_PROMPT_HEIGHT_PERCENT, scroll_into_view,
-};
+use super::{App, ExternalEditorTarget, Focus, INBOX_PROMPT_HEIGHT_PERCENT, scroll_into_view};
 use crate::editor::{self, Editor, Outcome};
 use crate::worker::{Work, Worker};
 use crossterm::event::KeyCode as CrosstermKeyCode;
@@ -35,6 +32,13 @@ impl App {
     pub(super) fn open_inbox(&mut self) {
         self.prior_focus = self.focus;
         self.focus = Focus::Inbox;
+        // The next draw gives Inbox the main view and redraws the separate
+        // composer. Until then, none of the old chat hit targets apply.
+        self.hit_rects.tree_rect = Rect::default();
+        self.hit_rects.input_rect = Rect::default();
+        self.hit_rects.transcript_inner = Rect::default();
+        self.hit_rects.slash_popup = None;
+        self.tree_resizing = false;
         self.inbox.detail_open = false;
         self.inbox.awaiting_custom_step = None;
         self.clamp_inbox();
@@ -90,11 +94,15 @@ impl App {
             return;
         }
         let n = self.inbox.requests.len();
-        self.inbox.index = if step < 0 {
+        let next = if step < 0 {
             (self.inbox.index + n - 1) % n
         } else {
             (self.inbox.index + 1) % n
         };
+        if next == self.inbox.index {
+            return;
+        }
+        self.inbox.index = next;
         self.inbox.choice_index = 0;
         self.refresh_form();
         self.reset_inbox_editor();
@@ -106,7 +114,6 @@ impl App {
             .requests
             .get(self.inbox.index)
             .map(|r| r.id.clone());
-        self.inbox.free_scroll = false;
         self.inbox.revision += 1;
         self.inbox.choice_index = 0;
         self.inbox.choice_scroll = 0;
@@ -128,7 +135,7 @@ impl App {
             }
             return;
         }
-        if self.hit_rects.narrow && !self.inbox.detail_open {
+        if !self.inbox.detail_open {
             self.inbox_list_key(key);
         } else {
             self.inbox_detail_key(key, worker);
@@ -150,10 +157,10 @@ impl App {
         true
     }
 
-    /// Esc outside a custom input closes narrow detail or leaves the inbox.
+    /// Esc outside a custom input closes the request or leaves the inbox.
     fn inbox_escape(&mut self) {
         self.inbox.awaiting_custom_step = None;
-        if self.hit_rects.narrow && self.inbox.detail_open {
+        if self.inbox.detail_open {
             self.inbox.detail_open = false;
         } else {
             self.focus = self.prior_focus;
@@ -189,11 +196,7 @@ impl App {
             return;
         }
         let text_form = self.inbox_editor_active();
-        if self.hit_rects.narrow
-            && self.inbox.detail_open
-            && key.code == CrosstermKeyCode::Esc
-            && (!text_form || !self.inbox.editor.is_inserting())
-        {
+        if key.code == CrosstermKeyCode::Esc && (!text_form || !self.inbox.editor.is_inserting()) {
             self.inbox_common_key(key);
             return;
         }
@@ -287,7 +290,7 @@ impl App {
             .selected_form()
             .filter(|form| cancel || form.is_text || !form.choices.is_empty())
         else {
-            self.set_status("This request kind is not supported here; cancel with x".into());
+            self.set_status("This request kind is not supported here".into());
             return;
         };
         let answer = if form.is_text {
@@ -335,90 +338,44 @@ impl App {
     }
 
     pub(super) fn inbox_editor_active(&self) -> bool {
-        self.inbox.awaiting_custom_step.is_none()
+        self.inbox.detail_open
+            && self.inbox.awaiting_custom_step.is_none()
             && self.selected_form().is_some_and(|form| form.is_text)
     }
 
     pub(super) fn draw_inbox(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let narrow = self.hit_rects.narrow;
-        let narrow_detail = narrow && self.inbox.detail_open;
-        let total = self.inbox.requests.len();
-        let position = self.inbox.index.saturating_add(1).min(total);
-        let title = match (narrow, narrow_detail) {
-            (true, false) => {
-                format!(" Inbox {position}/{total} · j/k select · Enter open · Esc back ")
-            }
-            (true, true) => {
-                let back = if self.inbox.awaiting_custom_step.is_none()
-                    && self
-                        .selected_form()
-                        .is_some_and(|form| form.is_custom_input)
-                {
-                    "choices"
-                } else {
-                    "list"
-                };
-                format!(" Request {position}/{total} · Esc {back} ")
-            }
-            (false, _) => {
-                format!(" Inbox {position}/{total} · alt+←/→ request · ctrl+x cancel · esc back ")
-            }
-        };
         let outer = Block::default()
-            .title(title)
+            .title(" Inbox ")
             .borders(Borders::ALL)
             .border_style(theme::ATTENTION);
         let inner = outer.inner(area);
         frame.render_widget(outer, area);
-        let parts = if narrow_detail {
-            Layout::vertical([Constraint::Length(0), Constraint::Min(1)]).split(inner)
-        } else if narrow {
-            Layout::vertical([Constraint::Min(1), Constraint::Length(0)]).split(inner)
+        if !self.inbox.detail_open {
+            self.draw_inbox_list(frame, inner);
         } else {
-            Layout::horizontal([
-                Constraint::Percentage(INBOX_LIST_WIDTH_PERCENT),
-                Constraint::Percentage(INBOX_DETAIL_WIDTH_PERCENT),
-            ])
-            .split(inner)
-        };
-        let list_block = if narrow {
-            Block::default()
-        } else {
-            Block::bordered().title(" Requests ")
-        };
-        self.hit_rects.inbox_list_rect = if narrow_detail {
-            Rect::default()
-        } else if narrow {
-            inner
-        } else {
-            list_block.inner(parts[0])
-        };
-        let detail_block = if narrow {
-            Block::default()
-        } else {
-            Block::bordered().title(" Request ")
-        };
-        let detail = if narrow {
-            parts[1]
-        } else {
-            detail_block.inner(parts[1])
-        };
-        if !narrow {
-            frame.render_widget(detail_block, parts[1]);
+            self.draw_inbox_detail(frame, inner);
         }
+    }
 
-        let list_height = self.hit_rects.inbox_list_rect.height as usize;
+    fn draw_inbox_list(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        if self.inbox.requests.is_empty() {
+            frame.render_widget(Paragraph::new("No open requests"), area);
+            return;
+        }
+        if area.is_empty() {
+            return;
+        }
+        let list_height = usize::from(area.height);
         let max_scroll = self.inbox.requests.len().saturating_sub(list_height);
         self.inbox.scroll = self.inbox.scroll.min(max_scroll);
-        if !self.inbox.free_scroll && list_height > 0 {
-            scroll_into_view(&mut self.inbox.scroll, self.inbox.index, list_height);
-        }
+        scroll_into_view(&mut self.inbox.scroll, self.inbox.index, list_height);
         let list_items = self
             .inbox
             .requests
             .iter()
             .enumerate()
             .skip(self.inbox.scroll)
+            .take(list_height)
             .map(|(i, request)| {
                 let agent = self
                     .agents
@@ -438,12 +395,10 @@ impl App {
                 ListItem::new(line.style(style))
             })
             .collect::<Vec<_>>();
-        if !narrow_detail {
-            frame.render_widget(List::new(list_items).block(list_block), parts[0]);
-        }
-        if narrow && !self.inbox.detail_open {
-            return;
-        }
+        frame.render_widget(List::new(list_items), area);
+    }
+
+    fn draw_inbox_detail(&mut self, frame: &mut ratatui::Frame<'_>, detail: Rect) {
         if self.inbox.awaiting_custom_step.is_some() {
             frame.render_widget(
                 Paragraph::new("Waiting for the next question step…"),
@@ -455,26 +410,22 @@ impl App {
             frame.render_widget(Paragraph::new("No open requests"), detail);
             return;
         };
-        let content = Layout::vertical([
+        let [prompt_area, answer_area] = Layout::vertical([
             Constraint::Percentage(INBOX_PROMPT_HEIGHT_PERCENT),
-            Constraint::Length(1),
             Constraint::Min(3),
         ])
-        .split(detail);
-        let mut detail_lines: Vec<_> = Vec::new();
-        if narrow_detail {
-            let asker = self
-                .inbox
-                .requests
-                .get(self.inbox.index)
-                .and_then(|request| {
-                    self.agents
-                        .iter()
-                        .find(|agent| agent.id == request.agent_id)
-                })
-                .map_or("?", |agent| agent.name.as_str());
-            detail_lines.push(Line::styled(format!("From {asker}"), theme::MUTED));
-        }
+        .areas(detail);
+        let asker = self
+            .inbox
+            .requests
+            .get(self.inbox.index)
+            .and_then(|request| {
+                self.agents
+                    .iter()
+                    .find(|agent| agent.id == request.agent_id)
+            })
+            .map_or("?", |agent| agent.name.as_str());
+        let mut detail_lines = vec![Line::styled(format!("From {asker}"), theme::MUTED)];
         detail_lines.extend(
             form.message
                 .lines()
@@ -486,14 +437,13 @@ impl App {
                     .map(|l| Line::styled(l.to_owned(), theme::MUTED)),
             );
         }
-        detail_lines.push(Line::styled("PgUp/PgDn scroll prompt", theme::MUTED));
         let prompt_rows: Vec<_> = detail_lines
             .into_iter()
-            .flat_map(|line| demi_render::wrap::wrap_line(line, content[0].width as usize))
+            .flat_map(|line| demi_render::wrap::wrap_line(line, prompt_area.width as usize))
             .collect();
         let max_scroll = prompt_rows
             .len()
-            .saturating_sub(content[0].height as usize)
+            .saturating_sub(prompt_area.height as usize)
             .min(u16::MAX as usize) as u16;
         self.inbox.prompt_scroll = self.inbox.prompt_scroll.min(max_scroll);
         frame.render_widget(
@@ -501,35 +451,18 @@ impl App {
                 prompt_rows
                     .into_iter()
                     .skip(self.inbox.prompt_scroll as usize)
-                    .take(content[0].height as usize)
+                    .take(prompt_area.height as usize)
                     .collect::<Vec<_>>(),
             ),
-            content[0],
+            prompt_area,
         );
-        // How to answer this form; ctrl+x cancels every kind (the status
-        // stays in the footer).
-        let hint = if form.is_custom_input {
-            "enter submit · esc choices"
-        } else if form.is_text {
-            "enter submit · ctrl+x cancel"
-        } else {
-            "j/k choose · enter answer · ctrl+x cancel"
-        };
-        frame.render_widget(Paragraph::new(hint).style(theme::MUTED), content[1]);
         if form.is_text {
-            self.inbox
-                .editor
-                .set_viewport_width(editor::content_width(content[2].width));
-            if let Some(cursor) = editor::draw(
-                &self.inbox.editor,
-                content[2],
-                frame.buffer_mut(),
-                theme::ATTENTION,
-            ) {
+            if let Some(cursor) =
+                editor::draw_inline(&mut self.inbox.editor, answer_area, frame.buffer_mut())
+            {
                 frame.set_cursor_position(cursor);
             }
         } else {
-            let choices_area = content[2];
             let mut lines = Vec::new();
             let mut selected_row = 0;
             for (i, choice) in form.choices.iter().enumerate() {
@@ -545,16 +478,16 @@ impl App {
                 let mark = if selected { theme::SELECTED_GLYPH } else { " " };
                 lines.extend(demi_render::wrap::wrap_line(
                     Line::styled(format!("{mark} {}. {}", i + 1, choice.label), style),
-                    choices_area.width as usize,
+                    answer_area.width as usize,
                 ));
                 if let Some(description) = &choice.description {
                     lines.extend(demi_render::wrap::wrap_line(
                         Line::styled(description.clone(), theme::MUTED),
-                        choices_area.width as usize,
+                        answer_area.width as usize,
                     ));
                 }
             }
-            let height = choices_area.height as usize;
+            let height = answer_area.height as usize;
             scroll_into_view(&mut self.inbox.choice_scroll, selected_row, height);
             frame.render_widget(
                 Paragraph::new(
@@ -564,7 +497,7 @@ impl App {
                         .take(height)
                         .collect::<Vec<_>>(),
                 ),
-                choices_area,
+                answer_area,
             );
         }
     }
