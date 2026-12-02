@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 
 #[path = "../transcript_selection_tests.rs"]
 mod transcript_selection;
-use crossterm::event::KeyEventKind;
+use crossterm::event::{KeyEventKind, MouseButton};
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -3345,7 +3345,7 @@ fn wide_help_shows_every_entry_in_two_columns() {
         .lines()
         .find(|line| line.contains("Anywhere"))
         .unwrap();
-    assert!(columns.contains("Chat header"), "{rendered}");
+    assert!(columns.contains("Transcript"), "{rendered}");
     assert!(rendered.contains("open focused chooser"), "{rendered}");
     assert!(
         rendered.contains("select a chat in the chooser"),
@@ -4440,14 +4440,106 @@ fn footer_omits_the_active_pane_name() {
 }
 
 #[test]
-fn help_is_an_overlay_and_the_footer_offers_q_only_where_it_quits() {
+fn global_chat_shortcuts_respect_editing_and_existing_modal_keys() {
+    let mut app = nested_app();
+    app.focus = Focus::Input;
+    app.key(code(CrosstermKeyCode::Esc));
+    app.editor.set_text("keep me");
+    for focus in [Focus::Transcript, Focus::Input, Focus::Inbox, Focus::Board] {
+        app.focus = focus;
+        for shortcut in ['d', 'p'] {
+            app.key(key(shortcut));
+            assert!(app.chat_header.is_open(), "{focus:?} {shortcut}");
+            app.key(key('q'));
+            assert!(app.quit_confirmation.is_none());
+            app.key(code(CrosstermKeyCode::Esc));
+            assert_eq!(app.focus, focus);
+            assert_eq!(app.editor.text(), "keep me");
+        }
+    }
+    app.focus = Focus::Input;
+    app.editor.set_text("");
+    for ch in ['i', 'd', 'p', 'q'] {
+        app.key(key(ch));
+    }
+    assert_eq!(app.editor.text(), "dpq");
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(key('r'));
+    app.key(key('d'));
+    assert!(!app.chat_header.is_open(), "replace takes its character");
+    assert_eq!(app.editor.text(), "dpqd");
+}
+
+#[test]
+fn quit_confirmation_owns_keys_and_pointer_until_cancel_or_confirm() {
+    let mut app = nested_app();
+    app.focus = Focus::Input;
+    app.key(code(CrosstermKeyCode::Esc));
+    app.editor.set_text("draft");
+    app.key(key('q'));
+    assert!(!app.quit);
+    let text = screen(&mut app, 80, 21);
+    assert!(text.contains("Are you sure?") && text.contains("q quit") && text.contains("esc"));
+    app.key(KeyEvent {
+        kind: KeyEventKind::Repeat,
+        ..key('q')
+    });
+    app.paste("not a draft");
+    assert!(!app.quit);
+    assert_eq!(app.editor.text(), "draft");
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.quit_confirmation.is_none());
+    app.key(key('q'));
+    screen(&mut app, 80, 21);
+    let button = app.quit_confirmation.as_ref().unwrap().quit;
+    app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
+    app.terminal_resized();
+    app.mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y);
+    assert!(!app.quit);
+    screen(&mut app, 80, 21);
+    let button = app.quit_confirmation.as_ref().unwrap().cancel;
+    app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
+    assert!(app.quit_confirmation.is_none());
+    app.key(key('q'));
+    app.key(key('q'));
+    assert!(!app.quit, "rapid legacy presses may be autorepeat");
+    app.key(KeyEvent {
+        kind: KeyEventKind::Release,
+        ..key('q')
+    });
+    app.key(key('q'));
+    assert!(app.quit);
+}
+
+#[test]
+fn quit_waits_for_legacy_repeat_to_settle_and_defers_to_a_panel() {
+    let mut app = nested_app();
+    app.key(key('q'));
+    let now = Instant::now();
+    let confirm = app.quit_confirmation.as_mut().unwrap();
+    confirm.last_q = Some(now);
+    assert!(!confirm.press_q(now + LEGACY_QUIT_QUIET / 2, false));
+    assert!(!confirm.press_q(
+        now + LEGACY_QUIT_QUIET / 2 + Duration::from_millis(40),
+        false
+    ));
+    assert!(confirm.press_q(now + LEGACY_QUIT_QUIET * 2, false));
+    app.begin_panel("director".into(), "panel", "");
+    assert!(app.panels.active());
+    assert!(app.quit_confirmation.is_none());
+    app.key(key('q'));
+    assert!(!app.quit);
+}
+
+#[test]
+fn help_is_an_overlay_and_the_footer_offers_q_outside_typing() {
     let mut app = app();
     let text = screen(&mut app, 100, 30);
     assert!(
         text.lines().last().unwrap().contains("? help · q quit"),
         "{text}"
     );
-    app.key(code(CrosstermKeyCode::Tab));
+    app.key(key('i'));
     let text = screen(&mut app, 100, 30);
     assert!(!text.lines().last().unwrap().contains("q quit"), "{text}");
     app.focus = Focus::Transcript;

@@ -302,6 +302,7 @@ impl App {
             return;
         }
         self.clear_leader();
+        self.quit_confirmation = None;
         self.transcript_drag = None;
         self.panels.generation = self.panels.generation.wrapping_add(1);
         self.panels.sheet = Some(Sheet {

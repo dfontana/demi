@@ -350,6 +350,8 @@ try:
     os.write(fd, b'\x1b')
     read_for(.1)
     os.write(fd, b'q')
+    until(lambda: b'  esc   ' in data)
+    os.write(fd, b'\x1b[113;1:3uq')
     end = time.monotonic() + 5
     while True:
         read_for(.03)

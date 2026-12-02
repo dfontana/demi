@@ -12,6 +12,9 @@ impl App {
             return;
         }
         self.transcript_drag = None;
+        if self.quit_confirmation.is_some() {
+            return;
+        }
         if self.kill_armed() {
             self.cancel_kill();
             return;
@@ -56,6 +59,26 @@ impl App {
     }
 
     pub(super) fn mouse_at(&mut self, kind: MouseEventKind, x: u16, y: u16, now: Instant) {
+        if let Some(confirm) = &mut self.quit_confirmation {
+            let at = Position::new(x, y);
+            match kind {
+                MouseEventKind::Down(Left) => {
+                    confirm.pressed_quit = confirm.quit.contains(at);
+                    if confirm.cancel.contains(at)
+                        || (!confirm.area.is_empty() && !confirm.area.contains(at))
+                    {
+                        self.quit_confirmation = None;
+                    }
+                }
+                MouseEventKind::Up(Left) => {
+                    self.quit =
+                        std::mem::take(&mut confirm.pressed_quit) && confirm.quit.contains(at);
+                }
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
         if self.kill_armed() {
             self.transcript_drag = None;
             self.cancel_kill();

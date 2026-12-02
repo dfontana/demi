@@ -66,7 +66,13 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("i", "type a message"),
             ("?", "this help"),
             ("ctrl+c", "interrupt agent"),
-            ("q", "quit from transcript"),
+        ],
+    ),
+    (
+        "Normal mode",
+        &[
+            ("d / p", "open Directors / Projects"),
+            ("q", "confirm quit"),
         ],
     ),
     (

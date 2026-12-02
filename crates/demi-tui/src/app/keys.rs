@@ -24,6 +24,10 @@ use std::collections::hash_map::Entry as MapEntry;
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
+fn is_shortcut_press(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press && key.modifiers.is_empty()
+}
+
 impl App {
     #[cfg(test)]
     pub(super) fn key(&mut self, key: KeyEvent) -> Option<HostAction> {
@@ -35,11 +39,29 @@ impl App {
         key: KeyEvent,
         worker: Option<&Worker>,
     ) -> Option<HostAction> {
+        if key.kind == KeyEventKind::Release
+            && key.code == CrosstermKeyCode::Char('q')
+            && let Some(confirm) = &mut self.quit_confirmation
+        {
+            confirm.last_q = None;
+            return None;
+        }
         let key = input_key(key)?;
         if self.panel_key(key) {
             return None;
         }
         self.transcript_drag = None;
+        if let Some(confirm) = &mut self.quit_confirmation {
+            match key.code {
+                CrosstermKeyCode::Char('q') if key.modifiers.is_empty() => {
+                    self.quit = confirm.press_q(Instant::now(), key.kind == KeyEventKind::Repeat);
+                }
+                CrosstermKeyCode::Esc => self.quit_confirmation = None,
+                _ => {}
+            }
+            self.dirty = true;
+            return None;
+        }
         self.sync_editor_agent();
         if self.director_create.is_some() {
             self.director_create_key(key);
@@ -51,7 +73,7 @@ impl App {
         if self.focus == Focus::Board {
             if self.help {
                 self.route_help_key(key);
-            } else {
+            } else if !self.route_global_shortcut(key) {
                 self.board_key(key);
             }
             return None;
@@ -91,6 +113,10 @@ impl App {
             return self.leader_key(key);
         }
 
+        if self.route_global_shortcut(key) {
+            return None;
+        }
+
         // The message editor reserves Space in Normal mode for the leader.
         // The inbox list has no answer editor; in detail the editor keeps its
         // usual first refusal, e.g. when replacing a character with a space.
@@ -115,6 +141,42 @@ impl App {
             Focus::Directors | Focus::Projects => self.chat_header_key(key),
         }
         None
+    }
+
+    pub(super) fn global_shortcuts_available(&self) -> bool {
+        match self.focus {
+            Focus::Input => self.editor.accepts_global_shortcuts(),
+            Focus::Inbox => {
+                self.inbox.awaiting_custom_step.is_none()
+                    && (!self.inbox_editor_active() || self.inbox.editor.accepts_global_shortcuts())
+            }
+            _ => true,
+        }
+    }
+
+    fn route_global_shortcut(&mut self, key: KeyEvent) -> bool {
+        if !self.global_shortcuts_available() || !key.modifiers.is_empty() {
+            return false;
+        }
+        // Consume repeats without opening an overlay or falling back to the editor.
+        match key.code {
+            CrosstermKeyCode::Char(c @ ('d' | 'p')) => {
+                if is_shortcut_press(key) {
+                    self.open_chat_shortcut(c == 'd');
+                }
+            }
+            CrosstermKeyCode::Char('q') => {
+                if is_shortcut_press(key) {
+                    self.quit_confirmation = Some(super::QuitConfirmation {
+                        last_q: Some(Instant::now()),
+                        ..Default::default()
+                    });
+                    self.dirty = true;
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn route_kill_confirmation(&mut self, key: KeyEvent) -> bool {
@@ -324,7 +386,6 @@ impl App {
             }
             CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus_input(),
-            CrosstermKeyCode::Char('q') if self.focus == Focus::Transcript => self.quit = true,
             _ => return false,
         }
         true

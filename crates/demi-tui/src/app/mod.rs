@@ -71,6 +71,9 @@ const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const MAIL_PULSE_INTERVAL: Duration = Duration::from_millis(650);
 const ACTION_PENDING_STATUS: &str = "Action pending; draft retained until confirmed";
 const COPY_TOAST_DURATION: Duration = Duration::from_secs(2);
+// A legacy terminal reports autorepeat as ordinary presses. Prefer a real
+// release, but let legacy users confirm after a quiet interval.
+const LEGACY_QUIT_QUIET: Duration = Duration::from_millis(750);
 /// The toast a mouse-selection copy shows.
 const COPY_TOAST: &str = "Copied!";
 /// The status after `y` copies a row.
@@ -739,6 +742,30 @@ impl TranscriptDrag {
     }
 }
 
+#[derive(Default)]
+struct QuitConfirmation {
+    area: Rect,
+    quit: Rect,
+    cancel: Rect,
+    pressed_quit: bool,
+    last_q: Option<Instant>,
+}
+
+impl QuitConfirmation {
+    fn press_q(&mut self, now: Instant, repeat: bool) -> bool {
+        let previous = self.last_q.replace(now);
+        !repeat && previous.is_none_or(|at| now.saturating_duration_since(at) >= LEGACY_QUIT_QUIET)
+    }
+
+    fn clear_hits(&mut self) {
+        let last_q = self.last_q;
+        *self = Self {
+            last_q,
+            ..Self::default()
+        };
+    }
+}
+
 struct App {
     agents: Vec<AgentRow>,
     primary_director_id: Option<AgentId>,
@@ -801,6 +828,7 @@ struct App {
     status_kind: StatusKind,
     history: HashMap<AgentId, Vec<String>>,
     history_pos: Option<(AgentId, usize)>,
+    quit_confirmation: Option<QuitConfirmation>,
     quit: bool,
     redraw_after_external: bool,
 }
@@ -871,13 +899,14 @@ impl Default for App {
             status_kind: StatusKind::Connecting,
             history: HashMap::new(),
             history_pos: None,
+            quit_confirmation: None,
             quit: false,
             redraw_after_external: false,
         }
     }
 }
 
-/// Run the TUI until `q` is pressed in the transcript. A normal quit never stops
+/// Run the TUI until the owner confirms quit. A normal quit never stops
 /// agents; the daemon and shims continue independently.
 pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
     prewarm_common_syntax();
@@ -1133,6 +1162,9 @@ impl App {
         self.transcript_drag = None;
         self.chat_header.clear_buttons();
         self.chat_header.clear_picker_hits();
+        if let Some(confirm) = &mut self.quit_confirmation {
+            confirm.clear_hits();
+        }
         // ratatui clears the screen on resize, including kitty images. Refit
         // to the new cell dimensions and transmit visible images again.
         if self.transcript.kitty.is_some() {
@@ -1206,11 +1238,7 @@ impl App {
                         if let Some(action) = self.key_with_worker(key, Some(worker)) {
                             self.start_action(action);
                         }
-                        if self.quit {
-                            self.visible = false;
-                            self.send_presence_now(worker);
-                            return Ok(());
-                        } else if self.redraw_after_external {
+                        if self.redraw_after_external {
                             self.redraw_after_external = false;
                             repaint_all(terminal)
                                 .map_err(|e| format!("redraw after external command: {e}"))?;
@@ -1220,6 +1248,11 @@ impl App {
                     Event::Paste(text) => self.paste(&text),
                     Event::Resize(_, _) => self.terminal_resized(),
                     _ => {}
+                }
+                if self.quit {
+                    self.visible = false;
+                    self.send_presence_now(worker);
+                    return Ok(());
                 }
                 self.reconcile_model_picker_load();
             }
@@ -1378,7 +1411,7 @@ impl App {
         if !typing && !self.chat_header.is_open() {
             hints.push("? help");
         }
-        if self.focus == Focus::Transcript && !self.chat_header.is_open() {
+        if self.global_shortcuts_available() && !self.chat_header.is_open() {
             hints.push("q quit");
         }
         if !hints.is_empty() {
@@ -1435,6 +1468,52 @@ impl App {
         self.draw_chat_picker(frame, chooser);
         self.draw_remove(frame, area);
         self.draw_director_create(frame, area);
+        self.draw_quit_confirmation(frame, area);
+    }
+
+    fn draw_quit_confirmation(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let Some(confirm) = &mut self.quit_confirmation else {
+            return;
+        };
+        let width = area.width.min(27);
+        let height = area.height.min(5);
+        let modal = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        let block = Block::bordered().border_style(theme::ACCENT);
+        let inner = block.inner(modal);
+        confirm.area = modal;
+        confirm.quit = Rect::default();
+        confirm.cancel = Rect::default();
+        frame.render_widget(Clear, modal);
+        frame.render_widget(block, modal);
+        let mut lines = vec![Line::raw("Are you sure?")];
+        if inner.height >= 3 && inner.width >= 23 {
+            lines.push(Line::styled("Release q, then confirm", theme::MUTED));
+        }
+        frame.render_widget(Paragraph::new(lines).centered(), inner);
+        if inner.width >= 17 && inner.height >= 2 {
+            let x = inner.x + (inner.width - 17) / 2;
+            let y = inner.bottom() - 1;
+            confirm.quit = Rect::new(x, y, 8, 1);
+            confirm.cancel = Rect::new(x + 9, y, 8, 1);
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    " q quit ",
+                    theme::HIGHLIGHT_BOLD
+                        .remove_modifier(Modifier::REVERSED)
+                        .bg(Color::Blue),
+                )),
+                confirm.quit,
+            );
+            frame.render_widget(
+                Paragraph::new(Span::styled("  esc   ", theme::FOOTER_BADGE)),
+                confirm.cancel,
+            );
+        }
     }
 
     fn draw_director_create(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {

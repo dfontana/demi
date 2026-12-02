@@ -686,6 +686,7 @@ impl App {
                         self.set_status(format!("Created director {}", created.name));
                     }
                     Err(error) => {
+                        self.quit_confirmation = None;
                         self.director_create = Some(DirectorCreateDialog {
                             name: requested_name,
                             ..DirectorCreateDialog::default()
@@ -1079,6 +1080,7 @@ impl App {
                         PickerKind::Thinking => NO_THINKING_LEVELS.into(),
                     });
                 } else {
+                    self.quit_confirmation = None;
                     self.popup.picker = Some(picker);
                 }
             }

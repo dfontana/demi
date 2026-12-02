@@ -260,8 +260,17 @@ impl TuiPty {
         self.wait_exit(Duration::from_secs(8));
     }
 
+    pub fn confirm_quit(&mut self) {
+        self.key(b"q");
+        self.wait_for("quit confirmation", Duration::from_secs(8), |t| {
+            t.shown("Are you sure?")
+        });
+        self.key(b"\x1b[113;1:3uq"); // report q release, then press again
+    }
+
     pub fn quit(&mut self) -> portable_pty::ExitStatus {
-        self.key(&[ESC, ESC, b"q"].concat());
+        self.key(&[ESC, ESC].concat());
+        self.confirm_quit();
         let status = self.wait_exit(Duration::from_secs(8));
         assert!(
             status.success(),

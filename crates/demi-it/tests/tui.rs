@@ -404,7 +404,7 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
     });
     terminal.key(b"\x1b[27u");
     terminal.wait_for("help closed", Duration::from_secs(8), |t| !t.shown("Keys"));
-    terminal.send(&[b"i", pty::ESC, b"%di/not-a-command"].concat());
+    terminal.send(&[b"i", pty::ESC, b"%vdi/not-a-command"].concat());
     terminal.wait_for("slash popup", Duration::from_secs(8), |t| {
         t.shown("Commands") && t.shown("no matching command") && t.shown("to w3 ·")
     });
@@ -677,7 +677,7 @@ fn hung_daemon_still_allows_q_and_restores_raw_mode() {
     terminal.wait_for("hung hello request", Duration::from_secs(8), |_| {
         peer.call_count("hello") > 0
     });
-    terminal.key(b"q");
+    terminal.confirm_quit();
     let status = terminal.wait_exit(Duration::from_secs(8));
     assert!(status.success(), "{status}");
     assert_terminal_restored(&world, &terminal);
@@ -811,7 +811,7 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     peer.push_row(deep);
     stopped(&mut terminal, "Interrupt confirmed for w1");
 
-    terminal.key(b"\x1b[27u%di/name Spinner journey\r");
+    terminal.key(b"\x1b[27u%vdi/name Spinner journey\r");
     terminal.wait_for("session-name control", Duration::from_secs(8), |_| {
         peer.controls().len() == 1
     });
@@ -1433,7 +1433,7 @@ fn quitting_during_an_attach_wait_explains_the_retained_lease() {
     terminal.wait_for("attach starts", Duration::from_secs(8), |_| {
         !peer.begins().is_empty()
     });
-    terminal.key(b"q");
+    terminal.confirm_quit();
     let status = terminal.wait_exit(Duration::from_secs(8));
     assert!(status.success(), "{status}");
     let screen = String::from_utf8_lossy(terminal.output());
@@ -2265,7 +2265,8 @@ fn tui_selected_compact_clears_before_reply_and_cannot_run_on_a_second_enter() {
     wait_shown(&mut terminal, "not enough context to compact");
     assert!(terminal.shown("keep this newer draft"));
     assert_command_consumed(&terminal);
-    terminal.key(b"\x1b[27u\x1b[27uq");
+    terminal.key(b"\x1b[27u\x1b[27u");
+    terminal.confirm_quit();
     let status = terminal.wait_exit(WAIT);
     assert!(status.success(), "{status}");
     assert_terminal_restored(&world, &terminal);
@@ -2434,7 +2435,7 @@ fn tui_parks_kills_with_confirmation_resumes_and_resumes_all() {
         }
     }
     assert_eq!(world.row("w1")["lifecycle"]["state"], "stopped");
-    terminal.key(b"q");
+    terminal.confirm_quit();
     let status = terminal.wait_exit(Duration::from_secs(8));
     assert!(status.success(), "{status}");
 }
@@ -2471,7 +2472,8 @@ fn board_parent_view_is_read_only_at_wide_and_narrow_widths() {
         wait_shown(&mut terminal, "END-OF-ROOT");
         terminal.key(b"\x1b[27u");
         wait_shown(&mut terminal, "Shared status schema");
-        terminal.key(b"\x1b[27u\x1b[27uq");
+        terminal.key(b"\x1b[27u\x1b[27u");
+        terminal.confirm_quit();
         let status = terminal.wait_exit(Duration::from_secs(8));
         assert!(status.success(), "board PTY at {cols}: {status}");
     }
@@ -2581,7 +2583,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     terminal.wait_for("deleted row removed", Duration::from_secs(15), |t| {
         !t.shown("to a4-delete ·")
     });
-    terminal.key(b"q");
+    terminal.confirm_quit();
     let status = terminal.wait_exit(Duration::from_secs(8));
     assert!(status.success(), "{status}");
 

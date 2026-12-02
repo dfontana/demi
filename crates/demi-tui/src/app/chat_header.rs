@@ -287,6 +287,14 @@ impl App {
         self.dirty = true;
     }
 
+    pub(super) fn open_chat_shortcut(&mut self, directors: bool) {
+        self.open_chat_picker(if directors {
+            Control::Root
+        } else {
+            Control::Project
+        });
+    }
+
     fn open_chat_picker(&mut self, control: Control) {
         if !self.has_projects_control()
             || self.panels.active()

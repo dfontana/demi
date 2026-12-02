@@ -227,6 +227,11 @@ impl Editor {
         self.mode == Mode::Insert
     }
 
+    /// Reserve host shortcuts only at a fresh Normal-mode command boundary.
+    pub fn accepts_global_shortcuts(&self) -> bool {
+        self.mode == Mode::Normal && matches!(self.pending, Pending::None)
+    }
+
     /// Sets the rendered text width available to soft-wrap rows, after the
     /// host accounts for the editor border and reserved cursor column.
     /// Until set, vertical movement falls back to Helix's logical lines.
