@@ -73,6 +73,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("d / p", "open Directors / Projects"),
             ("q", "confirm quit"),
+            ("m", "read the current message"),
         ],
     ),
     (

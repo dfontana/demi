@@ -63,6 +63,16 @@ pub(crate) fn wrap_rows(line: Line<'static>, width: usize) -> Vec<Row> {
     wrap_rows_indent(line, width, None)
 }
 
+/// Wrap literal text with the source-cell mapping needed for mouse selection.
+pub fn wrap_selectable(
+    line: Line<'static>,
+    width: usize,
+) -> impl Iterator<Item = (Line<'static>, CopyRow)> {
+    wrap_rows(line, width)
+        .into_iter()
+        .map(|row| (row.line, row.copy))
+}
+
 pub fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     wrap_line_indent(line, width, None)
 }

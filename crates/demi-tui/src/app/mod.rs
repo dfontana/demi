@@ -4,6 +4,7 @@ mod help;
 mod host;
 mod inbox;
 mod keys;
+mod message;
 mod mouse;
 mod panel;
 mod remove;
@@ -577,12 +578,14 @@ fn fuzzy_subsequence_score(candidate: &str, query: &[char]) -> Option<(usize, us
     Some((last - first + 1 - query.len(), first))
 }
 
-/// Behavior attached to the footer, independent of its displayed wording.
+/// Behavior of feedback, independent of its displayed wording.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StatusKind {
     Message,
     Connecting,
     Disconnected,
+    Progress,
+    Warning,
     /// Any replacement status, key other than `y`, click or paste disarms it.
     ConfirmKill(AgentId),
     SlashWaiting,
@@ -712,6 +715,7 @@ struct LinkState {
     snapshot_notifications: Vec<Notification>,
     reported_presence: Option<TuiPresenceParams>,
     connected: bool,
+    problem: Option<String>,
 }
 
 /// Frozen visible viewport: cancel rather than retarget after reflow or scrolling.
@@ -728,18 +732,20 @@ struct TranscriptDrag {
 
 impl TranscriptDrag {
     fn endpoint(&self, x: u16, y: u16) -> (usize, usize) {
-        let last = self.rows.len().saturating_sub(1);
-        if y < self.rect.y {
-            return (0, 0);
-        }
-        if usize::from(y - self.rect.y) > last {
-            return (last, usize::MAX);
-        }
-        (
-            usize::from(y - self.rect.y),
-            usize::from(x.saturating_sub(self.rect.x)),
-        )
+        selection_endpoint(self.rect, self.rows.len(), x, y)
     }
+}
+
+fn selection_endpoint(rect: Rect, rows: usize, x: u16, y: u16) -> (usize, usize) {
+    let last = rows.saturating_sub(1);
+    if y < rect.y {
+        return (0, 0);
+    }
+    let row = usize::from(y - rect.y);
+    if row > last {
+        return (last, usize::MAX);
+    }
+    (row, usize::from(x.saturating_sub(rect.x)))
 }
 
 #[derive(Default)]
@@ -826,6 +832,7 @@ struct App {
     title_request_count: Option<usize>,
     status: String,
     status_kind: StatusKind,
+    message: message::MessageToast,
     history: HashMap<AgentId, Vec<String>>,
     history_pos: Option<(AgentId, usize)>,
     quit_confirmation: Option<QuitConfirmation>,
@@ -897,6 +904,7 @@ impl Default for App {
             title_request_count: None,
             status: "Connecting to demid…".into(),
             status_kind: StatusKind::Connecting,
+            message: Default::default(),
             history: HashMap::new(),
             history_pos: None,
             quit_confirmation: None,
@@ -931,7 +939,7 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
 }
 
 impl App {
-    /// All footer replacements go through here, including clearing the text,
+    /// All feedback replacements go through here, including clearing the text,
     /// so a new message cannot leave an old prompt or hint active.
     fn set_status(&mut self, text: String) {
         self.set_status_kind(StatusKind::Message, text);
@@ -946,8 +954,33 @@ impl App {
     }
 
     fn set_status_kind(&mut self, kind: StatusKind, text: String) {
+        self.dirty |= self.status_kind != kind || self.status != text || self.message.is_open();
+        self.message.replace(
+            kind == StatusKind::Message && !text.trim().is_empty(),
+            Instant::now(),
+        );
         self.status_kind = kind;
         self.status = text;
+    }
+
+    fn footer_status(&self) -> &str {
+        match self.status_kind {
+            StatusKind::ConfirmKill(_) | StatusKind::Warning => return &self.status,
+            _ => {}
+        }
+        if let Some(problem) = &self.link.problem {
+            return problem;
+        }
+        match self.status_kind {
+            StatusKind::Progress if self.action.is_none() && !self.mutation_pending => "",
+            StatusKind::Message if self.mutation_pending => ACTION_PENDING_STATUS,
+            StatusKind::Message if self.action.as_ref().is_some_and(|action| action.attach) => {
+                "Attach pending — ctrl+c interrupts the turn"
+            }
+            StatusKind::Message if self.action.is_some() => "External review pending…",
+            StatusKind::Message => "",
+            _ => &self.status,
+        }
     }
 
     pub(super) fn clear_action_pending_status(&mut self) {
@@ -1162,6 +1195,7 @@ impl App {
         self.transcript_drag = None;
         self.chat_header.clear_buttons();
         self.chat_header.clear_picker_hits();
+        self.message.invalidate_hits();
         if let Some(confirm) = &mut self.quit_confirmation {
             confirm.clear_hits();
         }
@@ -1187,7 +1221,10 @@ impl App {
                 let _ = foreground.done.send(result);
                 self.finish_terminal_handoff();
                 self.title_request_count = None;
-                self.set_status("Foreground command returned; checking status…".into());
+                self.set_status_kind(
+                    StatusKind::Progress,
+                    "Foreground command returned; checking status…".into(),
+                );
                 self.dirty = true;
                 repaint_all(terminal).map_err(|e| format!("redraw after host action: {e}"))?;
             }
@@ -1209,6 +1246,7 @@ impl App {
             self.dirty |= self.tick_spinner(now);
             self.dirty |= self.tick_mail_pulse(now);
             self.dirty |= self.expire_copy_toast(now);
+            self.dirty |= self.expire_message(now);
             if self.dirty {
                 // Images go out inside the draw, before ratatui flushes the
                 // rows that show them (same stdout, so in order).
@@ -1274,11 +1312,14 @@ impl App {
             return;
         }
         let name = self.agent_name(agent);
-        self.set_status(if attach {
-            format!("attach: waiting for {name}'s turn to settle — ctrl+c interrupts it")
-        } else {
-            format!("Checking external review for {name}…")
-        });
+        self.set_status_kind(
+            StatusKind::Progress,
+            if attach {
+                format!("attach: waiting for {name}'s turn to settle — ctrl+c interrupts it")
+            } else {
+                format!("Checking external review for {name}…")
+            },
+        );
         self.action = Some(PendingAction {
             agent: agent.clone(),
             attach,
@@ -1340,14 +1381,21 @@ fn prewarm_common_syntax() {
         });
 }
 
+fn mutation_error(error: &str) -> String {
+    format!("Error: {error}. Not retried; draft retained; verify before resending.")
+}
+
 impl App {
     fn report(&mut self, result: Result<String, String>) {
         self.set_status(match result {
             Ok(message) => message,
-            Err(error) => {
-                format!("Error: {error}. Not retried; draft retained; verify before resending.")
-            }
+            Err(error) => mutation_error(&error),
         });
+        self.dirty = true;
+    }
+
+    fn report_uncertain(&mut self, error: String) {
+        self.set_status_kind(StatusKind::Warning, mutation_error(&error));
         self.dirty = true;
     }
 
@@ -1399,7 +1447,7 @@ impl App {
         }
         let inbox_badge = if padded { " ◆ " } else { "◆" };
         lead.push(Span::styled(inbox_badge, self.mail_style()));
-        let mut footer_line = self.status.clone();
+        let mut footer_line = self.footer_status().to_owned();
         let typing = match self.focus {
             Focus::Input => self.editor.is_inserting(),
             Focus::Inbox => self.inbox_editor_active() && self.inbox.editor.is_inserting(),
@@ -1439,6 +1487,7 @@ impl App {
             }
         }
         frame.render_widget(Paragraph::new(Line::from(lead)), footer);
+        self.draw_message(frame, body);
         if self.help {
             self.help_scroll = draw_help(frame, area, self.help_scroll);
         }
@@ -1690,8 +1739,11 @@ impl App {
             frame.render_widget(Paragraph::new(above[skip..].to_vec()), above_area);
             frame.render_widget(Paragraph::new(below), below_area);
         }
-        let composer_active =
-            self.focus == Focus::Input && !self.panels.active() && !self.chat_header.is_open();
+        let composer_active = self.focus == Focus::Input
+            && !self.panels.active()
+            && !self.chat_header.is_open()
+            && !self.message.is_open()
+            && self.quit_confirmation.is_none();
         if let Some(cursor) = cursor
             && composer_active
         {
@@ -1832,7 +1884,11 @@ impl App {
             self.transcript.view.scroll = self.transcript.view.scroll.min(max_scroll);
         }
         self.transcript.previous_max = max_scroll;
-        if self.transcript.kitty.is_some() && !self.chat_header.is_open() {
+        if self.transcript.kitty.is_some()
+            && !self.chat_header.is_open()
+            && !self.message.is_open()
+            && self.quit_confirmation.is_none()
+        {
             self.transcript.frame_images = self.transcript.view.visible_images(height);
             self.transcript.frame_live = Some(self.transcript.view.image_ids());
         }

@@ -303,6 +303,7 @@ impl App {
         }
         self.clear_leader();
         self.quit_confirmation = None;
+        self.message.close();
         self.transcript_drag = None;
         self.panels.generation = self.panels.generation.wrapping_add(1);
         self.panels.sheet = Some(Sheet {
@@ -336,7 +337,8 @@ impl App {
                 disconnect();
             }
             if s.effect_possible || s.loading && s.sent_apply {
-                self.set_status(
+                self.set_status_kind(
+                    super::StatusKind::Warning,
                     "Panel closed; outcome unknown. Reopen to inspect; do not repeat.".into(),
                 );
             }

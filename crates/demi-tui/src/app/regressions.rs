@@ -150,11 +150,13 @@ fn header_stats(agent: &AgentRow) -> String {
 }
 
 /// Keep the transition tables below explicit for every behavioral footer kind.
-fn status_kinds() -> [StatusKind; 8] {
+fn status_kinds() -> [StatusKind; 10] {
     [
         StatusKind::Message,
         StatusKind::Connecting,
         StatusKind::Disconnected,
+        StatusKind::Progress,
+        StatusKind::Warning,
         StatusKind::ConfirmKill("agent-a".into()),
         StatusKind::SlashWaiting,
         StatusKind::ModelScopeLoading,
@@ -288,6 +290,8 @@ fn reconnect_replaces_only_connection_status_kinds_regardless_of_wording() {
         let replaced = match kind {
             StatusKind::Connecting | StatusKind::Disconnected => true,
             StatusKind::Message
+            | StatusKind::Progress
+            | StatusKind::Warning
             | StatusKind::ConfirmKill(_)
             | StatusKind::SlashWaiting
             | StatusKind::ModelScopeLoading
@@ -356,7 +360,7 @@ fn rewording_a_kill_prompt_keeps_its_original_target_but_replacement_disarms_it(
         matches!(confirmed.pending, Some(Work::Stop { ref id, mode: StopMode::Kill, .. }) if id == &AgentId::from("agent-a"))
     );
     assert_eq!(confirmed.status, "Killing agent-a…");
-    assert_eq!(confirmed.status_kind, StatusKind::Message);
+    assert_eq!(confirmed.status_kind, StatusKind::Progress);
 
     let mut app = app();
     app.key(key(' '));
@@ -374,6 +378,8 @@ fn input_clears_only_path_hint_kinds_regardless_of_wording() {
         let cleared = match kind {
             StatusKind::PathChoice | StatusKind::PathWaiting => true,
             StatusKind::Message
+            | StatusKind::Progress
+            | StatusKind::Warning
             | StatusKind::Connecting
             | StatusKind::Disconnected
             | StatusKind::ConfirmKill(_)
@@ -408,6 +414,8 @@ fn deferred_slash_catalog_replaces_only_waiting_kinds_not_lookalike_messages() {
         let replaced = match kind {
             StatusKind::SlashWaiting => true,
             StatusKind::Message
+            | StatusKind::Progress
+            | StatusKind::Warning
             | StatusKind::ModelScopeLoading
             | StatusKind::Connecting
             | StatusKind::Disconnected
@@ -472,7 +480,7 @@ fn rewording_a_deferred_slash_wait_still_runs_the_unchanged_command_once() {
     assert!(
         matches!(app.pending, Some(Work::Send(Submission { ref text, mode: SendMode::FollowUp, revision: 0, .. })) if text == "/custom")
     );
-    assert_eq!(app.status_kind, StatusKind::Message);
+    assert_eq!(app.status_kind, StatusKind::Progress);
     assert_eq!(app.editor.text(), "/custom");
     assert!(app.popup.deferred_slash.is_none());
 }
@@ -647,7 +655,7 @@ fn spinner_throbber_and_mail_lead_the_footer_at_every_width() {
             2 => "◰◆",
             4 | 7 => "◰0 ◆",
             8 => " ◰0   ◆ ",
-            _ => " ◰0   ◆  Error: draft retained",
+            _ => " ◰0   ◆",
         };
         assert!(footer.starts_with(expected), "{width}: {footer}");
         let activity = if width >= 8 { 0..4 } else { 0..1 };
@@ -3543,7 +3551,7 @@ fn slash_loading_status_and_popup_render_exactly() {
             )
         );
         let footer = row_text(buffer, height - 1);
-        assert_eq!(footer.trim_end(), " □0   ◆  Loading slash commands…");
+        assert_eq!(footer.trim_end(), " □0   ◆");
     }
 }
 
@@ -4755,7 +4763,6 @@ fn full_screen_uses_the_terminal_background_and_palette() {
     };
     app.transcript.view.expanded.insert(4);
     app.transcript.view.focused = Some(5);
-    app.set_status("Connected".into());
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
@@ -6213,7 +6220,7 @@ fn up_recalls_messages_sent_to_this_agent_and_down_returns_to_empty() {
 #[test]
 fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
     let mut app = app();
-    app.set_status("status text".into());
+    app.set_status_kind(StatusKind::Warning, "status text".into());
     let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
@@ -6363,15 +6370,13 @@ fn footer_mcp_follows_selection_without_crowding_errors_or_adding_an_editor_row(
     let line = wide.lines().last().unwrap();
     assert!(line.ends_with("MCP ready: 12 tools"), "{line}");
     assert!(
-        line.contains("Error: draft retained  ·  ? help · q quit"),
+        !line.contains("Error: draft retained") && line.contains("? help · q quit"),
         "{line}"
     );
+    assert!(wide.contains("Error: draft retained"), "{wide}");
     let narrow = screen(&mut app, 32, 24);
     let footer = narrow.lines().last().unwrap();
-    assert!(
-        footer.starts_with(" □0   ◆  Error: draft retained"),
-        "{footer}"
-    );
+    assert!(footer.starts_with(" □0   ◆  ? help · q quit"), "{footer}");
     assert!(!narrow.contains("MCP ready"), "{narrow}");
 
     app.selected = Some("agent-b".into());

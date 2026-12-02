@@ -168,6 +168,16 @@ fn world_with_stock_command(source: &str) -> (World, Client, String) {
     (world, cli, director)
 }
 
+fn same_history_row(current: &str, prior: &str) -> bool {
+    // Connection feedback may cover the right edge before the panel opens.
+    fn history_without_toast(row: &str) -> &str {
+        let row = row.trim_end();
+        row.strip_suffix("Connected").unwrap_or(row).trim_end()
+    }
+    current.contains("visible history row")
+        && history_without_toast(current) == history_without_toast(prior)
+}
+
 fn owner_journey(narrow: bool, toggle: bool) {
     let (mut world, mut cli, director) = world_with_stock_command("extension");
     let mut bridge = Client::connect(&world.runtime().join("demid.sock"));
@@ -231,7 +241,7 @@ fn owner_journey(narrow: bool, toggle: bool) {
         lines[..top]
             .iter()
             .zip(&before)
-            .any(|(l, b)| l == b && l.contains("visible history row")),
+            .any(|(l, b)| same_history_row(l, b)),
         "history above popup: {}",
         tui.screen()
     );
@@ -302,7 +312,7 @@ fn owner_journey(narrow: bool, toggle: bool) {
                 window[..panel_top]
                     .iter()
                     .zip(&before)
-                    .any(|(now, prior)| now == prior && now.contains("visible history row")),
+                    .any(|(now, prior)| same_history_row(now, prior)),
                 "long popup covered the transcript: {}",
                 tui.screen()
             );
@@ -359,7 +369,11 @@ fn owner_journey(narrow: bool, toggle: bool) {
     });
     // The retained /inventory draft restores the ordinary slash picker.
     // Its smaller footprint must reveal the old transcript cells unaltered.
-    assert!((top..picker_border).any(|y|before[y].contains("visible history row") && tui.screen_rows()[y]==before[y]),"popup cleanup: {}",tui.screen());
+    assert!(
+        (top..picker_border).any(|y| same_history_row(&tui.screen_rows()[y], &before[y])),
+        "popup cleanup: {}",
+        tui.screen()
+    );
     tui.expect_signal_exit(nix::sys::signal::Signal::SIGTERM);
     assert_eq!(cli.idle(&director)["lifecycle"]["state"], "running");
     let journal = fs::read_to_string(world.agent_dir(&director).join("events.1.log")).unwrap();

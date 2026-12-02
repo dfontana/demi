@@ -12,7 +12,7 @@ impl App {
             return;
         }
         self.transcript_drag = None;
-        if self.quit_confirmation.is_some() {
+        if self.quit_confirmation.is_some() || self.message.is_open() {
             return;
         }
         if self.kill_armed() {
@@ -96,7 +96,13 @@ impl App {
         if self.chat_header_mouse(kind, Position::new(x, y)) {
             return;
         }
+        if self.message.is_open() && self.message_mouse(kind, Position::new(x, y), now) {
+            return;
+        }
         if self.drag_mouse(kind, x, y, now) {
+            return;
+        }
+        if self.message_mouse(kind, Position::new(x, y), now) {
             return;
         }
         if self.focus == Focus::Board {
@@ -204,13 +210,7 @@ impl App {
         if kind == MouseEventKind::Up(Left) {
             if drag.moved && drag.selectable {
                 let text = selected_text(&drag.rows, drag.anchor, drag.end);
-                if !text.is_empty() {
-                    self.copied_until = None;
-                    match self.clipboard.set_text(text) {
-                        Ok(()) => self.copied_until = Some(now + COPY_TOAST_DURATION),
-                        Err(error) => self.status = clipboard_unavailable(error),
-                    }
-                }
+                self.copy_selection(text, now);
             } else if !drag.moved && self.transcript_visible(x, y) {
                 // Defer a click until release: expanding on press would reflow a selection.
                 self.transcript.view.click(drag.anchor.0);
@@ -220,6 +220,17 @@ impl App {
         }
         self.dirty = true;
         true
+    }
+
+    pub(super) fn copy_selection(&mut self, text: String, now: Instant) {
+        if !text.is_empty() {
+            self.copied_until = None;
+            match self.clipboard.set_text(text) {
+                Ok(()) => self.copied_until = Some(now + COPY_TOAST_DURATION),
+                Err(error) => self.set_status(clipboard_unavailable(error)),
+            }
+            self.dirty = true;
+        }
     }
 
     pub(super) fn drag_matches(&self, drag: &TranscriptDrag) -> bool {

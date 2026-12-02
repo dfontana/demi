@@ -717,7 +717,7 @@ fn spinner_count(line: &str, workers: usize) -> bool {
 
 fn animates(terminal: &mut TuiPty, peer: &ScriptedPeer, workers: usize, message: &str) {
     terminal.wait_for("spinner", Duration::from_secs(8), |t| {
-        spinner_count(&t.footer(), workers) && t.footer().contains(message)
+        spinner_count(&t.footer(), workers) && (message.is_empty() || t.shown(message))
     });
     let writes = peer.writes_len();
     let end = Instant::now() + Duration::from_millis(450);
@@ -726,7 +726,7 @@ fn animates(terminal: &mut TuiPty, peer: &ScriptedPeer, workers: usize, message:
         terminal.collect(Duration::from_millis(30));
         let line = terminal.footer();
         assert!(
-            spinner_count(&line, workers) && line.contains(message),
+            spinner_count(&line, workers) && (message.is_empty() || terminal.shown(message)),
             "{line:?}"
         );
         frames.push(line.trim_start().chars().next().unwrap());
@@ -743,7 +743,7 @@ fn animates(terminal: &mut TuiPty, peer: &ScriptedPeer, workers: usize, message:
 
 fn stopped(terminal: &mut TuiPty, message: &str) {
     terminal.wait_for("settled status", Duration::from_secs(8), |t| {
-        t.footer().contains(message) && t.footer().starts_with(" □0   ◆")
+        t.shown(message) && t.footer().starts_with(" □0   ◆")
     });
     terminal.collect(Duration::from_millis(150));
     assert!(
@@ -1938,7 +1938,7 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
     tui.wait_for("primary transcript ready", WAIT, |t| {
         t.shown("to director ·")
     });
-    tui.send(b"\t\t\rj\r");
+    tui.send(b"pj\r");
     tui.wait_for("child selected from Projects", WAIT, |t| {
         t.shown("to rail-child ·")
     });
@@ -1984,7 +1984,7 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
         t.shown("to rail-child ·") && t.shown("Descendant draft") && !t.shown("Peer draft")
     };
     // The Directors chooser switches real roots and restores each saved chat.
-    tui.send(&[pty::ESC, pty::ESC, b"\t\rk\r"].concat());
+    tui.send(b"\x1b[27udk\r");
     tui.wait_for(
         "director chooser restores the child and only its draft",
         WAIT,
@@ -2007,8 +2007,28 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
         WAIT,
         descendant_restored,
     );
-    tui.quit();
-    assert_terminal_restored(&world, &tui);
+
+    tui.send(b" z");
+    wait_shown(&mut tui, "Unknown leader key");
+    assert!(tui.footer().starts_with(" □0   ◆"));
+    assert!(!tui.footer().contains("Unknown leader key"));
+    tui.send(b"m");
+    wait_shown(&mut tui, "Message ·");
+    tui.key(b"q");
+    assert!(!tui.shown("Are you sure?"));
+    tui.send(pty::ESC);
+    tui.wait_for("message closes without editing the draft", WAIT, |t| {
+        !t.shown("Message ·") && descendant_restored(t)
+    });
+    tui.send(b"q");
+    wait_shown(&mut tui, "Are you sure?");
+    tui.key(b"\x1b[113;1:2u");
+    assert!(tui.shown("Are you sure?"), "repeat must not confirm quit");
+    tui.send(pty::ESC);
+    tui.wait_for("quit cancels without editing the draft", WAIT, |t| {
+        !t.shown("Are you sure?") && descendant_restored(t)
+    });
+    quit_case(&world, &mut tui);
 }
 
 #[test]

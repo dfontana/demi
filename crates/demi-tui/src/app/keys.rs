@@ -73,7 +73,7 @@ impl App {
         if self.focus == Focus::Board {
             if self.help {
                 self.route_help_key(key);
-            } else if !self.route_global_shortcut(key) {
+            } else if !self.message_key(key) && !self.route_global_shortcut(key) {
                 self.board_key(key);
             }
             return None;
@@ -98,6 +98,7 @@ impl App {
         if self.route_remove_dialog(key)
             || self.route_kill_confirmation(key)
             || self.picker_key(key)
+            || self.message_key(key)
             || self.route_alt_up(key)
             || self.route_interrupt_key(key)
             || self.route_help_key(key)
@@ -171,6 +172,15 @@ impl App {
                         last_q: Some(Instant::now()),
                         ..Default::default()
                     });
+                    self.dirty = true;
+                }
+            }
+            CrosstermKeyCode::Char('m') if self.message.available() => {
+                if is_shortcut_press(key)
+                    && !self.expire_message(Instant::now())
+                    && self.message.open()
+                {
+                    self.copied_until = None;
                     self.dirty = true;
                 }
             }
@@ -439,7 +449,10 @@ impl App {
                     name: name.clone(),
                     repo_keys: dialog.checked.iter().cloned().collect(),
                 }) {
-                    self.set_status(format!("Creating director {name}…"));
+                    self.set_status_kind(
+                        StatusKind::Progress,
+                        format!("Creating director {name}…"),
+                    );
                 } else {
                     self.director_create = Some(dialog);
                 }

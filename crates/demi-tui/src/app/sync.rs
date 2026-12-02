@@ -76,6 +76,7 @@ impl App {
         self.link.lists_due = false;
         self.dirty |= self.link.connected || self.status != status;
         self.link.connected = false;
+        self.link.problem = Some(status.clone());
         self.set_status_kind(StatusKind::Disconnected, status);
     }
 
@@ -478,7 +479,7 @@ impl App {
         }
         self.pending = Some(work);
         self.mutation_pending = true;
-        self.set_status(ACTION_PENDING_STATUS.into());
+        self.set_status_kind(StatusKind::Progress, ACTION_PENDING_STATUS.into());
         true
     }
 
@@ -486,7 +487,7 @@ impl App {
         if self.mutation_pending {
             self.set_status("Another action is in progress; try again".into());
         } else if self.queue(work) {
-            self.set_status(status);
+            self.set_status_kind(StatusKind::Progress, status);
         }
     }
 
@@ -608,6 +609,7 @@ impl App {
                 self.link.state = Link::Up;
                 self.link.lists_due = true;
                 self.link.connected = true;
+                self.link.problem = None;
                 if self.focus == Focus::Board {
                     self.board.refresh();
                 }
@@ -644,14 +646,25 @@ impl App {
                 Some(Foreground { action, done })
             }
             ActionEvent::Done(result) => {
-                let label = if pending.attach { "Attach" } else { "Review" };
+                let attach = pending.attach;
                 self.action = None;
                 match result {
+                    // Attach can return with the writer lease still held by the
+                    // harness. Don't make recovery instructions time-limited.
+                    Ok(super::ActionOutput::Status(status)) if attach && !status.is_empty() => {
+                        self.set_status_kind(StatusKind::Warning, status);
+                    }
                     Ok(super::ActionOutput::Status(status)) => self.set_status(status),
                     Ok(super::ActionOutput::Review(status, notes)) => {
                         self.offer_review_notes(status, notes);
                     }
-                    Err(error) => self.set_status(format!("{label} failed: {error}")),
+                    Err(error) if attach => {
+                        self.set_status_kind(
+                            StatusKind::Warning,
+                            format!("Attach failed: {error}"),
+                        );
+                    }
+                    Err(error) => self.set_status(format!("Review failed: {error}")),
                 }
                 self.dirty = true;
                 None
@@ -726,7 +739,7 @@ impl App {
                         self.clear_sent_draft(&id, revision);
                         self.clear_action_pending_status();
                     }
-                    Err(error) => self.report(Err(error)),
+                    Err(error) => self.report_uncertain(error),
                 }
                 self.dirty = true;
             }
@@ -766,7 +779,7 @@ impl App {
                 }
                 match result {
                     Ok(()) => self.clear_action_pending_status(),
-                    Err(error) => self.report(Err(error)),
+                    Err(error) => self.report_uncertain(error),
                 }
                 self.dirty = true;
             }
@@ -774,10 +787,13 @@ impl App {
                 self.mutation_pending = false;
                 let name = self.agent_name(&id);
                 let result = result.map(|cleared| self.restore_queue(&id, cleared));
-                self.report(result.map(|n| match n {
-                    0 => format!("Nothing of yours is queued for {name}"),
-                    n => format!("{n} queued message(s) returned to {name}'s draft"),
-                }));
+                match result {
+                    Ok(0) => self.report(Ok(format!("Nothing of yours is queued for {name}"))),
+                    Ok(n) => self.report(Ok(format!(
+                        "{n} queued message(s) returned to {name}'s draft"
+                    ))),
+                    Err(error) => self.report_uncertain(error),
+                }
             }
             Completion::Interrupted { id, result } => self.on_interrupted(id, result),
             Completion::Stopped {
@@ -961,14 +977,14 @@ impl App {
         let name = self.agent_name(&id);
         let result = result.map(|cleared| self.restore_queue(&id, cleared));
         match (&self.action, result) {
-            (_, Err(error)) => self.report(Err(error)),
+            (_, Err(error)) => self.report_uncertain(error),
             (Some(pending), Ok(n)) if pending.attach && !pending.ready => {
                 let restored = if n == 0 {
                     String::new()
                 } else {
                     format!("; {n} queued message(s) returned to {name}'s draft")
                 };
-                self.set_status(format!(
+                self.set_status_kind(StatusKind::Progress, format!(
                     "Interrupt sent to {name}{restored}; attach to {} proceeds once the turn settles",
                     self.agent_name(&pending.agent)
                 ));
@@ -1081,6 +1097,7 @@ impl App {
                     });
                 } else {
                     self.quit_confirmation = None;
+                    self.message.close();
                     self.popup.picker = Some(picker);
                 }
             }
