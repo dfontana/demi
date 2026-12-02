@@ -296,6 +296,9 @@ fn owner_journey(narrow: bool, toggle: bool) {
             .unwrap()
             .iter()
             .any(|op| op["kind"] == "cancelJob")));
+        // The reply returns the panel to List. Wait for the owner-visible
+        // cancellation before starting a new filter edit.
+        shown(&mut tui, "Cancelled");
         // The enabled inventory now exceeds a viewport. Navigate to the
         // bottom without typing an action or losing the popup's anchor.
         tui.key(b"/\x7f\x7f\x7f\x7f\r");

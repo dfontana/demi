@@ -1,6 +1,8 @@
 //! One in-memory notification, with a selectable view of that same message.
 
-use super::{App, Focus, PAGE_ROWS, WHEEL_ROWS, board::safe_inline, centered_rect, plain_text};
+use super::{
+    App, Focus, PAGE_ROWS, board::safe_inline, centered_rect, mouse::wheel_delta, plain_text,
+};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton::Left, MouseEventKind};
 use demi_render::{
     selection::{CopyRow, selected_cells, selected_text},
@@ -152,9 +154,11 @@ impl App {
                     }
                 }
             }
-            MouseEventKind::ScrollDown => overlay.scroll_by(WHEEL_ROWS as isize),
-            MouseEventKind::ScrollUp => overlay.scroll_by(-(WHEEL_ROWS as isize)),
-            _ => {}
+            _ => {
+                if let Some(delta) = wheel_delta(kind).filter(|_| overlay.area.contains(at)) {
+                    overlay.scroll_by(delta);
+                }
+            }
         }
         self.message.overlay = Some(overlay);
         if let Some(text) = copy {

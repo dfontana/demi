@@ -318,9 +318,13 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
     });
 
     let mut long = ScriptedPeer::text_request("S", "w2");
-    long["body"]["request"]["message"] = json!(
-        "A deliberately long question that wraps across the narrow pane and remains readable."
-    );
+    long["body"]["request"]["message"] = json!(format!(
+        "A deliberately long question that wraps across the narrow pane and remains readable.\n{}",
+        (0..12)
+            .map(|i| format!("Prompt row {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ));
     long["body"]["request"]["requestedSchema"]["properties"]["answer"] = json!({
         "type":"string",
         "enum":["Alpha has a long explanatory description that stays readable", "Beta"]
@@ -350,6 +354,12 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
     ] {
         wait_shown(&mut terminal, text);
     }
+    terminal.key(b"\x1b[<65;5;3M");
+    terminal.wait_for("Inbox prompt moves without moving the choices", WAIT, |t| {
+        t.shown("Prompt row 03") && t.shown("stays readable") && !t.shown("From w2")
+    });
+    terminal.key(b"\x1b[<64;5;3M");
+    wait_shown(&mut terminal, "From w2");
     terminal.key(b"\x1b[27u");
     terminal.key(b"j\r");
     for text in ["From w3", "long explanation", "allow once"] {
@@ -987,6 +997,89 @@ fn inbox_pending_editor_command_gets_question_mark_before_help() {
         Duration::from_secs(8),
         |t| t.shown("?efault-B") && !t.shown("Keys"),
     );
+    assert!(peer.sent().is_empty() && peer.responses().is_empty());
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
+fn compact_help_scrolls_with_terminal_wheel_and_returns_to_the_draft() {
+    let (world, peer, mut terminal) = adversarial_world("help-mouse", 15, 36);
+    terminal.key(b"idraft-to-keep\x1b[27u?");
+    wait_shown(&mut terminal, "Keys");
+    assert!(terminal.shown("Anywhere"), "{}", terminal.screen());
+    // SGR mouse wheel reports at one-based column 9, row 7. The terminal
+    // may generate these from a finger swipe; no drag or key is sent here.
+    terminal.key(b"\x1b[<65;9;7M");
+    terminal.wait_for("help content moved up", WAIT, |t| {
+        t.shown("Keys") && !t.shown("Anywhere")
+    });
+    let after_wheel = terminal.screen_rows();
+    terminal.key(b"\x1b[<0;9;7M\x1b[<32;9;10M\x1b[<0;9;10m");
+    assert_eq!(
+        terminal.screen_rows(),
+        after_wheel,
+        "left drag isn't a wheel"
+    );
+    terminal.key(b"\x1b[<64;9;7M");
+    wait_shown(&mut terminal, "Anywhere");
+    terminal.key(b"\x1b[27u");
+    wait_shown(&mut terminal, "draft-to-keep");
+    assert!(!terminal.shown("Keys"));
+    assert!(peer.sent().is_empty() && peer.responses().is_empty());
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
+fn compact_tree_wheel_moves_highlight_and_viewport_one_row_without_switching_chat() {
+    let (world, peer, mut terminal) = adversarial_world("mobile-wheel", 15, 36);
+    terminal.key(b"idraft-under-chooser\x1b[27u");
+    wait_shown(&mut terminal, "draft-under-chooser");
+    for (key, title) in [(b"d", "Directors"), (b"p", "Projects")] {
+        terminal.key(key);
+        wait_shown(&mut terminal, title);
+        let rows = terminal.screen_rows();
+        let title_y = rows.iter().position(|line| line.contains(title)).unwrap();
+        let label = |row: &str| row.trim_matches(|c: char| !c.is_alphanumeric()).to_owned();
+        let first = label(&rows[title_y + 1]);
+        let next = label(&rows[title_y + 2]);
+        let wheel = |code, y| format!("\x1b[<{code};10;{y}M");
+        // An event over the header must neither scroll nor dismiss the menu.
+        terminal.key(wheel(65, 1).as_bytes());
+        assert_eq!(terminal.screen_rows()[title_y + 1], rows[title_y + 1]);
+        terminal.key(wheel(65, title_y + 2).as_bytes());
+        terminal.wait_for(
+            "next choice highlighted at the new viewport top",
+            WAIT,
+            |t| {
+                let row = &t.screen_rows()[title_y + 1];
+                t.shown(title) && row.contains('›') && label(row) == next
+            },
+        );
+        assert!(terminal.shown("to w1"), "{}", terminal.screen());
+        terminal.key(wheel(64, title_y + 2).as_bytes());
+        terminal.wait_for("previous choice highlighted at the top again", WAIT, |t| {
+            let row = &t.screen_rows()[title_y + 1];
+            t.shown(title) && row.contains('›') && label(row) == first
+        });
+        terminal.key(b"\x1b[A\x1b[27u");
+        terminal.wait_for("Esc kept chat and draft", WAIT, |t| {
+            !t.shown(title) && t.shown("to w1") && t.shown("draft-under-chooser")
+        });
+    }
+    terminal.key(b"p");
+    wait_shown(&mut terminal, "Projects");
+    let first_row = terminal
+        .screen_rows()
+        .iter()
+        .position(|line| line.contains("Projects"))
+        .unwrap()
+        + 2; // One-based SGR coordinate for the row just below the title.
+    terminal.key(format!("\x1b[<65;10;{first_row}M").as_bytes());
+    wait_shown(&mut terminal, "› · child-00");
+    assert!(terminal.shown("to w1"));
+    terminal.key(format!("\x1b[<0;10;{first_row}M\x1b[<0;10;{first_row}m").as_bytes());
+    wait_shown(&mut terminal, "to child-00");
+    assert!(!terminal.shown("Projects"));
     assert!(peer.sent().is_empty() && peer.responses().is_empty());
     quit_case(&world, &mut terminal);
 }

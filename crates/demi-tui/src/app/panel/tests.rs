@@ -381,6 +381,22 @@ fn popup_scrolls_themed_rows_and_packs_only_visible_hotkeys_on_resize() {
     a.panel_key(key(KeyCode::Char('A')));
     assert!(a.panel_work().is_none());
 
+    let wheel = crossterm::event::MouseEventKind::ScrollUp;
+    a.mouse(wheel, 2, hints);
+    assert_eq!(
+        a.panels.sheet.as_ref().unwrap().selected.as_deref(),
+        Some("22")
+    );
+    a.mouse(wheel, 2, selected);
+    assert_eq!(
+        a.panels.sheet.as_ref().unwrap().selected.as_deref(),
+        Some("21")
+    );
+    // No action can be prepared against the old displayed row after a wheel.
+    a.panel_key(key(KeyCode::Char('R')));
+    assert!(a.panel_work().is_none());
+    a.panel_key(key(KeyCode::Down));
+
     // Narrowing the same open popup preserves the selected row and drops
     // captions that cannot fit. With no room even the old binding disappears.
     let clipped = draw_panel(&mut a, 10, 4);

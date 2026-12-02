@@ -2103,6 +2103,29 @@ fn leader_sequence_succeeds_before_its_deadline() {
 }
 
 #[test]
+fn clipped_leader_can_scroll_without_dispatching_or_starting_a_drag() {
+    let mut app = app();
+    app.key(key(' '));
+    let initial = screen(&mut app, 28, 9);
+    assert!(initial.contains("external review") && !initial.contains("Repo boards"));
+    let area = app.hit_rects.leader;
+    app.mouse(MouseEventKind::ScrollDown, area.x + 1, area.y + 2);
+    let after = screen(&mut app, 28, 9);
+    assert!(!after.contains("external review") && after.contains("Repo boards"));
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        area.x + 1,
+        area.y + 2,
+    );
+    assert!(app.transcript_drag.is_none() && app.pending.is_none());
+    app.key(code(CrosstermKeyCode::Up));
+    assert_eq!(app.leader_scroll, 2);
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.leader_deadline.is_none());
+    assert_eq!(app.leader_scroll, 0);
+}
+
+#[test]
 fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scroll() {
     let mut app = app();
     app.inbox.requests = (0..45).map(|i| request(&i.to_string(), "agent-a", json!({
@@ -2141,6 +2164,51 @@ fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scrol
     let text = screen(&mut app, 110, 28);
     assert!(text.contains("question-40"), "{text}");
     assert!(app.inbox.scroll > 0);
+}
+
+#[test]
+fn inbox_wheel_browses_lists_and_choices_without_retargeting_enter() {
+    let mut app = app();
+    app.inbox.requests = (0..24)
+        .map(|i| {
+            request(&i.to_string(), "agent-a", json!({
+                "type":"string", "enum": (0..16).map(|n| format!("option-{n:02}")).collect::<Vec<_>>()
+            }))
+        })
+        .collect();
+    app.editor.set_text("separate chat draft");
+    app.open_inbox();
+    screen(&mut app, 36, 15);
+    let list = app.hit_rects.inbox_list;
+    app.mouse(MouseEventKind::ScrollDown, list.x, list.y - 1);
+    assert_eq!(app.inbox.scroll, 0, "border is not the list");
+    app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
+    let rendered = screen(&mut app, 36, 15);
+    assert!(rendered.contains("question-3") && !rendered.contains("question-0"));
+    assert_eq!(app.inbox.index, 0);
+    app.key(code(CrosstermKeyCode::Enter));
+    let rendered = screen(&mut app, 36, 15);
+    assert!(rendered.contains("question-0") && !app.inbox.detail_open);
+    app.key(code(CrosstermKeyCode::Enter));
+    screen(&mut app, 36, 15);
+    let options = app.hit_rects.inbox_choices;
+    app.mouse(MouseEventKind::ScrollDown, options.x, options.y);
+    let rendered = screen(&mut app, 36, 15);
+    assert!(rendered.contains("option-03") && !rendered.contains("option-00"));
+    assert_eq!(app.inbox.choice_index, 0);
+    assert_eq!(app.inbox.prompt_scroll, 0);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(
+        app.pending.is_none(),
+        "Enter first reveals the original answer"
+    );
+    assert!(screen(&mut app, 36, 15).contains("› 1. option-00"));
+    app.key(code(CrosstermKeyCode::Down));
+    assert!(screen(&mut app, 36, 15).contains("› 2. option-01"));
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(app.focus, Focus::Transcript);
+    assert_eq!(app.editor.text(), "separate chat draft");
 }
 
 #[test]
@@ -2296,6 +2364,61 @@ fn project_picker_orders_indented_deep_chats_and_can_open_the_exact_agent() {
         "deep draft follows its chat"
     );
     assert!(app.pending.is_none(), "chooser navigation never sends");
+}
+
+#[test]
+fn chat_chooser_wheel_moves_through_lists_that_fit_and_only_confirms_on_enter_or_tap() {
+    for (open, first, second, target) in [
+        ('d', "› director", "› peer-director", "peer-director"),
+        ('p', "› D General", "› ▸ worker-1", "worker-1"),
+    ] {
+        let mut app = nested_app();
+        app.agents.retain(|agent| agent.id.0 != "solo");
+        let mut peer = row("peer-director");
+        peer.role = Role::Director;
+        app.agents.push(peer);
+        app.editor.set_text("keep this draft");
+        app.key(key(open));
+        let before = screen(&mut app, 36, 15);
+        let y = before
+            .lines()
+            .position(|line| line.contains(first))
+            .unwrap() as u16;
+        let x = 32;
+
+        // Like slash completion, both edges clamp rather than wrap or activate.
+        app.mouse(MouseEventKind::ScrollUp, x, y);
+        assert_eq!(screen(&mut app, 36, 15), before);
+        app.mouse(MouseEventKind::ScrollDown, x, y);
+        let after = screen(&mut app, 36, 15);
+        assert!(after.contains(second), "{after}");
+        assert!(!after.contains(first), "{after}");
+        app.mouse(MouseEventKind::ScrollDown, x, y);
+        assert_eq!(screen(&mut app, 36, 15), after);
+        assert_eq!(app.selected, Some("director".into()));
+        assert_eq!(app.editor.text(), "keep this draft");
+        assert!(app.chat_header.is_open() && app.pending.is_none());
+
+        app.mouse(MouseEventKind::ScrollUp, x, y);
+        assert_eq!(screen(&mut app, 36, 15), before);
+        app.mouse(MouseEventKind::ScrollDown, x, y);
+        let after = screen(&mut app, 36, 15);
+        if open == 'd' {
+            app.key(code(CrosstermKeyCode::Enter));
+        } else {
+            let y = after
+                .lines()
+                .position(|line| line.contains(second))
+                .unwrap() as u16;
+            app.mouse(
+                MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                x,
+                y,
+            );
+        }
+        assert_eq!(app.selected, Some(target.into()));
+        assert!(!app.chat_header.is_open() && app.pending.is_none());
+    }
 }
 
 #[test]
@@ -3298,7 +3421,7 @@ fn wide_help_shows_every_entry_whole() {
 }
 
 #[test]
-fn inbox_ignores_wheel_and_click_without_losing_keyboard_selection() {
+fn inbox_ignores_clicks_in_its_list_without_losing_keyboard_selection() {
     for width in [60, 120] {
         let mut app = app();
         app.inbox.requests = (0..25)
@@ -3306,7 +3429,6 @@ fn inbox_ignores_wheel_and_click_without_losing_keyboard_selection() {
             .collect();
         app.open_inbox();
         let list = screen(&mut app, width, 16);
-        app.mouse(MouseEventKind::ScrollDown, 1, 2);
         app.mouse(
             MouseEventKind::Down(crossterm::event::MouseButton::Left),
             1,
@@ -3403,17 +3525,17 @@ fn overflowing_popup(root: &std::path::Path, paths: bool) -> App {
 fn popup_hit_boundaries_keep_border_and_clipped_row_click_offsets_for_both_families() {
     let root = tempfile::tempdir().unwrap();
     for paths in [false, true] {
-        for (width, height, area, last_visible) in [
-            (120, 30, Rect::new(0, 16, 120, 10), 9),
-            (60, 20, Rect::new(0, 6, 60, 10), 9),
-            (120, 12, Rect::new(0, 3, 120, 5), 4),
-            (60, 12, Rect::new(0, 3, 60, 5), 4),
+        for (width, height, area, start) in [
+            (120, 30, Rect::new(0, 16, 120, 10), 2),
+            (60, 20, Rect::new(0, 6, 60, 10), 2),
+            (120, 12, Rect::new(0, 3, 120, 5), 7),
+            (60, 12, Rect::new(0, 3, 60, 5), 7),
         ] {
             let mut clicks = vec![
-                (area.x + 2, area.y, Some(2)), // Top border retains its row-zero mapping.
-                (area.x, area.y + 1, Some(2)),
-                (area.right() - 1, area.y + 2, Some(3)),
-                (area.x + 2, area.bottom() - 2, Some(last_visible)),
+                (area.x + 2, area.y, Some(start)), // Top border retains its row-zero mapping.
+                (area.x, area.y + 1, Some(start)),
+                (area.right() - 1, area.y + 2, Some(start + 1)),
+                (area.x + 2, area.bottom() - 2, Some(9)),
                 (area.x + 2, area.bottom() - 1, None),
                 (area.right(), area.y + 1, None),
                 (area.x + 2, area.y - 1, None),
@@ -3426,7 +3548,7 @@ fn popup_hit_boundaries_keep_border_and_clipped_row_click_offsets_for_both_famil
                 let mut app = overflowing_popup(root.path(), paths);
                 app.popup.slash_index = 9;
                 popup_buffer(&mut app, width, height);
-                assert_eq!(app.hit_rects.slash_popup, Some((area, 2)));
+                assert_eq!(app.hit_rects.slash_popup, Some((area, start)));
                 app.mouse(
                     MouseEventKind::Down(crossterm::event::MouseButton::Left),
                     x,
@@ -3461,6 +3583,35 @@ fn popup_hit_boundaries_keep_border_and_clipped_row_click_offsets_for_both_famil
                 }
             }
         }
+    }
+}
+
+#[test]
+fn compact_completions_wheel_moves_the_visible_choice_without_scrolling_chat() {
+    let root = tempfile::tempdir().unwrap();
+    for paths in [false, true] {
+        let mut app = overflowing_popup(root.path(), paths);
+        let draft = app.editor.text();
+        popup_buffer(&mut app, 38, 10);
+        let (popup, _) = app.hit_rects.slash_popup.unwrap();
+        assert_eq!(popup.height, 3, "one visible choice");
+        app.mouse(MouseEventKind::ScrollUp, popup.x + 1, popup.y + 1);
+        assert!(
+            !app.popup.slash_chosen,
+            "a wheel at the boundary isn't a choice"
+        );
+        for index in 1..=9 {
+            app.mouse(MouseEventKind::ScrollDown, popup.x + 1, popup.y + 1);
+            popup_buffer(&mut app, 38, 10);
+            assert_eq!(app.popup.slash_index, index);
+            assert_eq!(app.hit_rects.slash_popup.unwrap().1, index);
+        }
+        assert_eq!(app.transcript.view.scroll, 0);
+        assert_eq!(app.editor.text(), draft);
+        app.key(code(CrosstermKeyCode::Up));
+        app.key(code(CrosstermKeyCode::Tab));
+        assert_eq!(app.editor.text(), if paths { "@c08 " } else { "/c08" });
+        assert!(app.pending.is_none());
     }
 }
 
@@ -4333,8 +4484,33 @@ fn help_overlay_blocks_mouse_selection_and_transcript_scrolling() {
 }
 
 #[test]
+fn full_message_wheel_owns_its_area_and_click_does_not_open_the_header() {
+    let mut app = nested_app();
+    app.set_status((0..24).map(|i| format!("message line {i:02}\n")).collect());
+    app.key(key('m'));
+    let initial = screen(&mut app, 36, 15);
+    assert!(initial.contains("message line 00"));
+    app.mouse(MouseEventKind::ScrollDown, 2, 14); // Footer is outside the modal.
+    assert!(screen(&mut app, 36, 15).contains("message line 00"));
+    app.mouse(MouseEventKind::ScrollDown, 2, 4);
+    let scrolled = screen(&mut app, 36, 15);
+    assert!(scrolled.contains("message line 03") && !scrolled.contains("message line 00"));
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        1,
+        0,
+    );
+    assert!(app.message.is_open() && !app.chat_header.is_open());
+    app.key(code(CrosstermKeyCode::Up));
+    assert!(screen(&mut app, 36, 15).contains("message line 02"));
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.message.is_open());
+    assert_eq!(app.selected, Some("director".into()));
+}
+
+#[test]
 fn selected_picker_marker_keeps_its_exact_glyph_and_space() {
-    let app = App {
+    let mut app = App {
         popup: PopupState {
             picker: Some(Picker::new(
                 "agent-a".into(),
@@ -4363,6 +4539,52 @@ fn selected_picker_marker_keeps_its_exact_glyph_and_space() {
         })
         .unwrap();
     assert_eq!(selected, "› high  ");
+}
+
+#[test]
+fn compact_picker_wheel_only_moves_the_highlight_inside_the_modal() {
+    let mut app = nested_app();
+    app.focus = Focus::Input;
+    app.editor.set_text("/model filter");
+    let options: Vec<_> = (0..24)
+        .map(|i| PickerOption {
+            value: format!("provider/model-{i:02}"),
+            detail: None,
+            name: format!("model-{i:02}"),
+        })
+        .collect();
+    let mut picker = Picker::new(
+        "director".into(),
+        PickerKind::Model,
+        ModelsResult::default(),
+        String::new(),
+        app.editor_revision,
+    );
+    picker.options = options;
+    app.popup.picker = Some(picker);
+    screen(&mut app, 36, 2);
+    assert!(
+        app.hit_rects.picker.is_empty(),
+        "no visible choice, no wheel hit"
+    );
+    screen(&mut app, 36, 15);
+    let area = app.hit_rects.picker;
+    app.mouse(MouseEventKind::ScrollDown, area.x, area.y - 1);
+    assert_eq!(app.popup.picker.as_ref().unwrap().index, 0);
+    app.mouse(MouseEventKind::ScrollDown, area.x, area.y + 1);
+    assert!(screen(&mut app, 36, 15).contains("› provider/model-01"));
+    app.key(code(CrosstermKeyCode::Down));
+    assert!(screen(&mut app, 36, 15).contains("› provider/model-02"));
+    app.mouse(
+        MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        1,
+        0,
+    );
+    assert!(!app.chat_header.is_open());
+    assert!(app.popup.picker.is_some() && app.pending.is_none());
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(app.editor.text(), "/model filter");
+    assert!(app.popup.picker.is_none());
 }
 
 #[test]
@@ -7044,6 +7266,48 @@ fn stopped(id: &str) -> AgentRow {
     let mut agent = row(id);
     agent.lifecycle = Lifecycle::Stopped(StopReason::User);
     agent
+}
+
+#[test]
+fn modal_repository_choices_and_remove_results_accept_wheel_but_never_confirm() {
+    let mut app = app();
+    app.open_director_create();
+    let dialog = app.director_create.as_mut().unwrap();
+    dialog.name = "peer name".into();
+    dialog.repo_focused = true;
+    dialog.repos = Some(Ok((0..24)
+        .map(|i| demi_protocol::daemon::DirectorRepo {
+            key: format!("repo-{i:02}"),
+            repo_root: format!("/repo-{i:02}"),
+            workspace_path: None,
+        })
+        .collect()));
+    screen(&mut app, 36, 15);
+    let repos = app.hit_rects.director_repos;
+    app.mouse(MouseEventKind::ScrollDown, repos.x + 1, repos.y - 1);
+    assert_eq!(app.director_create.as_ref().unwrap().repo_cursor, 0);
+    app.mouse(MouseEventKind::ScrollDown, repos.x + 1, repos.y);
+    let dialog = app.director_create.as_ref().unwrap();
+    assert_eq!(dialog.repo_cursor, 1);
+    assert_eq!(dialog.name, "peer name");
+    assert!(dialog.checked.is_empty() && app.pending.is_none());
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.director_create.is_none());
+
+    app.removed(
+        &"agent-a".into(),
+        RemoveChoice::Keep,
+        Err("long explanation ".repeat(60)),
+    );
+    let initial = screen(&mut app, 36, 15);
+    let area = app.hit_rects.remove_result;
+    app.mouse(MouseEventKind::ScrollDown, area.x + 1, area.y + 2);
+    let after = screen(&mut app, 36, 15);
+    assert!(initial.contains("was not removed") && !after.contains("was not removed"));
+    app.mouse(MouseEventKind::ScrollUp, area.x + 1, area.y + 2);
+    assert!(screen(&mut app, 36, 15).contains("was not removed"));
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.remove.is_none() && app.pending.is_none());
 }
 
 #[test]

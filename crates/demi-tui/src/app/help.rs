@@ -115,22 +115,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
 ];
 
 /// Draws the pending space leader's available actions in a floating pane.
-pub(super) fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect) {
+pub(super) fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> (u16, Rect) {
     let width = LEADER_POPUP_WIDTH.min(area.width);
-    let height = LEADER_POPUP_HEIGHT.min(area.height);
-    if width < 3 || height < 3 {
-        return;
-    }
-    let popup = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + area.height.saturating_sub(height + 1),
-        width,
-        height,
-    );
     let block = Block::bordered().title(" Leader ");
-    let lines: Vec<_> = LEADER
-        .chunks(2)
-        .map(|row| {
+    let rows = |columns| {
+        LEADER.chunks(columns).map(|row| {
             let mut spans = Vec::new();
             for (column, binding) in row.iter().enumerate() {
                 spans.push(Span::styled(format!(" {} ", binding.key), theme::ACCENT));
@@ -142,17 +131,48 @@ pub(super) fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect) {
             }
             Line::from(spans)
         })
-        .collect();
+    };
+    let inner_width = usize::from(width.saturating_sub(2));
+    let mut lines: Vec<_> = rows(2).collect();
+    let mut height = LEADER_POPUP_HEIGHT;
+    if lines.iter().any(|line| line.width() > inner_width) {
+        lines = rows(1)
+            .flat_map(|line| demi_render::wrap::wrap_line_indent(line, inner_width.max(1), None))
+            .collect();
+        height = lines.len() as u16 + 2;
+    }
+    let height = height.min(area.height);
+    if width < 3 || height < 3 {
+        return (0, Rect::default());
+    }
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + area.height.saturating_sub(height + 1),
+        width,
+        height,
+    );
+    let max_scroll = (lines.len() as u16).saturating_sub(height - 2);
+    let scroll = scroll.min(max_scroll);
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines).block(block).style(theme::MUTED),
+        Paragraph::new(lines)
+            .block(block)
+            .style(theme::MUTED)
+            .scroll((scroll, 0)),
         popup,
     );
+    (
+        scroll,
+        if max_scroll > 0 {
+            popup
+        } else {
+            Rect::default()
+        },
+    )
 }
 
-/// Draws the help overlay and returns the scroll it used: two columns when
-/// they fit, otherwise one column that j/k scroll.
-pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> u16 {
+/// Returns the used offset and the wheel hit area (empty for the static layout).
+pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> (u16, Rect) {
     // Two columns sized to their entries when they fit the terminal;
     // otherwise one scrolling column, so no entry is ever clipped.
     let mut lines = [Vec::new(), Vec::new()];
@@ -219,7 +239,7 @@ pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16)
             Paragraph::new(lines).block(block).scroll((scroll, 0)),
             modal,
         );
-        return scroll;
+        return (scroll, modal);
     }
     let (width, height) = (width as u16, height as u16);
     let modal = Rect::new(
@@ -240,5 +260,5 @@ pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16)
     for (area, lines) in columns.iter().zip(lines) {
         frame.render_widget(Paragraph::new(lines), *area);
     }
-    0
+    (0, Rect::default())
 }

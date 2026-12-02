@@ -6,6 +6,17 @@ use demi_render::selection::selected_text;
 use ratatui::layout::Position;
 use std::time::Instant;
 
+/// Terminal wheel reports (including touch converted by the terminal) use
+/// viewport coordinates: up reveals earlier rows, down reveals later rows.
+/// Left drag reports are not scroll gestures; they remain text selection.
+pub(super) fn wheel_delta(kind: MouseEventKind) -> Option<isize> {
+    match kind {
+        MouseEventKind::ScrollUp => Some(-(WHEEL_ROWS as isize)),
+        MouseEventKind::ScrollDown => Some(WHEEL_ROWS as isize),
+        _ => None,
+    }
+}
+
 impl App {
     pub(super) fn paste(&mut self, text: &str) {
         if self.panel_paste(text) {
@@ -52,15 +63,16 @@ impl App {
     }
 
     pub(super) fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
-        if self.panels.active() {
-            return;
-        }
         self.mouse_at(kind, x, y, Instant::now());
     }
 
     pub(super) fn mouse_at(&mut self, kind: MouseEventKind, x: u16, y: u16, now: Instant) {
+        let at = Position::new(x, y);
+        let wheel = wheel_delta(kind);
+        if self.panel_mouse(wheel, at) {
+            return;
+        }
         if let Some(confirm) = &mut self.quit_confirmation {
-            let at = Position::new(x, y);
             match kind {
                 MouseEventKind::Down(Left) => {
                     confirm.pressed_quit = confirm.quit.contains(at);
@@ -84,60 +96,113 @@ impl App {
             self.cancel_kill();
             return;
         }
+        if let Some(delta) = wheel.filter(|_| self.hit_rects.remove_result.contains(at)) {
+            self.scroll_remove_result(delta as i16);
+        }
         if self.remove_dialog_swallows_pointer(matches!(kind, MouseEventKind::Down(Left))) {
             self.transcript_drag = None;
             return;
         }
-        // Modal overlays own the screen; clicks never reach the panes behind.
-        if self.director_create.is_some() || self.help || self.popup.picker.is_some() {
+        // Modal overlays own the screen, including wheel reports outside
+        // their hit areas. Keep this in foreground-to-background order.
+        if let Some(dialog) = &mut self.director_create {
             self.transcript_drag = None;
+            if let Some(delta) = wheel.filter(|_| self.hit_rects.director_repos.contains(at))
+                && dialog.repo_focused
+                && let Some(Ok(repos)) = &dialog.repos
+            {
+                dialog.repo_cursor = dialog
+                    .repo_cursor
+                    .saturating_add_signed(delta.signum())
+                    .min(repos.len().saturating_sub(1));
+                self.dirty = true;
+            }
             return;
         }
-        if self.chat_header_mouse(kind, Position::new(x, y)) {
+        if self.chat_header.is_open() {
+            self.chat_header_mouse(kind, at);
             return;
         }
-        if self.message.is_open() && self.message_mouse(kind, Position::new(x, y), now) {
+        if let Some(picker) = &mut self.popup.picker {
+            if let Some(delta) = wheel.filter(|_| self.hit_rects.picker.contains(at)) {
+                picker.index = picker
+                    .index
+                    .saturating_add_signed(delta.signum())
+                    .min(picker.options.len().saturating_sub(1));
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.help {
+            self.transcript_drag = None;
+            if let Some(delta) = wheel.filter(|_| self.hit_rects.help.contains(at)) {
+                self.help_scroll = self.help_scroll.saturating_add_signed(delta as i16);
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.leader_deadline.is_some() && !self.expire_leader(now) {
+            if let Some(delta) = wheel.filter(|_| self.hit_rects.leader.contains(at)) {
+                self.leader_scroll = self.leader_scroll.saturating_add_signed(delta as i16);
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.message.is_open() {
+            self.message_mouse(kind, at, now);
             return;
         }
         if self.drag_mouse(kind, x, y, now) {
             return;
         }
-        if self.message_mouse(kind, Position::new(x, y), now) {
+        if self.message_mouse(kind, at, now) || self.chat_header_mouse(kind, at) {
             return;
         }
         if self.focus == Focus::Board {
-            match kind {
-                MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
-                    if self.hit_rects.board_content.contains(Position::new(x, y)) =>
-                {
-                    let delta = if kind == MouseEventKind::ScrollDown {
-                        WHEEL_ROWS as isize
-                    } else {
-                        -(WHEEL_ROWS as isize)
-                    };
-                    if self.board.is_detail() {
-                        self.board.scroll_detail(delta);
-                    } else {
-                        self.board.scroll_list(delta);
-                    }
-                    self.dirty = true;
+            if let Some(delta) = wheel.filter(|_| self.hit_rects.board_content.contains(at)) {
+                let height = self.hit_rects.board_content.height as isize;
+                let delta = delta.clamp(-height, height);
+                if self.board.is_detail() {
+                    self.board.scroll_detail(delta);
+                } else {
+                    self.board.scroll_list(delta);
                 }
-                _ => {}
+                self.dirty = true;
             }
             return;
         }
-        if let MouseEventKind::Down(Left) = kind
-            && let Some((popup, start)) = self.hit_rects.slash_popup
-            && popup.contains(Position::new(x, y))
+        if self.focus == Focus::Inbox
+            && let Some(delta) = wheel
         {
-            let row = y.saturating_sub(popup.y + 1) as usize;
-            let count = match self.at_matches() {
-                Some((_, _, AtState::Ready(matches))) => matches.len(),
-                _ => self.slash_matches().map_or(0, |m| m.len()),
-            };
-            if row < popup.height.saturating_sub(2) as usize && start + row < count {
-                self.popup.slash_index = start + row;
-                self.popup.slash_chosen = true;
+            self.inbox_wheel(at, delta);
+            return;
+        }
+        if let Some((popup, start)) = self
+            .hit_rects
+            .slash_popup
+            .filter(|(area, _)| area.contains(at))
+        {
+            if matches!(kind, MouseEventKind::Down(Left)) || wheel.is_some() {
+                let count = match self.at_matches() {
+                    Some((_, _, AtState::Ready(matches))) => matches.len(),
+                    Some(_) => 0,
+                    None => self.slash_matches().map_or(0, |m| m.len()),
+                };
+                if let Some(delta) = wheel.map(isize::signum) {
+                    // Even a one-row popup must be able to reach every match.
+                    let last = count.saturating_sub(1);
+                    let index = self.popup.slash_index.min(last);
+                    if index.saturating_add_signed(delta).min(last) != index {
+                        self.step_popup(delta, count);
+                    }
+                } else {
+                    let row = y.saturating_sub(popup.y + 1) as usize;
+                    if row < popup.height.saturating_sub(2) as usize && start + row < count {
+                        self.popup.slash_index = start + row;
+                        self.popup.slash_chosen = true;
+                    }
+                }
+                self.dirty = true;
             }
             return;
         }
@@ -171,15 +236,19 @@ impl App {
                         moved: false,
                     });
                     self.focus = Focus::Transcript;
-                } else if self.hit_rects.input_rect.contains(Position::new(x, y)) {
+                } else if self.hit_rects.input_rect.contains(at) {
                     self.focus = Focus::Input;
                 }
             }
-            MouseEventKind::ScrollDown if self.transcript_visible(x, y) => {
-                self.transcript.view.scroll += WHEEL_ROWS;
-            }
-            MouseEventKind::ScrollUp if self.transcript_visible(x, y) => {
-                self.scroll_up(WHEEL_ROWS);
+            _ if self.transcript_visible(x, y) => {
+                if let Some(delta) = wheel {
+                    if delta < 0 {
+                        self.scroll_up(delta.unsigned_abs());
+                    } else {
+                        self.transcript.view.scroll =
+                            self.transcript.view.scroll.saturating_add_signed(delta);
+                    }
+                }
             }
             _ => {}
         }

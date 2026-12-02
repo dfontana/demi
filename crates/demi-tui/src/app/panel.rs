@@ -8,7 +8,7 @@ use demi_protocol::{ids::AgentId, panel::*};
 use demi_render::theme;
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Position, Rect},
     text::{Line, Span},
 };
 use std::time::{Duration, Instant};
@@ -29,6 +29,7 @@ impl Panels {
     pub(super) fn reset_review(&mut self) {
         if let Some(s) = &mut self.sheet {
             s.visible = None;
+            s.rows_hit = Rect::default();
         }
     }
     pub(super) fn active(&self) -> bool {
@@ -79,6 +80,7 @@ struct Sheet {
     preparing: Option<Choice>,
     refresh_after_apply: bool,
     visible: Option<Shown>,
+    rows_hit: Rect,
     view: Option<PanelView>,
     layer: Layer,
     selected: Option<String>,
@@ -93,6 +95,12 @@ struct Sheet {
     blocked: bool,
 }
 impl Sheet {
+    fn deciding(&self) -> bool {
+        self.preparing.is_some()
+            || matches!(self.next, Some(PanelOp::Apply { .. }))
+            || (self.loading && self.sent_apply)
+    }
+
     fn matches(&self) -> Vec<&PanelRow> {
         let q = self.query.to_lowercase();
         self.view
@@ -313,6 +321,7 @@ impl App {
             preparing: None,
             refresh_after_apply: false,
             visible: None,
+            rows_hit: Rect::default(),
             view: None,
             layer: Layer::Filter,
             selected: None,
@@ -544,6 +553,21 @@ impl App {
         }
         true
     }
+    pub(super) fn panel_mouse(&mut self, wheel: Option<isize>, at: Position) -> bool {
+        let Some(s) = self.panels.sheet.as_mut() else {
+            return false;
+        };
+        if let Some(delta) = wheel.filter(|_| s.rows_hit.contains(at))
+            && !s.deciding()
+            && !s.blocked
+        {
+            s.select(delta.signum());
+            s.visible = None;
+            self.dirty = true;
+        }
+        true
+    }
+
     pub(super) fn panel_key(&mut self, key: KeyEvent) -> bool {
         let Some(s) = self.panels.sheet.as_mut() else {
             return false;
@@ -559,10 +583,7 @@ impl App {
             }
             return true;
         }
-        if s.preparing.is_some()
-            || matches!(s.next, Some(PanelOp::Apply { .. }))
-            || (s.loading && s.sent_apply)
-        {
+        if s.deciding() {
             if key.code == KeyCode::Esc {
                 self.dismiss_panel();
             }
@@ -635,6 +656,9 @@ impl App {
             return;
         };
         s.visible = None;
+        s.rows_hit = Rect::default();
+        let mut rows_start = 0;
+        let mut rows_height = 0;
         let width = usize::from(input.width.saturating_sub(2));
         let height = usize::from(input.y.saturating_sub(transcript_top).saturating_sub(2));
         if width == 0 || height == 0 {
@@ -739,6 +763,7 @@ impl App {
             if rows.is_empty() && room > 0 {
                 lines.push(Line::styled("  No matching rows", theme::MUTED));
             }
+            rows_start = lines.len() as u16;
             for r in rows
                 .into_iter()
                 .skip((ix + 1).saturating_sub(room))
@@ -752,6 +777,7 @@ impl App {
                     line = line.style(theme::HIGHLIGHT);
                 }
                 lines.push(line);
+                rows_height += 1;
             }
             if let Some(status) = status
                 && lines.len() < height
@@ -770,10 +796,16 @@ impl App {
             lines.push(Line::styled(s.notice.clone(), theme::MUTED));
         }
 
-        if let Some((area, _)) = draw_popup(f, input, transcript_top, &title, (0, lines))
-            && let Some(col) = cursor_column
-        {
-            f.set_cursor_position((area.x + 1 + col, area.y + 1));
+        if let Some((area, _)) = draw_popup(f, input, transcript_top, &title, (0, lines)) {
+            s.rows_hit = Rect::new(
+                area.x + 1,
+                area.y + 1 + rows_start,
+                width as u16,
+                rows_height,
+            );
+            if let Some(col) = cursor_column {
+                f.set_cursor_position((area.x + 1 + col, area.y + 1));
+            }
         }
     }
 }

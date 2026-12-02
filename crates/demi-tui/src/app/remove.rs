@@ -343,6 +343,17 @@ impl App {
         }
     }
 
+    pub(super) fn scroll_remove_result(&mut self, delta: i16) {
+        if let Some(RemoveDialog {
+            stage: Stage::Done { scroll, .. },
+            ..
+        }) = &mut self.remove
+        {
+            *scroll = scroll.saturating_add_signed(delta);
+            self.dirty = true;
+        }
+    }
+
     /// Mouse and paste never reach the panes behind the dialog; a click
     /// closes a finished result.
     pub(super) fn remove_dialog_swallows_pointer(&mut self, click: bool) -> bool {
@@ -444,6 +455,7 @@ impl App {
             .flat_map(|line| demi_render::wrap::wrap_line_indent(line, inner_width, None))
             .collect();
         let height = (lines.len() as u16 + 2).min(area.height);
+        let can_scroll = shown_scroll.is_some() && lines.len() + 2 > usize::from(height);
         let scroll = shown_scroll.map_or(0, |scroll| {
             *scroll = (*scroll).min((lines.len() as u16 + 2).saturating_sub(height));
             *scroll
@@ -454,6 +466,9 @@ impl App {
             width,
             height,
         );
+        if can_scroll {
+            self.hit_rects.remove_result = modal;
+        }
         frame.render_widget(Clear, modal);
         frame.render_widget(
             Paragraph::new(lines).scroll((scroll, 0)).block(

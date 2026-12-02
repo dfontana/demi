@@ -25,6 +25,8 @@ pub(super) struct BoardState {
     list_next: Option<String>,
     list_selected: usize,
     list_scroll: usize,
+    browse_list: bool,
+    list_selection_hidden: bool,
     detail: Option<ThreadDetail>,
 }
 
@@ -128,6 +130,7 @@ impl BoardState {
         self.detail = None;
         self.list_selected = 0;
         self.list_scroll = 0;
+        self.browse_list = false;
         self.start(BoardRead::Repos);
     }
 
@@ -137,6 +140,7 @@ impl BoardState {
         self.list_next = None;
         self.list_selected = 0;
         self.list_scroll = 0;
+        self.browse_list = false;
         self.detail = None;
         self.error = None;
         let request = self.threads_request(None);
@@ -208,6 +212,7 @@ impl BoardState {
     }
 
     pub(super) fn move_selection(&mut self, delta: isize) {
+        self.browse_list = false;
         match self.screen {
             Screen::Repos => {
                 self.list_selected = self
@@ -242,6 +247,13 @@ impl BoardState {
 
     pub(super) fn open_selected(&mut self) {
         if self.loading || self.query_due {
+            return;
+        }
+        if matches!(self.screen, Screen::Repos | Screen::Threads)
+            && self.browse_list
+            && self.list_selection_hidden
+        {
+            self.browse_list = false;
             return;
         }
         match self.screen {
@@ -442,6 +454,7 @@ impl BoardState {
     }
 
     pub(super) fn scroll_list(&mut self, delta: isize) {
+        self.browse_list = true;
         self.list_scroll = self.list_scroll.saturating_add_signed(delta);
     }
 
@@ -494,7 +507,7 @@ impl App {
         let inner = block.inner(area);
         self.hit_rects.board_content = inner;
         let mut lines = Vec::new();
-        let available = inner.height.saturating_sub(1) as usize;
+        let available = usize::from(inner.height.saturating_sub(u16::from(inner.height > 1)));
         let mut selected_line = 0;
 
         if self.board.screen == Screen::Repos {
@@ -627,17 +640,20 @@ impl App {
         lines.push(Line::from(hints).style(super::theme::MUTED));
         let (lines, selected_line) =
             wrap_board_lines(lines, inner.width.max(1) as usize, selected_line);
-        let follow_selected = self
-            .board
-            .detail
-            .as_ref()
-            .is_some_and(|detail| detail.follow_selected);
+        let follow_selected = if self.board.is_detail() {
+            self.board
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.follow_selected)
+        } else {
+            !self.board.browse_list
+        };
         let mut scroll = if self.board.is_detail() {
             self.board.detail.as_ref().map_or(0, |d| d.scroll)
         } else {
             self.board.list_scroll
         };
-        if available > 0 && (!self.board.is_detail() || follow_selected) {
+        if available > 0 && follow_selected {
             scroll_into_view(&mut scroll, selected_line, available);
         }
         scroll = scroll.min(lines.len().saturating_sub(inner.height as usize));
@@ -645,6 +661,8 @@ impl App {
             self.board.scroll_detail_to(scroll);
         } else {
             self.board.scroll_list_to(scroll);
+            self.board.list_selection_hidden =
+                !(scroll..scroll + usize::from(inner.height)).contains(&selected_line);
         }
         let viewport = lines
             .into_iter()
@@ -866,6 +884,51 @@ mod tests {
         board.refresh();
         let (_, request) = board.take_due().unwrap();
         assert!(matches!(request, BoardRead::Threads(ref params) if params.after.is_none()));
+    }
+
+    #[test]
+    fn board_list_wheel_is_not_undone_by_follow_selection() {
+        use crossterm::event::MouseEventKind;
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::default();
+        let parent = AgentId::from("parent-a");
+        app.board.open(parent.clone(), "Lead".into());
+        let (generation, request) = app.board.take_due().unwrap();
+        app.board.complete(
+            generation,
+            request,
+            Ok(BoardReadResult::Threads(BoardPage {
+                items: (0..24)
+                    .map(|i| sample_thread(&parent, &format!("thread-{i:02}")))
+                    .collect(),
+                next: None,
+            })),
+        );
+        app.focus = super::super::Focus::Board;
+        for height in [4, 15] {
+            let mut terminal = Terminal::new(TestBackend::new(36, height)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            app.mouse(MouseEventKind::ScrollDown, 1, 0);
+            assert_eq!(app.board.list_scroll, 0);
+            app.mouse(MouseEventKind::ScrollDown, 1, 1);
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            assert_eq!(
+                app.board.list_scroll,
+                super::super::WHEEL_ROWS.min(usize::from(height - 3))
+            );
+            assert_eq!(app.board.list_selected, 0);
+            app.board.open_selected();
+            assert!(
+                app.board.take_due().is_none(),
+                "first Enter reveals the hidden row"
+            );
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            assert_eq!(app.board.list_scroll, 0);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(36, 15)).unwrap();
+        app.board.move_selection(1);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(app.board.list_scroll <= app.board.list_selected);
     }
 
     #[test]

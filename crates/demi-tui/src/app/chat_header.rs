@@ -1,7 +1,7 @@
 //! The header navigates real agent chats. It never creates a lane or changes
 //! the recipient independently of the existing selected-agent state.
 
-use super::{App, Focus, board::safe_inline, centered_rect, scroll_into_view};
+use super::{App, Focus, board::safe_inline, centered_rect, mouse::wheel_delta, scroll_into_view};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEventKind};
 use demi_protocol::agent::{AgentRow, Lifecycle, Role, RunStatus};
 use demi_protocol::ids::AgentId;
@@ -201,6 +201,24 @@ impl Picker {
             // The changed row remains visible at the same index. Stale mouse
             // coordinates must not select a different row before redraw.
             self.rows = Rect::default();
+        }
+    }
+
+    // Like slash completion, each wheel report moves one choice, even when
+    // the list fits. Pan by the same step when there is more content to show.
+    fn wheel_step(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let step = delta.signum();
+        let previous = self.index;
+        self.step(step);
+        if self.index != previous {
+            let max_scroll = self
+                .visible
+                .len()
+                .saturating_sub(usize::from(self.rows.height));
+            self.scroll = self.scroll.saturating_add_signed(step).min(max_scroll);
         }
     }
 
@@ -475,17 +493,12 @@ impl App {
                 {
                     self.cancel_chat_picker();
                 }
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    if picker.area.contains(at) =>
-                {
-                    picker.step(if kind == MouseEventKind::ScrollUp {
-                        -1
-                    } else {
-                        1
-                    });
-                    self.dirty = true;
+                _ => {
+                    if let Some(delta) = wheel_delta(kind).filter(|_| picker.area.contains(at)) {
+                        picker.wheel_step(delta);
+                        self.dirty = true;
+                    }
                 }
-                _ => {}
             }
             return true;
         }

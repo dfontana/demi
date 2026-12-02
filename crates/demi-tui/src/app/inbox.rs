@@ -6,7 +6,7 @@ use crossterm::event::{KeyEvent, KeyModifiers};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
 use demi_protocol::meta::DemiMeta;
 use demi_render::theme;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
@@ -38,6 +38,8 @@ impl App {
         self.hit_rects.transcript_inner = Rect::default();
         self.hit_rects.slash_popup = None;
         self.inbox.detail_open = false;
+        self.inbox.browse_list = false;
+        self.inbox.selection_hidden = false;
         self.inbox.awaiting_custom_step = None;
         self.clamp_inbox();
     }
@@ -87,6 +89,9 @@ impl App {
     }
 
     pub(super) fn change_request(&mut self, step: isize) {
+        self.inbox.browse_list = false;
+        self.inbox.browse_choices = false;
+        self.inbox.selection_hidden = false;
         self.inbox.awaiting_custom_step = None;
         if self.inbox.requests.is_empty() {
             return;
@@ -115,6 +120,7 @@ impl App {
         self.inbox.revision += 1;
         self.inbox.choice_index = 0;
         self.inbox.choice_scroll = 0;
+        self.inbox.browse_choices = false;
         self.inbox.prompt_scroll = 0;
         self.inbox.editor = self
             .selected_form()
@@ -155,8 +161,37 @@ impl App {
         true
     }
 
+    pub(super) fn inbox_wheel(&mut self, at: Position, delta: isize) {
+        if !self.inbox.detail_open && self.hit_rects.inbox_list.contains(at) {
+            self.inbox.browse_list = true;
+            self.inbox.scroll = self.inbox.scroll.saturating_add_signed(delta);
+        } else if self.inbox.detail_open && self.hit_rects.inbox_prompt.contains(at) {
+            self.inbox.prompt_scroll = self.inbox.prompt_scroll.saturating_add_signed(delta as i16);
+        } else if self.inbox.detail_open && self.hit_rects.inbox_choices.contains(at) {
+            self.inbox.browse_choices = true;
+            self.inbox.choice_scroll = self.inbox.choice_scroll.saturating_add_signed(delta);
+        } else {
+            return;
+        }
+        self.dirty = true;
+    }
+
+    /// A wheel can browse off-selection without retargeting Enter or
+    /// replacing an answer draft. Show the original choice before activating it.
+    fn reveal_inbox_selection(&mut self) -> bool {
+        if !std::mem::take(&mut self.inbox.selection_hidden) {
+            return false;
+        }
+        self.inbox.browse_list = false;
+        self.inbox.browse_choices = false;
+        self.dirty = true;
+        true
+    }
+
     /// Esc outside a custom input closes the request or leaves the inbox.
     fn inbox_escape(&mut self) {
+        self.inbox.selection_hidden = false;
+        self.inbox.browse_choices = false;
         self.inbox.awaiting_custom_step = None;
         if self.inbox.detail_open {
             self.inbox.detail_open = false;
@@ -172,7 +207,9 @@ impl App {
         match key.code {
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.change_request(-1),
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => self.change_request(1),
-            CrosstermKeyCode::Enter if !self.inbox.requests.is_empty() => {
+            CrosstermKeyCode::Enter
+                if !self.inbox.requests.is_empty() && !self.reveal_inbox_selection() =>
+            {
                 self.inbox.detail_open = true;
             }
             _ => {}
@@ -252,11 +289,13 @@ impl App {
         match key.code {
             CrosstermKeyCode::Char('x') => self.answer_inbox(true),
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
+                self.inbox.browse_choices = false;
                 if !form.choices.is_empty() {
                     self.inbox.choice_index = (self.inbox.choice_index + 1) % form.choices.len();
                 }
             }
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => {
+                self.inbox.browse_choices = false;
                 if !form.choices.is_empty() {
                     self.inbox.choice_index =
                         (self.inbox.choice_index + form.choices.len() - 1) % form.choices.len();
@@ -270,7 +309,11 @@ impl App {
                 self.inbox.choice_index = 1;
                 self.answer_inbox(false);
             }
-            CrosstermKeyCode::Enter => self.answer_inbox(false),
+            CrosstermKeyCode::Enter => {
+                if !self.reveal_inbox_selection() {
+                    self.answer_inbox(false);
+                }
+            }
             _ => {
                 self.inbox_common_key(key);
             }
@@ -363,10 +406,15 @@ impl App {
         if area.is_empty() {
             return;
         }
+        self.hit_rects.inbox_list = area;
         let list_height = usize::from(area.height);
         let max_scroll = self.inbox.requests.len().saturating_sub(list_height);
         self.inbox.scroll = self.inbox.scroll.min(max_scroll);
-        scroll_into_view(&mut self.inbox.scroll, self.inbox.index, list_height);
+        if !self.inbox.browse_list {
+            scroll_into_view(&mut self.inbox.scroll, self.inbox.index, list_height);
+        }
+        self.inbox.selection_hidden = self.inbox.browse_list
+            && !(self.inbox.scroll..self.inbox.scroll + list_height).contains(&self.inbox.index);
         let list_items = self
             .inbox
             .requests
@@ -413,6 +461,7 @@ impl App {
             Constraint::Min(3),
         ])
         .areas(detail);
+        self.hit_rects.inbox_prompt = prompt_area;
         let asker = self
             .inbox
             .requests
@@ -486,7 +535,18 @@ impl App {
                 }
             }
             let height = answer_area.height as usize;
-            scroll_into_view(&mut self.inbox.choice_scroll, selected_row, height);
+            self.hit_rects.inbox_choices = answer_area;
+            if self.inbox.browse_choices {
+                self.inbox.choice_scroll = self
+                    .inbox
+                    .choice_scroll
+                    .min(lines.len().saturating_sub(height));
+            } else {
+                scroll_into_view(&mut self.inbox.choice_scroll, selected_row, height);
+            }
+            self.inbox.selection_hidden = self.inbox.browse_choices
+                && !(self.inbox.choice_scroll..self.inbox.choice_scroll + height)
+                    .contains(&selected_row);
             frame.render_widget(
                 Paragraph::new(
                     lines

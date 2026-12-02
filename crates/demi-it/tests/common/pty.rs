@@ -941,6 +941,24 @@ fn peer_rows(state: &PeerState) -> Value {
             worker("d","docs","idle",0,json!({}))
         ]);
     }
+    if state.mode == "mobile-wheel" {
+        let root = [("w1".to_owned(), "director", None)];
+        let directors = (0..24).map(|i| (format!("zroot-{i:02}"), "director", None));
+        let workers = (0..24).map(|i| (format!("child-{i:02}"), "worker", Some("w1")));
+        return Value::Array(
+            root.into_iter()
+                .chain(directors)
+                .chain(workers)
+                .map(|(id, role, parent)| {
+                    json!({
+                        "id":id,"name":id,"role":role,"depth":usize::from(parent.is_some()),
+                        "parentId":parent,"harness":"pi","cwd":state.root,
+                        "lifecycle":{"state":"running"},"status":"idle","openRequests":0
+                    })
+                })
+                .collect(),
+        );
+    }
     let ids: &[&str] = if state.mode == "help-mouse" {
         &["w1", "w2", "w3"]
     } else {

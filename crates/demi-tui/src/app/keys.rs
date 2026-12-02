@@ -110,6 +110,19 @@ impl App {
         // A pending leader takes the next key in every pane, the inbox
         // included, so `space k` cannot move the inbox selection as `k`.
         if self.leader_deadline.is_some() && !self.expire_leader(Instant::now()) {
+            if !self.hit_rects.leader.is_empty() && key.modifiers.is_empty() {
+                match key.code {
+                    CrosstermKeyCode::Up => {
+                        self.leader_scroll = self.leader_scroll.saturating_sub(1);
+                        return None;
+                    }
+                    CrosstermKeyCode::Down => {
+                        self.leader_scroll = self.leader_scroll.saturating_add(1);
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
             self.clear_leader();
             return self.leader_key(key);
         }
@@ -403,6 +416,7 @@ impl App {
 
     pub(super) fn clear_leader(&mut self) {
         self.leader_deadline = None;
+        self.leader_scroll = 0;
         self.dirty = true;
     }
 
@@ -820,7 +834,14 @@ impl App {
                 true
             }
             CrosstermKeyCode::Up | CrosstermKeyCode::Down if count > 0 => {
-                self.step_popup(event.code == CrosstermKeyCode::Up, count);
+                self.step_popup(
+                    if event.code == CrosstermKeyCode::Up {
+                        -1
+                    } else {
+                        1
+                    },
+                    count,
+                );
                 true
             }
             CrosstermKeyCode::Enter | CrosstermKeyCode::Tab
@@ -842,7 +863,14 @@ impl App {
         };
         match event.code {
             CrosstermKeyCode::Up | CrosstermKeyCode::Down => {
-                self.step_popup(event.code == CrosstermKeyCode::Up, count);
+                self.step_popup(
+                    if event.code == CrosstermKeyCode::Up {
+                        -1
+                    } else {
+                        1
+                    },
+                    count,
+                );
                 true
             }
             // Enter runs the exact, only or chosen command; an ambiguous
@@ -858,13 +886,14 @@ impl App {
     }
 
     /// Move the choice in a nonempty popup (a stale index clamps first).
-    fn step_popup(&mut self, up: bool, count: usize) {
-        let index = self.popup.slash_index.min(count - 1);
-        self.popup.slash_index = if up {
-            index.saturating_sub(1)
-        } else {
-            (index + 1).min(count - 1)
-        };
+    pub(super) fn step_popup(&mut self, delta: isize, count: usize) {
+        let last = count.saturating_sub(1);
+        self.popup.slash_index = self
+            .popup
+            .slash_index
+            .min(last)
+            .saturating_add_signed(delta)
+            .min(last);
         self.popup.slash_chosen = true;
     }
 

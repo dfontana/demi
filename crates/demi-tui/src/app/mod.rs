@@ -156,15 +156,16 @@ fn scroll_into_view(scroll: &mut usize, selected_row: usize, height: usize) {
 fn popup_rows<T>(
     matches: &[T],
     selected: usize,
+    height: usize,
     mut row: impl FnMut(&T) -> Line<'static>,
 ) -> (usize, Vec<Line<'static>>) {
     let index = selected.min(matches.len() - 1);
-    let first = index.saturating_sub(POPUP_ROWS - 1);
+    let first = index.saturating_sub(height.saturating_sub(1));
     let lines = matches
         .iter()
         .enumerate()
         .skip(first)
-        .take(POPUP_ROWS)
+        .take(height)
         .map(|(i, entry)| {
             let line = row(entry);
             if i == index {
@@ -185,8 +186,7 @@ fn draw_popup(
     title: &str,
     (first, lines): (usize, Vec<Line<'static>>),
 ) -> Option<(Rect, usize)> {
-    // Cover only the transcript, never the agent header above it. A short
-    // transcript clips the rows; it does not change the match window's start.
+    // Keep the popup between the transcript top and the composer.
     let room = input.y.saturating_sub(transcript_top);
     let height = (lines.len() as u16 + 2).min(room);
     if height < 3 {
@@ -617,12 +617,16 @@ struct InboxState {
     index: usize,
     request: Option<RequestId>,
     scroll: usize,
+    browse_list: bool,
     detail_open: bool,
     /// The custom-answer step just sent; only its explicit successor can take focus.
     awaiting_custom_step: Option<(AgentId, RequestId)>,
     prompt_scroll: u16,
     choice_index: usize,
     choice_scroll: usize,
+    browse_choices: bool,
+    /// Wheel browsing does not change the request or answer under Enter.
+    selection_hidden: bool,
     revision: u64,
     /// Open requests already seen; `None` until the first snapshot, so
     /// questions that were open at startup do not ring.
@@ -674,7 +678,7 @@ struct PopupState {
     /// Leaving the composer or pressing Esc drops the intent, not the RPC.
     model_picker_load: Option<ModelPickerLoad>,
     /// The highlighted row of the slash-command popup, and whether the
-    /// owner chose it (↑/↓ or a click) rather than it being the default.
+    /// owner chose it (↑/↓, wheel or click) rather than it being the default.
     slash_index: usize,
     slash_chosen: bool,
     /// The draft revision of a picker load started by typing a space.
@@ -703,6 +707,14 @@ struct HitRects {
     input_rect: Rect,
     /// Where the popup was drawn and its first row's match index.
     slash_popup: Option<(Rect, usize)>,
+    help: Rect,
+    leader: Rect,
+    picker: Rect,
+    inbox_list: Rect,
+    inbox_prompt: Rect,
+    inbox_choices: Rect,
+    remove_result: Rect,
+    director_repos: Rect,
 }
 
 #[derive(Default)]
@@ -810,6 +822,7 @@ struct App {
     director_repo_generation: u64,
     /// First row of the single-column help overlay on narrow terminals.
     help_scroll: u16,
+    leader_scroll: u16,
     /// Runs `$EDITOR` on a draft while the terminal is handed over; tests
     /// replace it so no process or terminal work happens.
     external_editor: fn(&App, &str) -> Result<String, String>,
@@ -884,6 +897,7 @@ impl Default for App {
             director_create: None,
             director_repo_generation: 0,
             help_scroll: 0,
+            leader_scroll: 0,
             external_editor: |_, text| external_edit(text),
             popup,
             hit_rects: HitRects::default(),
@@ -1192,6 +1206,7 @@ impl App {
 
     fn terminal_resized(&mut self) {
         self.panels.reset_review();
+        self.hit_rects = HitRects::default();
         self.transcript_drag = None;
         self.chat_header.clear_buttons();
         self.chat_header.clear_picker_hits();
@@ -1403,12 +1418,10 @@ impl App {
         let area = frame.area();
         let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
-        self.hit_rects.transcript_hidden = false;
+        self.hit_rects = HitRects::default();
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
         self.chat_header.clear_buttons();
-        self.hit_rects.board_rect = Rect::default();
-        self.hit_rects.board_content = Rect::default();
         if self.focus == Focus::Board {
             self.draw_board(frame, body);
         } else {
@@ -1489,12 +1502,13 @@ impl App {
         frame.render_widget(Paragraph::new(Line::from(lead)), footer);
         self.draw_message(frame, body);
         if self.help {
-            self.help_scroll = draw_help(frame, area, self.help_scroll);
+            (self.help_scroll, self.hit_rects.help) = draw_help(frame, area, self.help_scroll);
         }
         if self.popup.picker.is_some() {
             self.draw_picker(frame, area);
         } else if self.leader_deadline.is_some() && !self.help {
-            draw_leader(frame, area);
+            (self.leader_scroll, self.hit_rects.leader) =
+                draw_leader(frame, area, self.leader_scroll);
         }
         let transcript = self.hit_rects.transcript_inner;
         let below_header = self
@@ -1565,7 +1579,7 @@ impl App {
         }
     }
 
-    fn draw_director_create(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn draw_director_create(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let Some(dialog) = &self.director_create else {
             return;
         };
@@ -1605,9 +1619,18 @@ impl App {
                     lines.push(Line::from("No verified repositories available."))
                 }
                 Some(Ok(repos)) => {
-                    let room =
-                        block.inner(modal).height.saturating_sub(lines.len() as u16) as usize;
+                    let inner = block.inner(modal);
+                    let legend = lines.len() as u16;
+                    let room = usize::from(inner.height.saturating_sub(legend));
                     let start = dialog.repo_cursor.saturating_add(1).saturating_sub(room);
+                    if room > 0 {
+                        self.hit_rects.director_repos = Rect::new(
+                            inner.x,
+                            inner.y + legend,
+                            inner.width,
+                            repos.len().saturating_sub(start).min(room) as u16,
+                        );
+                    }
                     for (i, repo) in repos.iter().enumerate().skip(start).take(room) {
                         let mark = if dialog.checked.contains(&repo.key) {
                             "[x]"
@@ -1763,6 +1786,11 @@ impl App {
     /// just above the input.
     fn draw_slash_popup(&mut self, frame: &mut ratatui::Frame<'_>, input: Rect) {
         self.hit_rects.slash_popup = None;
+        let top = self.hit_rects.transcript_inner.y;
+        let height = POPUP_ROWS.min(usize::from(input.y.saturating_sub(top).saturating_sub(2)));
+        if height == 0 {
+            return;
+        }
         let mut title = " Commands · ↑/↓ choose · tab complete · enter run ";
         let rows = if let Some((_, query, state)) = self.at_matches() {
             title = " Files · ↑/↓ choose · tab/enter insert · esc close ";
@@ -1772,24 +1800,26 @@ impl App {
                 AtState::Ready(matches) if matches.is_empty() => {
                     (0, vec![Line::from("  no matching path")])
                 }
-                AtState::Ready(matches) => popup_rows(&matches, self.popup.slash_index, |entry| {
-                    let style = if entry.is_dir() {
-                        theme::ACCENT
-                    } else {
-                        Style::default()
-                    };
-                    Line::from(Span::styled(
-                        format!(" {}{} ", query.prefix, entry.path),
-                        style,
-                    ))
-                }),
+                AtState::Ready(matches) => {
+                    popup_rows(&matches, self.popup.slash_index, height, |entry| {
+                        let style = if entry.is_dir() {
+                            theme::ACCENT
+                        } else {
+                            Style::default()
+                        };
+                        Line::from(Span::styled(
+                            format!(" {}{} ", query.prefix, entry.path),
+                            style,
+                        ))
+                    })
+                }
             }
         } else {
             match self.slash_matches() {
                 Some(matches) if matches.is_empty() => {
                     (0, vec![Line::from("  no matching command")])
                 }
-                Some(matches) => popup_rows(&matches, self.popup.slash_index, |command| {
+                Some(matches) => popup_rows(&matches, self.popup.slash_index, height, |command| {
                     let description = command.description.as_deref().unwrap_or("");
                     Line::from(vec![
                         Span::styled(format!(" /{} ", command.name), theme::ACCENT),
@@ -1805,8 +1835,7 @@ impl App {
                 None => return,
             }
         };
-        self.hit_rects.slash_popup =
-            draw_popup(frame, input, self.hit_rects.transcript_inner.y, title, rows);
+        self.hit_rects.slash_popup = draw_popup(frame, input, top, title, rows);
     }
 
     fn draw_agent_header(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, agent: &AgentRow) {
@@ -1925,7 +1954,7 @@ impl App {
         }
     }
 
-    fn draw_picker(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn draw_picker(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let Some(picker) = &self.popup.picker else {
             return;
         };
@@ -1948,7 +1977,7 @@ impl App {
             .border_style(theme::ACCENT);
         let inner = block.inner(modal);
         frame.render_widget(block, modal);
-        if inner.height == 0 {
+        if inner.is_empty() {
             return;
         }
         if count == 0 {
@@ -1957,6 +1986,7 @@ impl App {
             }
             return;
         }
+        self.hit_rects.picker = modal;
         let visible = inner.height as usize;
         let start = picker
             .index
