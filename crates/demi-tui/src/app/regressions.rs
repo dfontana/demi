@@ -615,6 +615,24 @@ fn footer_counts_confirmed_work_only_in_the_selected_directors_tree() {
 }
 
 #[test]
+fn idle_and_running_badges_have_the_same_width() {
+    let mut app = nested_app();
+    app.link.state = Link::Up;
+    for width in 2..=9 {
+        let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+        app.agents[1].status = RunStatus::Idle;
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let idle = row_text(terminal.backend().buffer(), 11);
+        assert_eq!(idle.contains("□0"), width >= 4, "{width}: {idle}");
+        app.agents[1].status = RunStatus::Thinking;
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let running = row_text(terminal.backend().buffer(), 11);
+        assert_eq!(running.contains("◰1"), width >= 4, "{width}: {running}");
+        assert_eq!(idle.find('◆'), running.find('◆'), "{width}");
+    }
+}
+
+#[test]
 fn spinner_throbber_and_mail_lead_the_footer_at_every_width() {
     let mut app = nested_app();
     app.link.state = Link::Up;
@@ -948,7 +966,10 @@ fn spinner_ticks_at_fixed_intervals_and_is_inert_when_idle_or_snapshot_stale() {
     assert!(app.dirty);
     assert_eq!(app.footer_activity(), None);
     let view = screen(&mut app, 40, 12);
-    assert!(view.lines().last().unwrap().starts_with(" □   ◆"), "{view}");
+    assert!(
+        view.lines().last().unwrap().starts_with(" □0   ◆"),
+        "{view}"
+    );
 }
 
 #[test]
@@ -2921,14 +2942,14 @@ fn the_agent_header_leads_and_the_footer_leads_with_the_throbber_and_mail() {
             "the address is plain text, distinct from the header pill"
         );
         assert!(!buffer[(x + 10, 0)].modifier.contains(Modifier::REVERSED));
-        assert!(row(17).starts_with(" □   ◆"), "{}", row(17));
+        assert!(row(17).starts_with(" □0   ◆"), "{}", row(17));
         assert_eq!(buffer[(0, 17)].fg, Color::Rgb(87, 82, 121));
     }
     app.inbox.requests = vec![text_request("waiting", "agent-a")];
     app.agents[0].name = "implementation-worker-with-a-very-long-name".into();
     let long_name = screen(&mut app, 40, 18);
     let footer = long_name.lines().last().unwrap();
-    assert!(footer.starts_with(" □   ◆"), "{long_name}");
+    assert!(footer.starts_with(" □0   ◆"), "{long_name}");
     assert!(!footer.contains("inbox:1"), "{long_name}");
 }
 
@@ -2938,18 +2959,19 @@ fn inbox_badge_pulses_independently_and_stops_for_stale_snapshots() {
     let overlay = Color::Rgb(242, 233, 225);
     let ink = Color::Rgb(87, 82, 121);
     let assert_badge = |app: &mut App, fg, bg| {
-        for width in [2, 3, 6, 7, 60] {
+        for width in [2, 3, 6, 7, 8, 60] {
             let mut terminal = Terminal::new(TestBackend::new(width, 18)).unwrap();
             terminal.draw(|frame| app.draw(frame)).unwrap();
             let buffer = terminal.backend().buffer();
             let start = match width {
                 2 => 1,
-                3..=6 => 2,
-                _ => 5,
+                3 => 2,
+                4..=7 => 3,
+                _ => 6,
             };
             assert_eq!(buffer[(start, 17)].symbol(), "◆");
             assert_eq!((buffer[(start, 17)].fg, buffer[(start, 17)].bg), (fg, bg));
-            if width >= 7 {
+            if width >= 8 {
                 for x in [start - 1, start + 1] {
                     let padding = &buffer[(x, 17)];
                     assert_eq!(padding.symbol(), " ");
@@ -2957,7 +2979,7 @@ fn inbox_badge_pulses_independently_and_stops_for_stale_snapshots() {
                 }
                 assert_ne!(buffer[(start - 2, 17)].bg, bg);
             }
-            if width > 7 {
+            if width > 8 {
                 assert_ne!(buffer[(start + 2, 17)].bg, bg);
             }
             assert_ne!(buffer[(0, 0)].bg, bg, "the pulse stays in the footer");
@@ -3230,7 +3252,7 @@ fn footer_has_no_leading_separator_without_a_status() {
     app.set_status(String::new());
     let rendered = screen(&mut app, 100, 20);
     let footer = rendered.lines().last().unwrap();
-    assert!(footer.starts_with(" □   ◆  ? help · q quit"), "{footer:?}");
+    assert!(footer.starts_with(" □0   ◆  ? help · q quit"), "{footer:?}");
 }
 
 #[test]
@@ -3521,7 +3543,7 @@ fn slash_loading_status_and_popup_render_exactly() {
             )
         );
         let footer = row_text(buffer, height - 1);
-        assert_eq!(footer.trim_end(), " □   ◆  Loading slash commands…");
+        assert_eq!(footer.trim_end(), " □0   ◆  Loading slash commands…");
     }
 }
 
@@ -6104,7 +6126,7 @@ fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
     let footer = 19;
-    let cell = &buffer[(8, footer)];
+    let cell = &buffer[(9, footer)];
     assert_eq!(cell.symbol(), "s");
     assert_eq!(
         cell.fg,
@@ -6255,7 +6277,7 @@ fn footer_mcp_follows_selection_without_crowding_errors_or_adding_an_editor_row(
     let narrow = screen(&mut app, 32, 24);
     let footer = narrow.lines().last().unwrap();
     assert!(
-        footer.starts_with(" □   ◆  Error: draft retained"),
+        footer.starts_with(" □0   ◆  Error: draft retained"),
         "{footer}"
     );
     assert!(!narrow.contains("MCP ready"), "{narrow}");

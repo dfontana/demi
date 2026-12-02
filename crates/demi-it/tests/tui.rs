@@ -743,11 +743,11 @@ fn animates(terminal: &mut TuiPty, peer: &ScriptedPeer, workers: usize, message:
 
 fn stopped(terminal: &mut TuiPty, message: &str) {
     terminal.wait_for("settled status", Duration::from_secs(8), |t| {
-        t.footer().contains(message) && t.footer().starts_with(" □   ◆")
+        t.footer().contains(message) && t.footer().starts_with(" □0   ◆")
     });
     terminal.collect(Duration::from_millis(150));
     assert!(
-        terminal.footer().starts_with(" □   ◆"),
+        terminal.footer().starts_with(" □0   ◆"),
         "{}",
         terminal.footer()
     );

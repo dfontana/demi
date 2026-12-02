@@ -1334,21 +1334,23 @@ impl App {
             self.draw_agent(frame, body);
         }
         // The throbber and the inbox glyph lead the footer at every width.
-        let indicator = match self.footer_activity() {
-            Some(workers) => {
-                let glyph = SPINNER_FRAMES[self.spinner_frame];
-                let count = workers.to_string();
-                // Keep space for the distinct Inbox glyph even at tiny widths.
-                let badge = if count.len() + 3 <= usize::from(footer.width) {
-                    format!("{glyph}{count}")
-                } else {
-                    glyph.to_owned()
-                };
-                Span::styled(badge, SPINNER_RUNNING_STYLE)
-            }
-            None => Span::styled(SPINNER_IDLE, theme::FOOTER_BADGE),
+        let (glyph, workers, style) = match self.footer_activity() {
+            Some(workers) => (
+                SPINNER_FRAMES[self.spinner_frame],
+                workers,
+                SPINNER_RUNNING_STYLE,
+            ),
+            None => (SPINNER_IDLE, 0, theme::FOOTER_BADGE),
         };
         let width = usize::from(footer.width);
+        let count = workers.to_string();
+        // Keep space for the distinct Inbox glyph even at tiny widths.
+        let badge = if count.len() + 3 <= width {
+            format!("{glyph}{count}")
+        } else {
+            glyph.to_owned()
+        };
+        let indicator = Span::styled(badge, style);
         let gap = usize::from(width >= 3);
         // Drop padding as a pair before losing either glyph or a count that
         // fits. The gap between the badges isn't part of either badge.
