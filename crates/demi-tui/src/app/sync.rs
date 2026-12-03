@@ -72,6 +72,7 @@ impl App {
         self.dismiss_panel();
         self.close_project_reader();
         self.link.feed = None;
+        self.drop_input_reporter();
         if self.link.state != Link::Subscribing {
             self.link.state = Link::Down(Instant::now() + RECONNECT);
         }
@@ -223,6 +224,7 @@ impl App {
                     // Not a lost daemon: resubscribe at once.
                     self.close_project_reader();
                     self.link.feed = None;
+                    self.drop_input_reporter();
                     self.link.state = Link::Down(Instant::now());
                     self.dirty = true; // clear stale footer activity before resubscribing
                     break;
@@ -629,9 +631,14 @@ impl App {
     }
 
     pub(super) fn subscribed(&mut self, result: Result<Box<dyn Subscription>, String>) {
-        match result.and_then(spawn_feed) {
-            Ok(feed) => {
+        match result.and_then(|mut sub| {
+            let reporter = sub.input_reporter();
+            Ok((spawn_feed(sub)?, reporter))
+        }) {
+            Ok((feed, reporter)) => {
                 self.link.feed = Some(feed);
+                self.link.input_reporter = reporter;
+                self.link.reported_input_monotonic_ms = None;
                 self.link.state = Link::Up;
                 self.link.lists_due = true;
                 self.link.connected = true;

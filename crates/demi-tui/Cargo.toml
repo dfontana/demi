@@ -16,7 +16,7 @@ helix-stdx.workspace = true
 demi-protocol = { path = "../demi-protocol" }
 demi-render = { path = "../demi-render" }
 ignore = "=0.4.33"
-nix = { workspace = true, features = ["poll"] }
+nix = { workspace = true, features = ["poll", "time"] }
 nucleo-matcher = "=0.3.1"
 ratatui = { workspace = true, features = ["crossterm"] }
 serde_json.workspace = true

@@ -48,8 +48,16 @@ pub enum BoardReadResult {
     RepoThread(Box<BoardThreadPage<RepoThreadSummary>>),
 }
 
+/// Presence sender tied to a usable subscription. Only the input tick (or a
+/// clear) crosses this boundary, never terminal content.
+pub type InputReporter = Box<dyn FnMut(Option<u64>) -> Result<(), String> + Send>;
+
 /// The daemon's push stream (`events.subscribe`).
 pub trait Subscription: Send {
+    fn input_reporter(&mut self) -> Option<InputReporter> {
+        None
+    }
+
     /// Blocks for the next notification. An error means the connection is
     /// gone; the app subscribes again from its last cursor.
     fn next(&mut self) -> Result<Notification, String>;

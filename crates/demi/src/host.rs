@@ -11,7 +11,7 @@ use demi_protocol::control::{
 };
 use demi_protocol::daemon::{
     DirectorCreateParams, Notification, RequestsListParams, SendMode, SpawnResult, StopMode,
-    SubscribeParams, TuiPresenceParams,
+    SubscribeParams, TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -79,9 +79,21 @@ fn require_lead_replies(client: &Client) -> CallResult<()> {
 struct Subscription(Client);
 
 impl demi_tui::Subscription for Subscription {
+    fn input_reporter(&mut self) -> Option<demi_tui::InputReporter> {
+        self.0
+            .has_capability(TUI_SETTLED_INPUT_CAPABILITY)
+            .then(|| self.0.input_reporter())
+            .flatten()
+    }
+
     fn next(&mut self) -> Result<Notification> {
         let value = self.0.notification()?;
-        serde_json::from_value(value).map_err(|e| format!("decode notification: {e}"))
+        serde_json::from_value(value).map_err(|e| {
+            // The input writer also holds this socket. Invalidate the feed
+            // immediately, without waiting for the UI to drain its close.
+            self.0.close();
+            format!("decode notification: {e}")
+        })
     }
 }
 

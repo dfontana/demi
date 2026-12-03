@@ -394,6 +394,11 @@ impl Client {
         }
     }
 
+    pub(crate) fn input_reporter(&self) -> Option<demi_tui::InputReporter> {
+        let mut writer = FeedInputWriter(self.w.try_clone().ok()?);
+        Some(Box::new(move |tick| writer.report(tick)))
+    }
+
     pub(crate) fn panel_disconnect(&self) -> Option<Box<dyn FnOnce() + Send>> {
         let socket = self.r.try_clone().ok()?;
         Some(Box::new(move || {
@@ -405,6 +410,41 @@ impl Client {
         self.poisoned = true;
         let _ = self.r.shutdown(Shutdown::Both);
         let _ = self.w.shutdown(Shutdown::Both);
+    }
+}
+
+/// After subscribing, the reader never sends requests. This single writer
+/// can report/clear input even when the separate command host is busy.
+struct FeedInputWriter(UnixStream);
+
+impl FeedInputWriter {
+    fn report(&mut self, tick: Option<u64>) -> Result<()> {
+        use demi_protocol::daemon::{TuiPresence, TuiSettledInput, method};
+        let params = TuiPresence::Input {
+            settled_input: TuiSettledInput {
+                last_input_monotonic_ms: tick,
+            },
+        };
+        let mut bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "method": method::TUI_PRESENCE, "params": params,
+        }))
+        .map_err(ctx("encode TUI input presence"))?;
+        bytes.push(b'\n');
+        // Best effort and bounded: never wait for an RPC reply in the UI.
+        // On failure the caller drops the writer, revoking the feed (and
+        // discarding any partial frame) via shutdown.
+        write_until(
+            &mut self.0,
+            &bytes,
+            Instant::now() + Duration::from_millis(10),
+        )
+        .map_err(ctx("write TUI input presence"))
+    }
+}
+
+impl Drop for FeedInputWriter {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
     }
 }
 

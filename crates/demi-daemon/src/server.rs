@@ -16,7 +16,7 @@ use demi_protocol::control::{
 use demi_protocol::daemon::{
     AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, Empty, Hello,
     IdParams, InterruptResult, Notification, RequestsListParams, ResolveParams, RespondParams,
-    RpcError, RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams, TuiPresenceParams,
+    RpcError, RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams, TuiPresence,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
 use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams, WaitResult};
@@ -328,12 +328,22 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             }
             rpc_method::TUI_PRESENCE => {
                 let result = if let Some(registration) = &tui_registration {
-                    params::<TuiPresenceParams>(req.params).map(|presence| {
-                        registration.update(presence);
-                        json!({})
+                    params::<TuiPresence>(req.params).and_then(|presence| {
+                        match presence {
+                            TuiPresence::Desktop(view) => registration.update(view),
+                            TuiPresence::Input { settled_input } => {
+                                if !registration.report_input(settled_input.last_input_monotonic_ms)
+                                {
+                                    return Err(refused(
+                                        "input presence requires a live TUI event feed",
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(json!({}))
                     })
                 } else {
-                    Err(refused("only a TUI client may report focus and visibility"))
+                    Err(refused("only an owner TUI client may report presence"))
                 };
                 reply(&out, id, result).await;
             }
@@ -359,7 +369,16 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 let ok = p.as_ref().map(|_| json!({})).map_err(Clone::clone);
                 reply(&out, id, ok).await;
                 if let Ok(p) = p {
-                    tasks.push(tokio::spawn(forward(d.clone(), p, rx, out.clone())));
+                    let tui_feed = tui_registration
+                        .as_ref()
+                        .map(|registration| registration.start_feed());
+                    tasks.push(tokio::spawn(forward(
+                        d.clone(),
+                        p,
+                        rx,
+                        out.clone(),
+                        tui_feed,
+                    )));
                 }
             }
             rpc_method::PANEL_CALL => {
@@ -512,6 +531,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
         tasks.retain(|t| !t.is_finished());
     }
     controller.disconnect(); // synchronously revoke every not-yet-written Apply
+    drop(tui_registration);
     for t in tasks {
         t.abort();
     }
@@ -536,6 +556,7 @@ async fn forward(
     p: SubscribeParams,
     mut rx: broadcast::Receiver<Notification>,
     out: mpsc::Sender<Out>,
+    tui_feed: Option<Arc<()>>,
 ) {
     let wanted = |id: &AgentId| p.ids.as_ref().is_none_or(|ids| ids.contains(id));
     // false: stop forwarding (the client is gone or too far behind).
@@ -608,6 +629,7 @@ async fn forward(
             Ok(n) => n,
             // Too slow: the client must resubscribe from its last cursor.
             Err(broadcast::error::RecvError::Lagged(_)) => {
+                drop(tui_feed);
                 let _ = out.send(line(&Notification::Lagged).into()).await;
                 return;
             }
@@ -693,18 +715,28 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
     } else if matches!(h.client, ClientKind::Bridge | ClientKind::Mcp) {
         return Err(refused("an agent client must bind an agent id at hello"));
     }
+    let mut capabilities = vec![
+        "attach.pi.zmx".into(),
+        demi_protocol::panel::CAPABILITY.into(),
+        "boards.v1".into(),
+        "director.threads.v1".into(),
+        "director.repo-choices.v1".into(),
+        "boards.repo.v1".into(),
+        project::CAPABILITY.into(),
+    ];
+    if h.client == ClientKind::Tui
+        && h.agent_id.is_none()
+        && d.cfg
+            .ntfy
+            .as_ref()
+            .is_some_and(|config| config.uses_settled_input())
+    {
+        capabilities.push(demi_protocol::daemon::TUI_SETTLED_INPUT_CAPABILITY.into());
+    }
     let result = DaemonInfo {
         daemon_version: env!("CARGO_PKG_VERSION").into(),
         protocol_version: PROTOCOL_VERSION,
-        capabilities: vec![
-            "attach.pi.zmx".into(),
-            demi_protocol::panel::CAPABILITY.into(),
-            "boards.v1".into(),
-            "director.threads.v1".into(),
-            "director.repo-choices.v1".into(),
-            "boards.repo.v1".into(),
-            project::CAPABILITY.into(),
-        ],
+        capabilities,
         notification_settings: d.cfg.notify,
     };
     Ok((

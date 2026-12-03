@@ -17,7 +17,7 @@ mod tree;
 
 pub use host::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    ReviewNotes, Snapshot, Subscription,
+    InputReporter, ReviewNotes, Snapshot, Subscription,
 };
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
@@ -41,7 +41,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use crate::editor::{self, Editor};
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
 use demi_protocol::agent::{AgentRow, Role};
 use demi_protocol::control::{AgentCommand, ModelsResult};
 use demi_protocol::daemon::{Notification, SendMode, TuiPresenceParams};
@@ -55,6 +55,8 @@ use demi_render::graphics::Placement;
 use demi_render::selection::{CopyRow, selected_cells};
 use demi_render::theme;
 use demi_render::{Kitty, TranscriptView};
+use nix::sys::time::TimeValLike;
+use nix::time::{ClockId, clock_gettime};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -69,6 +71,32 @@ use crate::terminal::{TerminalGuard, set_title, with_terminal_suspended};
 use crate::worker::{ActionEvent, Feed, Work, Worker};
 
 const EVENT_POLL: Duration = Duration::from_millis(35);
+const INPUT_REPORT_INTERVAL_MS: u64 = 250;
+
+fn monotonic_ms() -> Option<u64> {
+    u64::try_from(
+        clock_gettime(ClockId::CLOCK_MONOTONIC)
+            .ok()?
+            .num_milliseconds(),
+    )
+    .ok()
+}
+
+fn deliberate_input(event: &Event) -> bool {
+    match event {
+        Event::Key(key) => matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat),
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::Down(_)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+        ),
+        Event::Paste(_) => true,
+        _ => false,
+    }
+}
 const LEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const MAIL_PULSE_INTERVAL: Duration = Duration::from_millis(650);
@@ -728,6 +756,9 @@ struct LinkState {
     snapshot_inflight: bool,
     snapshot_notifications: Vec<Notification>,
     reported_presence: Option<TuiPresenceParams>,
+    last_input_monotonic_ms: Option<u64>,
+    reported_input_monotonic_ms: Option<u64>,
+    input_reporter: Option<InputReporter>,
     connected: bool,
     problem: Option<String>,
 }
@@ -1055,6 +1086,38 @@ impl App {
         }
     }
 
+    /// Send the first input promptly; coalesce typing bursts, including the
+    /// final event in a burst. Resubscribing can send only the original tick.
+    fn report_input_if_due(&mut self) {
+        if self.link.input_reporter.is_none() || !self.visible || self.link.state != Link::Up {
+            return;
+        }
+        let Some(tick) = self.link.last_input_monotonic_ms else {
+            return;
+        };
+        if self.link.reported_input_monotonic_ms.is_none_or(|old| {
+            old != tick
+                && monotonic_ms()
+                    .is_some_and(|now| now.saturating_sub(old) >= INPUT_REPORT_INTERVAL_MS)
+        }) {
+            self.report_input(Some(tick));
+        }
+    }
+
+    fn report_input(&mut self, tick: Option<u64>) {
+        if let Some(report) = &mut self.link.input_reporter {
+            match report(tick) {
+                Ok(()) => self.link.reported_input_monotonic_ms = tick,
+                Err(error) => self.lost(format!("Event connection lost: {error}; reconnecting…")),
+            }
+        }
+    }
+
+    fn drop_input_reporter(&mut self) {
+        self.link.input_reporter = None;
+        self.link.reported_input_monotonic_ms = None;
+    }
+
     fn send_presence_now(&mut self, worker: &Worker) {
         let presence = self.presence();
         if worker
@@ -1071,6 +1134,10 @@ impl App {
     fn begin_terminal_handoff(&mut self, worker: Option<&Worker>) {
         self.close_project_reader();
         self.visible = false;
+        self.link.last_input_monotonic_ms = None;
+        if self.link.reported_input_monotonic_ms.is_some() {
+            self.report_input(None);
+        }
         self.link.reported_presence = None;
         if let Some(worker) = worker {
             self.send_presence_now(worker);
@@ -1238,6 +1305,7 @@ impl App {
         mut late_reply: graphics::LateReply,
     ) -> Result<(), String> {
         loop {
+            self.report_input_if_due();
             if let Some(foreground) = self.pump(worker) {
                 self.begin_terminal_handoff(Some(worker));
                 let result = with_terminal_suspended(foreground.action)
@@ -1294,6 +1362,10 @@ impl App {
                 events = late_reply.feed(event);
             }
             for event in events {
+                // Probe replies have already been filtered by LateReply.
+                if self.link.input_reporter.is_some() && self.visible && deliberate_input(&event) {
+                    self.link.last_input_monotonic_ms = monotonic_ms();
+                }
                 self.dirty = true;
                 match event {
                     Event::Key(key) => {
@@ -1314,6 +1386,7 @@ impl App {
                 }
                 if self.quit {
                     self.visible = false;
+                    self.drop_input_reporter();
                     self.send_presence_now(worker);
                     return Ok(());
                 }

@@ -119,10 +119,10 @@ fn ntfy_config_is_opt_in_preserves_desktop_defaults_and_validates_both_fields() 
     }
     let settings =
         read("[notify.ntfy]\nserver_url='https://ntfy.sh'\ntopic='Demi-test_1'").unwrap();
-    assert_eq!(
-        settings.ntfy.unwrap().endpoint,
-        "https://ntfy.sh/Demi-test_1"
-    );
+    let ntfy = settings.ntfy.unwrap();
+    assert_eq!(ntfy.endpoint, "https://ntfy.sh/Demi-test_1");
+    assert_eq!(ntfy.settled_active_grace, Duration::from_secs(90));
+    assert!(ntfy.uses_settled_input());
     assert!(settings.notify.desktop && settings.notify.bell);
     let settings = read("[notify]\ndesktop=false\nbell=false\n[notify.ntfy]\nserver_url='http://localhost:8080/prefix/'\ntopic='test'").unwrap();
     assert!(!settings.notify.desktop && !settings.notify.bell);
@@ -130,6 +130,23 @@ fn ntfy_config_is_opt_in_preserves_desktop_defaults_and_validates_both_fields() 
         settings.ntfy.unwrap().endpoint,
         "http://localhost:8080/prefix/test"
     );
+    let base = "[notify.ntfy]\nserver_url='https://ntfy.sh'\ntopic='test'";
+    let off = read(&format!("{base}\nsettled_active_grace_seconds=0"))
+        .unwrap()
+        .ntfy
+        .unwrap();
+    assert!(!off.uses_settled_input());
+    assert_eq!(
+        read(&format!("{base}\nsettled_active_grace_seconds=7"))
+            .unwrap()
+            .ntfy
+            .unwrap()
+            .settled_active_grace,
+        Duration::from_secs(7)
+    );
+    for bad in ["-1", "1.5", "'90'"] {
+        assert!(read(&format!("{base}\nsettled_active_grace_seconds={bad}")).is_err());
+    }
     for text in [
         "[notify.ntfy]",
         "[notify.ntfy]\nserver_url='https://ntfy.sh'",

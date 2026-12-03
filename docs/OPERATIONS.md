@@ -130,8 +130,14 @@ Optional: put the following in the config and restart the daemon. `curl` must be
 [notify.ntfy]
 server_url = "https://ntfy.sh"
 topic = "replace-with-a-long-random-topic"
+# Optional; defaults to 90. Set to 0 to always attempt eligible settlements.
+settled_active_grace_seconds = 90
 ```
 
-Both fields are required, or omit the whole section. Use an HTTP(S) server URL with no credentials, query or fragment, and a topic of 1–64 ASCII letters, digits, underscores or hyphens. Prefer HTTPS and a long unguessable topic: topics on ntfy.sh are public. For immediate delivery from a self-hosted server to iOS, see ntfy's [server-side forwarding settings](https://docs.ntfy.sh/config/#ios-instant-notifications).
+`server_url` and `topic` are required, or omit the whole section. Use an HTTP(S) server URL with no credentials, query or fragment, and a topic of 1–64 ASCII letters, digits, underscores or hyphens. Prefer HTTPS and a long unguessable topic: topics on ntfy.sh are public. For immediate delivery from a self-hosted server to iOS, see ntfy's [server-side forwarding settings](https://docs.ntfy.sh/config/#ios-instant-notifications).
 
 Alerts are best-effort with no delivery guarantee. They send the director name and a generic status, not the question, error details or transcripts. Expect attention for a director's headless questions or failures and for successful completion when its subtree is quiet. Worker settlements by themselves do not send phone alerts. An attached director has no live question/error feed in Demi, and an attachment prevents a quiet-tree alert.
+
+Demi skips a new `Director settled` push if the daemon sees a usable owner TUI reporting a key press or repeat, paste, click, or scroll within the last `settled_active_grace_seconds`. A TUI hands off its terminal without counting activity in the foreground editor or attached Pi. Reports are best effort; an input or disconnect that the daemon hasn't observed yet cannot change a push already attempted. Skipped alerts are not sent later. Questions, errors, and rate limits are unaffected, as are desktop alerts, the Inbox, the bell, and Pi's own notifications.
+
+This is recent input, not focus or phone lock detection. If you lock your phone while SSH stays connected, a settlement within the remaining grace can still be skipped. Quiet reading or waiting without input counts as inactive after the grace expires. Set the grace to `0` if you'd rather receive every eligible settlement.

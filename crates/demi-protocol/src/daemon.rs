@@ -85,14 +85,33 @@ impl Default for NotificationSettings {
     }
 }
 
-/// Focus/visibility telemetry for the connected TUI. This is ephemeral and
-/// scoped to its RPC connection; disconnect removes the report.
+/// Opt-in hello capability requesting input ticks in the owner TUI's presence.
+pub const TUI_SETTLED_INPUT_CAPABILITY: &str = "tui.settled-input.v1";
+
+/// Desktop focus/visibility telemetry for the connected TUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TuiPresenceParams {
     pub visible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_agent_id: Option<AgentId>,
+}
+
+/// Distinct reporting paths on the same presence method: desktop selection
+/// on the command connection, and ntfy input only on the live event feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub enum TuiPresence {
+    Desktop(TuiPresenceParams),
+    Input { settled_input: TuiSettledInput },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TuiSettledInput {
+    /// Same-host CLOCK_MONOTONIC milliseconds at the last deliberate terminal
+    /// input, not at send time. None clears attention; never carry input text.
+    pub last_input_monotonic_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

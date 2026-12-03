@@ -5,6 +5,11 @@ use super::desktop_cases::{answer, failed, question};
 use super::*;
 use common::pi_text_exchange;
 
+#[allow(dead_code, reason = "these scenarios use only the PTY driver")]
+#[path = "../common/pty.rs"]
+mod pty;
+use pty::TuiPty;
+
 fn send(c: &mut Client, id: &str, text: &str) {
     c.ok("agents.send", json!({"id":id,"text":text}));
 }
@@ -60,7 +65,7 @@ fn ntfy_world() -> World {
     // No real curl can be found if the test recorder is missing. Only
     // expose the host executables that these disposable worlds need.
     let path = std::env::var_os("PATH").unwrap_or_default();
-    for command in ["cat", "sleep", "jj"] {
+    for command in ["cat", "sleep", "sh", "jj"] {
         let path = std::env::split_paths(&path)
             .map(|dir| dir.join(command))
             .find(|path| path.is_absolute() && path.is_file())
@@ -240,6 +245,269 @@ fn use_real_curl_for_loopback(w: &World) -> bool {
     fs::write(&path, wrapper).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     true
+}
+
+fn owner_tui(w: &World, extra: &[(&str, &str)]) -> TuiPty {
+    let mut env = vec![("TERM", "xterm-256color")];
+    env.extend_from_slice(extra);
+    let mut tui = TuiPty::spawn(w, 28, 110, &env);
+    tui.wait_for("director chat", WAIT, |p| p.shown("to director ·"));
+    tui
+}
+
+#[test]
+fn ntfy_skips_a_tui_turn_without_catchup_and_later_pushes_while_the_pty_is_open() {
+    let mut w = ntfy_world();
+    w.config(format!("{NTFY}settled_active_grace_seconds = 8\n"));
+    w.expect_case(
+        "director",
+        vec![pi_text_exchange("from the editor", "visible in Demi")],
+    );
+    w.start();
+    let mut cli = w.client();
+    let d = ensure_director(&mut cli);
+    let mut tui = owner_tui(&w, &[]);
+    let mut inherited_tui = Client::connect(&w.runtime().join("demid.sock"));
+    let hello = inherited_tui.ok(
+        "hello",
+        json!({
+            "client": "tui", "protocolVersion": PROTOCOL_VERSION, "agentId":d,
+        }),
+    );
+    assert!(
+        !hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(demi_protocol::daemon::TUI_SETTLED_INPUT_CAPABILITY))
+    );
+    let input = json!({"settledInput":{"lastInputMonotonicMs":1}});
+    assert!(
+        inherited_tui
+            .request("tui.presence", input.clone())
+            .is_err()
+    );
+    assert!(cli.request("tui.presence", input.clone()).is_err());
+    let mut hello_only = Client::connect(&w.runtime().join("demid.sock"));
+    hello_only.ok(
+        "hello",
+        json!({"client":"tui", "protocolVersion": PROTOCOL_VERSION}),
+    );
+    assert!(
+        hello_only.request("tui.presence", input).is_err(),
+        "only the live owner event feed can report input"
+    );
+
+    director_text(&w, &mut cli, &d, "no input yet", "visible but inactive");
+    assert_eq!(titles(&w, 1), ["Director settled"]);
+
+    tui.key(b"ifrom the editor\r");
+    tui.wait_for("result visible in Demi", WAIT, |p| {
+        p.shown("visible in Demi")
+    });
+    cli.idle(&d);
+    quiet(&w, 1); // Eligibility occurs inside the configured grace.
+    quiet(&w, 1); // Cross the grace with the PTY still open; do not catch up.
+
+    director_text(&w, &mut cli, &d, "new after grace", "notify now");
+    assert_eq!(titles(&w, 2), ["Director settled", "Director settled"]);
+    assert_eq!(
+        calls(&w)[1].body,
+        "director: finished; no agents have work in progress."
+    );
+
+    let mut passive = owner_tui(&w, &[]);
+    tui.quit(); // The quit confirmation itself is input, but the view is gone.
+    director_text(
+        &w,
+        &mut cli,
+        &d,
+        "after last active view quits",
+        "passive view remains",
+    );
+    assert_eq!(titles(&w, 3)[2], "Director settled");
+    passive.quit();
+}
+
+#[test]
+fn ntfy_default_counts_any_owner_view_but_not_handoff_return_or_disconnect() {
+    let mut w = ntfy_world();
+    w.config(NTFY);
+    w.start();
+    let mut cli = w.client();
+    let d = ensure_director(&mut cli);
+    let mut first = owner_tui(&w, &[]);
+    let ready = w.path("editor-ready");
+    let mut second = owner_tui(
+        &w,
+        &[
+            (
+                "EDITOR",
+                "sh -c ': > \"$NTFY_EDITOR_READY\"; IFS= read -r line'",
+            ),
+            ("NTFY_EDITOR_READY", ready.to_str().unwrap()),
+        ],
+    );
+    second.key(b"idraft in second view");
+    second.wait_for("second owner's draft", WAIT, |p| {
+        p.shown("draft in second view")
+    });
+    first.quit();
+    director_text(&w, &mut cli, &d, "one view quit", "still an active view");
+    cli.idle(&d);
+    quiet(&w, 0);
+
+    question(
+        &w,
+        "director",
+        "question during activity",
+        "attention-color",
+    );
+    send(&mut cli, &d, "question during activity");
+    assert_eq!(titles(&w, 1), ["Director needs input"]);
+    second.wait_for("Inbox title for live question", WAIT, |p| {
+        p.output_contains(b"demi (1)")
+    });
+    answer(&mut cli, &d);
+    cli.idle(&d);
+    quiet(&w, 1);
+
+    second.key(b"\x07"); // Ctrl+g hands the terminal to $EDITOR.
+    assert!(
+        wait(|| ready.is_file()),
+        "external editor did not take the terminal"
+    );
+    director_text(
+        &w,
+        &mut cli,
+        &d,
+        "while terminal is borrowed",
+        "handoff result",
+    );
+    assert_eq!(titles(&w, 2)[1], "Director settled");
+    second.key(b"\r"); // finish read(1) in the editor, not input to Demi
+    second.wait_for("terminal returned", WAIT, |p| p.shown("handoff result"));
+    director_text(
+        &w,
+        &mut cli,
+        &d,
+        "after terminal return",
+        "no new input on return",
+    );
+    assert_eq!(titles(&w, 3)[2], "Director settled");
+
+    second.key(b"x");
+    second.wait_for("active view before hangup", WAIT, |p| {
+        p.shown("draft in second viewx")
+    });
+    second.hangup();
+    quiet(&w, 3); // Losing the last active PTY doesn't replay either skipped turn.
+    let mut replacement = owner_tui(&w, &[]);
+    director_text(&w, &mut cli, &d, "after PTY hangup", "new passive view");
+    assert_eq!(titles(&w, 4)[3], "Director settled");
+
+    replacement.key(b"iurgent routes still work");
+    replacement.wait_for("active replacement", WAIT, |p| {
+        p.shown("urgent routes still work")
+    });
+    failed(&w, "director", "active failure", "internal details", true);
+    send(&mut cli, &d, "active failure");
+    assert_eq!(titles(&w, 5)[4], "Director error");
+    cli.idle(&d);
+    failed(
+        &w,
+        "director",
+        "active limit",
+        "You have hit your ChatGPT usage limit (Plus plan). Try again in ~5 min.",
+        false,
+    );
+    send(&mut cli, &d, "active limit");
+    assert_eq!(titles(&w, 6)[5], "Director rate limited");
+    quiet(&w, 6);
+    replacement.quit();
+}
+
+#[test]
+fn ntfy_tui_can_report_and_clear_attention_while_a_command_is_in_flight() {
+    let mut w = ntfy_world();
+    w.config(format!("{NTFY}settled_active_grace_seconds = 8\n"));
+    let compact = w.pi_gate("hold the TUI's command worker during terminal handoff");
+    w.expect_case("director", vec![json!({"expect":{"type":"compact"},"emit":[
+        {"record":{"type":"compaction_start","reason":"manual"}},
+        {"wait":compact.path()},
+        {"record":{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":{"summary":"done","tokensBefore":10,"estimatedTokensAfter":2}}},
+        {"reply":{"success":true,"data":{"tokensBefore":10,"estimatedTokensAfter":2}}}
+    ]})]);
+    w.start();
+    let mut cli = w.client();
+    let ready = w.path("editor-ready");
+    let mut tui = owner_tui(
+        &w,
+        &[
+            (
+                "EDITOR",
+                "sh -c ': > \"$NTFY_EDITOR_READY\"; IFS= read -r line'",
+            ),
+            ("NTFY_EDITOR_READY", ready.to_str().unwrap()),
+        ],
+    );
+    let peer = cli.id("director.create", json!({"name":"peer"}));
+    tui.key(b"i/compact\r");
+    let compact_reply = compact.wait_for_peer();
+    tui.wait_for("active compact", WAIT, |p| p.shown("Compacting director"));
+    // Let the input that started /compact expire, while that command stays
+    // blocked. Only the new input while the host is busy can suppress now.
+    quiet_for(&w, 0, Duration::from_secs(9));
+
+    tui.key(b"typing during compact");
+    tui.wait_for("draft during compact", WAIT, |p| {
+        p.shown("typing during compact")
+    });
+    director_text(
+        &w,
+        &mut cli,
+        &peer,
+        "while active",
+        "peer result suppressed",
+    );
+    cli.idle(&peer);
+    quiet(&w, 0);
+
+    tui.key(b"\x07");
+    assert!(
+        wait(|| ready.is_file()),
+        "external editor did not take the terminal"
+    );
+    director_text(
+        &w,
+        &mut cli,
+        &peer,
+        "while editor active",
+        "peer result should push",
+    );
+    assert_eq!(titles(&w, 1), ["Director settled"]);
+    assert!(calls(&w)[0].body.starts_with("peer: "));
+    tui.key(b"\r");
+    compact_reply.release();
+    tui.wait_for("compaction reply after return", WAIT, |p| {
+        p.shown("Compacted director")
+    });
+    tui.quit();
+}
+
+#[test]
+fn ntfy_zero_grace_preserves_an_eligible_push_from_the_tui() {
+    let mut w = ntfy_world();
+    w.config(format!("{NTFY}settled_active_grace_seconds = 0\n"));
+    w.expect_case(
+        "director",
+        vec![pi_text_exchange("always notify", "zero grace result")],
+    );
+    w.start();
+    let mut tui = owner_tui(&w, &[]);
+    tui.key(b"ialways notify\r");
+    tui.wait_for("zero grace result", WAIT, |p| p.shown("zero grace result"));
+    assert_eq!(titles(&w, 1), ["Director settled"]);
+    tui.quit();
 }
 
 #[test]

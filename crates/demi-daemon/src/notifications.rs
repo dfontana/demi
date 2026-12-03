@@ -12,11 +12,22 @@ use demi_protocol::agent::{Role, RunStatus};
 use demi_protocol::daemon::{DesktopEnvironment, NotificationSettings, TuiPresenceParams};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::AgentId;
+use nix::sys::time::TimeValLike;
+use nix::time::{ClockId, clock_gettime};
 
 use crate::daemon::Daemon;
 use crate::util::Result;
 
 const DEBOUNCE: Duration = Duration::from_secs(2);
+
+fn monotonic_ms() -> Option<u64> {
+    u64::try_from(
+        clock_gettime(ClockId::CLOCK_MONOTONIC)
+            .ok()?
+            .num_milliseconds(),
+    )
+    .ok()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Alert {
@@ -100,13 +111,22 @@ impl DesktopNotifier for ProcessNotifier {
 }
 
 #[derive(Default)]
+struct TuiView {
+    desktop: Option<TuiPresenceParams>,
+    /// A live forward task owns this token. An idle hello, lagged feed or
+    /// replaced subscription cannot keep ntfy attention alive.
+    feed: Weak<()>,
+    last_input_monotonic_ms: Option<u64>,
+}
+
+#[derive(Default)]
 struct State {
     next_registration: u64,
     desktop_environment: Option<DesktopEnvironment>,
     missing_context_logged: bool,
     unavailable: bool,
     unavailable_logged: bool,
-    tui: HashMap<u64, TuiPresenceParams>,
+    tui: HashMap<u64, TuiView>,
     last_alert: HashMap<AgentId, Instant>,
 }
 
@@ -163,13 +183,7 @@ impl NotificationService {
     pub fn register_tui(&self) -> TuiRegistration {
         let mut state = self.inner.state.lock().unwrap();
         let id = next_registration(&mut state);
-        state.tui.insert(
-            id,
-            TuiPresenceParams {
-                visible: false,
-                focused_agent_id: None,
-            },
-        );
+        state.tui.insert(id, TuiView::default());
         TuiRegistration {
             inner: Arc::downgrade(&self.inner),
             id,
@@ -183,7 +197,22 @@ impl NotificationService {
             .unwrap()
             .tui
             .values()
+            .filter_map(|view| view.desktop.as_ref())
             .any(|presence| presence.visible && presence.focused_agent_id.as_ref() == Some(agent))
+    }
+
+    pub(crate) fn has_recent_owner_input(&self, grace: Duration) -> bool {
+        !grace.is_zero() && monotonic_ms().is_some_and(|now| self.has_recent_input_at(now, grace))
+    }
+
+    fn has_recent_input_at(&self, now: u64, grace: Duration) -> bool {
+        self.inner.state.lock().unwrap().tui.values().any(|view| {
+            view.feed.strong_count() != 0
+                && view
+                    .last_input_monotonic_ms
+                    .and_then(|last| now.checked_sub(last))
+                    .is_some_and(|age| Duration::from_millis(age) < grace)
+        })
     }
 
     /// Observe the normalized event stream; this does not persist results or
@@ -311,8 +340,36 @@ impl TuiRegistration {
         if let Some(inner) = self.inner.upgrade()
             && let Some(current) = inner.state.lock().unwrap().tui.get_mut(&self.id)
         {
-            *current = presence;
+            current.desktop = Some(presence);
         }
+    }
+
+    pub(crate) fn start_feed(&self) -> Arc<()> {
+        let token = Arc::new(());
+        if let Some(inner) = self.inner.upgrade()
+            && let Some(current) = inner.state.lock().unwrap().tui.get_mut(&self.id)
+        {
+            current.feed = Arc::downgrade(&token);
+            current.last_input_monotonic_ms = None;
+        }
+        token
+    }
+
+    pub(crate) fn report_input(&self, tick: Option<u64>) -> bool {
+        self.report_input_at(tick, tick.and_then(|_| monotonic_ms()))
+    }
+
+    fn report_input_at(&self, tick: Option<u64>, now: Option<u64>) -> bool {
+        if let Some(inner) = self.inner.upgrade()
+            && let Some(current) = inner.state.lock().unwrap().tui.get_mut(&self.id)
+            && current.feed.strong_count() != 0
+        {
+            // A future tick or failed clock read must not activate later.
+            current.last_input_monotonic_ms =
+                tick.filter(|last| now.is_some_and(|now| *last <= now));
+            return true;
+        }
+        false
     }
 }
 
@@ -338,6 +395,79 @@ mod tests {
                 .send((summary.to_owned(), body.to_owned()))
                 .map_err(|error| error.to_string())
         }
+    }
+
+    #[test]
+    fn recent_owner_input_is_bounded_and_connection_scoped() {
+        let service = NotificationService::new(NotificationSettings::default(), vec![]);
+        let grace = Duration::from_secs(90);
+        let recent = |now| service.has_recent_input_at(now, grace);
+        let subscription_only = service.register_tui();
+        let _passive_feed = subscription_only.start_feed();
+        let first = service.register_tui();
+        let second = service.register_tui();
+        assert!(
+            !first.report_input_at(Some(100), Some(100)),
+            "a command-only connection can't report input"
+        );
+        let _first_feed = first.start_feed();
+        let second_feed = second.start_feed();
+        assert!(!recent(100), "hello and subscription are not input");
+        assert!(first.report_input_at(Some(100), Some(80_000)));
+        assert!(recent(90_099));
+        assert!(
+            !recent(90_100),
+            "strict boundary, not age since RPC receipt"
+        );
+        assert!(!recent(90_101));
+        assert!(!service.has_recent_input_at(100, Duration::ZERO));
+
+        second.report_input_at(Some(50_000), Some(80_000));
+        assert!(recent(90_101), "a second view may still be active");
+        drop(first);
+        assert!(recent(90_101));
+        second.report_input_at(None, None);
+        assert!(
+            !recent(90_102),
+            "terminal handoff clears even when the feed is up"
+        );
+        second.report_input_at(Some(100_000), Some(90_102));
+        assert!(
+            !recent(100_000),
+            "invalid future ticks cannot activate later"
+        );
+        second.report_input_at(Some(90_103), None);
+        assert!(!recent(90_103), "no shared clock is no attention");
+        second.report_input_at(Some(90_104), Some(90_104));
+        assert!(recent(90_104));
+        drop(second_feed);
+        assert!(
+            !recent(90_104),
+            "loss or lag ends attention before socket close"
+        );
+        assert!(!second.report_input_at(Some(90_104), Some(90_104)));
+        let _second_replacement = second.start_feed();
+        assert!(
+            !recent(90_104),
+            "subscription alone cannot restore attention"
+        );
+        second.report_input_at(Some(90_104), Some(90_104));
+        drop(second);
+        assert!(
+            !recent(90_104),
+            "disconnect removes the last report immediately"
+        );
+
+        let replacement = service.register_tui();
+        assert!(!recent(90_105));
+        let _replacement_feed = replacement.start_feed();
+        replacement.report_input_at(Some(90_104), Some(150_000));
+        assert!(
+            recent(180_103),
+            "replacement may restore only the original tick"
+        );
+        assert!(!recent(180_104));
+        drop(subscription_only);
     }
 
     #[test]

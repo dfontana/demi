@@ -117,6 +117,83 @@ fn buffer_rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
 }
 
 #[test]
+fn input_reporting_excludes_passive_terminal_events_and_clears_on_handoff() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent};
+    let key = |kind| {
+        Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            kind,
+        ))
+    };
+    let mouse = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    for event in [
+        key(KeyEventKind::Press),
+        key(KeyEventKind::Repeat),
+        mouse(MouseEventKind::Down(MouseButton::Left)),
+        mouse(MouseEventKind::ScrollDown),
+        Event::Paste("deliberate".into()),
+    ] {
+        assert!(deliberate_input(&event), "{event:?}");
+    }
+    for event in [
+        key(KeyEventKind::Release),
+        mouse(MouseEventKind::Up(MouseButton::Left)),
+        mouse(MouseEventKind::Moved),
+        Event::Resize(100, 24),
+        Event::FocusGained,
+        Event::FocusLost,
+    ] {
+        assert!(!deliberate_input(&event), "{event:?}");
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reporter = || -> InputReporter {
+        let tx = tx.clone();
+        Box::new(move |tick| tx.send(tick).map_err(|e| e.to_string()))
+    };
+
+    let mut app = app();
+    app.link.state = Link::Up;
+    app.link.input_reporter = Some(reporter());
+    app.report_input_if_due();
+    assert!(rx.try_recv().is_err(), "feed and render are not input");
+    app.link.last_input_monotonic_ms = Some(123);
+    app.report_input_if_due();
+    assert_eq!(rx.try_recv().unwrap(), Some(123));
+    app.report_input_if_due();
+    assert!(rx.try_recv().is_err(), "unchanged input");
+
+    app.lost("feed lost".into());
+    assert!(app.link.input_reporter.is_none());
+    app.report_input_if_due();
+    assert!(rx.try_recv().is_err(), "no report while down");
+    app.link.state = Link::Up;
+    app.link.input_reporter = Some(reporter());
+    app.report_input_if_due();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        Some(123),
+        "reconnect never renews the tick"
+    );
+
+    app.begin_terminal_handoff(None);
+    assert!(!app.presence().visible);
+    assert_eq!(rx.try_recv().unwrap(), None);
+    app.finish_terminal_handoff();
+    assert!(app.presence().visible);
+    app.report_input_if_due();
+    assert!(rx.try_recv().is_err(), "return is not input");
+}
+
+#[test]
 fn scroll_into_view_handles_rows_above_in_and_below_the_view() {
     let mut scroll = 4;
     scroll_into_view(&mut scroll, 2, 3);

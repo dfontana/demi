@@ -1,5 +1,5 @@
-//! Opt-in director phone alerts. Separate from worker desktop policy: TUI
-//! focus and a connected parent do not suppress phone delivery.
+//! Opt-in director phone alerts. Separate from worker desktop policy: only
+//! successful settlement is subject to the recent owner TUI input grace.
 
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
@@ -19,6 +19,11 @@ use crate::registry::AgentRecord;
 use crate::util::Result;
 
 const IDLE_SETTLE: Duration = Duration::from_secs(2);
+const DEFAULT_SETTLED_ACTIVE_GRACE_SECONDS: u64 = 90;
+
+const fn default_settled_active_grace_seconds() -> u64 {
+    DEFAULT_SETTLED_ACTIVE_GRACE_SECONDS
+}
 /// curl's own deadlines (whole seconds, as its arguments); the outer
 /// kill-and-reap [`CURL_TIMEOUT`] exceeds both.
 const CURL_CONNECT_TIMEOUT_SECS: u64 = 5;
@@ -34,6 +39,7 @@ const NAME_MAX_CHARS: usize = 120;
 #[derive(Clone)]
 pub struct Ntfy {
     endpoint: String,
+    settled_active_grace: Duration,
 }
 
 impl std::fmt::Debug for Ntfy {
@@ -51,9 +57,14 @@ impl<'de> Deserialize<'de> for Ntfy {
         struct Raw {
             server_url: String,
             topic: String,
+            #[serde(default = "default_settled_active_grace_seconds")]
+            settled_active_grace_seconds: u64,
         }
         let raw = Raw::deserialize(deserializer)?;
-        Self::parse(&raw.server_url, &raw.topic).map_err(serde::de::Error::custom)
+        let mut config =
+            Self::parse(&raw.server_url, &raw.topic).map_err(serde::de::Error::custom)?;
+        config.settled_active_grace = Duration::from_secs(raw.settled_active_grace_seconds);
+        Ok(config)
     }
 }
 
@@ -94,7 +105,12 @@ impl Ntfy {
             .push(topic);
         Ok(Self {
             endpoint: url.into(),
+            settled_active_grace: Duration::from_secs(DEFAULT_SETTLED_ACTIVE_GRACE_SECONDS),
         })
+    }
+
+    pub(crate) fn uses_settled_input(&self) -> bool {
+        !self.settled_active_grace.is_zero()
     }
 
     async fn publish_cancellable(
@@ -935,6 +951,15 @@ impl PushService {
             (snapshot, alerts)
         };
         for alert in alerts {
+            // evaluate_idle already consumed the key. This is a dropped
+            // attempt, not a pending alert to deliver when attention expires.
+            if alert == Alert::Idle
+                && daemon
+                    .notifications
+                    .has_recent_owner_input(config.settled_active_grace)
+            {
+                continue;
+            }
             let mut tasks = self.tasks.lock().unwrap();
             if self.stopping() {
                 return;

@@ -39,7 +39,7 @@ macro_rules! methods {
 
 methods! {
     HELLO: "hello", Hello => DaemonInfo;
-    TUI_PRESENCE: "tui.presence", TuiPresenceParams => Empty;
+    TUI_PRESENCE: "tui.presence", TuiPresence => Empty;
     DAEMON_STATUS: "daemon.status", Empty => DaemonStatus;
     DAEMON_SHUTDOWN: "daemon.shutdown", Empty => Empty;
     DIRECTOR_ENSURE: "director.ensure", Empty => SpawnResult;
