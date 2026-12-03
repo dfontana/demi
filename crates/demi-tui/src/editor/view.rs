@@ -8,7 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, Widget};
+use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::editor::layout::{
@@ -46,10 +46,22 @@ pub(crate) fn draw(
     buf: &mut Buffer,
     border: Style,
 ) -> Option<Position> {
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(border)
-        .title_bottom(mode_line(editor));
+    if area.height <= 1 {
+        let inner = Rect::new(
+            area.x.saturating_add(1),
+            area.y,
+            area.width.saturating_sub(2),
+            area.height,
+        );
+        return draw_content(editor, inner, buf);
+    }
+    let block = if area.height == 2 {
+        Block::new().borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+    } else {
+        Block::bordered().title_bottom(mode_line(editor))
+    }
+    .border_type(BorderType::Rounded)
+    .border_style(border);
     let inner = block.inner(area);
     block.render(area, buf);
     draw_content(editor, inner, buf)
@@ -57,8 +69,9 @@ pub(crate) fn draw(
 
 /// Draw an answer inside the inbox's existing outline.
 pub(crate) fn draw_inline(editor: &mut Editor, area: Rect, buf: &mut Buffer) -> Option<Position> {
-    let height = area.height.saturating_sub(1);
-    if area.height > 0 && area.width > 0 {
+    let show_mode = area.height >= 2;
+    let height = area.height.saturating_sub(u16::from(show_mode));
+    if show_mode && area.width > 0 {
         let mode_area = Rect::new(area.x, area.y + height, area.width, 1);
         mode_line(editor).render(mode_area, buf);
     }

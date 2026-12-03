@@ -42,6 +42,9 @@ fn code(c: CrosstermKeyCode) -> KeyEvent {
 fn ctrl(c: char) -> KeyEvent {
     KeyEvent::new(CrosstermKeyCode::Char(c), KeyModifiers::CONTROL)
 }
+fn repeat(code: CrosstermKeyCode) -> KeyEvent {
+    KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat)
+}
 fn row(id: &str) -> AgentRow {
     serde_json::from_value(json!({"id":id,"name":id,"role":"worker","depth":0,
         "harness":"pi","cwd":"/tmp","lifecycle":{"state":"running"},"status":"idle",
@@ -226,45 +229,6 @@ fn header_stats(agent: &AgentRow) -> String {
     header_lines(agent, 160)[1].clone()
 }
 
-/// Keep the transition tables below explicit for every behavioral footer kind.
-fn status_kinds() -> [StatusKind; 10] {
-    [
-        StatusKind::Message,
-        StatusKind::Connecting,
-        StatusKind::Disconnected,
-        StatusKind::Progress,
-        StatusKind::Warning,
-        StatusKind::ConfirmKill("agent-a".into()),
-        StatusKind::SlashWaiting,
-        StatusKind::ModelScopeLoading,
-        StatusKind::PathChoice,
-        StatusKind::PathWaiting,
-    ]
-}
-
-#[test]
-fn replacing_any_status_resets_its_kind_even_when_the_text_is_unchanged() {
-    let mut app = app();
-    for kind in status_kinds() {
-        for text in [
-            "",
-            "Connecting",
-            "Disconnected",
-            SLASH_WAITING,
-            PATH_CHOICE,
-            PATH_WAITING,
-        ] {
-            app.set_status_kind(kind.clone(), text.into());
-            assert_eq!(app.status_kind, kind);
-            assert_eq!(app.status, text);
-            app.set_status(text.into());
-            assert_eq!(app.status_kind, StatusKind::Message);
-            assert_eq!(app.status, text);
-            assert!(!app.kill_armed(), "{kind:?}: {text}");
-        }
-    }
-}
-
 #[test]
 fn snapshot_selects_and_tracks_the_ensured_primary_by_id() {
     let mut peer = row("older-peer");
@@ -342,6 +306,7 @@ fn director_create_receipt_keeps_focus_across_unrelated_row_before_created_row()
     };
     app.complete(Completion::DirectorCreated {
         requested_name: "new peer".into(),
+        requested_repo_keys: Vec::new(),
         result: Ok(SpawnResult {
             id: "created-root".into(),
             name: "new peer".into(),
@@ -361,55 +326,30 @@ fn director_create_receipt_keeps_focus_across_unrelated_row_before_created_row()
 }
 
 #[test]
-fn reconnect_replaces_only_connection_status_kinds_regardless_of_wording() {
-    assert_eq!(App::default().status_kind, StatusKind::Connecting);
-    for kind in status_kinds() {
-        let replaced = match kind {
-            StatusKind::Connecting | StatusKind::Disconnected => true,
-            StatusKind::Message
-            | StatusKind::Progress
-            | StatusKind::Warning
-            | StatusKind::ConfirmKill(_)
-            | StatusKind::SlashWaiting
-            | StatusKind::ModelScopeLoading
-            | StatusKind::PathChoice
-            | StatusKind::PathWaiting => false,
-        };
-        for text in [
-            "new footer wording",
-            "Connecting other action",
-            "Disconnected other action",
-        ] {
-            let mut app = app();
-            app.set_status_kind(kind.clone(), text.into());
-            let (tx, rx) = mpsc::channel();
-            app.subscribed(Ok(Box::new(FakeSubscription(Some(rx)))));
-            assert_eq!(app.status, if replaced { "Connected" } else { text });
-            assert_eq!(
-                app.status_kind,
-                if replaced {
-                    StatusKind::Message
-                } else {
-                    kind.clone()
-                }
-            );
-            assert!(app.link.connected && app.link.state == Link::Up);
-            assert!(app.link.lists_due && app.transcript.hydrate_due);
-            drop(tx);
-        }
-    }
+fn reconnect_clears_link_problem_without_touching_notice() {
+    let mut app = app();
+    app.notice(message::Severity::Info, "Disconnected other action");
+    app.lost("Disconnected; reconnecting…".into());
+    let (_tx, rx) = mpsc::channel();
+    app.subscribed(Ok(Box::new(FakeSubscription(Some(rx)))));
+    assert_eq!(app.notice_text(), "Disconnected other action");
+    assert!(app.link.connected && app.link.state == Link::Up);
+    assert!(app.link.problem.is_none());
+    assert!(app.link.lists_due && app.transcript.hydrate_due);
 }
 
 #[test]
-fn losing_the_connection_sets_its_kind_and_preserves_the_reconnect_delay() {
+fn losing_the_connection_records_the_problem_and_preserves_the_reconnect_delay() {
     let mut app = app();
     app.key(key(' '));
     app.key(key('k'));
     let before = Instant::now();
     app.lost("new connection-loss wording".into());
     let after = Instant::now();
-    assert_eq!(app.status, "new connection-loss wording");
-    assert_eq!(app.status_kind, StatusKind::Disconnected);
+    assert_eq!(
+        app.link.problem.as_deref(),
+        Some("new connection-loss wording")
+    );
     assert!(!app.link.connected && !app.kill_armed());
     assert!(
         matches!(app.link.state, Link::Down(at) if at >= before + RECONNECT && at <= after + RECONNECT)
@@ -417,130 +357,156 @@ fn losing_the_connection_sets_its_kind_and_preserves_the_reconnect_delay() {
     app.link.state = Link::Subscribing;
     app.lost("another loss while reconnecting".into());
     assert_eq!(app.link.state, Link::Subscribing);
-    assert_eq!(app.status_kind, StatusKind::Disconnected);
+    assert_eq!(
+        app.link.problem.as_deref(),
+        Some("another loss while reconnecting")
+    );
 }
 
 #[test]
-fn rewording_a_kill_prompt_keeps_its_original_target_but_replacement_disarms_it() {
-    let mut confirmed = app();
-    confirmed.key(key(' '));
-    confirmed.key(key('k'));
-    assert_eq!(
-        confirmed.status_kind,
-        StatusKind::ConfirmKill("agent-a".into())
-    );
-    // Change only the display copy, not the active confirmation.
-    confirmed.status = "Reworded confirmation".into();
-    confirmed.selected = Some("agent-b".into());
-    confirmed.key(key('y'));
-    assert!(
-        matches!(confirmed.pending, Some(Work::Stop { ref id, mode: StopMode::Kill, .. }) if id == &AgentId::from("agent-a"))
-    );
-    assert_eq!(confirmed.status, "Killing agent-a…");
-    assert_eq!(confirmed.status_kind, StatusKind::Progress);
-
+fn kill_requires_a_visible_confirmation_and_keeps_ownership_after_a_notice() {
     let mut app = app();
     app.key(key(' '));
     app.key(key('k'));
-    let prompt = app.status.clone();
-    app.set_status(prompt.clone());
+    assert!(app.kill_armed());
     app.key(key('y'));
-    assert_eq!(app.status, prompt);
-    assert!(!app.kill_armed() && app.pending.is_none());
+    assert!(app.pending.is_none(), "cannot accept before painting");
+    let text = screen(&mut app, 28, 8);
+    for label in [
+        "Kill agent-a now?",
+        "Ends its process.",
+        "y Kill",
+        "Esc Cancel",
+    ] {
+        assert!(text.contains(label), "{label}: {text}");
+    }
+    app.notice(message::Severity::Warning, "An unrelated notice");
+    assert!(app.kill_armed());
+    app.key(key('y'));
+    assert!(matches!(
+        app.pending,
+        Some(Work::Stop { ref id, mode: StopMode::Kill, .. }) if id == &AgentId::from("agent-a")
+    ));
+    assert!(!app.kill_armed());
 }
 
 #[test]
-fn input_clears_only_path_hint_kinds_regardless_of_wording() {
-    for kind in status_kinds() {
-        let cleared = match kind {
-            StatusKind::PathChoice | StatusKind::PathWaiting => true,
-            StatusKind::Message
-            | StatusKind::Progress
-            | StatusKind::Warning
-            | StatusKind::Connecting
-            | StatusKind::Disconnected
-            | StatusKind::ConfirmKill(_)
-            | StatusKind::SlashWaiting
-            | StatusKind::ModelScopeLoading => false,
-        };
-        for text in ["reworded hint", PATH_CHOICE, PATH_WAITING] {
-            let mut app = app();
-            app.focus = Focus::Input;
-            app.set_status_kind(kind.clone(), text.into());
-            // Exercise the input handler directly: ConfirmKill normally owns
-            // the key at the outer dispatcher, before input is reached.
-            app.input_key(key('z'), None);
-            assert_eq!(app.status, if cleared { "" } else { text });
-            assert_eq!(
-                app.status_kind,
-                if cleared {
-                    StatusKind::Message
-                } else {
-                    kind.clone()
-                }
-            );
-            assert_eq!(app.editor.text(), "z");
-            assert_eq!(app.editor.cursor_offset(), 1);
+fn kill_revalidates_selection_target_and_connection_on_accept() {
+    for change in 0..5 {
+        let mut app = app();
+        app.key(key(' '));
+        app.key(key('k'));
+        screen(&mut app, 40, 12);
+        match change {
+            0 => app.selected = Some("agent-b".into()),
+            1 => {
+                app.agents.remove(0);
+            }
+            2 => app.agents[0].name = "renamed".into(),
+            3 => app.agents[0].lifecycle = Lifecycle::Exited,
+            _ => app.link.connected = false,
         }
+        app.key(key('y'));
+        assert!(!app.kill_armed() && app.pending.is_none(), "case {change}");
     }
 }
 
 #[test]
-fn deferred_slash_catalog_replaces_only_waiting_kinds_not_lookalike_messages() {
-    for kind in status_kinds() {
-        let replaced = match kind {
-            StatusKind::SlashWaiting => true,
-            StatusKind::Message
-            | StatusKind::Progress
-            | StatusKind::Warning
-            | StatusKind::ModelScopeLoading
-            | StatusKind::Connecting
-            | StatusKind::Disconnected
-            | StatusKind::ConfirmKill(_)
-            | StatusKind::PathChoice
-            | StatusKind::PathWaiting => false,
-        };
-        for text in ["reworded catalog wait", SLASH_WAITING] {
-            let mut app = app();
-            app.editor.set_text("/custom");
-            app.submit_input(Submission::new(
-                "agent-a".into(),
-                "/custom".into(),
-                SendMode::Auto,
-                0,
-            ));
-            assert_eq!(app.status_kind, StatusKind::SlashWaiting);
-            app.editor.set_text("/custom edited");
-            app.editor_revision += 1;
-            app.set_status_kind(kind.clone(), text.into());
-            app.complete(Completion::Commands {
-                id: "agent-a".into(),
-                result: Ok(Vec::new()),
-            });
-            assert_eq!(
-                app.status,
-                if replaced {
-                    "Slash commands loaded; press Enter to run"
-                } else {
-                    text
-                }
-            );
-            assert_eq!(
-                app.status_kind,
-                if replaced {
-                    StatusKind::Message
-                } else {
-                    kind.clone()
-                }
-            );
-            assert_eq!(app.editor.text(), "/custom edited");
-            assert!(app.pending.is_none() && app.popup.deferred_slash.is_none());
-        }
-    }
+fn catalog_completion_does_not_replace_an_unrelated_notice() {
+    let mut app = app();
+    app.editor.set_text("/custom");
+    app.submit_input(Submission::new(
+        "agent-a".into(),
+        "/custom".into(),
+        SendMode::Auto,
+        0,
+    ));
+    assert!(app.popup.deferred_slash.is_some());
+    app.editor.set_text("/custom edited");
+    app.editor_revision += 1;
+    app.notice(message::Severity::Info, "Loading slash commands…");
+    app.complete(Completion::Commands {
+        id: "agent-a".into(),
+        result: Ok(Vec::new()),
+    });
+    assert_eq!(app.notice_text(), "Loading slash commands…");
+    assert_eq!(app.editor.text(), "/custom edited");
+    assert!(app.pending.is_none() && app.popup.deferred_slash.is_none());
 }
 
 #[test]
-fn rewording_a_deferred_slash_wait_still_runs_the_unchanged_command_once() {
+fn repeated_enter_cannot_resend_after_an_unconfirmed_receipt() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("Check the build.");
+    let enter = code(CrosstermKeyCode::Enter);
+    app.key(enter);
+    let Some(Work::Send(submitted)) = app.pending.take() else {
+        panic!("send queued")
+    };
+    app.key(repeat(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none() && app.mutation_pending);
+    app.complete(Completion::Sent {
+        id: submitted.id,
+        revision: submitted.revision,
+        result: Err(OperationError::Unconfirmed("lost receipt".into())),
+    });
+    app.key(repeat(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none() && !app.mutation_pending);
+    assert_eq!(app.editor.text(), "Check the build.");
+    app.key(KeyEvent::new_with_kind(
+        CrosstermKeyCode::Enter,
+        KeyModifiers::SHIFT,
+        KeyEventKind::Repeat,
+    ));
+    assert!(
+        app.editor.text().contains('\n'),
+        "editor newline still repeats"
+    );
+    app.key(enter);
+    assert!(matches!(app.pending, Some(Work::Send(_))));
+}
+
+#[test]
+fn escape_cancels_only_the_current_deferred_slash_even_with_modal_input() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("/compact");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.popup.deferred_slash.is_some());
+    let revision = app.editor_revision;
+    app.notice(message::Severity::Info, "Read me before cancelling");
+    assert!(app.message.open());
+    let escape = code(CrosstermKeyCode::Esc);
+    app.key(escape);
+    assert!(!app.message.is_open() && app.popup.deferred_slash.is_some());
+
+    // A kitty release is not the input's Escape, and the same revision in
+    // another pane/agent is not the waiting composer.
+    app.key(KeyEvent {
+        kind: KeyEventKind::Release,
+        ..escape
+    });
+    app.selected = Some("agent-b".into());
+    app.key(escape);
+    assert!(app.popup.deferred_slash.is_some());
+    app.selected = Some("agent-a".into());
+    app.focus = Focus::Input;
+    app.key(escape);
+    assert!(app.popup.deferred_slash.is_none());
+    assert_eq!(app.notice_text(), "Submission cancelled; draft retained");
+
+    app.complete(Completion::Commands {
+        id: "agent-a".into(),
+        result: Ok(commands(&[("compact", "compact")])),
+    });
+    assert!(app.pending.is_none() && !app.mutation_pending);
+    assert_eq!(app.editor.text(), "/compact");
+    assert_eq!(app.editor_revision, revision);
+}
+
+#[test]
+fn deferred_slash_runs_the_unchanged_command_once_despite_an_unrelated_notice() {
     let mut app = app();
     app.editor.set_text("/custom");
     app.submit_input(Submission::new(
@@ -549,7 +515,7 @@ fn rewording_a_deferred_slash_wait_still_runs_the_unchanged_command_once() {
         SendMode::FollowUp,
         0,
     ));
-    app.status = "Reworded catalog wait".into();
+    app.notice(message::Severity::Info, "Unrelated notice");
     app.complete(Completion::Commands {
         id: "agent-a".into(),
         result: Ok(Vec::new()),
@@ -557,7 +523,12 @@ fn rewording_a_deferred_slash_wait_still_runs_the_unchanged_command_once() {
     assert!(
         matches!(app.pending, Some(Work::Send(Submission { ref text, mode: SendMode::FollowUp, revision: 0, .. })) if text == "/custom")
     );
-    assert_eq!(app.status_kind, StatusKind::Progress);
+    assert_eq!(app.notice_text(), "Unrelated notice");
+    assert!(
+        app.operation_progress()
+            .iter()
+            .any(|progress| progress.text.contains("agent-a"))
+    );
     assert_eq!(app.editor.text(), "/custom");
     assert!(app.popup.deferred_slash.is_none());
 }
@@ -570,9 +541,9 @@ fn space_d_is_removal_not_the_retired_terminal_dispatch() {
 
     // agent-a is running, so removal is refused before any dialog.
     assert!(
-        app.status.starts_with("Remove agent-a refused"),
+        app.notice_text().starts_with("Remove agent-a refused"),
         "{}",
-        app.status
+        app.notice_text()
     );
     assert!(action.is_none());
     assert!(app.pending.is_none());
@@ -722,7 +693,7 @@ fn spinner_throbber_and_mail_lead_the_footer_at_every_width() {
     let mut app = nested_app();
     app.link.state = Link::Up;
     app.agents[0].status = RunStatus::Thinking;
-    app.set_status("Error: draft retained".into());
+    app.notice(message::Severity::Info, "Error: draft retained");
     for width in [2, 4, 7, 8, 40, 120] {
         let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -746,7 +717,68 @@ fn spinner_throbber_and_mail_lead_the_footer_at_every_width() {
 }
 
 #[test]
-fn successful_send_and_inbox_response_clear_only_the_transient_pending_notice() {
+fn known_director_create_failure_retains_the_exact_form_submission() {
+    let mut app = app();
+    assert!(app.queue(Work::DirectorCreate {
+        name: "New director".into(),
+        repo_keys: vec!["repo-a".into(), "repo-b".into()],
+    }));
+    app.pending.take();
+    app.complete(Completion::DirectorCreated {
+        requested_name: "New director".into(),
+        requested_repo_keys: vec!["repo-a".into(), "repo-b".into()],
+        result: Err(OperationError::Refused(
+            "Repository choice unavailable".into(),
+        )),
+    });
+    let dialog = app.director_create.as_ref().unwrap();
+    assert_eq!(dialog.name, "New director");
+    assert_eq!(
+        dialog
+            .checked
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["repo-a", "repo-b"]
+    );
+    assert_eq!(
+        dialog.issue.as_ref().unwrap().1,
+        "Repository choice unavailable"
+    );
+    assert!(app.issue_origins().next().is_none());
+}
+
+#[test]
+fn slash_catalog_failure_stops_waiting_and_does_not_replay_the_deferred_submission() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("/review");
+    let id = AgentId::from("agent-a");
+    app.submit_input(Submission::new(
+        id.clone(),
+        "/review".into(),
+        SendMode::Auto,
+        app.editor_revision,
+    ));
+    assert!(app.popup.deferred_slash.is_some());
+    app.complete(Completion::Commands {
+        id: id.clone(),
+        result: Err("catalog unavailable".into()),
+    });
+    assert!(app.popup.deferred_slash.is_none());
+    assert_eq!(app.editor.text(), "/review");
+    assert_eq!(app.slash_catalog_error(&id), Some("catalog unavailable"));
+    app.complete(Completion::Commands {
+        id: id.clone(),
+        result: Ok(commands(&[("review", "prompt")])),
+    });
+    assert_eq!(app.slash_catalog_error(&id), None);
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "/review");
+}
+
+#[test]
+fn successful_send_and_inbox_response_clear_only_matching_progress() {
     let mut sent = app();
     sent.editor.set_text("prompt");
     sent.submit_input(Submission::new(
@@ -755,17 +787,26 @@ fn successful_send_and_inbox_response_clear_only_the_transient_pending_notice() 
         SendMode::Auto,
         0,
     ));
+    assert_eq!(
+        sent.operation_progress()[0].owner,
+        sync::ProgressOwner::Send("agent-a".into())
+    );
     sent.complete(Completion::Sent {
         id: "agent-a".into(),
         revision: 0,
         result: Ok(()),
     });
-    assert_eq!(sent.status, "", "no success-only acknowledgement remains");
+    assert_eq!(
+        sent.notice_text(),
+        "",
+        "no success-only acknowledgement remains"
+    );
     assert!(
         sent.editor.text().is_empty(),
         "send success still clears its draft"
     );
     assert!(!sent.mutation_pending);
+    assert!(sent.operation_progress().is_empty());
 
     let mut answered = app();
     answered.inbox.requests = vec![text_request("A", "agent-a")];
@@ -773,13 +814,18 @@ fn successful_send_and_inbox_response_clear_only_the_transient_pending_notice() 
     answered.inbox.editor.set_text("answer");
     let revision = answered.inbox.revision;
     answered.answer_inbox(false);
+    assert_eq!(
+        answered.operation_progress()[0].owner,
+        sync::ProgressOwner::Answer("agent-a".into(), "A".into())
+    );
     answered.complete(Completion::Responded {
         id: "A".into(),
         revision,
         result: Ok(()),
     });
     assert_eq!(
-        answered.status, "",
+        answered.notice_text(),
+        "",
         "no success-only acknowledgement remains"
     );
     assert!(answered.inbox.editor.text().is_empty());
@@ -793,13 +839,13 @@ fn successful_send_and_inbox_response_clear_only_the_transient_pending_notice() 
         SendMode::Auto,
         0,
     ));
-    newer_status.set_status("A newer actionable status".into());
+    newer_status.notice(message::Severity::Info, "A newer actionable status");
     newer_status.complete(Completion::Sent {
         id: "agent-a".into(),
         revision: 0,
         result: Ok(()),
     });
-    assert_eq!(newer_status.status, "A newer actionable status");
+    assert_eq!(newer_status.notice_text(), "A newer actionable status");
 
     let mut failed_answer = app();
     failed_answer.inbox.requests = vec![text_request("A", "agent-a")];
@@ -811,7 +857,8 @@ fn successful_send_and_inbox_response_clear_only_the_transient_pending_notice() 
         revision,
         result: Err("answer refused".into()),
     });
-    assert!(failed_answer.status.starts_with("Error: answer refused"));
+    assert!(failed_answer.notice_text().starts_with("Answer refused"));
+    assert!(failed_answer.issue_origins().next().is_none());
 }
 
 /// STATUS's Esc-before-a-send-reply limit: an accepted send empties the draft
@@ -954,7 +1001,7 @@ fn accepted_inbox_answer_clears_its_form_without_undoing_an_earlier_esc() {
 }
 
 #[test]
-fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_errors() {
+fn spinner_send_failure_and_connection_loss_preserve_unconfirmed_recovery() {
     let mut app = app();
     app.link.state = Link::Up;
     app.agents[0].role = Role::Director;
@@ -973,14 +1020,10 @@ fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_erro
     app.complete(Completion::Sent {
         id: "agent-a".into(),
         revision: 0,
-        result: Err("send failed".into()),
+        result: Err(OperationError::Unconfirmed("send receipt lost".into())),
     });
     assert_eq!(app.footer_activity(), None);
-    assert!(
-        app.status.starts_with("Error: send failed"),
-        "{}",
-        app.status
-    );
+    assert_eq!(app.notice_text(), "Send to agent-a not confirmed");
     assert!(app.editor.text().contains("keep this draft"));
 
     let mut busy = row("agent-a");
@@ -993,6 +1036,10 @@ fn spinner_send_failure_and_connection_loss_clear_feedback_without_changing_erro
         app.footer_activity(),
         None,
         "stale busy rows stop on connection loss"
+    );
+    assert_eq!(
+        app.issue_origins().next(),
+        Some(&message::RecoveryOrigin::Send("agent-a".into()))
     );
 }
 
@@ -1461,7 +1508,11 @@ fn interrupt_returns_cleared_queue_to_the_draft() {
         "third\n\nmy draft\n",
         "queued first, as in Pi"
     );
-    assert!(app.status.contains("1 queued message"), "{}", app.status);
+    assert!(
+        app.notice_text().contains("1 queued message"),
+        "{}",
+        app.notice_text()
+    );
     app.complete(Completion::Interrupted {
         id: "agent-a".into(),
         result: Ok(vec![]),
@@ -1503,7 +1554,7 @@ fn prompt_stash_is_scoped_to_the_agent_even_through_undo_and_late_send() {
     assert!(app.editor.text().is_empty(), "undo must not reach agent A");
     assert!(!screen(&mut app, 110, 24).contains("● stashed"));
     app.key(stash_key());
-    assert_eq!(app.status, "Nothing to stash");
+    assert_eq!(app.notice_text(), "Nothing to stash");
 
     app.key(key('i'));
     app.paste("draft B");
@@ -1573,7 +1624,7 @@ fn prompt_stash_does_not_act_in_other_panes_overlays_or_on_key_repeat() {
 
     app.editor.set_text("   ");
     app.key(stash_key());
-    assert_eq!(app.status, "Nothing to stash");
+    assert_eq!(app.notice_text(), "Nothing to stash");
     assert_eq!(app.editor.text(), "   ");
     app.editor.set_text("compose");
 
@@ -1614,7 +1665,7 @@ fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
         result: Ok(vec!["queued for w1".into()]),
     });
     assert_eq!(app.editor.text(), "draft for w2");
-    assert!(app.status.contains("w1"), "{}", app.status);
+    assert!(app.notice_text().contains("w1"), "{}", app.notice_text());
     assert!(
         app.pending.is_none(),
         "queue restoration must not auto-send"
@@ -1680,7 +1731,11 @@ fn inbox_interrupt_queue_returns_to_the_request_agents_draft() {
         result: Ok(vec!["queued for agent-b".into()]),
     });
     assert_eq!(app.editor.text(), "");
-    assert!(app.status.contains("agent-b"), "{}", app.status);
+    assert!(
+        app.notice_text().contains("agent-b"),
+        "{}",
+        app.notice_text()
+    );
 
     app.selected = Some("agent-b".into());
     app.sync_editor_agent();
@@ -1890,29 +1945,24 @@ fn leader_press_repeat_release_and_selection_route_in_every_pane() {
                         None
                     }
                 );
-                if ch == 'k' {
-                    assert_eq!(app.status_kind, StatusKind::ConfirmKill("agent-b".into()));
-                    assert_eq!(
-                        app.status,
-                        "Kill agent-b? It ends the process now. y confirms; any other key cancels"
-                    );
-                    assert!(app.pending.is_none(), "inbox x never answers a form");
-                    app.selected = Some("agent-a".into());
+                if ch == 'k' && kind == KeyEventKind::Press {
+                    let text = screen(&mut app, 40, 12);
+                    assert!(text.contains("Kill agent-b now?"), "{text}");
+                    assert!(app.pending.is_none(), "opening never answers a form");
                     app.key(KeyEvent {
                         kind: KeyEventKind::Release,
                         ..key('y')
                     });
                     assert!(app.kill_armed() && app.pending.is_none());
-                    app.key(KeyEvent { kind, ..key('y') });
+                    app.key(key('y'));
                 }
                 match ch {
-                    'k' => {
+                    'k' if kind == KeyEventKind::Press => {
                         assert!(matches!(app.pending, Some(Work::Stop {
                             ref id, mode: StopMode::Kill, before: Some(Lifecycle::Parked { auto: None }),
                         }) if id == &AgentId::from("agent-b")));
-                        assert_eq!(app.status, "Killing agent-b…");
                     }
-                    'a' => assert!(app.pending.is_none()),
+                    'a' | 'k' => assert!(app.pending.is_none() && !app.kill_armed()),
                     _ => unreachable!(),
                 }
             }
@@ -1953,7 +2003,7 @@ fn named_peer_director_launch_uses_host_worker_and_focuses_the_created_root() {
         "director_create"
     );
     assert_eq!(app.selected, Some("created-root".into()));
-    assert_eq!(app.status, "Created director research");
+    assert_eq!(app.notice_text(), "Created director research");
     assert_eq!(app.agents[0].lifecycle, Lifecycle::Running);
     assert_eq!(app.agents[1].lifecycle, Lifecycle::Running);
 }
@@ -1966,13 +2016,24 @@ fn peer_director_launch_requires_a_name_and_cancel_is_local() {
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.director_create.is_some());
     assert!(app.pending.is_none());
-    assert_eq!(app.status, "A director name is required");
+    assert_eq!(
+        app.director_create.as_ref().unwrap().issue,
+        Some((
+            message::Severity::Error,
+            "A director name is required".into()
+        ))
+    );
+    let text = screen(&mut app, 40, 12);
+    assert!(text.contains("Error:"), "{text}");
 
     app.paste("temporary");
+    assert!(app.director_create.as_ref().unwrap().issue.is_none());
+    app.key(repeat(CrosstermKeyCode::Enter));
+    assert!(app.director_create.is_some() && app.pending.is_none());
     app.key(code(CrosstermKeyCode::Esc));
     assert!(app.director_create.is_none());
     assert!(app.pending.is_none());
-    assert_eq!(app.status, "Director creation cancelled");
+    assert_eq!(app.notice_text(), "Director creation cancelled");
 }
 
 #[test]
@@ -1982,7 +2043,7 @@ fn leader_missing_selection_and_pending_actions_keep_their_errors() {
         app.selected = None;
         app.key(key(' '));
         assert_eq!(app.key(key(ch)), None);
-        assert_eq!(app.status, "No agent selected");
+        assert_eq!(app.notice_text(), "No agent selected");
         assert!(app.pending.is_none() && !app.kill_armed());
     }
     for event in [key('p'), key('r'), key('k'), key('R')] {
@@ -1997,26 +2058,40 @@ fn leader_missing_selection_and_pending_actions_keep_their_errors() {
                 app.kill_armed(),
                 "confirmation still precedes pending refusal"
             );
+            screen(&mut app, 40, 12);
             app.key(key('y'));
         }
-        assert_eq!(app.status, "Another action is in progress; try again");
+        assert_eq!(
+            app.notice_text(),
+            "Another action is in progress; try again"
+        );
         assert!(
             matches!(app.pending, Some(Work::Interrupt(ref id)) if id == &AgentId::from("agent-b"))
         );
     }
+    let mut app = app();
+    app.key(key(' '));
+    app.key(key('k'));
+    screen(&mut app, 40, 12);
     for event in [
         key('Y'),
         ctrl('y'),
         KeyEvent::new(CrosstermKeyCode::Char('y'), KeyModifiers::SHIFT),
-        code(CrosstermKeyCode::Esc),
+        KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key('y')
+        },
+        code(CrosstermKeyCode::Enter),
+        ctrl('c'),
     ] {
-        let mut app = app();
-        app.key(key(' '));
-        app.key(key('k'));
         app.key(event);
-        assert_eq!(app.status, "Kill agent-a cancelled");
-        assert!(app.pending.is_none() && !app.kill_armed());
+        assert!(app.pending.is_none() && app.kill_armed());
     }
+    app.paste("y");
+    assert!(app.pending.is_none() && app.kill_armed());
+    app.key(key('n'));
+    assert_eq!(app.notice_text(), "Kill agent-a cancelled");
+    assert!(app.pending.is_none() && !app.kill_armed());
 }
 
 #[test]
@@ -2035,7 +2110,7 @@ fn leader_inbox_and_resume_all_do_not_require_a_selection() {
         matches!(app.pending, Some(Work::Resume { ref ids, repair: false })
         if ids == &[AgentId::from("agent-b")])
     );
-    assert_eq!(app.status, "Resuming 1 agent(s)…");
+    assert_eq!(app.operation_progress()[0].text, "Resuming agent-b…");
 }
 
 #[test]
@@ -2044,7 +2119,7 @@ fn leader_remaps_do_not_leave_old_aliases() {
     for event in [key('s'), key('x'), ctrl('r'), key('?')] {
         app.key(key(' '));
         app.key(event);
-        assert_eq!(app.status, "Unknown leader key", "{event:?}");
+        assert_eq!(app.notice_text(), "Unknown leader key", "{event:?}");
         assert!(app.leader_deadline.is_none());
         assert!(!app.help && !app.kill_armed() && app.pending.is_none());
     }
@@ -2102,16 +2177,37 @@ fn global_interrupt_and_help_keep_precedence_over_a_pending_leader() {
 }
 
 #[test]
+fn help_swallows_interrupt_and_dequeue_shortcuts() {
+    let mut app = app();
+    app.agents[0].queued = serde_json::from_value(json!([
+        {"text": "queued draft", "origin": "human", "followUp": false}
+    ]))
+    .unwrap();
+    app.key(key('?'));
+    let alt_up = KeyEvent::new(CrosstermKeyCode::Up, KeyModifiers::ALT);
+    app.key(ctrl('c'));
+    app.key(alt_up);
+    assert!(app.help && app.pending.is_none());
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(alt_up);
+    assert!(matches!(app.pending, Some(Work::Dequeue(ref id)) if id == &AgentId::from("agent-a")));
+}
+
+#[test]
 fn leader_expires_and_the_next_key_is_routed_normally() {
     let mut app = app();
-    let status = app.status.clone();
+    let status = app.notice_text().to_owned();
     let started = Instant::now();
     app.key(key(' '));
     let deadline = app.leader_deadline.expect("leader starts a timer");
     assert!(deadline.duration_since(started) >= Duration::from_secs(15));
     assert!(app.expire_leader(deadline));
     assert!(app.leader_deadline.is_none());
-    assert_eq!(app.status, status, "expiry preserves unrelated status");
+    assert_eq!(
+        app.notice_text(),
+        status,
+        "expiry preserves unrelated status"
+    );
     assert!(!screen(&mut app, 80, 24).contains("Leader"));
 
     app.key(key('i'));
@@ -2136,13 +2232,13 @@ fn valid_and_invalid_leader_keys_close_the_overlay_immediately() {
     invalid_app.key(key('z'));
     assert!(invalid_app.leader_deadline.is_none());
     assert!(!screen(&mut invalid_app, 80, 24).contains("Leader"));
-    assert_eq!(invalid_app.status, "Unknown leader key");
+    assert_eq!(invalid_app.notice_text(), "Unknown leader key");
 }
 
 #[test]
 fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
     let mut app = app();
-    let status = app.status.clone();
+    let status = app.notice_text().to_owned();
     app.focus = Focus::Transcript;
     app.key(key(' '));
     assert!(app.leader_deadline.is_some());
@@ -2153,7 +2249,8 @@ fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
     assert!(app.leader_deadline.is_none());
     assert!(!screen(&mut app, 80, 24).contains("Leader"));
     assert_eq!(
-        app.status, status,
+        app.notice_text(),
+        status,
         "cancellation preserves unrelated status"
     );
     assert_eq!(app.focus, Focus::Transcript, "Escape stays in transcript");
@@ -2853,18 +2950,29 @@ fn native_panel_keeps_owned_work_and_does_not_move_the_chat_cursor() {
 
 #[test]
 fn transcript_is_borderless_with_one_cell_gutters_at_narrow_and_wide_widths() {
-    for (width, height) in [(120, 30), (60, 30)] {
+    for (width, height, offline) in [(120, 30, false), (60, 30, true)] {
         let mut app = app();
         app.focus = Focus::Transcript;
-        app.link.connected = false;
+        app.link.state = Link::Up;
+        app.link.connected = !offline;
+        app.link.problem = offline.then(|| "Disconnected".into());
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
 
+        let transcript_top = 3 + u16::from(offline);
         assert_eq!(
             app.hit_rects.transcript_inner,
-            Rect::new(1, 3, width - 2, app.hit_rects.transcript_inner.height,),
-            "one-cell side insets, no pane border, and a three-row worker header ({width}x{height})"
+            Rect::new(
+                1,
+                transcript_top,
+                width - 2,
+                app.hit_rects.transcript_inner.height
+            ),
+            "one-cell side insets under the worker header and link feedback ({width}x{height})"
         );
+        if offline {
+            assert!(row_text(terminal.backend().buffer(), 3).contains("Offline · reconnecting"));
+        }
         assert_eq!(app.hit_rects.input_rect.x, 0);
         assert_eq!(app.hit_rects.input_rect.width, width);
         assert_eq!(
@@ -3457,7 +3565,6 @@ fn editor_draw_uses_shared_theme_roles_and_the_callers_border() {
 fn footer_has_no_leading_separator_without_a_status() {
     let mut app = app();
     app.focus = Focus::Transcript;
-    app.set_status(String::new());
     let rendered = screen(&mut app, 100, 20);
     let footer = rendered.lines().last().unwrap();
     assert!(footer.starts_with(" □0   ◆  ? help · q quit"), "{footer:?}");
@@ -3746,22 +3853,20 @@ fn slash_popup_stays_between_the_transcript_and_input_in_both_layouts() {
 }
 
 #[test]
-fn slash_loading_status_and_popup_render_exactly() {
+fn slash_loading_popup_preserves_an_unrelated_notice() {
     for (width, height) in [(120, 30), (60, 20)] {
         let mut app = app();
         app.focus = Focus::Input;
         app.editor.set_text("/command");
-        app.set_status("previous status".into());
+        app.notice(message::Severity::Info, "previous status");
 
-        // Drawing the loading popup alone must not set the status.
+        // Drawing the popup and asking for completion leave the banner alone.
         screen(&mut app, width, height);
-        assert_eq!(app.status, "previous status");
-        assert_eq!(app.status_kind, StatusKind::Message);
+        assert_eq!(app.notice_text(), "previous status");
 
         app.key(code(CrosstermKeyCode::Tab));
         assert!(app.commands_due);
-        assert_eq!(app.status, "Loading slash commands…");
-        assert_eq!(app.status_kind, StatusKind::Message);
+        assert_eq!(app.notice_text(), "previous status");
 
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -3770,14 +3875,7 @@ fn slash_loading_status_and_popup_render_exactly() {
         let popup_row: String = (popup.x + 1..popup.x + popup.width - 1)
             .map(|x| buffer[(x, popup.y + 1)].symbol())
             .collect();
-        assert_eq!(
-            popup_row,
-            format!(
-                "{:<width$}",
-                "  Loading slash commands…",
-                width = usize::from(popup.width - 2)
-            )
-        );
+        assert_eq!(popup_row.trim(), "Loading slash commands…");
         let footer = row_text(buffer, height - 1);
         assert_eq!(footer.trim_end(), " □0   ◆");
     }
@@ -3831,7 +3929,7 @@ struct FakeJob {
     gate: Option<Receiver<()>>,
 }
 impl ActionJob for FakeJob {
-    fn prepare(&mut self) -> Result<ForegroundAction, String> {
+    fn prepare(&mut self) -> OperationResult<ForegroundAction> {
         self.events.send("prepare").unwrap();
         if let Some(gate) = self.gate.take() {
             let _ = gate.recv();
@@ -3842,9 +3940,15 @@ impl ActionJob for FakeJob {
             Ok(())
         }))
     }
-    fn finish(&mut self, result: Result<(), String>) -> Result<ActionOutput, String> {
+    fn finish(&mut self, result: Result<(), String>) -> OperationResult<ActionOutput> {
         self.events.send("finish").unwrap();
-        result.map(|()| ActionOutput::Status("lease retained".into()))
+        result
+            .map(|()| ActionOutput::Attach {
+                state: demi_protocol::attach::LeaseState::Attached,
+                detail: "lease retained".into(),
+                command_failed: false,
+            })
+            .map_err(OperationError::Refused)
     }
 }
 impl Host for FakeHost {
@@ -3863,7 +3967,7 @@ impl Host for FakeHost {
         &mut self,
         name: String,
         _repo_keys: Vec<String>,
-    ) -> Result<SpawnResult, String> {
+    ) -> OperationResult<SpawnResult> {
         self.events.send("director_create").unwrap();
         Ok(SpawnResult {
             id: "created-root".into(),
@@ -3882,33 +3986,35 @@ impl Host for FakeHost {
         self.events.send("transcript").unwrap();
         Ok(page(vec![], None, None))
     }
-    fn send(&mut self, _: &AgentId, _: String, _: SendMode) -> Result<(), String> {
+    fn send(&mut self, _: &AgentId, _: String, _: SendMode) -> OperationResult<()> {
         self.events.send("send").unwrap();
         if let Some(gate) = self.send_gate.take() {
             gate.recv().unwrap();
         }
         if self.send_error {
-            Err("ambiguous transport failure".into())
+            Err(OperationError::Unconfirmed(
+                "ambiguous transport failure".into(),
+            ))
         } else {
             Ok(())
         }
     }
-    fn interrupt(&mut self, _: &AgentId) -> Result<Vec<String>, String> {
+    fn interrupt(&mut self, _: &AgentId) -> OperationResult<Vec<String>> {
         self.events.send("interrupt").unwrap();
         Ok(Vec::new())
     }
-    fn dequeue(&mut self, _: &AgentId) -> Result<Vec<String>, String> {
+    fn dequeue(&mut self, _: &AgentId) -> OperationResult<Vec<String>> {
         self.events.send("dequeue").unwrap();
         Ok(Vec::new())
     }
-    fn stop(&mut self, _: &AgentId, mode: StopMode) -> Result<Lifecycle, String> {
+    fn stop(&mut self, _: &AgentId, mode: StopMode) -> OperationResult<Lifecycle> {
         self.events.send("stop").unwrap();
         Ok(match mode {
             StopMode::Park => Lifecycle::Parked { auto: None },
             StopMode::Kill => Lifecycle::Stopped(demi_protocol::agent::StopReason::User),
         })
     }
-    fn resume(&mut self, id: &AgentId, _repair: bool) -> Result<(), String> {
+    fn resume(&mut self, id: &AgentId, _repair: bool) -> OperationResult<()> {
         self.events.send("resume").unwrap();
         if id.0 == "agent-b" {
             Err("the agent is running".into())
@@ -3920,17 +4026,17 @@ impl Host for FakeHost {
         &mut self,
         _: &AgentId,
         _: demi_protocol::history::RemoveWorkspace,
-    ) -> Result<demi_protocol::history::RemoveResult, String> {
+    ) -> OperationResult<demi_protocol::history::RemoveResult> {
         self.events.send("remove").unwrap();
         Err("removal is unavailable".into())
     }
-    fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> Result<(), String> {
+    fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> OperationResult<()> {
         Ok(())
     }
     fn commands(&mut self, _: &AgentId) -> Result<Vec<AgentCommand>, String> {
         Err("command discovery is unavailable".into())
     }
-    fn compact(&mut self, _: &AgentId, _: Option<String>) -> Result<CompactResult, String> {
+    fn compact(&mut self, _: &AgentId, _: Option<String>) -> OperationResult<CompactResult> {
         Err("compaction is unavailable".into())
     }
     fn configure(
@@ -3938,7 +4044,7 @@ impl Host for FakeHost {
         _: &AgentId,
         _: Option<String>,
         _: Option<String>,
-    ) -> Result<ConfigureResult, String> {
+    ) -> OperationResult<ConfigureResult> {
         Err("model configuration is unavailable".into())
     }
     fn models(&mut self, _: &AgentId) -> Result<ModelsResult, String> {
@@ -3947,7 +4053,7 @@ impl Host for FakeHost {
     fn scoped_models(&mut self, _: &AgentId) -> Result<ModelsResult, String> {
         Err("scoped model discovery is unavailable".into())
     }
-    fn control(&mut self, _: &AgentId, _: AgentControl) -> Result<AgentControlResult, String> {
+    fn control(&mut self, _: &AgentId, _: AgentControl) -> OperationResult<AgentControlResult> {
         Err("session control is unavailable".into())
     }
     fn presence(&mut self, _: TuiPresenceParams) -> Result<(), String> {
@@ -3967,7 +4073,7 @@ fn pump_until(app: &mut App, worker: &Worker, predicate: impl Fn(&App) -> bool) 
         assert!(
             Instant::now() < end,
             "host did not complete: {}",
-            app.status
+            app.notice_text()
         );
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -4051,12 +4157,97 @@ fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
         app.key(code(CrosstermKeyCode::Enter));
         pump_until(&mut app, &worker, |a| !a.mutation_pending);
         assert_eq!(app.editor.text(), if error { "draft" } else { "" });
+        assert_eq!(
+            app.issue_origins().next().cloned(),
+            error.then(|| message::RecoveryOrigin::Send("agent-a".into())),
+        );
         for _ in 0..20 {
             app.pump(&worker);
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(rx.try_iter().filter(|e| *e == "send").count(), 1);
     }
+}
+
+#[test]
+fn waiting_attach_and_inbox_reply_have_independent_progress_and_recovery() {
+    let (event_tx, events) = mpsc::channel();
+    let (release_attach, wait_for_turn) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events: event_tx,
+        subscribe_gate: None,
+        send_gate: Some(wait_for_turn),
+        send_error: false,
+    })
+    .unwrap();
+
+    let mut app = app();
+    app.link.state = Link::Up;
+    app.start_action(HostAction::Attach("agent-a".into()));
+    pump_until(&mut app, &worker, |a| {
+        a.action.as_ref().unwrap().events.is_some()
+    });
+    assert_eq!(
+        events.recv_timeout(Duration::from_secs(1)).unwrap(),
+        "prepare"
+    );
+
+    app.inbox.requests = vec![text_request("req-b", "agent-b")];
+    app.open_inbox();
+    let revision = app.inbox.revision;
+    app.answer_inbox(false);
+    let progress = app.operation_progress();
+    assert!(
+        progress
+            .iter()
+            .any(|p| p.owner == sync::ProgressOwner::Answer("agent-b".into(), "req-b".into()))
+    );
+    assert!(
+        progress
+            .iter()
+            .any(|p| p.text == "Attach to agent-a: waiting for turn")
+    );
+
+    app.pending.take().expect("answer was queued");
+    app.inbox.requests.clear(); // a push arrived before the answer receipt
+    app.complete(Completion::Responded {
+        id: "req-b".into(),
+        revision,
+        result: Err(OperationError::Unconfirmed("reply was lost".into())),
+    });
+    assert_eq!(app.operation_progress().len(), 1);
+    assert_eq!(
+        app.issue_origins().next(),
+        Some(&message::RecoveryOrigin::Answer(
+            "agent-b".into(),
+            "req-b".into()
+        ))
+    );
+
+    release_attach.send(()).unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    let foreground = loop {
+        if let Some(foreground) = app.pump(&worker) {
+            break foreground;
+        }
+        assert!(Instant::now() < end, "attach did not reach the foreground");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(
+        app.operation_progress()[0].text,
+        "Checking attach to agent-a…"
+    );
+    foreground.done.send((foreground.action)()).unwrap();
+    pump_until(&mut app, &worker, |a| a.action.is_none());
+    assert!(app.operation_progress().is_empty());
+    app.lost("Disconnected".into());
+    assert_eq!(
+        app.issue_origins().cloned().collect::<Vec<_>>(),
+        [
+            message::RecoveryOrigin::Answer("agent-b".into(), "req-b".into()),
+            message::RecoveryOrigin::Attach("agent-a".into()),
+        ],
+    );
 }
 
 #[test]
@@ -4072,7 +4263,8 @@ fn a_refused_session_control_keeps_its_input_draft() {
         result: Err("Pi refused control".into()),
     });
     assert_eq!(app.editor.text(), "/session");
-    assert!(app.status.contains("draft retained"), "{}", app.status);
+    assert!(app.notice_text().contains("Pi refused control"));
+    assert!(app.issue_origins().next().is_none());
 }
 
 #[test]
@@ -4093,7 +4285,7 @@ fn successful_session_name_control_reports_agent_and_clears_its_draft() {
         }),
     });
     assert_eq!(app.editor.text(), "");
-    assert_eq!(app.status, "Updated agent-a's session name to daily");
+    assert_eq!(app.notice_text(), "Updated agent-a's session name to daily");
     assert!(!app.mutation_pending);
 }
 
@@ -4402,11 +4594,7 @@ fn scrolling_above_the_page_prepends_older_history_in_place() {
     screen(&mut app, 100, 30);
     app.transcript.view.scroll = 0;
     app.key(key('k'));
-    assert!(
-        app.transcript.older_due && app.status.contains("older"),
-        "{}",
-        app.status
-    );
+    assert!(app.older_history_pending());
     app.hydrated(
         Some(older),
         page(vec![say("agent-a", 1, "m1", "old")], None, None),
@@ -4417,7 +4605,7 @@ fn scrolling_above_the_page_prepends_older_history_in_place() {
         app.transcript.view.expanded.contains(&1),
         "expansion follows its entry"
     );
-    assert_eq!(app.status, "Start of history");
+    assert_eq!(app.notice_text(), "Start of history");
     // A stale older page (another position) is ignored.
     app.hydrated(
         Some(older),
@@ -4459,14 +4647,19 @@ fn unavailable_history_is_visible_and_a_failed_page_reconnects_instead_of_stalli
     let mut missing = page(vec![], None, None);
     missing.unavailable_launches = vec![1, 2];
     app.hydrated(None, missing);
-    assert!(app.status.contains("History incomplete") && app.status.contains("[1, 2]"));
+    assert!(app.transcript.history_gap);
+    assert!(
+        app.notice_text().contains("History incomplete") && app.notice_text().contains("[1, 2]")
+    );
     app.complete(Completion::Hydrated {
         id: "agent-a".into(),
         before: None,
         result: Err("connection closed".into()),
     });
     assert!(matches!(app.link.state, Link::Down(_)));
-    assert!(app.status.contains("reconnecting"));
+    assert!(!app.link.connected);
+    assert!(app.transcript.history_gap);
+    assert!(app.notice_text().contains("History incomplete"));
 }
 
 #[test]
@@ -4563,7 +4756,12 @@ fn help_overlay_blocks_mouse_selection_and_transcript_scrolling() {
 #[test]
 fn full_message_wheel_owns_its_area_and_click_does_not_open_the_header() {
     let mut app = nested_app();
-    app.set_status((0..24).map(|i| format!("message line {i:02}\n")).collect());
+    app.notice(
+        message::Severity::Info,
+        (0..24)
+            .map(|i| format!("message line {i:02}\n"))
+            .collect::<String>(),
+    );
     app.key(key('m'));
     let initial = screen(&mut app, 36, 15);
     assert!(initial.contains("message line 00"));
@@ -4775,6 +4973,18 @@ fn global_chat_shortcuts_respect_editing_and_existing_modal_keys() {
     app.key(key('d'));
     assert!(!app.chat_header.is_open(), "replace takes its character");
     assert_eq!(app.editor.text(), "dpqd");
+    app.key(key('r'));
+    app.key(key(' '));
+    assert_eq!(app.editor.text(), "dpqd ");
+    assert!(app.leader_deadline.is_none(), "replace also takes Space");
+    app.key(key('p'));
+    assert!(app.pending.is_none(), "r Space p is not a park gesture");
+    app.key(key('m'));
+    app.key(key(' '));
+    assert!(
+        app.leader_deadline.is_none(),
+        "pending operator takes Space"
+    );
 }
 
 #[test]
@@ -4786,7 +4996,9 @@ fn quit_confirmation_owns_keys_and_pointer_until_cancel_or_confirm() {
     app.key(key('q'));
     assert!(!app.quit);
     let text = screen(&mut app, 80, 21);
-    assert!(text.contains("Are you sure?") && text.contains("q quit") && text.contains("esc"));
+    assert!(
+        text.contains("Quit Demi TUI?") && text.contains("q quit") && text.contains("Esc Cancel")
+    );
     app.key(KeyEvent {
         kind: KeyEventKind::Repeat,
         ..key('q')
@@ -4798,7 +5010,7 @@ fn quit_confirmation_owns_keys_and_pointer_until_cancel_or_confirm() {
     assert!(app.quit_confirmation.is_none());
     app.key(key('q'));
     screen(&mut app, 80, 21);
-    let button = app.quit_confirmation.as_ref().unwrap().quit;
+    let button = app.quit_confirmation.as_ref().unwrap().accept;
     app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
     app.terminal_resized();
     app.mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y);
@@ -4808,6 +5020,7 @@ fn quit_confirmation_owns_keys_and_pointer_until_cancel_or_confirm() {
     app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
     assert!(app.quit_confirmation.is_none());
     app.key(key('q'));
+    screen(&mut app, 80, 21);
     app.key(key('q'));
     assert!(!app.quit, "rapid legacy presses may be autorepeat");
     app.key(KeyEvent {
@@ -4816,6 +5029,137 @@ fn quit_confirmation_owns_keys_and_pointer_until_cancel_or_confirm() {
     });
     app.key(key('q'));
     assert!(app.quit);
+}
+
+#[test]
+fn kill_pointer_requires_a_matching_gesture_and_live_geometry() {
+    let mut app = app();
+    app.key(key(' '));
+    app.key(key('k'));
+    screen(&mut app, 40, 12);
+    let button = app.quit_confirmation.as_ref().unwrap().accept;
+    let left = MouseButton::Left;
+    app.mouse(MouseEventKind::Up(left), button.x, button.y);
+    app.mouse(MouseEventKind::Down(left), button.x, button.y);
+    app.mouse(MouseEventKind::Drag(left), 0, 0);
+    app.mouse(MouseEventKind::Drag(left), button.x, button.y);
+    app.mouse(MouseEventKind::Up(left), button.x, button.y);
+    assert!(app.pending.is_none(), "dragging out canceled the press");
+    app.mouse(MouseEventKind::Down(left), button.x, button.y);
+    app.terminal_resized();
+    screen(&mut app, 40, 12);
+    app.mouse(MouseEventKind::Up(left), button.x, button.y);
+    assert!(app.pending.is_none(), "resize canceled even identical hits");
+    app.mouse(MouseEventKind::Down(left), button.x, button.y);
+    app.mouse(MouseEventKind::Up(left), button.x, button.y);
+    assert!(matches!(
+        app.pending,
+        Some(Work::Stop {
+            mode: StopMode::Kill,
+            ..
+        })
+    ));
+    app.mouse(MouseEventKind::Up(left), button.x, button.y);
+    assert!(app.quit_confirmation.is_none());
+}
+
+#[test]
+fn confirmation_without_room_for_all_words_cannot_accept() {
+    let mut app = app();
+    app.agents[0].name = "紛らわしい名前".repeat(6) + "\u{1b}";
+    app.key(key(' '));
+    app.key(key('k'));
+    for (width, height) in [(18, 5), (0, 0), (1, 1)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| app.draw_quit_confirmation(f, f.area()))
+            .unwrap();
+        assert!(app.quit_confirmation.as_ref().unwrap().accept.is_empty());
+        app.key(key('y'));
+        assert!(app.pending.is_none());
+    }
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.quit_confirmation.is_none());
+}
+
+#[test]
+fn a_confirmation_cannot_use_the_cropped_footer_row() {
+    let mut app = app();
+    app.agents[0].name = "a".repeat(34);
+    app.key(key(' '));
+    app.key(key('k'));
+    // This prompt fits exactly with five rows. The actual viewport reserves
+    // the last row for the footer, so the choice would not be visible.
+    let mut terminal = Terminal::new(TestBackend::new(18, 5)).unwrap();
+    terminal
+        .draw(|f| app.draw_quit_confirmation(f, f.area()))
+        .unwrap();
+    assert!(!app.quit_confirmation.as_ref().unwrap().accept.is_empty());
+    let text = screen(&mut app, 18, 5);
+    assert!(text.contains("Resize / Esc"), "{text}");
+    assert!(app.quit_confirmation.as_ref().unwrap().accept.is_empty());
+    app.key(key('y'));
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn attach_phase_changes_invalidate_quit_context_before_keyboard_or_pointer_accept() {
+    for pointer in [false, true] {
+        let mut app = app();
+        app.start_action(HostAction::Attach("agent-a".into()));
+        app.selected = Some("agent-b".into());
+        app.key(key('q'));
+        let text = screen(&mut app, 40, 12);
+        assert!(
+            text.contains("Attach to agent-a: queued locally."),
+            "{text}"
+        );
+        assert!(text.contains("Quit drops the unsent request."), "{text}");
+        let hit = app.quit_confirmation.as_ref().unwrap().accept;
+        let left = MouseButton::Left;
+        if pointer {
+            app.mouse(MouseEventKind::Down(left), hit.x, hit.y);
+        } else {
+            app.key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..key('q')
+            });
+        }
+        app.action.as_mut().unwrap().request = None;
+        if pointer {
+            app.mouse(MouseEventKind::Up(left), hit.x, hit.y);
+        } else {
+            app.key(key('q'));
+        }
+        assert!(!app.quit);
+        let text = screen(&mut app, 58, 12);
+        assert!(
+            text.contains("Attach to agent-a: handoff unconfirmed."),
+            "{text}"
+        );
+        app.key(KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key('q')
+        });
+        app.action.as_mut().unwrap().ready = true;
+        app.key(key('q'));
+        assert!(
+            !app.quit,
+            "a dispatch-to-ready transition also clears the hit"
+        );
+        let text = screen(&mut app, 58, 12);
+        assert!(
+            text.contains("Attach to agent-a: ready; handback unconfirmed."),
+            "{text}"
+        );
+        app.key(KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key('q')
+        });
+        app.key(key('q'));
+        assert!(app.quit && app.pending.is_none());
+        assert!(app.action.as_ref().unwrap().ready);
+    }
 }
 
 #[test]
@@ -5197,7 +5541,7 @@ fn rate_limited_no_op_stop_messages_do_not_leak_reset_metadata() {
                 result: Ok(lifecycle.clone()),
             });
             assert_eq!(
-                app.status,
+                app.notice_text(),
                 format!("{verb} agent-a changed nothing: it is rate-limited")
             );
             assert!(!app.mutation_pending);
@@ -5266,7 +5610,7 @@ fn stop_completion_distinguishes_transitions_from_noops_and_refusals() {
             before,
             result,
         });
-        assert_eq!(app.status, expected);
+        assert_eq!(app.notice_text(), expected);
         assert!(!app.mutation_pending);
         assert!(app.dirty);
     }
@@ -5284,27 +5628,24 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     .unwrap();
     let mut app = app();
 
-    // ctrl+c, the wheel and a paste cancel in demi-it
-    // tui.rs::narrow_terminal_shows_one_pane_at_a_time. Another message
-    // replacing the prompt disarms it: a later y is not a kill.
-    app.key(key(' '));
-    app.key(key('k'));
-    assert!(app.kill_armed());
-    app.set_status("Connected".into());
-    app.key(key('y'));
-    assert!(!app.kill_armed() && app.pending.is_none());
-
     app.agents[0].lifecycle = Lifecycle::Stopped(demi_protocol::agent::StopReason::User);
     app.key(key(' '));
     app.key(key('k'));
+    screen(&mut app, 40, 12);
     app.key(key('y'));
     pump_until(&mut app, &worker, |a| !a.mutation_pending);
-    assert_eq!(app.status, "Kill agent-a changed nothing: it is stopped");
+    assert_eq!(
+        app.notice_text(),
+        "Kill agent-a changed nothing: it is stopped"
+    );
     app.agents[0].lifecycle = Lifecycle::Running;
     app.mutation_pending = true;
     app.key(key(' '));
     app.key(key('p'));
-    assert_eq!(app.status, "Another action is in progress; try again");
+    assert_eq!(
+        app.notice_text(),
+        "Another action is in progress; try again"
+    );
     app.mutation_pending = false;
     assert_eq!(rx.try_iter().filter(|e| *e == "stop").count(), 1);
     assert!(!rx.try_iter().any(|e| e == "interrupt"));
@@ -5334,14 +5675,14 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     ];
     app.key(key(' '));
     app.key(key('R'));
-    assert_eq!(app.status, "Resuming 4 agent(s)…");
+    assert!(app.operation_progress()[0].text.starts_with("Resuming 4"));
     assert!(
         matches!(&app.pending, Some(Work::Resume { ids, repair: false })
         if ids.iter().map(|id| id.0.as_str()).eq(["agent-d", "agent-b", "agent-c", "agent-a"]))
     );
     pump_until(&mut app, &worker, |a| !a.mutation_pending);
     assert_eq!(
-        app.status,
+        app.notice_text(),
         "Resumed 3 of 4 agents; refused: agent-b: the agent is running"
     );
 
@@ -5349,7 +5690,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     app.key(key(' '));
     app.key(key('R'));
     assert_eq!(
-        app.status,
+        app.notice_text(),
         "No interrupted or rate-limited agents to resume"
     );
     assert!(app.pending.is_none());
@@ -5917,7 +6258,7 @@ fn delayed_model_picker_only_opens_for_its_original_composer() {
         else {
             panic!("space starts scoped model discovery");
         };
-        assert_eq!(app.status_kind, StatusKind::ModelScopeLoading);
+        assert!(app.popup.model_picker_load.is_some());
         app.focus = focus;
         app.help = help;
         if replace_draft {
@@ -5929,7 +6270,7 @@ fn delayed_model_picker_only_opens_for_its_original_composer() {
             // the same composer regains focus before its RPC completes.
             app.reconcile_model_picker_load();
             app.focus = Focus::Input;
-            app.set_status("unrelated status".into());
+            app.notice(message::Severity::Info, "unrelated status");
         }
         let draft = app.editor.text();
         app.complete(Completion::Models {
@@ -5943,7 +6284,7 @@ fn delayed_model_picker_only_opens_for_its_original_composer() {
         assert!(app.popup.model_picker_load.is_none());
         assert_eq!(app.editor.text(), draft);
         assert_eq!(
-            app.status,
+            app.notice_text(),
             if intervening_event {
                 "unrelated status"
             } else {
@@ -5961,7 +6302,7 @@ fn help_owns_escape_even_when_model_discovery_is_pending() {
     app.help = true;
     app.key(code(CrosstermKeyCode::Esc));
     assert!(!app.help, "Escape closes the active help overlay");
-    assert_ne!(app.status, "Picker closed; draft retained");
+    assert_ne!(app.notice_text(), "Picker closed; draft retained");
 }
 
 #[test]
@@ -6048,7 +6389,7 @@ fn escape_cancels_an_in_flight_model_picker_without_losing_the_query() {
 }
 
 #[test]
-fn model_picker_rows_payloads_and_switching_status_have_distinct_labels() {
+fn model_picker_rows_payloads_and_switching_progress_have_distinct_labels() {
     for (index, value, status) in [
         (0, "alpha/shared", "Human Model"),
         (1, "beta/shared", "Human Model"),
@@ -6069,12 +6410,16 @@ fn model_picker_rows_payloads_and_switching_status_have_distinct_labels() {
             assert!(rendered.contains(label), "{rendered}");
         }
         app.popup.picker.as_mut().unwrap().index = index;
+        app.key(repeat(CrosstermKeyCode::Enter));
+        assert!(app.popup.picker.is_some() && app.pending.is_none());
         app.key(code(CrosstermKeyCode::Enter));
         assert!(app.popup.picker.is_none());
-        assert_eq!(
-            app.status,
-            format!("Switching model for agent-a to {status}…")
+        let render = screen(&mut app, 120, 30);
+        assert!(
+            render.contains(&format!("Switching model for agent-a to {status}…")),
+            "{render}"
         );
+        assert!(app.notice_text().is_empty());
         assert!(matches!(app.pending.take(), Some(Work::Configure {
             id, model: Some(model), thinking: None, revision: sent,
         }) if id == AgentId::from("agent-a") && model == value && sent == Some(revision)));
@@ -6137,7 +6482,12 @@ fn thinking_picker_materializes_levels_and_keeps_navigation_and_configure_payloa
     assert_eq!(app.popup.picker.as_ref().unwrap().index, 0);
     app.key(key('j'));
     app.key(code(CrosstermKeyCode::Enter));
-    assert_eq!(app.status, "Setting agent-a thinking to low…");
+    let render = screen(&mut app, 120, 30);
+    assert!(
+        render.contains("Setting agent-a thinking to low…"),
+        "{render}"
+    );
+    assert!(app.notice_text().is_empty());
     assert!(matches!(app.pending.take(), Some(Work::Configure {
         id, model: None, thinking: Some(level), revision: sent,
     }) if id == AgentId::from("agent-a") && level == "low" && sent == Some(revision)));
@@ -6163,7 +6513,7 @@ fn picker_refuses_its_empty_list_even_when_the_other_kind_has_options() {
         assert!(app.popup.picker.is_none());
         assert!(app.pending.is_none());
         assert!(!app.mutation_pending);
-        assert_eq!(app.status, status);
+        assert_eq!(app.notice_text(), status);
         assert_eq!(app.editor.text(), format!("/{name} "));
     }
 }
@@ -6178,7 +6528,7 @@ fn escape_closes_each_picker_without_changing_the_draft_or_revision() {
         assert!(app.pending.is_none());
         assert_eq!(app.editor.text(), format!("/{name} "));
         assert_eq!(app.editor_revision, revision);
-        assert_eq!(app.status, "Picker closed; draft retained");
+        assert_eq!(app.notice_text(), "Picker closed; draft retained");
     }
 }
 
@@ -6206,7 +6556,7 @@ fn picker_configure_completion_never_restores_or_edits_the_draft() {
             });
             assert_eq!(app.editor.text(), draft);
             if !success {
-                assert!(app.status.contains("configure refused"));
+                assert!(app.notice_text().contains("configure refused"));
             }
         }
     }
@@ -6343,6 +6693,39 @@ fn typing_thinking_with_an_argument_straight_through_applies_it() {
 }
 
 #[test]
+fn escape_abandons_thinking_picker_and_its_deferred_submission() {
+    for args in ["", "high"] {
+        let mut app = slash_app();
+        type_text(&mut app, "/thinking ");
+        let Some(Work::Models {
+            id,
+            revision,
+            kind,
+            cycle,
+        }) = app.pending.take()
+        else {
+            panic!("space requests thinking levels");
+        };
+        type_text(&mut app, args);
+        if !args.is_empty() {
+            app.key(code(CrosstermKeyCode::Enter));
+            assert!(app.popup.submit_after_picker.is_some());
+        }
+        app.key(code(CrosstermKeyCode::Esc));
+        app.complete(Completion::Models {
+            id,
+            revision,
+            kind,
+            cycle,
+            result: Ok(thinking_levels()),
+        });
+        assert!(app.pending.is_none());
+        assert!(app.popup.picker.is_none() && app.popup.submit_after_picker.is_none());
+        assert_eq!(app.editor.text(), format!("/thinking {args}"));
+    }
+}
+
+#[test]
 fn enter_prefers_the_exact_command_and_never_guesses_between_prefixes() {
     let mut app = slash_app();
     app.commands.insert(
@@ -6354,6 +6737,8 @@ fn enter_prefers_the_exact_command_and_never_guesses_between_prefixes() {
         ]),
     );
     type_text(&mut app, "/copy");
+    app.key(repeat(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none());
     app.key(code(CrosstermKeyCode::Enter));
     assert!(
         matches!(
@@ -6406,7 +6791,7 @@ fn forwarded_slash_command_with_arguments_is_consumed_only_if_queued() {
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none());
     assert_eq!(app.editor.text(), "/review keep the plan");
-    assert!(app.status.contains("Draft retained"));
+    assert!(app.notice_text().contains("in progress"));
 
     app.mutation_pending = false;
     app.key(code(CrosstermKeyCode::Enter));
@@ -6519,13 +6904,13 @@ fn up_recalls_messages_sent_to_this_agent_and_down_returns_to_empty() {
 #[test]
 fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
     let mut app = app();
-    app.set_status_kind(StatusKind::Warning, "status text".into());
+    app.notice(message::Severity::Warning, "status text");
     let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
     let footer = 19;
     let cell = &buffer[(9, footer)];
-    assert_eq!(cell.symbol(), "s");
+    assert_eq!(cell.symbol(), "?");
     assert_eq!(
         cell.fg,
         Color::Reset,
@@ -6660,7 +7045,7 @@ fn footer_mcp_follows_selection_without_crowding_errors_or_adding_an_editor_row(
         vec![Line::from("LOWER-WIDGET")],
         "MCP alone does not add a row"
     );
-    app.set_status("Error: draft retained".into());
+    app.notice(message::Severity::Info, "Error: draft retained");
     let wide = screen(&mut app, 100, 24);
     assert!(
         !wide.contains("MCP offline") && !wide.contains("[32m"),
@@ -6704,7 +7089,11 @@ fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
         result: Ok(vec!["one".into(), "two".into()]),
     });
     assert_eq!(app.editor.text(), "one\n\ntwo\n\ntyping");
-    assert!(app.status.contains("2 queued message(s)"), "{}", app.status);
+    assert!(
+        app.notice_text().contains("2 queued message(s)"),
+        "{}",
+        app.notice_text()
+    );
 
     app.focus = Focus::Transcript;
     app.key(KeyEvent::new(CrosstermKeyCode::Up, KeyModifiers::ALT));
@@ -6717,9 +7106,9 @@ fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
         result: Ok(vec![]),
     });
     assert!(
-        app.status.contains("Nothing of yours is queued"),
+        app.notice_text().contains("Nothing of yours is queued"),
         "{}",
-        app.status
+        app.notice_text()
     );
 
     // Only Demi's pushes and agents' messages queued: no clear_queue round
@@ -6730,13 +7119,12 @@ fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
         serde_json::from_value(json!({"text":"capacity?","followUp":false,"origin":"agent"}))
             .unwrap(),
     ];
-    app.set_status(String::new());
     app.key(KeyEvent::new(CrosstermKeyCode::Up, KeyModifiers::ALT));
     assert!(app.pending.is_none());
     assert!(
-        app.status.contains("Nothing of yours is queued"),
+        app.notice_text().contains("Nothing of yours is queued"),
         "{}",
-        app.status
+        app.notice_text()
     );
 }
 
@@ -6864,7 +7252,7 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
 
     let mut app = path_navigation_app(root.path(), &["a", "b", "c"]);
     app.key(code(CrosstermKeyCode::Enter));
-    assert_eq!(app.status_kind, StatusKind::PathChoice);
+    assert!(app.pending.is_none() && !app.popup.slash_chosen);
     assert_eq!(app.editor.text(), "@");
     app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::CONTROL));
     assert_eq!(app.popup.slash_index, 0);
@@ -6872,6 +7260,8 @@ fn path_popup_steps_bounds_stale_indices_and_selection() {
     app.key(KeyEvent::new(CrosstermKeyCode::Down, KeyModifiers::SHIFT));
     assert_eq!(app.popup.slash_index, 1);
     assert!(app.popup.slash_chosen);
+    app.key(repeat(CrosstermKeyCode::Enter));
+    assert_eq!(app.editor.text(), "@");
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "@b ");
     assert_eq!(app.popup.slash_index, 0);
@@ -6901,7 +7291,7 @@ fn path_popup_empty_and_loading_keep_wait_escape_and_send_behavior() {
             assert!(!app.popup.slash_chosen);
         }
         app.key(KeyEvent::new(CrosstermKeyCode::Tab, KeyModifiers::SHIFT));
-        assert_eq!(app.status_kind, StatusKind::PathWaiting);
+        assert!(app.path_tab_waiting());
         assert_eq!(app.editor.text(), "@");
         app.key(code(CrosstermKeyCode::Esc));
         assert!(app.at_query().is_none());
@@ -7028,11 +7418,11 @@ fn bare_at_waits_for_a_choice_and_directories_continue() {
     listed(&mut app);
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.editor.text(), "@", "no guess on a bare @");
-    assert!(app.status.contains("choose"), "{}", app.status);
     assert!(app.pending.is_none());
 
     // Rows: .gitignore, docs/, src/, … — click the second, then enter.
-    screen(&mut app, 120, 30);
+    let text = screen(&mut app, 120, 30);
+    assert!(text.contains("↑/↓ choose"), "{text}");
     let (popup, _) = app.hit_rects.slash_popup.expect("popup drawn");
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
@@ -7149,17 +7539,19 @@ fn a_recalled_message_resends_instead_of_completing_a_path() {
 }
 
 #[test]
-fn reworded_path_hints_still_clear_before_selection_and_preserve_the_cursor() {
+fn path_wait_is_draft_bound_and_keeps_an_unrelated_notice() {
     let root = tempfile::tempdir().unwrap();
     let mut app = at_app(root.path());
     type_text(&mut app, "@");
+    app.notice(message::Severity::Info, "Unrelated notice");
     app.key(code(CrosstermKeyCode::Tab));
-    assert_eq!(app.status, PATH_WAITING);
-    assert_eq!(app.status_kind, StatusKind::PathWaiting);
-    app.status = "Reworded listing hint".into();
+    assert!(app.path_tab_waiting());
+    app.selected = Some("agent-b".into());
+    assert!(!app.path_tab_waiting());
+    app.selected = Some("agent-a".into());
     type_text(&mut app, "m");
-    assert!(app.status.is_empty());
-    assert_eq!(app.status_kind, StatusKind::Message);
+    assert!(!app.path_tab_waiting());
+    assert_eq!(app.notice_text(), "Unrelated notice");
     assert_eq!(app.editor.text(), "@m");
     assert_eq!(app.editor.cursor_offset(), 2);
 
@@ -7167,12 +7559,9 @@ fn reworded_path_hints_still_clear_before_selection_and_preserve_the_cursor() {
     app.editor_revision += 1;
     listed(&mut app);
     app.key(code(CrosstermKeyCode::Enter));
-    assert_eq!(app.status, PATH_CHOICE);
-    assert_eq!(app.status_kind, StatusKind::PathChoice);
-    app.status = "Reworded choice hint".into();
+    assert!(app.pending.is_none() && !app.popup.slash_chosen);
     app.key(code(CrosstermKeyCode::Down));
-    assert!(app.status.is_empty());
-    assert_eq!(app.status_kind, StatusKind::Message);
+    assert_eq!(app.notice_text(), "Unrelated notice");
     assert!(app.popup.slash_chosen);
     assert_eq!(app.popup.slash_index, 1);
     app.key(code(CrosstermKeyCode::Enter));
@@ -7182,16 +7571,9 @@ fn reworded_path_hints_still_clear_before_selection_and_preserve_the_cursor() {
 }
 
 #[test]
-fn path_hints_clear_and_completion_mid_text_keeps_one_space() {
+fn path_completion_mid_text_keeps_one_space() {
     let root = tempfile::tempdir().unwrap();
     let mut app = at_app(root.path());
-    type_text(&mut app, "@");
-    listed(&mut app);
-    app.key(code(CrosstermKeyCode::Enter));
-    assert!(app.status.contains("choose"), "{}", app.status);
-    type_text(&mut app, "m");
-    assert!(app.status.is_empty(), "hint cleared: {}", app.status);
-
     app.editor.set_text("@ma rest");
     app.editor.replace(0, 3, "@ma", 3);
     app.editor_revision += 1;
@@ -7374,7 +7756,7 @@ fn modal_repository_choices_and_remove_results_accept_wheel_but_never_confirm() 
     app.removed(
         &"agent-a".into(),
         RemoveChoice::Keep,
-        Err("long explanation ".repeat(60)),
+        Err(OperationError::Refused("long explanation ".repeat(60))),
     );
     let initial = screen(&mut app, 36, 15);
     let area = app.hit_rects.remove_result;
@@ -7407,7 +7789,11 @@ fn space_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog() 
         app.key(key(' '));
         app.key(key('d'));
         assert!(app.remove.is_none(), "{selected}: no dialog");
-        assert!(app.status.contains(expected), "{selected}: {}", app.status);
+        assert!(
+            app.notice_text().contains(expected),
+            "{selected}: {}",
+            app.notice_text()
+        );
         assert!(app.pending.is_none());
     }
 }
@@ -7509,7 +7895,11 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
         assert_eq!(app.selected.as_ref().unwrap().0, selected);
         app.key(key('n'));
         assert!(app.remove.is_none());
-        assert!(app.status.contains("cancelled"), "{}", app.status);
+        assert!(
+            app.notice_text().contains("cancelled"),
+            "{}",
+            app.notice_text()
+        );
         assert!(app.pending.is_none());
     }
 }
@@ -7526,6 +7916,8 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
     app.selected = Some("solo".into());
     app.key(key(' '));
     app.key(key('d'));
+    app.key(repeat(CrosstermKeyCode::Enter));
+    assert!(app.remove.is_some() && app.pending.is_none());
     app.key(key('f'));
     let Some(Work::Remove { choice, .. }) = &app.pending else {
         panic!("f queues a removal");
@@ -7564,7 +7956,10 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
         "{text}"
     );
     assert!(text.contains("cache directory not deleted: busy"), "{text}");
-    assert!(app.status.contains("refused"), "{}", app.status);
+    assert!(
+        !app.notice_text().contains("Remove solo refused"),
+        "no duplicate Notice"
+    );
     app.key(key('x'));
 
     // Keep: the CLI's hint names the jj workspace to forget.

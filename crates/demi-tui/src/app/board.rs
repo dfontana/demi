@@ -1,3 +1,5 @@
+use super::feedback_layout::{PaneFeedback, form_issue};
+use super::message::Severity;
 use super::{App, BoardRead, BoardReadResult, scroll_into_view};
 use demi_protocol::board::{
     BoardPage, BoardPost, BoardThreadPage, BoardThreadParams, BoardThreadsParams, BoardTopic,
@@ -492,7 +494,7 @@ fn thread_id_from_request(request: &BoardRead) -> Option<demi_protocol::board::T
 }
 
 impl App {
-    pub(super) fn draw_board(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    pub(super) fn draw_board(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) -> Rect {
         self.hit_rects.board_rect = area;
         self.hit_rects.board_content = Rect::default();
         self.hit_rects.input_rect = Rect::default();
@@ -500,23 +502,45 @@ impl App {
         self.hit_rects.transcript_hidden = true;
         self.hit_rects.transcript_inner = Rect::default();
 
+        let borders = if area.height <= 3 {
+            Borders::TOP | Borders::LEFT | Borders::RIGHT
+        } else {
+            Borders::ALL
+        };
         let block = Block::default()
             .title(self.board.title())
-            .borders(Borders::ALL)
+            .borders(borders)
             .border_style(super::theme::ACCENT);
-        let inner = block.inner(area);
+        let mut inner = block.inner(area);
+        frame.render_widget(block, area);
+        let mut feedback = PaneFeedback::collect(self, false, false);
+        let local_status = if let Some(error) = &self.board.error {
+            Some(form_issue(Severity::Error, &self.board.error_label(error)))
+        } else if self.board.loading {
+            let label = match self.board.screen {
+                Screen::Repos => "Loading repositories…",
+                Screen::Threads if self.board.list.is_empty() => "Loading threads…",
+                Screen::Thread if !self.board.has_thread_data() => "Loading thread…",
+                _ => "Refreshing… (showing stale data)",
+            };
+            Some(Line::styled(label, super::theme::MUTED))
+        } else {
+            None
+        };
+        if let Some(line) = local_status {
+            feedback.pane.insert(0, line);
+        }
+        let notice = feedback.draw_strip(frame, &mut inner, 1);
         self.hit_rects.board_content = inner;
         let mut lines = Vec::new();
         let available = usize::from(inner.height.saturating_sub(u16::from(inner.height > 1)));
         let mut selected_line = 0;
 
         if self.board.screen == Screen::Repos {
-            if self.board.loading {
-                lines.push(Line::from("Loading repositories…").style(super::theme::MUTED));
-            } else if let Some(error) = &self.board.error {
-                lines.push(Line::from(self.board.error_label(error)).style(super::theme::ERROR));
-            } else if self.board.repos.is_empty() {
-                lines.push(Line::from("No repository boards yet."));
+            if self.board.repos.is_empty() {
+                if !self.board.loading && self.board.error.is_none() {
+                    lines.push(Line::from("No repository boards yet."));
+                }
             } else {
                 for (index, repo) in self.board.repos.iter().enumerate() {
                     let mut line = Line::from(safe_inline(&repo.repo_root));
@@ -528,65 +552,47 @@ impl App {
                 }
             }
         } else if self.board.is_detail() {
-            if let Some(detail) = self.board.detail.as_ref() {
-                if let (Some(summary), Some(root)) = (&detail.summary, &detail.root) {
-                    lines.push(Line::from(vec![
-                        Span::styled(
-                            format!("{} · ", topic_label(summary.topic)),
-                            super::theme::ACCENT,
+            if let Some(detail) = self.board.detail.as_ref()
+                && let (Some(summary), Some(root)) = (&detail.summary, &detail.root)
+            {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{} · ", topic_label(summary.topic)),
+                        super::theme::ACCENT,
+                    ),
+                    Span::styled(safe_inline(&summary.title), super::theme::SELECTED),
+                    Span::styled(
+                        format!(
+                            " · {} repl{}",
+                            summary.reply_count,
+                            if summary.reply_count == 1 { "y" } else { "ies" }
                         ),
-                        Span::styled(safe_inline(&summary.title), super::theme::SELECTED),
-                        Span::styled(
-                            format!(
-                                " · {} repl{}",
-                                summary.reply_count,
-                                if summary.reply_count == 1 { "y" } else { "ies" }
-                            ),
-                            super::theme::MUTED,
-                        ),
-                    ]));
+                        super::theme::MUTED,
+                    ),
+                ]));
+                lines.push(Line::from(""));
+                for (i, post) in std::iter::once(root).chain(&detail.replies).enumerate() {
+                    let label = if i == 0 { "Root" } else { "Reply" };
+                    let style = if detail.selected == i {
+                        selected_line = lines.len();
+                        super::theme::HIGHLIGHT
+                    } else {
+                        Style::default()
+                    };
+                    lines.push(Line::from(post_header(label, post)).style(style));
+                    lines.extend(body_lines(&post.body));
+                    lines.extend(mention_lines(post));
                     lines.push(Line::from(""));
-                    for (i, post) in std::iter::once(root).chain(&detail.replies).enumerate() {
-                        let label = if i == 0 { "Root" } else { "Reply" };
-                        let style = if detail.selected == i {
-                            selected_line = lines.len();
-                            super::theme::HIGHLIGHT
-                        } else {
-                            Style::default()
-                        };
-                        lines.push(Line::from(post_header(label, post)).style(style));
-                        lines.extend(body_lines(&post.body));
-                        lines.extend(mention_lines(post));
-                        lines.push(Line::from(""));
-                    }
-                    if detail.next.is_some() {
-                        push_more(
-                            &mut lines,
-                            &mut selected_line,
-                            detail.selected == 1 + detail.replies.len(),
-                        );
-                    }
-                } else if self.board.loading {
-                    lines.push(Line::from("Loading thread…"));
+                }
+                if detail.next.is_some() {
+                    push_more(
+                        &mut lines,
+                        &mut selected_line,
+                        detail.selected == 1 + detail.replies.len(),
+                    );
                 }
             }
-            if self.board.loading {
-                lines.push(
-                    Line::from(if self.board.has_thread_data() {
-                        "Refreshing… (showing stale data)"
-                    } else {
-                        "Loading…"
-                    })
-                    .style(super::theme::MUTED),
-                );
-            }
-            if let Some(error) = &self.board.error {
-                lines.push(Line::from(self.board.error_label(error)).style(super::theme::ERROR));
-            }
         } else {
-            if self.board.loading && self.board.list.is_empty() {
-                lines.push(Line::from("Loading threads…").style(super::theme::MUTED));
-            }
             for (index, thread) in self.board.list.iter().enumerate() {
                 if index == self.board.list_selected {
                     selected_line = lines.len();
@@ -619,14 +625,6 @@ impl App {
             }
             if self.board.list.is_empty() && !self.board.loading && self.board.error.is_none() {
                 lines.push(Line::from("No threads yet."));
-            }
-            if self.board.loading && !self.board.list.is_empty() {
-                lines.push(
-                    Line::from("Refreshing… (showing stale data)").style(super::theme::MUTED),
-                );
-            }
-            if let Some(error) = &self.board.error {
-                lines.push(Line::from(self.board.error_label(error)).style(super::theme::ERROR));
             }
         }
 
@@ -669,7 +667,8 @@ impl App {
             .skip(scroll)
             .take(inner.height as usize)
             .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(viewport).block(block), area);
+        frame.render_widget(Paragraph::new(viewport), inner);
+        notice
     }
 }
 
@@ -910,11 +909,18 @@ mod tests {
             terminal.draw(|frame| app.draw(frame)).unwrap();
             app.mouse(MouseEventKind::ScrollDown, 1, 0);
             assert_eq!(app.board.list_scroll, 0);
-            app.mouse(MouseEventKind::ScrollDown, 1, 1);
+            let list = app.hit_rects.board_content;
+            assert!(
+                !list.is_empty(),
+                "link feedback must leave a scrollable row"
+            );
+            app.mouse(MouseEventKind::ScrollDown, list.x, list.y - 1);
+            assert_eq!(app.board.list_scroll, 0, "feedback is not a list hit");
+            app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
             terminal.draw(|frame| app.draw(frame)).unwrap();
             assert_eq!(
                 app.board.list_scroll,
-                super::super::WHEEL_ROWS.min(usize::from(height - 3))
+                super::super::WHEEL_ROWS.min(usize::from(list.height))
             );
             assert_eq!(app.board.list_selected, 0);
             app.board.open_selected();

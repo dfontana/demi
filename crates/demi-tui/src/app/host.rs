@@ -82,7 +82,35 @@ pub struct ReviewNotes {
 
 pub enum ActionOutput {
     Status(String),
+    Warning(String),
+    Attach {
+        state: demi_protocol::attach::LeaseState,
+        detail: String,
+        command_failed: bool,
+    },
     Review(String, ReviewNotes),
+}
+
+/// Distinguishes a known call failure from a write whose result could not be
+/// verified. The embedding host retains this evidence before formatting text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperationError {
+    Refused(String),
+    Unconfirmed(String),
+}
+
+pub type OperationResult<T> = Result<T, OperationError>;
+
+impl From<String> for OperationError {
+    fn from(error: String) -> Self {
+        Self::Refused(error)
+    }
+}
+
+impl From<&str> for OperationError {
+    fn from(error: &str) -> Self {
+        Self::Refused(error.into())
+    }
 }
 
 /// Operations supplied by the `demi` host. Keep daemon transport and CLI
@@ -102,7 +130,7 @@ pub trait Host {
         &mut self,
         name: String,
         repo_keys: Vec<String>,
-    ) -> Result<SpawnResult, String>;
+    ) -> OperationResult<SpawnResult>;
     fn director_repos(&mut self) -> Result<Vec<DirectorRepo>, String> {
         Err("Director repository choices unavailable".into())
     }
@@ -124,18 +152,19 @@ pub trait Host {
         id: &AgentId,
         before: Option<TranscriptPosition>,
     ) -> Result<TranscriptPage, String>;
-    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<(), String>;
+    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> OperationResult<()>;
     /// Returns the queued messages the interrupt cleared, so they are not lost.
-    fn interrupt(&mut self, id: &AgentId) -> Result<Vec<String>, String>;
+    fn interrupt(&mut self, id: &AgentId) -> OperationResult<Vec<String>>;
     /// Returns the queued messages taken back; the running turn continues.
-    fn dequeue(&mut self, id: &AgentId) -> Result<Vec<String>, String>;
+    fn dequeue(&mut self, id: &AgentId) -> OperationResult<Vec<String>>;
     /// Park or kill; returns the agent's lifecycle afterwards, since stopping
     /// an agent that isn't running may change nothing.
-    fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle, String>;
-    fn resume(&mut self, id: &AgentId, repair: bool) -> Result<(), String>;
+    fn stop(&mut self, id: &AgentId, mode: StopMode) -> OperationResult<Lifecycle>;
+    fn resume(&mut self, id: &AgentId, repair: bool) -> OperationResult<()>;
     /// `agents.remove`: demid enforces every removal rule.
-    fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace) -> Result<RemoveResult, String>;
-    fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<(), String>;
+    fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace)
+    -> OperationResult<RemoveResult>;
+    fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> OperationResult<()>;
     /// Invalidate precisely the command connection that opened the view, even
     /// if its worker is blocked awaiting Apply. Never start another call.
     fn panel_disconnect(&self) -> Option<Box<dyn FnOnce() + Send>> {
@@ -159,18 +188,21 @@ pub trait Host {
         &mut self,
         id: &AgentId,
         instructions: Option<String>,
-    ) -> Result<CompactResult, String>;
+    ) -> OperationResult<CompactResult>;
     fn configure(
         &mut self,
         id: &AgentId,
         model: Option<String>,
         thinking: Option<String>,
-    ) -> Result<ConfigureResult, String>;
+    ) -> OperationResult<ConfigureResult>;
     fn models(&mut self, id: &AgentId) -> Result<ModelsResult, String>;
     /// Models available to this agent's owner in the current launch scope.
     fn scoped_models(&mut self, id: &AgentId) -> Result<ModelsResult, String>;
-    fn control(&mut self, id: &AgentId, action: AgentControl)
-    -> Result<AgentControlResult, String>;
+    fn control(
+        &mut self,
+        id: &AgentId,
+        action: AgentControl,
+    ) -> OperationResult<AgentControlResult>;
     /// Create the job for an action without blocking: it is called on the
     /// host worker thread, and the job then runs on its own thread and transport.
     fn action(&mut self, action: HostAction) -> Result<Box<dyn ActionJob>, String>;
@@ -184,10 +216,10 @@ pub trait Host {
 pub trait ActionJob: Send {
     /// May block. Only the returned interactive foreground command runs with
     /// the terminal suspended.
-    fn prepare(&mut self) -> Result<ForegroundAction, String>;
+    fn prepare(&mut self) -> OperationResult<ForegroundAction>;
     /// Called once with the foreground command's result, without retries
     /// (e.g. the lease notification or a draft to offer on viewer return).
-    fn finish(&mut self, result: Result<(), String>) -> Result<ActionOutput, String>;
+    fn finish(&mut self, result: Result<(), String>) -> OperationResult<ActionOutput>;
 }
 
 pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>;

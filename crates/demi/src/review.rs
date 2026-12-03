@@ -218,7 +218,7 @@ impl Job {
 }
 
 impl ActionJob for Job {
-    fn prepare(&mut self) -> Result<ForegroundAction> {
+    fn prepare(&mut self) -> demi_tui::OperationResult<ForegroundAction> {
         let mut slot = self.slot.lock().map_err(|_| "Review state unavailable")?;
         if let Some(current) = &*slot
             && current.is_live()?
@@ -236,7 +236,7 @@ impl ActionJob for Job {
             }
             self.review_target(true)?;
             self.resuming = true;
-            return current.foreground(false);
+            return current.foreground(false).map_err(Into::into);
         }
         let target = self
             .review_target(false)?
@@ -257,7 +257,7 @@ impl ActionJob for Job {
         Ok(foreground)
     }
 
-    fn finish(&mut self, result: Result<()>) -> Result<ActionOutput> {
+    fn finish(&mut self, result: Result<()>) -> demi_tui::OperationResult<ActionOutput> {
         let mut slot = self.slot.lock().map_err(|_| "Review state unavailable")?;
         let session = slot.as_mut().ok_or("Review state unavailable")?;
         let live = session.is_live();
@@ -273,7 +273,9 @@ impl ActionJob for Job {
         Ok(
             match self.review_target(true).and_then(|_| session.saved_notes()) {
                 Ok(notes) => ActionOutput::Review(status.into(), notes),
-                Err(error) => ActionOutput::Status(format!("{status}; notes not added: {error}")),
+                Err(error) => ActionOutput::Warning(format!(
+                    "{status}; draft unchanged; notes remain in tuicr: {error}"
+                )),
             },
         )
     }

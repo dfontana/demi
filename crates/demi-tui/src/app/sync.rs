@@ -1,15 +1,17 @@
-use super::host::{Snapshot, Subscription};
+use super::host::{ActionOutput, OperationError, OperationResult, Snapshot, Subscription};
+use super::message::{RecoveryOrigin, Severity};
 use super::text::{session_summary, slash_parts};
 use super::tree::lifecycle_name;
 use super::{
-    ACTION_PENDING_STATUS, AgentDraft, App, DirectorCreateDialog, Focus, Foreground, Hydration,
-    Link, NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerKind, RECONNECT, StatusKind,
-    TranscriptContext, clipboard_unavailable, disconnected_status,
+    AgentDraft, App, AttachPhase, DirectorCreateDialog, Focus, Foreground, Hydration, Link,
+    NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerKind, RECONNECT, TranscriptContext,
+    clipboard_unavailable, disconnected_status,
 };
 use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
 use demi_protocol::agent::{Lifecycle, Role};
+use demi_protocol::attach::LeaseState;
 use demi_protocol::control::{AgentControl, AgentControlResult, ModelsResult};
-use demi_protocol::daemon::{Notification, StopMode};
+use demi_protocol::daemon::{Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -19,7 +21,200 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{TryRecvError, TrySendError};
 use std::time::Instant;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ProgressOwner {
+    Pane,
+    Send(AgentId),
+    Answer(AgentId, RequestId),
+    Dialog(ProgressDialog),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ProgressDialog {
+    DirectorCreate,
+    Remove(AgentId),
+    ModelPicker(AgentId),
+    ThinkingPicker(AgentId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Progress {
+    pub owner: ProgressOwner,
+    pub text: String,
+}
+
 impl App {
+    /// These operations can overlap; neither a receipt for one nor a banner
+    /// changes another operation's progress.
+    pub(super) fn operation_progress(&self) -> Vec<Progress> {
+        let mut progress: Vec<_> = self.mutation_progress.iter().cloned().collect();
+        if let Some(action) = &self.action {
+            let name = self.agent_name(&action.agent);
+            let text = match action.attach_phase() {
+                Some(AttachPhase::Queued) => format!("Attach to {name}: queued locally"),
+                Some(AttachPhase::Waiting) => format!("Attach to {name}: waiting for turn"),
+                Some(AttachPhase::Ready) => format!("Checking attach to {name}…"),
+                None => format!("Checking review for {name}…"),
+            };
+            progress.push(Progress {
+                owner: ProgressOwner::Pane,
+                text,
+            });
+        }
+        progress
+    }
+
+    fn progress_for_work(&self, work: &Work) -> Option<Progress> {
+        let name = |id| self.agent_name(id);
+        let (owner, text) = match work {
+            Work::Send(submission) => {
+                let name = name(&submission.id);
+                let text = match submission.mode {
+                    SendMode::Auto => format!("Sending to {name}…"),
+                    SendMode::Steer => format!("Steering {name}…"),
+                    SendMode::FollowUp => format!("Follow-up to {name}…"),
+                };
+                (ProgressOwner::Send(submission.id.clone()), text)
+            }
+            Work::Respond { id, .. } => {
+                let agent = self.request_agent(id)?.clone();
+                let text = format!("Answering {}’s request…", name(&agent));
+                (ProgressOwner::Answer(agent, id.clone()), text)
+            }
+            Work::DirectorCreate { name, .. } => (
+                ProgressOwner::Dialog(ProgressDialog::DirectorCreate),
+                format!("Creating director {name}…"),
+            ),
+            Work::Remove { id, .. } => (
+                ProgressOwner::Dialog(ProgressDialog::Remove(id.clone())),
+                format!("Removing {}…", name(id)),
+            ),
+            Work::Interrupt(id) => (ProgressOwner::Pane, format!("Interrupting {}…", name(id))),
+            Work::Dequeue(id) => (
+                ProgressOwner::Pane,
+                format!("Taking back queued messages for {}…", name(id)),
+            ),
+            Work::Stop { id, mode, .. } => (
+                ProgressOwner::Pane,
+                format!(
+                    "{} {}…",
+                    if *mode == StopMode::Park {
+                        "Parking"
+                    } else {
+                        "Killing"
+                    },
+                    name(id)
+                ),
+            ),
+            Work::Resume { ids, .. } => (
+                ProgressOwner::Pane,
+                match ids.as_slice() {
+                    [id] => format!("Resuming {}…", name(id)),
+                    _ => format!("Resuming {} agents…", ids.len()),
+                },
+            ),
+            Work::Compact { id, .. } => (ProgressOwner::Pane, format!("Compacting {}…", name(id))),
+            Work::Configure { id, .. } => {
+                (ProgressOwner::Pane, format!("Configuring {}…", name(id)))
+            }
+            Work::Models {
+                id, kind, cycle, ..
+            } => {
+                let (dialog, text) = match kind {
+                    PickerKind::Model => (
+                        ProgressDialog::ModelPicker(id.clone()),
+                        format!("Loading scoped models for {}…", name(id)),
+                    ),
+                    PickerKind::Thinking => (
+                        ProgressDialog::ThinkingPicker(id.clone()),
+                        format!("Loading thinking levels for {}…", name(id)),
+                    ),
+                };
+                let owner = if *cycle {
+                    ProgressOwner::Pane
+                } else {
+                    ProgressOwner::Dialog(dialog)
+                };
+                (owner, text)
+            }
+            Work::Control { id, action, .. } => {
+                let name = name(id);
+                let text = match action {
+                    AgentControl::SessionStats => format!("Reading session stats for {name}…"),
+                    AgentControl::SetSessionName { .. } => {
+                        format!("Updating {name}'s session name…")
+                    }
+                    AgentControl::GetSessionName => format!("Reading {name}'s session name…"),
+                    AgentControl::ExportHtml { .. } => format!("Exporting {name}'s session…"),
+                    AgentControl::CopyAssistantText => {
+                        format!("Copying {name}'s last assistant response…")
+                    }
+                };
+                (ProgressOwner::Pane, text)
+            }
+            _ => return None,
+        };
+        Some(Progress { owner, text })
+    }
+
+    fn request_agent(&self, id: &RequestId) -> Option<&AgentId> {
+        self.inbox
+            .requests
+            .iter()
+            .find(|r| &r.id == id)
+            .map(|r| &r.agent_id)
+    }
+
+    pub(super) fn pending_submission_notice(&mut self) {
+        let text = match self.mutation_progress.as_ref() {
+            Some(Progress {
+                owner: ProgressOwner::Send(id),
+                ..
+            }) => {
+                format!("Not sent again; still sending to {}.", self.agent_name(id))
+            }
+            Some(Progress {
+                owner: ProgressOwner::Answer(id, _),
+                ..
+            }) => {
+                format!(
+                    "Not submitted; still answering {}’s request.",
+                    self.agent_name(id)
+                )
+            }
+            Some(progress) => format!("Not submitted; {}", progress.text),
+            None => "Another action is in progress; try again".into(),
+        };
+        self.notice(Severity::Warning, text);
+    }
+
+    // Command work has exactly one serialized mutation slot. Independently
+    // running foreground actions and panel work never finish this slot.
+    pub(super) fn finish_mutation(&mut self) {
+        self.mutation_pending = false;
+        self.dirty = true;
+        self.mutation_progress = None;
+    }
+
+    pub(super) fn older_history_pending(&self) -> bool {
+        self.transcript.older_due || self.transcript.older_fetch.is_some()
+    }
+
+    pub(super) fn slash_catalog_error(&self, id: &AgentId) -> Option<&str> {
+        self.command_errors.get(id).map(String::as_str)
+    }
+
+    fn has_unloaded_catalog_popup(&self, id: &AgentId) -> bool {
+        self.focus == Focus::Input
+            && self.selected.as_ref() == Some(id)
+            && self.editor.is_inserting()
+            && !self.commands.contains_key(id)
+            && self
+                .editor
+                .text()
+                .strip_prefix('/')
+                .is_some_and(|body| !body.chars().any(char::is_whitespace))
+    }
     pub(super) fn apply_snapshot(&mut self, result: Result<Snapshot, String>) {
         match result {
             Ok(mut snapshot) => {
@@ -64,11 +259,6 @@ impl App {
 
     /// The subscription is gone: subscribe again from the last cursor.
     pub(super) fn lost(&mut self, status: String) {
-        let status = if self.panels.possible() {
-            format!("{status} · Panel outcome unknown; verify before another decision")
-        } else {
-            status
-        };
         self.dismiss_panel();
         self.close_project_reader();
         self.link.feed = None;
@@ -77,10 +267,10 @@ impl App {
             self.link.state = Link::Down(Instant::now() + RECONNECT);
         }
         self.link.lists_due = false;
-        self.dirty |= self.link.connected || self.status != status;
+        self.dirty |= self.link.connected || self.link.problem.as_ref() != Some(&status);
         self.link.connected = false;
-        self.link.problem = Some(status.clone());
-        self.set_status_kind(StatusKind::Disconnected, status);
+        self.link.problem = Some(status);
+        self.refresh_confirmation();
     }
 
     fn agents_changed(&mut self) {
@@ -123,8 +313,8 @@ impl App {
                 .map(|row| row.id.clone());
         }
         self.sync_editor_agent();
-        self.commands
-            .retain(|id, _| self.agents.iter().any(|agent| &agent.id == id));
+        self.commands.retain(|id, _| existing.contains(id));
+        self.command_errors.retain(|id, _| existing.contains(id));
         self.prune_project_attention();
         if self.focus == Focus::Board
             && self
@@ -134,7 +324,7 @@ impl App {
         {
             self.board.close();
             self.focus = Focus::Transcript;
-            self.set_status("Board parent is no longer registered".into());
+            self.notice(Severity::Warning, "Board parent is no longer registered");
         }
     }
 
@@ -172,6 +362,8 @@ impl App {
         self.transcript.hydrate_due = false;
         self.transcript.older = None;
         self.transcript.older_due = false;
+        self.transcript.older_fetch = None;
+        self.transcript.history_gap = false;
         self.transcript.previous_max = 0;
         self.transcript.restore_follow_bottom = None;
         self.dirty = true;
@@ -304,7 +496,10 @@ impl App {
                 self.note_project_gap(&p.id);
                 self.refresh_project_attention();
                 if self.transcript.agent.as_ref() == Some(&p.id) {
-                    self.set_status("Event history unavailable; refreshing transcript…".into());
+                    self.notice(
+                        Severity::Warning,
+                        "Event history unavailable; refreshing transcript…",
+                    );
                     self.dirty = true;
                     self.rehydrate();
                 }
@@ -395,6 +590,7 @@ impl App {
             {
                 return;
             }
+            self.transcript.history_gap |= unavailable.is_some();
             if unavailable.is_some()
                 && let Some(id) = self.transcript.agent.clone()
             {
@@ -422,13 +618,11 @@ impl App {
                 .saturating_sub(rows);
             self.transcript.view.scroll += grown;
             self.transcript.previous_max += grown;
-            self.set_status(unavailable.unwrap_or_else(|| {
-                if self.transcript.older.is_some() {
-                    format!("Loaded {added} older entries")
-                } else {
-                    "Start of history".into()
-                }
-            }));
+            if let Some(gap) = unavailable {
+                self.notice(Severity::Warning, gap);
+            } else if self.transcript.older.is_none() {
+                self.notice(Severity::Info, "Start of history");
+            }
             self.dirty = true;
             return;
         }
@@ -454,6 +648,7 @@ impl App {
                 Some(context.restore(&mut self.transcript.view, self.transcript.model.entries()));
         }
         self.transcript.older = page.before;
+        self.transcript.history_gap = unavailable.is_some();
         self.transcript.hydration = Hydration::Ready(page.transcript.cursor);
         self.transcript.model_changed = true;
         for e in buffer {
@@ -463,16 +658,16 @@ impl App {
             if let Some(id) = self.transcript.agent.clone() {
                 self.note_project_gap(&id);
             }
-            self.set_status(notice);
-            self.dirty = true;
+            self.notice(Severity::Warning, notice);
         }
     }
 
     pub(super) fn queue(&mut self, work: Work) -> bool {
         if self.mutation_pending {
-            self.set_status("Action pending; not sent again. Draft retained.".into());
+            self.pending_submission_notice();
             return false;
         }
+        self.mutation_progress = self.progress_for_work(&work);
         let slash_draft = match &work {
             Work::Compact { id, revision, .. }
             | Work::Control { id, revision, .. }
@@ -502,15 +697,17 @@ impl App {
         }
         self.pending = Some(work);
         self.mutation_pending = true;
-        self.set_status_kind(StatusKind::Progress, ACTION_PENDING_STATUS.into());
+        self.dirty = true;
         true
     }
 
     pub(super) fn queue_lifecycle(&mut self, work: Work, status: String) {
-        if self.mutation_pending {
-            self.set_status("Another action is in progress; try again".into());
-        } else if self.queue(work) {
-            self.set_status_kind(StatusKind::Progress, status);
+        let use_status = !matches!(&work, Work::Control { .. } | Work::Resume { .. });
+        if self.queue(work)
+            && use_status
+            && let Some(progress) = self.mutation_progress.as_mut()
+        {
+            progress.text = status;
         }
     }
 
@@ -583,6 +780,7 @@ impl App {
             && let Some(id) = self.selected.clone()
         {
             self.commands_due = false;
+            self.dirty |= self.command_errors.remove(&id).is_some();
             Some(Work::Commands(id))
         } else if self.transcript.hydrate_due && self.selected.is_some() {
             self.transcript.hydrate_due = false;
@@ -600,15 +798,25 @@ impl App {
         };
         if let Some(work) = work {
             let snapshot = matches!(&work, Work::Snapshot);
+            let action = matches!(&work, Work::Action(_));
+            let older = match &work {
+                Work::Hydrate { before, .. } => *before,
+                _ => None,
+            };
             match worker.commands.try_send(work) {
                 Ok(()) => {
                     self.busy = true;
+                    self.dirty |= action;
+                    if older.is_some() {
+                        self.transcript.older_fetch = older;
+                        self.dirty = true;
+                    }
                     if snapshot {
                         self.link.snapshot_inflight = true;
                     }
                 }
                 Err(error) => {
-                    self.mutation_pending = false;
+                    self.finish_mutation();
                     let (TrySendError::Full(work) | TrySendError::Disconnected(work)) = error;
                     if matches!(work, Work::Action(_)) {
                         self.action = None;
@@ -619,10 +827,20 @@ impl App {
                     if matches!(work, Work::BoardRead { .. }) {
                         self.board.retry_due();
                     }
-                    if let Work::SeeLeadReplies(params) = work {
-                        self.project_receipt_done(params, Err("Host worker unavailable".into()));
-                    } else {
-                        self.report(Err("Host worker unavailable".into()));
+                    match work {
+                        Work::OpenPanel { generation, .. } | Work::Panel { generation, .. } => {
+                            self.panel_not_dispatched(generation);
+                        }
+                        Work::SeeLeadReplies(params) => {
+                            self.project_receipt_done(
+                                params,
+                                Err("Host worker unavailable".into()),
+                            );
+                        }
+                        _ => self.notice(
+                            Severity::Error,
+                            "Host worker unavailable; operation not started",
+                        ),
                     }
                 }
             }
@@ -646,12 +864,7 @@ impl App {
                 if self.focus == Focus::Board {
                     self.board.refresh();
                 }
-                if matches!(
-                    self.status_kind,
-                    StatusKind::Disconnected | StatusKind::Connecting
-                ) {
-                    self.set_status("Connected".into());
-                }
+                self.dirty = true;
                 // Resume the wire from the last cursor, and refresh the page
                 // once per connection. Events arriving meanwhile are buffered
                 // and deduplicated against that page's boundary.
@@ -669,35 +882,73 @@ impl App {
         let event = match pending.events.as_ref()?.try_recv() {
             Ok(event) => event,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => {
-                ActionEvent::Done(Err("host action ended without a result".into()))
-            }
+            Err(TryRecvError::Disconnected) => ActionEvent::Done(Err(OperationError::Unconfirmed(
+                "host action ended without a result".into(),
+            ))),
         };
         match event {
             ActionEvent::Ready(action, done) => {
                 pending.ready = true;
+                self.dirty = true;
                 Some(Foreground { action, done })
             }
             ActionEvent::Done(result) => {
+                let id = pending.agent.clone();
                 let attach = pending.attach;
                 self.action = None;
+                let name = self.agent_name(&id);
                 match result {
-                    // Attach can return with the writer lease still held by the
-                    // harness. Don't make recovery instructions time-limited.
-                    Ok(super::ActionOutput::Status(status)) if attach && !status.is_empty() => {
-                        self.set_status_kind(StatusKind::Warning, status);
+                    Ok(ActionOutput::Attach {
+                        state: LeaseState::Completed,
+                        detail,
+                        command_failed,
+                    }) => {
+                        let severity = if command_failed {
+                            Severity::Error
+                        } else {
+                            Severity::Info
+                        };
+                        self.notice(severity, format!("Attach to {name}: {detail}"));
                     }
-                    Ok(super::ActionOutput::Status(status)) => self.set_status(status),
-                    Ok(super::ActionOutput::Review(status, notes)) => {
-                        self.offer_review_notes(status, notes);
+                    Ok(ActionOutput::Attach {
+                        state,
+                        detail,
+                        command_failed,
+                    }) => {
+                        let (outcome, severity) = match state {
+                            LeaseState::Releasing => ("still releasing", Severity::Warning),
+                            LeaseState::Attached => ("lease retained", Severity::Warning),
+                            LeaseState::Resuming => ("resuming; not yet ready", Severity::Warning),
+                            LeaseState::Failed => ("lease failed", Severity::Error),
+                            LeaseState::Completed => unreachable!("completed attach handled above"),
+                        };
+                        let severity = if command_failed {
+                            Severity::Error
+                        } else {
+                            severity
+                        };
+                        self.attach_recovery(id, severity, outcome, detail);
                     }
-                    Err(error) if attach => {
-                        self.set_status_kind(
-                            StatusKind::Warning,
-                            format!("Attach failed: {error}"),
+                    Ok(ActionOutput::Status(status)) if attach => {
+                        self.attach_recovery(
+                            id,
+                            Severity::Warning,
+                            "handback not confirmed",
+                            status,
                         );
                     }
-                    Err(error) => self.set_status(format!("Review failed: {error}")),
+                    Ok(ActionOutput::Status(status)) => self.notice(Severity::Info, status),
+                    Ok(ActionOutput::Warning(status)) => self.notice(Severity::Warning, status),
+                    Ok(ActionOutput::Review(status, notes)) => {
+                        self.offer_review_notes(status, notes)
+                    }
+                    Err(OperationError::Unconfirmed(error)) if attach => {
+                        self.attach_recovery(id, Severity::Error, "handback not confirmed", error);
+                    }
+                    Err(OperationError::Refused(error) | OperationError::Unconfirmed(error)) => {
+                        let verb = if attach { "Attach to" } else { "Review for" };
+                        self.notice(Severity::Error, format!("{verb} {name} failed: {error}"));
+                    }
                 }
                 self.dirty = true;
                 None
@@ -705,6 +956,40 @@ impl App {
         }
     }
 
+    fn attach_recovery(&mut self, id: AgentId, severity: Severity, outcome: &str, detail: String) {
+        let name = self.agent_name(&id);
+        self.recovery(
+            RecoveryOrigin::Attach(id),
+            severity,
+            format!("Attach to {name}: {outcome}"),
+            format!("Attach to {name}: {outcome}. {detail} Inspect this agent’s lease before resuming or forcing release. Demi did not retry."),
+        );
+    }
+
+    fn mutation_error(
+        &mut self,
+        verb: &'static str,
+        id: AgentId,
+        error: OperationError,
+        check: &str,
+    ) {
+        let name = self.agent_name(&id);
+        let mut title = verb.to_owned();
+        title[..1].make_ascii_uppercase();
+        match error {
+            OperationError::Refused(error) => {
+                self.notice(Severity::Error, format!("{title} {name} refused: {error}"));
+            }
+            OperationError::Unconfirmed(error) => self.recovery(
+                RecoveryOrigin::Mutation(verb, id),
+                Severity::Error,
+                format!("{title} {name} not confirmed"),
+                format!("{title} {name} was not confirmed: {error}. {check} Demi did not retry."),
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     pub(super) fn complete(&mut self, reply: Completion) {
         self.sync_editor_agent();
         match reply {
@@ -721,26 +1006,32 @@ impl App {
             }
             Completion::DirectorCreated {
                 requested_name,
+                requested_repo_keys,
                 result,
             } => {
-                self.mutation_pending = false;
+                self.finish_mutation();
                 match result {
                     Ok(created) => {
                         self.pending_root_focus = Some(created.id.clone());
                         self.select_director_thread(&created.id);
                         self.sync_editor_agent();
-                        self.set_status(format!("Created director {}", created.name));
+                        self.notice(Severity::Info, format!("Created director {}", created.name));
                     }
-                    Err(error) => {
-                        self.quit_confirmation = None;
+                    Err(OperationError::Refused(error)) => {
                         self.director_create = Some(DirectorCreateDialog {
                             name: requested_name,
+                            checked: requested_repo_keys.into_iter().collect(),
+                            issue: Some((Severity::Error, error)),
                             ..DirectorCreateDialog::default()
                         });
-                        self.report(Err(error));
                     }
+                    Err(OperationError::Unconfirmed(error)) => self.recovery(
+                        RecoveryOrigin::DirectorCreate(requested_name.clone()),
+                        Severity::Error,
+                        format!("Create director {requested_name} not confirmed"),
+                        format!("Creation was not confirmed: {error}. Inspect your director threads before creating {requested_name} again. Demi did not retry."),
+                    ),
                 }
-                self.dirty = true;
             }
             Completion::BoardRead {
                 generation,
@@ -758,6 +1049,9 @@ impl App {
             Completion::Hydrated { id, before, result }
                 if self.transcript.agent.as_ref() == Some(&id) =>
             {
+                if self.transcript.older_fetch == before {
+                    self.transcript.older_fetch = None;
+                }
                 match result {
                     Ok(page) => self.hydrated(before, page),
                     Err(error) => {
@@ -771,22 +1065,34 @@ impl App {
                 revision,
                 result,
             } => {
-                self.mutation_pending = false;
+                self.finish_mutation();
+                let name = self.agent_name(&id);
                 match result {
-                    Ok(()) => {
-                        self.clear_sent_draft(&id, revision);
-                        self.clear_action_pending_status();
+                    Ok(()) => self.clear_sent_draft(&id, revision),
+                    Err(OperationError::Refused(error)) => {
+                        self.notice(Severity::Error, format!("Send to {name} refused: {error}"));
                     }
-                    Err(error) => self.report_uncertain(error),
+                    Err(OperationError::Unconfirmed(error)) => self.recovery(
+                        RecoveryOrigin::Send(id),
+                        Severity::Error,
+                        format!("Send to {name} not confirmed"),
+                        format!("Send to {name} was not confirmed: {error}. It may have arrived. Check {name}’s transcript and queue before sending again. Demi did not retry."),
+                    ),
                 }
-                self.dirty = true;
             }
             Completion::Responded {
                 id,
                 revision,
                 result,
             } => {
-                self.mutation_pending = false;
+                let agent = match self.mutation_progress.as_ref() {
+                    Some(Progress {
+                        owner: ProgressOwner::Answer(agent, request),
+                        ..
+                    }) if request == &id => Some(agent.clone()),
+                    _ => self.request_agent(&id).cloned(),
+                };
+                self.finish_mutation();
                 if result.is_ok()
                     && self.inbox.request.as_ref() == Some(&id)
                     && revision == self.inbox.revision
@@ -816,13 +1122,32 @@ impl App {
                     self.inbox.detail_open = false;
                 }
                 match result {
-                    Ok(()) => self.clear_action_pending_status(),
-                    Err(error) => self.report_uncertain(error),
+                    Ok(()) => {}
+                    Err(OperationError::Refused(error)) => {
+                        self.inbox_issue(&id, format!("Answer refused: {error}"));
+                    }
+                    Err(OperationError::Unconfirmed(error)) => {
+                        if let Some(agent) = agent {
+                            let name = self.agent_name(&agent);
+                            self.recovery(
+                                RecoveryOrigin::Answer(agent, id.clone()),
+                                Severity::Error,
+                                format!("Answer to {name} not confirmed"),
+                                format!("Answer to {name}’s request {id} was not confirmed: {error}. Inspect that request’s current state before answering again. Demi did not retry."),
+                            );
+                        } else {
+                            // Only a detached synthetic completion can lack
+                            // its captured request origin.
+                            self.notice(
+                                Severity::Error,
+                                format!("Answer for request {id} not confirmed: {error}"),
+                            );
+                        }
+                    }
                 }
-                self.dirty = true;
             }
             Completion::Dequeued { id, result } => {
-                self.mutation_pending = false;
+                self.finish_mutation();
                 let name = self.agent_name(&id);
                 let result = result.map(|cleared| self.restore_queue(&id, cleared));
                 match result {
@@ -830,7 +1155,12 @@ impl App {
                     Ok(n) => self.report(Ok(format!(
                         "{n} queued message(s) returned to {name}'s draft"
                     ))),
-                    Err(error) => self.report_uncertain(error),
+                    Err(error) => self.mutation_error(
+                        "dequeue",
+                        id,
+                        error,
+                        "Inspect the queue and originating draft before trying again.",
+                    ),
                 }
             }
             Completion::Interrupted { id, result } => self.on_interrupted(id, result),
@@ -840,58 +1170,41 @@ impl App {
                 before,
                 result,
             } => {
-                self.mutation_pending = false;
+                self.finish_mutation();
                 let name = self.agent_name(&id);
-                let verb = match mode {
-                    StopMode::Park => "Park",
-                    StopMode::Kill => "Kill",
+                let (verb, label) = match mode {
+                    StopMode::Park => ("park", "Park"),
+                    StopMode::Kill => ("kill", "Kill"),
                 };
-                self.set_status(match result {
-                    Err(error) => format!("{verb} {name} refused: {error}"),
+                match result {
+                    Err(error) => self.mutation_error(
+                        verb,
+                        id,
+                        error,
+                        "Check the agent’s current lifecycle before trying again.",
+                    ),
                     Ok(now) => {
                         let changed = before.as_ref() != Some(&now);
                         match (mode, &now) {
                             (StopMode::Park, Lifecycle::Parked { .. }) if changed => {
-                                format!("Parked {name}")
+                                self.notice(Severity::Info, format!("Parked {name}"));
                             }
                             (StopMode::Kill, Lifecycle::Stopped(_)) if changed => {
-                                format!("Killed {name}")
+                                self.notice(Severity::Info, format!("Killed {name}"));
                             }
-                            _ => format!(
-                                "{verb} {name} changed nothing: it is {}",
-                                lifecycle_name(&now)
+                            _ => self.notice(
+                                Severity::Warning,
+                                format!(
+                                    "{label} {name} changed nothing: it is {}",
+                                    lifecycle_name(&now)
+                                ),
                             ),
                         }
                     }
-                });
-                self.dirty = true;
+                }
             }
             Completion::Removed { id, choice, result } => self.removed(&id, choice, result),
-            Completion::Resumed(results) => {
-                self.mutation_pending = false;
-                let failed: Vec<String> = results
-                    .iter()
-                    .filter_map(|(id, r)| {
-                        r.as_ref()
-                            .err()
-                            .map(|e| format!("{}: {e}", self.agent_name(id)))
-                    })
-                    .collect();
-                self.set_status(match results.as_slice() {
-                    [(id, Ok(()))] => format!("Resumed {}", self.agent_name(id)),
-                    [(id, Err(error))] => {
-                        format!("Resume {} refused: {error}", self.agent_name(id))
-                    }
-                    _ if failed.is_empty() => format!("Resumed all {} agents", results.len()),
-                    _ => format!(
-                        "Resumed {} of {} agents; refused: {}",
-                        results.len() - failed.len(),
-                        results.len(),
-                        failed.join("; ")
-                    ),
-                });
-                self.dirty = true;
-            }
+            Completion::Resumed(results) => self.on_resumed(results),
             Completion::Panel {
                 generation,
                 disconnect,
@@ -904,29 +1217,42 @@ impl App {
                     .take_if(|deferred| deferred.id == id);
                 match result {
                     Ok(commands) => {
+                        self.command_errors.remove(&id);
                         self.commands.insert(id.clone(), commands);
                         if let Some(submission) = deferred {
                             let selected_draft = self.selected.as_ref() == Some(&id)
                                 && self.editor_agent.as_ref() == Some(&id);
-                            if selected_draft && self.editor_revision == submission.revision {
+                            // Unlike an ordinary submitted command, a native
+                            // panel opens a keyboard/pointer-owning surface.
+                            // A late catalog must not open it behind a Board
+                            // or replace another overlay. The cached command
+                            // can still be invoked with a fresh Enter.
+                            let opens_panel = slash_parts(&submission.text)
+                                .is_some_and(|(name, _)| self.is_native_panel(&id, name));
+                            let composer_visible = self.focus == Focus::Input
+                                && !self.feedback_overlay_open()
+                                && !self.panels.active();
+                            if selected_draft
+                                && self.editor_revision == submission.revision
+                                && (!opens_panel || composer_visible)
+                            {
                                 self.submit_input(submission);
-                            } else if self.status_kind == StatusKind::SlashWaiting {
-                                // Keep an edited draft actionable, but clear a switched-away notice.
-                                self.set_status(
-                                    if selected_draft {
-                                        "Slash commands loaded; press Enter to run"
-                                    } else {
-                                        ""
-                                    }
-                                    .into(),
-                                );
                             }
                         }
                     }
-                    Err(error) if self.selected.as_ref() == Some(&id) => {
-                        self.set_status(format!("Slash commands unavailable: {error}"));
+                    Err(error) => {
+                        if self.selected.as_ref() == Some(&id)
+                            && !self.has_unloaded_catalog_popup(&id)
+                        {
+                            self.notice(
+                                Severity::Error,
+                                format!("Slash commands unavailable: {error}"),
+                            );
+                        }
+                        if self.agents.iter().any(|agent| agent.id == id) {
+                            self.command_errors.insert(id, error);
+                        }
                     }
-                    Err(_) => {}
                 }
                 self.dirty = true;
             }
@@ -935,42 +1261,60 @@ impl App {
                 revision,
                 result,
             } => {
-                self.mutation_pending = false;
-                if result.is_ok() {
-                    self.clear_sent_draft(&id, revision);
-                }
+                self.finish_mutation();
                 let name = self.agent_name(&id);
-                self.report(result.map(|r| {
-                    let before = r
-                        .tokens_before
-                        .map_or_else(|| "?".into(), |n| n.to_string());
-                    let after = r
-                        .estimated_tokens_after
-                        .map_or_else(|| "?".into(), |n| n.to_string());
-                    format!("Compacted {name} ({before} tokens before; ~{after} after)")
-                }));
+                match result {
+                    Ok(r) => {
+                        self.clear_sent_draft(&id, revision);
+                        let before = r
+                            .tokens_before
+                            .map_or_else(|| "?".into(), |n| n.to_string());
+                        let after = r
+                            .estimated_tokens_after
+                            .map_or_else(|| "?".into(), |n| n.to_string());
+                        self.notice(
+                            Severity::Info,
+                            format!("Compacted {name} ({before} tokens before; ~{after} after)"),
+                        );
+                    }
+                    Err(error) => self.mutation_error(
+                        "compact",
+                        id,
+                        error,
+                        "Inspect the transcript and session stats before compacting again.",
+                    ),
+                }
             }
             Completion::Configured {
                 id,
                 revision,
                 result,
             } => {
-                self.mutation_pending = false;
-                if result.is_ok()
-                    && let Some(revision) = revision
-                {
-                    self.clear_sent_draft(&id, revision);
-                }
+                self.finish_mutation();
                 let name = self.agent_name(&id);
-                self.report(result.map(|r| {
-                    let model = r
-                        .model
-                        .map_or_else(|| "model unchanged".into(), |m| format!("model {m}"));
-                    let thinking = r
-                        .thinking
-                        .map_or_else(String::new, |t| format!(" · thinking {t}"));
-                    format!("Configured {name}: {model}{thinking}")
-                }));
+                match result {
+                    Ok(r) => {
+                        if let Some(revision) = revision {
+                            self.clear_sent_draft(&id, revision);
+                        }
+                        let model = r
+                            .model
+                            .map_or_else(|| "model unchanged".into(), |m| format!("model {m}"));
+                        let thinking = r
+                            .thinking
+                            .map_or_else(String::new, |t| format!(" · thinking {t}"));
+                        self.notice(
+                            Severity::Info,
+                            format!("Configured {name}: {model}{thinking}"),
+                        );
+                    }
+                    Err(error) => self.mutation_error(
+                        "configure",
+                        id,
+                        error,
+                        "Check the current model and thinking level before configuring again.",
+                    ),
+                }
             }
             Completion::Models {
                 id,
@@ -1003,37 +1347,103 @@ impl App {
                     } else {
                         "Review"
                     };
-                    self.set_status(format!("{label} failed: {error}"));
+                    self.notice(Severity::Error, format!("{label} failed: {error}"));
                 }
             },
         }
     }
 
-    fn on_interrupted(&mut self, id: AgentId, result: Result<Vec<String>, String>) {
-        self.mutation_pending = false;
+    fn on_resumed(&mut self, results: Vec<(AgentId, OperationResult<()>)>) {
+        self.finish_mutation();
+        let succeeded = results.iter().filter(|(_, result)| result.is_ok()).count();
+        let mut failed = Vec::new();
+        let mut uncertain = Vec::new();
+        for (id, result) in &results {
+            let name = self.agent_name(id);
+            match result {
+                Ok(()) => {}
+                Err(OperationError::Refused(error)) => failed.push(format!("{name}: {error}")),
+                Err(OperationError::Unconfirmed(error)) => {
+                    failed.push(format!("{name}: not confirmed"));
+                    uncertain.push((id.clone(), error.clone()));
+                }
+            }
+        }
+        match results.as_slice() {
+            [(id, Ok(()))] => {
+                self.notice(Severity::Info, format!("Resumed {}", self.agent_name(id)))
+            }
+            [(id, Err(OperationError::Refused(error)))] => {
+                self.notice(
+                    Severity::Error,
+                    format!("Resume {} refused: {error}", self.agent_name(id)),
+                );
+            }
+            [(_, Err(OperationError::Unconfirmed(_)))] => {}
+            _ if failed.is_empty() => self.notice(
+                Severity::Info,
+                format!("Resumed all {} agents", results.len()),
+            ),
+            _ => {
+                let severity = if succeeded == 0 {
+                    Severity::Error
+                } else {
+                    Severity::Warning
+                };
+                let label = if uncertain.is_empty() {
+                    "refused"
+                } else {
+                    "not confirmed or refused"
+                };
+                self.notice(
+                    severity,
+                    format!(
+                        "Resumed {succeeded} of {} agents; {label}: {}",
+                        results.len(),
+                        failed.join("; ")
+                    ),
+                );
+            }
+        }
+        for (id, error) in uncertain {
+            let name = self.agent_name(&id);
+            let batch_detail = if results.len() > 1 {
+                format!(
+                    " Resumed {succeeded} of {} agents; not confirmed or refused: {}.",
+                    results.len(),
+                    failed.join("; ")
+                )
+            } else {
+                String::new()
+            };
+            self.recovery(
+                RecoveryOrigin::Mutation("resume", id),
+                Severity::Error,
+                format!("Resume {name} not confirmed{batch_detail}"),
+                format!("Resume {name} was not confirmed: {error}. Check this agent’s current lifecycle before retrying. Demi did not retry.{batch_detail}"),
+            );
+        }
+    }
+
+    fn on_interrupted(&mut self, id: AgentId, result: OperationResult<Vec<String>>) {
+        self.finish_mutation();
         let during_attach = std::mem::take(&mut self.interrupt_during_attach);
         let name = self.agent_name(&id);
         let result = result.map(|cleared| self.restore_queue(&id, cleared));
-        match (&self.action, result) {
-            (_, Err(error)) => self.report_uncertain(error),
-            (Some(pending), Ok(n)) if pending.attach && !pending.ready => {
-                let restored = if n == 0 {
-                    String::new()
-                } else {
-                    format!("; {n} queued message(s) returned to {name}'s draft")
-                };
-                self.set_status_kind(StatusKind::Progress, format!(
-                    "Interrupt sent to {name}{restored}; attach to {} proceeds once the turn settles",
-                    self.agent_name(&pending.agent)
-                ));
-                self.dirty = true;
-            }
-            // The attach it ended may already have reported its outcome.
-            (_, Ok(0)) if during_attach => {}
-            (_, Ok(0)) => self.report(Ok(format!("Interrupt confirmed for {name}"))),
-            (_, Ok(n)) => self.report(Ok(format!(
-                "Interrupted {name}; {n} queued message(s) returned to {name}'s draft"
-            ))),
+        match result {
+            Err(error) => self.mutation_error(
+                "interrupt",
+                id,
+                error,
+                "Inspect the turn and queue before interrupting again.",
+            ),
+            // A late receipt must not replace the attach return guidance.
+            Ok(0) if during_attach && self.action.is_none() => {}
+            Ok(0) => self.notice(Severity::Info, format!("Interrupt confirmed for {name}")),
+            Ok(n) => self.notice(
+                Severity::Info,
+                format!("Interrupted {name}; {n} queued message(s) returned to {name}’s draft"),
+            ),
         }
     }
 
@@ -1042,11 +1452,37 @@ impl App {
         id: AgentId,
         action: AgentControl,
         revision: u64,
-        result: Result<AgentControlResult, String>,
+        result: OperationResult<AgentControlResult>,
     ) {
-        self.mutation_pending = false;
+        self.finish_mutation();
         let name = self.agent_name(&id);
-        let result = result.and_then(|value| match value {
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                match (&action, error) {
+                    (AgentControl::SetSessionName { .. }, error) => self.mutation_error(
+                        "name",
+                        id,
+                        error,
+                        "Check the current session name before trying again.",
+                    ),
+                    (AgentControl::ExportHtml { .. }, error) => self.mutation_error(
+                        "export",
+                        id,
+                        error,
+                        "Check the requested output before trying again.",
+                    ),
+                    (_, OperationError::Refused(error) | OperationError::Unconfirmed(error)) => {
+                        self.notice(
+                            Severity::Error,
+                            format!("Session command for {name} failed: {error}"),
+                        );
+                    }
+                }
+                return;
+            }
+        };
+        let result = match value {
             AgentControlResult::SessionStats(stats) => {
                 Ok(format!("{name}: {}", session_summary(&stats)))
             }
@@ -1068,7 +1504,7 @@ impl App {
             AgentControlResult::AssistantText { text: None } => {
                 Ok(format!("{name}: no assistant response to copy"))
             }
-        });
+        };
         if result.is_ok() {
             self.clear_sent_draft(&id, revision);
         }
@@ -1083,19 +1519,10 @@ impl App {
         cycle: bool,
         result: Result<ModelsResult, String>,
     ) {
-        self.mutation_pending = false;
+        self.finish_mutation();
         if cycle {
             if self.focus != Focus::Board {
                 self.apply_next_thinking(id, result);
-            }
-            return;
-        }
-        self.popup.picker_load = None;
-        if let Some(submission) = self.popup.submit_after_picker.take() {
-            if self.editor_agent.as_ref() == Some(&submission.id)
-                && self.editor_revision == submission.revision
-            {
-                self.submit_input(submission);
             }
             return;
         }
@@ -1111,31 +1538,45 @@ impl App {
             };
             (query, self.editor_revision)
         } else {
-            if self.focus == Focus::Board {
-                self.popup.picker = None;
-                return;
-            }
-            let Some(revision) = revision.filter(|revision| *revision == self.editor_revision)
+            let deferred = self.popup.submit_after_picker.take();
+            let Some(revision) = self
+                .popup
+                .picker_load
+                .take()
+                .filter(|rev| Some(*rev) == revision)
             else {
-                // Thinking retains its original exact-revision behavior.
-                self.set_status(String::new());
+                // Esc or retargeting abandoned the UI intent, not the query.
                 return;
             };
+            if let Some(submission) = deferred {
+                if submission.id == id
+                    && self.editor_agent.as_ref() == Some(&id)
+                    && self.editor_revision == submission.revision
+                {
+                    self.submit_input(submission);
+                }
+                return;
+            }
+            if self.focus == Focus::Board || revision != self.editor_revision {
+                return;
+            }
             (String::new(), revision)
         };
         match result {
             Ok(models) if self.selected.as_ref() == Some(&id) => {
                 let picker = Picker::new(id, kind, models, query, picker_revision);
                 if picker.all_options.is_empty() {
-                    self.set_status(match kind {
-                        PickerKind::Model => {
-                            "No Pi scoped models; configure enabledModels in Pi".into()
-                        }
-                        PickerKind::Thinking => NO_THINKING_LEVELS.into(),
-                    });
+                    self.notice(
+                        Severity::Warning,
+                        match kind {
+                            PickerKind::Model => {
+                                "No Pi scoped models; configure enabledModels in Pi"
+                            }
+                            PickerKind::Thinking => NO_THINKING_LEVELS,
+                        },
+                    );
                 } else {
                     self.quit_confirmation = None;
-                    self.message.close();
                     self.popup.picker = Some(picker);
                 }
             }
@@ -1157,6 +1598,8 @@ impl App {
         }
         self.commands_due = self.selected.is_some();
         self.popup.picker = None;
+        self.popup.picker_load = None;
+        self.popup.submit_after_picker = None;
         self.take_model_picker_load();
 
         let was_unbound = self.editor_agent.is_none();

@@ -218,7 +218,7 @@ fn clipboard_failure_is_nonfatal_and_never_shows_success() {
     screen(&mut app, 60, 15);
     press(&mut app, 0, 0);
     release(&mut app, 0, 4, Instant::now());
-    assert!(app.status.contains("Clipboard unavailable: no display"));
+    assert_eq!(app.notice_text(), "Clipboard unavailable: no display");
     assert!(app.copied_until.is_none());
     assert!(!screen(&mut app, 60, 15).contains("Copied!"));
     app.key(key('i'));
@@ -350,7 +350,7 @@ try:
     os.write(fd, b'\x1b')
     read_for(.1)
     os.write(fd, b'q')
-    until(lambda: b'  esc   ' in data)
+    until(lambda: b'Esc Cancel' in data)
     os.write(fd, b'\x1b[113;1:3uq')
     end = time.monotonic() + 5
     while True:

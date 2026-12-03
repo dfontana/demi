@@ -7,6 +7,23 @@ use std::os::unix::net::UnixListener;
 use std::time::Duration;
 
 #[test]
+fn pre_dispatch_rejection_is_known_but_generic_daemon_refusal_is_not() {
+    let text = "identical error text";
+    assert_eq!(
+        operation_error(CallError::rpc(RpcError::INVALID_PARAMS, text)),
+        OperationError::Refused(text.into()),
+    );
+    assert_eq!(
+        operation_error(CallError::rpc(RpcError::REFUSED, text)),
+        OperationError::Unconfirmed(text.into()),
+    );
+    assert_eq!(
+        operation_error(CallError::message(text)),
+        OperationError::Unconfirmed(text.into()),
+    );
+}
+
+#[test]
 fn fresh_tui_keeps_remembered_panel_unavailable_instead_of_running_stock_compact() {
     let tmp = tempfile::tempdir().unwrap();
     let paths = Paths {
@@ -247,7 +264,7 @@ fn typed_host_reconnects_and_restores_presence_without_replaying_a_refusal() {
     assert_eq!(
         host.configure(&AgentId::from("AAA"), None, Some("low".into()))
             .unwrap_err(),
-        "refused"
+        OperationError::Unconfirmed("refused".into())
     );
     assert!(host.client.is_none());
     let result = host

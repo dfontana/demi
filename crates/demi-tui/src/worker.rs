@@ -18,7 +18,7 @@ use demi_protocol::project::{LeadRepliesParams, LeadReplyPage, SeeLeadRepliesPar
 
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    PickerKind, RemoveChoice, Snapshot, Submission, Subscription,
+    OperationResult, PickerKind, RemoveChoice, Snapshot, Submission, Subscription,
 };
 use crate::files::{self, Entry, Source};
 
@@ -116,7 +116,8 @@ pub(crate) enum Completion {
     ),
     DirectorCreated {
         requested_name: String,
-        result: Result<SpawnResult, String>,
+        requested_repo_keys: Vec<String>,
+        result: OperationResult<SpawnResult>,
     },
     BoardRead {
         generation: u64,
@@ -143,35 +144,35 @@ pub(crate) enum Completion {
     Sent {
         id: AgentId,
         revision: u64,
-        result: Result<(), String>,
+        result: OperationResult<()>,
     },
     /// The agent and texts taken back from its queue without interrupting it.
     Dequeued {
         id: AgentId,
-        result: Result<Vec<String>, String>,
+        result: OperationResult<Vec<String>>,
     },
     /// The agent and texts the interrupt cleared from its queue.
     Interrupted {
         id: AgentId,
-        result: Result<Vec<String>, String>,
+        result: OperationResult<Vec<String>>,
     },
     Responded {
         id: RequestId,
         revision: u64,
-        result: Result<(), String>,
+        result: OperationResult<()>,
     },
     /// The agent's lifecycle after the stop.
     Stopped {
         id: AgentId,
         mode: StopMode,
         before: Option<Lifecycle>,
-        result: Result<Lifecycle, String>,
+        result: OperationResult<Lifecycle>,
     },
-    Resumed(Vec<(AgentId, Result<(), String>)>),
+    Resumed(Vec<(AgentId, OperationResult<()>)>),
     Removed {
         id: AgentId,
         choice: RemoveChoice,
-        result: Result<RemoveResult, String>,
+        result: OperationResult<RemoveResult>,
     },
     Commands {
         id: AgentId,
@@ -186,12 +187,12 @@ pub(crate) enum Completion {
     Compacted {
         id: AgentId,
         revision: u64,
-        result: Result<CompactResult, String>,
+        result: OperationResult<CompactResult>,
     },
     Configured {
         id: AgentId,
         revision: Option<u64>,
-        result: Result<ConfigureResult, String>,
+        result: OperationResult<ConfigureResult>,
     },
     Models {
         id: AgentId,
@@ -204,7 +205,7 @@ pub(crate) enum Completion {
         id: AgentId,
         action: AgentControl,
         revision: u64,
-        result: Result<AgentControlResult, String>,
+        result: OperationResult<AgentControlResult>,
     },
     Action(Result<Box<dyn ActionJob>, String>),
     Presence {
@@ -216,7 +217,7 @@ pub(crate) enum Completion {
 pub(crate) enum ActionEvent {
     /// Run this with the terminal suspended and send back its result.
     Ready(ForegroundAction, Sender<Result<(), String>>),
-    Done(Result<ActionOutput, String>),
+    Done(OperationResult<ActionOutput>),
 }
 
 pub(crate) struct Worker {
@@ -248,6 +249,7 @@ impl Worker {
                     Work::Snapshot => Completion::Snapshot(host.snapshot()),
                     Work::DirectorCreate { name, repo_keys } => Completion::DirectorCreated {
                         requested_name: name.clone(),
+                        requested_repo_keys: repo_keys.clone(),
                         result: host.director_create(name, repo_keys),
                     },
                     Work::DirectorRepos(generation) => {

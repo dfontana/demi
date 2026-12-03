@@ -15,7 +15,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 
 use super::board::safe_inline;
 use super::mouse::wheel_delta;
-use super::{App, Focus, Hydration, Link, StatusKind};
+use super::{App, Focus, Hydration, Link, message::Severity};
 use crate::worker::Work;
 
 const READ_HINT: &str = "New · r read";
@@ -333,7 +333,7 @@ impl App {
                     reader.scroll = 0;
                     reader.error = Some(message.clone());
                 }
-                self.set_status_kind(StatusKind::Warning, message);
+                self.notice(Severity::Warning, message);
             }
         }
         self.dirty = true;
@@ -394,7 +394,6 @@ impl App {
             && self.popup.picker_load.is_none()
             && self.popup.model_picker_load.is_none()
             && self.popup.deferred_slash.is_none()
-            && !self.kill_armed()
     }
 
     fn live_project_tail(&self) -> bool {

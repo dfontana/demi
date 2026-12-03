@@ -1,3 +1,4 @@
+use super::message::Severity;
 use super::{
     App, AtState, COPY_TOAST_DURATION, Focus, TranscriptDrag, WHEEL_ROWS, clipboard_unavailable,
 };
@@ -23,24 +24,27 @@ impl App {
             return;
         }
         self.transcript_drag = None;
-        if self.quit_confirmation.is_some() || self.message.is_open() || self.project_reader_open()
-        {
+        if let Some(confirm) = &mut self.quit_confirmation {
+            confirm.pressed_accept = false;
             return;
         }
-        if self.kill_armed() {
-            self.cancel_kill();
-            return;
-        }
-        if self.remove_dialog_swallows_pointer(false) {
+        if self.message.is_open() || self.project_reader_open() {
             return;
         }
         if let Some(dialog) = &mut self.director_create {
             if !dialog.repo_focused {
+                let before = dialog.name.len();
                 dialog
                     .name
                     .extend(text.chars().filter(|ch| !ch.is_control()));
-                self.dirty = true;
+                if dialog.name.len() != before {
+                    dialog.issue = None;
+                    self.dirty = true;
+                }
             }
+            return;
+        }
+        if self.remove_dialog_swallows_pointer(false) {
             return;
         }
         self.sync_editor_agent();
@@ -73,35 +77,34 @@ impl App {
         if self.panel_mouse(wheel, at) {
             return;
         }
-        if let Some(confirm) = &mut self.quit_confirmation {
-            match kind {
-                MouseEventKind::Down(Left) => {
-                    confirm.pressed_quit = confirm.quit.contains(at);
-                    if confirm.cancel.contains(at)
-                        || (!confirm.area.is_empty() && !confirm.area.contains(at))
-                    {
-                        self.quit_confirmation = None;
+        if self.quit_confirmation.is_some() {
+            self.refresh_confirmation();
+            if let Some(confirm) = &mut self.quit_confirmation {
+                match kind {
+                    MouseEventKind::Down(Left) => {
+                        confirm.pressed_accept = confirm.accept.contains(at);
+                        if confirm.cancel.contains(at)
+                            || (!confirm.area.is_empty() && !confirm.area.contains(at))
+                        {
+                            self.cancel_confirmation();
+                        }
                     }
+                    MouseEventKind::Up(Left) => {
+                        if std::mem::take(&mut confirm.pressed_accept)
+                            && confirm.accept.contains(at)
+                        {
+                            self.accept_confirmation();
+                        }
+                    }
+                    MouseEventKind::Drag(Left) if confirm.accept.contains(at) => {}
+                    _ => confirm.pressed_accept = false,
                 }
-                MouseEventKind::Up(Left) => {
-                    self.quit =
-                        std::mem::take(&mut confirm.pressed_quit) && confirm.quit.contains(at);
-                }
-                _ => {}
             }
             self.dirty = true;
             return;
         }
-        if self.kill_armed() {
-            self.transcript_drag = None;
-            self.cancel_kill();
-            return;
-        }
-        if let Some(delta) = wheel.filter(|_| self.hit_rects.remove_result.contains(at)) {
-            self.scroll_remove_result(delta as i16);
-        }
-        if self.remove_dialog_swallows_pointer(matches!(kind, MouseEventKind::Down(Left))) {
-            self.transcript_drag = None;
+        if self.message.is_open() {
+            self.message_mouse(kind, at, now);
             return;
         }
         // Modal overlays own the screen, including wheel reports outside
@@ -118,6 +121,13 @@ impl App {
                     .min(repos.len().saturating_sub(1));
                 self.dirty = true;
             }
+            return;
+        }
+        if let Some(delta) = wheel.filter(|_| self.hit_rects.remove_result.contains(at)) {
+            self.scroll_remove_result(delta as i16);
+        }
+        if self.remove_dialog_swallows_pointer(matches!(kind, MouseEventKind::Down(Left))) {
+            self.transcript_drag = None;
             return;
         }
         if self.chat_header.is_open() {
@@ -147,10 +157,6 @@ impl App {
                 self.leader_scroll = self.leader_scroll.saturating_add_signed(delta as i16);
                 self.dirty = true;
             }
-            return;
-        }
-        if self.message.is_open() {
-            self.message_mouse(kind, at, now);
             return;
         }
         if self.project_reader_mouse(kind, at) || self.drag_mouse(kind, x, y, now) {
@@ -297,7 +303,7 @@ impl App {
             self.copied_until = None;
             match self.clipboard.set_text(text) {
                 Ok(()) => self.copied_until = Some(now + COPY_TOAST_DURATION),
-                Err(error) => self.set_status(clipboard_unavailable(error)),
+                Err(error) => self.notice(Severity::Error, clipboard_unavailable(error)),
             }
             self.dirty = true;
         }
@@ -327,7 +333,7 @@ impl App {
     pub(super) fn scroll_up(&mut self, rows: usize) {
         if self.transcript.view.scroll == 0 && self.transcript.older.is_some() {
             self.transcript.older_due = true;
-            self.set_status("Loading older history…".into());
+            self.dirty = true;
         }
         self.transcript.view.scroll = self.transcript.view.scroll.saturating_sub(rows);
     }

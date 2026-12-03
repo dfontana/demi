@@ -393,10 +393,9 @@ fn previous_at_older_page_boundary_can_reload_the_newest_page() {
 }
 
 #[test]
-fn toast_overlap_blocks_a_receipt_without_blocking_all_other_rows() {
+fn notice_strip_leaves_the_fully_visible_reply_eligible_for_a_receipt() {
     let mut app = rich_app("lead");
-    let entries = vec![entry("message", "Complete answer")];
-    with_entries(&mut app, entries.clone());
+    with_entries(&mut app, vec![entry("message", "Complete answer")]);
     load_replies(
         &mut app,
         vec![reply(
@@ -406,14 +405,11 @@ fn toast_overlap_blocks_a_receipt_without_blocking_all_other_rows() {
             false,
         )],
     );
-    app.set_status("A wide notification covers the first chat row".repeat(2));
+    app.notice(Severity::Info, "A wide notification".repeat(8));
     draw(&mut app, 80, 24);
-    assert!(app.project_work().is_none());
-    with_entries(
-        &mut app,
-        [vec![entry("previous", "Prior conversation")], entries].concat(),
-    );
-    draw(&mut app, 80, 24);
+    let notice = app.message.preview();
+    assert!(!notice.is_empty());
+    assert!(notice.bottom() <= app.hit_rects.transcript_inner.y);
     assert_eq!(receipt(&mut app).ids, ["settlement".into()]);
 }
 

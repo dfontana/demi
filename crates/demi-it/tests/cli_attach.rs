@@ -162,9 +162,6 @@ impl World {
         const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
         terminal.wait_for("zmx client detached and lease retained", WAIT, |t| {
             let calls = self.host_calls();
-            let session = calls
-                .first()
-                .and_then(|call| call["argv"].as_array()?.last()?.as_str());
             let last_enter = t
                 .output()
                 .windows(ENTER_ALT.len())
@@ -176,8 +173,23 @@ impl World {
             calls.len() == expected_calls
                 && last_leave.is_some()
                 && last_enter > last_leave
-                && session.is_some_and(|session| t.shown(&format!("lease retained for {session}")))
+                && t.shown("Attach to w1: lease retained")
+                && t.shown("Check: attach to w1")
         });
+        let calls = self.host_calls();
+        let session = calls[0]["argv"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_str()
+            .unwrap();
+        terminal.key(b"\x1b[27u l");
+        terminal.wait_for(
+            "retained lease session is readable in Issue details",
+            WAIT,
+            |t| t.shown("Issue details") && t.shown("lease retained") && t.shown(session),
+        );
         let before_quit = terminal.output().len();
         terminal.quit();
         assert!(

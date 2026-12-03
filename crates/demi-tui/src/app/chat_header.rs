@@ -445,7 +445,10 @@ impl App {
         let id = &entry.id;
         if self.picker_agent(entry).is_none() {
             self.leave_chat_picker(&picker);
-            self.set_status("Chat is no longer available".into());
+            self.notice(
+                super::message::Severity::Warning,
+                "Chat is no longer available",
+            );
         } else {
             if picker.control == Control::Project {
                 // General deliberately selects the director, not whichever

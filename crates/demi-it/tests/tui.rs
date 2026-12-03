@@ -65,7 +65,12 @@ fn adversarial_world(mode: &str, rows: u16, cols: u16) -> (World, ScriptedPeer, 
     terminal.wait_for("TUI startup", Duration::from_secs(8), |t| {
         t.output_contains(b"\x1b[?2004h")
     });
-    if !mode.starts_with("graphics") && mode != "hung" {
+    if mode == "feedback-panel-late" {
+        // This catalog intentionally blocks the worker before transcript hydration.
+        terminal.wait_for("initial row and gated catalog", WAIT, |t| {
+            t.shown("to w1 ·") && peer.call_count("agents.commands") == 1
+        });
+    } else if !mode.starts_with("graphics") && mode != "hung" {
         terminal.wait_for("initial row and transcript fetch", WAIT, |t| {
             t.shown("w1") && peer.call_count("transcript.get") >= 1
         });
@@ -391,12 +396,22 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
         "the composer returns to the same deep transcript:\n{}",
         terminal.screen()
     );
-    for cancel in [b"\x03".as_slice(), b"\x1b[<65;5;5M", b"\x1b[200~y\x1b[201~"] {
-        terminal.send(b" k");
-        wait_shown(&mut terminal, "Kill w3?");
-        terminal.send(cancel);
-        wait_shown(&mut terminal, "Kill w3 cancelled");
+    terminal.send(b" k");
+    wait_shown(&mut terminal, "Kill w3 now?");
+    assert!(terminal.shown("Ends its process."));
+    assert!(terminal.shown("Esc Cancel"));
+    for gesture in [
+        b"\x03".as_slice(),
+        b"\x1b[<65;5;5M",
+        b"\x1b[200~y\x1b[201~",
+        b"\x1b[121;1:2u",
+        b"\r",
+    ] {
+        terminal.key(gesture);
+        assert!(terminal.shown("Kill w3 now?"));
     }
+    terminal.send(pty::ESC);
+    wait_shown(&mut terminal, "Kill w3 cancelled");
     assert!(peer.calls().iter().all(|call| call != "agents.stop"));
     assert!(peer.interrupts().is_empty());
     terminal.key(b"?");
@@ -416,7 +431,7 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
     terminal.wait_for("help closed", Duration::from_secs(8), |t| !t.shown("Keys"));
     terminal.send(&[b"i", pty::ESC, b"%vdi/not-a-command"].concat());
     terminal.wait_for("slash popup", Duration::from_secs(8), |t| {
-        t.shown("Commands") && t.shown("no matching command") && t.shown("to w3 ·")
+        t.shown("Commands") && t.shown("No matching command") && t.shown("to w3 ·")
     });
     quit_case(&world, &mut terminal);
 }
@@ -702,7 +717,7 @@ fn pending_send_keeps_new_draft_and_never_duplicates() {
     });
     terminal.key(b" new draft\r");
     terminal.wait_for("duplicate warning", Duration::from_secs(8), |t| {
-        t.shown("not sent again") && t.shown("original new draft")
+        t.shown("Not sent again; still sending to w1") && t.shown("original new draft")
     });
     assert_eq!(peer.sent().len(), 1);
     peer.release();
@@ -716,6 +731,105 @@ fn pending_send_keeps_new_draft_and_never_duplicates() {
     terminal.wait_for("draft cleared", Duration::from_secs(8), |t| {
         !t.shown("original new draft")
     });
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
+fn lost_send_receipt_keeps_a_check_after_notice_expiry_and_reconnect() {
+    let (world, peer, mut terminal) = adversarial_world("feedback-recovery", 12, 40);
+    terminal.key(b"iprivate owner draft\r");
+    terminal.wait_for("the submitted draft and named Send progress", WAIT, |t| {
+        peer.sent().len() == 1 && t.shown("Sending to w1") && t.shown("private owner draft")
+    });
+    terminal.key(b"\r");
+    assert_eq!(peer.sent().len(), 1);
+    terminal.key(b"\x1b[27u");
+    peer.release();
+    wait_shown(&mut terminal, "Error: Send to w1 not confirmed");
+    terminal.key(b"m");
+    wait_shown(&mut terminal, "Message · esc close");
+    peer.disconnect_first_subscriber();
+    terminal.wait_for("subscription reconnects while reading", WAIT, |_| {
+        peer.call_count("events.subscribe") > 1
+    });
+    // Exercise one real banner deadline end-to-end. The unit test drives
+    // boundaries 9.999s and 10s without a terminal or sleeps.
+    terminal.collect(Duration::from_secs(11));
+    assert!(
+        terminal.shown("Error: Send to w1 not confirmed"),
+        "{}",
+        terminal.screen()
+    );
+    terminal.key(b"q");
+    assert!(!terminal.shown("Quit Demi TUI?"));
+    terminal.key(b"\x1b[27u");
+    terminal.wait_for("reader closes, only Check remains", WAIT, |t| {
+        t.shown("Check: send to w1")
+            && t.shown("private owner draft")
+            && !t.shown("Error: Send to w1 not confirmed")
+    });
+    terminal.key(b"m");
+    assert!(!terminal.shown("Message · esc close"));
+    terminal.key(b"\x1b[27u"); // Return from the editor's ordinary `m` prefix.
+    terminal.key(b" l");
+    wait_shown(&mut terminal, "Issue details");
+    let terminal_entries = count_bytes(terminal.output(), b"\x1b[>7u");
+    terminal.key(b"e"); // The fixture's editor is `true`, not a live harness.
+    terminal.wait_for(
+        "terminal is restored to Issue details after the editor",
+        WAIT,
+        |t| t.shown("Issue details") && count_bytes(t.output(), b"\x1b[>7u") > terminal_entries,
+    );
+    terminal.key(b"d");
+    wait_shown(&mut terminal, "Reminder dismissed");
+    terminal.key(b"\x1b[27u");
+    terminal.wait_for("dismissal leaves the draft unchanged", WAIT, |t| {
+        !t.shown("Check: send to w1") && t.shown("private owner draft")
+    });
+    assert_eq!(peer.sent().len(), 1, "recovery must never replay");
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
+fn late_native_panel_catalog_does_not_take_keys_from_issue_details() {
+    late_panel_journey(b" l", "Issue details");
+}
+
+#[test]
+fn late_native_panel_catalog_does_not_take_keys_from_board() {
+    late_panel_journey(b" b", "Agent Board · w1");
+}
+
+fn late_panel_journey(open: &[u8], title: &str) {
+    let (world, peer, mut terminal) = adversarial_world("feedback-panel-late", 24, 80);
+    terminal.key(b"i/panel\x1b[27u\r");
+    wait_shown(&mut terminal, "Will run once loaded if unchanged");
+    terminal.key(open);
+    wait_shown(&mut terminal, title);
+    // Hydration follows the catalog completion. Don't test an earlier frame
+    // while the worker is still waiting on the deliberately delayed response.
+    assert_eq!(peer.call_count("transcript.get"), 0);
+    peer.release();
+    terminal.wait_for("catalog completed behind the visible surface", WAIT, |t| {
+        peer.call_count("transcript.get") > 0 && t.shown(title)
+    });
+    // The same Esc must leave the visible surface (not an invisible panel).
+    terminal.key(pty::ESC);
+    terminal.wait_for("back to the retained panel draft", WAIT, |t| {
+        t.shown("to w1 ·") && t.shown("/panel") && !t.shown(title)
+    });
+    let catalogs = peer.call_count("agents.commands");
+    // Board returns to Transcript. Issue details restores the normal editor.
+    // For both, Enter in the composer may now use the cached native command;
+    // the fixture has no live route, so the panel itself reports that fact.
+    if open == b" b" {
+        terminal.key(b"i");
+    }
+    terminal.key(b"\r");
+    wait_shown(&mut terminal, "Panel unavailable; attach with space a");
+    assert_eq!(peer.call_count("agents.commands"), catalogs);
+    assert!(peer.sent().is_empty());
+    terminal.key(pty::ESC);
     quit_case(&world, &mut terminal);
 }
 
@@ -777,10 +891,7 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     terminal.wait_for("send received", Duration::from_secs(8), |_| {
         peer.sent().len() == 1
     });
-    stopped(
-        &mut terminal,
-        "Action pending; draft retained until confirmed",
-    );
+    stopped(&mut terminal, "Sending to w1");
     terminal.key(b" edited while waiting");
     wait_shown(&mut terminal, "original edited while waiting");
     assert_eq!(peer.sent().len(), 1);
@@ -792,7 +903,7 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     );
     peer.release();
     terminal.wait_for("turn remains active", Duration::from_secs(8), |t| {
-        spinner_count(&t.footer(), 0) && !t.footer().contains("Action pending")
+        spinner_count(&t.footer(), 0) && !t.shown("Sending to w1")
     });
     assert!(!terminal.footer().contains("Message accepted"));
     animates(&mut terminal, &peer, 0, "");
@@ -802,12 +913,7 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
         peer.interrupts().len() == 1
     });
     assert_eq!(peer.interrupts()[0]["id"], "w1");
-    animates(
-        &mut terminal,
-        &peer,
-        0,
-        "Action pending; draft retained until confirmed",
-    );
+    animates(&mut terminal, &peer, 0, "Interrupting w1");
     peer.release_interrupt();
     stopped(&mut terminal, "Interrupt confirmed for w1");
     assert!(terminal.shown("original edited while waiting"));
@@ -842,10 +948,10 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     stopped(&mut terminal, "Updating w1's session name");
     assert!(!terminal.shown("/name Rejected"));
     peer.release_control(1);
-    stopped(&mut terminal, "spinner control refused");
+    stopped(&mut terminal, "Name w1 not confirmed");
     assert!(!terminal.shown("/name Rejected"));
     terminal.key(b"\x1b[27u\x1b[27u k");
-    stopped(&mut terminal, "Kill w1?");
+    stopped(&mut terminal, "Kill w1 now?");
     terminal.key(b"n");
     stopped(&mut terminal, "Kill w1 cancelled");
     assert!(!peer.calls().iter().any(|call| call == "agents.stop"));
@@ -1094,6 +1200,9 @@ fn help_mouse_events_cannot_change_the_selected_interrupt_target() {
     terminal.key(b"\x1b[<0;20;4M");
     assert!(terminal.shown("Keys"));
     terminal.key(b"\x03");
+    assert!(terminal.shown("Keys") && peer.interrupts().is_empty());
+    terminal.key(b"\x1b[27u");
+    terminal.key(b"\x03");
     terminal.wait_for("selected agent interrupted", Duration::from_secs(8), |_| {
         peer.interrupts().len() == 1
     });
@@ -1146,7 +1255,9 @@ fn pending_attach_keeps_pushes_flowing_and_ctrl_c_interrupts_its_wait() {
     let (world, peer, mut terminal) = adversarial_world("attach", 28, 110);
     terminal.key(b" a");
     terminal.wait_for("attach request pending", Duration::from_secs(8), |t| {
-        peer.begins().len() == 1 && t.shown("waiting for w1's turn to settle")
+        peer.begins().len() == 1
+            && t.shown("Attach to w1: waiting for turn")
+            && t.shown("Ctrl+C: interrupt w1")
     });
     peer.push_row(json!({"id":"w2","name":"w2","role":"worker","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
     assert_eq!(peer.call_count("agents.list"), 1);
@@ -1158,7 +1269,8 @@ fn pending_attach_keeps_pushes_flowing_and_ctrl_c_interrupts_its_wait() {
     terminal.wait_for("foreground command", Duration::from_secs(8), |_| {
         world.path("rt/foreground-ran").exists()
     });
-    wait_shown(&mut terminal, "lease retained for demi-w1-L1");
+    wait_shown(&mut terminal, "Attach to w1: lease retained");
+    assert!(terminal.shown("Check: attach to w1"));
     assert_eq!(peer.ends(), vec![json!({"id":"w1","leaseId":"L1"})]);
     quit_case(&world, &mut terminal);
 }
@@ -1406,7 +1518,10 @@ esac
     wait_shown(&mut terminal, "to director ·");
     choose_project_chat(&mut terminal, "review-lead");
     terminal.key(b" e");
+    wait_shown(&mut terminal, "Review for review-lead failed");
+    terminal.key(b"m");
     wait_shown(&mut terminal, "No recorded unlanded changes");
+    terminal.key(pty::ESC);
     assert!(!world.path("home/viewer-argv").exists());
 
     fs::write(cwd.join("seed.txt"), "first pass\n").unwrap();
@@ -1429,7 +1544,10 @@ esac
 
     fs::write(world.path("home/note"), "Keep this edge case.").unwrap();
     terminal.key(b" e");
-    wait_shown(&mut terminal, "review notes added to draft");
+    wait_shown(
+        &mut terminal,
+        "Notes added to review-lead’s draft; Send to deliver",
+    );
     let first_view = format!("commit_id({base})..commit_id({tip})\n");
     assert_eq!(invocations(), first_view);
     assert_eq!(pi_pid(world, id, 1), pid, "review changed Pi writer");
@@ -1469,13 +1587,19 @@ esac
     fs::write(world.path("home/note"), "Edited note, same ID.").unwrap();
     fs::write(world.path("home/detach-again"), "").unwrap();
     terminal.key(b" e");
-    wait_shown(&mut terminal, "chat draft retained");
+    wait_shown(
+        &mut terminal,
+        "review-lead’s draft unchanged; new notes remain in tuicr",
+    );
     assert_eq!(invocations(), first_view);
     world.expect_prompt("existing draft", "draft sent");
     terminal.key(b"\r");
     wait_shown(&mut terminal, "draft sent");
     terminal.key(b" e");
-    wait_shown(&mut terminal, "review notes added to draft");
+    terminal.wait_for("edited review note staged", WAIT, |t| {
+        t.shown("Notes added to review-lead’s draft; Send to deliver")
+            && t.shown("Edited note, same ID.")
+    });
     assert_eq!(invocations(), first_view);
     world.expect_prompt(
         &feedback(base, "Edited note, same ID."),
@@ -1487,8 +1611,12 @@ esac
     // A new pass starts at current trunk, not at the dispatch base.
     fs::write(world.path("home/note"), "Second pass review.").unwrap();
     terminal.key(b" e");
-    wait_shown(&mut terminal, "review notes added to draft");
     let both = format!("{first_view}commit_id({first})..commit_id({tip})\n");
+    terminal.wait_for("new review range and note staged", WAIT, |t| {
+        invocations() == both
+            && t.shown("Notes added to review-lead’s draft; Send to deliver")
+            && t.shown("Second pass review.")
+    });
     assert_eq!(invocations(), both);
     world.expect_prompt(
         &feedback(&first, "Second pass review."),
@@ -1497,16 +1625,20 @@ esac
     terminal.key(b"\r");
     wait_shown(&mut terminal, "second feedback received");
     terminal.key(b" e");
-    wait_shown(&mut terminal, "Review viewer ended");
+    terminal.wait_for(
+        "review ends without staging already staged notes",
+        WAIT,
+        |t| t.shown("Review viewer ended") && !t.shown("Notes added to review-lead’s draft"),
+    );
     assert_eq!(invocations(), both);
-    assert!(!terminal.shown("review notes added to draft"));
     terminal.key(b"\r");
     assert_eq!(pi_pid(world, id, 1), pid);
 
     // Reopen the exact same bound file and refuse an attach race without relaunch.
     terminal.key(b" e");
-    wait_shown(&mut terminal, "Review detached");
-    assert_eq!(invocations().lines().count(), 3);
+    terminal.wait_for("review detaches and retains the bound session", WAIT, |t| {
+        invocations().lines().count() == 3 && t.shown("Review detached")
+    });
     fs::write(world.path("home/lose-review-on-attach"), "").unwrap();
     terminal.key(b" e");
     wait_shown(&mut terminal, "Review viewer is no longer available");
@@ -1514,9 +1646,36 @@ esac
     assert_eq!(recorded(), empty_head);
     world.jj(&repo, &["bookmark", "move", "main", "--to", &tip]);
     terminal.key(b" e");
+    wait_shown(&mut terminal, "No recorded unlanded");
+    terminal.key(b"m");
     wait_shown(&mut terminal, "No recorded unlanded changes");
+    terminal.key(pty::ESC);
     assert_eq!(invocations().lines().count(), 3);
     quit_case(world, &mut terminal);
+}
+
+#[test]
+fn quitting_before_an_attach_is_dispatched_does_not_claim_a_writer_handoff() {
+    let (world, peer, mut terminal) = adversarial_world("pending", 28, 110);
+    terminal.key(b"ihold this send\r");
+    terminal.wait_for("ordinary send observed but not acknowledged", WAIT, |t| {
+        peer.sent().len() == 1 && t.shown("Sending to w1")
+    });
+    terminal.key(b"\x1b[27u a");
+    wait_shown(&mut terminal, "Attach to w1: queued locally");
+    assert!(peer.begins().is_empty());
+    terminal.key(b"q");
+    wait_shown(&mut terminal, "Quit drops the unsent request.");
+    terminal.key(b"\x1b[113;1:3uq");
+    let status = terminal.wait_exit(WAIT);
+    assert!(status.success(), "{status}");
+    assert_terminal_restored(&world, &terminal);
+    assert!(peer.begins().is_empty() && peer.ends().is_empty());
+    let output = String::from_utf8_lossy(terminal.output());
+    assert!(
+        output.contains("quit before the attach to w1 was sent. Demi did not start this attach")
+    );
+    assert!(!output.contains("keeps the handoff"));
 }
 
 #[test]
@@ -1530,10 +1689,13 @@ fn quitting_during_an_attach_wait_explains_the_retained_lease() {
     let status = terminal.wait_exit(Duration::from_secs(8));
     assert!(status.success(), "{status}");
     let screen = String::from_utf8_lossy(terminal.output());
-    assert!(screen.contains("lease `releasing`"), "{screen}");
+    assert!(
+        screen.contains("The lease status is not confirmed"),
+        "{screen}"
+    );
     assert!(screen.contains("`demi attach w1`"), "{screen}");
     assert!(
-        screen.contains("restarts first, it keeps waiting"),
+        screen.contains("quitting did not cancel the request"),
         "{screen}"
     );
     assert!(
@@ -2108,18 +2270,18 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
     tui.send(b"m");
     wait_shown(&mut tui, "Message ·");
     tui.key(b"q");
-    assert!(!tui.shown("Are you sure?"));
+    assert!(!tui.shown("Quit Demi TUI?"));
     tui.send(pty::ESC);
     tui.wait_for("message closes without editing the draft", WAIT, |t| {
         !t.shown("Message ·") && descendant_restored(t)
     });
     tui.send(b"q");
-    wait_shown(&mut tui, "Are you sure?");
+    wait_shown(&mut tui, "Quit Demi TUI?");
     tui.key(b"\x1b[113;1:2u");
-    assert!(tui.shown("Are you sure?"), "repeat must not confirm quit");
+    assert!(tui.shown("Quit Demi TUI?"), "repeat must not confirm quit");
     tui.send(pty::ESC);
     tui.wait_for("quit cancels without editing the draft", WAIT, |t| {
-        !t.shown("Are you sure?") && descendant_restored(t)
+        !t.shown("Quit Demi TUI?") && descendant_restored(t)
     });
     quit_case(&world, &mut tui);
 }
@@ -2433,7 +2595,7 @@ fn tui_defers_a_slash_command_until_the_slow_catalog_arrives() {
     );
     terminal.send(b"i/session\r");
     terminal.wait_for("pending command hint", Duration::from_secs(8), |t| {
-        t.shown("arrive")
+        t.shown("Will run once loaded if unchanged")
     });
     gate.release();
     let end = Instant::now() + Duration::from_secs(15);
@@ -2503,18 +2665,19 @@ fn tui_parks_kills_with_confirmation_resumes_and_resumes_all() {
     wait_shown(&mut terminal, "Parked w1");
     choose_project_chat(&mut terminal, "w2");
     terminal.send(b" k");
-    wait_shown(
-        &mut terminal,
-        "Kill w2? It ends the process now. y confirms",
-    );
+    wait_shown(&mut terminal, "Kill w2 now?");
     terminal.key(b"n");
     wait_shown(&mut terminal, "Kill w2 cancelled");
     assert_eq!(world.row("w2")["lifecycle"]["state"], "running");
-    terminal.send(b" ky");
+    terminal.send(b" k");
+    wait_shown(&mut terminal, "Kill w2 now?");
+    terminal.send(b"y");
     wait_for_world(&world, "w2", "stopped", Duration::from_secs(10));
     wait_shown(&mut terminal, "Killed w2");
     choose_project_chat(&mut terminal, "w1");
-    terminal.send(b" ky");
+    terminal.send(b" k");
+    wait_shown(&mut terminal, "Kill w1 now?");
+    terminal.send(b"y");
     wait_for_world(&world, "w1", "stopped", Duration::from_secs(10));
     wait_shown(&mut terminal, "Killed w1");
     let id = world.row("w3")["id"].as_str().unwrap().to_owned();
@@ -2528,7 +2691,8 @@ fn tui_parks_kills_with_confirmation_resumes_and_resumes_all() {
     wait_for_world(&world, "w3", "running", Duration::from_secs(10));
     wait_shown(&mut terminal, "Resumed w3");
     terminal.send(b" r");
-    wait_shown(&mut terminal, "Resume w3 refused: ");
+    wait_shown(&mut terminal, "Resume w3 not confirmed");
+    assert!(terminal.shown("Check: resume w3"));
     let id = world.row("w3")["id"].as_str().unwrap().to_owned();
     kill_pid(pi_pid(&world, &id, 2), Signal::SIGKILL);
     wait_for_world(&world, "w3", "interrupted", Duration::from_secs(10));
@@ -2935,19 +3099,20 @@ fn tui_launches_named_peer_switches_transcripts_and_preserves_primary_without_pa
         "peer creation must not replace the primary or older peer"
     );
 
-    // Duplicate names are refused without a second launch; Esc cancels the retained draft.
+    // The daemon refused this duplicate without a second launch. The TUI
+    // cannot distinguish generic REFUSED from a lost actor reply, so it
+    // preserves the server explanation and asks the owner to verify.
     terminal.send(&[pty::ESC, b" n"].concat());
     terminal.wait_for("duplicate-name dialog", WAIT, |t| {
         t.shown("Create peer director")
     });
     terminal.send(b"Peer\r");
-    terminal.wait_for("duplicate name refused", WAIT, |t| {
-        t.shown("Create peer director") && t.shown("Peer") && t.shown("Error:")
+    wait_shown(&mut terminal, "Check: create director Peer");
+    terminal.key(b" l");
+    terminal.wait_for("duplicate-name explanation in Issue details", WAIT, |t| {
+        t.shown("Issue details") && t.shown("already in use")
     });
     terminal.key(b"\x1b[27u");
-    terminal.wait_for("duplicate dialog cancelled", WAIT, |t| {
-        !t.shown("Create peer director") && t.shown("Director creation cancelled")
-    });
     assert_eq!(
         world
             .rows()

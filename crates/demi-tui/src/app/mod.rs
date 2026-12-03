@@ -1,9 +1,11 @@
 mod board;
 mod chat_header;
+mod feedback_layout;
 mod general;
 mod help;
 mod host;
 mod inbox;
+mod issue_export;
 mod keys;
 mod message;
 mod mouse;
@@ -17,12 +19,13 @@ mod tree;
 
 pub use host::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    InputReporter, ReviewNotes, Snapshot, Subscription,
+    InputReporter, OperationError, OperationResult, ReviewNotes, Snapshot, Subscription,
 };
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
 
 use board::BoardState;
+use feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
 use help::{draw_help, draw_leader};
 use inbox::RequestForm;
 #[cfg(test)]
@@ -100,7 +103,6 @@ fn deliberate_input(event: &Event) -> bool {
 const LEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
 const MAIL_PULSE_INTERVAL: Duration = Duration::from_millis(650);
-const ACTION_PENDING_STATUS: &str = "Action pending; draft retained until confirmed";
 const COPY_TOAST_DURATION: Duration = Duration::from_secs(2);
 // A legacy terminal reports autorepeat as ordinary presses. Prefer a real
 // release, but let legacy users confirm after a quiet interval.
@@ -155,15 +157,10 @@ const LEADER_POPUP_HEIGHT: u16 = 2 + help::LEADER.len().div_ceil(2) as u16;
 const TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS: u16 = 2;
 const PAGE_ROWS: usize = 10;
 const WHEEL_ROWS: usize = 3;
-const SLASH_LOADING: &str = "Loading slash commands…";
 /// Shown while a slash input waits for the agent's command catalog.
-const SLASH_WAITING: &str = "Loading slash commands…; the command runs once they arrive";
 const UNKNOWN_LEADER_KEY: &str = "Unknown leader key";
 const NO_AGENT_SELECTED: &str = "No agent selected";
 const NO_THINKING_LEVELS: &str = "No thinking levels are available";
-/// `@` popup hints; they clear once the popup moves on.
-const PATH_CHOICE: &str = "Several paths; type to filter or choose with ↑/↓";
-const PATH_WAITING: &str = "No path to complete yet";
 
 fn is_slash_command_prefix(text: &str) -> bool {
     text.starts_with('/') && !text.contains(char::is_whitespace)
@@ -219,7 +216,7 @@ fn draw_popup(
     // Keep the popup between the transcript top and the composer.
     let room = input.y.saturating_sub(transcript_top);
     let height = (lines.len() as u16 + 2).min(room);
-    if height < 3 {
+    if height < 3 || input.width < 3 {
         return None;
     }
     let area = Rect::new(input.x, input.y - height, input.width, height);
@@ -261,6 +258,25 @@ struct PendingAction {
     ready: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachPhase {
+    Queued,
+    Waiting,
+    Ready,
+}
+
+impl PendingAction {
+    fn attach_phase(&self) -> Option<AttachPhase> {
+        self.attach.then_some(if self.ready {
+            AttachPhase::Ready
+        } else if self.request.is_some() {
+            AttachPhase::Queued
+        } else {
+            AttachPhase::Waiting
+        })
+    }
+}
+
 /// The focused agent's transcript: fetched once, then kept by events.
 #[derive(Debug, PartialEq)]
 enum Hydration {
@@ -300,6 +316,7 @@ struct AgentDraft {
 #[derive(Default)]
 struct DirectorCreateDialog {
     name: String,
+    issue: Option<(message::Severity, String)>,
     repo_focused: bool,
     repo_cursor: usize,
     repo_request: Option<u64>,
@@ -608,22 +625,6 @@ fn fuzzy_subsequence_score(candidate: &str, query: &[char]) -> Option<(usize, us
     Some((last - first + 1 - query.len(), first))
 }
 
-/// Behavior of feedback, independent of its displayed wording.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum StatusKind {
-    Message,
-    Connecting,
-    Disconnected,
-    Progress,
-    Warning,
-    /// Any replacement status, key other than `y`, click or paste disarms it.
-    ConfirmKill(AgentId),
-    SlashWaiting,
-    ModelScopeLoading,
-    PathChoice,
-    PathWaiting,
-}
-
 /// `@` completion candidates for one source.
 enum Listing {
     Loading(Receiver<Result<Vec<Entry>, String>>),
@@ -655,6 +656,7 @@ struct InboxState {
     choice_index: usize,
     choice_scroll: usize,
     browse_choices: bool,
+    request_issue: Option<(RequestId, String)>,
     /// Wheel browsing does not change the request or answer under Enter.
     selection_hidden: bool,
     revision: u64,
@@ -678,6 +680,8 @@ struct TranscriptState {
     /// Where the preceding page ends; `None` when there is no older history.
     older: Option<TranscriptPosition>,
     older_due: bool,
+    older_fetch: Option<TranscriptPosition>,
+    history_gap: bool,
     previous_max: usize,
     restore_follow_bottom: Option<bool>,
     /// The terminal confirmed kitty graphics at startup; `None` keeps every
@@ -724,6 +728,8 @@ struct PopupState {
     listings: HashMap<Source, Listing>,
     at_ranked: Option<(Query, Vec<Entry>)>,
     at_dismissed: Option<(Option<AgentId>, u64)>,
+    /// A completion key was pressed before its path listing had a match.
+    path_tab_wait: Option<(AgentId, u64)>,
 }
 
 #[derive(Default)]
@@ -793,27 +799,53 @@ fn selection_endpoint(rect: Rect, rows: usize, x: u16, y: u16) -> (usize, usize)
     (row, usize::from(x.saturating_sub(rect.x)))
 }
 
-#[derive(Default)]
-struct QuitConfirmation {
+#[derive(PartialEq, Eq)]
+struct AttachAtQuit {
+    id: AgentId,
+    name: String,
+    phase: AttachPhase,
+}
+
+enum ConfirmationKind {
+    Quit(Option<AttachAtQuit>),
+    Kill {
+        id: AgentId,
+        name: String,
+        lifecycle: demi_protocol::agent::Lifecycle,
+    },
+}
+
+struct Confirmation {
+    kind: ConfirmationKind,
     area: Rect,
-    quit: Rect,
+    accept: Rect,
     cancel: Rect,
-    pressed_quit: bool,
+    pressed_accept: bool,
     last_q: Option<Instant>,
 }
 
-impl QuitConfirmation {
+impl Confirmation {
+    fn new(kind: ConfirmationKind, last_q: Option<Instant>) -> Self {
+        Self {
+            kind,
+            area: Rect::default(),
+            accept: Rect::default(),
+            cancel: Rect::default(),
+            pressed_accept: false,
+            last_q,
+        }
+    }
+
     fn press_q(&mut self, now: Instant, repeat: bool) -> bool {
         let previous = self.last_q.replace(now);
         !repeat && previous.is_none_or(|at| now.saturating_duration_since(at) >= LEGACY_QUIT_QUIET)
     }
 
     fn clear_hits(&mut self) {
-        let last_q = self.last_q;
-        *self = Self {
-            last_q,
-            ..Self::default()
-        };
+        self.area = Rect::default();
+        self.accept = Rect::default();
+        self.cancel = Rect::default();
+        self.pressed_accept = false;
     }
 }
 
@@ -850,6 +882,7 @@ struct App {
     /// Each agent's slash-command catalog, and whether to fetch the
     /// selected agent's.
     commands: HashMap<AgentId, Vec<AgentCommand>>,
+    command_errors: HashMap<AgentId, String>,
     commands_due: bool,
     help: bool,
     /// The `space d` removal dialog, from confirmation to result.
@@ -869,6 +902,7 @@ struct App {
     pending: Option<Work>,
     busy: bool,
     mutation_pending: bool,
+    mutation_progress: Option<sync::Progress>,
     spinner_frame: usize,
     spinner_next_tick: Option<Instant>,
     mail_pulse_frame: bool,
@@ -879,12 +913,11 @@ struct App {
     leader_deadline: Option<Instant>,
     visible: bool,
     title_request_count: Option<usize>,
-    status: String,
-    status_kind: StatusKind,
-    message: message::MessageToast,
+    message: message::Feedback,
     history: HashMap<AgentId, Vec<String>>,
     history_pos: Option<(AgentId, usize)>,
-    quit_confirmation: Option<QuitConfirmation>,
+    // Quit and kill share this modal; only the chosen operation can be accepted.
+    quit_confirmation: Option<Confirmation>,
     quit: bool,
     redraw_after_external: bool,
 }
@@ -929,6 +962,7 @@ impl Default for App {
             copied_until: None,
             clipboard: Box::<SystemClipboard>::default(),
             commands: HashMap::new(),
+            command_errors: HashMap::new(),
             commands_due: false,
             help: false,
             remove: None,
@@ -944,6 +978,7 @@ impl Default for App {
             pending: None,
             busy: false,
             mutation_pending: false,
+            mutation_progress: None,
             spinner_frame: 0,
             spinner_next_tick: None,
             mail_pulse_frame: false,
@@ -954,8 +989,6 @@ impl Default for App {
             leader_deadline: None,
             visible: true,
             title_request_count: None,
-            status: "Connecting to demid…".into(),
-            status_kind: StatusKind::Connecting,
             message: Default::default(),
             history: HashMap::new(),
             history_pos: None,
@@ -991,54 +1024,10 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
 }
 
 impl App {
-    /// All feedback replacements go through here, including clearing the text,
-    /// so a new message cannot leave an old prompt or hint active.
-    fn set_status(&mut self, text: String) {
-        self.set_status_kind(StatusKind::Message, text);
-    }
-
     fn yank(&mut self, text: String) {
-        let status = match self.clipboard.set_text(text) {
-            Ok(()) => COPIED_STATUS.into(),
-            Err(error) => clipboard_unavailable(error),
-        };
-        self.set_status(status);
-    }
-
-    fn set_status_kind(&mut self, kind: StatusKind, text: String) {
-        self.dirty |= self.status_kind != kind || self.status != text || self.message.is_open();
-        self.message.replace(
-            kind == StatusKind::Message && !text.trim().is_empty(),
-            Instant::now(),
-        );
-        self.status_kind = kind;
-        self.status = text;
-    }
-
-    fn footer_status(&self) -> &str {
-        match self.status_kind {
-            StatusKind::ConfirmKill(_) | StatusKind::Warning => return &self.status,
-            _ => {}
-        }
-        if let Some(problem) = &self.link.problem {
-            return problem;
-        }
-        match self.status_kind {
-            StatusKind::Progress if self.action.is_none() && !self.mutation_pending => "",
-            StatusKind::Message if self.mutation_pending => ACTION_PENDING_STATUS,
-            StatusKind::Message if self.action.as_ref().is_some_and(|action| action.attach) => {
-                "Attach pending — ctrl+c interrupts the turn"
-            }
-            StatusKind::Message if self.action.is_some() => "External review pending…",
-            StatusKind::Message => "",
-            _ => &self.status,
-        }
-    }
-
-    pub(super) fn clear_action_pending_status(&mut self) {
-        if self.status == ACTION_PENDING_STATUS {
-            self.set_status(String::new());
-            self.dirty = true;
+        match self.clipboard.set_text(text) {
+            Ok(()) => self.notice(message::Severity::Info, COPIED_STATUS),
+            Err(error) => self.notice(message::Severity::Error, clipboard_unavailable(error)),
         }
     }
 
@@ -1052,7 +1041,7 @@ impl App {
             || self.leader_deadline.is_some()
             || self.popup.picker.is_some()
             || self.action.is_some()
-            || self.kill_armed()
+            || self.quit_confirmation.is_some()
         {
             return None;
         }
@@ -1061,10 +1050,7 @@ impl App {
 
     fn take_model_picker_load(&mut self) -> Option<ModelPickerLoad> {
         let load = self.popup.model_picker_load.take();
-        if self.status_kind == StatusKind::ModelScopeLoading {
-            self.set_status(String::new());
-            self.dirty = true;
-        }
+        self.dirty |= load.is_some();
         load
     }
 
@@ -1120,9 +1106,11 @@ impl App {
 
     fn send_presence_now(&mut self, worker: &Worker) {
         let presence = self.presence();
+        // Terminal handoff must not wait for telemetry behind an RPC. A
+        // later pump reconciles the desired state if this try did not fit.
         if worker
             .commands
-            .send(Work::Presence(presence.clone()))
+            .try_send(Work::Presence(presence.clone()))
             .is_ok()
         {
             self.link.reported_presence = Some(presence);
@@ -1168,7 +1156,15 @@ impl App {
                 // when the editor returns the same text.
                 *revision += 1;
             }
-            Err(error) => self.set_status(error),
+            Err(error) => {
+                if matches!(target, ExternalEditorTarget::Inbox)
+                    && let Some(id) = self.inbox.request.clone()
+                {
+                    self.inbox_issue(&id, error);
+                } else {
+                    self.notice(message::Severity::Error, error);
+                }
+            }
         }
     }
 
@@ -1313,10 +1309,6 @@ impl App {
                 let _ = foreground.done.send(result);
                 self.finish_terminal_handoff();
                 self.title_request_count = None;
-                self.set_status_kind(
-                    StatusKind::Progress,
-                    "Foreground command returned; checking status…".into(),
-                );
                 self.dirty = true;
                 repaint_all(terminal).map_err(|e| format!("redraw after host action: {e}"))?;
             }
@@ -1378,7 +1370,15 @@ impl App {
                                 .map_err(|e| format!("redraw after external command: {e}"))?;
                         }
                     }
-                    Event::Mouse(mouse) => self.mouse(mouse.kind, mouse.column, mouse.row),
+                    Event::Mouse(mouse) => {
+                        if let Some(confirm) = &mut self.quit_confirmation
+                            && !mouse.modifiers.is_empty()
+                        {
+                            confirm.pressed_accept = false;
+                        } else {
+                            self.mouse(mouse.kind, mouse.column, mouse.row);
+                        }
+                    }
                     Event::Paste(text) => self.paste(&text),
                     Event::Resize(_, _) => self.terminal_resized(),
                     Event::FocusGained => self.project_terminal_focus(true),
@@ -1403,21 +1403,15 @@ impl App {
         };
         if let Some(pending) = &self.action {
             let verb = if pending.attach { "attach" } else { "review" };
-            self.set_status(format!(
-                "{verb}: {} is already pending; not started again",
-                self.agent_name(&pending.agent)
-            ));
+            self.notice(
+                message::Severity::Warning,
+                format!(
+                    "{verb}: {} is already pending; not started again",
+                    self.agent_name(&pending.agent)
+                ),
+            );
             return;
         }
-        let name = self.agent_name(agent);
-        self.set_status_kind(
-            StatusKind::Progress,
-            if attach {
-                format!("attach: waiting for {name}'s turn to settle — ctrl+c interrupts it")
-            } else {
-                format!("Checking external review for {name}…")
-            },
-        );
         self.action = Some(PendingAction {
             agent: agent.clone(),
             attach,
@@ -1425,6 +1419,7 @@ impl App {
             events: None,
             ready: false,
         });
+        self.dirty = true;
     }
 
     fn agent_name(&self, id: &AgentId) -> String {
@@ -1436,16 +1431,18 @@ impl App {
 
     /// Printed after the terminal is restored when `q` left an attach behind.
     fn exit_notice(&self) -> Option<String> {
-        let pending = self.action.as_ref().filter(|pending| pending.attach)?;
+        let pending = self.action.as_ref()?;
         let name = self.agent_name(&pending.agent);
-        Some(if pending.ready {
-            format!(
-                "demi: quit before demid confirmed the attach to {name}; the lease stays with that session. Run `demi attach {name}` to reach it."
-            )
-        } else {
-            format!(
-                "demi: quit while the attach to {name} was waiting for its turn to settle. demid keeps the handoff (lease `releasing`) and, once the turn settles, starts {name}'s own TUI under zmx; `demi attach {name}` then reaches it with the same lease. Until then a new attach reports the handoff in progress. If demid restarts first, it keeps waiting for the turn to settle; `demi attach {name}` reaches the same lease once ready."
-            )
+        Some(match pending.attach_phase()? {
+            AttachPhase::Queued => format!(
+                "demi: quit before the attach to {name} was sent. Demi did not start this attach."
+            ),
+            AttachPhase::Waiting => format!(
+                "demi: quit while the attach request for {name} was waiting. The lease status is not confirmed; quitting did not cancel the request. Inspect {name} before trying another action. If the handoff became ready, `demi attach {name}` reaches the interactive session."
+            ),
+            AttachPhase::Ready => format!(
+                "demi: quit before demid confirmed handback from the attach to {name}. Inspect the agent before resuming. If its interactive session is still running, `demi attach {name}` reconnects."
+            ),
         })
     }
 }
@@ -1479,22 +1476,12 @@ fn prewarm_common_syntax() {
         });
 }
 
-fn mutation_error(error: &str) -> String {
-    format!("Error: {error}. Not retried; draft retained; verify before resending.")
-}
-
 impl App {
     fn report(&mut self, result: Result<String, String>) {
-        self.set_status(match result {
-            Ok(message) => message,
-            Err(error) => mutation_error(&error),
-        });
-        self.dirty = true;
-    }
-
-    fn report_uncertain(&mut self, error: String) {
-        self.set_status_kind(StatusKind::Warning, mutation_error(&error));
-        self.dirty = true;
+        match result {
+            Ok(message) => self.notice(message::Severity::Info, message),
+            Err(error) => self.notice(message::Severity::Error, error),
+        }
     }
 
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
@@ -1506,11 +1493,11 @@ impl App {
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
         self.chat_header.clear_buttons();
-        if self.focus == Focus::Board {
-            self.draw_board(frame, body);
+        let notice_area = if self.focus == Focus::Board {
+            self.draw_board(frame, body)
         } else {
-            self.draw_agent(frame, body);
-        }
+            self.draw_agent(frame, body)
+        };
         // The throbber and the inbox glyph lead the footer at every width.
         let (glyph, workers, style) = match self.footer_activity() {
             Some(workers) => (
@@ -1544,14 +1531,11 @@ impl App {
         }
         let inbox_badge = if padded { " ◆ " } else { "◆" };
         lead.push(Span::styled(inbox_badge, self.mail_style()));
-        let mut footer_line = self.footer_status().to_owned();
         let typing = match self.focus {
             Focus::Input => self.editor.is_inserting(),
             Focus::Inbox => self.inbox_editor_active() && self.inbox.editor.is_inserting(),
             _ => false,
         };
-        // Hints follow the status; with no status they lead, without a
-        // dangling separator.
         let mut hints = Vec::new();
         if !typing && !self.chat_header.is_open() && !self.project_reader_open() {
             hints.push("? help");
@@ -1579,15 +1563,11 @@ impl App {
             hints.push("q quit");
         }
         if !hints.is_empty() {
-            if !footer_line.trim().is_empty() {
-                footer_line += "  ·  ";
-            }
-            footer_line += &hints.join(" · ");
+            lead.push(Span::styled(
+                format!(" {}", hints.join(" · ")),
+                theme::MUTED,
+            ));
         }
-        if !footer_line.is_empty() {
-            footer_line.insert(0, ' ');
-        }
-        lead.push(Span::styled(footer_line, theme::MUTED));
         if let Some(raw) = self
             .selected
             .as_ref()
@@ -1603,7 +1583,14 @@ impl App {
             }
         }
         frame.render_widget(Paragraph::new(Line::from(lead)), footer);
-        self.draw_message(frame, body);
+        self.draw_notice(frame, notice_area);
+        if self.message.is_open() {
+            // A result can arrive while the reader owns input. Keep the
+            // queued form intact without painting it over the reader.
+            self.draw_message(frame, body);
+            self.draw_quit_confirmation(frame, body);
+            return;
+        }
         if self.help {
             (self.help_scroll, self.hit_rects.help) = draw_help(frame, area, self.help_scroll);
         }
@@ -1645,51 +1632,123 @@ impl App {
         self.draw_project_reader(frame, reply_area);
         self.draw_remove(frame, area);
         self.draw_director_create(frame, area);
-        self.draw_quit_confirmation(frame, area);
+        self.draw_quit_confirmation(frame, body);
         self.capture_project_frame(frame);
     }
 
     fn draw_quit_confirmation(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        self.refresh_confirmation();
         let Some(confirm) = &mut self.quit_confirmation else {
             return;
         };
-        let width = area.width.min(27);
-        let height = area.height.min(5);
+        let (button, text) = match &confirm.kind {
+            ConfirmationKind::Quit(attach) => {
+                let mut text = vec!["Quit Demi TUI?".to_owned()];
+                if let Some(attach) = attach {
+                    let name = board::safe_inline(&attach.name);
+                    let (phase, consequence) = match attach.phase {
+                        AttachPhase::Queued => ("queued locally", "Quit drops the unsent request."),
+                        AttachPhase::Waiting => (
+                            "handoff unconfirmed",
+                            "Quit doesn't cancel an accepted handoff.",
+                        ),
+                        AttachPhase::Ready => (
+                            "ready; handback unconfirmed",
+                            "Quit doesn't release the lease.",
+                        ),
+                    };
+                    text.push(format!("Attach to {name}: {phase}."));
+                    text.push(consequence.to_owned());
+                } else {
+                    text.push("Doesn't stop agents.".to_owned());
+                }
+                ("q quit", text)
+            }
+            ConfirmationKind::Kill { name, .. } => (
+                "y Kill",
+                vec![
+                    format!("Kill {} now?", board::safe_inline(name)),
+                    "Ends its process.".to_owned(),
+                ],
+            ),
+        };
+        const CANCEL: &str = "Esc Cancel";
+        let buttons_width = (button.len() + 2 + CANCEL.len()) as u16;
+        let width = area.width.min(56);
+        let wrap = |width: u16| {
+            text.iter()
+                .flat_map(|line| {
+                    demi_render::wrap::wrap_line(Line::raw(line.clone()), width.into())
+                })
+                .collect::<Vec<_>>()
+        };
+        // Try a bordered dialog first, then spend the border's cells on the
+        // actual action and target. A partial dialog never has an accept hit.
+        let mut bordered = width >= buttons_width + 2;
+        let mut lines = wrap(width.saturating_sub(2 * u16::from(bordered)));
+        if bordered && lines.len() + 3 > usize::from(area.height) {
+            bordered = false;
+            lines = wrap(width);
+        }
+        let fits = width >= buttons_width && lines.len() < usize::from(area.height);
+        if !fits {
+            bordered = false;
+            lines = vec![Line::raw(if width >= 23 {
+                "Resize or Esc to cancel"
+            } else if width >= 12 {
+                "Resize / Esc"
+            } else {
+                "Esc"
+            })];
+        }
+        let height = area
+            .height
+            .min((lines.len() + 1 + 2 * usize::from(bordered)) as u16);
         let modal = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
             width,
             height,
         );
-        let block = Block::bordered().border_style(theme::ACCENT);
-        let inner = block.inner(modal);
-        confirm.area = modal;
-        confirm.quit = Rect::default();
-        confirm.cancel = Rect::default();
         frame.render_widget(Clear, modal);
-        frame.render_widget(block, modal);
-        let mut lines = vec![Line::raw("Are you sure?")];
-        if inner.height >= 3 && inner.width >= 23 {
-            lines.push(Line::styled("Release q, then confirm", theme::MUTED));
-        }
+        let inner = if bordered {
+            let block = Block::bordered().border_style(theme::ACCENT);
+            let inner = block.inner(modal);
+            frame.render_widget(block, modal);
+            inner
+        } else {
+            modal
+        };
         frame.render_widget(Paragraph::new(lines).centered(), inner);
-        if inner.width >= 17 && inner.height >= 2 {
-            let x = inner.x + (inner.width - 17) / 2;
+        let (accept, cancel) = if fits {
+            let x = inner.x + (inner.width - buttons_width) / 2;
             let y = inner.bottom() - 1;
-            confirm.quit = Rect::new(x, y, 8, 1);
-            confirm.cancel = Rect::new(x + 9, y, 8, 1);
+            (
+                Rect::new(x, y, button.len() as u16, 1),
+                Rect::new(x + button.len() as u16 + 2, y, CANCEL.len() as u16, 1),
+            )
+        } else {
+            (Rect::default(), Rect::default())
+        };
+        if confirm.area != modal || confirm.accept != accept || confirm.cancel != cancel {
+            confirm.pressed_accept = false;
+        }
+        confirm.area = modal;
+        confirm.accept = accept;
+        confirm.cancel = cancel;
+        if fits {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    " q quit ",
+                    button,
                     theme::HIGHLIGHT_BOLD
                         .remove_modifier(Modifier::REVERSED)
                         .bg(Color::Blue),
                 )),
-                confirm.quit,
+                accept,
             );
             frame.render_widget(
-                Paragraph::new(Span::styled("  esc   ", theme::FOOTER_BADGE)),
-                confirm.cancel,
+                Paragraph::new(Span::styled(CANCEL, theme::FOOTER_BADGE)),
+                cancel,
             );
         }
     }
@@ -1698,260 +1757,387 @@ impl App {
         let Some(dialog) = &self.director_create else {
             return;
         };
-        let modal = centered_rect(92, if dialog.repo_focused { 85 } else { 45 }, area);
+        let original = centered_rect(92, if dialog.repo_focused { 85 } else { 45 }, area);
+        let height = original.height.max(6).min(area.height);
+        let modal = Rect::new(
+            original.x,
+            area.y + (area.height - height) / 2,
+            original.width,
+            height,
+        );
         let block = Block::bordered()
             .title(" Create peer director ")
             .border_style(theme::ACCENT);
+        let inner = block.inner(modal);
         let name = board::safe_inline(&dialog.name);
         let selected = dialog.checked.len();
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled("Name: ", theme::ACCENT),
-                Span::raw(format!(
-                    "{name}{}",
-                    if dialog.repo_focused { "" } else { "▏" }
-                )),
-            ]),
-            Line::from(if selected == 0 {
-                "Repository associations: none".into()
-            } else {
-                format!("Repository associations: {selected} selected")
-            }),
-        ];
-        if dialog.repo_focused {
-            lines.push(Line::from("↑/↓ move · Space toggles · Tab name"));
-        } else {
-            lines.push(Line::from("Tab chooses repositories (optional)"));
+        let mut lines = vec![Line::from(vec![
+            Span::styled("Name: ", theme::ACCENT),
+            Span::raw(format!(
+                "{name}{}",
+                if dialog.repo_focused { "" } else { "▏" }
+            )),
+        ])];
+        if let Some((severity, issue)) = &dialog.issue {
+            lines.push(form_issue(*severity, issue));
         }
-        lines.push(Line::from("Enter creates · Esc cancels"));
+        let progress = self.operation_progress().into_iter().find(|progress| {
+            matches!(
+                progress.owner,
+                sync::ProgressOwner::Dialog(sync::ProgressDialog::DirectorCreate)
+            )
+        });
+        if let Some(progress) = progress {
+            lines.push(Line::styled(
+                board::safe_inline(&progress.text),
+                theme::ACCENT,
+            ));
+        }
         if dialog.repo_focused {
             match dialog.repos.as_ref() {
                 None => lines.push(Line::from("Checking verified repositories…")),
-                Some(Err(error)) => {
-                    lines.push(Line::from(board::safe_inline(error)).style(theme::ERROR))
-                }
+                Some(Err(error)) => lines.push(form_issue(message::Severity::Error, error)),
                 Some(Ok(repos)) if repos.is_empty() => {
-                    lines.push(Line::from("No verified repositories available."))
+                    lines.push(Line::from("No verified repositories available."));
                 }
-                Some(Ok(repos)) => {
-                    let inner = block.inner(modal);
-                    let legend = lines.len() as u16;
-                    let room = usize::from(inner.height.saturating_sub(legend));
-                    let start = dialog.repo_cursor.saturating_add(1).saturating_sub(room);
-                    if room > 0 {
-                        self.hit_rects.director_repos = Rect::new(
-                            inner.x,
-                            inner.y + legend,
-                            inner.width,
-                            repos.len().saturating_sub(start).min(room) as u16,
-                        );
-                    }
-                    for (i, repo) in repos.iter().enumerate().skip(start).take(room) {
-                        let mark = if dialog.checked.contains(&repo.key) {
-                            "[x]"
-                        } else {
-                            "[ ]"
-                        };
-                        let label = match &repo.workspace_path {
-                            Some(path) => format!(
-                                "{mark} {} · {}",
-                                board::safe_inline(&repo.repo_root),
-                                board::safe_inline(path)
-                            ),
-                            None => format!("{mark} {}", board::safe_inline(&repo.repo_root)),
-                        };
-                        let line = Line::from(label);
-                        lines.push(if i == dialog.repo_cursor {
-                            line.style(theme::HIGHLIGHT)
-                        } else {
-                            line
-                        });
-                    }
-                }
+                Some(Ok(_)) => {}
+            }
+        }
+        let keys = if inner.width >= 27 {
+            "Enter creates · Esc cancels"
+        } else {
+            "Enter · Esc back"
+        };
+        if lines.len() < usize::from(inner.height) {
+            lines.push(Line::from(keys));
+        }
+        if lines.len() + 2 < usize::from(inner.height) {
+            lines.push(Line::from(if selected == 0 {
+                "Repository associations: none".into()
+            } else {
+                format!("Repository associations: {selected} selected")
+            }));
+            lines.push(Line::from(if dialog.repo_focused {
+                "↑/↓ move · Space toggles · Tab name"
+            } else {
+                "Tab chooses repositories (optional)"
+            }));
+        }
+        if dialog.repo_focused
+            && let Some(Ok(repos)) = &dialog.repos
+            && !repos.is_empty()
+        {
+            let legend = lines.len() as u16;
+            let room = usize::from(inner.height.saturating_sub(legend));
+            let start = dialog.repo_cursor.saturating_add(1).saturating_sub(room);
+            if room > 0 {
+                self.hit_rects.director_repos = Rect::new(
+                    inner.x,
+                    inner.y + legend,
+                    inner.width,
+                    repos.len().saturating_sub(start).min(room) as u16,
+                );
+            }
+            for (i, repo) in repos.iter().enumerate().skip(start).take(room) {
+                let mark = if dialog.checked.contains(&repo.key) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let label = match &repo.workspace_path {
+                    Some(path) => format!(
+                        "{mark} {} · {}",
+                        board::safe_inline(&repo.repo_root),
+                        board::safe_inline(path)
+                    ),
+                    None => format!("{mark} {}", board::safe_inline(&repo.repo_root)),
+                };
+                let line = Line::from(label);
+                lines.push(if i == dialog.repo_cursor {
+                    line.style(theme::HIGHLIGHT)
+                } else {
+                    line
+                });
             }
         }
         frame.render_widget(Clear, modal);
         frame.render_widget(Paragraph::new(lines).block(block), modal);
     }
 
-    fn draw_agent(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn draw_agent(&mut self, frame: &mut ratatui::Frame<'_>, mut area: Rect) -> Rect {
         let Some(agent) = self
             .selected
             .as_ref()
             .and_then(|id| self.agents.iter().find(|a| &a.id == id))
             .cloned()
         else {
-            self.hit_rects.input_rect = Rect::default();
-            self.hit_rects.slash_popup = None;
             if self.focus == Focus::Inbox {
-                self.hit_rects.transcript_hidden = true;
-                self.hit_rects.transcript_inner = Rect::default();
-                self.draw_inbox(frame, area);
-                return;
+                let feedback = PaneFeedback::collect(self, false, self.inbox.detail_open);
+                return self.draw_inbox_pane(frame, area, &feedback);
             }
+            let block = Block::bordered().title(" Demi ");
+            let mut inner = block.inner(area);
+            frame.render_widget(block, area);
+            let feedback = PaneFeedback::collect(self, false, false);
+            let notice = feedback.draw_strip(frame, &mut inner, 0);
             frame.render_widget(
-                Paragraph::new("No agents yet. Dispatch one with `demi dispatch`.")
-                    .block(Block::bordered().title(" Demi ")),
-                area,
+                Paragraph::new("No agents yet. Dispatch one with `demi dispatch`."),
+                inner,
             );
-            self.hit_rects.transcript_inner = Rect::default();
-            return;
+            return notice;
         };
         self.configure_general(&agent);
-        // Sizing and vertical navigation share the same width as drawing.
         self.editor
             .set_viewport_width(editor::content_width(area.width));
         let desired_editor_height =
             editor::desired_height(&self.editor, area.width, EDITOR_MAX_CONTENT_ROWS);
-        // The optional location must not consume the last interior row of a
-        // bordered panel or leave too little room for slash completion.
-        let location_min_viewport = 3;
-        let show_location = self.focus != Focus::Inbox
-            && has_header_location(&agent)
-            && area.height
-                >= AGENT_HEADER_HEIGHT + 1 + location_min_viewport + desired_editor_height;
-        let header_height = AGENT_HEADER_HEIGHT + u16::from(show_location);
-        let base_height = header_height
-            + if show_location {
-                location_min_viewport
+        let inbox = self.focus == Focus::Inbox;
+        let input_visible = area.width >= 3 && area.height >= if inbox { 6 } else { 3 };
+        let feedback = PaneFeedback::collect(self, input_visible, inbox && self.inbox.detail_open);
+        if inbox {
+            // Favor the active request over the separate chat draft when only
+            // a few rows fit. Neither control borrows the other's progress.
+            let pane_min =
+                (4 + feedback.pane.len().min(2) as u16).min(area.height.saturating_sub(2));
+            let editor_height = if input_visible {
+                desired_editor_height.min(area.height.saturating_sub(pane_min))
             } else {
-                2
+                0
             };
+            let pane_height = area.height - editor_height;
+            let pane = take_rows(&mut area, pane_height);
+            let notice = self.draw_inbox_pane(frame, pane, &feedback);
+            self.draw_composer(frame, area, &agent, &feedback);
+            return notice;
+        }
+
+        // On short screens drop metadata and the editor's bottom border
+        // before losing the recipient, operation, or editable line.
+        let feedback_min = feedback.pane.len().min(2) as u16;
+        let header_min = if area.height >= AGENT_HEADER_HEIGHT + EDITOR_MIN_HEIGHT + feedback_min {
+            AGENT_HEADER_HEIGHT
+        } else {
+            1
+        };
+        let editor_min = if area.height < header_min + 2 + feedback_min
+            && feedback.input.is_none()
+            && feedback.scoped_picker.is_none()
+        {
+            1
+        } else if area.height < header_min + EDITOR_MIN_HEIGHT + feedback_min {
+            2
+        } else {
+            EDITOR_MIN_HEIGHT
+        };
+        let viewport_min = if self.panels.active() { 3 } else { 2 };
+        let show_location = has_header_location(&agent)
+            && area.height
+                >= AGENT_HEADER_HEIGHT
+                    + 1
+                    + 3
+                    + desired_editor_height
+                    + feedback.pane.len().min(usize::from(area.height)) as u16
+                    + u16::from(feedback.show_notice);
+        let header = take_rows(&mut area, header_min + u16::from(show_location));
+        if !header.is_empty() {
+            self.draw_agent_header(frame, header, &agent);
+        }
+        let protected_transcript = if self.panels.active() || area.height >= 8 {
+            viewport_min
+        } else {
+            0
+        };
+        let notice = feedback.draw_strip(frame, &mut area, editor_min + protected_transcript);
+        let room_for_transcript = if show_location { 3 } else { viewport_min };
         let editor_height = desired_editor_height.min(
             area.height
-                .saturating_sub(base_height)
-                .max(EDITOR_MIN_HEIGHT),
+                .saturating_sub(room_for_transcript)
+                .max(editor_min)
+                .min(area.height),
         );
         let (above, below) = around_input(&agent);
-        // Header, a minimal transcript and the input come first; the extras
-        // share what is left, so a short pane never squeezes the input.
-        let budget = area.height.saturating_sub(base_height + editor_height);
+        let budget = area
+            .height
+            .saturating_sub(room_for_transcript + editor_height);
         let below_height = (below.len() as u16).min((budget / 3).max(budget.min(1)));
         let above_height = (above.len() as u16).min(budget - below_height);
-        let [
-            header_area,
-            transcript_area,
-            above_area,
-            input_area,
-            below_area,
-        ] = Layout::vertical([
-            Constraint::Length(header_height),
-            Constraint::Min(2),
-            Constraint::Length(above_height),
-            Constraint::Length(editor_height),
-            Constraint::Length(below_height),
-        ])
-        .areas(area);
+        let transcript_height = area.height - editor_height - above_height - below_height;
+        let transcript = take_rows(&mut area, transcript_height);
+        let above_area = take_rows(&mut area, above_height);
+        let input = take_rows(&mut area, editor_height);
+        self.draw_transcript(frame, transcript);
+        let skip = above.len().saturating_sub(usize::from(above_height));
+        frame.render_widget(Paragraph::new(above[skip..].to_vec()), above_area);
+        frame.render_widget(Paragraph::new(below), area);
+        self.draw_composer(frame, input, &agent, &feedback);
+        if self.panels.active() {
+            self.draw_panel(frame, input, transcript.y);
+        }
+        notice
+    }
 
-        // Draw the editor before mutably borrowing App for its other panes;
-        // the split areas do not overlap, and overlays are still drawn after it.
-        self.hit_rects.input_rect = input_area;
+    fn draw_composer(
+        &mut self,
+        frame: &mut ratatui::Frame<'_>,
+        area: Rect,
+        agent: &AgentRow,
+        feedback: &PaneFeedback,
+    ) {
+        if area.is_empty() {
+            return;
+        }
+        self.hit_rects.input_rect = area;
         let cursor = editor::draw(
             &self.editor,
-            input_area,
+            area,
             frame.buffer_mut(),
             input_border(self.focus, &self.editor),
         );
-        if self.prompt_stashes.contains_key(&agent.id) && input_area.width >= 13 {
-            frame.buffer_mut().set_string(
-                input_area.x + 1,
-                input_area.y,
-                " ● stashed ",
-                theme::ACCENT,
-            );
-        }
-        if self.focus == Focus::Inbox {
-            // The inbox takes the main panel; the agent input remains visible
-            // below it as another independently focusable pane.
-            self.hit_rects.transcript_hidden = true;
-            self.hit_rects.transcript_inner = Rect::default();
-            self.hit_rects.slash_popup = None;
-            self.draw_inbox(frame, header_area.union(transcript_area).union(above_area));
+        let active =
+            self.focus == Focus::Input && !self.panels.active() && !self.feedback_overlay_open();
+        let completion = if active {
+            if let Some(cursor) = cursor {
+                frame.set_cursor_position(cursor);
+            }
+            self.draw_slash_popup(frame, area, feedback.scoped_picker.as_ref())
         } else {
-            self.draw_agent_header(frame, header_area, &agent);
-            self.draw_transcript(frame, transcript_area);
-        }
-        if self.focus != Focus::Inbox {
-            // Like Pi: widgets and the queue sit above the input, the newest
-            // queued message nearest it; status entries and lower widgets below.
-            let skip = above.len().saturating_sub(above_height as usize);
-            frame.render_widget(Paragraph::new(above[skip..].to_vec()), above_area);
-            frame.render_widget(Paragraph::new(below), below_area);
-        }
-        let composer_active = self.focus == Focus::Input
-            && !self.panels.active()
-            && !self.chat_header.is_open()
-            && !self.message.is_open()
-            && self.quit_confirmation.is_none();
-        if let Some(cursor) = cursor
-            && composer_active
-        {
-            frame.set_cursor_position(cursor);
-        }
-        if self.panels.active() {
-            self.hit_rects.slash_popup = None;
-            self.draw_panel(frame, input_area, transcript_area.y);
-        } else if composer_active {
-            self.draw_slash_popup(frame, input_area);
-        } else {
-            self.hit_rects.slash_popup = None;
+            None
+        };
+        if area.height >= 2 {
+            if let Some(label) = feedback.input.clone().or(completion) {
+                let strip = Rect::new(
+                    area.x.saturating_add(1),
+                    area.y,
+                    area.width.saturating_sub(2),
+                    1,
+                );
+                draw_feedback_rows(frame, strip, &[label]);
+            } else if self.prompt_stashes.contains_key(&agent.id) && area.width >= 13 {
+                frame
+                    .buffer_mut()
+                    .set_string(area.x + 1, area.y, " ● stashed ", theme::ACCENT);
+            }
         }
     }
 
     /// Commands matching a `/prefix` draft, or paths matching an `@` query,
     /// just above the input.
-    fn draw_slash_popup(&mut self, frame: &mut ratatui::Frame<'_>, input: Rect) {
-        self.hit_rects.slash_popup = None;
+    fn draw_slash_popup(
+        &mut self,
+        frame: &mut ratatui::Frame<'_>,
+        input: Rect,
+        scoped_picker: Option<&Line<'static>>,
+    ) -> Option<Line<'static>> {
         let top = self.hit_rects.transcript_inner.y;
         let height = POPUP_ROWS.min(usize::from(input.y.saturating_sub(top).saturating_sub(2)));
-        if height == 0 {
-            return;
-        }
-        let mut title = " Commands · ↑/↓ choose · tab complete · enter run ";
-        let rows = if let Some((_, query, state)) = self.at_matches() {
-            title = " Files · ↑/↓ choose · tab/enter insert · esc close ";
-            match state {
-                AtState::Loading => (0, vec![Line::from("  Listing files…")]),
-                AtState::Failed(error) => (0, vec![Line::from(format!("  {error}"))]),
-                AtState::Ready(matches) if matches.is_empty() => {
-                    (0, vec![Line::from("  no matching path")])
+        let (title, rows, fallback) = if self.popup.deferred_slash.as_ref().is_some_and(|draft| {
+            self.selected.as_ref() == Some(&draft.id) && self.editor_revision == draft.revision
+        }) {
+            let line = Line::styled("Will run once loaded if unchanged", theme::ACCENT);
+            (
+                " Loading commands · Esc cancels ",
+                (0, vec![line.clone()]),
+                line,
+            )
+        } else if let Some(line) = scoped_picker {
+            let title = if self.popup.submit_after_picker.is_some() {
+                " Will run if unchanged · Esc cancels "
+            } else {
+                " Picker · Esc cancels "
+            };
+            (title, (0, vec![line.clone()]), line.clone())
+        } else if let Some((_, query, state)) = self.at_matches() {
+            let title = match &state {
+                AtState::Ready(matches) if !matches.is_empty() => {
+                    " Files · ↑/↓ choose · tab/enter insert · esc close "
                 }
-                AtState::Ready(matches) => {
+                _ => " Files · Enter as typed · esc close ",
+            };
+            let (rows, fallback) = match state {
+                AtState::Loading => {
+                    let text = if self.path_tab_waiting() {
+                        "No path yet · listing files…"
+                    } else {
+                        "Listing files… · Enter as typed"
+                    };
+                    let line = Line::styled(text, theme::ACCENT);
+                    ((0, vec![line.clone()]), line)
+                }
+                AtState::Failed(error) => {
+                    let line = form_issue(message::Severity::Error, &error);
+                    ((0, vec![line.clone()]), line)
+                }
+                AtState::Ready(matches) if matches.is_empty() => {
+                    let line = Line::raw("No matching path · Enter as typed");
+                    ((0, vec![line.clone()]), line)
+                }
+                AtState::Ready(matches) => (
                     popup_rows(&matches, self.popup.slash_index, height, |entry| {
                         let style = if entry.is_dir() {
                             theme::ACCENT
                         } else {
                             Style::default()
                         };
-                        Line::from(Span::styled(
-                            format!(" {}{} ", query.prefix, entry.path),
+                        Line::styled(
+                            format!(
+                                " {}{} ",
+                                board::safe_inline(&query.prefix),
+                                board::safe_inline(&entry.path)
+                            ),
                             style,
-                        ))
-                    })
-                }
-            }
+                        )
+                    }),
+                    Line::raw("Files · ↑/↓ choose"),
+                ),
+            };
+            (title, rows, fallback)
         } else {
-            match self.slash_matches() {
+            let mut title = " Commands · ↑/↓ choose · tab complete · enter run ";
+            let (rows, fallback) = match self.slash_matches() {
                 Some(matches) if matches.is_empty() => {
-                    (0, vec![Line::from("  no matching command")])
+                    let line = Line::raw("No matching command");
+                    ((0, vec![line.clone()]), line)
                 }
-                Some(matches) => popup_rows(&matches, self.popup.slash_index, height, |command| {
-                    let description = command.description.as_deref().unwrap_or("");
-                    Line::from(vec![
-                        Span::styled(format!(" /{} ", command.name), theme::ACCENT),
-                        Span::styled(format!(" {description}"), theme::MUTED),
-                    ])
-                }),
-                None if self.focus == Focus::Input
-                    && self.editor.is_inserting()
+                Some(matches) => (
+                    popup_rows(&matches, self.popup.slash_index, height, |command| {
+                        let description =
+                            board::safe_inline(command.description.as_deref().unwrap_or(""));
+                        let name = board::safe_inline(&command.name);
+                        Line::from(vec![
+                            Span::styled(format!(" /{name} "), theme::ACCENT),
+                            Span::styled(format!(" {description}"), theme::MUTED),
+                        ])
+                    }),
+                    Line::raw("Commands · ↑/↓ choose"),
+                ),
+                None if self.editor.is_inserting()
                     && is_slash_command_prefix(&self.editor.text()) =>
                 {
-                    (0, vec![Line::from(format!("  {SLASH_LOADING}"))])
+                    if let Some(error) = self
+                        .selected
+                        .as_ref()
+                        .and_then(|id| self.slash_catalog_error(id))
+                    {
+                        title = " Commands · Enter retries · Esc closes ";
+                        let line = form_issue(message::Severity::Error, error);
+                        let compact = Line::styled("Error: retry ↵", theme::ERROR);
+                        ((0, vec![line]), compact)
+                    } else if !self.link.connected {
+                        let line = Line::styled("Catalog needs connection", theme::MUTED);
+                        ((0, vec![line.clone()]), line)
+                    } else {
+                        let line = Line::styled("Loading slash commands…", theme::ACCENT);
+                        ((0, vec![line.clone()]), line)
+                    }
                 }
-                None => return,
-            }
+                None => return None,
+            };
+            (title, rows, fallback)
         };
-        self.hit_rects.slash_popup = draw_popup(frame, input, top, title, rows);
+        if height > 0 {
+            self.hit_rects.slash_popup = draw_popup(frame, input, top, title, rows);
+        }
+        self.hit_rects.slash_popup.is_none().then_some(fallback)
     }
 
     fn draw_agent_header(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, agent: &AgentRow) {
@@ -2014,17 +2200,33 @@ impl App {
 
     fn draw_transcript(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         // Keep a one-cell gutter on either side without spending rows on a frame.
-        let inner = Rect::new(
+        let mut inner = Rect::new(
             area.x.saturating_add(1),
             area.y,
             area.width.saturating_sub(2),
             area.height,
         );
-        let tail = self.project_tail_row(frame.area(), inner);
-        let inner = Rect {
-            height: inner.height - u16::from(tail.is_some()),
-            ..inner
+        let history = if self.older_history_pending() {
+            Some(Line::styled("Loading older history…", theme::ACCENT))
+        } else if self.transcript.agent.is_some()
+            && self.link.connected
+            && matches!(self.transcript.hydration, Hydration::Loading(_))
+        {
+            Some(Line::styled("Refreshing transcript…", theme::MUTED))
+        } else if self.transcript.history_gap {
+            Some(Line::styled(
+                "History gap · launch logs expired",
+                theme::ATTENTION,
+            ))
+        } else {
+            None
         };
+        if let Some(history) = history {
+            let strip = take_rows(&mut inner, 1);
+            draw_feedback_rows(frame, strip, &[history]);
+        }
+        let tail = self.project_tail_row(frame.area(), inner);
+        inner.height -= u16::from(tail.is_some());
         self.hit_rects.transcript_inner = inner;
         let height = inner.height as usize;
         self.transcript.view.graphics = self.transcript.kitty;
@@ -2042,11 +2244,7 @@ impl App {
             self.transcript.view.scroll = self.transcript.view.scroll.min(max_scroll);
         }
         self.transcript.previous_max = max_scroll;
-        if self.transcript.kitty.is_some()
-            && !self.chat_header.is_open()
-            && !self.project_reader_open()
-            && !self.message.is_open()
-            && self.quit_confirmation.is_none()
+        if self.transcript.kitty.is_some() && !self.feedback_overlay_open() && !self.panels.active()
         {
             self.transcript.frame_images = self.transcript.view.visible_images(height);
             self.transcript.frame_live = Some(self.transcript.view.image_ids());
@@ -2089,12 +2287,19 @@ impl App {
         let Some(picker) = &self.popup.picker else {
             return;
         };
-        let modal = centered_rect(PICKER_WIDTH_PERCENT, PICKER_HEIGHT_PERCENT, area);
+        let original = centered_rect(PICKER_WIDTH_PERCENT, PICKER_HEIGHT_PERCENT, area);
+        let height = original.height.max(4).min(area.height);
+        let modal = Rect::new(
+            original.x,
+            area.y + (area.height - height) / 2,
+            original.width,
+            height,
+        );
         frame.render_widget(Clear, modal);
         let title = match picker.kind {
             PickerKind::Model if !picker.query.is_empty() => format!(
                 " Choose model · search: {} · ↑/↓ move · enter select · esc cancel ",
-                picker.query
+                board::safe_inline(&picker.query)
             ),
             PickerKind::Model => " Choose model · ↑/↓ move · enter select · esc cancel ".into(),
             PickerKind::Thinking => {
@@ -2112,9 +2317,18 @@ impl App {
             return;
         }
         if count == 0 {
-            if picker.kind == PickerKind::Model && !picker.all_options.is_empty() {
-                frame.render_widget(Paragraph::new("No matching models"), inner);
-            }
+            let issue = match picker.kind {
+                PickerKind::Model if picker.all_options.is_empty() => "No Pi scoped models",
+                PickerKind::Model => "No matching models",
+                PickerKind::Thinking => NO_THINKING_LEVELS,
+            };
+            frame.render_widget(
+                Paragraph::new(vec![
+                    form_issue(message::Severity::Warning, issue),
+                    Line::raw("Esc cancels"),
+                ]),
+                inner,
+            );
             return;
         }
         self.hit_rects.picker = modal;
@@ -2126,8 +2340,8 @@ impl App {
         let lines = (start..count.min(start.saturating_add(visible)))
             .map(|index| {
                 let option = &picker.options[index];
-                let label = &option.value;
-                let detail = option.detail.as_deref().unwrap_or_default();
+                let label = board::safe_inline(&option.value);
+                let detail = board::safe_inline(option.detail.as_deref().unwrap_or_default());
                 let marker = if index == picker.index {
                     theme::SELECTED_GLYPH
                 } else {
@@ -2339,10 +2553,9 @@ mod tests {
         };
         app.complete(Completion::Snapshot(Err("snapshot unavailable".into())));
         assert_eq!(
-            app.status,
-            "Disconnected: snapshot unavailable; reconnecting…"
+            app.link.problem.as_deref(),
+            Some("Disconnected: snapshot unavailable; reconnecting…")
         );
-        assert_eq!(app.status_kind, StatusKind::Disconnected);
         assert!(!app.link.connected);
         assert!(matches!(app.link.state, Link::Down(_)));
     }
@@ -2361,8 +2574,10 @@ mod tests {
             ..App::default()
         };
         app.drain_feed();
-        assert_eq!(app.status, "Disconnected: stream closed; reconnecting…");
-        assert_eq!(app.status_kind, StatusKind::Disconnected);
+        assert_eq!(
+            app.link.problem.as_deref(),
+            Some("Disconnected: stream closed; reconnecting…")
+        );
         assert!(!app.link.connected);
         assert!(app.link.feed.is_none());
         assert!(matches!(app.link.state, Link::Down(_)));
@@ -2375,8 +2590,7 @@ mod tests {
             CrosstermKeyCode::Char('z'),
             KeyModifiers::CONTROL,
         ));
-        assert_eq!(app.status, "Unknown leader key");
-        assert_eq!(app.status_kind, StatusKind::Message);
+        assert_eq!(app.notice_text(), "Unknown leader key");
         assert!(app.pending.is_none());
 
         let models: ModelsResult = serde_json::from_value(json!({
@@ -2392,8 +2606,7 @@ mod tests {
             result: Ok(models),
         });
         assert!(!app.mutation_pending);
-        assert_eq!(app.status, "No thinking levels are available");
-        assert_eq!(app.status_kind, StatusKind::Message);
+        assert_eq!(app.notice_text(), "No thinking levels are available");
         assert!(app.pending.is_none());
         assert!(app.popup.picker.is_none());
     }
@@ -2412,14 +2625,12 @@ mod tests {
     }
 
     #[test]
-    fn delayed_slash_catalog_clears_loading_status_after_agent_switch() {
+    fn delayed_slash_catalog_does_not_run_after_agent_switch() {
         let mut app = App::default();
         let source = AgentId::from("source");
         let selected = AgentId::from("selected");
         defer_slash(&mut app, &source, "/custom", 1);
-        assert_eq!(app.status, SLASH_WAITING);
-        assert_eq!(app.status_kind, StatusKind::SlashWaiting);
-        app.status = "Reworded catalog wait".into();
+        assert!(app.popup.deferred_slash.is_some());
         app.selected = Some(selected.clone());
 
         app.complete(Completion::Commands {
@@ -2437,17 +2648,15 @@ mod tests {
                 .as_deref(),
             Some("/custom")
         );
-        assert!(app.popup.deferred_slash.is_none());
-        assert!(app.status.is_empty());
-        assert_eq!(app.status_kind, StatusKind::Message);
+        assert!(app.popup.deferred_slash.is_none() && app.pending.is_none());
+        assert!(app.notice_text().is_empty());
     }
 
     #[test]
-    fn delayed_slash_catalog_keeps_edited_draft_and_loaded_status() {
+    fn delayed_slash_catalog_keeps_edited_draft_without_submitting_it() {
         let mut app = App::default();
         let id = AgentId::from("agent");
         defer_slash(&mut app, &id, "/custom", 1);
-        app.status = "Reworded catalog wait".into();
         app.editor.set_text("/custom edited");
         app.editor_revision = 2;
 
@@ -2457,9 +2666,8 @@ mod tests {
         });
 
         assert_eq!(app.editor.text(), "/custom edited");
-        assert_eq!(app.status, "Slash commands loaded; press Enter to run");
-        assert_eq!(app.status_kind, StatusKind::Message);
-        assert!(app.popup.deferred_slash.is_none());
+        assert!(app.notice_text().is_empty());
+        assert!(app.popup.deferred_slash.is_none() && app.pending.is_none());
     }
 
     #[test]
@@ -2469,7 +2677,7 @@ mod tests {
         defer_slash(&mut app, &id, "/custom", 1);
         app.editor.set_text("edited");
         app.editor_revision = 2;
-        app.set_status("Parked worker".into());
+        app.notice(message::Severity::Info, "Parked worker");
 
         app.complete(Completion::Commands {
             id,
@@ -2477,7 +2685,7 @@ mod tests {
         });
 
         assert_eq!(app.editor.text(), "edited");
-        assert_eq!(app.status, "Parked worker");
+        assert_eq!(app.notice_text(), "Parked worker");
     }
 
     #[test]

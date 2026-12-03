@@ -1,8 +1,12 @@
+use super::board::safe_inline;
+use super::feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
+use super::message::Severity;
 use super::{App, ExternalEditorTarget, Focus, INBOX_PROMPT_HEIGHT_PERCENT, scroll_into_view};
 use crate::editor::{self, Editor, Outcome};
 use crate::worker::{Work, Worker};
 use crossterm::event::KeyCode as CrosstermKeyCode;
-use crossterm::event::{KeyEvent, KeyModifiers};
+use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
+use demi_protocol::ids::RequestId;
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
 use demi_protocol::meta::DemiMeta;
 use demi_render::theme;
@@ -38,6 +42,7 @@ impl App {
         self.hit_rects.transcript_inner = Rect::default();
         self.hit_rects.slash_popup = None;
         self.inbox.detail_open = false;
+        self.inbox.request_issue = None;
         self.inbox.browse_list = false;
         self.inbox.selection_hidden = false;
         self.inbox.awaiting_custom_step = None;
@@ -119,6 +124,7 @@ impl App {
             .map(|r| r.id.clone());
         self.inbox.revision += 1;
         self.inbox.choice_index = 0;
+        self.inbox.request_issue = None;
         self.inbox.choice_scroll = 0;
         self.inbox.browse_choices = false;
         self.inbox.prompt_scroll = 0;
@@ -190,6 +196,7 @@ impl App {
 
     /// Esc outside a custom input closes the request or leaves the inbox.
     fn inbox_escape(&mut self) {
+        self.inbox.request_issue = None;
         self.inbox.selection_hidden = false;
         self.inbox.browse_choices = false;
         self.inbox.awaiting_custom_step = None;
@@ -208,7 +215,9 @@ impl App {
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.change_request(-1),
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => self.change_request(1),
             CrosstermKeyCode::Enter
-                if !self.inbox.requests.is_empty() && !self.reveal_inbox_selection() =>
+                if key.kind != KeyEventKind::Repeat
+                    && !self.inbox.requests.is_empty()
+                    && !self.reveal_inbox_selection() =>
             {
                 self.inbox.detail_open = true;
             }
@@ -222,12 +231,17 @@ impl App {
             self.inbox_common_key(key);
             return;
         }
+        // An acknowledged answer may immediately expose a successor
+        // request. A held key may edit or browse, but cannot answer it.
+        let press = key.kind != KeyEventKind::Repeat;
         if key.code == CrosstermKeyCode::Esc
             && self
                 .selected_form()
                 .is_some_and(|form| form.is_custom_input)
         {
-            self.answer_inbox(true);
+            if press {
+                self.answer_inbox(true);
+            }
             return;
         }
         let text_form = self.inbox_editor_active();
@@ -237,7 +251,9 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == CrosstermKeyCode::Char('x')
         {
-            self.answer_inbox(true);
+            if press {
+                self.answer_inbox(true);
+            }
             return;
         }
         if key.code == CrosstermKeyCode::PageDown {
@@ -269,10 +285,12 @@ impl App {
             let before = self.inbox.editor.text();
             let outcome = self.inbox.editor.handle_key(key);
             if before != self.inbox.editor.text() {
+                self.inbox.request_issue = None;
                 self.inbox.revision += 1;
             }
             match outcome {
-                Outcome::Submit(_) => self.answer_inbox(false),
+                Outcome::Submit(_) if press => self.answer_inbox(false),
+                Outcome::Submit(_) => {}
                 Outcome::Escape => self.inbox_escape(),
                 Outcome::ExternalEditor => {
                     self.edit_externally(ExternalEditorTarget::Inbox, worker);
@@ -287,7 +305,7 @@ impl App {
         }
 
         match key.code {
-            CrosstermKeyCode::Char('x') => self.answer_inbox(true),
+            CrosstermKeyCode::Char('x') if press => self.answer_inbox(true),
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
                 self.inbox.browse_choices = false;
                 if !form.choices.is_empty() {
@@ -301,15 +319,15 @@ impl App {
                         (self.inbox.choice_index + form.choices.len() - 1) % form.choices.len();
                 }
             }
-            CrosstermKeyCode::Char('y') if form.boolean => {
+            CrosstermKeyCode::Char('y') if press && form.boolean => {
                 self.inbox.choice_index = 0;
                 self.answer_inbox(false);
             }
-            CrosstermKeyCode::Char('n') if form.boolean => {
+            CrosstermKeyCode::Char('n') if press && form.boolean => {
                 self.inbox.choice_index = 1;
                 self.answer_inbox(false);
             }
-            CrosstermKeyCode::Enter => {
+            CrosstermKeyCode::Enter if press => {
                 if !self.reveal_inbox_selection() {
                     self.answer_inbox(false);
                 }
@@ -327,11 +345,12 @@ impl App {
         let Some(request) = self.inbox.requests.get(self.inbox.index) else {
             return;
         };
+        let request_id = request.id.clone();
         let Some(form) = self
             .selected_form()
             .filter(|form| cancel || form.is_text || !form.choices.is_empty())
         else {
-            self.set_status("This request kind is not supported here".into());
+            self.inbox_issue(&request_id, "Unsupported request kind");
             return;
         };
         let answer = if form.is_text {
@@ -344,7 +363,6 @@ impl App {
         };
         match response_for(request, answer, cancel) {
             Ok(response) => {
-                let request_id = request.id.clone();
                 let agent_id = request.agent_id.clone();
                 let expects_successor = if form.is_custom_input {
                     cancel || self.inbox.editor.text().trim().is_empty()
@@ -355,12 +373,30 @@ impl App {
                     id: request_id.clone(),
                     response,
                     revision: self.inbox.revision,
-                }) && expects_successor
-                {
-                    self.inbox.awaiting_custom_step = Some((agent_id, request_id));
+                }) {
+                    self.inbox.request_issue = None;
+                    if expects_successor {
+                        self.inbox.awaiting_custom_step = Some((agent_id, request_id));
+                    }
                 }
             }
-            Err(error) => self.set_status(format!("Cannot encode inbox response: {error}")),
+            Err(_) => self.inbox_issue(&request_id, "Cannot encode this response"),
+        }
+    }
+
+    pub(super) fn inbox_issue(&mut self, id: &RequestId, text: impl Into<String>) {
+        if self.focus == Focus::Inbox
+            && self.inbox.detail_open
+            && self
+                .inbox
+                .requests
+                .get(self.inbox.index)
+                .is_some_and(|request| &request.id == id)
+        {
+            self.inbox.request_issue = Some((id.clone(), text.into()));
+            self.dirty = true;
+        } else {
+            self.notice(Severity::Error, text);
         }
     }
 
@@ -384,18 +420,37 @@ impl App {
             && self.selected_form().is_some_and(|form| form.is_text)
     }
 
+    #[cfg(test)]
     pub(super) fn draw_inbox(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        self.draw_inbox_pane(frame, area, &PaneFeedback::default());
+    }
+
+    pub(super) fn draw_inbox_pane(
+        &mut self,
+        frame: &mut ratatui::Frame<'_>,
+        area: Rect,
+        feedback: &PaneFeedback,
+    ) -> Rect {
+        self.hit_rects.transcript_hidden = true;
+        let borders = if area.height <= 4 {
+            Borders::TOP | Borders::LEFT | Borders::RIGHT
+        } else {
+            Borders::ALL
+        };
         let outer = Block::default()
             .title(" Inbox ")
-            .borders(Borders::ALL)
+            .borders(borders)
             .border_style(theme::ATTENTION);
-        let inner = outer.inner(area);
+        let mut inner = outer.inner(area);
         frame.render_widget(outer, area);
+        let required = if self.inbox.detail_open { 2 } else { 1 };
+        let notice = feedback.draw_strip(frame, &mut inner, required);
         if !self.inbox.detail_open {
             self.draw_inbox_list(frame, inner);
         } else {
-            self.draw_inbox_detail(frame, inner);
+            self.draw_inbox_detail(frame, inner, &feedback.request);
         }
+        notice
     }
 
     fn draw_inbox_list(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -444,35 +499,59 @@ impl App {
         frame.render_widget(List::new(list_items), area);
     }
 
-    fn draw_inbox_detail(&mut self, frame: &mut ratatui::Frame<'_>, detail: Rect) {
-        if self.inbox.awaiting_custom_step.is_some() {
-            frame.render_widget(
-                Paragraph::new("Waiting for the next question step…"),
-                detail,
-            );
+    fn draw_inbox_detail(
+        &mut self,
+        frame: &mut ratatui::Frame<'_>,
+        mut detail: Rect,
+        feedback: &[Line<'static>],
+    ) {
+        let request = self.inbox.requests.get(self.inbox.index);
+        let mut feedback = feedback.to_vec();
+        if let Some((id, issue)) = &self.inbox.request_issue
+            && request.is_some_and(|r| &r.id == id)
+        {
+            feedback.insert(0, form_issue(Severity::Error, issue));
+        }
+        let awaiting = self.inbox.awaiting_custom_step.is_some();
+        if awaiting {
+            feedback.push(Line::raw("Waiting for the next question step…"));
+        }
+        let reserve = u16::from(!awaiting);
+        let rows = feedback
+            .len()
+            .min(usize::from(detail.height.saturating_sub(reserve)));
+        let strip = take_rows(&mut detail, rows as u16);
+        draw_feedback_rows(frame, strip, &feedback);
+        if awaiting {
             return;
         }
         let Some(form) = self.selected_form() else {
             frame.render_widget(Paragraph::new("No open requests"), detail);
             return;
         };
-        let [prompt_area, answer_area] = Layout::vertical([
-            Constraint::Percentage(INBOX_PROMPT_HEIGHT_PERCENT),
-            Constraint::Min(3),
-        ])
-        .areas(detail);
+        let [prompt_area, answer_area] = if detail.height < 4 {
+            let prompt_height = u16::from(detail.height > 1);
+            let prompt = take_rows(&mut detail, prompt_height);
+            [prompt, detail]
+        } else {
+            Layout::vertical([
+                Constraint::Percentage(INBOX_PROMPT_HEIGHT_PERCENT),
+                Constraint::Min(3),
+            ])
+            .areas(detail)
+        };
         self.hit_rects.inbox_prompt = prompt_area;
-        let asker = self
-            .inbox
-            .requests
-            .get(self.inbox.index)
+        let asker = request
             .and_then(|request| {
                 self.agents
                     .iter()
                     .find(|agent| agent.id == request.agent_id)
             })
             .map_or("?", |agent| agent.name.as_str());
-        let mut detail_lines = vec![Line::styled(format!("From {asker}"), theme::MUTED)];
+        let mut detail_lines = vec![Line::styled(
+            format!("From {}", safe_inline(asker)),
+            theme::MUTED,
+        )];
         detail_lines.extend(
             form.message
                 .lines()
@@ -504,8 +583,10 @@ impl App {
             prompt_area,
         );
         if form.is_text {
+            let active = !self.feedback_overlay_open();
             if let Some(cursor) =
                 editor::draw_inline(&mut self.inbox.editor, answer_area, frame.buffer_mut())
+                && active
             {
                 frame.set_cursor_position(cursor);
             }

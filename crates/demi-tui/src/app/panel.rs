@@ -2,6 +2,7 @@
 //! filter and selection are entirely local. Only a typed decision crosses RPC.
 #[cfg(test)]
 mod tests;
+use super::message::{RecoveryOrigin, Severity};
 use super::{App, POPUP_ROWS, Work, draw_popup};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use demi_protocol::{ids::AgentId, panel::*};
@@ -21,11 +22,11 @@ pub(super) struct Panels {
     release: Option<PanelCall>,
 }
 impl Panels {
-    pub(super) fn possible(&self) -> bool {
-        self.sheet
-            .as_ref()
-            .is_some_and(|s| s.effect_possible || s.sent_apply && s.loading)
+    #[cfg(test)]
+    fn possible(&self) -> bool {
+        self.sheet.as_ref().is_some_and(Sheet::possible_effect)
     }
+
     pub(super) fn reset_review(&mut self) {
         if let Some(s) = &mut self.sheet {
             s.visible = None;
@@ -95,6 +96,10 @@ struct Sheet {
     blocked: bool,
 }
 impl Sheet {
+    fn possible_effect(&self) -> bool {
+        self.effect_possible || self.loading && self.sent_apply
+    }
+
     fn deciding(&self) -> bool {
         self.preparing.is_some()
             || matches!(self.next, Some(PanelOp::Apply { .. }))
@@ -302,11 +307,17 @@ fn add_caption(
 impl App {
     pub(super) fn begin_panel(&mut self, id: AgentId, invocation: &str, args: &str) {
         if !args.is_empty() {
-            self.set_status("Native panels take no slash arguments; nothing sent".into());
+            self.notice(
+                Severity::Error,
+                "Native panels take no slash arguments; nothing sent",
+            );
             return;
         }
         if self.mutation_pending {
-            self.set_status("Action pending; panel not opened".into());
+            self.notice(
+                Severity::Warning,
+                "Another action is in progress; panel not opened.",
+            );
             return;
         }
         self.clear_leader();
@@ -345,10 +356,19 @@ impl App {
             {
                 disconnect();
             }
-            if s.effect_possible || s.loading && s.sent_apply {
-                self.set_status_kind(
-                    super::StatusKind::Warning,
-                    "Panel closed; outcome unknown. Reopen to inspect; do not repeat.".into(),
+            if s.possible_effect() {
+                let name = self.agent_name(&s.id);
+                // This is the catalogued slash name, never its arguments.
+                let panel = if valid_id(&s.invocation) {
+                    format!("the /{} panel", s.invocation)
+                } else {
+                    "the panel".into()
+                };
+                self.recovery(
+                    RecoveryOrigin::Panel(s.id.clone()),
+                    Severity::Warning,
+                    format!("Panel on {name} closed; outcome unknown"),
+                    format!("A decision in {panel} on {name} may have taken effect. Reopen {panel} on {name} to inspect; do not repeat the decision. Demi did not retry."),
                 );
             }
             self.panels.generation = self.panels.generation.wrapping_add(1);
@@ -434,6 +454,20 @@ impl App {
         s.loading = true;
         Some(work)
     }
+    pub(super) fn panel_not_dispatched(&mut self, generation: u64) {
+        if generation == self.panels.generation
+            && let Some(s) = self.panels.sheet.as_mut()
+        {
+            // panel_work staged this dispatch, but it never reached the host.
+            // Don't invent a possible Apply effect from an unsent request.
+            s.loading = false;
+            s.sent_apply = false;
+            s.blocked = true;
+            s.notice = "Host worker unavailable; Esc to close".into();
+            self.dirty = true;
+        }
+    }
+
     pub(super) fn panel_reply(
         &mut self,
         generation: u64,
@@ -518,7 +552,7 @@ impl App {
                         _ if s.effect_possible => "Outcome unknown; do not repeat",
                         PanelRefusal::Stale => "Stale panel or plan",
                         PanelRefusal::Busy => "Writer or panel job busy",
-                        PanelRefusal::Unknown => "Outcome unknown; do not repeat",
+                        PanelRefusal::Unknown => "Panel result unavailable",
                         PanelRefusal::Unavailable => "Panel unavailable; attach with space a",
                         PanelRefusal::Invalid => "Invalid panel",
                         PanelRefusal::Unsupported => "Unsupported panel",

@@ -10,8 +10,8 @@ use demi_protocol::control::{
     ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    DirectorCreateParams, Notification, RequestsListParams, SendMode, SpawnResult, StopMode,
-    SubscribeParams, TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams,
+    DirectorCreateParams, Notification, RequestsListParams, RpcError, SendMode, SpawnResult,
+    StopMode, SubscribeParams, TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -20,6 +20,7 @@ use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
 use demi_protocol::project::{
     self, LeadRepliesParams, LeadReplyPage, NewLeadRepliesParams, SeeLeadRepliesParams,
 };
+use demi_tui::{OperationError, OperationResult};
 
 use crate::client::{CallError, CallResult};
 use crate::{Client, attach, review::ReviewSlot};
@@ -47,14 +48,26 @@ impl TuiHost {
     }
 
     fn rpc<T>(&mut self, call: impl FnOnce(&mut Client) -> CallResult<T>) -> Result<T> {
+        self.operation(call).map_err(|error| match error {
+            OperationError::Refused(error) | OperationError::Unconfirmed(error) => error,
+        })
+    }
+
+    fn operation<T>(
+        &mut self,
+        call: impl FnOnce(&mut Client) -> CallResult<T>,
+    ) -> OperationResult<T> {
         if self.client.is_none() {
-            let mut client = Client::connect_tui(&self.paths)?;
+            let mut client = Client::connect_tui(&self.paths).map_err(OperationError::Refused)?;
             if let Some(presence) = &self.presence {
-                client.presence(presence.clone())?;
+                // The operation hasn't been attempted until presence is set.
+                client
+                    .presence(presence.clone())
+                    .map_err(|error| OperationError::Refused(error.to_string()))?;
             }
             self.client = Some(client);
         }
-        let result = call(self.client.as_mut().expect("connected")).map_err(String::from);
+        let result = call(self.client.as_mut().expect("connected")).map_err(operation_error);
         if result.is_err() {
             // The next call reconnects and says hello again; never replay the
             // failed operation, even when it might already have taken effect.
@@ -73,6 +86,17 @@ fn require_lead_replies(client: &Client) -> CallResult<()> {
         ));
     }
     Ok(())
+}
+
+/// The daemon's generic REFUSED includes the actor reply channel closing
+/// after dispatch. Only a typed pre-dispatch rejection proves no effect.
+fn operation_error(error: CallError) -> OperationError {
+    match error.code() {
+        Some(RpcError::INVALID_PARAMS | RpcError::METHOD_NOT_FOUND | RpcError::VERSION) => {
+            OperationError::Refused(error.into())
+        }
+        _ => OperationError::Unconfirmed(error.into()),
+    }
 }
 
 /// The push stream has its own connection, read on the TUI's reader thread.
@@ -127,8 +151,12 @@ impl demi_tui::Host for TuiHost {
         })
     }
 
-    fn director_create(&mut self, name: String, repo_keys: Vec<String>) -> Result<SpawnResult> {
-        self.rpc(|c| {
+    fn director_create(
+        &mut self,
+        name: String,
+        repo_keys: Vec<String>,
+    ) -> OperationResult<SpawnResult> {
+        self.operation(|c| {
             c.director_create(DirectorCreateParams {
                 name,
                 task: None,
@@ -241,33 +269,44 @@ impl demi_tui::Host for TuiHost {
         self.rpc(|c| c.transcript(id.clone(), before, None))
     }
 
-    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> Result<()> {
-        self.rpc(|c| c.send(id.clone(), text, mode)).map(drop)
+    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> OperationResult<()> {
+        self.operation(|c| c.send(id.clone(), text, mode)).map(drop)
     }
 
-    fn interrupt(&mut self, id: &AgentId) -> Result<Vec<String>> {
-        self.rpc(|c| c.interrupt(id)).map(|r| r.cleared)
+    fn interrupt(&mut self, id: &AgentId) -> OperationResult<Vec<String>> {
+        self.operation(|c| c.interrupt(id)).map(|r| r.cleared)
     }
 
-    fn dequeue(&mut self, id: &AgentId) -> Result<Vec<String>> {
-        self.rpc(|c| c.dequeue(id)).map(|r| r.cleared)
+    fn dequeue(&mut self, id: &AgentId) -> OperationResult<Vec<String>> {
+        self.operation(|c| c.dequeue(id)).map(|r| r.cleared)
     }
 
-    fn stop(&mut self, id: &AgentId, mode: StopMode) -> Result<Lifecycle> {
-        self.rpc(|c| c.stop(id.clone(), mode))?;
-        self.rpc(|c| c.agent(id)).map(|r| r.row.lifecycle)
+    fn stop(&mut self, id: &AgentId, mode: StopMode) -> OperationResult<Lifecycle> {
+        self.operation(|c| c.stop(id.clone(), mode))?;
+        self.rpc(|c| c.agent(id))
+            .map(|r| r.row.lifecycle)
+            .map_err(|error| {
+                OperationError::Unconfirmed(format!(
+                    "Stop acknowledged; lifecycle check failed: {error}"
+                ))
+            })
     }
 
-    fn resume(&mut self, id: &AgentId, repair: bool) -> Result<()> {
-        self.rpc(|c| c.resume(id, repair)).map(drop)
+    fn resume(&mut self, id: &AgentId, repair: bool) -> OperationResult<()> {
+        self.operation(|c| c.resume(id, repair)).map(drop)
     }
 
-    fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace) -> Result<RemoveResult> {
-        self.rpc(|c| c.remove(id.clone(), workspace))
+    fn remove(
+        &mut self,
+        id: &AgentId,
+        workspace: RemoveWorkspace,
+    ) -> OperationResult<RemoveResult> {
+        self.operation(|c| c.remove(id.clone(), workspace))
     }
 
-    fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> Result<()> {
-        self.rpc(|c| c.respond(id.clone(), response)).map(drop)
+    fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> OperationResult<()> {
+        self.operation(|c| c.respond(id.clone(), response))
+            .map(drop)
     }
 
     fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>> {
@@ -351,8 +390,12 @@ impl demi_tui::Host for TuiHost {
         self.rpc(|c| c.panel(&call))
     }
 
-    fn compact(&mut self, id: &AgentId, instructions: Option<String>) -> Result<CompactResult> {
-        self.rpc(|c| c.compact(id.clone(), instructions))
+    fn compact(
+        &mut self,
+        id: &AgentId,
+        instructions: Option<String>,
+    ) -> OperationResult<CompactResult> {
+        self.operation(|c| c.compact(id.clone(), instructions))
     }
 
     fn configure(
@@ -360,8 +403,8 @@ impl demi_tui::Host for TuiHost {
         id: &AgentId,
         model: Option<String>,
         thinking: Option<String>,
-    ) -> Result<ConfigureResult> {
-        self.rpc(|c| c.configure(id.clone(), model, thinking))
+    ) -> OperationResult<ConfigureResult> {
+        self.operation(|c| c.configure(id.clone(), model, thinking))
     }
 
     fn models(&mut self, id: &AgentId) -> Result<ModelsResult> {
@@ -377,8 +420,12 @@ impl demi_tui::Host for TuiHost {
         })
     }
 
-    fn control(&mut self, id: &AgentId, action: AgentControl) -> Result<AgentControlResult> {
-        self.rpc(|c| {
+    fn control(
+        &mut self,
+        id: &AgentId,
+        action: AgentControl,
+    ) -> OperationResult<AgentControlResult> {
+        self.operation(|c| {
             c.control(AgentControlParams {
                 id: id.clone(),
                 action,

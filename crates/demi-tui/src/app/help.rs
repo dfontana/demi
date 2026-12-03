@@ -20,6 +20,7 @@ pub(super) enum LeaderAction {
     ResumeAll,
     Board,
     RepoBoards,
+    Issues,
 }
 
 pub(super) struct LeaderBinding {
@@ -52,6 +53,7 @@ pub(super) const LEADER: &[LeaderBinding] = &[
     LeaderBinding::new('k', LeaderAction::Kill, "kill"),
     LeaderBinding::new('b', LeaderAction::Board, "Agent board"),
     LeaderBinding::new('B', LeaderAction::RepoBoards, "Repo boards"),
+    LeaderBinding::new('l', LeaderAction::Issues, "Issue details"),
     LeaderBinding::new('d', LeaderAction::Remove, "remove"),
 ];
 
@@ -73,7 +75,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("d / p", "open Directors / Projects"),
             ("q", "confirm quit"),
-            ("m", "read the current message"),
+            ("m", "read the current notice"),
         ],
     ),
     (

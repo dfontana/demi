@@ -1,13 +1,13 @@
 use super::help::{LEADER, LeaderAction};
 use super::host::HostAction;
+use super::message::Severity;
 use super::text::{slash_parts, unquote_path};
 use super::tree::resume_all_order;
 use super::{
-    App, AtState, DirectorCreateDialog, ExternalEditorTarget, Focus, HISTORY, LEADER_TIMEOUT,
-    Listing, NO_AGENT_SELECTED, NO_THINKING_LEVELS, PAGE_ROWS, PATH_CHOICE, PATH_WAITING,
-    PickerKind, SLASH_LOADING, SLASH_WAITING, StatusKind, Submission,
-    TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS, UNKNOWN_LEADER_KEY, is_slash_command_prefix,
-    model_query_from_draft, owner_queued,
+    App, AtState, AttachAtQuit, Confirmation, ConfirmationKind, DirectorCreateDialog,
+    ExternalEditorTarget, Focus, HISTORY, LEADER_TIMEOUT, Listing, NO_AGENT_SELECTED,
+    NO_THINKING_LEVELS, PAGE_ROWS, PickerKind, Submission, TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS,
+    UNKNOWN_LEADER_KEY, is_slash_command_prefix, model_query_from_draft, owner_queued,
 };
 use crate::editor::{Outcome, SubmitKind};
 use crate::files;
@@ -39,11 +39,8 @@ impl App {
         key: KeyEvent,
         worker: Option<&Worker>,
     ) -> Option<HostAction> {
-        if key.kind == KeyEventKind::Release
-            && key.code == CrosstermKeyCode::Char('q')
-            && let Some(confirm) = &mut self.quit_confirmation
-        {
-            confirm.last_q = None;
+        if self.quit_confirmation.is_some() {
+            self.confirmation_key(key);
             return None;
         }
         let key = input_key(key)?;
@@ -51,15 +48,7 @@ impl App {
             return None;
         }
         self.transcript_drag = None;
-        if let Some(confirm) = &mut self.quit_confirmation {
-            match key.code {
-                CrosstermKeyCode::Char('q') if key.modifiers.is_empty() => {
-                    self.quit = confirm.press_q(Instant::now(), key.kind == KeyEventKind::Repeat);
-                }
-                CrosstermKeyCode::Esc => self.quit_confirmation = None,
-                _ => {}
-            }
-            self.dirty = true;
+        if self.message.is_open() && self.message_key(key, worker) {
             return None;
         }
         self.sync_editor_agent();
@@ -67,41 +56,30 @@ impl App {
             self.director_create_key(key);
             return None;
         }
-        if self.route_chat_picker_key(key) || self.project_reader_key(key) {
+        if self.route_remove_dialog(key)
+            || self.route_chat_picker_key(key)
+            || self.project_reader_key(key)
+        {
             return None;
         }
         if self.focus == Focus::Board {
             if self.help {
                 self.route_help_key(key);
-            } else if !self.message_key(key) && !self.route_global_shortcut(key) {
+            } else if !self.route_global_shortcut(key) {
                 self.board_key(key);
             }
             return None;
         }
-        if key.code == CrosstermKeyCode::Esc
-            && self
-                .popup
-                .model_picker_load
-                .as_ref()
-                .is_some_and(|load| self.model_query_for(&load.agent).is_some())
-        {
-            self.take_model_picker_load();
-            self.set_status("Picker closed; draft retained".into());
-            self.dirty = true;
-            return None;
-        }
-        // Cancel the prefix before modal/focus routing, but let Esc continue to
-        // the same handler it would have reached without a pending leader.
-        if key.code == CrosstermKeyCode::Esc && self.leader_deadline.is_some() {
+        // Esc closes the visible overlay before it cancels any composer wait.
+        let closing_leader = key.code == CrosstermKeyCode::Esc && self.leader_deadline.is_some();
+        if closing_leader {
             self.clear_leader();
         }
-        if self.route_remove_dialog(key)
-            || self.route_kill_confirmation(key)
-            || self.picker_key(key)
-            || self.message_key(key)
+        if self.picker_key(key)
+            || self.route_help_key(key)
+            || (!closing_leader && self.route_cancel_input_wait(key))
             || self.route_alt_up(key)
             || self.route_interrupt_key(key)
-            || self.route_help_key(key)
             || self.route_prompt_stash(key)
         {
             return None;
@@ -131,15 +109,15 @@ impl App {
             return None;
         }
 
-        // The message editor reserves Space in Normal mode for the leader.
-        // The inbox list has no answer editor; in detail the editor keeps its
-        // usual first refusal, e.g. when replacing a character with a space.
+        // Space starts a leader at a fresh Normal-mode boundary, not while
+        // replacing a character or entering another editor command argument.
+        // The Inbox list has no answer editor; its detail retains first refusal.
         let start_leader = match self.focus {
-            Focus::Input => !self.editor.is_inserting(),
+            Focus::Input => self.editor.accepts_global_shortcuts(),
             Focus::Inbox => !self.inbox.detail_open,
             _ => false,
         };
-        if start_leader && key.code == CrosstermKeyCode::Char(' ') {
+        if start_leader && key.code == CrosstermKeyCode::Char(' ') && key.modifiers.is_empty() {
             self.leader_deadline = Some(Instant::now() + LEADER_TIMEOUT);
             self.dirty = true;
             return None;
@@ -181,10 +159,10 @@ impl App {
             }
             CrosstermKeyCode::Char('q') => {
                 if is_shortcut_press(key) {
-                    self.quit_confirmation = Some(super::QuitConfirmation {
-                        last_q: Some(Instant::now()),
-                        ..Default::default()
-                    });
+                    self.quit_confirmation = Some(Confirmation::new(
+                        ConfirmationKind::Quit(self.attach_at_quit()),
+                        Some(Instant::now()),
+                    ));
                     self.dirty = true;
                 }
             }
@@ -202,19 +180,152 @@ impl App {
         true
     }
 
-    fn route_kill_confirmation(&mut self, key: KeyEvent) -> bool {
-        if let StatusKind::ConfirmKill(id) = &self.status_kind {
-            if key.code == CrosstermKeyCode::Char('y') && key.modifiers.is_empty() {
-                let id = id.clone();
-                let name = self.agent_name(&id);
-                let work = self.stop_work(id, StopMode::Kill);
-                self.queue_lifecycle(work, format!("Killing {name}…"));
-            } else {
-                self.cancel_kill();
+    fn attach_at_quit(&self) -> Option<AttachAtQuit> {
+        let action = self.action.as_ref()?;
+        Some(AttachAtQuit {
+            id: action.agent.clone(),
+            name: self.agent_name(&action.agent),
+            phase: action.attach_phase()?,
+        })
+    }
+
+    pub(super) fn refresh_confirmation(&mut self) {
+        let Some(confirm) = &self.quit_confirmation else {
+            return;
+        };
+        match &confirm.kind {
+            ConfirmationKind::Quit(previous) => {
+                let current = self.attach_at_quit();
+                if *previous != current {
+                    let last_q = confirm.last_q;
+                    self.quit_confirmation =
+                        Some(Confirmation::new(ConfirmationKind::Quit(current), last_q));
+                    self.dirty = true;
+                }
             }
-            return true;
+            ConfirmationKind::Kill {
+                id,
+                name,
+                lifecycle,
+            } => {
+                if !self.link.connected
+                    || self.selected.as_ref() != Some(id)
+                    || !self.agents.iter().any(|row| {
+                        &row.id == id && &row.name == name && &row.lifecycle == lifecycle
+                    })
+                {
+                    self.quit_confirmation = None;
+                    self.dirty = true;
+                }
+            }
         }
-        false
+    }
+
+    fn confirmation_key(&mut self, key: KeyEvent) {
+        self.refresh_confirmation();
+        let Some(confirm) = &mut self.quit_confirmation else {
+            return;
+        };
+        if !key.modifiers.is_empty() {
+            return;
+        }
+        if key.kind == KeyEventKind::Press {
+            confirm.pressed_accept = false;
+            if matches!(
+                key.code,
+                CrosstermKeyCode::Esc | CrosstermKeyCode::Char('n')
+            ) {
+                self.cancel_confirmation();
+                return;
+            }
+        }
+        let visible = !confirm.accept.is_empty();
+        let accept = match (&confirm.kind, key.code, key.kind) {
+            (ConfirmationKind::Quit(_), CrosstermKeyCode::Char('q'), KeyEventKind::Release) => {
+                confirm.last_q = None;
+                false
+            }
+            (ConfirmationKind::Quit(_), CrosstermKeyCode::Char('q'), kind) => {
+                confirm.press_q(Instant::now(), kind == KeyEventKind::Repeat) && visible
+            }
+            (ConfirmationKind::Kill { .. }, CrosstermKeyCode::Char('y'), KeyEventKind::Press) => {
+                visible
+            }
+            _ => false,
+        };
+        if accept {
+            self.accept_confirmation();
+        }
+    }
+
+    pub(super) fn accept_confirmation(&mut self) {
+        self.refresh_confirmation();
+        if let Some(confirm) = self
+            .quit_confirmation
+            .take_if(|confirm| !confirm.accept.is_empty())
+        {
+            match confirm.kind {
+                ConfirmationKind::Quit(_) => self.quit = true,
+                ConfirmationKind::Kill { id, name, .. } => {
+                    let work = self.stop_work(id, StopMode::Kill);
+                    self.queue_lifecycle(work, format!("Killing {name}…"));
+                }
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn cancel_confirmation(&mut self) {
+        if let Some(Confirmation {
+            kind: ConfirmationKind::Kill { name, .. },
+            ..
+        }) = self.quit_confirmation.take()
+        {
+            self.notice(Severity::Info, format!("Kill {name} cancelled"));
+        }
+        self.dirty = true;
+    }
+
+    fn route_cancel_input_wait(&mut self, key: KeyEvent) -> bool {
+        if self.focus != Focus::Input
+            || key.code != CrosstermKeyCode::Esc
+            || !key.modifiers.is_empty()
+        {
+            return false;
+        }
+        let Some(agent) = self
+            .editor_agent
+            .as_ref()
+            .filter(|id| Some(*id) == self.selected.as_ref())
+        else {
+            return false;
+        };
+        let revision = self.editor_revision;
+        let model_picker = self
+            .popup
+            .model_picker_load
+            .as_ref()
+            .is_some_and(|load| &load.agent == agent && self.model_query_for(agent).is_some());
+        let matches = |submission: &mut Submission| {
+            &submission.id == agent && submission.revision == revision
+        };
+        let deferred_slash = self.popup.deferred_slash.take_if(matches).is_some();
+        let deferred_submit = self.popup.submit_after_picker.take_if(matches).is_some();
+        let thinking_picker = self.popup.picker_load == Some(revision) || deferred_submit;
+        if thinking_picker {
+            self.popup.picker_load = None;
+        }
+        if model_picker {
+            self.take_model_picker_load();
+        }
+        if deferred_slash || deferred_submit {
+            self.notice(Severity::Info, "Submission cancelled; draft retained");
+        } else if model_picker || thinking_picker {
+            self.notice(Severity::Info, "Picker closed; draft retained");
+        } else {
+            return false;
+        }
+        true
     }
 
     fn route_alt_up(&mut self, key: KeyEvent) -> bool {
@@ -233,20 +344,32 @@ impl App {
                         .find(|a| a.id == id)
                         .is_some_and(|a| a.queued.iter().any(owner_queued)) =>
                 {
-                    self.set_status(format!(
-                        "Nothing of yours is queued for {}",
-                        self.agent_name(&id)
-                    ));
+                    self.notice(
+                        Severity::Info,
+                        format!("Nothing of yours is queued for {}", self.agent_name(&id)),
+                    );
                 }
                 Some(id) => {
                     let status = format!("Taking back {}'s queued messages…", self.agent_name(&id));
                     self.queue_lifecycle(Work::Dequeue(id), status);
                 }
-                None => self.set_status(NO_AGENT_SELECTED.into()),
+                None => self.notice(Severity::Warning, NO_AGENT_SELECTED),
             }
             return true;
         }
         false
+    }
+
+    pub(super) fn interrupt_target(&self) -> Option<&AgentId> {
+        match self.focus {
+            Focus::Board => None,
+            Focus::Inbox => self
+                .inbox
+                .requests
+                .get(self.inbox.index)
+                .map(|r| &r.agent_id),
+            _ => self.selected.as_ref(),
+        }
     }
 
     fn route_interrupt_key(&mut self, key: KeyEvent) -> bool {
@@ -254,21 +377,13 @@ impl App {
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && key.code == CrosstermKeyCode::Char('c')
         {
-            let target = if self.focus == Focus::Inbox {
-                self.inbox
-                    .requests
-                    .get(self.inbox.index)
-                    .map(|r| r.agent_id.clone())
-            } else {
-                self.selected.clone()
-            };
-            if let Some(id) = target {
+            if let Some(id) = self.interrupt_target().cloned() {
                 if !self.mutation_pending {
                     self.interrupt_during_attach = self.action.as_ref().is_some_and(|a| a.attach);
                 }
                 self.queue(Work::Interrupt(id));
             } else {
-                self.set_status(NO_AGENT_SELECTED.into());
+                self.notice(Severity::Warning, NO_AGENT_SELECTED);
             }
             return true;
         }
@@ -314,13 +429,13 @@ impl App {
         match code {
             CrosstermKeyCode::Esc => {
                 self.popup.picker = None;
-                self.set_status("Picker closed; draft retained".into());
+                self.notice(Severity::Info, "Picker closed; draft retained");
             }
             CrosstermKeyCode::Up => picker.index = picker.index.saturating_sub(1),
             CrosstermKeyCode::Down => {
                 picker.index = picker.index.saturating_add(1).min(count.saturating_sub(1));
             }
-            CrosstermKeyCode::Enter if count != 0 => {
+            CrosstermKeyCode::Enter if count != 0 && key.kind == KeyEventKind::Press => {
                 let picker = self.popup.picker.take().expect("picker open");
                 let selected = &picker.options[picker.index];
                 let agent = self.agent_name(&picker.agent);
@@ -404,7 +519,7 @@ impl App {
         match key.code {
             CrosstermKeyCode::Tab => self.cycle_focus(),
             CrosstermKeyCode::BackTab => self.cycle_thinking(),
-            CrosstermKeyCode::Char(' ') => {
+            CrosstermKeyCode::Char(' ') if key.modifiers.is_empty() => {
                 self.leader_deadline = Some(Instant::now() + LEADER_TIMEOUT);
             }
             CrosstermKeyCode::Char('?') => self.help = true,
@@ -433,7 +548,10 @@ impl App {
 
     pub(super) fn open_director_create(&mut self) {
         if self.mutation_pending {
-            self.set_status("Another action is in progress; try again".into());
+            self.notice(
+                Severity::Warning,
+                "Another action is in progress; try again",
+            );
             return;
         }
         self.director_create = Some(DirectorCreateDialog::default());
@@ -449,26 +567,24 @@ impl App {
         };
         match key.code {
             CrosstermKeyCode::Esc => {
-                self.set_status("Director creation cancelled".into());
+                self.notice(Severity::Info, "Director creation cancelled");
             }
-            CrosstermKeyCode::Enter => {
+            CrosstermKeyCode::Enter if key.kind == KeyEventKind::Press => {
                 let name = dialog.name.trim().to_owned();
                 if name.is_empty() {
-                    self.set_status("A director name is required".into());
+                    dialog.issue = Some((Severity::Error, "A director name is required".into()));
                     self.director_create = Some(dialog);
                 } else if self.mutation_pending {
-                    self.set_status("Another action is in progress; try again".into());
+                    dialog.issue = Some((
+                        Severity::Warning,
+                        "Another action is in progress; try again".into(),
+                    ));
                     self.director_create = Some(dialog);
-                } else if self.queue(Work::DirectorCreate {
-                    name: name.clone(),
-                    repo_keys: dialog.checked.iter().cloned().collect(),
-                }) {
-                    self.set_status_kind(
-                        StatusKind::Progress,
-                        format!("Creating director {name}…"),
-                    );
                 } else {
-                    self.director_create = Some(dialog);
+                    self.queue(Work::DirectorCreate {
+                        name,
+                        repo_keys: dialog.checked.into_iter().collect(),
+                    });
                 }
             }
             CrosstermKeyCode::Tab | CrosstermKeyCode::BackTab => {
@@ -508,7 +624,9 @@ impl App {
                 self.director_create = Some(dialog);
             }
             CrosstermKeyCode::Backspace => {
-                dialog.name.pop();
+                if dialog.name.pop().is_some() {
+                    dialog.issue = None;
+                }
                 self.director_create = Some(dialog);
             }
             CrosstermKeyCode::Char(ch)
@@ -518,6 +636,7 @@ impl App {
                     && !ch.is_control() =>
             {
                 dialog.name.push(ch);
+                dialog.issue = None;
                 self.director_create = Some(dialog);
             }
             _ => self.director_create = Some(dialog),
@@ -527,7 +646,7 @@ impl App {
 
     pub(super) fn leader_key(&mut self, key: KeyEvent) -> Option<HostAction> {
         let Some(binding) = LEADER.iter().find(|binding| binding.matches(key)) else {
-            self.set_status(UNKNOWN_LEADER_KEY.into());
+            self.notice(Severity::Warning, UNKNOWN_LEADER_KEY);
             return None;
         };
         match (binding.action, self.selected.clone()) {
@@ -539,7 +658,7 @@ impl App {
                 | LeaderAction::Resume,
                 None,
             ) => {
-                self.set_status(NO_AGENT_SELECTED.into());
+                self.notice(Severity::Warning, NO_AGENT_SELECTED);
                 None
             }
             (LeaderAction::Attach, Some(id)) => Some(HostAction::Attach(id)),
@@ -556,7 +675,10 @@ impl App {
                 if let Some(workspace) = workspace {
                     Some(HostAction::Review(id, workspace))
                 } else {
-                    self.set_status("Select the original managed project lead".into());
+                    self.notice(
+                        Severity::Warning,
+                        "Select the original managed project lead",
+                    );
                     None
                 }
             }
@@ -571,11 +693,27 @@ impl App {
                 None
             }
             (LeaderAction::Kill, Some(id)) => {
-                let prompt = format!(
-                    "Kill {}? It ends the process now. y confirms; any other key cancels",
-                    self.agent_name(&id)
-                );
-                self.set_status_kind(StatusKind::ConfirmKill(id), prompt);
+                if !is_shortcut_press(key) {
+                    return None;
+                }
+                if !self.link.connected {
+                    self.notice(Severity::Warning, "Cannot kill while offline");
+                } else if let Some(row) = self.agents.iter().find(|row| row.id == id) {
+                    self.quit_confirmation = Some(Confirmation::new(
+                        ConfirmationKind::Kill {
+                            id,
+                            name: row.name.clone(),
+                            lifecycle: row.lifecycle.clone(),
+                        },
+                        None,
+                    ));
+                    self.dirty = true;
+                } else {
+                    self.notice(
+                        Severity::Warning,
+                        "The selected agent is no longer available",
+                    );
+                }
                 None
             }
             (LeaderAction::Remove, _) => {
@@ -605,6 +743,12 @@ impl App {
                 self.take_model_picker_load();
                 self.focus = Focus::Board;
                 self.dirty = true;
+                None
+            }
+            (LeaderAction::Issues, _) => {
+                if is_shortcut_press(key) && self.global_shortcuts_available() {
+                    self.open_issues();
+                }
                 None
             }
             (LeaderAction::Inbox, _) => {
@@ -659,12 +803,12 @@ impl App {
     }
 
     pub(super) fn open_board(&mut self) {
-        let Some(id) = self.selected.clone() else {
-            self.set_status(NO_AGENT_SELECTED.into());
-            return;
-        };
-        let Some(row) = self.agents.iter().find(|row| row.id == id) else {
-            self.set_status(NO_AGENT_SELECTED.into());
+        let Some(row) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.agents.iter().find(|row| &row.id == id))
+        else {
+            self.notice(Severity::Warning, NO_AGENT_SELECTED);
             return;
         };
         self.transcript_drag = None;
@@ -676,16 +820,12 @@ impl App {
         self.dirty = true;
     }
 
-    /// Whether the visible footer is still the kill confirmation.
+    #[cfg(test)]
     pub(super) fn kill_armed(&self) -> bool {
-        matches!(self.status_kind, StatusKind::ConfirmKill(_))
-    }
-
-    pub(super) fn cancel_kill(&mut self) {
-        if let StatusKind::ConfirmKill(id) = &self.status_kind {
-            self.set_status(format!("Kill {} cancelled", self.agent_name(id)));
-            self.dirty = true;
-        }
+        matches!(
+            self.quit_confirmation.as_ref().map(|confirm| &confirm.kind),
+            Some(ConfirmationKind::Kill { .. })
+        )
     }
 
     fn stop_work(&self, id: AgentId, mode: StopMode) -> Work {
@@ -701,7 +841,10 @@ impl App {
     fn resume_all(&mut self) {
         let ids = resume_all_order(&self.agents);
         if ids.is_empty() {
-            self.set_status("No interrupted or rate-limited agents to resume".into());
+            self.notice(
+                Severity::Info,
+                "No interrupted or rate-limited agents to resume",
+            );
             return;
         }
         let status = format!("Resuming {} agent(s)…", ids.len());
@@ -748,7 +891,7 @@ impl App {
             return true;
         }
         let Some(id) = self.editor_agent.clone() else {
-            self.set_status(NO_AGENT_SELECTED.into());
+            self.notice(Severity::Warning, NO_AGENT_SELECTED);
             return true;
         };
         match self.prompt_stashes.entry(id) {
@@ -756,12 +899,15 @@ impl App {
                 self.editor.restore_prompt(stash.remove());
             }
             MapEntry::Occupied(_) => {
-                self.set_status("Empty the editor to restore the stash; both drafts kept".into());
+                self.notice(
+                    Severity::Warning,
+                    "Empty the editor to restore the stash; both drafts kept",
+                );
                 return true;
             }
             MapEntry::Vacant(slot) => {
                 let Some(prompt) = self.editor.stash_prompt() else {
-                    self.set_status("Nothing to stash".into());
+                    self.notice(Severity::Info, "Nothing to stash");
                     return true;
                 };
                 slot.insert(prompt);
@@ -770,16 +916,16 @@ impl App {
         self.editor_revision += 1;
         self.history_pos = None;
         self.reset_popup_choice();
-        self.set_status(String::new());
+        self.dirty = true;
         true
     }
 
     pub(super) fn input_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {
+        self.popup.path_tab_wait = None;
         if self.route_input_history(event) {
             return;
         }
         let plain = event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT;
-        self.clear_path_status();
         if self.route_at_completion(event, plain)
             || self.route_slash_completion(event, plain)
             || self.route_slash_tab_completion(event)
@@ -799,13 +945,13 @@ impl App {
             && self.recall_history(event.code == CrosstermKeyCode::Up)
     }
 
-    fn clear_path_status(&mut self) {
-        if matches!(
-            self.status_kind,
-            StatusKind::PathChoice | StatusKind::PathWaiting
-        ) {
-            self.set_status(String::new());
-        }
+    pub(super) fn path_tab_waiting(&self) -> bool {
+        self.popup
+            .path_tab_wait
+            .as_ref()
+            .is_some_and(|(id, revision)| {
+                self.selected.as_ref() == Some(id) && self.editor_revision == *revision
+            })
     }
 
     fn route_at_completion(&mut self, event: KeyEvent, plain: bool) -> bool {
@@ -819,7 +965,11 @@ impl App {
             AtState::Ready(matches) if !matches.is_empty() => matches,
             // Nothing to choose yet: Enter sends the text as typed.
             _ if event.code == CrosstermKeyCode::Tab => {
-                self.set_status_kind(StatusKind::PathWaiting, PATH_WAITING.into());
+                self.popup.path_tab_wait = self
+                    .selected
+                    .clone()
+                    .map(|agent| (agent, self.editor_revision));
+                self.dirty = true;
                 return true;
             }
             _ => Vec::new(),
@@ -844,7 +994,9 @@ impl App {
             CrosstermKeyCode::Enter | CrosstermKeyCode::Tab
                 if count > 0 && event.modifiers.is_empty() =>
             {
-                self.accept_path(token, query, matches);
+                if event.code != CrosstermKeyCode::Enter || event.kind == KeyEventKind::Press {
+                    self.accept_path(token, query, matches);
+                }
                 true
             }
             _ => false,
@@ -873,7 +1025,8 @@ impl App {
             // Enter runs the exact, only or chosen command; an ambiguous
             // prefix (or a bare `/`) waits for a choice instead of guessing.
             CrosstermKeyCode::Enter
-                if event.modifiers.is_empty() && !self.accept_slash_match(false) =>
+                if event.modifiers.is_empty()
+                    && (event.kind != KeyEventKind::Press || !self.accept_slash_match(false)) =>
             {
                 self.dirty = true;
                 true
@@ -931,24 +1084,20 @@ impl App {
                         })
                         .cloned()
                 {
-                    let revision = self.editor_revision;
-                    let thinking_picker = command.action == CommandAction::Thinking;
                     self.run_slash_command(
-                        Submission::new(id, text, SendMode::Auto, revision),
+                        Submission::new(id, text, SendMode::Auto, self.editor_revision),
                         command,
                         "",
                     );
-                    if self.mutation_pending && thinking_picker {
-                        self.popup.picker_load = Some(revision);
-                    }
                     return;
                 }
             }
         }
         match outcome {
+            Outcome::Submit(_) if event.kind != KeyEventKind::Press => {}
             Outcome::Submit(kind) => {
                 let Some(id) = self.selected.clone() else {
-                    self.set_status(NO_AGENT_SELECTED.into());
+                    self.notice(Severity::Warning, NO_AGENT_SELECTED);
                     return;
                 };
                 let mode = match kind {
@@ -958,7 +1107,7 @@ impl App {
                 let submission =
                     Submission::new(id, self.editor.text(), mode, self.editor_revision);
                 if submission.text.trim().is_empty() {
-                    self.set_status("Message is empty".into());
+                    self.notice(Severity::Warning, "Message is empty");
                 } else if self.popup.model_picker_load.as_ref().is_some_and(|load| {
                     load.agent == submission.id
                         && model_query_from_draft(&submission.text).is_some()
@@ -995,12 +1144,11 @@ impl App {
             return false;
         }
         let Some(id) = self.selected.clone() else {
-            self.set_status(NO_AGENT_SELECTED.into());
+            self.notice(Severity::Warning, NO_AGENT_SELECTED);
             return true;
         };
         let Some(commands) = self.commands.get(&id) else {
             self.commands_due = true;
-            self.set_status(SLASH_LOADING.into());
             self.dirty = true;
             return true;
         };
@@ -1008,27 +1156,35 @@ impl App {
             .iter()
             .any(|command| command.name.starts_with(body))
         {
-            self.set_status(format!("No slash command starts with /{body}"));
-        } else if self.accept_slash_match(true) {
-            self.set_status(format!("Completed {}", self.editor.text()));
+            self.notice(Severity::Warning, "No matching slash command");
+        } else {
+            self.accept_slash_match(true);
         }
         self.dirty = true;
         true
+    }
+
+    pub(super) fn is_native_panel(&self, id: &AgentId, name: &str) -> bool {
+        self.commands.get(id).is_some_and(|commands| {
+            commands
+                .iter()
+                .any(|command| command.name == name && command.action == CommandAction::NativePanel)
+        })
     }
 
     pub(super) fn submit_input(&mut self, submission: Submission) {
         let text = &submission.text;
         let id = &submission.id;
         if text.trim_start().starts_with('!') {
-            self.set_status("Pi shell commands are attach-only; use `space a`".into());
+            self.notice(
+                Severity::Warning,
+                "Pi shell commands are attach-only; use `space a`",
+            );
             self.dirty = true;
             return;
         }
         if let Some((name, args)) = slash_parts(text)
-            && self.commands.get(id).is_some_and(|cs| {
-                cs.iter()
-                    .any(|c| c.name == name && c.action == CommandAction::NativePanel)
-            })
+            && self.is_native_panel(id, name)
         {
             self.begin_panel(id.clone(), name, args);
             return;
@@ -1036,7 +1192,6 @@ impl App {
         if slash_parts(text).is_some() && !self.commands.contains_key(id) {
             self.popup.deferred_slash = Some(submission);
             self.commands_due = true;
-            self.set_status_kind(StatusKind::SlashWaiting, SLASH_WAITING.into());
             self.dirty = true;
             return;
         }
@@ -1075,10 +1230,13 @@ impl App {
                 self.queue(Work::Send(submission));
             }
             CommandAction::AttachOnly => {
-                self.set_status(format!(
-                    "Pi command `/{}` needs Pi's TUI; attach with `space a`",
-                    command.name
-                ));
+                self.notice(
+                    Severity::Warning,
+                    format!(
+                        "Pi command `/{}` needs Pi's TUI; attach with `space a`",
+                        command.name
+                    ),
+                );
                 self.dirty = true;
             }
             CommandAction::Compact => {
@@ -1108,21 +1266,18 @@ impl App {
                             agent: id,
                             revision,
                         });
-                        self.set_status_kind(
-                            StatusKind::ModelScopeLoading,
-                            format!("Loading models for {name}…"),
-                        );
+                        self.dirty = true;
                     }
                 } else if arguments.is_empty() {
-                    self.queue_lifecycle(
-                        Work::Models {
-                            id: submission.id,
-                            kind: PickerKind::Thinking,
-                            revision: Some(submission.revision),
-                            cycle: false,
-                        },
-                        format!("Loading thinking levels for {name}…"),
-                    );
+                    let revision = submission.revision;
+                    if self.queue(Work::Models {
+                        id: submission.id,
+                        kind: PickerKind::Thinking,
+                        revision: Some(revision),
+                        cycle: false,
+                    }) {
+                        self.popup.picker_load = Some(revision);
+                    }
                 } else {
                     self.queue_lifecycle(
                         Work::Configure {
@@ -1161,7 +1316,10 @@ impl App {
                     },
                     CommandAction::Copy if arguments.is_empty() => AgentControl::CopyAssistantText,
                     _ => {
-                        self.set_status(format!("`/{}` takes no arguments", command.name));
+                        self.notice(
+                            Severity::Warning,
+                            format!("`/{}` takes no arguments", command.name),
+                        );
                         self.dirty = true;
                         return;
                     }
@@ -1243,7 +1401,7 @@ impl App {
     /// Shift+tab, as in Pi: move the selected agent to its next thinking level.
     fn cycle_thinking(&mut self) {
         let Some(id) = self.selected.clone() else {
-            self.set_status(NO_AGENT_SELECTED.into());
+            self.notice(Severity::Warning, NO_AGENT_SELECTED);
             return;
         };
         let status = format!("Cycling {}'s thinking level…", self.agent_name(&id));
@@ -1265,11 +1423,20 @@ impl App {
     ) {
         let models = match result {
             Ok(models) => models,
-            Err(error) => return self.report(Err(error)),
+            Err(error) => {
+                self.notice(
+                    Severity::Error,
+                    format!(
+                        "Could not load thinking levels for {}: {error}",
+                        self.agent_name(&id)
+                    ),
+                );
+                return;
+            }
         };
         let levels = &models.thinking_levels;
         if levels.is_empty() {
-            self.set_status(NO_THINKING_LEVELS.into());
+            self.notice(Severity::Warning, NO_THINKING_LEVELS);
             return;
         }
         let next = models
@@ -1339,10 +1506,7 @@ impl App {
                 prefix.truncate(shared);
             }
             if !extend || prefix.len() <= body.len() {
-                self.set_status(format!(
-                    "{} commands start with /{body}; choose with ↑/↓",
-                    matches.len()
-                ));
+                // The suggestion list already shows how to choose.
                 return false;
             }
             prefix
@@ -1459,7 +1623,7 @@ impl App {
     /// candidates waits for a choice instead of guessing.
     fn accept_path(&mut self, token: AtToken, query: Query, matches: Vec<Entry>) {
         if matches.len() > 1 && !self.popup.slash_chosen && query.needle.is_empty() {
-            self.set_status_kind(StatusKind::PathChoice, PATH_CHOICE.into());
+            // A bare @ with several paths needs a choice from the visible list.
             return;
         }
         let entry = &matches[self.popup.slash_index.min(matches.len() - 1)];

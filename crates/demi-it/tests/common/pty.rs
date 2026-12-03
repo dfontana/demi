@@ -263,7 +263,7 @@ impl TuiPty {
     pub fn confirm_quit(&mut self) {
         self.key(b"q");
         self.wait_for("quit confirmation", Duration::from_secs(8), |t| {
-            t.shown("Are you sure?")
+            t.shown("Quit Demi TUI?") && t.shown("Esc Cancel")
         });
         self.key(b"\x1b[113;1:3uq"); // report q release, then press again
     }
@@ -812,9 +812,15 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                     "unavailableLaunches":[]
                 })
             }
+            "boards.threads" if mode == "feedback-panel-late" => {
+                json!({"items": [], "next": null})
+            }
             "agents.commands" => {
                 if mode == "spinner" {
                     json!([{"name":"name","source":"builtin","action":"name"}])
+                } else if mode == "feedback-panel-late" {
+                    wait_flag(&shared, |state| state.released);
+                    json!([{"name":"panel","source":"extension","action":"native_panel"}])
                 } else {
                     json!([])
                 }
@@ -822,8 +828,13 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
             "agents.send" => {
                 shared.state.lock().unwrap().sent.push(params.clone());
                 shared.changed.notify_all();
-                if mode == "pending" || mode == "spinner" {
+                if matches!(mode.as_str(), "pending" | "spinner" | "feedback-recovery") {
                     wait_flag(&shared, |state| state.released);
+                }
+                if mode == "feedback-recovery" {
+                    // The write reached the peer, but it never acknowledges it.
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return;
                 }
                 json!("sent")
             }

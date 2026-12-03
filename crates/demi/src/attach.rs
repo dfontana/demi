@@ -15,6 +15,7 @@ use demi_protocol::{
     daemon::RpcError,
     ids::AgentId,
 };
+use demi_tui::{ActionOutput, OperationError, OperationResult};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
 /// Begin an attach lease, run the daemon-provided argv directly with inherited
@@ -139,7 +140,7 @@ fn begin_or_cancel(
     });
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok((client, begun)) => return begun.map(|begun| (client, begun)),
+            Ok((client, begun)) => return begun.map(|begun| (client, begun)).map_err(Into::into),
             Err(RecvTimeoutError::Disconnected) => return Err("attach.begin did not return".into()),
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -232,34 +233,70 @@ impl TuiAttach {
 }
 
 impl demi_tui::ActionJob for TuiAttach {
-    fn prepare(&mut self) -> Result<demi_tui::ForegroundAction> {
-        let mut client = Client::connect(&self.paths)?;
-        let (lease_id, result) = begin(&mut client, &self.id, false)?;
+    fn prepare(&mut self) -> OperationResult<demi_tui::ForegroundAction> {
+        let mut client = Client::connect(&self.paths).map_err(OperationError::Refused)?;
+        let (lease_id, result) = begin(&mut client, &self.id, false).map_err(|error| {
+            // A generic daemon refusal can also arrive after lease intent
+            // was committed. Without a lease-correlated end, don't imply
+            // that this agent is ready to resume.
+            let code = error.code();
+            let detail = error.into();
+            match code {
+                Some(RpcError::INVALID_PARAMS | RpcError::METHOD_NOT_FOUND | RpcError::VERSION) => {
+                    OperationError::Refused(detail)
+                }
+                _ => OperationError::Unconfirmed(detail),
+            }
+        })?;
         self.lease = Some((client, lease_id));
         match result {
             Ok(result) => Ok(Box::new(move || execute(&result))),
-            Err(error) => Err(self.finish(Err(error)).err().unwrap_or_default()),
+            Err(error) => {
+                // A lease ID was returned even though the foreground argv
+                // couldn't be decoded; preserve end and its result.
+                match self.finish(Err(error))? {
+                    ActionOutput::Attach {
+                        state: LeaseState::Completed,
+                        detail,
+                        ..
+                    } => Err(OperationError::Refused(detail)),
+                    ActionOutput::Attach { detail, .. } => Err(OperationError::Unconfirmed(detail)),
+                    _ => unreachable!("finish with an attach lease only returns an attach result"),
+                }
+            }
         }
     }
 
-    fn finish(&mut self, command: Result<()>) -> Result<demi_tui::ActionOutput> {
+    fn finish(&mut self, command: Result<()>) -> OperationResult<ActionOutput> {
         let Some((client, lease_id)) = &mut self.lease else {
-            return command.map(|()| demi_tui::ActionOutput::Status(String::new()));
+            return command
+                .map(|()| ActionOutput::Status(String::new()))
+                .map_err(OperationError::Refused);
         };
         let end = client.attach_end(&self.id, lease_id).map_err(String::from);
-        let (status, command) = conclude(command, end)?;
-        let mut message = describe(&status, "press space a to reconnect");
-        if let Some(detail) = &status.notice {
-            message = format!("{message} Demi: {detail}");
+        let (status, command) = conclude(command, end).map_err(OperationError::Unconfirmed)?;
+        let mut detail = describe(&status, "press space a on the same agent to reconnect");
+        if let Some(notice) = &status.notice {
+            detail = format!("{detail} Demi: {notice}");
         }
-        command
-            .map(|()| demi_tui::ActionOutput::Status(message.clone()))
-            .map_err(|error| format!("{error}; {message}"))
+        let command_failed = command.is_err();
+        if let Err(error) = command {
+            detail = format!("{error}; {detail}");
+        }
+        Ok(ActionOutput::Attach {
+            state: status.state,
+            detail,
+            command_failed,
+        })
     }
 }
 
 /// The lease id, and the parsed result (whose failure still needs `end`).
-fn begin(client: &mut Client, id: &AgentId, force: bool) -> Result<(String, Result<AttachResult>)> {
+fn begin(
+    client: &mut Client,
+    id: &AgentId,
+    force: bool,
+) -> crate::client::CallResult<(String, Result<AttachResult>)> {
     let begin = client.attach_begin(id, force)?;
     let lease_id = begin
         .get("leaseId")

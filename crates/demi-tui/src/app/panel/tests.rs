@@ -67,7 +67,7 @@ fn dismissal_revokes_inflight_apply_and_accepted_read_loss_is_unknown() {
             s.sent_apply = true;
             a.dismiss_panel();
             assert!(aborted.load(Ordering::Relaxed));
-            assert!(a.status.contains("outcome unknown"));
+            assert!(a.notice_text().contains("outcome unknown"));
         } else {
             a.panel_reply(
                 generation,
@@ -109,7 +109,43 @@ fn first_apply_unknown_survives_dismissal_or_subscription_loss() {
         a.panel_reply(g, None, result);
         assert!(a.panels.possible());
         a.lost("Link lost".into());
-        assert!(a.status.contains("outcome unknown"), "{}", a.status);
+        assert!(
+            a.notice_text().contains("outcome unknown"),
+            "{}",
+            a.notice_text()
+        );
+        assert_eq!(
+            a.issue_origins().next(),
+            Some(&RecoveryOrigin::Panel("a".into()))
+        );
+        assert!(!a.link.connected);
+        assert!(a.link.problem.is_some());
+    }
+}
+
+#[test]
+fn a_known_failed_or_unsent_panel_decision_does_not_create_recovery() {
+    for dispatched in [false, true] {
+        let mut a = app();
+        a.begin_panel("a".into(), "fixture", "");
+        let generation = a.panels.generation;
+        a.panel_reply(generation, None, Ok(view()));
+        let sheet = a.panels.sheet.as_mut().unwrap();
+        sheet.loading = true;
+        sheet.sent_apply = true;
+        if dispatched {
+            a.panel_reply(
+                generation,
+                None,
+                Ok(PanelReply::Refused {
+                    reason: PanelRefusal::Stale,
+                }),
+            );
+        } else {
+            a.panel_not_dispatched(generation);
+        }
+        a.dismiss_panel();
+        assert!(a.issue_origins().next().is_none());
     }
 }
 

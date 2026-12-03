@@ -3,7 +3,7 @@
 //! offers only the workspace outcomes the removal rules allow and says why the
 //! others are unavailable; demid still enforces every rule and its refusal is shown.
 
-use crossterm::event::{KeyCode as CrosstermKeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode as CrosstermKeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::{AgentRow, Lifecycle, Role};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace};
 use demi_protocol::ids::AgentId;
@@ -13,8 +13,9 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
+use super::message::{RecoveryOrigin, Severity};
 use super::tree::lifecycle_name;
-use super::{App, NO_AGENT_SELECTED};
+use super::{App, NO_AGENT_SELECTED, OperationError, OperationResult};
 use crate::worker::Work;
 
 const DIALOG_WIDTH: u16 = 76;
@@ -66,6 +67,12 @@ pub(super) struct RemoveDialog {
     stage: Stage,
 }
 
+impl RemoveDialog {
+    pub(super) fn owns_pending(&self, id: &AgentId) -> bool {
+        &self.id == id && matches!(self.stage, Stage::Pending(_))
+    }
+}
+
 enum Stage {
     Confirm {
         state: String,
@@ -94,32 +101,39 @@ impl App {
             .and_then(|id| self.agents.iter().find(|a| &a.id == id))
             .cloned()
         else {
-            self.set_status(NO_AGENT_SELECTED.into());
+            self.notice(Severity::Warning, NO_AGENT_SELECTED);
             return;
         };
         let name = &row.name;
         if row.role == Role::Director && self.primary_director_id.as_ref() == Some(&row.id) {
-            self.set_status(format!(
-                "Remove {name} refused: this is the primary director; use `demi director new` to preserve its history"
-            ));
+            self.notice(
+                Severity::Warning,
+                format!("Remove {name} refused: this is the primary director; use `demi director new` to preserve its history"),
+            );
             return;
         }
         if matches!(
             row.lifecycle,
             Lifecycle::Queued | Lifecycle::Starting | Lifecycle::Running | Lifecycle::Attached
         ) {
-            self.set_status(format!(
-                "Remove {name} refused: it is {}; stop it before removal (space p parks, space k kills)",
-                row.lifecycle.as_str()
-            ));
+            self.notice(
+                Severity::Warning,
+                format!(
+                    "Remove {name} refused: it is {}; stop it before removal (space p parks, space k kills)",
+                    row.lifecycle.as_str()
+                ),
+            );
             return;
         }
         let children = self.names(|a| a.parent_id.as_ref() == Some(&row.id));
         if !children.is_empty() {
-            self.set_status(format!(
-                "Remove {name} refused: the agent still has children ({}); remove them first",
-                children.join(", ")
-            ));
+            self.notice(
+                Severity::Warning,
+                format!(
+                    "Remove {name} refused: the agent still has children ({}); remove them first",
+                    children.join(", ")
+                ),
+            );
             return;
         }
         let stage = self.confirm_stage(&row);
@@ -220,7 +234,10 @@ impl App {
                 if cancel {
                     let name = dialog.name.clone();
                     self.remove = None;
-                    self.set_status(format!("Remove {name} cancelled"));
+                    self.notice(Severity::Info, format!("Remove {name} cancelled"));
+                    return true;
+                }
+                if key.kind != KeyEventKind::Press {
                     return true;
                 }
                 let choice = match key.code {
@@ -269,17 +286,28 @@ impl App {
         &mut self,
         id: &AgentId,
         choice: RemoveChoice,
-        result: Result<RemoveResult, String>,
+        result: OperationResult<RemoveResult>,
     ) {
-        self.mutation_pending = false;
-        self.dirty = true;
+        self.finish_mutation();
         let name = match &self.remove {
             Some(d) if &d.id == id => d.name.clone(),
             _ => self.agent_name(id),
         };
         let ok = result.is_ok();
         let lines = match result {
-            Err(error) => vec![format!("{name} was not removed: {error}")],
+            Err(OperationError::Refused(error)) => vec![format!("{name} was not removed: {error}")],
+            Err(OperationError::Unconfirmed(error)) => {
+                self.recovery(
+                    RecoveryOrigin::Mutation("remove", id.clone()),
+                    Severity::Error,
+                    format!("Remove {name} not confirmed"),
+                    format!("Remove {name} was not confirmed: {error}. Inspect its registration and workspace before retrying. Demi did not retry."),
+                );
+                vec![
+                    format!("Remove {name} not confirmed: {error}"),
+                    "Inspect its registration and workspace before trying again.".into(),
+                ]
+            }
             Ok(r) => {
                 let mut lines = vec![format!("Removed {name}.")];
                 lines.extend(
@@ -290,11 +318,6 @@ impl App {
                 lines
             }
         };
-        self.set_status(if ok {
-            format!("Removed {name}")
-        } else {
-            format!("Remove {name} refused")
-        });
         self.remove = Some(RemoveDialog {
             id: id.clone(),
             name,
@@ -410,7 +433,7 @@ impl App {
                     }
                 }
                 if let Some(note) = note {
-                    lines.push(Line::styled(note.clone(), theme::ATTENTION));
+                    lines.push(Line::styled(format!("Warning: {note}"), theme::ATTENTION));
                 }
                 lines.push(Line::default());
                 lines.push(Line::from(format!("Workspace: {workspace}")));
