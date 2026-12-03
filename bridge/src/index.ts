@@ -39,6 +39,6 @@ export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<voi
   });
   registerRolePrompt(pi, process.env, agentId, (id, deadline) =>
     client.callWith(method.AGENTS_GET, { id }, { deadline }).then(({ row }) => row));
-  registerDemiTools(pi, client, process.env.DEMI_ROLE === "director");
+  registerDemiTools(pi, client, process.env.DEMI_ROLE === "director", process.env.DEMI_ARTIFACT_STAGE);
   registerAckedPush(pi, client);
 }

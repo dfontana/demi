@@ -59,8 +59,8 @@ const PI_TOOLS: &[(&str, Class)] = &[
 /// Root-only native tool; do not add it to worker allowlists.
 pub const DIRECTOR_CREATE_TOOL: &str = "director_create";
 
-/// Native tools registered by the embedded Demi Pi extension for every agent.
-pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 11] = [
+/// Native tools reserved for the embedded Demi Pi extension.
+pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 12] = [
     "dispatch",
     "send",
     "agents",
@@ -72,6 +72,7 @@ pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 11] = [
     "answer",
     "board_read",
     "board_post",
+    "artifact_publish",
 ];
 
 pub(crate) fn classify_pi(name: &str) -> Option<Class> {

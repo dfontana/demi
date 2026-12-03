@@ -1,3 +1,4 @@
+mod artifacts;
 mod board;
 mod chat_header;
 mod feedback_layout;
@@ -24,6 +25,7 @@ pub use host::{
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
 
+use artifacts::Artifacts;
 use board::BoardState;
 use feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
 use help::{LeaderState, draw_help, draw_leader};
@@ -440,6 +442,7 @@ enum Focus {
     Input,
     Inbox,
     Board,
+    Artifacts,
 }
 
 #[derive(Clone, Copy)]
@@ -735,6 +738,7 @@ struct PopupState {
 struct HitRects {
     board_rect: Rect,
     board_content: Rect,
+    artifact_rows: Rect,
     /// The last draw hid the transcript behind Inbox or a native panel, so
     /// `transcript_inner` is stale and must not take clicks.
     transcript_hidden: bool,
@@ -871,6 +875,7 @@ struct App {
     chat_header: chat_header::ChatHeader,
     project_attention: project_attention::ProjectAttention,
     board: BoardState,
+    artifacts: Artifacts,
     panels: panel::Panels,
     transcript: TranscriptState,
     /// Owners can switch any director to All activity without changing who receives input.
@@ -953,6 +958,7 @@ impl Default for App {
             chat_header: chat_header::ChatHeader::default(),
             project_attention: project_attention::ProjectAttention::default(),
             board: BoardState::default(),
+            artifacts: Artifacts::default(),
             panels: Default::default(),
             transcript,
             raw_general: HashSet::new(),
@@ -1490,10 +1496,13 @@ impl App {
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
         self.chat_header.clear_buttons();
-        let notice_area = if self.focus == Focus::Board {
-            self.draw_board(frame, body)
-        } else {
-            self.draw_agent(frame, body)
+        let notice_area = match self.focus {
+            Focus::Board => self.draw_board(frame, body),
+            Focus::Artifacts => {
+                self.draw_artifacts(frame, body);
+                body
+            }
+            _ => self.draw_agent(frame, body),
         };
         // The throbber and the inbox glyph lead the footer at every width.
         let (glyph, workers, style) = match self.footer_activity() {

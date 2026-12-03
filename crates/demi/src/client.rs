@@ -146,6 +146,16 @@ pub(crate) struct Client {
     capabilities: Vec<String>,
 }
 
+fn inherited_agent_id(paths: &Paths) -> Option<AgentId> {
+    if std::env::var_os(env::SOCKET).as_deref() != Some(paths.socket().as_os_str()) {
+        return None;
+    }
+    std::env::var(env::AGENT_ID)
+        .ok()
+        .filter(|id| !id.trim().is_empty())
+        .map(AgentId)
+}
+
 impl Client {
     fn open(paths: &Paths) -> std::io::Result<Client> {
         Self::from_stream(UnixStream::connect(paths.socket())?, RpcTimeouts::default())
@@ -191,11 +201,25 @@ impl Client {
     }
 
     fn connect_as(paths: &Paths, kind: ClientKind) -> Result<Client> {
+        Self::connect_with_caller(paths, kind, inherited_agent_id(paths))
+    }
+
+    /// An explicit identity for an artifact command. The daemon authorizes
+    /// scope from this hello, never from a creator supplied in RPC params.
+    pub(crate) fn connect_cli_as(paths: &Paths, caller: Option<AgentId>) -> Result<Client> {
+        Self::connect_with_caller(paths, ClientKind::Cli, caller)
+    }
+
+    fn connect_with_caller(
+        paths: &Paths,
+        kind: ClientKind,
+        caller: Option<AgentId>,
+    ) -> Result<Client> {
         let mut c = match Self::open(paths) {
             Ok(c) => c,
             Err(_) => start(paths)?,
         };
-        c.hello_as(paths, kind)?;
+        c.hello_as(kind, caller)?;
         Ok(c)
     }
 
@@ -208,10 +232,10 @@ impl Client {
     }
 
     fn hello(&mut self, paths: &Paths) -> Result<()> {
-        self.hello_as(paths, ClientKind::Cli)
+        self.hello_as(ClientKind::Cli, inherited_agent_id(paths))
     }
 
-    fn hello_as(&mut self, paths: &Paths, kind: ClientKind) -> Result<()> {
+    fn hello_as(&mut self, kind: ClientKind, agent_id: Option<AgentId>) -> Result<()> {
         let hello = Hello {
             panel_launch: None,
             client: kind,
@@ -222,12 +246,7 @@ impl Client {
                 wayland_display: std::env::var("WAYLAND_DISPLAY").ok(),
                 xdg_runtime_dir: std::env::var("XDG_RUNTIME_DIR").ok(),
             }),
-            agent_id: (std::env::var_os(env::SOCKET).as_deref()
-                == Some(paths.socket().as_os_str()))
-            .then(|| std::env::var(env::AGENT_ID).ok())
-            .flatten()
-            .filter(|id| !id.trim().is_empty())
-            .map(AgentId),
+            agent_id,
         };
         let info: DaemonInfo = self
             .request(method::HELLO, &hello, "decode hello")

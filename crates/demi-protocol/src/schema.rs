@@ -38,6 +38,9 @@ pub const BRIDGE_METHODS: &[&str] = &[
     method::BOARDS_REPO_THREADS,
     method::BOARDS_REPO_THREAD,
     method::BOARDS_REPO_POST,
+    method::ARTIFACTS_PUBLISH,
+    method::ARTIFACTS_LIST,
+    method::ARTIFACTS_REMOVE,
 ];
 
 /// Notifications the bridge handles; it ignores any other push.

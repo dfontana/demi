@@ -88,7 +88,7 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             value,
             cancel,
         } => answer(c, request, value, cancel),
-        Cmd::Daemon { .. } | Cmd::Notify { .. } => {
+        Cmd::Daemon { .. } | Cmd::Notify { .. } | Cmd::Artifacts(_) => {
             unreachable!("handled before connecting")
         }
     }
@@ -231,7 +231,7 @@ fn cache_size(bytes: Option<u64>) -> String {
     }
 }
 
-fn print_json(value: &impl serde::Serialize) -> Result<()> {
+pub(super) fn print_json(value: &impl serde::Serialize) -> Result<()> {
     outln!(
         "{}",
         serde_json::to_string_pretty(value).map_err(|error| error.to_string())?

@@ -204,6 +204,31 @@ test("written mutations report uncertainty on disconnect and stop, never replay"
   });
 });
 
+test("a lost publication reply is uncertain and not replayed after reconnect", async () => {
+  const params = { key: "status", title: "Status", entry: "index.md", files: ["index.md"] };
+  await withPeer((peer, socket, request) => {
+    if (request.method === "hello") peer.reply(socket, request, {});
+    else if (request.method === "artifacts.publish") peer.destroy(socket);
+    else if (request.method === "agents.list") peer.reply(socket, request, []);
+    else assert.fail(`unexpected ${request.method}`);
+  }, async (peer) => {
+    const client = createBridgeClient({ socketPath: peer.socketPath, agentId: "producer", reconnectInitialMs: 2 });
+    client.start();
+    try {
+      await assert.rejects(client.call("artifacts.publish", params), (error: unknown) => {
+        assert.ok(error instanceof BridgeUncertainError);
+        assert.equal(error.method, "artifacts.publish");
+        return true;
+      });
+      assert.deepEqual(await client.call("agents.list"), []);
+      assert.deepEqual(peer.requests.map(({ request }) => request.method),
+        ["hello", "artifacts.publish", "hello", "agents.list"]);
+      assert.deepEqual(peer.requests[0]?.request.params?.agentId, "producer");
+      assert.deepEqual(peer.requests[1]?.request.params, params);
+    } finally { client.stop(); }
+  });
+});
+
 test("wait uses isolated CLI sockets, retries a disconnect, and never repeats a zero poll", async () => {
   const hellos: string[] = [];
   const waitSockets: Socket[] = [];

@@ -479,7 +479,7 @@ class JsonRpcBridgeClient implements BridgeClient {
   }
 }
 
-const MUTATING_METHODS = new Set<string>(["agents.spawn", "agents.send", "agents.wait", "agents.stop", "agents.remove", "requests.respond", "bridge.ack", "boards.post"]);
+const MUTATING_METHODS = new Set<string>(["agents.spawn", "agents.send", "agents.wait", "agents.stop", "agents.remove", "requests.respond", "bridge.ack", "boards.post", "artifacts.publish"]);
 function isMutation(rpcMethod: Method): boolean { return MUTATING_METHODS.has(rpcMethod); }
 function createBridgeRpcError(error: RpcRecord): BridgeRpcError { return new BridgeRpcError(String(error.message ?? "daemon RPC failed"), typeof error.code === "number" ? error.code : 0); }
 export function createBridgeClient(options: BridgeClientOptions): BridgeClient { return new JsonRpcBridgeClient(options); }

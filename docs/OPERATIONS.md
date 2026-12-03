@@ -18,6 +18,85 @@ The optional name affects the primary director, not its Pi `/name` label or peer
 - Pi session files and linked workspaces are under `$XDG_DATA_HOME/demi` (default `~/.local/share/demi`). Logs and build caches are not substitutes for session files or source backups.
 - The socket and Demi's zmx runtime default to `/tmp/demi-$UID`. If overriding with `DEMI_RUNTIME_DIR`, keep the path short. For alternate executables or wrappers, set `DEMI_PI_COMMAND` and `DEMI_ZMX_COMMAND` as nonempty JSON argv arrays in the daemon environment, not shell snippets.
 
+## Review artifacts
+
+Artifact hosting is off unless you add a startup-only port and run
+`demi daemon restart`:
+
+```toml
+[artifacts]
+port = 4873
+```
+
+With `host` omitted, the viewer binds only `127.0.0.1` (IPv4). On a trusted
+LAN you can opt in with `host = "workbox.home"` (a literal DNS name) or
+`host = "{hostname}.home"` in the same table. At startup, demid replaces
+`{hostname}` in the first label with the short first label of its own system
+hostname and lowercases the result. `{hostname}` alone also works if that
+short name resolves on the daemon and browser devices. This is a per-device
+name, not a stable alias: after a device rename and daemon restart, fetch new
+links, or use a literal DNS alias you manage.
+
+`.home` only works if your router or other local DNS serves it. `.local` is
+normally multicast DNS (mDNS): `"{hostname}.local"` works only if the host
+advertises that name and both devices resolve it. Demi doesn't publish or
+configure names. Use the name from the receipt rather than an IP or alias.
+
+An explicit host must resolve at startup to exactly one distinct IPv4 address
+on an active local non-loopback interface. Invalid names, lookup failure or
+timeout, a busy port, or an unavailable store leave the viewer unavailable
+without falling back to loopback. Dispatch still works and no usable links
+are issued. Check `demid.log`, fix the problem, then restart.
+
+1. Ask the agent to prepare a static review. In Pi, put only the files intended
+   for disclosure under `$DEMI_ARTIFACT_STAGE/<key>/` and call
+   `artifact_publish({key, title, entry, files})`. `entry` must be one of the
+   explicitly listed files. Launch or reattach the agent after enabling hosting
+   so Pi receives its own stage. This directory is input, not a web root.
+2. Select the agent in the TUI and press **Space**, then lowercase **a**. Use
+   **Enter** to copy the highlighted link and **Ctrl+R** to refresh the list. Or run
+   `demi artifacts list [--creator ID]` in an owner shell for current receipts
+   and the owner catalog link. Nothing opens a browser automatically.
+3. Ask the same agent to publish the same key to revise the bundle. Reload the
+   same URL; the manifest is replaced as a whole. A rejected update leaves the
+   last successful publication intact.
+4. Park, stop, attach and restart retain publications. Removing their creator
+   unpublishes them even if the workspace is kept or the viewer is off. Run
+   `demi artifacts remove --creator ID KEY` to unpublish just one key.
+   For durable delivery, ask the agent to copy files to a chosen location
+   before removing its record. There is no artifact version history.
+
+Use static HTML, Markdown (with supported Mermaid diagrams), CSS and local
+raster images. HTML scripts are not executed; external references are inactive
+and network-bearing styles are not supported. JS-dependent sites need a static
+export. The store under `$XDG_DATA_HOME/demi/artifacts/v1/` contains disposable
+previews, not source backups. The store limits live payload to 512 MiB and reuses
+freed pages; the SQLite file is capped at 640 MiB before transient rollback
+journals. Deleting a publication doesn't necessarily shrink the file. The
+owner-writable staging area is not an OS disk quota. If Demi can't verify a
+reaped creator's staging directory, it leaves those inputs alone and logs a
+cleanup warning; the publication is still gone.
+
+Treat review links as private capabilities: anyone who can reach the listener
+and has a link can read that artifact's current and future revisions until
+deletion. The catalog link lists all artifacts; don't share it. The viewer is
+plain HTTP, with no HTTPS or login/authentication. Use LAN mode only on a
+trusted network; someone who can observe traffic can read previews and copy
+links. Do not expose this port publicly or on an untrusted network. Demi does
+not isolate agents running as the same Unix user.
+
+For loopback mode from a remote daemon, forward the same port on the browser
+device (change both values if configured differently) and keep SSH open:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes \
+  -L 127.0.0.1:4873:127.0.0.1:4873 owner@buildbox
+```
+
+Open the receipt URL as-is. A forward on a laptop does not serve a phone; the
+phone needs its own local SSH forwarding support. Some mobile SSH apps pause
+when backgrounded.
+
 ## External review
 
 Enable one external reviewer in the **TUI client's** `$XDG_CONFIG_HOME/demi/config.toml`

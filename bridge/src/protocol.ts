@@ -2154,6 +2154,49 @@ export interface RepoPostReceipt {
   postId: PostId;
 }
 
+export interface ArtifactPublishParams {
+  key: string;
+  title: string;
+  entry: string;
+  files: string[];
+}
+
+export interface ArtifactPublishResult {
+  receipt: ArtifactReceipt;
+  created: boolean;
+  warnings: string[];
+}
+
+export interface ArtifactReceipt {
+  creator: AgentId;
+  key: string;
+  title: string;
+  entry: string;
+  updated_at_ms: number;
+  url?: string | null;
+}
+
+export interface ArtifactListParams {
+  creator?: AgentId | null;
+}
+
+export interface ArtifactListResult {
+  status: ArtifactStatus;
+  catalog_url?: string | null;
+  receipts: ArtifactReceipt[];
+}
+
+export type ArtifactStatus = "off" | "ready" | "unavailable";
+
+export interface ArtifactRemoveParams {
+  creator?: AgentId | null;
+  key: string;
+}
+
+export interface ArtifactRemoveResult {
+  removed: boolean;
+}
+
 /** Daemon methods the bridge calls (`schema::BRIDGE_METHODS`). */
 export const method = {
   HELLO: "hello",
@@ -2180,6 +2223,9 @@ export const method = {
   BOARDS_REPO_THREADS: "boards.repoThreads",
   BOARDS_REPO_THREAD: "boards.repoThread",
   BOARDS_REPO_POST: "boards.repoPost",
+  ARTIFACTS_PUBLISH: "artifacts.publish",
+  ARTIFACTS_LIST: "artifacts.list",
+  ARTIFACTS_REMOVE: "artifacts.remove",
 } as const;
 
 /** Shared tolerant-reader types; result fields are not serialization-exact. */
@@ -2208,6 +2254,9 @@ export interface Methods {
   "boards.repoThreads": { params: RepoThreadsParams; result: BoardPage3 };
   "boards.repoThread": { params: RepoThreadParams; result: BoardThreadPage2 };
   "boards.repoPost": { params: RepoPostParams; result: RepoPostReceipt };
+  "artifacts.publish": { params: ArtifactPublishParams; result: ArtifactPublishResult };
+  "artifacts.list": { params: ArtifactListParams; result: ArtifactListResult };
+  "artifacts.remove": { params: ArtifactRemoveParams; result: ArtifactRemoveResult };
 }
 
 export type Method = keyof Methods;

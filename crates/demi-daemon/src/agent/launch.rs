@@ -241,6 +241,7 @@ impl Actor {
         let argv = attach::argv(cfg, &rec, true)?;
         let places = crate::cache::places(&self.d, &rec).await?;
         let mut env = attach::env(cfg, &rec, true, &places)?;
+        self.d.artifacts.stage_env(&rec.id, &mut env).await;
         env.insert(demi_protocol::env::PANEL_LAUNCH.into(), n.to_string());
         let unset = attach::unset(cfg, &places, &env);
         let env: Vec<_> = env.into_iter().collect();

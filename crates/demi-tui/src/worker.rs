@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 use demi_protocol::agent::Lifecycle;
+use demi_protocol::artifact::ArtifactListResult;
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
@@ -34,6 +35,10 @@ pub(crate) enum Work {
         repo_keys: Vec<String>,
     },
     DirectorRepos(u64),
+    ArtifactsList {
+        generation: u64,
+        creator: AgentId,
+    },
     BoardRead {
         generation: u64,
         request: BoardRead,
@@ -119,6 +124,7 @@ pub(crate) enum Completion {
         requested_repo_keys: Vec<String>,
         result: OperationResult<SpawnResult>,
     },
+    ArtifactsListed(u64, Result<ArtifactListResult, String>),
     BoardRead {
         generation: u64,
         request: BoardRead,
@@ -255,6 +261,10 @@ impl Worker {
                     Work::DirectorRepos(generation) => {
                         Completion::DirectorRepos(generation, host.director_repos())
                     }
+                    Work::ArtifactsList {
+                        generation,
+                        creator,
+                    } => Completion::ArtifactsListed(generation, host.artifacts_list(&creator)),
                     Work::BoardRead {
                         generation,
                         request,

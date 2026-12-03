@@ -326,6 +326,12 @@ impl App {
             self.focus = Focus::Transcript;
             self.notice(Severity::Warning, "Board parent is no longer registered");
         }
+        if self.focus == Focus::Artifacts
+            && self.artifacts.creator.as_ref() != self.selected.as_ref()
+        {
+            self.close_artifacts();
+            self.notice(Severity::Warning, "Artifact creator is no longer selected");
+        }
     }
 
     /// Rings for open questions not seen before. The first list only marks
@@ -759,6 +765,10 @@ impl App {
             && let Some(generation) = dialog.repo_request
         {
             Some(Work::DirectorRepos(generation))
+        } else if self.focus == Focus::Artifacts
+            && let Some(work) = self.artifacts.take_due()
+        {
+            Some(work)
         } else if let Some((generation, request)) = self.board.take_due() {
             Some(Work::BoardRead {
                 generation,
@@ -835,6 +845,14 @@ impl App {
                             self.project_receipt_done(
                                 params,
                                 Err("Host worker unavailable".into()),
+                            );
+                        }
+                        Work::ArtifactsList { generation, .. } => {
+                            self.artifacts
+                                .complete(generation, Err("Host worker unavailable".into()));
+                            self.notice(
+                                Severity::Error,
+                                "Host worker unavailable; operation not started",
                             );
                         }
                         _ => self.notice(
@@ -1031,6 +1049,12 @@ impl App {
                         format!("Create director {requested_name} not confirmed"),
                         format!("Creation was not confirmed: {error}. Inspect your director threads before creating {requested_name} again. Demi did not retry."),
                     ),
+                }
+            }
+            Completion::ArtifactsListed(generation, result) => {
+                if self.focus == Focus::Artifacts {
+                    self.artifacts.complete(generation, result);
+                    self.dirty = true;
                 }
             }
             Completion::BoardRead {
@@ -1521,7 +1545,7 @@ impl App {
     ) {
         self.finish_mutation();
         if cycle {
-            if self.focus != Focus::Board {
+            if !matches!(self.focus, Focus::Board | Focus::Artifacts) {
                 self.apply_next_thinking(id, result);
             }
             return;
@@ -1557,7 +1581,9 @@ impl App {
                 }
                 return;
             }
-            if self.focus == Focus::Board || revision != self.editor_revision {
+            if matches!(self.focus, Focus::Board | Focus::Artifacts)
+                || revision != self.editor_revision
+            {
                 return;
             }
             (String::new(), revision)

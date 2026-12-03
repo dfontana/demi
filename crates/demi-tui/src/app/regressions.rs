@@ -2188,7 +2188,7 @@ fn leader_inbox_and_resume_all_do_not_require_a_selection() {
 #[test]
 fn leader_remaps_do_not_leave_old_aliases() {
     let mut app = app();
-    for event in [key('a'), key('p'), key('k'), key('d'), key('B')] {
+    for event in [key('p'), key('k'), key('d'), key('B')] {
         app.key(key(' '));
         app.key(event);
         assert_eq!(app.notice_text(), "Unknown leader key", "{event:?}");
@@ -2212,6 +2212,133 @@ fn leader_remaps_do_not_leave_old_aliases() {
     assert_eq!(app.focus, Focus::Transcript, "bare r no longer opens Inbox");
     app.key(key('?'));
     assert!(app.help, "bare ? still opens help");
+}
+
+#[test]
+fn artifacts_leader_lists_selected_creator_and_copies_the_highlighted_receipt() {
+    use demi_protocol::artifact::{ArtifactListResult, ArtifactReceipt, ArtifactStatus};
+    use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Default, Clone)]
+    struct Clipboard(Rc<RefCell<Vec<String>>>);
+    impl crate::clipboard::TextClipboard for Clipboard {
+        fn set_text(&mut self, text: String) -> Result<(), String> {
+            self.0.borrow_mut().push(text);
+            Ok(())
+        }
+    }
+
+    let mut app = app();
+    let clipboard = Clipboard::default();
+    app.clipboard = Box::new(clipboard.clone());
+    app.selected = Some("agent-b".into());
+    app.key(key(' '));
+    app.key(KeyEvent::new(
+        CrosstermKeyCode::Char('A'),
+        KeyModifiers::SHIFT,
+    ));
+    assert_eq!(app.notice_text(), "Unknown leader key");
+    assert!(app.artifacts.take_due().is_none());
+    app.key(key(' '));
+    app.key(key('a'));
+    let Some(Work::ArtifactsList {
+        generation,
+        creator,
+    }) = app.artifacts.take_due()
+    else {
+        panic!("open requests an artifacts list");
+    };
+    assert_eq!(creator, AgentId::from("agent-b"));
+    assert!(app.artifacts.take_due().is_none());
+    assert!(screen(&mut app, 80, 10).contains("Loading artifacts"));
+    let url = "http://127.0.0.1:4873/r/item-b/";
+    app.complete(Completion::ArtifactsListed(
+        generation,
+        Ok(ArtifactListResult {
+            status: ArtifactStatus::Ready,
+            catalog_url: Some("http://127.0.0.1:4873/i/catalog/".into()),
+            receipts: [None, Some(url)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, url)| ArtifactReceipt {
+                    creator: creator.clone(),
+                    key: format!("report-{i}"),
+                    title: format!("Report {i}"),
+                    entry: "index.html".into(),
+                    updated_at_ms: 0,
+                    url: url.map(str::to_owned),
+                })
+                .collect(),
+        }),
+    ));
+    assert!(screen(&mut app, 80, 10).contains("Artifacts · agent-b"));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(clipboard.0.borrow().is_empty());
+    app.key(code(CrosstermKeyCode::Down));
+    assert!(screen(&mut app, 80, 6).contains("> Report 1"));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(&*clipboard.0.borrow(), &[url]);
+    assert!(app.pending.is_none());
+    assert!(app.artifacts.take_due().is_none());
+}
+
+#[test]
+fn artifacts_refresh_invalidates_inflight_receipts_and_close_ignores_late_replies() {
+    use demi_protocol::artifact::{ArtifactListResult, ArtifactStatus};
+
+    let mut app = app();
+    app.key(key(' '));
+    app.key(key('a'));
+    let Some(Work::ArtifactsList {
+        generation: first, ..
+    }) = app.artifacts.take_due()
+    else {
+        panic!()
+    };
+    app.key(ctrl('r'));
+    let Some(Work::ArtifactsList {
+        generation: second, ..
+    }) = app.artifacts.take_due()
+    else {
+        panic!()
+    };
+    app.complete(Completion::ArtifactsListed(
+        first,
+        Err("stale failure".into()),
+    ));
+    assert!(screen(&mut app, 80, 10).contains("Loading artifacts"));
+    app.complete(Completion::ArtifactsListed(
+        second,
+        Ok(ArtifactListResult {
+            status: ArtifactStatus::Off,
+            catalog_url: None,
+            receipts: vec![],
+        }),
+    ));
+    assert!(screen(&mut app, 80, 10).contains("Artifact hosting is off"));
+    app.key(code(CrosstermKeyCode::Esc));
+    app.complete(Completion::ArtifactsListed(
+        second,
+        Err("late failure".into()),
+    ));
+    assert_eq!(app.focus, Focus::Transcript);
+    assert_eq!(app.selected, Some("agent-a".into()));
+    assert!(app.artifacts.take_due().is_none());
+
+    app.key(key(' '));
+    app.key(key('a'));
+    let Some(Work::ArtifactsList {
+        generation: third, ..
+    }) = app.artifacts.take_due()
+    else {
+        panic!()
+    };
+    app.complete(Completion::ArtifactsListed(
+        third,
+        Err("List failed for now".into()),
+    ));
+    assert!(screen(&mut app, 80, 10).contains("Could not list artifacts: List failed for now"));
+    assert!(app.artifacts.take_due().is_none());
 }
 
 #[test]
@@ -2404,6 +2531,7 @@ fn nested_leader_renders_only_the_current_menu_and_routes_before_its_deadline() 
         "Leader",
         "o Operations",
         "b Boards",
+        "a Artifacts",
         "g Directors",
         "w Projects",
     ] {

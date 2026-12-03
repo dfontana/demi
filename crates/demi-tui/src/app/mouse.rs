@@ -172,6 +172,13 @@ impl App {
         if self.message_mouse(kind, at, now) || self.chat_header_mouse(kind, at) {
             return;
         }
+        if self.focus == Focus::Artifacts {
+            if let Some(delta) = wheel.filter(|_| self.hit_rects.artifact_rows.contains(at)) {
+                self.artifacts.move_selection(delta);
+                self.dirty = true;
+            }
+            return;
+        }
         if self.focus == Focus::Board {
             if let Some(delta) = wheel.filter(|_| self.hit_rects.board_content.contains(at)) {
                 let height = self.hit_rects.board_content.height as isize;

@@ -47,6 +47,31 @@ test("Pi injects owner authority for a worker without director capabilities", as
     assert.match(systemPrompt, /<demi_worker>[\s\S]*explicit standing delegation[\s\S]*<\/demi_worker>/);
     assert.doesNotMatch(systemPrompt, /<demi_director>/);
     assert.ok(!h.session.getAllTools().some(({ name }) => name === "director_create"));
+    assert.ok(!h.session.getAllTools().some(({ name }) => name === "artifact_publish"), "no stage, no tool");
+    assert.deepEqual(h.extensionErrors, []);
+    h.assertOffline();
+  } finally {
+    await h.close();
+  }
+});
+
+test("Pi exposes artifact publication with a stage and sends only bundle metadata", async () => {
+  const h = await createPiJourneyHarness("worker", true);
+  try {
+    assert.ok(h.session.getActiveToolNames().includes("artifact_publish"));
+    const params = { key: "status", title: "Status report", entry: "index.md", files: ["index.md", "diagram.png"] };
+    const results: { isError?: boolean; result?: { content?: { text?: string }[] } }[] = [];
+    h.session.subscribe((event) => {
+      const row = event as unknown as typeof results[number] & { type?: string; toolName?: string };
+      if (row.type === "tool_execution_end" && row.toolName === "artifact_publish") results.push(row);
+    });
+    h.script.tool("artifact_publish", params);
+    h.script.text("Done.");
+    await h.session.prompt("Publish the staged report.", NO_EXPANSION);
+    assert.deepEqual(h.peer.calls.filter(({ method }) => method === "artifacts.publish"),
+      [{ method: "artifacts.publish", params }]);
+    assert.equal(results[0]?.isError, false);
+    assert.equal(results[0]?.result?.content?.[0]?.text, "Published status: http://127.0.0.1:4873/r/fixture/");
     assert.deepEqual(h.extensionErrors, []);
     h.assertOffline();
   } finally {

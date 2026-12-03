@@ -360,9 +360,9 @@ fn nested_leader_popups_escape_timeout_and_reject_old_destructive_keys() {
     });
     assert!(!terminal.shown("Kill w1 now?") && !terminal.shown("Delete agent"));
 
-    // These old root-level chords used to attach, park, kill, remove, and
-    // open repo boards. They now close the root popup as unknown keys, without action.
-    for old_key in *b"apkdB" {
+    // Old root-level park, kill, delete, repo board and uppercase artifact
+    // shortcuts close the root popup as unknown keys, without action.
+    for old_key in *b"pkdBA" {
         terminal.key(b" ");
         terminal.wait_for("root leader popup", WAIT, |t| t.shown("o Operations"));
         terminal.key(&[old_key]);

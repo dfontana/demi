@@ -215,6 +215,7 @@ pub(crate) fn env(
     // these scope directories and has created and verified the fixed leaves.
     env.remove(env::CACHE_DIR);
     env.remove(env::SCRATCH_DIR);
+    env.remove(env::ARTIFACT_STAGE);
     if let Some(cache) = &places.cache {
         env.insert(env::CACHE_DIR.into(), cache.to_string_lossy().into_owned());
         env.insert(
@@ -273,6 +274,7 @@ pub(crate) fn unset(
     let mut unset = vec![
         env::CACHE_DIR.to_owned(),
         env::SCRATCH_DIR.to_owned(),
+        env::ARTIFACT_STAGE.to_owned(),
         env::CARGO_TARGET_DIR.to_owned(),
         env::CARGO_BUILD_TARGET_DIR.to_owned(),
         env::CARGO_BUILD_BUILD_DIR.to_owned(),
@@ -448,7 +450,8 @@ pub(crate) async fn create(
 ) -> Result<()> {
     let cfg = &d.cfg;
     crate::paths::private_dir(&cfg.paths.zmx_dir())?;
-    let env = env(cfg, rec, false, places)?;
+    let mut env = env(cfg, rec, false, places)?;
+    d.artifacts.stage_env(&rec.id, &mut env).await;
     let unset = unset(cfg, places, &env);
     // The helper takes the same lock as the RPC shim: one writer at a time.
     let helper = exec_argv(
@@ -626,6 +629,7 @@ mod tests {
         for (name, value) in [
             (env::CACHE_DIR, "/wrong/cache"),
             (env::SCRATCH_DIR, "/wrong/scratch"),
+            (env::ARTIFACT_STAGE, "/wrong/stage"),
             (env::CARGO_TARGET_DIR, "/wrong/target"),
             (env::CARGO_BUILD_TARGET_DIR, "/wrong/build"),
             (env::CARGO_BUILD_BUILD_DIR, "/wrong/build-dir"),
@@ -660,7 +664,8 @@ mod tests {
         for name in [env::TMPDIR, env::TMP, env::TEMP] {
             assert_eq!(resolved[name], cache.join("tmp").display().to_string());
         }
-        assert!(unset(&d.cfg, &places, &resolved).is_empty());
+        assert!(!resolved.contains_key(env::ARTIFACT_STAGE));
+        assert_eq!(unset(&d.cfg, &places, &resolved), [env::ARTIFACT_STAGE]);
     }
 
     #[test]

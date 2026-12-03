@@ -38,6 +38,18 @@ The daemon owns headless runs so closing a client doesn't kill the work. **Harne
 
 **Boards:** use pull-only notes for contracts and handoffs precisely so writing or mentioning someone does not inject prompts, start turns or notify them. A parent board belongs to the parent and its immediate children, not the whole tree; it goes away with the parent. A repository board is separate: directors qualify through verified dispatch or an explicit owner grant at creation. Distinct linked checkouts of the same verified local jj store can share notes; clones do not. A shared board adds no cross-tree control or result delivery. Notes aren't approvals or proof that a task ran.
 
+**Review artifacts:** the optional HTTP reader is distinct from coordination.
+It binds IPv4 loopback by default, or one validated local IPv4 address for a
+[trusted LAN name](OPERATIONS.md#review-artifacts). The configured origin is
+used for links, request authority checks and preview CSP. Only the Unix-socket API can import or remove a publication. It copies explicitly
+listed stage files into a bounded, disposable store; no HTTP request touches
+the workspace or stage. A random read link identifies the current bundle for
+one creator/key pair. Actual creator removal ends that link, not a change in
+writer or workspace state. The coordination registry is authoritative over
+artifact lifetime; startup reconciliation reclaims orphaned data. Authored
+content stays passive and separate from trusted viewer chrome. Capability
+links are not Unix identity or a sandbox.
+
 ## 6. Harness adapters
 
 Use tolerant decoding and preserve unknown records as diagnostic information, not executable commands. When upgrading Pi, re-check the [upstream assumptions](REFERENCE.md#pi-rpc) and fixture coverage rather than hard-gating untested harness versions. Reuse the harness's skills and extensions as-is; don't add Demi-specific behavior to unrelated extensions.

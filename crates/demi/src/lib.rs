@@ -10,6 +10,7 @@ macro_rules! out {
     ($($arg:tt)*) => { $crate::write_stdout(format_args!($($arg)*)) };
 }
 
+mod artifacts;
 mod attach;
 mod client;
 mod commands;
@@ -113,6 +114,8 @@ enum Cmd {
         #[arg(long)]
         delete_dir: bool,
     },
+    /// List or remove hosted review artifacts.
+    Artifacts(artifacts::ArtifactArgs),
     /// Exceptional operations for terminal recovery and cache maintenance.
     Ops {
         #[command(subcommand)]
@@ -370,6 +373,7 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
             }
             attach::run(paths, client, &agent, force)
         }
+        Some(Cmd::Artifacts(args)) => artifacts::run(paths, args),
         Some(cmd) => command(&mut Client::connect(paths)?, cmd),
     }
 }

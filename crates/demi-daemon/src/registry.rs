@@ -906,6 +906,16 @@ impl Registry {
         })
     }
 
+    pub(crate) fn agent_exists(&self, id: &AgentId) -> Result<bool> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
+                [&id.0],
+                |r| r.get(0),
+            )
+        })
+    }
+
     /// Whether `ancestor` is on the parent chain that starts at `start`
     /// (pass a target's parent: an agent is not its own descendant).
     pub fn has_ancestor(&self, start: Option<AgentId>, ancestor: &AgentId) -> Result<bool> {

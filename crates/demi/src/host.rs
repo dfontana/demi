@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::Lifecycle;
+use demi_protocol::artifact::{ArtifactListParams, ArtifactListResult};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CompactResult,
     ConfigureResult, ModelsResult,
@@ -176,6 +177,23 @@ impl demi_tui::Host for TuiHost {
                 demi_protocol::daemon::method::DIRECTOR_REPOS,
                 &demi_protocol::daemon::Empty::default(),
                 "decode director repository choices",
+            )
+        })
+    }
+
+    fn artifacts_list(&mut self, creator: &AgentId) -> Result<ArtifactListResult> {
+        self.rpc(|client| {
+            if !client.has_capability("artifacts.v1") {
+                return Err(CallError::message(
+                    "Artifacts are not supported by this daemon",
+                ));
+            }
+            client.request(
+                demi_protocol::daemon::method::ARTIFACTS_LIST,
+                &ArtifactListParams {
+                    creator: Some(creator.clone()),
+                },
+                "decode artifacts list",
             )
         })
     }

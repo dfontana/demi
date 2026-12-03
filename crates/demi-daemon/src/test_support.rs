@@ -71,6 +71,7 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
             launch_env: crate::config::LaunchEnv::default(),
             director: crate::config::Director::default(),
             idle_park_minutes: 20,
+            artifacts: None,
         },
         bus: broadcast::channel(16).0,
         notifications: crate::notifications::NotificationService::new(
@@ -87,6 +88,7 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
         started: Instant::now(),
         deliveries: crate::delivery::Router::default(),
         panels: Default::default(),
+        artifacts: Default::default(),
     })
 }
 

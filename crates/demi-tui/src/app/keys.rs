@@ -64,11 +64,15 @@ impl App {
         {
             return None;
         }
-        if self.focus == Focus::Board {
+        if matches!(self.focus, Focus::Board | Focus::Artifacts) {
             if self.help {
                 self.route_help_key(key);
             } else if !self.route_global_shortcut(key) {
-                self.board_key(key);
+                match self.focus {
+                    Focus::Board => self.board_key(key),
+                    Focus::Artifacts => self.artifacts_key(key),
+                    _ => unreachable!(),
+                }
             }
             return None;
         }
@@ -141,7 +145,7 @@ impl App {
         match focus {
             Focus::Inbox => self.inbox_key(key, worker),
             Focus::Input => self.input_key(key, worker),
-            Focus::Board => self.board_key(key),
+            Focus::Board | Focus::Artifacts => unreachable!("read-only pane already handled"),
             _ if self.shared_key(key) => {}
             Focus::Transcript => self.transcript_key(key),
             Focus::Directors | Focus::Projects => self.chat_header_key(key),
@@ -744,6 +748,10 @@ impl App {
                     },
                     status,
                 );
+                None
+            }
+            (LeaderAction::Artifacts, _) => {
+                self.open_artifacts();
                 None
             }
             (LeaderAction::Board, _) => {
@@ -1364,7 +1372,7 @@ impl App {
                 return;
             }
             Focus::Transcript | Focus::Directors | Focus::Projects | Focus::Inbox => Focus::Input,
-            Focus::Input | Focus::Board => Focus::Transcript,
+            Focus::Input | Focus::Board | Focus::Artifacts => Focus::Transcript,
         };
     }
 

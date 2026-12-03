@@ -40,6 +40,7 @@ pub(super) enum LeaderAction {
     Board,
     RepoBoards,
     Issues,
+    Artifacts,
 }
 
 struct LeaderBinding {
@@ -72,6 +73,7 @@ impl LeaderMenu {
         const ROOT: &[Binding] = &[
             Binding::new('o', Action::Open(LeaderMenu::Operations), "Operations"),
             Binding::new('b', Action::Open(LeaderMenu::Boards), "Boards"),
+            Binding::new('a', Action::Artifacts, "Artifacts"),
             Binding::new('e', Action::Review, "external review"),
             Binding::new('n', Action::NewDirector, "new root"),
             Binding::new('i', Action::Inbox, "inbox"),

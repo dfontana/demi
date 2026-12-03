@@ -134,6 +134,14 @@ export class JourneyPeer {
         if (accepted) this.reply(socket, request, {}); else this.replyError(socket, request, -32001, "journey peer refused this acknowledgement");
         return;
       }
+      case "artifacts.publish":
+        this.reply(socket, request, {
+          receipt: {
+            creator: "pi-journey-worker", key: params.key, title: params.title, entry: params.entry,
+            updated_at_ms: 1, url: "http://127.0.0.1:4873/r/fixture/",
+          }, created: true, warnings: [],
+        });
+        return;
       case "boards.repos": this.reply(socket, request, [{ repoId: "repo:1", repoRoot: "/repo" }]); return;
       case "boards.repoThreads": this.reply(socket, request, { items: [], next: null }); return;
       case "boards.repoPost": this.reply(socket, request, { threadId: "T1", postId: "P2" }); return;
@@ -224,7 +232,7 @@ export interface PiJourneyHarness {
   close(): Promise<void>;
 }
 
-export async function createPiJourneyHarness(role: "director" | "worker" = "director"): Promise<PiJourneyHarness> {
+export async function createPiJourneyHarness(role: "director" | "worker" = "director", artifactStage = false): Promise<PiJourneyHarness> {
   const piRoot = findPiRoot();
   assert.equal(JSON.parse(readFileSync(join(piRoot, "package.json"), "utf8")).version, PI_VERSION);
   const root = await mkdtemp(join(tmpdir(), "demi-pi-journey-"));
@@ -243,6 +251,8 @@ export async function createPiJourneyHarness(role: "director" | "worker" = "dire
     DEMI_AGENT_ID: agentId, DEMI_SOCKET: socketPath, DEMI_ROLE: role, DEMI_PARENT_ID: "",
     DEMI_DEPTH: role === "director" ? "0" : "1", DEMI_HEADLESS: "1", DEMI_RUNTIME_DIR: join(root, "runtime"),
   });
+  if (artifactStage) process.env.DEMI_ARTIFACT_STAGE = join(root, "stage");
+  else delete process.env.DEMI_ARTIFACT_STAGE;
   (globalThis as Record<symbol, unknown>)[ENV_PROVIDERS] = new Map([["journey", () => ({ PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT: "journey-env-snapshot" })]]);
 
   const peer = new JourneyPeer(socketPath);
@@ -270,7 +280,8 @@ export async function createPiJourneyHarness(role: "director" | "worker" = "dire
     await resourceLoader.reload();
     session = (await sdk.createAgentSession({ cwd, agentDir, model: JOURNEY_MODEL, thinkingLevel: "off", modelRuntime,
       settingsManager, resourceLoader, sessionManager: sdk.SessionManager.inMemory(cwd),
-      tools: BRIDGE_TOOLS.filter((name) => name !== "director_create" || role === "director") })).session;
+      tools: [...BRIDGE_TOOLS.filter((name) => name !== "director_create" || role === "director"),
+        ...(artifactStage ? ["artifact_publish"] : [])] })).session;
     const extensionErrors: ExtensionError[] = [];
     await session.bindExtensions({ mode: "rpc", onError(error) { extensionErrors.push(error); } });
     await waitFor(() => peer.bridgeHellos.length === 1, "installed bridge did not start");
@@ -334,7 +345,7 @@ function findPiRoot(): string {
 
 function saveEnvironment(): Map<string, string | undefined> {
   return new Map(["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "PI_CODING_AGENT_DIR",
-    "DEMI_AGENT_ID", "DEMI_SOCKET", "DEMI_ROLE", "DEMI_PARENT_ID", "DEMI_DEPTH", "DEMI_HEADLESS", "DEMI_RUNTIME_DIR"]
+    "DEMI_AGENT_ID", "DEMI_SOCKET", "DEMI_ROLE", "DEMI_PARENT_ID", "DEMI_DEPTH", "DEMI_HEADLESS", "DEMI_RUNTIME_DIR", "DEMI_ARTIFACT_STAGE"]
     .map((name) => [name, process.env[name]]));
 }
 

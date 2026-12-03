@@ -25,6 +25,7 @@ pub const PANEL_LAUNCH: &str = "DEMI_PANEL_LAUNCH";
 pub const CACHE_DIR: &str = "DEMI_CACHE_DIR";
 /// Disposable scratch below [`CACHE_DIR`], separate from durable state.
 pub const SCRATCH_DIR: &str = "DEMI_SCRATCH_DIR";
+pub const ARTIFACT_STAGE: &str = "DEMI_ARTIFACT_STAGE";
 
 /// Cargo's legacy environment alias for `build.target-dir`.
 pub const CARGO_TARGET_DIR: &str = "CARGO_TARGET_DIR";
@@ -42,6 +43,7 @@ pub const TEMP: &str = "TEMP";
 pub const STORAGE_ENV: &[&str] = &[
     CACHE_DIR,
     SCRATCH_DIR,
+    ARTIFACT_STAGE,
     CARGO_TARGET_DIR,
     CARGO_BUILD_TARGET_DIR,
     CARGO_BUILD_BUILD_DIR,

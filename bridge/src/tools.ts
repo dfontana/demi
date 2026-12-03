@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import type { AgentToolResult, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type as TypeBox } from "typebox";
 import type {
@@ -22,7 +23,8 @@ import { registerBoardTools } from "./boards.ts";
 
 
 /** Register Demi's model-callable tools using Pi's host TypeBox and registrar. */
-export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, director: boolean): void {
+export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, director: boolean, artifactStage?: string): void {
+  if (artifactStage && isAbsolute(artifactStage)) registerArtifactTool(pi, client);
   if (director) {
     pi.registerTool({
       name: "director_create",
@@ -342,6 +344,29 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
         content: [{ type: "text", text: formatRemoval(agent.name, removed) }],
         details: { agentId: agent.id, name: agent.name, ...removed },
       };
+    },
+  });
+}
+
+function registerArtifactTool(pi: ExtensionAPI, client: BridgeClient): void {
+  pi.registerTool({
+    name: "artifact_publish",
+    label: "Publish artifact",
+    description: "Publish a staged static review artifact. Copy only the intended files into $DEMI_ARTIFACT_STAGE/<key>; publication discloses those files to anyone with the returned link. Pass every staged filename explicitly, including the entry, relative to the key directory. Reuse the same key for revisions and cite the returned URL. If the owner needs to keep the artifact after this agent is removed, save a separate copy.",
+    promptSnippet: "Publish selected staged files for owner review, or revise the same link by reusing the key.",
+    parameters: TypeBox.Object({
+      key: TypeBox.String({ description: "Stable logical key and name of the stage subdirectory" }),
+      title: TypeBox.String({ description: "Owner-visible title" }),
+      entry: TypeBox.String({ description: "Entry file relative to the key directory" }),
+      files: TypeBox.Array(TypeBox.String(), { minItems: 1, description: "Exact files to publish, relative to the key directory; includes the entry" }),
+    }, { additionalProperties: false }),
+    async execute(_toolCallId, { key, title, entry, files }, signal) {
+      const result = await client.callWith(method.ARTIFACTS_PUBLISH, { key, title, entry, files }, {
+        signal, deadline: Date.now() + 30_000,
+      });
+      const link = result.receipt.url ?? "(no viewer link)";
+      const summary = [`${result.created ? "Published" : "Updated"} ${result.receipt.key}: ${link}`, ...result.warnings];
+      return { content: [{ type: "text", text: summary.join("\n") }], details: result };
     },
   });
 }

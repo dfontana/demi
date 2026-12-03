@@ -723,6 +723,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         "director.repo-choices.v1".into(),
         "boards.repo.v1".into(),
         project::CAPABILITY.into(),
+        "artifacts.v1".into(),
     ];
     if h.client == ClientKind::Tui
         && h.agent_id.is_none()
@@ -1113,6 +1114,27 @@ fn authorize_workspace_forget(
     Ok(())
 }
 
+fn artifact_scope(
+    d: &Daemon,
+    kind: Option<ClientKind>,
+    caller: Option<&AgentId>,
+    selected: Option<AgentId>,
+) -> std::result::Result<Option<AgentId>, RpcError> {
+    if is_owner_client(kind, caller) {
+        return Ok(selected);
+    }
+    if let Some(caller) = caller
+        && matches!(kind, Some(ClientKind::Bridge | ClientKind::Cli))
+        && selected.as_ref().is_none_or(|id| id == caller)
+    {
+        caller_agent(d, caller)?;
+        return Ok(Some(caller.clone()));
+    }
+    Err(refused(
+        "artifacts are scoped to their creator or the owner",
+    ))
+}
+
 async fn call(
     d: &Arc<Daemon>,
     method: &str,
@@ -1148,6 +1170,33 @@ async fn call(
                 d.publish_replayed_row(&p.lead_id);
             }
             ok(Empty::default())
+        }
+        rpc_method::ARTIFACTS_PUBLISH => {
+            let creator = caller_id
+                .filter(|_| caller_kind == Some(ClientKind::Bridge))
+                .ok_or_else(|| refused("only the creator's Demi bridge can publish artifacts"))?;
+            caller_agent(d, &creator)?;
+            let result = crate::artifacts::Artifacts::publish(d.clone(), creator, params(p)?)
+                .await
+                .map_err(refused)?;
+            ok(result)
+        }
+        rpc_method::ARTIFACTS_LIST => {
+            let p: demi_protocol::artifact::ArtifactListParams = params(p)?;
+            let owner = is_owner_client(caller_kind, caller_id.as_ref());
+            let creator = artifact_scope(d, caller_kind, caller_id.as_ref(), p.creator)?;
+            ok(crate::artifacts::Artifacts::list(d.clone(), creator, owner)
+                .await
+                .map_err(refused)?)
+        }
+        rpc_method::ARTIFACTS_REMOVE => {
+            let p: demi_protocol::artifact::ArtifactRemoveParams = params(p)?;
+            let creator = artifact_scope(d, caller_kind, caller_id.as_ref(), p.creator)?
+                .ok_or_else(|| refused("specify the artifact creator"))?;
+            let removed = crate::artifacts::Artifacts::remove_key(d.clone(), creator, p.key)
+                .await
+                .map_err(refused)?;
+            ok(demi_protocol::artifact::ArtifactRemoveResult { removed })
         }
         rpc_method::BOARDS_THREADS => {
             board_rpc::call(p, |p| d.reg.boards_threads(caller_id.as_ref(), p))

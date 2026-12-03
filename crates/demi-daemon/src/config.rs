@@ -174,6 +174,7 @@ pub(crate) struct Settings {
     pub defaults: Defaults,
     pub launch_env: LaunchEnv,
     pub director: Director,
+    pub artifacts: Option<ArtifactsConfig>,
 }
 
 /// `[director]`: settings specific to director roots, not worker agents
@@ -220,6 +221,14 @@ struct FileConfig {
     launch: RawEnvTable,
     repos: BTreeMap<String, RawEnvTable>,
     director: Director,
+    artifacts: Option<ArtifactsConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArtifactsConfig {
+    pub port: std::num::NonZeroU16,
+    pub host: Option<String>,
 }
 
 // Keep the push endpoint/topic daemon-local, not in the public hello schema.
@@ -315,6 +324,7 @@ pub(crate) fn read_settings(path: &Path) -> Result<Settings> {
         defaults,
         launch_env,
         director,
+        artifacts: parsed.artifacts,
     })
 }
 
@@ -960,6 +970,23 @@ fn parse_launch_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifacts_only_accept_a_nonzero_port() {
+        let port = |text: &str| {
+            toml::from_str::<FileConfig>(text).map(|c| c.artifacts.map(|a| a.port.get()))
+        };
+        assert_eq!(port("").unwrap(), None);
+        assert_eq!(port("[artifacts]\nport = 4873").unwrap(), Some(4873));
+        for table in [
+            "[artifacts]",
+            "[artifacts]\nport = 0",
+            "[artifacts]\nport = 65536",
+            "[artifacts]\nport = 4873\naddress = '0.0.0.0'",
+        ] {
+            assert!(port(table).is_err(), "accepted {table}");
+        }
+    }
 
     #[test]
     fn defaults_and_supported_config_values_are_validated() {

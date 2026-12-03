@@ -1,4 +1,5 @@
 use demi_protocol::agent::{AgentRow, Lifecycle};
+use demi_protocol::artifact::ArtifactListResult;
 use demi_protocol::board::{
     BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
     RepoBoard, RepoThreadParams, RepoThreadSummary, RepoThreadsParams,
@@ -133,6 +134,10 @@ pub trait Host {
     ) -> OperationResult<SpawnResult>;
     fn director_repos(&mut self) -> Result<Vec<DirectorRepo>, String> {
         Err("Director repository choices unavailable".into())
+    }
+    /// Fetch the selected creator's receipts on demand; artifacts are never pushed.
+    fn artifacts_list(&mut self, _: &AgentId) -> Result<ArtifactListResult, String> {
+        Err("Artifacts unavailable".into())
     }
     /// Fetch one bounded board view on demand; boards are never pushed.
     fn board_read(&mut self, request: BoardRead) -> Result<BoardReadResult, String>;

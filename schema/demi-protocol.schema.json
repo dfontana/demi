@@ -243,6 +243,33 @@
       "result": {
         "$ref": "#/$defs/RepoPostReceipt"
       }
+    },
+    "artifacts.publish": {
+      "constant": "ARTIFACTS_PUBLISH",
+      "params": {
+        "$ref": "#/$defs/ArtifactPublishParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ArtifactPublishResult"
+      }
+    },
+    "artifacts.list": {
+      "constant": "ARTIFACTS_LIST",
+      "params": {
+        "$ref": "#/$defs/ArtifactListParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ArtifactListResult"
+      }
+    },
+    "artifacts.remove": {
+      "constant": "ARTIFACTS_REMOVE",
+      "params": {
+        "$ref": "#/$defs/ArtifactRemoveParams"
+      },
+      "result": {
+        "$ref": "#/$defs/ArtifactRemoveResult"
+      }
     }
   },
   "$defs": {
@@ -5295,6 +5322,171 @@
       "required": [
         "threadId",
         "postId"
+      ]
+    },
+    "ArtifactPublishParams": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "title",
+        "entry",
+        "files"
+      ]
+    },
+    "ArtifactPublishResult": {
+      "type": "object",
+      "properties": {
+        "receipt": {
+          "$ref": "#/$defs/ArtifactReceipt"
+        },
+        "created": {
+          "type": "boolean"
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "receipt",
+        "created",
+        "warnings"
+      ]
+    },
+    "ArtifactReceipt": {
+      "type": "object",
+      "properties": {
+        "creator": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "key": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "entry": {
+          "type": "string"
+        },
+        "updated_at_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "creator",
+        "key",
+        "title",
+        "entry",
+        "updated_at_ms"
+      ]
+    },
+    "ArtifactListParams": {
+      "type": "object",
+      "properties": {
+        "creator": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ArtifactListResult": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/ArtifactStatus"
+        },
+        "catalog_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "receipts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ArtifactReceipt"
+          }
+        }
+      },
+      "required": [
+        "status",
+        "receipts"
+      ]
+    },
+    "ArtifactStatus": {
+      "type": "string",
+      "enum": [
+        "off",
+        "ready",
+        "unavailable"
+      ]
+    },
+    "ArtifactRemoveParams": {
+      "type": "object",
+      "properties": {
+        "creator": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "key": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key"
+      ]
+    },
+    "ArtifactRemoveResult": {
+      "type": "object",
+      "properties": {
+        "removed": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "removed"
       ]
     }
   }

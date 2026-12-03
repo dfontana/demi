@@ -2,6 +2,9 @@
 //! deadlines and refusal strings remain in the blocking client.
 
 use demi_protocol::agent::{AgentRow, SpawnSpec};
+use demi_protocol::artifact::{
+    ArtifactListParams, ArtifactListResult, ArtifactRemoveParams, ArtifactRemoveResult,
+};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams, AttachStatus};
 use demi_protocol::board::{
     BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
@@ -48,6 +51,20 @@ impl Client {
         label: &str,
     ) -> CallResult<R> {
         self.request(method, &IdParams { id: id.clone() }, label)
+    }
+
+    pub(crate) fn artifacts_list(
+        &mut self,
+        params: ArtifactListParams,
+    ) -> CallResult<ArtifactListResult> {
+        self.request(method::ARTIFACTS_LIST, &params, "decode artifact list")
+    }
+
+    pub(crate) fn artifacts_remove(
+        &mut self,
+        params: ArtifactRemoveParams,
+    ) -> CallResult<ArtifactRemoveResult> {
+        self.request(method::ARTIFACTS_REMOVE, &params, "decode artifact removal")
     }
 
     pub(crate) fn daemon_status(&mut self) -> CallResult<DaemonStatus> {

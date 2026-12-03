@@ -766,7 +766,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,artifact_publish"
     );
     assert!(argv.windows(2).any(|pair| pair == ["--mcp", "linear"]));
     // Pi discovers the owner's APPEND_SYSTEM.md itself.
@@ -789,7 +789,7 @@ fn dispatch_options_and_config_defaults_reach_every_launch() {
     assert_eq!(arg("--thinking"), "high");
     assert_eq!(
         arg("--tools"),
-        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post"
+        "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,artifact_publish"
     );
     assert_eq!(arg("--mcp"), "linear");
 }

@@ -11,7 +11,9 @@ publish.workspace = true
 demi-adapters = { path = "../demi-adapters" }
 demi-protocol = { path = "../demi-protocol" }
 etcetera.workspace = true
-nix = { workspace = true, features = ["time"] }
+nix = { workspace = true, features = ["time", "net"] }
+# Already locked through the TUI's clipboard stack.
+gethostname = "=1.1.0"
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -23,6 +25,17 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sy
 tempfile.workspace = true
 thiserror.workspace = true
 rustix = { workspace = true, features = ["event", "process", "stdio", "system"] }
+anyhow = "=1.0.104"
+base64.workspace = true
+getrandom = "=0.4.3"
+axum = { version = "=0.8.9", default-features = false, features = ["tokio", "http1"] }
+tower-http = { version = "=0.6.11", default-features = false, features = ["set-header"] }
+hyper = { version = "=1.13.0", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "service"] }
+pulldown-cmark = { workspace = true, features = ["html"] }
+merman.workspace = true
+html5ever = "=0.40.1"
+cssparser = "=0.38.0"
 
 [lints]
 workspace = true

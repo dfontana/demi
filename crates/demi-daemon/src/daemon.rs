@@ -79,6 +79,7 @@ pub struct Config {
     /// `[director]` (DESIGN §10). Read at start, like `launch_env`.
     pub director: crate::config::Director,
     pub idle_park_minutes: u32,
+    pub(crate) artifacts: Option<crate::config::ArtifactsConfig>,
 }
 
 impl Config {
@@ -125,6 +126,7 @@ impl Config {
             launch_env: settings.launch_env,
             director: settings.director,
             idle_park_minutes,
+            artifacts: settings.artifacts,
         })
     }
 }
@@ -149,6 +151,7 @@ pub struct Daemon {
     pub started: Instant,
     pub deliveries: crate::delivery::Router,
     pub(crate) panels: crate::panel::Hub,
+    pub(crate) artifacts: crate::artifacts::Artifacts,
 }
 
 impl Daemon {
@@ -234,7 +237,11 @@ impl Daemon {
     }
 
     /// Called inside the agent actor, serialized with send/resume/attach.
-    pub async fn remove(&self, id: &AgentId, workspace: RemoveWorkspace) -> Result<RemoveResult> {
+    pub async fn remove(
+        self: &Arc<Self>,
+        id: &AgentId,
+        workspace: RemoveWorkspace,
+    ) -> Result<RemoveResult> {
         let rec = self.reg.require_agent(id)?;
         if rec.role == Role::Director {
             if !rec.is_root_director() || rec.depth != 0 {
@@ -330,7 +337,7 @@ impl Daemon {
         for launch in self.reg.launches(id)? {
             crate::history::prune_launch(&self.cfg.paths.agent_dir(id), launch.n)?;
         }
-        self.reg.remove_agent(id)?;
+        crate::artifacts::Artifacts::delete_creator(self.clone(), id.clone()).await?;
         self.agents.lock().unwrap().remove(id);
         Ok(RemoveResult {
             workspace_id: rec.workspace_id,
@@ -1792,6 +1799,7 @@ pub fn run(cfg: Config) -> Result<()> {
             cfg.notify,
             cfg.desktop_notify_command.clone(),
         );
+        let (artifacts, viewer) = crate::artifacts::Artifacts::open(&cfg, &reg).await;
         let d = Arc::new(Daemon {
             cfg,
             reg,
@@ -1807,6 +1815,7 @@ pub fn run(cfg: Config) -> Result<()> {
             started: Instant::now(),
             deliveries: crate::delivery::Router::default(),
             panels: Default::default(),
+            artifacts,
         });
         tokio::select! {
             biased;
@@ -1818,6 +1827,8 @@ pub fn run(cfg: Config) -> Result<()> {
             }
             result = d.reconcile() => result?,
         }
+        let viewer = viewer
+            .map(|listener| tokio::spawn(crate::artifacts::Artifacts::serve(d.clone(), listener)));
         d.push.start(&d);
         d.push.check(&d, Instant::now());
         // Queued intents are explicit pending requests, not interrupted turns.
@@ -1861,7 +1872,12 @@ pub fn run(cfg: Config) -> Result<()> {
         // even if there are no actors to drain.
         tokio::join!(
             d.await_shutdown(),
-            tokio::time::sleep(Duration::from_millis(50))
+            tokio::time::sleep(Duration::from_millis(50)),
+            async {
+                if let Some(viewer) = viewer {
+                    let _ = viewer.await;
+                }
+            }
         );
         let _ = std::fs::remove_file(&sock);
         Ok(())
