@@ -1140,7 +1140,16 @@ fn compact_tree_wheel_moves_highlight_and_viewport_one_row_without_switching_cha
     let (world, peer, mut terminal) = adversarial_world("mobile-wheel", 15, 36);
     terminal.key(b"idraft-under-chooser\x1b[27u");
     wait_shown(&mut terminal, "draft-under-chooser");
-    for (key, title) in [(b"d", "Directors"), (b"p", "Projects")] {
+    terminal.key(b"p");
+    assert!(terminal.shown("draft-under-chooser") && !terminal.shown("Projects"));
+    terminal.key(b"%d");
+    terminal.wait_for("Normal d deletes the draft selection", WAIT, |t| {
+        !t.shown("draft-under-chooser") && !t.shown("Directors")
+    });
+    terminal.key(b"u");
+    wait_shown(&mut terminal, "draft-under-chooser");
+
+    for (key, title) in [(b" g", "Directors"), (b" w", "Projects")] {
         terminal.key(key);
         wait_shown(&mut terminal, title);
         let rows = terminal.screen_rows();
@@ -1172,7 +1181,7 @@ fn compact_tree_wheel_moves_highlight_and_viewport_one_row_without_switching_cha
             !t.shown(title) && t.shown("to w1") && t.shown("draft-under-chooser")
         });
     }
-    terminal.key(b"p");
+    terminal.key(b" w");
     wait_shown(&mut terminal, "Projects");
     let first_row = terminal
         .screen_rows()
@@ -2193,7 +2202,7 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
     tui.wait_for("primary transcript ready", WAIT, |t| {
         t.shown("to director ·")
     });
-    tui.send(b"pj\r");
+    tui.send(b" wj\r");
     tui.wait_for("child selected from Projects", WAIT, |t| {
         t.shown("to rail-child ·")
     });
@@ -2239,7 +2248,7 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
         t.shown("to rail-child ·") && t.shown("Descendant draft") && !t.shown("Peer draft")
     };
     // The Directors chooser switches real roots and restores each saved chat.
-    tui.send(b"\x1b[27udk\r");
+    tui.send(b"\x1b[27u gk\r");
     tui.wait_for(
         "director chooser restores the child and only its draft",
         WAIT,

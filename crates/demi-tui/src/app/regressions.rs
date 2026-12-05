@@ -2263,7 +2263,16 @@ fn leader_sequence_succeeds_before_its_deadline() {
     assert!(app.leader_deadline.is_some());
 
     let popup = screen(&mut app, 80, 24);
-    for pair in ["attach", "inbox", "park", "kill", "resume all"] {
+    for pair in [
+        "attach",
+        "inbox",
+        "p park",
+        "kill",
+        "resume all",
+        "d remove",
+        "g Directors",
+        "w Projects",
+    ] {
         assert!(popup.contains(pair), "missing {pair}: {popup}");
     }
     assert!(!popup.lines().last().unwrap().contains("Leader"), "{popup}");
@@ -2294,6 +2303,14 @@ fn clipped_leader_can_scroll_without_dispatching_or_starting_a_drag() {
     assert!(app.transcript_drag.is_none() && app.pending.is_none());
     app.key(code(CrosstermKeyCode::Up));
     assert_eq!(app.leader_scroll, 2);
+    for _ in 0..help::LEADER.len() {
+        app.key(code(CrosstermKeyCode::Down));
+    }
+    let end = screen(&mut app, 28, 9);
+    assert!(
+        end.contains("g Directors") && end.contains("w Projects"),
+        "{end}"
+    );
     app.key(code(CrosstermKeyCode::Esc));
     assert!(app.leader_deadline.is_none());
     assert_eq!(app.leader_scroll, 0);
@@ -2543,8 +2560,8 @@ fn project_picker_orders_indented_deep_chats_and_can_open_the_exact_agent() {
 #[test]
 fn chat_chooser_wheel_moves_through_lists_that_fit_and_only_confirms_on_enter_or_tap() {
     for (open, first, second, target) in [
-        ('d', "› director", "› peer-director", "peer-director"),
-        ('p', "› D General", "› ▸ worker-1", "worker-1"),
+        ('g', "› director", "› peer-director", "peer-director"),
+        ('w', "› D General", "› ▸ worker-1", "worker-1"),
     ] {
         let mut app = nested_app();
         app.agents.retain(|agent| agent.id.0 != "solo");
@@ -2552,6 +2569,7 @@ fn chat_chooser_wheel_moves_through_lists_that_fit_and_only_confirms_on_enter_or
         peer.role = Role::Director;
         app.agents.push(peer);
         app.editor.set_text("keep this draft");
+        app.key(key(' '));
         app.key(key(open));
         let before = screen(&mut app, 36, 15);
         let y = before
@@ -2577,7 +2595,7 @@ fn chat_chooser_wheel_moves_through_lists_that_fit_and_only_confirms_on_enter_or
         assert_eq!(screen(&mut app, 36, 15), before);
         app.mouse(MouseEventKind::ScrollDown, x, y);
         let after = screen(&mut app, 36, 15);
-        if open == 'd' {
+        if open == 'g' {
             app.key(code(CrosstermKeyCode::Enter));
         } else {
             let y = after
@@ -4945,24 +4963,59 @@ fn footer_omits_the_active_pane_name() {
 }
 
 #[test]
-fn global_chat_shortcuts_respect_editing_and_existing_modal_keys() {
+fn leader_chat_shortcuts_open_the_exact_chooser_without_editing_or_sending() {
     let mut app = nested_app();
     app.focus = Focus::Input;
     app.key(code(CrosstermKeyCode::Esc));
     app.editor.set_text("keep me");
-    for focus in [Focus::Transcript, Focus::Input, Focus::Inbox, Focus::Board] {
+    for focus in [
+        Focus::Transcript,
+        Focus::Input,
+        Focus::Directors,
+        Focus::Projects,
+        Focus::Inbox,
+    ] {
         app.focus = focus;
-        for shortcut in ['d', 'p'] {
+        for (shortcut, title) in [('g', " Directors "), ('w', " Projects · director ")] {
+            app.key(key(' '));
+            app.key(repeat(CrosstermKeyCode::Char(shortcut)));
+            assert!(!app.chat_header.is_open(), "repeat must not open {title}");
+            app.key(key(' '));
             app.key(key(shortcut));
             assert!(app.chat_header.is_open(), "{focus:?} {shortcut}");
-            app.key(key('q'));
-            assert!(app.quit_confirmation.is_none());
+            assert!(screen(&mut app, 80, 24).contains(title), "{title}");
+            type_text(&mut app, "q gw");
+            assert!(app.quit_confirmation.is_none() && app.leader_deadline.is_none());
             app.key(code(CrosstermKeyCode::Esc));
             assert_eq!(app.focus, focus);
             assert_eq!(app.editor.text(), "keep me");
+            assert_eq!(app.selected, Some("director".into()));
+            assert!(app.pending.is_none());
         }
     }
+}
+
+#[test]
+fn normal_d_and_p_do_not_open_choosers_and_space_respects_editor_modes() {
+    let mut app = nested_app();
     app.focus = Focus::Input;
+    app.key(code(CrosstermKeyCode::Esc));
+    app.editor.set_text("keep until deleted");
+    app.key(key('p'));
+    assert!(!app.chat_header.is_open());
+    assert_eq!(app.editor.text(), "keep until deleted");
+    app.key(key('%'));
+    app.key(key('d'));
+    assert!(!app.chat_header.is_open());
+    assert_eq!(app.editor.text(), "");
+
+    app.key(key('v'));
+    for sequence in [" g", " w"] {
+        type_text(&mut app, sequence);
+        assert!(!app.chat_header.is_open(), "Select mode guards {sequence}");
+        assert_eq!(app.editor.mode(), Mode::Select);
+    }
+    app.key(code(CrosstermKeyCode::Esc));
     app.editor.set_text("");
     for ch in ['i', 'd', 'p', 'q'] {
         app.key(key(ch));

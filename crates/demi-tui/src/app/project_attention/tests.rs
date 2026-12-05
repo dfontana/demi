@@ -120,7 +120,8 @@ fn header_and_chooser_show_grouped_new_only_on_project_leads() {
     let view = draw(&mut app, 80, 24);
     assert!(view.contains("New · General"));
     assert!(!view.contains(READ_HINT));
-    key(&mut app, KeyCode::Char('p'));
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Char('w'));
     let view = draw(&mut app, 80, 24);
     assert!(view.lines().any(|line| line.contains("lead New")), "{view}");
     assert!(!view.contains("General New"));
@@ -147,7 +148,8 @@ fn matching_nontruncated_reply_clears_only_with_a_painted_live_tail() {
     draw(&mut app, 80, 24);
     assert!(app.project_work().is_none(), "the composer is focused");
     app.focus = Focus::Transcript;
-    key(&mut app, KeyCode::Char('p'));
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Char('w'));
     draw(&mut app, 80, 24);
     assert!(
         !matches!(app.project_work(), Some(Work::SeeLeadReplies(_))),
@@ -322,7 +324,8 @@ fn compact_pill_retains_separate_gap_and_new_badges() {
     let view = draw(&mut app, 28, 24);
     let header = view.lines().next().unwrap();
     assert!(header.contains("! New"), "{header}");
-    key(&mut app, KeyCode::Char('p'));
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Char('w'));
     assert!(
         draw(&mut app, 80, 24)
             .lines()
@@ -423,7 +426,8 @@ fn directors_picker_discovers_new_in_another_root_without_switching() {
         "other roots are not polled on sight"
     );
     draw(&mut app, 80, 24);
-    key(&mut app, KeyCode::Char('d'));
+    key(&mut app, KeyCode::Char(' '));
+    key(&mut app, KeyCode::Char('g'));
     assert!(
         matches!(app.project_work(), Some(Work::NewLeadReplies(root)) if root == "peer".into())
     );

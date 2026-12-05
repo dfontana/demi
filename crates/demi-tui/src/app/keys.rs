@@ -152,11 +152,6 @@ impl App {
         }
         // Consume repeats without opening an overlay or falling back to the editor.
         match key.code {
-            CrosstermKeyCode::Char(c @ ('d' | 'p')) => {
-                if is_shortcut_press(key) {
-                    self.open_chat_shortcut(c == 'd');
-                }
-            }
             CrosstermKeyCode::Char('q') => {
                 if is_shortcut_press(key) {
                     self.quit_confirmation = Some(Confirmation::new(
@@ -684,6 +679,12 @@ impl App {
             }
             (LeaderAction::NewDirector, _) => {
                 self.open_director_create();
+                None
+            }
+            (LeaderAction::Directors | LeaderAction::Projects, _) => {
+                if is_shortcut_press(key) && self.global_shortcuts_available() {
+                    self.open_chat_shortcut(binding.action == LeaderAction::Directors);
+                }
                 None
             }
             (LeaderAction::Park, Some(id)) => {

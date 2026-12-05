@@ -17,6 +17,7 @@ use pty::{ESC, TuiPty};
 const LEAD: &str = "DesignLead";
 const OTHER: &str = "ReleaseLead";
 const PICKER: &str = "Projects · director";
+const OPEN_PROJECTS: &[u8] = b" w";
 const READ: &str = "New · r read";
 const READER: &str = "New project reply";
 
@@ -198,7 +199,7 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
     declare_push(&world, &push, "I got the settings verdict.", None);
 
     let mut first = open_tui(&world);
-    first.key(b"p");
+    first.key(OPEN_PROJECTS);
     show(&mut first, PICKER);
     first.key(b"j\r");
     show(&mut first, &format!("to {LEAD} ·"));
@@ -228,7 +229,7 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
 
     let mut tui = open_tui(&world);
     show(&mut tui, "New · General");
-    tui.key(b"p");
+    tui.key(OPEN_PROJECTS);
     show(&mut tui, &format!("{LEAD} New"));
     assert_eq!(replies(&mut owner, &root, &lead), unseen);
     tui.key(b"j\r");
@@ -251,7 +252,7 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
             3,
             "Check label uniqueness",
             "Every label is distinct.",
-            b"p".as_slice(),
+            OPEN_PROJECTS,
         ),
     ] {
         let gate = gate_before_assistant(&world, "worker", pi_text_exchange(prompt, reply));
@@ -261,13 +262,13 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
         let finish = gate.wait_for_peer();
         transcript_focus(&mut tui);
         tui.key(suspend);
-        if suspend == b"p" {
+        if suspend == OPEN_PROJECTS {
             show(&mut tui, PICKER);
         }
         finish.release();
         await_message(&mut owner, &root, "user_message_chunk", &push);
         owner.idle(&root);
-        if suspend == b"p" {
+        if suspend == OPEN_PROJECTS {
             show(&mut tui, &format!("{LEAD} New"));
             tui.key(b"k"); // highlight General without selecting or closing the chooser
             show(&mut tui, "› D General");
@@ -278,7 +279,12 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
             });
         }
         assert_eq!(new_leads(&mut owner, &root), json!([lead]));
-        tui.key(if suspend == b"p" { ESC } else { b"\x1b[I" }); // Esc or xterm focus-in
+        // Esc closes the chooser; xterm focus-in restores terminal focus.
+        tui.key(if suspend == OPEN_PROJECTS {
+            ESC
+        } else {
+            b"\x1b[I"
+        });
         wait_clear(&mut tui, &mut owner, &root, &lead, reply);
     }
 

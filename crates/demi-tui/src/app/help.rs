@@ -12,6 +12,8 @@ pub(super) enum LeaderAction {
     Attach,
     Review,
     NewDirector,
+    Directors,
+    Projects,
     Inbox,
     Park,
     Kill,
@@ -55,6 +57,8 @@ pub(super) const LEADER: &[LeaderBinding] = &[
     LeaderBinding::new('B', LeaderAction::RepoBoards, "Repo boards"),
     LeaderBinding::new('l', LeaderAction::Issues, "Issue details"),
     LeaderBinding::new('d', LeaderAction::Remove, "remove"),
+    LeaderBinding::new('g', LeaderAction::Directors, "Directors"),
+    LeaderBinding::new('w', LeaderAction::Projects, "Projects"),
 ];
 
 const HELP: &[(&str, &[(&str, &str)])] = &[
@@ -72,11 +76,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     ),
     (
         "Normal mode",
-        &[
-            ("d / p", "open Directors / Projects"),
-            ("q", "confirm quit"),
-            ("m", "read the current notice"),
-        ],
+        &[("q", "confirm quit"), ("m", "read the current notice")],
     ),
     (
         "Transcript",
