@@ -204,6 +204,7 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
     let mut owner = world.client();
     let root = ensure_director(&mut owner);
     let lead = spawn_lead(&world, &root, LEAD);
+    spawn_lead(&world, &root, OTHER);
 
     let prompt = "Check the staged settings";
     let reply = "Staged settings are consistent.";
@@ -242,10 +243,12 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
 
     let mut tui = open_tui(&world);
     show(&mut tui, "New · General");
+    choose_project(&mut tui, b"jj\r", OTHER);
+    assert!(!tui.shown(&format!("New · {OTHER}")));
     tui.key(OPEN_PROJECTS);
     show(&mut tui, &format!("{LEAD} New"));
     assert_eq!(replies(&mut owner, &root, &lead), unseen);
-    tui.key(b"j\r");
+    tui.key(b"k\r");
     wait_clear(&mut tui, &mut owner, &root, &lead, reply);
 
     // Test both guards independently: an unobscured reply in an unfocused

@@ -131,6 +131,74 @@ fn header_and_chooser_show_grouped_new_only_on_project_leads() {
 }
 
 #[test]
+fn project_pill_shows_new_only_for_the_selected_subtree_or_own_general() {
+    let mut app = rich_app("root");
+    let mut deeper = row("deeper", Some("deep"));
+    deeper.depth = 3;
+    let mut other_deep = row("other-deep", Some("other"));
+    other_deep.depth = 2;
+    app.agents.extend([
+        deeper,
+        row("other", Some("root")),
+        other_deep,
+        row("peer", None),
+        row("peer-lead", Some("peer")),
+        row("orphan", Some("missing")),
+    ]);
+    app.project_new_loaded("root".into(), Ok(vec!["lead".into()]));
+
+    let assert_pill = |app: &mut App, selected: &str, label: &str, new: bool| {
+        app.selected = Some(selected.into());
+        app.sync_editor_agent();
+        app.reconcile_project_attention();
+        for width in [80, 10] {
+            let view = draw(app, width, 24);
+            let header = view.lines().next().unwrap();
+            let pill = match (width, new) {
+                (10, true) => "*▾".into(),
+                (10, false) => "P▾".into(),
+                (_, true) => format!(" New · {label} ▾ "),
+                (_, false) => format!(" {label} ▾ "),
+            };
+            assert!(header.contains(&pill), "{selected} at {width}: {header}");
+            assert_eq!(
+                header.contains("New") || header.contains('*'),
+                new,
+                "{selected} at {width}: {header}"
+            );
+        }
+    };
+
+    for (selected, label, new) in [
+        ("lead", "lead", true),
+        ("deeper", "lead", true),
+        ("other", "other", false),
+        ("other-deep", "other", false),
+        ("root", "General", true),
+        ("peer", "General", false),
+        ("peer-lead", "peer-lead", false),
+        ("orphan", "Projects", false),
+    ] {
+        assert_pill(&mut app, selected, label, new);
+    }
+
+    // The original project cleared, but the sibling still keeps General New.
+    app.project_new_loaded("root".into(), Ok(vec!["other".into()]));
+    assert_pill(&mut app, "deeper", "lead", false);
+    assert_pill(&mut app, "other-deep", "other", true);
+    assert_pill(&mut app, "root", "General", true);
+
+    // Clearing this director's last unread project removes its General New
+    // even when another director still has an unread lead.
+    app.project_new_loaded("peer".into(), Ok(vec!["peer-lead".into()]));
+    app.project_new_loaded("root".into(), Ok(Vec::new()));
+    assert_pill(&mut app, "other", "other", false);
+    assert_pill(&mut app, "root", "General", false);
+    assert_pill(&mut app, "peer", "General", true);
+    assert_pill(&mut app, "orphan", "Projects", false);
+}
+
+#[test]
 fn matching_nontruncated_reply_clears_only_with_a_painted_live_tail() {
     let mut app = rich_app("lead");
     with_entries(&mut app, vec![entry("message", "Complete answer")]);

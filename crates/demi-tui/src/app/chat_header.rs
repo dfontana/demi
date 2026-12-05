@@ -555,7 +555,11 @@ impl App {
             |row| row.name.as_str(),
         );
         let history_gap = project_row.is_some_and(|row| self.project_history_incomplete(&row.id));
-        let project_new = root.as_ref().is_some_and(|root| self.project_has_new(root));
+        let project_new = match (root.as_ref(), project_row) {
+            (Some(root), Some(lead)) => self.lead_has_new(root, &lead.id),
+            (Some(root), None) if root == &agent.id => self.project_has_new(root),
+            _ => false,
+        };
         let project = if project_new {
             format!("New · {}", safe_inline(project))
         } else {
