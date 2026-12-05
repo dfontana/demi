@@ -553,7 +553,7 @@ impl App {
                         PanelRefusal::Stale => "Stale panel or plan",
                         PanelRefusal::Busy => "Writer or panel job busy",
                         PanelRefusal::Unknown => "Panel result unavailable",
-                        PanelRefusal::Unavailable => "Panel unavailable; attach with space a",
+                        PanelRefusal::Unavailable => "Panel unavailable; attach with space o a",
                         PanelRefusal::Invalid => "Invalid panel",
                         PanelRefusal::Unsupported => "Unsupported panel",
                     }

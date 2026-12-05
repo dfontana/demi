@@ -347,7 +347,7 @@ impl demi_tui::Host for TuiHost {
                 if route.is_some() {
                     "Open native panel"
                 } else {
-                    "Native panel unavailable; attach with space a"
+                    "Native panel unavailable; attach with space o a"
                 }
                 .into(),
             );

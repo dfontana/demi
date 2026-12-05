@@ -249,16 +249,16 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
     terminal.key(b" ");
     wait_shown(&mut terminal, "Leader");
     for action in [
-        "a attach",
+        "o Operations",
+        "b Boards",
+        "e external review",
+        "n new root",
         "i inbox",
         "r resume",
         "R resume all",
-        "p park",
-        "k kill",
-        "e external review",
-        "b Agent board",
-        "B Repo boards",
-        "d remove",
+        "l Issue details",
+        "g Directors",
+        "w Projects",
     ] {
         assert!(
             terminal.shown(action),
@@ -266,13 +266,53 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
             terminal.screen()
         );
     }
-    for removed in ["s park", "x kill", "ctrl+r resume all"] {
+    for removed in [
+        "a attach",
+        "p park",
+        "k kill",
+        "d remove",
+        "b Agent board",
+        "B Repo boards",
+        "a Agent boards",
+        "r Repo boards",
+    ] {
         assert!(
             !terminal.shown(removed),
-            "stale leader binding {removed:?}:\n{}",
+            "operation or board action leaked into the root menu {removed:?}:\n{}",
             terminal.screen()
         );
     }
+    terminal.key(b"o");
+    terminal.wait_for("Operations submenu", Duration::from_secs(8), |t| {
+        t.shown("Space o · Operations")
+    });
+    for action in ["a Attach", "p Park", "k Kill", "d Delete"] {
+        assert!(
+            terminal.shown(action),
+            "missing {action:?}:\n{}",
+            terminal.screen()
+        );
+    }
+    terminal.key(pty::ESC);
+    terminal.wait_for("Esc closes Operations", Duration::from_secs(8), |t| {
+        !t.shown("Leader") && t.shown("to w1 ·")
+    });
+    terminal.key(b" b");
+    terminal.wait_for("Boards submenu", Duration::from_secs(8), |t| {
+        t.shown("Space b · Boards")
+    });
+    for action in ["a Agent boards", "r Repo boards"] {
+        assert!(
+            terminal.shown(action),
+            "missing {action:?}:\n{}",
+            terminal.screen()
+        );
+    }
+    terminal.key(pty::ESC);
+    terminal.wait_for("Esc closes Boards", Duration::from_secs(8), |t| {
+        !t.shown("Leader") && t.shown("to w1 ·")
+    });
+    terminal.key(b" ");
     terminal.key(b"?");
     wait_shown(&mut terminal, "Unknown leader key");
     terminal.key(b"?");
@@ -283,7 +323,7 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
         "needing input",
         "focus inbox pane",
         "create a named peer director",
-        "space a",
+        "space o a",
         "pgup",
         "alt+enter",
         "decline",
@@ -297,6 +337,80 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
     }
     terminal.key(b"\x1b[27u");
     terminal.wait_for("help closed", Duration::from_secs(8), |t| !t.shown("Keys"));
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
+fn nested_leader_popups_escape_timeout_and_reject_old_destructive_keys() {
+    let (world, peer, mut terminal) = adversarial_world("leader", 28, 110);
+    terminal.key(b"ichord draft\x1b[27u");
+    wait_shown(&mut terminal, "chord draft");
+
+    terminal.key(b" ");
+    terminal.wait_for("root leader popup", WAIT, |t| t.shown("o Operations"));
+    terminal.key(b"o");
+    terminal.wait_for("Operations submenu", Duration::from_secs(8), |t| {
+        t.shown("Space o · Operations")
+    });
+    terminal.key(pty::ESC);
+    terminal.wait_for("Esc closes nested menu", Duration::from_secs(8), |t| {
+        !t.shown("Space o · Operations")
+            && !t.shown("o Operations")
+            && t.shown("to w1 ·")
+            && t.shown("chord draft")
+    });
+    assert!(!terminal.shown("Kill w1 now?") && !terminal.shown("Delete agent"));
+
+    // These old root-level chords used to attach, park, kill, remove, and
+    // open repo boards. They now close the root popup as unknown keys, without action.
+    for old_key in *b"apkdB" {
+        terminal.key(b" ");
+        terminal.wait_for("root leader popup", WAIT, |t| t.shown("o Operations"));
+        terminal.key(&[old_key]);
+        terminal.wait_for(
+            "old leader shortcut closes popup",
+            Duration::from_secs(8),
+            |t| {
+                !t.shown("o Operations")
+                    && !t.shown("Space o · Operations")
+                    && !t.shown("Space b · Boards")
+            },
+        );
+        terminal.collect(Duration::from_millis(200));
+        assert!(terminal.shown("chord draft"));
+        assert!(!terminal.shown("Kill w1 now?") && !terminal.shown("Delete agent"));
+        assert!(!terminal.shown("Agent Board") && !terminal.shown("Repository Boards"));
+        assert!(peer.interrupts().is_empty() && peer.begins().is_empty());
+        assert!(
+            !peer
+                .calls()
+                .iter()
+                .any(|call| matches!(call.as_str(), "agents.stop" | "agents.remove"))
+        );
+    }
+
+    terminal.key(b" ");
+    terminal.wait_for("root leader popup", WAIT, |t| t.shown("o Operations"));
+    terminal.key(b"o");
+    terminal.wait_for("Operations submenu before timeout", WAIT, |t| {
+        t.shown("Space o · Operations")
+    });
+    terminal.wait_for("Operations submenu timeout", Duration::from_secs(18), |t| {
+        !t.shown("Space o · Operations") && !t.shown("o Operations") && t.shown("to w1 ·")
+    });
+    // The first key after expiry is routed to the editor, not interpreted as
+    // a delayed kill chord.
+    terminal.key(b"k");
+    terminal.collect(Duration::from_millis(200));
+    assert!(terminal.shown("chord draft"));
+    assert!(!terminal.shown("Kill w1 now?") && !terminal.shown("Delete agent"));
+    assert!(peer.interrupts().is_empty() && peer.begins().is_empty());
+    assert!(
+        !peer
+            .calls()
+            .iter()
+            .any(|call| matches!(call.as_str(), "agents.stop" | "agents.remove"))
+    );
     quit_case(&world, &mut terminal);
 }
 
@@ -396,7 +510,7 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
         "the composer returns to the same deep transcript:\n{}",
         terminal.screen()
     );
-    terminal.send(b" k");
+    terminal.send(b" ok");
     wait_shown(&mut terminal, "Kill w3 now?");
     assert!(terminal.shown("Ends its process."));
     assert!(terminal.shown("Esc Cancel"));
@@ -797,7 +911,7 @@ fn late_native_panel_catalog_does_not_take_keys_from_issue_details() {
 
 #[test]
 fn late_native_panel_catalog_does_not_take_keys_from_board() {
-    late_panel_journey(b" b", "Agent Board · w1");
+    late_panel_journey(b" ba", "Agent Board · w1");
 }
 
 fn late_panel_journey(open: &[u8], title: &str) {
@@ -822,11 +936,11 @@ fn late_panel_journey(open: &[u8], title: &str) {
     // Board returns to Transcript. Issue details restores the normal editor.
     // For both, Enter in the composer may now use the cached native command;
     // the fixture has no live route, so the panel itself reports that fact.
-    if open == b" b" {
+    if open == b" ba" {
         terminal.key(b"i");
     }
     terminal.key(b"\r");
-    wait_shown(&mut terminal, "Panel unavailable; attach with space a");
+    wait_shown(&mut terminal, "Panel unavailable; attach with space o a");
     assert_eq!(peer.call_count("agents.commands"), catalogs);
     assert!(peer.sent().is_empty());
     terminal.key(pty::ESC);
@@ -950,7 +1064,7 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     peer.release_control(1);
     stopped(&mut terminal, "Name w1 not confirmed");
     assert!(!terminal.shown("/name Rejected"));
-    terminal.key(b"\x1b[27u\x1b[27u k");
+    terminal.key(b"\x1b[27u\x1b[27u ok");
     stopped(&mut terminal, "Kill w1 now?");
     terminal.key(b"n");
     stopped(&mut terminal, "Kill w1 cancelled");
@@ -1262,7 +1376,7 @@ fn push_transcript_rows_focus_and_reconnect_do_not_poll_or_duplicate() {
 #[test]
 fn pending_attach_keeps_pushes_flowing_and_ctrl_c_interrupts_its_wait() {
     let (world, peer, mut terminal) = adversarial_world("attach", 28, 110);
-    terminal.key(b" a");
+    terminal.key(b" oa");
     terminal.wait_for("attach request pending", Duration::from_secs(8), |t| {
         peer.begins().len() == 1
             && t.shown("Attach to w1: waiting for turn")
@@ -1670,7 +1784,7 @@ fn quitting_before_an_attach_is_dispatched_does_not_claim_a_writer_handoff() {
     terminal.wait_for("ordinary send observed but not acknowledged", WAIT, |t| {
         peer.sent().len() == 1 && t.shown("Sending to w1")
     });
-    terminal.key(b"\x1b[27u a");
+    terminal.key(b"\x1b[27u oa");
     wait_shown(&mut terminal, "Attach to w1: queued locally");
     assert!(peer.begins().is_empty());
     terminal.key(b"q");
@@ -1690,7 +1804,7 @@ fn quitting_before_an_attach_is_dispatched_does_not_claim_a_writer_handoff() {
 #[test]
 fn quitting_during_an_attach_wait_explains_the_retained_lease() {
     let (world, peer, mut terminal) = adversarial_world("attach-quit", 28, 110);
-    terminal.key(b" a");
+    terminal.key(b" oa");
     terminal.wait_for("attach starts", Duration::from_secs(8), |_| {
         !peer.begins().is_empty()
     });
@@ -2211,7 +2325,7 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
         t.shown("to rail-child ·") && t.shown("Descendant draft")
     });
 
-    tui.send(&[pty::ESC, b" B"].concat());
+    tui.send(&[pty::ESC, b" br"].concat());
     tui.wait_for("repository boards open without a sidebar", WAIT, |t| {
         t.shown("Repository Boards") && t.shown("/RailRepo")
     });
@@ -2669,22 +2783,22 @@ fn tui_parks_kills_with_confirmation_resumes_and_resumes_all() {
     let mut terminal = TuiPty::spawn(&world, 28, 140, &[]);
     wait_shown(&mut terminal, "to director ·");
     choose_project_chat(&mut terminal, "w1");
-    terminal.send(b" p");
+    terminal.send(b" op");
     wait_for_world(&world, "w1", "parked", Duration::from_secs(10));
     wait_shown(&mut terminal, "Parked w1");
     choose_project_chat(&mut terminal, "w2");
-    terminal.send(b" k");
+    terminal.send(b" ok");
     wait_shown(&mut terminal, "Kill w2 now?");
     terminal.key(b"n");
     wait_shown(&mut terminal, "Kill w2 cancelled");
     assert_eq!(world.row("w2")["lifecycle"]["state"], "running");
-    terminal.send(b" k");
+    terminal.send(b" ok");
     wait_shown(&mut terminal, "Kill w2 now?");
     terminal.send(b"y");
     wait_for_world(&world, "w2", "stopped", Duration::from_secs(10));
     wait_shown(&mut terminal, "Killed w2");
     choose_project_chat(&mut terminal, "w1");
-    terminal.send(b" k");
+    terminal.send(b" ok");
     wait_shown(&mut terminal, "Kill w1 now?");
     terminal.send(b"y");
     wait_for_world(&world, "w1", "stopped", Duration::from_secs(10));
@@ -2748,7 +2862,7 @@ fn board_parent_view_is_read_only_at_wide_and_narrow_widths() {
         let mut terminal = TuiPty::spawn(&world, 28, cols, &[]);
         wait_shown(&mut terminal, "director");
         terminal.collect(Duration::from_millis(1100));
-        terminal.send(b" b");
+        terminal.send(b" ba");
         wait_shown(&mut terminal, "Shared status schema");
         terminal.key(b"\r");
         wait_shown(&mut terminal, "Status can be absent.");
@@ -2773,7 +2887,7 @@ fn board_parent_view_is_read_only_at_wide_and_narrow_widths() {
     }
 }
 
-/// `space d` removes stopped workers with each workspace choice and refuses
+/// `space o d` removes stopped workers with each workspace choice and refuses
 /// a running one, over plain keys only (SSH clients drop many modified keys).
 #[test]
 fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_one() {
@@ -2824,17 +2938,17 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     let mut terminal = TuiPty::spawn(&world, 28, 110, &[]);
     wait_shown(&mut terminal, "to director ·");
     choose_project_chat(&mut terminal, "a1-busy");
-    terminal.send(b" d");
-    for text in ["Remove a1-busy refused", "stop it before removal"] {
+    terminal.send(b" od");
+    for text in ["Delete a1-busy refused", "stop it first (space o p parks"] {
         wait_shown(&mut terminal, text);
     }
     choose_project_chat(&mut terminal, "a2-keep");
-    terminal.send(b" d");
-    wait_shown(&mut terminal, "Remove a2-keep (stopped)?");
+    terminal.send(b" od");
+    wait_shown(&mut terminal, "Delete a2-keep (stopped)?");
     wait_shown(&mut terminal, "Workspace: demi-a2-keep@");
     terminal.key(b"\r");
     for text in [
-        "Removed a2-keep.",
+        "Deleted a2-keep.",
         "Workspace kept at",
         "run in its repo: jj workspace forget demi-a2-keep",
     ] {
@@ -2845,11 +2959,11 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
         !t.shown("to a2-keep ·")
     });
     choose_project_chat(&mut terminal, "a3-forget");
-    terminal.send(b" d");
-    wait_shown(&mut terminal, "Remove a3-forget (stopped)?");
+    terminal.send(b" od");
+    wait_shown(&mut terminal, "Delete a3-forget (stopped)?");
     terminal.key(b"f");
     for text in [
-        "Removed a3-forget.",
+        "Deleted a3-forget.",
         "Workspace forgotten; directory kept at",
     ] {
         wait_shown(&mut terminal, text);
@@ -2859,10 +2973,10 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
         !t.shown("to a3-forget ·")
     });
     choose_project_chat(&mut terminal, "a4-delete");
-    terminal.send(b" d");
-    wait_shown(&mut terminal, "Remove a4-delete (stopped)?");
+    terminal.send(b" od");
+    wait_shown(&mut terminal, "Delete a4-delete (stopped)?");
     terminal.key(b"D");
-    for text in ["Removed a4-delete.", "directory and cache deleted"] {
+    for text in ["Deleted a4-delete.", "directory and cache deleted"] {
         wait_shown(&mut terminal, text);
     }
     terminal.key(b"x");
@@ -2904,7 +3018,7 @@ fn tui_separates_board_scopes_and_assigns_multiple_repositories_at_creation() {
     let primary = common::ensure_director(&mut owner);
     let mut terminal = TuiPty::spawn(&world, 28, 72, &[]);
     wait_shown(&mut terminal, "director");
-    terminal.send(b" B");
+    terminal.send(b" br");
     wait_shown(&mut terminal, "No repository boards yet.");
     terminal.key(pty::ESC);
     let mut director = world.agent_client(&primary);
@@ -2928,11 +3042,11 @@ fn tui_separates_board_scopes_and_assigns_multiple_repositories_at_creation() {
     }
     director.ok("boards.post", json!({"parentId":primary,"clientKey":"agent-note",
         "draft":{"kind":"root","topic":"contract","title":"Agent-only handoff","body":"Private tree"}}));
-    terminal.send(b" b");
+    terminal.send(b" ba");
     wait_shown(&mut terminal, "Agent-only handoff");
     assert!(!terminal.shown("Repository Boards"));
     terminal.key(pty::ESC);
-    terminal.send(b" B");
+    terminal.send(b" br");
     terminal.wait_for("both repository paths", WAIT, |t| {
         t.shown("/Alpha") && t.shown("/Beta")
     });
@@ -2987,7 +3101,7 @@ fn tui_separates_board_scopes_and_assigns_multiple_repositories_at_creation() {
     world.restart();
     let mut terminal = TuiPty::spawn(&world, 28, 72, &[]);
     wait_shown(&mut terminal, "director");
-    terminal.send(b" B");
+    terminal.send(b" br");
     terminal.wait_for("repository list survives restart", WAIT, |t| {
         t.shown("/Alpha") && t.shown("/Beta")
     });

@@ -1,4 +1,4 @@
-//! `space d`: remove a stopped leaf agent or peer director, with an explicit
+//! `space o d`: delete a stopped leaf agent or peer director, with an explicit
 //! workspace choice (DESIGN §12). The dialog names the agent and its state,
 //! offers only the workspace outcomes the removal rules allow and says why the
 //! others are unavailable; demid still enforces every rule and its refusal is shown.
@@ -45,9 +45,9 @@ impl RemoveChoice {
 
     const fn label(self) -> &'static str {
         match self {
-            Self::Keep => "remove; keep the workspace (enter)",
-            Self::Forget => "remove; forget the workspace, keep its directory",
-            Self::Delete => "remove; forget the workspace, delete its directory and cache",
+            Self::Keep => "delete agent; keep the workspace (enter)",
+            Self::Forget => "delete agent; forget the workspace, keep its directory",
+            Self::Delete => "delete agent; forget the workspace, delete its directory and cache",
         }
     }
 
@@ -91,7 +91,7 @@ enum Stage {
 }
 
 impl App {
-    /// `space d` on the selected agent: refuse a known primary, live agent or
+    /// `space o d` on the selected agent: refuse a known primary, live agent or
     /// one with children, else confirm. demid remains authoritative if the
     /// primary identity is unavailable in this snapshot.
     pub(super) fn open_remove(&mut self) {
@@ -108,7 +108,7 @@ impl App {
         if row.role == Role::Director && self.primary_director_id.as_ref() == Some(&row.id) {
             self.notice(
                 Severity::Warning,
-                format!("Remove {name} refused: this is the primary director; use `demi director new` to preserve its history"),
+                format!("Delete {name} refused: this is the primary director; use `demi director new` to preserve its history"),
             );
             return;
         }
@@ -119,7 +119,7 @@ impl App {
             self.notice(
                 Severity::Warning,
                 format!(
-                    "Remove {name} refused: it is {}; stop it before removal (space p parks, space k kills)",
+                    "Delete {name} refused: it is {}; stop it first (space o p parks, space o k kills)",
                     row.lifecycle.as_str()
                 ),
             );
@@ -130,7 +130,7 @@ impl App {
             self.notice(
                 Severity::Warning,
                 format!(
-                    "Remove {name} refused: the agent still has children ({}); remove them first",
+                    "Delete {name} refused: the agent still has children ({}); delete them first",
                     children.join(", ")
                 ),
             );
@@ -203,8 +203,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|lead| lead != &row.id)
         {
-            let why =
-                "independent descendant; fold its work and delete its workspace when removing it";
+            let why = "independent descendant; fold its work and delete its workspace when deleting the agent";
             unavailable[0] = Some(why.into());
             unavailable[1] = Some(why.into());
         }
@@ -234,10 +233,15 @@ impl App {
                 if cancel {
                     let name = dialog.name.clone();
                     self.remove = None;
-                    self.notice(Severity::Info, format!("Remove {name} cancelled"));
+                    self.notice(Severity::Info, format!("Delete {name} cancelled"));
                     return true;
                 }
-                if key.kind != KeyEventKind::Press {
+                // D is the existing uppercase directory-delete choice. All
+                // other acceptance keys must be unmodified presses.
+                let modifiers_ok = key.modifiers.is_empty()
+                    || (key.code == CrosstermKeyCode::Char('D')
+                        && key.modifiers == KeyModifiers::SHIFT);
+                if key.kind != KeyEventKind::Press || !modifiers_ok {
                     return true;
                 }
                 let choice = match key.code {
@@ -257,7 +261,7 @@ impl App {
                 }
                 let (id, name) = (dialog.id.clone(), dialog.name.clone());
                 dialog.stage = Stage::Pending(choice);
-                self.queue_lifecycle(Work::Remove { id, choice }, format!("Removing {name}…"));
+                self.queue_lifecycle(Work::Remove { id, choice }, format!("Deleting {name}…"));
             }
             // The removal carries on; its result reopens the dialog.
             Stage::Pending(_) => {
@@ -295,21 +299,21 @@ impl App {
         };
         let ok = result.is_ok();
         let lines = match result {
-            Err(OperationError::Refused(error)) => vec![format!("{name} was not removed: {error}")],
+            Err(OperationError::Refused(error)) => vec![format!("{name} was not deleted: {error}")],
             Err(OperationError::Unconfirmed(error)) => {
                 self.recovery(
                     RecoveryOrigin::Mutation("remove", id.clone()),
                     Severity::Error,
-                    format!("Remove {name} not confirmed"),
-                    format!("Remove {name} was not confirmed: {error}. Inspect its registration and workspace before retrying. Demi did not retry."),
+                    format!("Delete {name} not confirmed"),
+                    format!("Delete {name} was not confirmed: {error}. Inspect its registration and workspace before retrying. Demi did not retry."),
                 );
                 vec![
-                    format!("Remove {name} not confirmed: {error}"),
+                    format!("Delete {name} not confirmed: {error}"),
                     "Inspect its registration and workspace before trying again.".into(),
                 ]
             }
             Ok(r) => {
-                let mut lines = vec![format!("Removed {name}.")];
+                let mut lines = vec![format!("Deleted {name}.")];
                 lines.extend(
                     self.workspace_line(id, choice, &r)
                         .lines()
@@ -415,7 +419,7 @@ impl App {
                 // The choices come right after the question, so a short
                 // screen clips the explanation, never a live choice.
                 lines.push(Line::from(vec![
-                    Span::raw("Remove "),
+                    Span::raw("Delete "),
                     Span::raw(name.clone()).bold(),
                     Span::raw(format!(" ({state})?")),
                 ]));
@@ -438,19 +442,19 @@ impl App {
                 lines.push(Line::default());
                 lines.push(Line::from(format!("Workspace: {workspace}")));
                 lines.push(Line::from(
-                    "Removal deletes its row, requests and launch logs.",
+                    "Deletes the agent's row, requests and launch logs.",
                 ));
                 (
-                    " Remove agent · esc / n cancels ".to_owned(),
+                    " Delete agent · esc / n cancels ".to_owned(),
                     theme::ATTENTION,
                 )
             }
             Stage::Pending(choice) => {
                 lines.push(Line::from(format!(
-                    "Removing {name} ({})…",
+                    "Deleting {name} ({})…",
                     choice.label().trim_end_matches(" (enter)")
                 )));
-                (" Remove agent ".to_owned(), theme::ACCENT)
+                (" Delete agent ".to_owned(), theme::ACCENT)
             }
             Stage::Done {
                 ok,
@@ -467,7 +471,7 @@ impl App {
                     });
                 }
                 (
-                    " Remove agent · j/k scroll · any key closes ".to_owned(),
+                    " Delete agent · j/k scroll · any key closes ".to_owned(),
                     style,
                 )
             }

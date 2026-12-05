@@ -316,7 +316,7 @@ impl App {
     fn open_chat_picker(&mut self, control: Control) {
         if !self.has_projects_control()
             || self.panels.active()
-            || self.leader_deadline.is_some()
+            || self.leader.is_some()
             || self.popup.model_picker_load.is_some()
             || self.popup.picker_load.is_some()
             // The retained submission can open a native panel when Commands returns.

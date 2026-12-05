@@ -384,7 +384,7 @@ impl App {
             && matches!(self.transcript.hydration, Hydration::Ready(_))
             && !self.chat_header.is_open()
             && !self.help
-            && self.leader_deadline.is_none()
+            && self.leader.is_none()
             && !self.panels.active()
             && !self.message.is_open()
             && self.remove.is_none()

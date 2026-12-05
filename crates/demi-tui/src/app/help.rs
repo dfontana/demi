@@ -1,14 +1,31 @@
-use crossterm::event::{KeyCode as CrosstermKeyCode, KeyEvent, KeyModifiers};
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use demi_render::theme;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use super::{LEADER_POPUP_HEIGHT, LEADER_POPUP_WIDTH};
+use super::LEADER_POPUP_WIDTH;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeaderMenu {
+    Root,
+    Operations,
+    Boards,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct LeaderState {
+    pub(super) menu: LeaderMenu,
+    pub(super) deadline: Instant,
+    pub(super) scroll: u16,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeaderAction {
+    Open(LeaderMenu),
     Attach,
     Review,
     NewDirector,
@@ -17,7 +34,7 @@ pub(super) enum LeaderAction {
     Inbox,
     Park,
     Kill,
-    Remove,
+    Delete,
     Resume,
     ResumeAll,
     Board,
@@ -25,9 +42,9 @@ pub(super) enum LeaderAction {
     Issues,
 }
 
-pub(super) struct LeaderBinding {
+struct LeaderBinding {
     key: char,
-    pub(super) action: LeaderAction,
+    action: LeaderAction,
     label: &'static str,
 }
 
@@ -35,31 +52,69 @@ impl LeaderBinding {
     const fn new(key: char, action: LeaderAction, label: &'static str) -> Self {
         Self { key, action, label }
     }
-
-    pub(super) fn matches(&self, key: KeyEvent) -> bool {
-        key.code == CrosstermKeyCode::Char(self.key)
-            && !key.modifiers.contains(KeyModifiers::CONTROL)
-    }
 }
 
-/// The built-in leader bindings, in popup order. Leader actions live only in
-/// the which-key popup, not in help (DESIGN §12).
-pub(super) const LEADER: &[LeaderBinding] = &[
-    LeaderBinding::new('a', LeaderAction::Attach, "attach"),
-    LeaderBinding::new('e', LeaderAction::Review, "external review"),
-    LeaderBinding::new('n', LeaderAction::NewDirector, "new root"),
-    LeaderBinding::new('i', LeaderAction::Inbox, "inbox"),
-    LeaderBinding::new('r', LeaderAction::Resume, "resume"),
-    LeaderBinding::new('R', LeaderAction::ResumeAll, "resume all"),
-    LeaderBinding::new('p', LeaderAction::Park, "park"),
-    LeaderBinding::new('k', LeaderAction::Kill, "kill"),
-    LeaderBinding::new('b', LeaderAction::Board, "Agent board"),
-    LeaderBinding::new('B', LeaderAction::RepoBoards, "Repo boards"),
-    LeaderBinding::new('l', LeaderAction::Issues, "Issue details"),
-    LeaderBinding::new('d', LeaderAction::Remove, "remove"),
-    LeaderBinding::new('g', LeaderAction::Directors, "Directors"),
-    LeaderBinding::new('w', LeaderAction::Projects, "Projects"),
-];
+impl LeaderMenu {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Root => " Leader ",
+            Self::Operations => " Space o · Operations ",
+            Self::Boards => " Space b · Boards ",
+        }
+    }
+
+    // Display and dispatch share the same entries. The separate help overlay
+    // documents direct keys, not the actions discoverable here.
+    fn bindings(self) -> &'static [LeaderBinding] {
+        use LeaderAction as Action;
+        use LeaderBinding as Binding;
+
+        const ROOT: &[Binding] = &[
+            Binding::new('o', Action::Open(LeaderMenu::Operations), "Operations"),
+            Binding::new('b', Action::Open(LeaderMenu::Boards), "Boards"),
+            Binding::new('e', Action::Review, "external review"),
+            Binding::new('n', Action::NewDirector, "new root"),
+            Binding::new('i', Action::Inbox, "inbox"),
+            Binding::new('r', Action::Resume, "resume"),
+            Binding::new('R', Action::ResumeAll, "resume all"),
+            Binding::new('l', Action::Issues, "Issue details"),
+            Binding::new('g', Action::Directors, "Directors"),
+            Binding::new('w', Action::Projects, "Projects"),
+        ];
+        const OPERATIONS: &[Binding] = &[
+            Binding::new('a', Action::Attach, "Attach"),
+            Binding::new('p', Action::Park, "Park"),
+            Binding::new('k', Action::Kill, "Kill"),
+            Binding::new('d', Action::Delete, "Delete"),
+        ];
+        const BOARDS: &[Binding] = &[
+            Binding::new('a', Action::Board, "Agent boards"),
+            Binding::new('r', Action::RepoBoards, "Repo boards"),
+        ];
+        match self {
+            Self::Root => ROOT,
+            Self::Operations => OPERATIONS,
+            Self::Boards => BOARDS,
+        }
+    }
+
+    pub(super) fn accepts(self, key: KeyEvent) -> bool {
+        // Terminals may report literal uppercase (notably `R`) with Shift.
+        // No lowercase binding can match a shifted event.
+        key.kind == KeyEventKind::Press
+            && (key.modifiers.is_empty()
+                || (self == Self::Root
+                    && key.modifiers == KeyModifiers::SHIFT
+                    && matches!(key.code, KeyCode::Char('A'..='Z'))))
+    }
+
+    pub(super) fn action(self, key: KeyCode) -> Option<LeaderAction> {
+        self.bindings()
+            .iter()
+            .find(|binding| key == KeyCode::Char(binding.key))
+            .map(|binding| binding.action)
+    }
+}
 
 const HELP: &[(&str, &[(&str, &str)])] = &[
     (
@@ -121,12 +176,16 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
-/// Draws the pending space leader's available actions in a floating pane.
-pub(super) fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> (u16, Rect) {
+/// Draws only the active leader menu in a floating pane.
+pub(super) fn draw_leader(
+    frame: &mut ratatui::Frame<'_>,
+    area: Rect,
+    leader: LeaderState,
+) -> (u16, Rect) {
     let width = LEADER_POPUP_WIDTH.min(area.width);
-    let block = Block::bordered().title(" Leader ");
+    let block = Block::bordered().title(leader.menu.title());
     let rows = |columns| {
-        LEADER.chunks(columns).map(|row| {
+        leader.menu.bindings().chunks(columns).map(|row| {
             let mut spans = Vec::new();
             for (column, binding) in row.iter().enumerate() {
                 spans.push(Span::styled(format!(" {} ", binding.key), theme::ACCENT));
@@ -141,14 +200,12 @@ pub(super) fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u1
     };
     let inner_width = usize::from(width.saturating_sub(2));
     let mut lines: Vec<_> = rows(2).collect();
-    let mut height = LEADER_POPUP_HEIGHT;
     if lines.iter().any(|line| line.width() > inner_width) {
         lines = rows(1)
             .flat_map(|line| demi_render::wrap::wrap_line_indent(line, inner_width.max(1), None))
             .collect();
-        height = lines.len() as u16 + 2;
     }
-    let height = height.min(area.height);
+    let height = (lines.len() as u16 + 2).min(area.height);
     if width < 3 || height < 3 {
         return (0, Rect::default());
     }
@@ -159,7 +216,7 @@ pub(super) fn draw_leader(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u1
         height,
     );
     let max_scroll = (lines.len() as u16).saturating_sub(height - 2);
-    let scroll = scroll.min(max_scroll);
+    let scroll = leader.scroll.min(max_scroll);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(lines)

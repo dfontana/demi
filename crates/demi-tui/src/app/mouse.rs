@@ -58,7 +58,13 @@ impl App {
             .is_some_and(|picker| picker.kind == super::PickerKind::Model)
         {
             self.paste_model_picker_query(text);
-        } else if self.focus == Focus::Input {
+            return;
+        }
+        self.expire_leader(Instant::now());
+        if self.leader.is_some() {
+            return;
+        }
+        if self.focus == Focus::Input {
             self.editor.paste(text);
             self.editor_revision += 1;
         } else if self.focus == Focus::Inbox && self.inbox_editor_active() {
@@ -152,9 +158,10 @@ impl App {
             }
             return;
         }
-        if self.leader_deadline.is_some() && !self.expire_leader(now) {
+        self.expire_leader(now);
+        if let Some(leader) = &mut self.leader {
             if let Some(delta) = wheel.filter(|_| self.hit_rects.leader.contains(at)) {
-                self.leader_scroll = self.leader_scroll.saturating_add_signed(delta as i16);
+                leader.scroll = leader.scroll.saturating_add_signed(delta as i16);
                 self.dirty = true;
             }
             return;

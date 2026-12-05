@@ -165,7 +165,7 @@ impl App {
     pub(super) fn feedback_overlay_open(&self) -> bool {
         self.help
             || self.popup.picker.is_some()
-            || self.leader_deadline.is_some()
+            || self.leader.is_some()
             || self.chat_header.is_open()
             || self.project_reader_open()
             || self.remove.is_some()

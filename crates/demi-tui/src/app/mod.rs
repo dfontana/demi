@@ -26,7 +26,7 @@ pub use tree::resume_all_order;
 
 use board::BoardState;
 use feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
-use help::{draw_help, draw_leader};
+use help::{LeaderState, draw_help, draw_leader};
 use inbox::RequestForm;
 #[cfg(test)]
 use inbox::{request_message, response_for};
@@ -153,7 +153,6 @@ const PICKER_WIDTH_PERCENT: u16 = 76;
 const PICKER_HEIGHT_PERCENT: u16 = 70;
 const INBOX_PROMPT_HEIGHT_PERCENT: u16 = 40;
 const LEADER_POPUP_WIDTH: u16 = 62;
-const LEADER_POPUP_HEIGHT: u16 = 2 + help::LEADER.len().div_ceil(2) as u16;
 const TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS: u16 = 2;
 const PAGE_ROWS: usize = 10;
 const WHEEL_ROWS: usize = 3;
@@ -885,13 +884,12 @@ struct App {
     command_errors: HashMap<AgentId, String>,
     commands_due: bool,
     help: bool,
-    /// The `space d` removal dialog, from confirmation to result.
+    /// The `space o d` Delete dialog, from confirmation to result.
     remove: Option<remove::RemoveDialog>,
     director_create: Option<DirectorCreateDialog>,
     director_repo_generation: u64,
     /// First row of the single-column help overlay on narrow terminals.
     help_scroll: u16,
-    leader_scroll: u16,
     /// Runs `$EDITOR` on a draft while the terminal is handed over; tests
     /// replace it so no process or terminal work happens.
     external_editor: fn(&App, &str) -> Result<String, String>,
@@ -910,7 +908,7 @@ struct App {
     action: Option<PendingAction>,
     interrupt_during_attach: bool,
     dirty: bool,
-    leader_deadline: Option<Instant>,
+    leader: Option<LeaderState>,
     visible: bool,
     title_request_count: Option<usize>,
     message: message::Feedback,
@@ -969,7 +967,6 @@ impl Default for App {
             director_create: None,
             director_repo_generation: 0,
             help_scroll: 0,
-            leader_scroll: 0,
             external_editor: |_, text| external_edit(text),
             popup,
             hit_rects: HitRects::default(),
@@ -986,7 +983,7 @@ impl Default for App {
             action: None,
             interrupt_during_attach: false,
             dirty: true,
-            leader_deadline: None,
+            leader: None,
             visible: true,
             title_request_count: None,
             message: Default::default(),
@@ -1038,7 +1035,7 @@ impl App {
             || self.help
             || self.remove.is_some()
             || self.director_create.is_some()
-            || self.leader_deadline.is_some()
+            || self.leader.is_some()
             || self.popup.picker.is_some()
             || self.action.is_some()
             || self.quit_confirmation.is_some()
@@ -1596,9 +1593,10 @@ impl App {
         }
         if self.popup.picker.is_some() {
             self.draw_picker(frame, area);
-        } else if self.leader_deadline.is_some() && !self.help {
-            (self.leader_scroll, self.hit_rects.leader) =
-                draw_leader(frame, area, self.leader_scroll);
+        } else if let Some(leader) = &mut self.leader
+            && !self.help
+        {
+            (leader.scroll, self.hit_rects.leader) = draw_leader(frame, area, *leader);
         }
         let transcript = self.hit_rects.transcript_inner;
         let below_header = self
@@ -2523,9 +2521,6 @@ mod regressions;
 mod tests {
     use super::*;
     use crate::worker::Completion;
-    use crossterm::event::KeyCode as CrosstermKeyCode;
-    use crossterm::event::KeyEvent;
-    use crossterm::event::KeyModifiers;
     use serde_json::Value;
     use serde_json::json;
 
@@ -2584,15 +2579,8 @@ mod tests {
     }
 
     #[test]
-    fn unknown_control_leader_and_empty_thinking_cycle_report_status() {
+    fn empty_thinking_cycle_reports_status() {
         let mut app = App::default();
-        app.leader_key(KeyEvent::new(
-            CrosstermKeyCode::Char('z'),
-            KeyModifiers::CONTROL,
-        ));
-        assert_eq!(app.notice_text(), "Unknown leader key");
-        assert!(app.pending.is_none());
-
         let models: ModelsResult = serde_json::from_value(json!({
             "models": [], "thinkingLevels": [], "thinking": null
         }))

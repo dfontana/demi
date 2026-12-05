@@ -275,7 +275,7 @@ impl demi_tui::ActionJob for TuiAttach {
         };
         let end = client.attach_end(&self.id, lease_id).map_err(String::from);
         let (status, command) = conclude(command, end).map_err(OperationError::Unconfirmed)?;
-        let mut detail = describe(&status, "press space a on the same agent to reconnect");
+        let mut detail = describe(&status, "press space o a on the same agent to reconnect");
         if let Some(notice) = &status.notice {
             detail = format!("{detail} Demi: {notice}");
         }

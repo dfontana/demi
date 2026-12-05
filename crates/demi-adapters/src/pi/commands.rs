@@ -159,7 +159,7 @@ fn requires_pi_ui(name: &str, description: Option<&str>) -> bool {
 pub fn validate_prompt(text: &str) -> Result<(), String> {
     let trimmed = text.trim_start();
     if trimmed.starts_with('!') {
-        return Err("Pi shell commands are attach-only; use `space a` to run them in Pi".into());
+        return Err("Pi shell commands are attach-only; use `space o a` to run them in Pi".into());
     }
     let Some(command) = trimmed.strip_prefix('/') else {
         return Ok(());
@@ -168,7 +168,7 @@ pub fn validate_prompt(text: &str) -> Result<(), String> {
     let info = builtin_commands().into_iter().find(|c| c.name == name);
     match info.map(|c| c.action) {
         Some(CommandAction::AttachOnly | CommandAction::NativePanel) => Err(format!(
-            "Pi command `/{name}` needs Pi's TUI; attach with `space a`"
+            "Pi command `/{name}` needs Pi's TUI; attach with `space o a`"
         )),
         Some(CommandAction::Compact) => {
             Err("use `demi compact <agent>` or `/compact` in Demi".into())

@@ -157,7 +157,7 @@ impl World {
         });
         terminal.key(b"j\r");
         terminal.wait_for("worker selected", WAIT, |t| t.shown("to w1 ·"));
-        terminal.send(b" a");
+        terminal.send(b" oa");
         const ENTER_ALT: &[u8] = b"\x1b[?1049h";
         const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
         terminal.wait_for("zmx client detached and lease retained", WAIT, |t| {
@@ -285,7 +285,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     assert_eq!(calls[0]["hadZmxSession"], false);
     assert_eq!(calls[0]["inherited"], "keep-this-env");
 
-    // space-a in the TUI reaches HostAction::Attach while the terminal is
+    // Space, o, a in the TUI reaches HostAction::Attach while the terminal is
     // suspended. Its zmx call must match the CLI's argv/env/cwd and session.
     world.tui_attach(3);
     let calls = world.host_calls();

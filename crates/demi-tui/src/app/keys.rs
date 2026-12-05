@@ -1,4 +1,4 @@
-use super::help::{LEADER, LeaderAction};
+use super::help::{LeaderAction, LeaderMenu, LeaderState};
 use super::host::HostAction;
 use super::message::Severity;
 use super::text::{slash_parts, unquote_path};
@@ -39,6 +39,8 @@ impl App {
         key: KeyEvent,
         worker: Option<&Worker>,
     ) -> Option<HostAction> {
+        let now = Instant::now();
+        self.expire_leader(now);
         if self.quit_confirmation.is_some() {
             self.confirmation_key(key);
             return None;
@@ -70,14 +72,15 @@ impl App {
             }
             return None;
         }
-        // Esc closes the visible overlay before it cancels any composer wait.
-        let closing_leader = key.code == CrosstermKeyCode::Esc && self.leader_deadline.is_some();
-        if closing_leader {
-            self.clear_leader();
+        if self.picker_key(key) || self.route_help_key(key) {
+            return None;
         }
-        if self.picker_key(key)
-            || self.route_help_key(key)
-            || (!closing_leader && self.route_cancel_input_wait(key))
+        // Esc cancels the whole visible chord, not the editor underneath it.
+        if self.leader.is_some() && key.code == CrosstermKeyCode::Esc && is_shortcut_press(key) {
+            self.clear_leader();
+            return None;
+        }
+        if self.route_cancel_input_wait(key)
             || self.route_alt_up(key)
             || self.route_interrupt_key(key)
             || self.route_prompt_stash(key)
@@ -85,41 +88,52 @@ impl App {
             return None;
         }
 
-        // A pending leader takes the next key in every pane, the inbox
-        // included, so `space k` cannot move the inbox selection as `k`.
-        if self.leader_deadline.is_some() && !self.expire_leader(Instant::now()) {
+        // A pending menu owns the next key, including in the Inbox where
+        // keys such as `k` could otherwise change the request selection.
+        if let Some(leader) = &mut self.leader {
             if !self.hit_rects.leader.is_empty() && key.modifiers.is_empty() {
-                match key.code {
-                    CrosstermKeyCode::Up => {
-                        self.leader_scroll = self.leader_scroll.saturating_sub(1);
-                        return None;
-                    }
-                    CrosstermKeyCode::Down => {
-                        self.leader_scroll = self.leader_scroll.saturating_add(1);
-                        return None;
-                    }
-                    _ => {}
+                let delta = match key.code {
+                    CrosstermKeyCode::Up => -1,
+                    CrosstermKeyCode::Down => 1,
+                    _ => 0,
+                };
+                if delta != 0 {
+                    leader.scroll = leader.scroll.saturating_add_signed(delta);
+                    self.dirty = true;
+                    return None;
                 }
             }
-            self.clear_leader();
-            return self.leader_key(key);
+            let menu = leader.menu;
+            if !menu.accepts(key) {
+                return None;
+            }
+            match menu.action(key.code) {
+                Some(LeaderAction::Open(next)) => {
+                    self.open_leader(next, now);
+                    return None;
+                }
+                action => {
+                    self.clear_leader();
+                    if let Some(action) = action {
+                        return self.leader_action(action);
+                    }
+                    self.notice(Severity::Warning, UNKNOWN_LEADER_KEY);
+                    return None;
+                }
+            }
         }
 
         if self.route_global_shortcut(key) {
             return None;
         }
 
-        // Space starts a leader at a fresh Normal-mode boundary, not while
-        // replacing a character or entering another editor command argument.
-        // The Inbox list has no answer editor; its detail retains first refusal.
-        let start_leader = match self.focus {
-            Focus::Input => self.editor.accepts_global_shortcuts(),
-            Focus::Inbox => !self.inbox.detail_open,
-            _ => false,
-        };
-        if start_leader && key.code == CrosstermKeyCode::Char(' ') && key.modifiers.is_empty() {
-            self.leader_deadline = Some(Instant::now() + LEADER_TIMEOUT);
-            self.dirty = true;
+        // Space is reserved at a fresh Normal-mode boundary only. Do not
+        // fall back to a leader if an editor in Select mode ignores Space.
+        if key.code == CrosstermKeyCode::Char(' ')
+            && is_shortcut_press(key)
+            && self.global_shortcuts_available()
+        {
+            self.open_leader(LeaderMenu::Root, now);
             return None;
         }
 
@@ -514,9 +528,6 @@ impl App {
         match key.code {
             CrosstermKeyCode::Tab => self.cycle_focus(),
             CrosstermKeyCode::BackTab => self.cycle_thinking(),
-            CrosstermKeyCode::Char(' ') if key.modifiers.is_empty() => {
-                self.leader_deadline = Some(Instant::now() + LEADER_TIMEOUT);
-            }
             CrosstermKeyCode::Char('?') => self.help = true,
             CrosstermKeyCode::Char('i') => self.focus_input(),
             _ => return false,
@@ -524,16 +535,26 @@ impl App {
         true
     }
 
+    fn open_leader(&mut self, menu: LeaderMenu, now: Instant) {
+        self.leader = Some(LeaderState {
+            menu,
+            deadline: now + LEADER_TIMEOUT,
+            scroll: 0,
+        });
+        self.hit_rects.leader = Default::default();
+        self.dirty = true;
+    }
+
     pub(super) fn clear_leader(&mut self) {
-        self.leader_deadline = None;
-        self.leader_scroll = 0;
+        self.leader = None;
+        self.hit_rects.leader = Default::default();
         self.dirty = true;
     }
 
     /// Expire a pending leader prefix. The event loop calls this while idle,
     /// and key handling checks it too so the first post-timeout key is normal.
     pub(super) fn expire_leader(&mut self, now: Instant) -> bool {
-        if self.leader_deadline.is_some_and(|deadline| now >= deadline) {
+        if self.leader.is_some_and(|leader| now >= leader.deadline) {
             self.clear_leader();
             true
         } else {
@@ -639,12 +660,8 @@ impl App {
         self.dirty = true;
     }
 
-    pub(super) fn leader_key(&mut self, key: KeyEvent) -> Option<HostAction> {
-        let Some(binding) = LEADER.iter().find(|binding| binding.matches(key)) else {
-            self.notice(Severity::Warning, UNKNOWN_LEADER_KEY);
-            return None;
-        };
-        match (binding.action, self.selected.clone()) {
+    fn leader_action(&mut self, action: LeaderAction) -> Option<HostAction> {
+        match (action, self.selected.clone()) {
             (
                 LeaderAction::Attach
                 | LeaderAction::Review
@@ -682,8 +699,8 @@ impl App {
                 None
             }
             (LeaderAction::Directors | LeaderAction::Projects, _) => {
-                if is_shortcut_press(key) && self.global_shortcuts_available() {
-                    self.open_chat_shortcut(binding.action == LeaderAction::Directors);
+                if self.global_shortcuts_available() {
+                    self.open_chat_shortcut(action == LeaderAction::Directors);
                 }
                 None
             }
@@ -694,9 +711,6 @@ impl App {
                 None
             }
             (LeaderAction::Kill, Some(id)) => {
-                if !is_shortcut_press(key) {
-                    return None;
-                }
                 if !self.link.connected {
                     self.notice(Severity::Warning, "Cannot kill while offline");
                 } else if let Some(row) = self.agents.iter().find(|row| row.id == id) {
@@ -717,7 +731,7 @@ impl App {
                 }
                 None
             }
-            (LeaderAction::Remove, _) => {
+            (LeaderAction::Delete, _) => {
                 self.open_remove();
                 None
             }
@@ -747,7 +761,7 @@ impl App {
                 None
             }
             (LeaderAction::Issues, _) => {
-                if is_shortcut_press(key) && self.global_shortcuts_available() {
+                if self.global_shortcuts_available() {
                     self.open_issues();
                 }
                 None
@@ -762,6 +776,7 @@ impl App {
                 self.resume_all();
                 None
             }
+            (LeaderAction::Open(_), _) => unreachable!("submenu handled before action dispatch"),
         }
     }
 
@@ -885,8 +900,8 @@ impl App {
         {
             return false;
         }
-        // Never reinterpret a modified S as the leader's unmodified `s`
-        // (park), or let it cancel a pending command in the inbox editor.
+        // The stash shortcut takes precedence over a pending leader and
+        // must not reach a pending command in the inbox editor.
         self.clear_leader();
         if self.focus != Focus::Input || key.kind != KeyEventKind::Press {
             return true;
@@ -1179,7 +1194,7 @@ impl App {
         if text.trim_start().starts_with('!') {
             self.notice(
                 Severity::Warning,
-                "Pi shell commands are attach-only; use `space a`",
+                "Pi shell commands are attach-only; use `space o a`",
             );
             self.dirty = true;
             return;
@@ -1234,7 +1249,7 @@ impl App {
                 self.notice(
                     Severity::Warning,
                     format!(
-                        "Pi command `/{}` needs Pi's TUI; attach with `space a`",
+                        "Pi command `/{}` needs Pi's TUI; attach with `space o a`",
                         command.name
                     ),
                 );

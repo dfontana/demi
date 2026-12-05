@@ -388,7 +388,7 @@ impl Actor {
         {
             return if command.action == CommandAction::AttachOnly {
                 Err(format!(
-                    "Pi command `/{name}` needs Pi's TUI; attach with `space a`"
+                    "Pi command `/{name}` needs Pi's TUI; attach with `space o a`"
                 ))
             } else {
                 Ok(())

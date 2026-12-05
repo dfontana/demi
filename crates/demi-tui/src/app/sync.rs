@@ -87,7 +87,7 @@ impl App {
             ),
             Work::Remove { id, .. } => (
                 ProgressOwner::Dialog(ProgressDialog::Remove(id.clone())),
-                format!("Removing {}…", name(id)),
+                format!("Deleting {}…", name(id)),
             ),
             Work::Interrupt(id) => (ProgressOwner::Pane, format!("Interrupting {}…", name(id))),
             Work::Dequeue(id) => (

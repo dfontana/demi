@@ -112,7 +112,9 @@ The Linux artifacts use glibc because that is the native build and test environm
 
 ## Remove an agent or a workspace
 
-Stop the agent and deal with children and other workspace users first. A standalone owner forget can leave dormant agents without a usable workspace; combined removal refuses other registered users even while dormant. Inspect or preserve the work before selecting destruction:
+Stop the agent and deal with children and other workspace users first. In the TUI, press Space, `o`, then `d` to open **Delete** for the selected stopped agent. The confirmation separates keeping the workspace, forgetting it without deleting its directory, and deleting the eligible directory and cache. The CLI still calls agent deletion `demi remove`.
+
+A standalone owner forget can leave dormant agents without a usable workspace; combined removal refuses other registered users even while dormant. Inspect or preserve the work before selecting destruction:
 
 - `demi remove <agent>` removes Demi's agent record and launch logs; it keeps the workspace. It never deletes the harness session.
 - `demi forget <creator>` unregisters an eligible workspace but keeps its directory. If you want Demi to delete an owned source directory, request `--delete-dir` **on the initial forget**; retaining it relinquishes ownership and there is no later Demi delete of that directory. If the workspace is stale, Demi refuses before unregistering or deleting it.

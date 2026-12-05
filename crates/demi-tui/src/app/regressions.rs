@@ -1,3 +1,4 @@
+use super::help::{LeaderMenu, LeaderState};
 use super::*;
 use crate::editor::{self, Mode, Outcome};
 use crate::worker::Completion;
@@ -117,6 +118,15 @@ fn buffer_rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
     (0..buffer.area.height)
         .map(|y| row_text(buffer, y))
         .collect()
+}
+fn leader_deadline(app: &App) -> Option<Instant> {
+    app.leader.map(|leader| leader.deadline)
+}
+fn leader_menu(app: &App) -> Option<LeaderMenu> {
+    app.leader.map(|leader| leader.menu)
+}
+fn leader_scroll(app: &App) -> u16 {
+    app.leader.map_or(0, |leader| leader.scroll)
 }
 
 #[test]
@@ -342,6 +352,7 @@ fn reconnect_clears_link_problem_without_touching_notice() {
 fn losing_the_connection_records_the_problem_and_preserves_the_reconnect_delay() {
     let mut app = app();
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('k'));
     let before = Instant::now();
     app.lost("new connection-loss wording".into());
@@ -367,6 +378,7 @@ fn losing_the_connection_records_the_problem_and_preserves_the_reconnect_delay()
 fn kill_requires_a_visible_confirmation_and_keeps_ownership_after_a_notice() {
     let mut app = app();
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('k'));
     assert!(app.kill_armed());
     app.key(key('y'));
@@ -395,6 +407,7 @@ fn kill_revalidates_selection_target_and_connection_on_accept() {
     for change in 0..5 {
         let mut app = app();
         app.key(key(' '));
+        app.key(key('o'));
         app.key(key('k'));
         screen(&mut app, 40, 12);
         match change {
@@ -534,14 +547,15 @@ fn deferred_slash_runs_the_unchanged_command_once_despite_an_unrelated_notice() 
 }
 
 #[test]
-fn space_d_is_removal_not_the_retired_terminal_dispatch() {
+fn space_o_d_is_delete_not_the_retired_terminal_dispatch() {
     let mut app = app();
     app.key(key(' '));
+    app.key(key('o'));
     let action = app.key(key('d'));
 
-    // agent-a is running, so removal is refused before any dialog.
+    // agent-a is running, so deletion is refused before any dialog.
     assert!(
-        app.notice_text().starts_with("Remove agent-a refused"),
+        app.notice_text().starts_with("Delete agent-a refused"),
         "{}",
         app.notice_text()
     );
@@ -1178,7 +1192,7 @@ fn inbox_custom_successor_never_overrides_a_manual_request_switch() {
         assert_eq!(id, choices.id);
         app.key(key(' '));
         assert!(
-            app.leader_deadline.is_none(),
+            app.leader.is_none(),
             "Space cannot arm a leader during the custom input handoff"
         );
         if switch {
@@ -1804,7 +1818,7 @@ fn inbox_answer_editor_can_replace_a_character_with_space() {
         app.key(key(ch));
     }
     assert_eq!(app.inbox.editor.text(), " efault-A");
-    assert!(app.leader_deadline.is_none());
+    assert!(app.leader.is_none());
     assert!(app.pending.is_none());
 }
 
@@ -1897,77 +1911,118 @@ fn ignored_input_keys_fall_through_shared_host_routing() {
     app.focus = Focus::Input;
     app.key(code(CrosstermKeyCode::Esc));
     app.key(key(' '));
-    assert!(app.leader_deadline.is_some());
+    assert!(app.leader.is_some());
     app.key(key('i'));
     assert_eq!(app.focus, Focus::Inbox);
 }
 
 #[test]
-fn leader_press_repeat_release_and_selection_route_in_every_pane() {
-    for (kind, focus, ch) in [
-        (KeyEventKind::Press, Focus::Directors, 'a'),
-        (KeyEventKind::Repeat, Focus::Directors, 'a'),
-        (KeyEventKind::Press, Focus::Directors, 'k'),
-        (KeyEventKind::Repeat, Focus::Directors, 'k'),
-        (KeyEventKind::Press, Focus::Inbox, 'k'),
+fn nested_leader_actions_route_in_every_pane_and_keep_the_selected_target() {
+    for focus in [Focus::Directors, Focus::Inbox, Focus::Transcript] {
+        let mut app = app();
+        app.focus = focus;
+        app.selected = Some("agent-b".into());
+        app.key(key(' '));
+        assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
+        app.key(key('o'));
+        assert_eq!(leader_menu(&app), Some(LeaderMenu::Operations));
+        assert_eq!(
+            app.key(key('a')),
+            Some(HostAction::Attach("agent-b".into())),
+            "{focus:?}"
+        );
+        assert!(app.leader.is_none());
+        assert!(app.pending.is_none());
+    }
+
+    let mut app = app();
+    app.focus = Focus::Inbox;
+    app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
+    app.agents[1].lifecycle = Lifecycle::Parked { auto: None };
+    app.selected = Some("agent-b".into());
+    app.key(key(' '));
+    app.key(key('o'));
+    app.key(key('k'));
+    let text = screen(&mut app, 40, 12);
+    assert!(text.contains("Kill agent-b now?"), "{text}");
+    assert!(app.pending.is_none(), "opening never answers a form");
+    app.key(KeyEvent {
+        kind: KeyEventKind::Release,
+        ..key('y')
+    });
+    assert!(app.kill_armed() && app.pending.is_none());
+    app.key(key('y'));
+    assert!(matches!(app.pending, Some(Work::Stop {
+        ref id, mode: StopMode::Kill, before: Some(Lifecycle::Parked { auto: None }),
+    }) if id == &AgentId::from("agent-b")));
+}
+
+#[test]
+fn pending_leader_ignores_nonpress_and_modified_keys_but_shift_r_still_resumes_all() {
+    let mut app = app();
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        app.key(KeyEvent { kind, ..key(' ') });
+        assert!(app.leader.is_none(), "Space {kind:?} cannot start a leader");
+    }
+    app.key(key(' '));
+    let deadline = leader_deadline(&app).unwrap();
+    for event in [
+        KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key('o')
+        },
+        KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key('o')
+        },
+        ctrl('o'),
+        KeyEvent::new(CrosstermKeyCode::Char('o'), KeyModifiers::ALT),
+        KeyEvent::new(CrosstermKeyCode::Char('o'), KeyModifiers::SHIFT),
     ] {
-        {
-            {
-                let mut app = app();
-                app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
-                app.agents[1].lifecycle = Lifecycle::Parked { auto: None };
-                app.key(KeyEvent {
-                    kind: KeyEventKind::Release,
-                    ..key(' ')
-                });
-                assert!(app.leader_deadline.is_none());
-                app.key(KeyEvent { kind, ..key(' ') });
-                let deadline = app.leader_deadline;
-                assert!(deadline.is_some());
-                app.focus = focus;
-                app.selected = Some("agent-b".into());
-                assert_eq!(
-                    app.key(KeyEvent {
-                        kind: KeyEventKind::Release,
-                        ..key(ch)
-                    }),
-                    None
-                );
-                assert_eq!(app.leader_deadline, deadline);
-                assert!(app.pending.is_none() && !app.kill_armed());
-                let action = app.key(KeyEvent { kind, ..key(ch) });
-                assert!(app.leader_deadline.is_none());
-                assert_eq!(
-                    action,
-                    if ch == 'a' {
-                        Some(HostAction::Attach("agent-b".into()))
-                    } else {
-                        None
-                    }
-                );
-                if ch == 'k' && kind == KeyEventKind::Press {
-                    let text = screen(&mut app, 40, 12);
-                    assert!(text.contains("Kill agent-b now?"), "{text}");
-                    assert!(app.pending.is_none(), "opening never answers a form");
-                    app.key(KeyEvent {
-                        kind: KeyEventKind::Release,
-                        ..key('y')
-                    });
-                    assert!(app.kill_armed() && app.pending.is_none());
-                    app.key(key('y'));
-                }
-                match ch {
-                    'k' if kind == KeyEventKind::Press => {
-                        assert!(matches!(app.pending, Some(Work::Stop {
-                            ref id, mode: StopMode::Kill, before: Some(Lifecycle::Parked { auto: None }),
-                        }) if id == &AgentId::from("agent-b")));
-                    }
-                    'a' | 'k' => assert!(app.pending.is_none() && !app.kill_armed()),
-                    _ => unreachable!(),
-                }
-            }
+        app.key(event);
+        assert_eq!(leader_menu(&app), Some(LeaderMenu::Root), "{event:?}");
+        assert_eq!(leader_deadline(&app), Some(deadline), "{event:?}");
+        assert!(app.pending.is_none() && !app.kill_armed());
+    }
+    app.key(key('o'));
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Operations));
+    for ch in ['a', 'p', 'k', 'd'] {
+        for event in [
+            repeat(CrosstermKeyCode::Char(ch)),
+            KeyEvent {
+                kind: KeyEventKind::Release,
+                ..key(ch)
+            },
+            ctrl(ch),
+            KeyEvent::new(CrosstermKeyCode::Char(ch), KeyModifiers::ALT),
+            KeyEvent::new(
+                CrosstermKeyCode::Char(ch.to_ascii_uppercase()),
+                KeyModifiers::SHIFT,
+            ),
+        ] {
+            assert_eq!(app.key(event), None, "{event:?}");
+            assert_eq!(leader_menu(&app), Some(LeaderMenu::Operations), "{event:?}");
+            assert!(
+                app.pending.is_none() && app.remove.is_none() && !app.kill_armed(),
+                "{event:?}"
+            );
         }
     }
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.leader.is_none());
+
+    app.selected = None;
+    app.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
+    app.key(key(' '));
+    app.key(KeyEvent::new(
+        CrosstermKeyCode::Char('R'),
+        KeyModifiers::SHIFT,
+    ));
+    assert!(app.leader.is_none());
+    assert!(
+        matches!(app.pending, Some(Work::Resume { ref ids, repair: false })
+        if ids == &[AgentId::from("agent-b")])
+    );
 }
 
 #[test]
@@ -2038,20 +2093,36 @@ fn peer_director_launch_requires_a_name_and_cancel_is_local() {
 
 #[test]
 fn leader_missing_selection_and_pending_actions_keep_their_errors() {
-    for ch in ['a', 'p', 'k', 'r'] {
+    for (menu, ch) in [
+        (LeaderMenu::Operations, 'a'),
+        (LeaderMenu::Operations, 'p'),
+        (LeaderMenu::Operations, 'k'),
+        (LeaderMenu::Root, 'r'),
+    ] {
         let mut app = app();
         app.selected = None;
         app.key(key(' '));
+        if menu == LeaderMenu::Operations {
+            app.key(key('o'));
+        }
         assert_eq!(app.key(key(ch)), None);
         assert_eq!(app.notice_text(), "No agent selected");
         assert!(app.pending.is_none() && !app.kill_armed());
     }
-    for event in [key('p'), key('r'), key('k'), key('R')] {
+    for (menu, event) in [
+        (LeaderMenu::Operations, key('p')),
+        (LeaderMenu::Root, key('r')),
+        (LeaderMenu::Operations, key('k')),
+        (LeaderMenu::Root, key('R')),
+    ] {
         let mut app = app();
         app.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
         app.pending = Some(Work::Interrupt("agent-b".into()));
         app.mutation_pending = true;
         app.key(key(' '));
+        if menu == LeaderMenu::Operations {
+            app.key(key('o'));
+        }
         app.key(event);
         if event == key('k') {
             assert!(
@@ -2071,6 +2142,7 @@ fn leader_missing_selection_and_pending_actions_keep_their_errors() {
     }
     let mut app = app();
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('k'));
     screen(&mut app, 40, 12);
     for event in [
@@ -2105,7 +2177,7 @@ fn leader_inbox_and_resume_all_do_not_require_a_selection() {
     assert!(app.pending.is_none());
     app.key(key(' '));
     app.key(key('R'));
-    assert!(app.leader_deadline.is_none());
+    assert!(app.leader.is_none());
     assert!(
         matches!(app.pending, Some(Work::Resume { ref ids, repair: false })
         if ids == &[AgentId::from("agent-b")])
@@ -2116,13 +2188,26 @@ fn leader_inbox_and_resume_all_do_not_require_a_selection() {
 #[test]
 fn leader_remaps_do_not_leave_old_aliases() {
     let mut app = app();
-    for event in [key('s'), key('x'), ctrl('r'), key('?')] {
+    for event in [key('a'), key('p'), key('k'), key('d'), key('B')] {
         app.key(key(' '));
         app.key(event);
         assert_eq!(app.notice_text(), "Unknown leader key", "{event:?}");
-        assert!(app.leader_deadline.is_none());
-        assert!(!app.help && !app.kill_armed() && app.pending.is_none());
+        assert!(app.leader.is_none());
+        assert!(!app.help && !app.kill_armed() && app.pending.is_none() && app.remove.is_none());
+        assert_eq!(app.focus, Focus::Transcript, "{event:?}");
     }
+    app.key(key(' '));
+    let shifted_b = KeyEvent::new(CrosstermKeyCode::Char('B'), KeyModifiers::SHIFT);
+    app.key(shifted_b);
+    assert!(app.leader.is_none());
+    assert_eq!(app.notice_text(), "Unknown leader key");
+    assert_eq!(
+        app.focus,
+        Focus::Transcript,
+        "Shift+B cannot open Repo boards"
+    );
+    assert!(app.pending.is_none() && app.remove.is_none());
+
     app.key(key('r'));
     assert_eq!(app.focus, Focus::Transcript, "bare r no longer opens Inbox");
     app.key(key('?'));
@@ -2135,6 +2220,9 @@ fn leader_targeted_resume_and_park_keep_the_selected_subject() {
         let mut app = app();
         app.selected = Some("agent-b".into());
         app.key(key(' '));
+        if ch == 'p' {
+            app.key(key('o'));
+        }
         app.key(key(ch));
         match (ch, app.pending) {
             ('r', Some(Work::Resume { ids, repair: true })) => {
@@ -2161,19 +2249,30 @@ fn global_interrupt_and_help_keep_precedence_over_a_pending_leader() {
     app.inbox.requests = vec![text_request("B", "agent-b")];
     app.open_inbox();
     app.key(key(' '));
-    let deadline = app.leader_deadline;
+    let deadline = leader_deadline(&app);
     app.key(ctrl('c'));
     assert!(
         matches!(app.pending, Some(Work::Interrupt(ref id)) if id == &AgentId::from("agent-b"))
     );
-    assert_eq!(app.leader_deadline, deadline);
+    assert_eq!(leader_deadline(&app), deadline);
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
     app.help = true;
     app.key(key('x'));
     assert!(!app.kill_armed());
     assert!(app.help);
-    assert_eq!(app.leader_deadline, deadline);
+    assert_eq!(leader_deadline(&app), deadline);
     app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.help && app.leader_deadline.is_none());
+    assert!(!app.help && leader_deadline(&app) == deadline);
+    assert_eq!(
+        leader_menu(&app),
+        Some(LeaderMenu::Root),
+        "help owns the first Esc"
+    );
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(
+        !app.help && app.leader.is_none(),
+        "second Esc cancels the chord"
+    );
 }
 
 #[test]
@@ -2194,24 +2293,61 @@ fn help_swallows_interrupt_and_dequeue_shortcuts() {
 }
 
 #[test]
-fn leader_expires_and_the_next_key_is_routed_normally() {
+fn submenu_prefix_refreshes_deadline_and_timeout_routes_the_next_key_normally() {
     let mut app = app();
     let status = app.notice_text().to_owned();
-    let started = Instant::now();
     app.key(key(' '));
-    let deadline = app.leader_deadline.expect("leader starts a timer");
-    assert!(deadline.duration_since(started) >= Duration::from_secs(15));
-    assert!(app.expire_leader(deadline));
-    assert!(app.leader_deadline.is_none());
+    let initial_deadline = leader_deadline(&app).expect("root menu has a timer");
+    let stale_deadline = Instant::now() + Duration::from_secs(60);
+    let mut leader = app.leader.expect("leader state");
+    leader.deadline = stale_deadline;
+    leader.scroll = 3;
+    app.leader = Some(leader);
+
+    app.key(key('o'));
+    let submenu = app.leader.expect("opening a submenu retains a leader");
+    assert_eq!(submenu.menu, LeaderMenu::Operations);
+    assert_eq!(submenu.scroll, 0, "each submenu starts at its first row");
+    assert!(
+        submenu.deadline > initial_deadline && submenu.deadline < stale_deadline,
+        "opening a submenu refreshes its deadline without sleeping"
+    );
+
+    let expired = Instant::now();
+    app.leader = Some(LeaderState {
+        deadline: expired,
+        ..submenu
+    });
+    assert!(app.expire_leader(expired));
+    assert!(app.leader.is_none());
     assert_eq!(
         app.notice_text(),
         status,
         "expiry preserves unrelated status"
     );
-    assert!(!screen(&mut app, 80, 24).contains("Leader"));
+    assert!(!screen(&mut app, 80, 24).contains("Operations"));
 
     app.key(key('i'));
-    assert_eq!(app.focus, Focus::Input);
+    assert_eq!(
+        app.focus,
+        Focus::Input,
+        "post-timeout key uses ordinary routing"
+    );
+}
+
+#[test]
+fn submenu_owns_paste_but_not_after_cancellation() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(key(' '));
+    app.key(key('o'));
+    app.paste("not a draft");
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Operations));
+    assert!(app.editor.text().is_empty());
+    app.key(code(CrosstermKeyCode::Esc));
+    app.paste("a draft");
+    assert_eq!(app.editor.text(), "a draft");
 }
 
 #[test]
@@ -2219,9 +2355,10 @@ fn valid_and_invalid_leader_keys_close_the_overlay_immediately() {
     {
         let mut app = app();
         app.key(key(' '));
+        assert!(app.leader.is_some());
         assert!(screen(&mut app, 80, 24).contains("Leader"));
         app.key(key('i'));
-        assert!(app.leader_deadline.is_none());
+        assert!(app.leader.is_none());
         assert!(!screen(&mut app, 80, 24).contains("Leader"));
         assert_eq!(app.focus, Focus::Inbox);
     }
@@ -2230,7 +2367,7 @@ fn valid_and_invalid_leader_keys_close_the_overlay_immediately() {
     invalid_app.key(key(' '));
     assert!(screen(&mut invalid_app, 80, 24).contains("Leader"));
     invalid_app.key(key('z'));
-    assert!(invalid_app.leader_deadline.is_none());
+    assert!(invalid_app.leader.is_none());
     assert!(!screen(&mut invalid_app, 80, 24).contains("Leader"));
     assert_eq!(invalid_app.notice_text(), "Unknown leader key");
 }
@@ -2241,12 +2378,12 @@ fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
     let status = app.notice_text().to_owned();
     app.focus = Focus::Transcript;
     app.key(key(' '));
-    assert!(app.leader_deadline.is_some());
+    assert!(app.leader.is_some());
 
     assert!(screen(&mut app, 80, 24).contains("Leader"));
     app.key(code(CrosstermKeyCode::Esc));
 
-    assert!(app.leader_deadline.is_none());
+    assert!(app.leader.is_none());
     assert!(!screen(&mut app, 80, 24).contains("Leader"));
     assert_eq!(
         app.notice_text(),
@@ -2257,44 +2394,71 @@ fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
 }
 
 #[test]
-fn leader_sequence_succeeds_before_its_deadline() {
+fn nested_leader_renders_only_the_current_menu_and_routes_before_its_deadline() {
     let mut app = app();
     app.key(key(' '));
-    assert!(app.leader_deadline.is_some());
+    assert!(app.leader.is_some());
 
-    let popup = screen(&mut app, 80, 24);
-    for pair in [
-        "attach",
-        "inbox",
-        "p park",
-        "kill",
-        "resume all",
-        "d remove",
+    let root = screen(&mut app, 80, 24);
+    for label in [
+        "Leader",
+        "o Operations",
+        "b Boards",
         "g Directors",
         "w Projects",
     ] {
-        assert!(popup.contains(pair), "missing {pair}: {popup}");
+        assert!(root.contains(label), "missing {label}: {root}");
     }
-    assert!(!popup.lines().last().unwrap().contains("Leader"), "{popup}");
+    assert!(
+        !root.contains("Attach") && !root.contains("Agent boards"),
+        "{root}"
+    );
 
+    app.key(key('o'));
+    let operations = screen(&mut app, 80, 24);
+    assert!(operations.contains("Space o · Operations"), "{operations}");
+    for label in ["Attach", "Park", "Kill", "Delete"] {
+        assert!(operations.contains(label), "missing {label}: {operations}");
+    }
+    assert!(
+        !operations.contains("Boards") && !operations.contains("Agent boards"),
+        "{operations}"
+    );
     assert_eq!(
         app.key(key('a')),
         Some(HostAction::Attach("agent-a".into()))
     );
-    assert!(app.leader_deadline.is_none());
-    assert!(!screen(&mut app, 80, 24).contains("Leader"));
+    assert!(app.leader.is_none());
+    assert!(!screen(&mut app, 80, 24).contains("Space o · Operations"));
+
+    app.key(key(' '));
+    app.key(key('b'));
+    let boards = screen(&mut app, 80, 24);
+    assert!(boards.contains("Space b · Boards"), "{boards}");
+    assert!(
+        boards.contains("Agent boards") && boards.contains("Repo boards"),
+        "{boards}"
+    );
+    assert!(
+        !boards.contains("Attach") && !boards.contains("Delete"),
+        "{boards}"
+    );
+    app.key(key('a'));
+    assert_eq!(app.focus, Focus::Board);
+    assert!(app.leader.is_none());
 }
 
 #[test]
-fn clipped_leader_can_scroll_without_dispatching_or_starting_a_drag() {
+fn clipped_root_leader_can_scroll_without_dispatching_or_starting_a_drag() {
     let mut app = app();
     app.key(key(' '));
     let initial = screen(&mut app, 28, 9);
-    assert!(initial.contains("external review") && !initial.contains("Repo boards"));
+    assert!(initial.contains("external review") && initial.contains("Operations"));
+    assert!(!initial.contains("Repo boards"));
     let area = app.hit_rects.leader;
     app.mouse(MouseEventKind::ScrollDown, area.x + 1, area.y + 2);
-    let after = screen(&mut app, 28, 9);
-    assert!(!after.contains("external review") && after.contains("Repo boards"));
+    let wheel_scroll = leader_scroll(&app);
+    assert!(wheel_scroll > 0, "wheel scrolls the current menu");
     app.mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left),
         area.x + 1,
@@ -2302,8 +2466,12 @@ fn clipped_leader_can_scroll_without_dispatching_or_starting_a_drag() {
     );
     assert!(app.transcript_drag.is_none() && app.pending.is_none());
     app.key(code(CrosstermKeyCode::Up));
-    assert_eq!(app.leader_scroll, 2);
-    for _ in 0..help::LEADER.len() {
+    assert_eq!(
+        leader_scroll(&app),
+        wheel_scroll - 1,
+        "keyboard scroll works in the opposite direction"
+    );
+    for _ in 0..20 {
         app.key(code(CrosstermKeyCode::Down));
     }
     let end = screen(&mut app, 28, 9);
@@ -2311,9 +2479,10 @@ fn clipped_leader_can_scroll_without_dispatching_or_starting_a_drag() {
         end.contains("g Directors") && end.contains("w Projects"),
         "{end}"
     );
+    assert!(app.pending.is_none() && leader_menu(&app) == Some(LeaderMenu::Root));
     app.key(code(CrosstermKeyCode::Esc));
-    assert!(app.leader_deadline.is_none());
-    assert_eq!(app.leader_scroll, 0);
+    assert!(app.leader.is_none());
+    assert_eq!(leader_scroll(&app), 0);
 }
 
 #[test]
@@ -3217,7 +3386,7 @@ fn text_answer_requires_open_detail_before_editing_or_leaving_editor_mode() {
             assert!(app.inbox.editor.is_inserting(), "{event:?}");
             assert!(!app.inbox.detail_open, "{event:?}");
             assert!(app.pending.is_none(), "{event:?}");
-            assert!(app.leader_deadline.is_none(), "{event:?}");
+            assert!(app.leader.is_none(), "{event:?}");
             assert!(!app.redraw_after_external, "{event:?}");
         }
         app.key(code(CrosstermKeyCode::Enter));
@@ -3504,7 +3673,7 @@ fn answering_the_last_request_returns_to_the_prior_pane() {
 }
 
 #[test]
-fn space_k_in_the_inbox_arms_the_kill_and_never_answers_the_form() {
+fn space_o_k_in_the_inbox_arms_the_kill_and_never_answers_the_form() {
     let mut app = app();
     app.inbox.requests = vec![request(
         "A",
@@ -3516,11 +3685,13 @@ fn space_k_in_the_inbox_arms_the_kill_and_never_answers_the_form() {
     app.key(code(CrosstermKeyCode::Enter));
     app.inbox.choice_index = 1;
     app.key(key(' '));
-    assert!(app.leader_deadline.is_some(), "space starts the leader");
+    assert!(app.leader.is_some(), "space starts the leader");
+    app.key(key('o'));
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Operations));
     app.key(key('k'));
     assert!(app.pending.is_none(), "k must not move the choice");
     assert_eq!(app.inbox.choice_index, 1);
-    assert!(app.kill_armed(), "space k arms the kill confirmation");
+    assert!(app.kill_armed(), "space o k arms the kill confirmation");
 }
 
 #[test]
@@ -4102,6 +4273,7 @@ fn board_shortcut_and_keys_never_fall_through_to_message_or_interrupt_actions() 
     let mut app = app();
     app.key(key(' '));
     app.key(key('b'));
+    app.key(key('a'));
     assert_eq!(app.focus, Focus::Board);
     assert!(app.board.is_open());
     assert!(app.board.take_due().is_some());
@@ -4980,12 +5152,15 @@ fn leader_chat_shortcuts_open_the_exact_chooser_without_editing_or_sending() {
             app.key(key(' '));
             app.key(repeat(CrosstermKeyCode::Char(shortcut)));
             assert!(!app.chat_header.is_open(), "repeat must not open {title}");
+            assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
+            app.key(code(CrosstermKeyCode::Esc));
+            assert!(app.leader.is_none());
             app.key(key(' '));
             app.key(key(shortcut));
             assert!(app.chat_header.is_open(), "{focus:?} {shortcut}");
             assert!(screen(&mut app, 80, 24).contains(title), "{title}");
             type_text(&mut app, "q gw");
-            assert!(app.quit_confirmation.is_none() && app.leader_deadline.is_none());
+            assert!(app.quit_confirmation.is_none() && app.leader.is_none());
             app.key(code(CrosstermKeyCode::Esc));
             assert_eq!(app.focus, focus);
             assert_eq!(app.editor.text(), "keep me");
@@ -5010,6 +5185,11 @@ fn normal_d_and_p_do_not_open_choosers_and_space_respects_editor_modes() {
     assert_eq!(app.editor.text(), "");
 
     app.key(key('v'));
+    app.key(key(' '));
+    assert!(
+        app.leader.is_none(),
+        "ignored Select-mode Space cannot open the leader"
+    );
     for sequence in [" g", " w"] {
         type_text(&mut app, sequence);
         assert!(!app.chat_header.is_open(), "Select mode guards {sequence}");
@@ -5029,15 +5209,12 @@ fn normal_d_and_p_do_not_open_choosers_and_space_respects_editor_modes() {
     app.key(key('r'));
     app.key(key(' '));
     assert_eq!(app.editor.text(), "dpqd ");
-    assert!(app.leader_deadline.is_none(), "replace also takes Space");
+    assert!(app.leader.is_none(), "replace also takes Space");
     app.key(key('p'));
-    assert!(app.pending.is_none(), "r Space p is not a park gesture");
+    assert!(app.pending.is_none(), "the replace command consumed Space");
     app.key(key('m'));
     app.key(key(' '));
-    assert!(
-        app.leader_deadline.is_none(),
-        "pending operator takes Space"
-    );
+    assert!(app.leader.is_none(), "pending operator takes Space");
 }
 
 #[test]
@@ -5088,6 +5265,7 @@ fn quit_confirmation_owns_keys_and_pointer_until_cancel_or_confirm() {
 fn kill_pointer_requires_a_matching_gesture_and_live_geometry() {
     let mut app = app();
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('k'));
     screen(&mut app, 40, 12);
     let button = app.quit_confirmation.as_ref().unwrap().accept;
@@ -5121,6 +5299,7 @@ fn confirmation_without_room_for_all_words_cannot_accept() {
     let mut app = app();
     app.agents[0].name = "紛らわしい名前".repeat(6) + "\u{1b}";
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('k'));
     for (width, height) in [(18, 5), (0, 0), (1, 1)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -5140,6 +5319,7 @@ fn a_confirmation_cannot_use_the_cropped_footer_row() {
     let mut app = app();
     app.agents[0].name = "a".repeat(34);
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('k'));
     // This prompt fits exactly with five rows. The actual viewport reserves
     // the last row for the footer, so the choice would not be visible.
@@ -5272,7 +5452,7 @@ fn help_is_an_overlay_and_the_footer_offers_q_outside_typing() {
         assert!(help_text.contains(want), "missing help entry: {want}");
     }
     assert!(
-        !help_text.contains("space a"),
+        !help_text.contains("space o a"),
         "leader actions belong in the popup"
     );
     assert!(
@@ -5683,6 +5863,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
 
     app.agents[0].lifecycle = Lifecycle::Stopped(demi_protocol::agent::StopReason::User);
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('k'));
     screen(&mut app, 40, 12);
     app.key(key('y'));
@@ -5694,6 +5875,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     app.agents[0].lifecycle = Lifecycle::Running;
     app.mutation_pending = true;
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('p'));
     assert_eq!(
         app.notice_text(),
@@ -7815,15 +7997,15 @@ fn modal_repository_choices_and_remove_results_accept_wheel_but_never_confirm() 
     let area = app.hit_rects.remove_result;
     app.mouse(MouseEventKind::ScrollDown, area.x + 1, area.y + 2);
     let after = screen(&mut app, 36, 15);
-    assert!(initial.contains("was not removed") && !after.contains("was not removed"));
+    assert!(initial.contains("was not deleted") && !after.contains("was not deleted"));
     app.mouse(MouseEventKind::ScrollUp, area.x + 1, area.y + 2);
-    assert!(screen(&mut app, 36, 15).contains("was not removed"));
+    assert!(screen(&mut app, 36, 15).contains("was not deleted"));
     app.key(code(CrosstermKeyCode::Esc));
     assert!(app.remove.is_none() && app.pending.is_none());
 }
 
 #[test]
-fn space_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog() {
+fn space_o_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog() {
     let mut director = row("boss");
     director.role = Role::Director;
     let mut parent = stopped("parent");
@@ -7831,8 +8013,8 @@ fn space_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog() 
     let child = tree_agent("child", "child", Some("parent"));
     for (selected, expected) in [
         ("boss", "this is the primary director"),
-        ("agent-a", "it is running; stop it before removal"),
-        ("parent", "still has children (child); remove them first"),
+        ("agent-a", "it is running; stop it first"),
+        ("parent", "still has children (child); delete them first"),
     ] {
         let mut app = app();
         app.agents
@@ -7840,6 +8022,7 @@ fn space_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog() 
         app.primary_director_id = Some("boss".into());
         app.selected = Some(selected.into());
         app.key(key(' '));
+        app.key(key('o'));
         app.key(key('d'));
         assert!(app.remove.is_none(), "{selected}: no dialog");
         assert!(
@@ -7852,7 +8035,7 @@ fn space_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog() 
 }
 
 #[test]
-fn space_d_allows_a_stopped_leaf_peer_director_to_use_normal_removal() {
+fn space_o_d_allows_a_stopped_leaf_peer_director_to_use_normal_deletion() {
     let mut primary = row("primary");
     primary.role = Role::Director;
     let mut peer = stopped("peer");
@@ -7863,9 +8046,10 @@ fn space_d_allows_a_stopped_leaf_peer_director_to_use_normal_removal() {
     app.selected = Some("peer".into());
 
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('d'));
     assert!(app.remove.is_some());
-    assert!(screen(&mut app, 100, 30).contains("Remove peer (stopped)?"));
+    assert!(screen(&mut app, 100, 30).contains("Delete peer (stopped)?"));
     app.key(key('k'));
     assert!(matches!(
         app.pending,
@@ -7923,10 +8107,11 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
         ]);
         app.selected = Some(selected.into());
         app.key(key(' '));
+        app.key(key('o'));
         app.key(key('d'));
         let text = screen(&mut app, 100, 30);
         assert!(
-            text.contains(&format!("Remove {selected} (stopped)?")),
+            text.contains(&format!("Delete {selected} (stopped)?")),
             "{selected}: {text}"
         );
         if let Some(reason) = reason {
@@ -7968,9 +8153,24 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
     app.agents.push(solo);
     app.selected = Some("solo".into());
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('d'));
-    app.key(repeat(CrosstermKeyCode::Enter));
-    assert!(app.remove.is_some() && app.pending.is_none());
+    for event in [
+        repeat(CrosstermKeyCode::Enter),
+        KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key('D')
+        },
+        KeyEvent::new(CrosstermKeyCode::Enter, KeyModifiers::ALT),
+        ctrl('f'),
+        KeyEvent::new(
+            CrosstermKeyCode::Char('D'),
+            KeyModifiers::SHIFT | KeyModifiers::ALT,
+        ),
+    ] {
+        app.key(event);
+        assert!(app.remove.is_some() && app.pending.is_none(), "{event:?}");
+    }
     app.key(key('f'));
     let Some(Work::Remove { choice, .. }) = &app.pending else {
         panic!("f queues a removal");
@@ -7992,7 +8192,7 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
     app.removed(&"solo".into(), RemoveChoice::Forget, Ok(result(true)));
     assert!(!app.mutation_pending);
     let text = screen(&mut app, 120, 30);
-    assert!(text.contains("Removed solo."), "{text}");
+    assert!(text.contains("Deleted solo."), "{text}");
     assert!(text.contains("directory kept at /ws/solo"), "{text}");
     app.key(key('x'));
     assert!(app.remove.is_none(), "any key closes the result");
@@ -8005,12 +8205,12 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
     );
     let text = screen(&mut app, 120, 30);
     assert!(
-        text.contains("solo was not removed: workspace forgotten"),
+        text.contains("solo was not deleted: workspace forgotten"),
         "{text}"
     );
     assert!(text.contains("cache directory not deleted: busy"), "{text}");
     assert!(
-        !app.notice_text().contains("Remove solo refused"),
+        !app.notice_text().contains("Delete solo refused"),
         "no duplicate Notice"
     );
     app.key(key('x'));
@@ -8034,9 +8234,14 @@ fn removal_choices_stay_visible_on_a_short_narrow_screen() {
     app.agents.push(solo);
     app.selected = Some("solo".into());
     app.key(key(' '));
+    app.key(key('o'));
     app.key(key('d'));
     let text = screen(&mut app, 40, 14);
-    for label in [" k remove", " f remove", " D remove"] {
+    for label in [
+        "delete agent; keep",
+        "forget the workspace",
+        "delete its directory",
+    ] {
         assert!(text.contains(label), "{label}: {text}");
     }
 }

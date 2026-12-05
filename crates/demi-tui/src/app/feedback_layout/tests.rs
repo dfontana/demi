@@ -189,7 +189,7 @@ fn late_catalog_caches_native_panel_without_covering_a_board_or_reader() {
         action: CommandAction::NativePanel,
     };
     let press = |app: &mut App, code| app.key(KeyEvent::new(code, KeyModifiers::NONE));
-    for (leader, reader) in [('B', false), ('l', true)] {
+    for (leader_path, reader) in [("br", false), ("l", true)] {
         let mut app = app();
         app.focus = Focus::Input;
         app.editor.set_text("/panel");
@@ -197,7 +197,9 @@ fn late_catalog_caches_native_panel_without_covering_a_board_or_reader() {
         press(&mut app, KeyCode::Enter);
         assert!(app.popup.deferred_slash.is_some());
         press(&mut app, KeyCode::Char(' '));
-        press(&mut app, KeyCode::Char(leader));
+        for ch in leader_path.chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
         assert_eq!(app.message.is_open(), reader);
         if !reader {
             assert_eq!(app.focus, Focus::Board);
