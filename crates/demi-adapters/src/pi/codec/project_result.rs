@@ -12,6 +12,7 @@ use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::project_reply::ProjectReply;
 use super::wire;
 
 const STATUS_KEY: &str = "demi.project_origin.v1";
@@ -72,12 +73,27 @@ impl ProjectWitness {
         }
     }
 
+    pub(super) fn running(&self) -> bool {
+        matches!(
+            self.state,
+            WitnessState::Active {
+                phase: WitnessPhase::Running,
+                ..
+            }
+        )
+    }
+
     pub(super) fn disable(&mut self) {
         self.state = WitnessState::Disabled;
     }
 
     /// Consume the private journal markers without exposing them to clients.
-    pub(super) fn marker(&mut self, r: &Value, prompt: &mut Option<ProjectPrompt>) -> bool {
+    pub(super) fn marker(
+        &mut self,
+        r: &Value,
+        prompt: &mut Option<ProjectPrompt>,
+        reply: &mut Option<ProjectReply>,
+    ) -> bool {
         if r["type"] != "extension_ui_request"
             || r["method"] != "setStatus"
             || r["statusKey"] != STATUS_KEY
@@ -90,11 +106,13 @@ impl ProjectWitness {
         if let Some(marker) = parsed
             && self.apply_marker(&marker)
         {
+            ProjectReply::marker(reply, matches!(marker.kind, MarkerKind::Settled));
             ProjectPrompt::marker(prompt, marker);
             return true;
         }
         self.disable();
         *prompt = None;
+        *reply = None;
         true
     }
 
@@ -141,7 +159,12 @@ impl ProjectWitness {
 
     /// The bridge's settle hook runs *before* the public native record. Do not
     /// allow another candidate in that gap, or trust missing/reordered edges.
-    pub(super) fn native_edge(&mut self, r: &Value, prompt: &mut Option<ProjectPrompt>) {
+    pub(super) fn native_edge(
+        &mut self,
+        r: &Value,
+        prompt: &mut Option<ProjectPrompt>,
+        reply: &mut Option<ProjectReply>,
+    ) {
         match (r["type"].as_str(), &mut self.state) {
             (
                 Some("agent_start"),
@@ -171,6 +194,7 @@ impl ProjectWitness {
             (Some("agent_start" | "agent_settled"), _) => {
                 self.disable();
                 *prompt = None;
+                *reply = None;
             }
             _ => {}
         }
@@ -180,8 +204,14 @@ impl ProjectWitness {
 pub(super) struct ProjectPrompt {
     id: String,
     text: String,
-    provenance: ProjectResultProvenance,
+    provenance: Option<ProjectResultProvenance>,
     phase: Phase,
+    system: Option<u64>,
+}
+
+pub(super) struct ProjectOpening {
+    pub(super) provenance: Option<ProjectResultProvenance>,
+    pub(super) system: Option<u64>,
 }
 
 enum Phase {
@@ -212,12 +242,17 @@ impl ProjectPrompt {
         attempt: u32,
     ) -> Option<Self> {
         let meta: DemiMeta = serde_json::from_value(r["_meta"]["demi"].clone()).ok()?;
-        let provenance = meta.project_result?;
-        if meta.origin != Some(Origin::Demi)
-            || &provenance.root_id != root
-            || &provenance.lead_id == root
-            || r["streamingBehavior"] != "followUp"
-            || !r["images"].is_null()
+        if !r["images"].is_null()
+            || !matches!(r["streamingBehavior"].as_str(), Some("steer" | "followUp"))
+        {
+            return None;
+        }
+        let provenance = meta.project_result;
+        if let Some(project) = &provenance
+            && (meta.origin != Some(Origin::Demi)
+                || &project.root_id != root
+                || &project.lead_id == root
+                || r["streamingBehavior"] != "followUp")
         {
             return None;
         }
@@ -226,6 +261,7 @@ impl ProjectPrompt {
             text: text.to_owned(),
             provenance,
             phase: Phase::Prepared(attempt),
+            system: None,
         })
     }
 
@@ -245,7 +281,7 @@ impl ProjectPrompt {
         *slot = Some(pending);
     }
 
-    pub(super) fn observe(slot: &mut Option<Self>, r: &Value) -> Option<ProjectResultProvenance> {
+    pub(super) fn observe(slot: &mut Option<Self>, r: &Value) -> Option<ProjectOpening> {
         let mut pending = slot.take()?;
         let kind = r["type"].as_str()?;
         let msg = &r["message"];
@@ -275,6 +311,7 @@ impl ProjectPrompt {
             (Phase::SystemEnd(at), "message_end")
                 if msg["role"] == "system" && msg["timestamp"].as_u64() == Some(at) =>
             {
+                pending.system = Some(at);
                 Phase::Opening {
                     allow_system: false,
                 }
@@ -285,7 +322,10 @@ impl ProjectPrompt {
             (Phase::UserEnd(at), "message_end")
                 if msg["timestamp"].as_u64() == Some(at) && intact_user(msg, &pending.text) =>
             {
-                return Some(pending.provenance);
+                return Some(ProjectOpening {
+                    provenance: pending.provenance,
+                    system: pending.system,
+                });
             }
             _ => return None,
         };

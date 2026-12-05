@@ -250,3 +250,93 @@ fn normalized_image_blocks_render_from_entries() {
     assert_eq!(rows.iter().filter(|l| is_image_row(l)).count(), 2);
     assert_eq!(v.visible_images(10).len(), 2);
 }
+
+#[test]
+fn general_graphics_keep_kitty_ids_beneath_narrow_project_rails() {
+    use demi_protocol::acp::{
+        ContentBlock, ContentChunk, ImageContent, MessageId, SessionUpdate, TextContent, ToolCall,
+        ToolCallContent, ToolCallStatus,
+    };
+    use demi_protocol::event::TranscriptEntry;
+    use demi_protocol::ids::{AgentId, Timestamp};
+    use demi_protocol::meta::{DemiMeta, Origin, ProjectReplyContext, ProjectResultProvenance};
+    use ratatui::style::Color;
+
+    let project = ProjectResultProvenance {
+        root_id: AgentId::from("root"),
+        lead_id: AgentId::from("lead"),
+    };
+    let mut source = ContentChunk::new(ContentBlock::Text(TextContent::new(format!(
+        "<agent-result id=\"lead\" turn=\"1\" status=\"done\">\n```mermaid\n{FLOW}```\n</agent-result>"
+    )))).message_id(MessageId::new("m1"));
+    DemiMeta {
+        origin: Some(Origin::Demi),
+        project_result: Some(project.clone()),
+        ..Default::default()
+    }
+    .write(&mut source.meta);
+    let img = png(35, 30);
+    let image = || ContentBlock::Image(ImageContent::new(img.data.clone(), img.mime.clone()));
+    let mut reply = ContentChunk::new(image()).message_id(MessageId::new("m2"));
+    DemiMeta {
+        project_reply_to: Some(ProjectReplyContext {
+            project: project.clone(),
+            source_id: "m1".into(),
+        }),
+        ..Default::default()
+    }
+    .write(&mut reply.meta);
+    let tool = ToolCall::new("tool", "read shot.png")
+        .status(ToolCallStatus::Completed)
+        .content(vec![ToolCallContent::from(image())]);
+    let entries = [
+        SessionUpdate::UserMessageChunk(source),
+        SessionUpdate::ToolCall(tool),
+        SessionUpdate::AgentMessageChunk(reply),
+    ]
+    .map(|update| TranscriptEntry {
+        at: Timestamp(1),
+        update,
+    });
+    let mut v = TranscriptView::from_entries(&entries);
+    v.graphics = Some(KITTY);
+    v.toggle(1);
+    let scope = |raw| {
+        Some((
+            &project.root_id,
+            "Director",
+            [(project.lead_id.clone(), "A worker".to_owned())].into(),
+            raw,
+        ))
+    };
+    v.general_scope(scope(false));
+
+    for width in [1, 2, 3, 4, 9] {
+        let rows = v.layout(width).to_vec();
+        let placements = v.visible_images(rows.len());
+        assert_eq!(placements.len(), 2);
+        assert!(rows.iter().all(|r| r.width() <= width));
+        let copy = v.visible_copy_rows(rows.len());
+        for (i, row) in rows.iter().enumerate().filter(|(_, r)| is_image_row(r)) {
+            assert!(copy[i].cells.is_empty());
+            let placeholder_index = usize::from(width > 1);
+            if width > 1 {
+                assert_eq!(row.spans[0].style.fg, Some(Color::Rgb(86, 148, 159)));
+            }
+            let fg = row.spans[placeholder_index].style.fg;
+            assert!(
+                placements
+                    .iter()
+                    .any(|p| fg == Some(Color::Indexed((p.id & 0xff) as u8)))
+            );
+        }
+    }
+    v.general_scope(scope(true));
+    let total = v.layout(9).len();
+    // Source is now a collapsed raw header; the expanded tool image returns.
+    assert_eq!(v.visible_images(total).len(), 2);
+    assert!(v.layout(9).iter().all(|r| r.width() <= 9));
+    v.graphics = None;
+    assert!(!v.layout(9).iter().any(is_image_row));
+    assert!(v.image_ids().is_empty());
+}

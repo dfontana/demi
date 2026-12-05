@@ -3851,6 +3851,17 @@
         "ownerMessage": {
           "description": "The wait returned early because the owner's message is queued for the\ncaller; it arrives when this call returns. Respond, then wait again.",
           "type": "boolean"
+        },
+        "projectResult": {
+          "description": "Display-only evidence that the entire claim came from one live direct\nproject lead. Absent for owner returns, mixed claims and legacy rows.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectResultProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -3934,6 +3945,22 @@
         "text",
         "truncated",
         "settledAt"
+      ]
+    },
+    "ProjectResultProvenance": {
+      "description": "Display-only source of a headless result batch, not proof the lead or\nowner has read it. Absent unless the entire message belongs to this lane.",
+      "type": "object",
+      "properties": {
+        "rootId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "leadId": {
+          "$ref": "#/$defs/AgentId"
+        }
+      },
+      "required": [
+        "rootId",
+        "leadId"
       ]
     },
     "ModelInfo": {

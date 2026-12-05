@@ -6132,7 +6132,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     app.agents[0].role = Role::Director;
     let director = header_stats(&app.agents[0]);
     assert!(
-        director == "idle · 36% · $1.2346 · ↓12.3k ↑2.0m",
+        director == "Quiet General · idle · 36% · $1.2346 · ↓12.3k ↑2.0m",
         "{director}"
     );
     assert!(!director.contains("cache"), "{director}");
@@ -6144,7 +6144,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     .unwrap();
     let missing_context_and_cost = header_stats(&app.agents[0]);
     assert!(
-        missing_context_and_cost == "idle · — · — · ↓0 ↑0",
+        missing_context_and_cost == "Quiet General · idle · — · — · ↓0 ↑0",
         "{missing_context_and_cost}"
     );
     assert!(
@@ -6159,7 +6159,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     app.agents[0].usage = None;
     let missing_usage = header_stats(&app.agents[0]);
     assert!(
-        missing_usage == "idle · — · — · tokens —",
+        missing_usage == "Quiet General · idle · — · — · tokens —",
         "{missing_usage}"
     );
     assert!(!missing_usage.contains("cache"), "{missing_usage}");

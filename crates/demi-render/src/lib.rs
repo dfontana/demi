@@ -17,6 +17,7 @@ pub mod markdown;
 mod markup;
 pub mod mermaid;
 pub mod model;
+mod project;
 pub mod selection;
 pub mod theme;
 pub mod tool;

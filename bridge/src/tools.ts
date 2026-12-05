@@ -18,7 +18,7 @@ import { type BridgeClient } from "./client.ts";
 import { collectSubagentEnvironment } from "./environment.ts";
 import { answerHint, answerResponse } from "./requests.ts";
 import { describe } from "./util.ts";
-import { waitForResults } from "./wait.ts";
+import { registerProjectWaitWitness, waitForResults } from "./wait.ts";
 import { registerBoardTools } from "./boards.ts";
 
 
@@ -163,6 +163,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
     },
   });
 
+  const witnessWait = registerProjectWaitWitness(pi, director);
   pi.registerTool({
     name: "wait",
     label: "Wait",
@@ -172,15 +173,17 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String())),
       timeout_ms: TypeBox.Optional(TypeBox.Integer({ minimum: 0, maximum: MAX_WAIT_MS })),
     }),
-    async execute(_toolCallId, params, signal) {
+    async execute(toolCallId, params, signal) {
       signal?.throwIfAborted();
       const ids = params.agent_ids === undefined ? undefined : await Promise.all(params.agent_ids.map(async (id) => (await resolveAgent(client, id, signal)).id));
       // The wait runs on its own connection: aborting the tool closes it, so
       // demid drops the wait's coverage and any unwritten claim, and a result
       // that settles later goes to push or another wait.
       const result = await waitForResults(client, ids, params.timeout_ms, signal);
-      const { renderedResults: _renderedResults, ...details } = result;
-      return { content: [{ type: "text", text: formatWait(result) }], details };
+      const { renderedResults: _renderedResults, projectResult: _projectResult, ...details } = result;
+      const text = formatWait(result);
+      if (!signal?.aborted) witnessWait(toolCallId, result, details, text);
+      return { content: [{ type: "text", text }], details };
     },
   });
 

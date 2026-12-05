@@ -5,8 +5,9 @@ import { createServer, type Server, type Socket } from "node:net";
 import { delimiter, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import type { AgentSession, ExtensionAPI, ExtensionError } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionAPI, ExtensionError, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, JsonObject, Model, Provider, TranscriptContext } from "@earendil-works/pi-ai";
+import type { WaitResult } from "../src/protocol.ts";
 
 const PI_VERSION = "1.6.0";
 export const BRIDGE_TOOLS = [
@@ -34,6 +35,7 @@ export class JourneyPeer {
   private dropWaitHello = false;
   private dropBoardPost = false;
   private holdWaitReply = false;
+  private nextWaitReply: WaitResult | undefined;
   private listening = false;
 
   constructor(socketPath: string) {
@@ -53,6 +55,7 @@ export class JourneyPeer {
   dropNextWaitHello(): void { this.dropWaitHello = true; }
   dropNextBoardPost(): void { this.dropBoardPost = true; }
   holdNextWaitReply(): void { this.holdWaitReply = true; }
+  replyToNextWait(result: WaitResult): void { this.nextWaitReply = result; }
   refuseAck(token: string): void { this.refusedAcks.add(token); }
   dropBridgeConnections(): void { for (const socket of this.bridges) socket.destroy(); }
 
@@ -124,9 +127,12 @@ export class JourneyPeer {
         },
       }]); return;
       case "requests.respond": this.reply(socket, request, {}); return;
-      case "agents.wait":
+      case "agents.wait": {
         if (this.holdWaitReply) { this.holdWaitReply = false; return; }
-        this.reply(socket, request, { deliveries: [], renderedResults: "", ownerMessage: false }); return;
+        const result = this.nextWaitReply ?? { deliveries: [], renderedResults: "", ownerMessage: false };
+        this.nextWaitReply = undefined;
+        this.reply(socket, request, result); return;
+      }
       case "bridge.modelScopeReply": this.reply(socket, request, {}); return;
       case "bridge.ack": {
         const token = String(params.token ?? "<missing-token>"), accepted = !this.refusedAcks.has(token);
@@ -232,7 +238,10 @@ export interface PiJourneyHarness {
   close(): Promise<void>;
 }
 
-export async function createPiJourneyHarness(role: "director" | "worker" = "director", artifactStage = false): Promise<PiJourneyHarness> {
+export async function createPiJourneyHarness(
+  role: "director" | "worker" = "director",
+  { setStatus, artifactStage = false }: { setStatus?: ExtensionUIContext["setStatus"]; artifactStage?: boolean } = {},
+): Promise<PiJourneyHarness> {
   const piRoot = findPiRoot();
   assert.equal(JSON.parse(readFileSync(join(piRoot, "package.json"), "utf8")).version, PI_VERSION);
   const root = await mkdtemp(join(tmpdir(), "demi-pi-journey-"));
@@ -283,7 +292,9 @@ export async function createPiJourneyHarness(role: "director" | "worker" = "dire
       tools: [...BRIDGE_TOOLS.filter((name) => name !== "director_create" || role === "director"),
         ...(artifactStage ? ["artifact_publish"] : [])] })).session;
     const extensionErrors: ExtensionError[] = [];
-    await session.bindExtensions({ mode: "rpc", onError(error) { extensionErrors.push(error); } });
+    await session.bindExtensions({ mode: "rpc", onError(error) { extensionErrors.push(error); },
+      ...(setStatus ? { uiContext: { setStatus } as ExtensionUIContext } : {}),
+    });
     await waitFor(() => peer.bridgeHellos.length === 1, "installed bridge did not start");
 
     const closeBridgeAndReload = async () => {

@@ -5,8 +5,10 @@ use demi_adapters::pi::{Decoded, PiCodec, hydrate_entries};
 use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::Timestamp;
-use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
+use demi_protocol::meta::{DemiMeta, Origin, ProjectReplyContext, ProjectResultProvenance};
+use demi_protocol::transcript::Transcript;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 // Deliberately envelope-shaped: attribution must come only from the typed
 // command, never the literal text or provenance copied into a Pi message.
@@ -421,4 +423,407 @@ fn session_hydration_has_no_journal_proof() {
         panic!("expected user")
     };
     assert_eq!(DemiMeta::read(chunk.meta.as_ref()).project_result, None);
+}
+
+fn apply(c: &mut PiCodec, transcript: &mut Transcript, record: &Value) {
+    for event in out(c, record) {
+        if let Decoded::Event(AgentEvent::Update(update)) = event {
+            transcript.apply(Timestamp(2), &update);
+        }
+    }
+}
+
+fn replies(transcript: &Transcript) -> Vec<(&str, Option<ProjectReplyContext>)> {
+    transcript
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            let SessionUpdate::AgentMessageChunk(chunk) = &entry.update else {
+                return None;
+            };
+            let ContentBlock::Text(text) = &chunk.content else {
+                return None;
+            };
+            Some((
+                text.text.as_str(),
+                DemiMeta::read(chunk.meta.as_ref()).project_reply_to,
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn offline_pi_1_7_binds_two_settled_replies_to_their_actual_opening_ids() {
+    let mut c = codec();
+    let mut transcript = Transcript::default();
+    let fixture = include_str!("fixtures/pi-1.7.0-offline-director-relays.jsonl");
+    let mut settled = 0;
+    for line in fixture.lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        if let Some(status) = record["statusText"].as_str() {
+            let marker: Value = serde_json::from_str(status).unwrap();
+            if marker["kind"] == "prepared" {
+                let attempt = marker["attempt"].as_u64().unwrap();
+                let word = ["one", "two"][(attempt - 1) as usize];
+                let text = format!(
+                    "<agent-result id=\"lead\" name=\"Lead\" turn=\"{attempt}\" status=\"done\">\nFixture result {word}.\n</agent-result>"
+                );
+                assert_eq!(
+                    submit(
+                        &mut c,
+                        &HarnessCommand::DeliverProjectResult {
+                            text,
+                            provenance: lane(),
+                        }
+                    ),
+                    format!("d{attempt}")
+                );
+            }
+        }
+        if record["type"] == "agent_settled" {
+            // message_end, turn_end, agent_end and the settling witness are
+            // all insufficient individually. No provisional label leaks.
+            assert_eq!(
+                replies(&transcript)
+                    .iter()
+                    .filter(|(_, link)| link.is_some())
+                    .count(),
+                settled
+            );
+            settled += 1;
+        }
+        apply(&mut c, &mut transcript, &record);
+    }
+    let sources: Vec<_> = transcript
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            let SessionUpdate::UserMessageChunk(chunk) = &entry.update else {
+                return None;
+            };
+            assert_eq!(
+                DemiMeta::read(chunk.meta.as_ref()).project_result,
+                Some(lane())
+            );
+            Some(chunk.message_id.as_ref().unwrap().to_string())
+        })
+        .collect();
+    assert_eq!(sources.len(), 2);
+    assert_ne!(sources[0], sources[1]);
+    assert_eq!(
+        replies(&transcript),
+        ["one", "two"]
+            .iter()
+            .zip(&sources)
+            .map(|(word, id)| {
+                (
+                    if *word == "one" {
+                        "Fixture reply one."
+                    } else {
+                        "Fixture reply two."
+                    },
+                    Some(ProjectReplyContext {
+                        project: lane(),
+                        source_id: id.clone(),
+                    }),
+                )
+            })
+            .collect::<Vec<_>>()
+    );
+}
+
+fn complete_assistant(text: &str) -> Value {
+    json!({"role":"assistant","timestamp":9,"stopReason":"stop","content":[{"type":"text","text":text}]})
+}
+
+fn assistant_records(assistant: &Value) -> [Value; 4] {
+    [
+        json!({"type":"message_start","message":assistant}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":assistant["content"][0]["text"]}}),
+        json!({"type":"message_end","message":assistant}),
+        json!({"type":"turn_end","message":assistant,"toolResults":[]}),
+    ]
+}
+
+fn witnessed_opening(cmd: &HarnessCommand) -> (PiCodec, Transcript, Value) {
+    let mut c = codec();
+    let mut transcript = Transcript::default();
+    ready(&mut c);
+    let id = submit(&mut c, cmd);
+    witnessed(&mut c, &id, "started", 1);
+    let user = user(BODY, 3);
+    for r in opening(&user) {
+        apply(&mut c, &mut transcript, &r);
+    }
+    (c, transcript, user)
+}
+
+fn settle(c: &mut PiCodec, t: &mut Transcript, messages: &[Value]) {
+    apply(
+        c,
+        t,
+        &json!({"type":"agent_end","messages":messages,"willRetry":false}),
+    );
+    apply(c, t, &marker("settled", 1));
+    apply(c, t, &json!({"type":"agent_settled","aborted":false}));
+}
+
+#[test]
+fn incomplete_or_competing_responses_remain_unattributed() {
+    for scenario in [
+        "owner",
+        "agent",
+        "extra native user",
+        "additional manifest source",
+        "lost delta",
+        "retry",
+        "gap",
+        "aborted",
+        "unsettled",
+        "replayed without journal",
+    ] {
+        let (mut c, mut transcript, user) = if scenario == "replayed without journal" {
+            (codec(), Transcript::default(), user(BODY, 3))
+        } else {
+            witnessed_opening(&delivery())
+        };
+        let assistant = complete_assistant("Reply as director");
+        for (idx, r) in assistant_records(&assistant).iter().enumerate() {
+            if scenario != "lost delta" || idx != 1 {
+                apply(&mut c, &mut transcript, r);
+            }
+        }
+        let mut messages = vec![user, assistant];
+        match scenario {
+            "owner" => {
+                submit(&mut c, &send(Origin::Human));
+            }
+            "agent" => {
+                submit(&mut c, &send(Origin::Agent));
+            }
+            "extra native user" => {
+                let extra = json!({"role":"user","timestamp":14,"content":[{"type":"text","text":"new question"}]});
+                apply(
+                    &mut c,
+                    &mut transcript,
+                    &json!({"type":"message_start","message":extra}),
+                );
+            }
+            "additional manifest source" => {
+                messages.insert(1, json!({"role":"custom","content":"extension mail"}))
+            }
+            "retry" => apply(&mut c, &mut transcript, &json!({"type":"auto_retry_start"})),
+            "gap" => c.history_gap(),
+            _ => {}
+        }
+        apply(
+            &mut c,
+            &mut transcript,
+            &json!({"type":"agent_end","messages":messages,"willRetry":false}),
+        );
+        apply(&mut c, &mut transcript, &marker("settled", 1));
+        if scenario != "unsettled" {
+            apply(
+                &mut c,
+                &mut transcript,
+                &json!({"type":"agent_settled","aborted":scenario == "aborted"}),
+            );
+        }
+        assert!(
+            replies(&transcript)
+                .iter()
+                .all(|(_, context)| context.is_none()),
+            "{scenario}"
+        );
+        if scenario != "lost delta" {
+            assert_eq!(
+                replies(&transcript),
+                [("Reply as director", None)],
+                "{scenario}"
+            );
+        }
+    }
+}
+
+#[test]
+fn attribution_appends_after_existing_settlement_outputs() {
+    let records = |command: &HarnessCommand| {
+        let (mut c, mut transcript, user) = witnessed_opening(command);
+        let assistant = complete_assistant("Reply as director");
+        for r in assistant_records(&assistant) {
+            apply(&mut c, &mut transcript, &r);
+        }
+        out(
+            &mut c,
+            &json!({"type":"agent_end","messages":[user,assistant],"willRetry":false}),
+        );
+        out(&mut c, &marker("settled", 1));
+        out(&mut c, &json!({"type":"agent_settled","aborted":false}))
+    };
+    let plain = records(&send(Origin::Demi));
+    let linked = records(&delivery());
+    let (patch, prior) = linked.split_last().unwrap();
+    assert_eq!(prior, plain);
+    let Decoded::Event(AgentEvent::Update(SessionUpdate::AgentMessageChunk(chunk))) = patch else {
+        panic!("expected a metadata-only assistant update");
+    };
+    assert!(matches!(&chunk.content, ContentBlock::Text(text) if text.text.is_empty()));
+    assert!(
+        DemiMeta::read(chunk.meta.as_ref())
+            .project_reply_to
+            .is_some()
+    );
+}
+
+fn tool_turn(c: &mut PiCodec, t: &mut Transcript, name: &str, markers: &[Value]) -> [Value; 2] {
+    let id = if name == "wait" { "one-call" } else { name };
+    let call = json!({"type":"toolCall","name":name,"id":id,"arguments":{}});
+    let assistant =
+        json!({"role":"assistant","timestamp":5,"stopReason":"toolUse","content":[call]});
+    let result = json!({"content":[{"type":"text","text":BODY}]});
+    let tool_result = json!({"role":"toolResult","timestamp":6,"toolCallId":id,"toolName":name,"isError":false,"content":result["content"]});
+    let mut records = vec![
+        json!({"type":"message_start","message":assistant}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","id":id,"toolName":name}}),
+        json!({"type":"message_end","message":assistant}),
+        json!({"type":"tool_execution_start","toolCallId":id,"toolName":name,"args":{}}),
+    ];
+    records.extend_from_slice(markers);
+    records.extend([
+        json!({"type":"tool_execution_end","toolCallId":id,"toolName":name,"isError":false,"result":result}),
+        json!({"type":"message_start","message":tool_result}),
+        json!({"type":"message_end","message":tool_result}),
+        json!({"type":"turn_end","message":assistant,"toolResults":[tool_result]}),
+        json!({"type":"turn_start"}),
+    ]);
+    for record in &records {
+        apply(c, t, record);
+    }
+    [assistant, tool_result]
+}
+
+#[test]
+fn relay_can_run_a_routine_tool_but_not_consume_other_result_mail() {
+    for name in ["read", "agents", "result", "wait"] {
+        let (mut c, mut transcript, user) = witnessed_opening(&delivery());
+        let [tool_call, tool_result] = tool_turn(&mut c, &mut transcript, name, &[]);
+        let assistant = complete_assistant("Reply after a tool");
+        for record in assistant_records(&assistant) {
+            apply(&mut c, &mut transcript, &record);
+        }
+        settle(
+            &mut c,
+            &mut transcript,
+            &[user, tool_call, tool_result, assistant],
+        );
+        let expected = matches!(name, "read" | "agents").then(|| ProjectReplyContext {
+            project: lane(),
+            source_id: "L1u1".to_owned(),
+        });
+        assert_eq!(
+            replies(&transcript),
+            [("Reply after a tool", expected)],
+            "{name}"
+        );
+    }
+}
+
+fn wait_marker(digest: &str) -> Value {
+    json!({"type":"extension_ui_request","method":"setStatus","statusKey":"demi.project_wait.v1",
+        "statusText":json!({"toolCallId":"one-call","projectResult":lane(),"sha256":digest}).to_string()})
+}
+
+#[test]
+fn wait_source_allows_routine_tools_but_requires_one_standalone_wait_turn() {
+    let digest = format!("{:x}", Sha256::digest(BODY.as_bytes()));
+    let marker = wait_marker(&digest);
+    for scenario in [
+        "pure",
+        "dispatch before wait",
+        "read after wait",
+        "result after wait",
+        "mixed",
+        "parallel mixed",
+        "another input",
+        "changed tool message",
+        "wrong digest",
+        "duplicate",
+        "missing",
+        "combined with relay",
+    ] {
+        let cmd = if scenario == "combined with relay" {
+            delivery()
+        } else {
+            send(Origin::Human)
+        };
+        let (mut c, mut transcript, user) = witnessed_opening(&cmd);
+        let mut manifest = vec![user];
+        if scenario == "dispatch before wait" {
+            manifest.extend(tool_turn(&mut c, &mut transcript, "dispatch", &[]));
+        }
+        let markers = match scenario {
+            "wrong digest" => vec![wait_marker("invalid")],
+            "duplicate" => vec![marker.clone(), marker.clone()],
+            "missing" => vec![],
+            _ => vec![marker.clone()],
+        };
+        let [mut tool_call, mut tool_result] = tool_turn(&mut c, &mut transcript, "wait", &markers);
+        let tool_source = transcript.entries().iter().find_map(|entry| {
+            let SessionUpdate::ToolCall(tool) = &entry.update else {
+                return None;
+            };
+            DemiMeta::read(tool.meta.as_ref())
+                .project_result
+                .map(|project| (tool.tool_call_id.to_string(), project))
+        });
+        let valid_source = !matches!(scenario, "wrong digest" | "duplicate" | "missing");
+        assert_eq!(
+            tool_source,
+            valid_source.then(|| ("one-call".into(), lane())),
+            "{scenario}"
+        );
+        if scenario == "another input" {
+            submit(&mut c, &send(Origin::Human));
+        }
+        if scenario == "changed tool message" {
+            tool_result["content"][0]["text"] = json!("rewritten after execution");
+        }
+        if scenario == "parallel mixed" {
+            tool_call["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"toolCall","id":"two","name":"read","arguments":{}}));
+        }
+        manifest.extend([tool_call, tool_result]);
+        if matches!(scenario, "mixed" | "parallel mixed") {
+            manifest.push(json!({"role":"toolResult","toolName":"read","toolCallId":"two","isError":false,"content":[]}));
+        }
+        if scenario == "read after wait" {
+            manifest.extend(tool_turn(&mut c, &mut transcript, "read", &[]));
+        }
+        if scenario == "result after wait" {
+            manifest.extend(tool_turn(&mut c, &mut transcript, "result", &[]));
+        }
+        let assistant = complete_assistant("Director summary");
+        for record in assistant_records(&assistant) {
+            apply(&mut c, &mut transcript, &record);
+        }
+        manifest.push(assistant);
+        settle(&mut c, &mut transcript, &manifest);
+        assert_eq!(
+            replies(&transcript),
+            [(
+                "Director summary",
+                matches!(
+                    scenario,
+                    "pure" | "dispatch before wait" | "read after wait"
+                )
+                .then(|| ProjectReplyContext {
+                    source_id: "one-call".to_owned(),
+                    project: lane()
+                })
+            )],
+            "{scenario}"
+        );
+    }
 }

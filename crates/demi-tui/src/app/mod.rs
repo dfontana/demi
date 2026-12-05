@@ -1548,7 +1548,7 @@ impl App {
         }
         if self.focus == Focus::Transcript
             && !self.chat_header.is_open()
-            && self.transcript.view.project_mail_count() > 0
+            && self.general_transcript_selected()
         {
             hints.push(
                 if self
@@ -2177,7 +2177,7 @@ impl App {
             format!("{} · {percent} · {cost} · {tokens}", status_label(agent)),
             theme::MUTED,
         )];
-        if director && self.transcript.view.project_mail_count() > 0 {
+        if director && agent.parent_id.is_none() {
             let mode = if self.raw_general.contains(&agent.id) {
                 "All activity"
             } else {

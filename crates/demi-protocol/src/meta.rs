@@ -48,6 +48,15 @@ pub struct ProjectResultProvenance {
     pub lead_id: AgentId,
 }
 
+/// Display-only link from a confirmed director reply to its project source.
+/// `source_id` is the normalized user message ID (or the source tool call ID).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectReplyContext {
+    pub project: ProjectResultProvenance,
+    pub source_id: String,
+}
+
 /// Fields ACP lacks. Every field is optional so that unknown or older
 /// payloads still decode.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -57,6 +66,8 @@ pub struct DemiMeta {
     pub origin: Option<Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_result: Option<ProjectResultProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_reply_to: Option<ProjectReplyContext>,
     /// Text inputs that want a multi-line editor (Pi `editor` dialogs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiline: Option<bool>,

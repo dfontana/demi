@@ -1648,6 +1648,11 @@ export interface WaitResult {
    * caller; it arrives when this call returns. Respond, then wait again.
    */
   ownerMessage?: boolean;
+  /**
+   * Display-only evidence that the entire claim came from one live direct
+   * project lead. Absent for owner returns, mixed claims and legacy rows.
+   */
+  projectResult?: ProjectResultProvenance | null;
 }
 
 /**
@@ -1682,6 +1687,15 @@ export interface Delivery {
    */
   ownerPrompt?: string | null;
   settledAt: Timestamp;
+}
+
+/**
+ * Display-only source of a headless result batch, not proof the lead or
+ * owner has read it. Absent unless the entire message belongs to this lane.
+ */
+export interface ProjectResultProvenance {
+  rootId: AgentId;
+  leadId: AgentId;
 }
 
 export interface ModelInfo {

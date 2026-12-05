@@ -137,6 +137,32 @@ impl Claim {
     fn ids(&self) -> Vec<DeliveryId> {
         self.deliveries.iter().map(|v| v.id.clone()).collect()
     }
+
+    /// Classify an existing reservation, outside the router lock. This is
+    /// display evidence, never a gate or an additional delivery transition.
+    pub(crate) fn project_result(&self, parent: &AgentId) -> Option<ProjectResultProvenance> {
+        if self.owner_message {
+            return None;
+        }
+        let lead = &self.deliveries.first()?.worker_id;
+        if self.deliveries.iter().any(|row| {
+            row.parent_id.as_ref() != Some(parent)
+                || &row.worker_id != lead
+                || row.status != TurnStatus::Done
+                || row.error.is_some()
+        }) {
+            return None;
+        }
+        // Settle-time proof rejects pending legacy and reparented rows.
+        self.d
+            .reg
+            .all_in_live_lead_lane(parent, lead, &self.ids())
+            .unwrap_or(false)
+            .then(|| ProjectResultProvenance {
+                root_id: parent.clone(),
+                lead_id: lead.clone(),
+            })
+    }
 }
 impl Drop for Claim {
     fn drop(&mut self) {
@@ -437,26 +463,7 @@ impl PushClaim {
         if self.requests.is_some() {
             return None;
         }
-        let claim = self.results.as_ref()?;
-        let lead = &claim.deliveries.first()?.worker_id;
-        if claim.deliveries.iter().any(|row| {
-            row.parent_id.as_ref() != Some(parent)
-                || &row.worker_id != lead
-                || row.status != TurnStatus::Done
-                || row.error.is_some()
-        }) {
-            return None;
-        }
-        // Settle-time proof rejects pending legacy and reparented rows.
-        claim
-            .d
-            .reg
-            .all_in_live_lead_lane(parent, lead, &claim.ids())
-            .unwrap_or(false)
-            .then(|| ProjectResultProvenance {
-                root_id: parent.clone(),
-                lead_id: lead.clone(),
-            })
+        self.results.as_ref()?.project_result(parent)
     }
 
     fn commit(&self) {
@@ -692,6 +699,74 @@ mod tests {
             request: crate::daemon::test_support::question(id, &"W1".into(), 1),
             agent_name: "worker".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn wait_evidence_does_not_change_reservation_owner_return_or_consumption() {
+        use demi_protocol::event::{AgentEvent, QueuedMessage};
+        use demi_protocol::meta::Origin;
+
+        let (_temp, d) = scratch_daemon();
+        let root = director_record("root".into());
+        d.reg.insert_agent(&root).unwrap();
+        let child = |id: &str, parent: &AgentId| {
+            let mut row = record(id.into());
+            row.parent_id = Some(parent.clone());
+            row.spec.parent_id = row.parent_id.clone();
+            d.reg.insert_agent(&row).unwrap();
+            row
+        };
+        let lead = child("lead", &root.id);
+        let subagent = child("subagent", &lead.id);
+        settle(&d.reg, &lead, 1, TurnStatus::Done, "lead settled");
+        settle(&d.reg, &subagent, 1, TurnStatus::Done, "not a direct lead");
+        let poll = |ids| {
+            wait(
+                d.clone(),
+                Some(root.id.clone()),
+                WaitParams {
+                    ids,
+                    timeout_ms: Some(0),
+                },
+            )
+        };
+        let mixed = poll(None).await.unwrap();
+        assert_eq!(mixed.deliveries.len(), 2);
+        assert_eq!(mixed.project_result(&root.id), None);
+        drop(mixed);
+
+        let lead_ids = || Some(vec![lead.id.clone()]);
+        let pure = poll(lead_ids()).await.unwrap();
+        assert_eq!(
+            pure.project_result(&root.id),
+            Some(ProjectResultProvenance {
+                root_id: root.id.clone(),
+                lead_id: lead.id.clone(),
+            })
+        );
+        let reserved = poll(lead_ids()).await.unwrap();
+        assert!(reserved.deliveries.is_empty());
+        assert_eq!(reserved.project_result(&root.id), None);
+        drop(pure);
+
+        d.reg.apply_live_event(
+            &root.id,
+            &AgentEvent::Queue(vec![QueuedMessage {
+                text: "owner steer".into(),
+                follow_up: false,
+                origin: Some(Origin::Human),
+            }]),
+        );
+        let owner_return = poll(lead_ids()).await.unwrap();
+        assert!(owner_return.owner_message);
+        assert_eq!(owner_return.deliveries.len(), 1);
+        assert_eq!(owner_return.project_result(&root.id), None);
+        owner_return.commit(DeliveryState::Claimed).unwrap();
+        drop(owner_return);
+        let nested = poll(None).await.unwrap();
+        assert_eq!(nested.deliveries.len(), 1);
+        assert_eq!(nested.deliveries[0].worker_id, subagent.id);
+        assert_eq!(nested.project_result(&root.id), None);
     }
 
     #[test]

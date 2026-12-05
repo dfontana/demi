@@ -7,9 +7,10 @@ use demi_protocol::acp::{
     ToolCallContent, ToolCallStatus, ToolKind as AcpKind,
 };
 use demi_protocol::event::TranscriptEntry;
-use demi_protocol::meta::{DemiMeta, ExtraToolKind};
+use demi_protocol::meta::{DemiMeta, ExtraToolKind, Origin, ProjectReplyContext};
 
 use crate::model::{Image, Item, ItemBody, ItemId, Level, Tool, ToolKind, ToolOut, ToolStatus};
+use crate::project::Activity;
 
 fn text(b: &ContentBlock) -> String {
     match b {
@@ -174,6 +175,47 @@ fn body(u: &SessionUpdate) -> ItemBody {
             level: Level::Info,
             text: "(unsupported entry)".into(),
         },
+    }
+}
+
+/// Trust typed metadata on the normalized row, never a name or ID in the text.
+pub(crate) fn project_activity(entry: &TranscriptEntry) -> Option<Activity> {
+    match &entry.update {
+        SessionUpdate::UserMessageChunk(c) if matches!(c.content, ContentBlock::Text(_)) => {
+            let meta = DemiMeta::read(c.meta.as_ref());
+            if matches!(meta.origin, Some(Origin::Human | Origin::Director)) {
+                return Some(Activity::OwnerText);
+            }
+            let source_id = c.message_id.as_ref()?.to_string();
+            if meta.origin != Some(Origin::Demi) || source_id.trim().is_empty() {
+                return None;
+            }
+            let project = meta.project_result?;
+            Some(Activity::Source(ProjectReplyContext { project, source_id }))
+        }
+        SessionUpdate::AgentMessageChunk(c) => {
+            let context = DemiMeta::read(c.meta.as_ref()).project_reply_to?;
+            (!context.source_id.trim().is_empty()).then_some(Activity::Reply(context))
+        }
+        SessionUpdate::ToolCall(t)
+            if t.name.as_deref() == Some("wait") && t.status == ToolCallStatus::Completed =>
+        {
+            let source_id = t.tool_call_id.to_string();
+            let project = DemiMeta::read(t.meta.as_ref()).project_result?;
+            // The adapter attests the intact wait output. A nontextual or
+            // missing body cannot be replaced by a label in this view.
+            if source_id.trim().is_empty()
+                || t.content.is_empty()
+                || !t.content.iter().all(|part| {
+                    matches!(part, ToolCallContent::Content(c)
+                        if matches!(&c.content, ContentBlock::Text(t) if !t.text.trim().is_empty()))
+                })
+            {
+                return None;
+            }
+            Some(Activity::Source(ProjectReplyContext { project, source_id }))
+        }
+        _ => None,
     }
 }
 

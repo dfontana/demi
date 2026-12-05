@@ -14,8 +14,8 @@ mod pty;
 use common::{BIN, Client, PiGate, WAIT, World, ensure_director, pi_text_exchange, wait};
 use pty::{ESC, TuiPty};
 
-const LEAD: &str = "DesignLead";
-const OTHER: &str = "ReleaseLead";
+const LEAD: &str = "Atlas";
+const OTHER: &str = "Beacon";
 const PICKER: &str = "Projects · director";
 const OPEN_PROJECTS: &[u8] = b" w";
 const READ: &str = "New · r read";
@@ -49,7 +49,7 @@ fn expand(tui: &mut TuiPty, needle: &str) {
             row.find(needle)
                 .map(|byte| (y + 1, row[..byte].chars().count() + 1))
         })
-        .expect("mail row shown before expansion");
+        .expect("row shown before expansion");
     tui.key(format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").as_bytes());
 }
 
@@ -73,6 +73,13 @@ fn await_message(client: &mut Client, id: &str, kind: &str, text: &str) -> Value
         "{id} never recorded {kind}: {text:?}"
     );
     found.unwrap()
+}
+
+fn settled_reply(owner: &mut Client, root: &str, summary: &str) -> Value {
+    await_message(owner, root, "agent_message_chunk", summary);
+    owner.idle(root);
+    // Attribution can patch the already-streamed row at native settlement.
+    message(owner, root, "agent_message_chunk", summary).expect("settled director reply")
 }
 
 fn new_leads(owner: &mut Client, root: &str) -> Value {
@@ -121,20 +128,26 @@ fn enable_director_witness(world: &mut World) {
 }
 
 fn director_exchange(input: &str, output: &str, attempt: Option<u64>) -> Value {
-    let mut exchange = pi_text_exchange(input, output);
-    let records = exchange["emit"].as_array_mut().unwrap();
-    let opening_user = json!({"role":"user","timestamp":1_734_000_000_000_u64 + attempt.unwrap_or(0),
-        "content":[{"type":"text","text":input}]});
-    // Even the unverified push has a matching receipt and an exact opening
-    // user pair, so these known Pi edges alone cannot classify its provenance.
-    records.splice(
-        2..3,
-        [
-            json!({"record":{"type":"turn_start"}}),
-            json!({"record":{"type":"message_start","message":opening_user}}),
-            json!({"record":{"type":"message_end","message":opening_user}}),
-        ],
-    );
+    let at = 1_734_000_000_000_u64 + 10 * attempt.unwrap_or(0);
+    let user = json!({"role":"user","timestamp":at,"content":[{"type":"text","text":input}]});
+    let assistant = json!({"role":"assistant","timestamp":at+3,"stopReason":"stop",
+        "content":[{"type":"text","text":output}],"usage":{"input":10,"output":2}});
+    // The captured Pi 1.7 RPC start already contains the completed assistant;
+    // the streaming delta and exact turn/run boundaries still follow it.
+    // Even unverified inputs have these native records and a started receipt.
+    let mut records = vec![
+        json!({"reply":{"success":true,"data":{"disposition":"started"}}}),
+        json!({"record":{"type":"agent_start"}}),
+        json!({"record":{"type":"turn_start"}}),
+        json!({"record":{"type":"message_start","message":user}}),
+        json!({"record":{"type":"message_end","message":user}}),
+        json!({"record":{"type":"message_start","message":assistant}}),
+        json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":output,"contentIndex":0}}}),
+        json!({"record":{"type":"message_end","message":assistant}}),
+        json!({"record":{"type":"turn_end","message":assistant,"toolResults":[]}}),
+        json!({"record":{"type":"agent_end","willRetry":false,"messages":[user,assistant]}}),
+        json!({"record":{"type":"agent_settled","aborted":false}}),
+    ];
     if let Some(attempt) = attempt {
         records.insert(0, json!({"record":project_witness("prepared", attempt)}));
         records.insert(2, json!({"record":project_witness("running", attempt)}));
@@ -143,7 +156,7 @@ fn director_exchange(input: &str, output: &str, attempt: Option<u64>) -> Value {
             json!({"record":project_witness("settled", attempt)}),
         );
     }
-    exchange
+    json!({"expect":{"type":"prompt","message":input,"streamingBehavior":"steer"},"emit":records})
 }
 
 fn declare_push(world: &World, input: &str, output: &str, attempt: Option<u64>) {
@@ -362,7 +375,7 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
 }
 
 #[test]
-fn quiet_general_hides_only_verified_same_lead_pushes_and_preserves_the_director_chat() {
+fn quiet_general_shows_verified_lead_replies_without_becoming_the_lead_chat() {
     let mut world = World::sandbox();
     enable_director_witness(&mut world);
     world.start_daemon(&[]);
@@ -370,46 +383,174 @@ fn quiet_general_hides_only_verified_same_lead_pushes_and_preserves_the_director
     let root = ensure_director(&mut owner);
     let lead = spawn_lead(&world, &root, LEAD);
     let other = spawn_lead(&world, &root, OTHER);
-    let pure_prompt = "Check alignment";
-    let pure_head = "Alignment is ready.";
-    let pure_detail = "Only the lead owns the alignment checklist.";
-    let pure_reply = format!("{pure_head}\n\n{pure_detail}");
-    let pure = result_prompt(&lead, LEAD, 1, pure_prompt, &pure_reply);
-    let pure_summary = "I will use the alignment in my plan.";
-    world.expect_prompt(pure_prompt, &pure_reply);
-    declare_push(&world, &pure, pure_summary, Some(1));
+    let lead_prompt = "Check alignment";
+    let head = "Alignment is ready.";
+    let detail = "Only the lead owns the alignment checklist.";
+    let reply = format!("{head}\n\n{detail}");
+    let push = result_prompt(&lead, LEAD, 1, lead_prompt, &reply);
+    let summary = "I will use the alignment in my plan.";
+    let finish = gate_before_assistant(&world, "worker", pi_text_exchange(lead_prompt, &reply));
+    declare_push(&world, &push, summary, Some(1));
 
-    owner.ok("agents.send", json!({"id":lead,"text":pure_prompt}));
-    let entry = await_message(&mut owner, &root, "user_message_chunk", &pure);
-    assert_eq!(
-        entry["_meta"]["demi"]["projectResult"],
-        json!({"rootId":root,"leadId":lead})
-    );
-    await_message(&mut owner, &root, "agent_message_chunk", pure_summary);
-    owner.idle(&root);
-
+    let agenda_draft = "What goes in the agenda?";
     let mut tui = open_tui(&world);
-    tui.wait_for("quiet General shows director prose", WAIT, |t| {
-        t.shown("Quiet General") && t.shown(pure_summary) && !t.shown(pure_head)
+    tui.key(format!("i{agenda_draft}").as_bytes());
+    show(&mut tui, agenda_draft);
+    transcript_focus(&mut tui);
+    choose_project(&mut tui, b"j\r", LEAD);
+    assert!(!tui.shown(agenda_draft));
+    tui.key(format!("i{lead_prompt}").as_bytes());
+    show(&mut tui, lead_prompt);
+    transcript_focus(&mut tui);
+    choose_project(&mut tui, b"k\r", "director");
+    show(&mut tui, agenda_draft);
+    assert!(!tui.shown(lead_prompt));
+    choose_project(&mut tui, b"j\r", LEAD);
+    show(&mut tui, lead_prompt);
+    tui.key(b"i\r");
+    let finish = finish.wait_for_peer();
+    await_message(&mut owner, &lead, "user_message_chunk", lead_prompt);
+    transcript_focus(&mut tui);
+    choose_project(&mut tui, b"k\r", "director");
+    // Release the result only after leaving Atlas: reading it in General is
+    // not a receipt for a result seen in the actual lead conversation.
+    finish.release();
+    assert_project_exchange(&mut owner, &root, &lead, &push, summary);
+    assert!(message(&mut owner, &root, "user_message_chunk", lead_prompt).is_none());
+    tui.wait_for(
+        "Atlas's full reply and a separate director summary",
+        WAIT,
+        |t| {
+            t.shown("Quiet General")
+                && source_label(t, LEAD)
+                && t.shown(head)
+                && t.shown(detail)
+                && t.shown("director · re Atlas")
+                && t.shown(summary)
+        },
+    );
+    show(&mut tui, "New · General");
+
+    let other_prompt = "Check rollout";
+    let other_reply = "Rollout checklist complete.";
+    let other_summary = "I will use the checklist for rollout.";
+    let other_push = result_prompt(&other, OTHER, 1, other_prompt, other_reply);
+    world.expect_prompt(other_prompt, other_reply);
+    declare_push(&world, &other_push, other_summary, Some(2));
+    owner.ok("agents.send", json!({"id":other,"text":other_prompt}));
+    assert_project_exchange(&mut owner, &root, &other, &other_push, other_summary);
+    tui.wait_for("both project sources and their own re labels", WAIT, |t| {
+        source_label(t, LEAD)
+            && source_label(t, OTHER)
+            && t.shown(detail)
+            && t.shown(other_reply)
+            && t.shown("director · re Atlas")
+            && t.shown("director · re Beacon")
     });
     let before = owner.transcript(&root)["entries"].clone();
-    let unseen = replies(&mut owner, &root, &lead);
-    assert_eq!(unseen.as_array().unwrap().len(), 1);
+    let atlas_unseen = replies(&mut owner, &root, &lead);
+    let beacon_unseen = replies(&mut owner, &root, &other);
+    assert_eq!(atlas_unseen.as_array().unwrap().len(), 1);
+    assert_eq!(beacon_unseen.as_array().unwrap().len(), 1);
+
     tui.key(b"v");
-    tui.wait_for("All activity restores the verified source row", WAIT, |t| {
-        t.shown("All activity") && t.shown(pure_head) && t.shown(pure_summary)
-    });
-    expand(&mut tui, pure_head);
-    show(&mut tui, pure_detail);
+    tui.wait_for(
+        "All activity keeps original mail and director text",
+        WAIT,
+        |t| {
+            t.shown("All activity")
+                && t.shown(LEAD)
+                && t.shown(OTHER)
+                && t.shown(head)
+                && t.shown(summary)
+                && t.shown(other_reply)
+        },
+    );
+    if !tui.shown(detail) {
+        expand(&mut tui, head);
+        show(&mut tui, detail);
+    }
     tui.key(b"v");
-    tui.wait_for("quiet hides the expanded source again", WAIT, |t| {
-        t.shown("Quiet General")
-            && t.shown(pure_summary)
-            && !t.shown(pure_head)
-            && !t.shown(pure_detail)
+    tui.wait_for(
+        "Quiet General restores the inline project groups",
+        WAIT,
+        |t| {
+            t.shown("Quiet General")
+                && t.shown(detail)
+                && t.shown("director · re Atlas")
+                && t.shown("director · re Beacon")
+                && t.shown("to director ·")
+                && t.shown(agenda_draft)
+        },
+    );
+    tui.key(OPEN_PROJECTS);
+    tui.wait_for("General browsing leaves both leads New", WAIT, |t| {
+        t.shown(PICKER) && t.shown("Atlas New") && t.shown("Beacon New")
     });
+    tui.key(ESC);
     assert_eq!(owner.transcript(&root)["entries"], before);
-    assert_eq!(replies(&mut owner, &root, &lead), unseen);
+    assert_eq!(replies(&mut owner, &root, &lead), atlas_unseen);
+    assert_eq!(replies(&mut owner, &root, &other), beacon_unseen);
+
+    let agenda = "The agenda covers testing and rollout.";
+    world.expect_case(
+        "director",
+        vec![director_exchange(agenda_draft, agenda, Some(3))],
+    );
+    tui.key(b"i\r");
+    await_message(&mut owner, &root, "user_message_chunk", agenda_draft);
+    assert_unattributed(&mut owner, &root, agenda);
+    show(&mut tui, agenda);
+    for lane in [&lead, &other] {
+        assert!(message(&mut owner, lane, "user_message_chunk", agenda_draft).is_none());
+    }
+    assert_eq!(replies(&mut owner, &root, &lead), atlas_unseen);
+    assert_eq!(replies(&mut owner, &root, &other), beacon_unseen);
+    tui.quit();
+}
+
+fn choose_project(tui: &mut TuiPty, selection: &[u8], recipient: &str) {
+    tui.key(OPEN_PROJECTS);
+    show(tui, PICKER);
+    tui.key(selection);
+    show(tui, &format!("to {recipient} ·"));
+}
+
+fn source_label(tui: &TuiPty, name: &str) -> bool {
+    // The source name must be visible independently of the director's label.
+    // Don't couple the journey to a particular rail glyph or indentation.
+    tui.screen_rows()
+        .iter()
+        .any(|row| row.trim_matches(|ch: char| !ch.is_alphanumeric()) == name)
+}
+
+fn assert_project_exchange(owner: &mut Client, root: &str, lead: &str, push: &str, summary: &str) {
+    let source = await_message(owner, root, "user_message_chunk", push);
+    let provenance = json!({"rootId":root,"leadId":lead});
+    assert_eq!(source["_meta"]["demi"]["projectResult"], provenance);
+    assert!(source["messageId"].is_string());
+    let reply = settled_reply(owner, root, summary);
+    assert_eq!(
+        reply["_meta"]["demi"]["projectReplyTo"],
+        json!({"project":provenance,"sourceId":source["messageId"]})
+    );
+}
+
+fn assert_unattributed(owner: &mut Client, root: &str, summary: &str) {
+    let reply = settled_reply(owner, root, summary);
+    assert!(reply["_meta"]["demi"]["projectReplyTo"].is_null());
+}
+
+#[test]
+fn quiet_general_keeps_mixed_unwitnessed_and_owner_pasted_mail_readable_without_attribution() {
+    let mut world = World::sandbox();
+    enable_director_witness(&mut world);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let lead = spawn_lead(&world, &root, LEAD);
+    let other = spawn_lead(&world, &root, OTHER);
+    let mut tui = open_tui(&world);
 
     // Hold the actual director busy with a General prompt so both lead results
     // are available together. Observe A's durable settlement before sending
@@ -419,7 +560,7 @@ fn quiet_general_hides_only_verified_same_lead_pushes_and_preserves_the_director
     let finish = gate_before_assistant(
         &world,
         "director",
-        director_exchange(question, agenda, Some(2)),
+        director_exchange(question, agenda, Some(1)),
     );
     let prompt_a = "Check staging";
     let reply_a = "Staging checklist complete.";
@@ -428,12 +569,12 @@ fn quiet_general_hides_only_verified_same_lead_pushes_and_preserves_the_director
     world.expect_prompt(prompt_a, reply_a);
     world.expect_prompt(prompt_b, reply_b);
     let mixed = [
-        result_prompt(&lead, LEAD, 2, prompt_a, reply_a),
+        result_prompt(&lead, LEAD, 1, prompt_a, reply_a),
         result_prompt(&other, OTHER, 1, prompt_b, reply_b),
     ]
     .join("\n");
     let mixed_summary = "I received both checklists together.";
-    declare_push(&world, &mixed, mixed_summary, Some(3));
+    declare_push(&world, &mixed, mixed_summary, Some(2));
 
     send(&mut tui, question);
     let finish = finish.wait_for_peer();
@@ -442,9 +583,7 @@ fn quiet_general_hides_only_verified_same_lead_pushes_and_preserves_the_director
         row["status"] == "thinking"
     });
     owner.ok("agents.send", json!({"id":lead,"text":prompt_a}));
-    assert!(wait(
-        || replies(&mut owner, &root, &lead)[0]["result"]["turn"] == 2
-    ));
+    wait_new(&mut owner, &root, json!([lead]));
     owner.ok("agents.send", json!({"id":other,"text":prompt_b}));
     let mut ids = [&lead, &other];
     ids.sort_unstable();
@@ -452,43 +591,252 @@ fn quiet_general_hides_only_verified_same_lead_pushes_and_preserves_the_director
     finish.release();
     let entry = await_message(&mut owner, &root, "user_message_chunk", &mixed);
     assert!(entry["_meta"]["demi"]["projectResult"].is_null());
-    assert!(message(&mut owner, &lead, "user_message_chunk", question).is_none());
+    assert_unattributed(&mut owner, &root, mixed_summary);
     transcript_focus(&mut tui);
-    tui.wait_for("mixed mail remains in quiet General", WAIT, |t| {
-        t.shown("Quiet General")
-            && t.shown(reply_a)
-            && t.shown(agenda)
-            && t.shown(mixed_summary)
-            && !t.shown(pure_head)
-    });
-    expand(&mut tui, reply_a);
-    tui.wait_for(
-        "both sources are readable inside the mixed row",
-        WAIT,
-        |t| t.shown(reply_a) && t.shown(reply_b) && !t.shown(pure_head),
+    show(&mut tui, mixed_summary);
+    show(&mut tui, reply_a);
+    if !tui.shown(reply_b) {
+        expand(&mut tui, reply_a);
+        show(&mut tui, reply_b);
+    }
+    assert!(tui.shown("Quiet General"));
+    assert!(!tui.shown("director · re "));
+    assert!(!source_label(&tui, LEAD) && !source_label(&tui, OTHER));
+
+    // A real bracketed paste from the owner's composer can look exactly like
+    // an agent result. A complete Pi run witness doesn't make it a relay.
+    let pasted_body = "This text was pasted by the owner.";
+    let pasted = result_prompt(&lead, LEAD, 2, "Check the notes", pasted_body);
+    let paste_summary = "I see your pasted note.";
+    world.expect_case(
+        "director",
+        vec![director_exchange(&pasted, paste_summary, Some(3))],
     );
-    owner.idle(&root);
+    tui.key(b"i");
+    tui.paste(pasted.as_bytes());
+    tui.key(b"\r");
+    let entry = await_message(&mut owner, &root, "user_message_chunk", &pasted);
+    assert!(entry["_meta"]["demi"]["projectResult"].is_null());
+    assert_unattributed(&mut owner, &root, paste_summary);
+    show(&mut tui, paste_summary);
+    show(&mut tui, pasted_body);
+    assert!(!tui.shown("director · re ") && !source_label(&tui, LEAD));
 
     // Last, deliberately omit the per-attempt witness. The exact started
     // receipt and intact user start/end pair must still leave this push raw.
     let raw_prompt = "Check inventory";
     let raw_reply = "Inventory still needs review.";
-    let raw = result_prompt(&lead, LEAD, 3, raw_prompt, raw_reply);
+    let raw = result_prompt(&lead, LEAD, 2, raw_prompt, raw_reply);
     let raw_summary = "The inventory is in my notes.";
     world.expect_prompt(raw_prompt, raw_reply);
     declare_push(&world, &raw, raw_summary, None);
     owner.ok("agents.send", json!({"id":lead,"text":raw_prompt}));
     let entry = await_message(&mut owner, &root, "user_message_chunk", &raw);
     assert!(entry["_meta"]["demi"]["projectResult"].is_null());
+    assert_unattributed(&mut owner, &root, raw_summary);
+    show(&mut tui, raw_summary);
+    show(&mut tui, raw_reply);
+    assert!(!tui.shown("director · re ") && !source_label(&tui, LEAD));
+    wait_new(&mut owner, &root, json!(ids));
+    assert_eq!(
+        replies(&mut owner, &root, &lead).as_array().unwrap().len(),
+        2
+    );
+    tui.quit();
+}
+
+#[test]
+fn quiet_general_shows_the_lead_result_returned_by_the_directors_wait() {
+    let mut world = World::sandbox();
+    enable_director_witness(&mut world);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let lead = spawn_lead(&world, &root, LEAD);
+    let prompt = "Use the result of the atlas check";
+    let lead_prompt = "Check the atlas";
+    let head = "The atlas is ready.";
+    let detail = "All seven pages are current.";
+    let reply = format!("{head}\n\n{detail}");
+    let summary = "I will use the new atlas.";
+    let rendered = result_prompt(&lead, LEAD, 1, lead_prompt, &reply);
+    let project = json!({"rootId":root,"leadId":lead});
+    let tool_id = "collect-atlas";
+    let gate = world.pi_gate("wait on actual Atlas result");
+    let digest = world
+        .cmd("node")
+        .args([
+            "-e",
+            "process.stdout.write(require('node:crypto').createHash('sha256').update(process.argv[1]).digest('hex'))",
+            &rendered,
+        ])
+        .output()
+        .expect("digest fixture using Node's standard library");
+    assert!(digest.status.success());
+    let digest = String::from_utf8(digest.stdout).unwrap();
+
+    let mut exchange = director_exchange(prompt, summary, Some(1));
+    let records = exchange["emit"].as_array_mut().unwrap();
+    let assistant_start = records
+        .iter()
+        .position(|event| event["record"]["message"]["role"] == "assistant")
+        .unwrap();
+    let args = json!({"agent_ids":[lead],"timeout_ms":0});
+    let call = json!({"type":"toolCall","id":tool_id,"name":"wait","arguments":args});
+    let at = records[assistant_start]["record"]["message"]["timestamp"]
+        .as_u64()
+        .unwrap();
+    let tool_start =
+        json!({"role":"assistant","timestamp":at-2,"stopReason":"pending","content":[]});
+    let tool_turn =
+        json!({"role":"assistant","timestamp":at-2,"stopReason":"toolUse","content":[call]});
+    let result = json!({"content":[{"type":"text","text":rendered}]});
+    let result_message = json!({"role":"toolResult","timestamp":at-1,"toolCallId":tool_id,
+        "toolName":"wait","isError":false,"content":result["content"]});
+    let marker = json!({"toolCallId":tool_id,"projectResult":project,"sha256":digest});
+    records.splice(assistant_start..assistant_start, [
+        json!({"record":{"type":"message_start","message":tool_start}}),
+        json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","id":tool_id,"toolName":"wait","contentIndex":0}}}),
+        json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","toolCall":call,"contentIndex":0}}}),
+        json!({"record":{"type":"message_end","message":tool_turn}}),
+        json!({"record":{"type":"tool_execution_start","toolName":"wait","toolCallId":tool_id,"args":args}}),
+        json!({"wait":gate.path()}),
+        json!({"record":{"type":"extension_ui_request","method":"setStatus","statusKey":"demi.project_wait.v1","statusText":marker.to_string()}}),
+        json!({"record":{"type":"tool_execution_end","toolName":"wait","toolCallId":tool_id,"isError":false,"result":result}}),
+        json!({"record":{"type":"message_start","message":result_message}}),
+        json!({"record":{"type":"message_end","message":result_message}}),
+        json!({"record":{"type":"turn_end","message":tool_turn,"toolResults":[result_message]}}),
+        json!({"record":{"type":"turn_start"}}),
+    ]);
+    let run_messages = records
+        .iter_mut()
+        .find(|event| event["record"]["type"] == "agent_end")
+        .unwrap()["record"]["messages"]
+        .as_array_mut()
+        .unwrap();
+    run_messages.splice(1..1, [tool_turn, result_message]);
+    world.expect_case("director", vec![exchange]);
+
+    let mut tui = open_tui(&world);
+    send(&mut tui, prompt);
+    let finish = gate.wait_for_peer();
+    owner.until(&root, "director is inside the native wait tool", |row| {
+        row["status"] == "tool"
+    });
+    world.expect_prompt(lead_prompt, &reply);
+    owner.ok("agents.send", json!({"id":lead,"text":lead_prompt}));
+    wait_new(&mut owner, &root, json!([lead]));
+
+    // The fake is at the native tool's return boundary. Only release its
+    // predeclared wire records after a genuine wait claim proves the same
+    // source and the exact bytes that the bridge's formatWait returns.
+    let mut director = world.agent_client(&root);
+    let claimed = director.ok("agents.wait", json!({"ids":[lead],"timeoutMs":0}));
+    assert_eq!(claimed["projectResult"], project);
+    assert_eq!(claimed["renderedResults"], rendered);
+    assert!(claimed["ownerMessage"].is_null());
+    assert_eq!(claimed["deliveries"].as_array().unwrap().len(), 1);
+    finish.release();
+    let director_reply = settled_reply(&mut owner, &root, summary);
+    let transcript = owner.transcript(&root);
+    let tool_source = transcript["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["update"])
+        .find(|update| update["toolCallId"] == tool_id)
+        .expect("normalized wait tool output");
+    assert_eq!(tool_source["_meta"]["demi"]["projectResult"], project);
+    assert_eq!(
+        director_reply["_meta"]["demi"]["projectReplyTo"],
+        json!({"project":project,"sourceId":tool_id})
+    );
+    assert!(message(&mut owner, &root, "user_message_chunk", &rendered).is_none());
+    transcript_focus(&mut tui);
     tui.wait_for(
-        "Quiet General retains a result without a bridge witness",
+        "Atlas's wait result and the director's distinctly labeled reply",
         WAIT,
         |t| {
             t.shown("Quiet General")
-                && t.shown(raw_reply)
-                && t.shown(raw_summary)
-                && !t.shown(pure_head)
+                && source_label(t, LEAD)
+                && t.shown(head)
+                && t.shown(detail)
+                && t.shown("director · re Atlas")
+                && t.shown(summary)
         },
     );
+    wait_new(&mut owner, &root, json!([lead]));
+    tui.quit();
+}
+
+#[test]
+fn all_activity_restores_native_thought_and_tool_rows_without_project_mail() {
+    let mut world = World::sandbox();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let prompt = "Check the inventory file";
+    let thought = "I should inspect the inventory first.";
+    let file = "warehouse-inventory.txt";
+    let output = "Seven parcels in the warehouse.";
+    let call = json!({"type":"toolCall","id":"inventory","name":"read","arguments":{"path":file}});
+    let result = json!({"content":[{"type":"text","text":output}]});
+    let mut exchange = pi_text_exchange(prompt, "");
+    exchange["emit"].as_array_mut().unwrap().splice(
+        3..6,
+        [
+            json!({"record":{"type":"message_start","message":{"role":"assistant"}}}),
+            json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":thought}}}),
+            json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","id":"inventory","toolName":"read"}}}),
+            json!({"record":{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"thinking","thinking":thought}, call]}}}),
+            json!({"record":{"type":"tool_execution_start","toolCallId":"inventory","toolName":"read","args":{"path":file}}}),
+            json!({"record":{"type":"tool_execution_end","toolCallId":"inventory","toolName":"read","isError":false,"result":result}}),
+        ],
+    );
+    world.expect_case("director", vec![exchange]);
+
+    let mut tui = open_tui(&world);
+    send(&mut tui, prompt);
+    await_message(&mut owner, &root, "agent_thought_chunk", thought);
+    owner.idle(&root);
+    let before = owner.transcript(&root)["entries"].clone();
+    let entries = before.as_array().unwrap();
+    assert!(entries.iter().any(|entry| {
+        let update = &entry["update"];
+        update["sessionUpdate"] == "tool_call" && update["toolCallId"] == "inventory"
+    }));
+    assert!(entries.iter().all(|entry| {
+        let update = &entry["update"];
+        update["sessionUpdate"] != "agent_message_chunk"
+            && update["_meta"]["demi"]["projectResult"].is_null()
+    }));
+    transcript_focus(&mut tui);
+    tui.wait_for(
+        "Quiet General hides native activity with no mail",
+        WAIT,
+        |t| t.shown("Quiet General") && t.shown(prompt) && !t.shown(thought) && !t.shown(file),
+    );
+    tui.key(b"v");
+    tui.wait_for(
+        "All activity reveals the thought and actual tool call",
+        WAIT,
+        |t| t.shown("All activity") && t.shown(thought) && t.shown(file),
+    );
+    expand(&mut tui, file);
+    show(&mut tui, output);
+    tui.key(b"v");
+    tui.wait_for(
+        "Quiet General hides the expanded tool and thought",
+        WAIT,
+        |t| {
+            t.shown("Quiet General")
+                && t.shown(prompt)
+                && !t.shown(thought)
+                && !t.shown(file)
+                && !t.shown(output)
+        },
+    );
+    assert_eq!(owner.transcript(&root)["entries"], before);
+    wait_new(&mut owner, &root, json!([]));
     tui.quit();
 }

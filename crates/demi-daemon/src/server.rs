@@ -489,9 +489,9 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     tasks.push(tokio::spawn(async move {
                         let result = match params::<WaitParams>(req.params) {
                             Ok(p) => match authorize_wait(&d, caller.as_ref(), &p) {
-                                Ok(()) => {
-                                    crate::delivery::wait(d, caller, p).await.map_err(refused)
-                                }
+                                Ok(()) => crate::delivery::wait(d, caller.clone(), p)
+                                    .await
+                                    .map_err(refused),
                                 Err(e) => Err(e),
                             },
                             Err(e) => Err(e),
@@ -507,6 +507,9 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                                         ),
                                         deliveries: claim.deliveries.clone(),
                                         owner_message: claim.owner_message,
+                                        project_result: caller
+                                            .as_ref()
+                                            .and_then(|root| claim.project_result(root)),
                                     }),
                                 ),
                                 claim: Some(claim),

@@ -3,6 +3,7 @@
 
 use crate::agent::{SessionRef, UsageSnapshot};
 use crate::ids::{AgentId, DeliveryId, Timestamp};
+use crate::meta::ProjectResultProvenance;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +89,10 @@ pub struct WaitResult {
     /// caller; it arrives when this call returns. Respond, then wait again.
     #[serde(default, skip_serializing_if = "crate::is_default")]
     pub owner_message: bool,
+    /// Display-only evidence that the entire claim came from one live direct
+    /// project lead. Absent for owner returns, mixed claims and legacy rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_result: Option<ProjectResultProvenance>,
 }
 
 /// `agents.result`: the agent's last settled turn. Returns `AgentResult`, or

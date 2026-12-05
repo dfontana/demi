@@ -24,7 +24,7 @@ use demi_protocol::ids::{AgentId, RequestId, Timestamp};
 use demi_protocol::interaction::{
     CloseOutcome, InteractionRequest, InteractionResponse, RequestBody,
 };
-use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
+use demi_protocol::meta::{DemiMeta, Origin, ProjectReplyContext, ProjectResultProvenance};
 use serde_json::{Value, json};
 
 use super::harness::PiSessionStats;
@@ -33,8 +33,12 @@ use crate::command::{HarnessCommand, SendMode};
 use crate::tools::{Class, classify_pi, describe_pi, pi_dispatch_result_title};
 use serde::Deserialize;
 
+mod project_reply;
 mod project_result;
-use project_result::{ProjectPrompt, ProjectWitness};
+mod project_wait;
+use project_reply::ProjectReply;
+use project_result::{ProjectOpening, ProjectPrompt, ProjectWitness};
+use project_wait::WaitSources;
 
 /// The form property that carries a dialog's answer.
 pub(crate) const ANSWER: &str = "answer";
@@ -211,7 +215,9 @@ pub struct PiCodec {
     pending_prompts: HashSet<String>,
     prompt_origins: Vec<PromptAttribution>,
     project_prompt: Option<ProjectPrompt>,
+    project_reply: Option<ProjectReply>,
     project_witness: ProjectWitness,
+    wait_sources: WaitSources,
     /// State requests written after all prompt receipts and the last run edge.
     idle_checks: HashSet<String>,
     idle_confirmed: bool,
@@ -313,7 +319,9 @@ impl PiCodec {
             pending_prompts: HashSet::new(),
             prompt_origins: Vec::new(),
             project_prompt: None,
+            project_reply: None,
             project_witness: ProjectWitness::default(),
+            wait_sources: WaitSources::default(),
             idle_checks: HashSet::new(),
             idle_confirmed: false,
             pending_errors: Vec::new(),
@@ -440,8 +448,7 @@ impl PiCodec {
         self.running = false;
         self.starting = false;
         self.pending_prompts.clear();
-        self.project_prompt = None;
-        self.project_witness.disable();
+        self.fence_project_context();
         self.idle_checks.clear();
         self.idle_confirmed = false;
         self.pending_errors.clear();
@@ -470,8 +477,14 @@ impl PiCodec {
         self.history_incomplete = true;
         self.message = None;
         self.final_message_id = None;
+        self.fence_project_context();
+    }
+
+    fn fence_project_context(&mut self) {
         self.project_prompt = None;
+        self.project_reply = None;
         self.project_witness.disable();
+        self.wait_sources.clear();
     }
 
     /// Decodes one stdout record (without its LF).
@@ -488,8 +501,7 @@ impl PiCodec {
         if rec["type"].is_string() {
             self.record(&rec, at, &mut out);
         } else {
-            self.project_prompt = None;
-            self.project_witness.disable();
+            self.fence_project_context();
             out.push(Decoded::Event(AgentEvent::Raw(rec)));
         }
         out
@@ -500,8 +512,7 @@ impl PiCodec {
     /// skipped: it repeats the run's messages, which were already streamed,
     /// and `agent_settled` ends the turn. Anything else becomes a warning.
     pub fn decode_oversized(&mut self, head: &[u8], bytes: u64, at: Timestamp) -> Vec<Decoded> {
-        self.project_prompt = None;
-        self.project_witness.disable();
+        self.fence_project_context();
         let mut out = Vec::new();
         self.expire_into(at, &mut out);
         if !head.starts_with(br#"{"type":"agent_end""#) {
@@ -524,8 +535,7 @@ impl PiCodec {
         let mut out = Vec::new();
         self.expire_into(at, &mut out);
         let Ok(r) = serde_json::from_slice::<Value>(line) else {
-            self.project_prompt = None;
-            self.project_witness.disable();
+            self.fence_project_context();
             return events_only(out);
         };
         let had_project_prompt = self.project_prompt.is_some();
@@ -533,6 +543,7 @@ impl PiCodec {
             // Any competing input, including an identical owner send or a
             // clear/abort, makes the proof fail open. Leave legacy accounting alone.
             self.project_prompt = None;
+            self.project_reply = None;
         }
         // Keep allocating past every id already sent, even after a restart.
         if let Some(n) = r["id"]
@@ -645,15 +656,33 @@ impl PiCodec {
     }
 
     fn record(&mut self, r: &Value, at: Timestamp, out: &mut Vec<Decoded>) {
-        if self.project_witness.marker(r, &mut self.project_prompt) {
+        if self
+            .project_witness
+            .marker(r, &mut self.project_prompt, &mut self.project_reply)
+        {
+            self.wait_sources.clear();
             return;
         }
         self.project_witness
-            .native_edge(r, &mut self.project_prompt);
-        let project_result = ProjectPrompt::observe(&mut self.project_prompt, r);
+            .native_edge(r, &mut self.project_prompt, &mut self.project_reply);
+        if self
+            .wait_sources
+            .marker(r, &self.agent_id, self.project_witness.running())
+        {
+            return;
+        }
+        let wait_source = self.wait_sources.observe(r, self.project_witness.running());
+        let project_opening = ProjectPrompt::observe(&mut self.project_prompt, r);
+        let project_reply = ProjectReply::observe(
+            &mut self.project_reply,
+            r,
+            self.message.as_deref(),
+            wait_source.as_ref(),
+        );
         let s = |k: &str| r[k].as_str();
         match s("type").unwrap_or_default() {
             "agent_start" => {
+                self.wait_sources.clear();
                 self.open_run();
                 self.idle_confirmed = false;
                 self.idle_checks.clear();
@@ -669,11 +698,11 @@ impl PiCodec {
             }
             "agent_settled" => self.agent_settled(r, at, out),
             "message_start" => self.message_start(&r["message"]),
-            "message_end" => self.message_end(&r["message"], project_result, out),
+            "message_end" => self.message_end(&r["message"], project_opening, out),
             "message_update" => self.message_update(&r["assistantMessageEvent"], out),
             "tool_execution_start" => self.tool_start(r, out),
             "tool_execution_update" => self.tool_update(r, out),
-            "tool_execution_end" => self.tool_end(r, out),
+            "tool_execution_end" => self.tool_end(r, wait_source, out),
             "compaction_start" => {
                 self.compactions += 1;
                 let id = format!("c{}", self.compactions);
@@ -744,6 +773,17 @@ impl PiCodec {
             | "summarization_retry_attempt_start"
             | "summarization_retry_finished" => {}
             _ => Self::event(out, AgentEvent::Raw(r.clone())),
+        }
+        // Append after legacy settlement output, preserving those events'
+        // journal cursor indices when replaying across an upgrade.
+        if let Some((id, context)) = project_reply {
+            let chunk = ContentChunk::new(text_block(""))
+                .message_id(MessageId::new(id))
+                .meta(with_meta(&DemiMeta {
+                    project_reply_to: Some(context),
+                    ..Default::default()
+                }));
+            Self::update(out, SessionUpdate::AgentMessageChunk(chunk));
         }
     }
 
@@ -950,13 +990,19 @@ impl PiCodec {
     fn message_end(
         &mut self,
         m: &Value,
-        project_result: Option<ProjectResultProvenance>,
+        project_opening: Option<ProjectOpening>,
         out: &mut Vec<Decoded>,
     ) {
         match m["role"].as_str() {
             // User messages are emitted once, complete, from message_end.
             Some("user") => {
-                let message_id = MessageId::new(self.next_message_id('u'));
+                let id = self.next_message_id('u');
+                let project_result = project_opening.and_then(|opening| {
+                    let provenance = opening.provenance.clone();
+                    self.project_reply = Some(ProjectReply::from_opening(opening, m, id.clone()));
+                    provenance
+                });
+                let message_id = MessageId::new(id);
                 let text = text_of(&m["content"]);
                 let origin = match self.take_prompt_origin(&text) {
                     Some((id, origin)) => {
@@ -1157,7 +1203,12 @@ impl PiCodec {
         );
     }
 
-    fn tool_end(&mut self, r: &Value, out: &mut Vec<Decoded>) {
+    fn tool_end(
+        &mut self,
+        r: &Value,
+        wait_source: Option<ProjectReplyContext>,
+        out: &mut Vec<Decoded>,
+    ) {
         let id = r["toolCallId"].as_str().unwrap_or_default().to_owned();
         let failed = r["isError"].as_bool().unwrap_or(false);
         let result = &r["result"];
@@ -1208,10 +1259,11 @@ impl PiCodec {
         {
             fields = fields.title(title);
         }
-        Self::update(
-            out,
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id, fields)),
-        );
+        let update = ToolCallUpdate::new(id, fields).meta(with_meta(&DemiMeta {
+            project_result: wait_source.map(|source| source.project),
+            ..Default::default()
+        }));
+        Self::update(out, SessionUpdate::ToolCallUpdate(update));
         if self.running {
             self.set_status(out, RunStatus::Thinking, None);
         }

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
+import type { WaitResult } from "../src/protocol.ts";
 import { BRIDGE_TOOLS, createPiJourneyHarness, waitFor } from "./pi-harness.ts";
 
 const NO_EXPANSION = { expandPromptTemplates: false } as const;
@@ -56,7 +58,7 @@ test("Pi injects owner authority for a worker without director capabilities", as
 });
 
 test("Pi exposes artifact publication with a stage and sends only bundle metadata", async () => {
-  const h = await createPiJourneyHarness("worker", true);
+  const h = await createPiJourneyHarness("worker", { artifactStage: true });
   try {
     assert.ok(h.session.getActiveToolNames().includes("artifact_publish"));
     const params = { key: "status", title: "Status report", entry: "index.md", files: ["index.md", "diagram.png"] };
@@ -216,6 +218,45 @@ test("Pi 1.6 SDK loads the installed v8 bridge and exercises real tool mappings"
     for (const name of BRIDGE_TOOLS) assert.ok(h.session.getActiveToolNames().includes(name), `tool missing after reload: ${name}`);
     await h.closeBridgeAndReload();
     assert.equal(h.peer.bridgeConnectionCount, 0, "session_shutdown closes the bridge");
+    assert.deepEqual(h.extensionErrors, []);
+    assert.deepEqual(h.script.errors, []);
+    h.assertOffline();
+  } finally { await h.close(); }
+});
+
+test("installed bridge witnesses the exact direct Pi wait result before native tool completion", async () => {
+  const evidence = "demi.project_wait.v1";
+  const marks: string[] = [];
+  const h = await createPiJourneyHarness("director", { setStatus: (key, text) => {
+    if (key === evidence && text !== undefined) marks.push(text);
+  } });
+  try {
+    const projectResult = { rootId: "pi-journey-director", leadId: "lead" };
+    const deliveries: WaitResult["deliveries"] = [{
+      id: "lead/1/1", workerId: projectResult.leadId, parentId: projectResult.rootId,
+      workerName: "Atlas", turn: 1, status: "done", text: "Résumé 🌱", truncated: false, settledAt: 1,
+    }];
+    const renderedResults = '<agent-result id="lead" name="Atlas" turn="1" status="done">\nRésumé 🌱\n</agent-result>';
+    h.peer.replyToNextWait({ projectResult, deliveries, renderedResults });
+    const ended: string[] = [];
+    h.session.subscribe((event) => {
+      if (event.type !== "tool_execution_end" || event.toolName !== "wait") return;
+      assert.equal(event.isError, false);
+      assert.deepEqual(event.result, {
+        content: [{ type: "text", text: renderedResults }], details: { deliveries },
+      });
+      assert.deepEqual(marks.map((line) => JSON.parse(line)), [{
+        toolCallId: event.toolCallId, projectResult,
+        sha256: createHash("sha256").update(renderedResults, "utf8").digest("hex"),
+      }]);
+      ended.push(event.toolCallId);
+    });
+    h.script.tool("wait", { timeout_ms: 0 });
+    h.script.text("Summarized.");
+    await h.session.prompt("Wait for the lead.", NO_EXPANSION);
+    assert.equal(ended.length, 1);
+    assert.equal(h.peer.waits.length, 1);
+    assert.deepEqual(h.peer.unexpected, []);
     assert.deepEqual(h.extensionErrors, []);
     assert.deepEqual(h.script.errors, []);
     h.assertOffline();

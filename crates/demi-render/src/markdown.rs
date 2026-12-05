@@ -211,7 +211,8 @@ pub(crate) fn markdown_rows(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_
     out
 }
 
-fn document(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
+/// Markdown without interpreting a document-shaped envelope as attribution.
+pub(crate) fn document(src: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     let readable = crate::markup::readable(src);
     let src = readable.as_str();
     let opts = Options::new(DemiStyle).table_width(width.min(u16::MAX as usize) as u16);
@@ -254,8 +255,20 @@ pub(crate) fn gist(src: &str) -> Line<'static> {
     let Some(envelopes) = crate::markup::envelopes(src) else {
         return document_gist(src);
     };
+    envelope_gist(&envelopes, true)
+}
+
+/// A gist with or without the envelope's sender. The projected General layout
+/// has a separate author label and never uses an envelope name for that label.
+pub(crate) fn envelope_gist(
+    envelopes: &[crate::markup::Envelope<'_>],
+    include_sender: bool,
+) -> Line<'static> {
     let first = &envelopes[0];
     let mut line = first.heading(false);
+    if !include_sender {
+        line.spans.drain(..2); // sender and separator
+    }
     let body = match first.gist() {
         Some(g) if first.failed() => Line::from(Span::styled(g, theme::FAILURE)),
         Some(g) => Line::from(g),
@@ -274,7 +287,7 @@ pub(crate) fn gist(src: &str) -> Line<'static> {
     line
 }
 
-fn document_gist(src: &str) -> Line<'static> {
+pub(crate) fn document_gist(src: &str) -> Line<'static> {
     let src = crate::markup::readable(src);
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut styles = vec![Style::new()];

@@ -82,7 +82,10 @@ pub(crate) fn summary(t: &Tool) -> String {
 }
 
 pub(crate) fn header(t: &Tool, width: usize) -> Line<'static> {
-    let sum = summary(t);
+    header_with_summary(t, width, summary(t))
+}
+
+pub(crate) fn header_with_summary(t: &Tool, width: usize, sum: String) -> Line<'static> {
     let fixed = t.name.width() + 3; // "name ✓ "
     let sum_w = if sum.is_empty() { 0 } else { sum.width() + 2 };
     // Params get what's left after name/state/summary, but at least 12 cols when present.

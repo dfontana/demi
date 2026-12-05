@@ -4,9 +4,10 @@
 
 use std::collections::HashMap;
 
-use crate::acp::{ContentBlock, SessionUpdate, ToolCall};
+use crate::acp::{ContentBlock, SessionUpdate, ToolCall, ToolCallStatus};
 use crate::event::TranscriptEntry;
 use crate::ids::Timestamp;
+use crate::meta::DemiMeta;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
@@ -46,6 +47,16 @@ impl Transcript {
                     Some(i) => {
                         if let SessionUpdate::ToolCall(t) = &mut self.entries[i].update {
                             t.update(u.fields.clone());
+                            // The adapter can verify the source only when
+                            // the active call's result arrives. Don't give
+                            // a sliced/orphan update an attributed row.
+                            if u.fields.status == Some(ToolCallStatus::Completed)
+                                && let Some(source) = DemiMeta::read(u.meta.as_ref()).project_result
+                            {
+                                let mut meta = DemiMeta::read(t.meta.as_ref());
+                                meta.project_result = Some(source);
+                                meta.write(&mut t.meta);
+                            }
                         }
                     }
                     // An update for a call we never saw starts one.
@@ -108,6 +119,24 @@ impl Transcript {
         key: Option<Key>,
         existing: Option<usize>,
     ) {
+        // A settled reply can be attributed only after its text has already
+        // streamed. Its zero-text metadata patch must never create a row.
+        if let SessionUpdate::AgentMessageChunk(patch) = update
+            && matches!(&patch.content, ContentBlock::Text(text) if text.text.is_empty())
+            && let Some(context) = DemiMeta::read(patch.meta.as_ref()).project_reply_to
+        {
+            if let Some(i) = existing
+                && let SessionUpdate::AgentMessageChunk(chunk) = &mut self.entries[i].update
+                && matches!(&chunk.content, ContentBlock::Text(text) if !text.text.is_empty())
+            {
+                let mut meta = DemiMeta::read(chunk.meta.as_ref());
+                if meta.project_reply_to.is_none() {
+                    meta.project_reply_to = Some(context);
+                    meta.write(&mut chunk.meta);
+                }
+            }
+            return;
+        }
         let Some(i) = existing else {
             return self.push(key, at, update.clone());
         };
@@ -159,9 +188,17 @@ fn chunk_mut(u: &mut SessionUpdate) -> Option<&mut ContentBlock> {
 mod tests {
     use super::*;
     use crate::acp::{
-        CompactionStatus, CompactionUpdate, ContentChunk, MessageId, TextContent, ToolCallStatus,
-        ToolCallUpdate, ToolCallUpdateFields,
+        CompactionStatus, CompactionUpdate, ContentChunk, MessageId, TextContent, ToolCallUpdate,
+        ToolCallUpdateFields,
     };
+    use crate::meta::{Origin, ProjectReplyContext, ProjectResultProvenance};
+
+    fn lane() -> ProjectResultProvenance {
+        ProjectResultProvenance {
+            root_id: "root".into(),
+            lead_id: "lead".into(),
+        }
+    }
 
     fn chunk(id: &str, text: &str) -> SessionUpdate {
         SessionUpdate::AgentMessageChunk(
@@ -178,6 +215,106 @@ mod tests {
             },
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn settled_reply_patches_only_exact_existing_nonempty_assistant_rows() {
+        let context = ProjectReplyContext {
+            project: lane(),
+            source_id: "opening".to_owned(),
+        };
+        let patch_meta = DemiMeta {
+            project_reply_to: Some(context.clone()),
+            ..Default::default()
+        };
+        let patch = |id: &str| {
+            let SessionUpdate::AgentMessageChunk(mut c) = chunk(id, "") else {
+                unreachable!()
+            };
+            patch_meta.write(&mut c.meta);
+            SessionUpdate::AgentMessageChunk(c)
+        };
+        let SessionUpdate::AgentMessageChunk(mut existing) = chunk("actual", "Reply text") else {
+            unreachable!()
+        };
+        let original_meta = DemiMeta {
+            origin: Some(Origin::Director),
+            ..Default::default()
+        };
+        original_meta.write(&mut existing.meta);
+        existing
+            .meta
+            .as_mut()
+            .unwrap()
+            .insert("other-key".to_owned(), serde_json::json!(42));
+
+        let mut t = Transcript::default();
+        t.apply(Timestamp(1), &patch("sliced"));
+        assert!(t.entries().is_empty());
+        t.apply(Timestamp(2), &chunk("first", "Unrelated reply"));
+        t.apply(Timestamp(3), &chunk("empty", ""));
+        t.apply(Timestamp(4), &SessionUpdate::AgentMessageChunk(existing));
+        let prior = t.entries().to_vec();
+        t.apply(Timestamp(5), &patch("empty"));
+        t.apply(Timestamp(6), &patch("unknown"));
+        t.apply(Timestamp(7), &patch("actual"));
+        assert_eq!(&t.entries()[..2], &prior[..2]);
+        assert_eq!(t.entries().len(), 3);
+        assert_eq!(t.entries()[2].at, Timestamp(4));
+        assert_eq!(text(&t.entries()[2]), "Reply text");
+        let SessionUpdate::AgentMessageChunk(c) = &t.entries()[2].update else {
+            unreachable!()
+        };
+        let meta = DemiMeta::read(c.meta.as_ref());
+        assert_eq!(meta.project_reply_to, Some(context));
+        assert_eq!(meta.origin, original_meta.origin);
+        assert_eq!(c.meta.as_ref().unwrap()["other-key"], 42);
+    }
+
+    #[test]
+    fn completed_project_tool_metadata_applies_only_to_existing_call() {
+        let mut meta = None;
+        DemiMeta {
+            project_result: Some(lane()),
+            ..Default::default()
+        }
+        .write(&mut meta);
+        let mut t = Transcript::default();
+        t.apply(
+            Timestamp(1),
+            &SessionUpdate::ToolCall(ToolCall::new("actual", "wait")),
+        );
+        for (id, status) in [
+            ("sliced", ToolCallStatus::Completed),
+            ("actual", ToolCallStatus::Failed),
+        ] {
+            t.apply(
+                Timestamp(2),
+                &SessionUpdate::ToolCallUpdate(
+                    ToolCallUpdate::new(id, ToolCallUpdateFields::new().status(status))
+                        .meta(meta.clone()),
+                ),
+            );
+        }
+        let provenance = |entry: &TranscriptEntry| {
+            let SessionUpdate::ToolCall(tool) = &entry.update else {
+                unreachable!()
+            };
+            DemiMeta::read(tool.meta.as_ref()).project_result
+        };
+        assert!(t.entries().iter().all(|e| provenance(e).is_none()));
+        t.apply(
+            Timestamp(3),
+            &SessionUpdate::ToolCallUpdate(
+                ToolCallUpdate::new(
+                    "actual",
+                    ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+                )
+                .meta(meta),
+            ),
+        );
+        assert_eq!(provenance(&t.entries()[0]), Some(lane()));
+        assert_eq!(provenance(&t.entries()[1]), None);
     }
 
     #[test]

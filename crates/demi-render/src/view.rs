@@ -2,13 +2,12 @@
 //! Because every rendered `Line` fits the width, screen row y maps to `rows[scroll + y]`.
 use crate::graphics::{Gfx, Kitty, Placement};
 use crate::model::{Item, ItemBody, ItemId, Level};
+use crate::project::{self, Activity, Groups, Projection, Scope};
 use crate::selection::{CopyRow, Row};
 use crate::theme;
 use crate::wrap::{wrap_rows, wrap_rows_indent};
-use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::AgentId;
-use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
@@ -31,12 +30,13 @@ struct Placed {
 /// How far tool, thinking and mail blocks sit right of prose.
 pub(crate) const BLOCK_INDENT: usize = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Key {
     rev: u64,
     width: usize,
     expanded: bool,
     graphics: Option<Kitty>,
+    projection: Projection,
 }
 
 struct Rendered {
@@ -56,10 +56,9 @@ pub struct TranscriptView {
     /// Mermaid blocks draw as images. `None` keeps text placeholders.
     pub graphics: Option<Kitty>,
     cache: HashMap<ItemId, Rendered>,
-    // Only daemon-attributed, pure project result mail can leave the layout.
-    // Stable source item IDs remain shared with copying, focus and paging.
-    project_mail: HashMap<ItemId, ProjectResultProvenance>,
-    general: Option<GeneralScope>,
+    // Typed projection evidence stays beside stable transcript item IDs.
+    project_activity: HashMap<ItemId, Activity>,
+    general: Option<Scope>,
     /// The entries the items were last built from (see [`Self::sync`]).
     entries: Vec<TranscriptEntry>,
     rows: Vec<Line<'static>>,
@@ -67,33 +66,6 @@ pub struct TranscriptView {
     placed: Vec<Placed>,
     /// What `rows` was last built from; an unchanged view skips re-flattening.
     stamp: Option<Stamp>,
-}
-
-#[derive(PartialEq)]
-struct GeneralScope {
-    root: AgentId,
-    leads: HashSet<AgentId>,
-    raw: bool,
-}
-
-impl GeneralScope {
-    fn includes(&self, source: &ProjectResultProvenance) -> bool {
-        self.root == source.root_id && self.leads.contains(&source.lead_id)
-    }
-}
-
-fn verified_project_mail(e: &TranscriptEntry) -> Option<ProjectResultProvenance> {
-    let SessionUpdate::UserMessageChunk(chunk) = &e.update else {
-        return None;
-    };
-    if !matches!(chunk.content, ContentBlock::Text(_)) {
-        return None;
-    }
-    let meta = DemiMeta::read(chunk.meta.as_ref());
-    if meta.origin != Some(Origin::Demi) {
-        return None;
-    }
-    meta.project_result
 }
 
 #[derive(PartialEq)]
@@ -112,6 +84,7 @@ struct Stamp {
 enum Class {
     Prose,
     Block,
+    Project,
     Notice,
 }
 
@@ -213,7 +186,7 @@ impl TranscriptView {
             self.entries.clear();
             self.items.clear();
             self.cache.clear();
-            self.project_mail.clear();
+            self.project_activity.clear();
             self.stamp = None;
         }
         for (i, e) in entries.iter().enumerate() {
@@ -229,42 +202,31 @@ impl TranscriptView {
                     self.entries.push(e.clone());
                 }
             }
-            if let Some(source) = verified_project_mail(e) {
-                self.project_mail.insert(i as ItemId, source);
+            if let Some(activity) = crate::acp::project_activity(e) {
+                self.project_activity.insert(i as ItemId, activity);
             } else {
-                self.project_mail.remove(&(i as ItemId));
+                self.project_activity.remove(&(i as ItemId));
             }
         }
     }
 
-    /// Restrict the quiet projection to results of *current* leads of the
-    /// selected root. Other transcript consumers see raw source by default.
-    pub fn general_scope(&mut self, scope: Option<(&AgentId, HashSet<AgentId>, bool)>) {
-        let next = scope.map(|(root, leads, raw)| GeneralScope {
+    /// Project General using the current director and its live lead labels.
+    /// Quiet suppresses generic machinery, not correspondence. A transcript
+    /// outside General uses the native layout unchanged.
+    pub fn general_scope(
+        &mut self,
+        scope: Option<(&AgentId, &str, HashMap<AgentId, String>, bool)>,
+    ) {
+        let next = scope.map(|(root, director, leads, raw)| Scope {
             root: root.clone(),
+            director: director.to_owned(),
             leads,
             raw,
         });
         if next != self.general {
             self.general = next;
             self.stamp = None;
-            if self.focused.is_some_and(|id| self.project_hidden(id)) {
-                self.focused = None;
-            }
         }
-    }
-
-    fn project_hidden(&self, id: ItemId) -> bool {
-        self.general
-            .as_ref()
-            .is_some_and(|s| !s.raw && self.project_mail.get(&id).is_some_and(|p| s.includes(p)))
-    }
-
-    /// Number of source rows affected by toggling this General view.
-    pub fn project_mail_count(&self) -> usize {
-        self.general.as_ref().map_or(0, |s| {
-            self.project_mail.values().filter(|p| s.includes(p)).count()
-        })
     }
 
     /// Re-flatten (cheap: cached per item by revision/width/view state).
@@ -298,18 +260,40 @@ impl TranscriptView {
         if width == 0 {
             return &self.rows;
         }
+        let scope = self.general.as_ref();
+        let quiet = scope.is_some_and(|s| !s.raw);
+        let groups = Groups::new(
+            scope,
+            self.items
+                .iter()
+                .filter_map(|item| self.project_activity.get(&item.id).map(|a| (item.id, a))),
+        );
         let mut previous = None;
         let mut after_owner = false;
         for item in &self.items {
-            if self.project_hidden(item.id) {
-                continue;
-            }
+            let activity = self.project_activity.get(&item.id);
+            let projection = groups.project(scope, item.id, activity);
+            let here = match &projection {
+                Projection::Native => {
+                    if quiet
+                        && (matches!(item.body, ItemBody::Thinking { .. })
+                            || matches!(&item.body, ItemBody::Tool(t) if activity.is_none() && !project::plausible_mail(t)))
+                    {
+                        continue;
+                    }
+                    class(&item.body)
+                }
+                Projection::Source { raw: true, .. } => Class::Block,
+                Projection::OwnerText => Class::Prose,
+                _ => Class::Project,
+            };
             // A notice between prose and a block doesn't hide the change; the
             // owner's own messages always get a blank row above and below.
-            let here = class(&item.body);
             let changed = here != Class::Notice && previous.is_some_and(|before| before != here);
-            let owner = matches!(item.body, ItemBody::User(_));
-            if changed || after_owner || owner && !self.rows.is_empty() {
+            let owner = projection == Projection::OwnerText
+                || projection == Projection::Native && matches!(item.body, ItemBody::User(_));
+            if changed || after_owner || (owner || here == Class::Project) && !self.rows.is_empty()
+            {
                 self.rows.push(Line::default());
                 self.copy_rows.push(CopyRow {
                     newline: true,
@@ -323,28 +307,33 @@ impl TranscriptView {
             let key = Key {
                 rev: item.rev,
                 width,
-                expanded: self.expanded.contains(&item.id),
+                expanded: here == Class::Block && self.expanded.contains(&item.id),
                 graphics: self.graphics,
-            };
-            let render = || {
-                let mut images = Vec::new();
-                let mut gfx = key.graphics.map(|kitty| Gfx {
-                    kitty,
-                    placed: &mut images,
-                });
-                let lines = render_item(item, key.width, key.expanded, gfx.as_mut());
-                Rendered { key, lines, images }
+                projection,
             };
             // Vacant entries render once, even if the result has no lines.
-            let entry = self
-                .cache
-                .entry(item.id)
-                .and_modify(|entry| {
-                    if entry.key != key {
-                        *entry = render();
-                    }
-                })
-                .or_insert_with(render);
+            let entry = self.cache.entry(item.id);
+            let entry = match entry {
+                std::collections::hash_map::Entry::Occupied(entry) if entry.get().key == key => {
+                    entry.into_mut()
+                }
+                entry => {
+                    let mut images = Vec::new();
+                    let mut gfx = key.graphics.map(|kitty| Gfx {
+                        kitty,
+                        placed: &mut images,
+                    });
+                    let lines = match &key.projection {
+                        Projection::Native => render_item(item, width, key.expanded, gfx.as_mut()),
+                        projection => {
+                            project::rows(projection, &item.body, width, key.expanded, gfx.as_mut())
+                        }
+                    };
+                    entry
+                        .insert_entry(Rendered { key, lines, images })
+                        .into_mut()
+                }
+            };
             self.placed.push(Placed {
                 id: item.id,
                 start: self.rows.len(),
@@ -363,6 +352,16 @@ impl TranscriptView {
             }
             self.copy_rows
                 .extend(entry.lines.iter().map(|row| row.copy.clone()));
+        }
+        if scope.is_some()
+            && self
+                .focused
+                .is_some_and(|id| !self.placed.iter().any(|p| p.id == id && p.tool))
+        {
+            self.focused = None;
+            if let Some(stamp) = &mut self.stamp {
+                stamp.focused = None;
+            }
         }
         &self.rows
     }
