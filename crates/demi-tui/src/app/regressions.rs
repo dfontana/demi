@@ -3098,6 +3098,73 @@ fn projects_picker_preserves_old_tree_state_palette_and_selected_name() {
 }
 
 #[test]
+fn directors_header_pill_names_the_verified_root_not_the_recipient() {
+    let mut app = nested_app();
+    app.agents[0].name = "Root\u{001b}\u{202e}".into();
+    let mut unrelated = row("another-director");
+    unrelated.role = Role::Director;
+    app.agents.insert(0, unrelated);
+    app.agents
+        .push(tree_agent("solo-child", "solo-child", Some("solo")));
+
+    let root = r"Root\u{001b}\u{202e}";
+    for (id, director, project, recipient) in [
+        ("director", root, "General", root),
+        ("worker-1", root, "worker-1", "worker-1"),
+        ("sub-1", root, "worker-1", "sub-1"),
+        ("solo-child", "Directors", "Projects", "solo-child"),
+    ] {
+        app.selected = Some(id.into());
+        app.sync_editor_agent();
+        let view = screen(&mut app, 120, 24);
+        let header = view.lines().next().unwrap();
+        assert!(
+            header.starts_with(&format!(" {director} ▾   {project} ▾  to {recipient} ·")),
+            "{id}: {header}"
+        );
+        assert_eq!(app.editor_agent, Some(id.into()));
+    }
+
+    app.agents.retain(|row| row.role != Role::Director);
+    let view = screen(&mut app, 120, 24);
+    let header = view.lines().next().unwrap();
+    assert!(
+        header.starts_with(" Projects ▾  to solo-child ·"),
+        "{header}"
+    );
+}
+
+#[test]
+fn narrow_directors_header_pill_keeps_a_distinct_hit_target_and_stacked_address() {
+    let mut app = nested_app();
+    app.selected = Some("sub-1".into());
+    app.sync_editor_agent();
+    app.editor.set_text("worker draft");
+    let view = screen(&mut app, 22, 24);
+    let mut rows = view.lines();
+    let controls = rows.next().unwrap();
+    assert!(controls.starts_with(" dir…or ▾   wor…-1 ▾"), "{view}");
+    assert!(rows.next().unwrap().starts_with("to sub-1 ·"), "{view}");
+
+    // The last Directors cell is outside a pill sized for the recipient name.
+    for (x, title) in [(9, "Directors"), (12, "Projects")] {
+        app.mouse(
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            x,
+            0,
+        );
+        let picker = screen(&mut app, 22, 24);
+        assert!(picker.contains(&format!(" {title} ")), "{picker}");
+        app.key(code(CrosstermKeyCode::Esc));
+        screen(&mut app, 22, 24);
+        assert_eq!(app.selected, Some("sub-1".into()));
+        assert_eq!(app.editor_agent, Some("sub-1".into()));
+        assert_eq!(app.editor.text(), "worker draft");
+    }
+    assert!(app.pending.is_none());
+}
+
+#[test]
 fn header_wraps_to_keep_the_model_visible_when_the_pills_fill_the_first_row() {
     let mut app = nested_app();
     app.agents[1].name = "implementation-01".into();

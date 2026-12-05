@@ -539,6 +539,10 @@ impl App {
     ) -> Vec<Line<'static>> {
         self.chat_header.layout = Some(area);
         let root = self.chat_root();
+        let director = root
+            .as_ref()
+            .and_then(|root| self.agents.iter().find(|row| &row.id == root))
+            .map_or("Directors", |row| row.name.as_str());
         let project_row = root
             .as_ref()
             .and_then(|root| self.project_child(root, &agent.id));
@@ -560,7 +564,7 @@ impl App {
         let controls: Vec<_> = [
             (
                 Control::Root,
-                safe_inline(&agent.name),
+                safe_inline(director),
                 theme::SELECTED,
                 Focus::Directors,
                 self.has_directors_control(),
@@ -643,7 +647,7 @@ impl App {
                 let remaining = controls.len() - i - 1;
                 let mut name_width = budget.saturating_sub(x + remaining * 6 + 5);
                 if remaining > 0 && controls_width > budget {
-                    // Avoid letting a long recipient consume the other pill.
+                    // Avoid letting a long director label consume the other pill.
                     name_width = name_width.min(budget.saturating_sub(10) / 2);
                 }
                 let gap_mark = if mark_gap && name_width > 1 {
