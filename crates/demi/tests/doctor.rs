@@ -1,15 +1,16 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::daemon::{RpcError, method};
+use nix::pty::openpty;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -341,4 +342,113 @@ fn stale_or_unresponsive_local_socket_is_unreachable() {
     row(&report, "Daemon:", "unreachable (no valid hello reply)");
     assert!(Path::exists(&world.path("selected-rt/demid.sock")));
     assert!(!world.path("state").exists());
+}
+
+fn pty_stdout(mut cmd: Command) -> Vec<u8> {
+    let pty = openpty(None, None).unwrap();
+    let mut master = fs::File::from(pty.master);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(pty.slave))
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        match master.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+            // Linux reports EIO after the last slave descriptor closes; macOS returns EOF.
+            Err(error) if error.raw_os_error() == Some(nix::errno::Errno::EIO as i32) => {
+                break;
+            }
+            Err(error) => panic!("read PTY: {error}"),
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    bytes
+}
+
+fn strip_sgr(bytes: &[u8]) -> Vec<u8> {
+    let mut stripped = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"\x1b[") {
+            let end = bytes[i + 2..]
+                .iter()
+                .position(|byte| (0x40..=0x7e).contains(byte))
+                .map(|end| i + 2 + end)
+                .unwrap_or_else(|| {
+                    panic!("unterminated CSI in {:?}", String::from_utf8_lossy(bytes))
+                });
+            assert_eq!(bytes[end], b'm', "doctor output may use SGR styling only");
+            i = end + 1;
+        } else {
+            stripped.push(bytes[i]);
+            i += 1;
+        }
+    }
+    assert!(
+        !stripped.contains(&b'\x1b'),
+        "output may use SGR escapes only"
+    );
+    stripped
+}
+
+#[test]
+fn theme_styles_only_eligible_tty_output() {
+    let world = World::new();
+    let plain = stdout(world.cmd().env("TERM", "xterm-256color").output().unwrap());
+    assert!(
+        !plain.contains('\x1b'),
+        "redirected stdout must stay plain: {plain:?}"
+    );
+
+    for no_color in [None, Some("")] {
+        let mut cmd = world.cmd();
+        cmd.env("TERM", "xterm-256color");
+        if let Some(value) = no_color {
+            cmd.env("NO_COLOR", value);
+        }
+        let styled = pty_stdout(cmd);
+        assert!(styled.contains(&b'\x1b'), "eligible TTY should be styled");
+        assert!(
+            styled
+                .windows(b"\x1b[38;5;6m\x1b[1mPaths".len())
+                .any(|part| part == b"\x1b[38;5;6m\x1b[1mPaths"),
+            "report headings should be semantic cyan and bold"
+        );
+        let badge = b"\x1b[48;2;242;233;225m\x1b[38;2;87;82;121m Pi (core):";
+        assert!(
+            styled.windows(badge.len()).any(|part| part == badge),
+            "status badge needs a background before its label"
+        );
+        assert_eq!(
+            String::from_utf8(strip_sgr(&styled))
+                .unwrap()
+                .replace("\r\n", "\n"),
+            plain,
+            "color must not change report text"
+        );
+    }
+
+    for (term, no_color) in [("xterm-256color", Some("1")), ("dumb", None)] {
+        let mut cmd = world.cmd();
+        cmd.env("TERM", term);
+        if let Some(value) = no_color {
+            cmd.env("NO_COLOR", value);
+        }
+        let output = pty_stdout(cmd);
+        assert!(
+            !output.contains(&b'\x1b'),
+            "ineligible TTY must stay plain: {output:?}"
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap().replace("\r\n", "\n"),
+            plain,
+            "TTY suppression must preserve report text"
+        );
+    }
 }

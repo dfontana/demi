@@ -15,13 +15,16 @@ path = "src/bin/demi.rs"
 clap.workspace = true
 demi-daemon = { path = "../demi-daemon" }
 demi-protocol = { path = "../demi-protocol" }
+demi-render = { path = "../demi-render" }
 demi-tui = { path = "../demi-tui" }
 nix = { workspace = true, features = ["poll", "socket"] }
 notify-rust.workspace = true
+ratatui = { workspace = true, features = ["crossterm"] }
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+nix = { workspace = true, features = ["term"] }
 tempfile.workspace = true
 
 [lints]

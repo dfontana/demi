@@ -34,6 +34,9 @@ verify versions, interpreters, wrapper targets, credentials, or services.
 The daemon check sends a short hello to the selected local socket if present;
 it never starts or stops the daemon, opens the database, or lists agents.
 Missing tools or an offline daemon are findings, not command failures.
+The report uses Demi's TUI palette on terminals. Exact colors depend on the
+terminal. Redirected output, an unset or `dumb` `TERM`, and `NO_COLOR=1`
+(or any non-empty `NO_COLOR`) produce plain text.
 
 ## Review artifacts
 

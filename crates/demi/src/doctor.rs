@@ -1,8 +1,9 @@
 //! Infrastructure checks from the caller's environment. No startup path, database or inventory.
 
 use std::ffi::OsStr;
+use std::fmt::Display;
 use std::fs;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::path::Path;
 
 use demi_daemon::config;
@@ -10,56 +11,118 @@ use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_daemon::workspace::Jj;
 use demi_protocol::env::{CommandEnv, has_command_program};
+use demi_render::theme;
 use nix::unistd::{AccessFlags, access};
+use ratatui::backend::IntoCrossterm;
+use ratatui::crossterm::style::{ContentStyle, StyledContent};
+use ratatui::style::Style;
 
 use crate::client::{Client, DaemonProbe};
 
 pub(super) fn run(paths: &Paths) -> Result<()> {
-    outln!("Demi {}", env!("CARGO_PKG_VERSION"));
-    outln!("Paths (caller environment; need not exist):");
+    let report = Report::new();
+    outln!(
+        "{}",
+        report.styled(concat!("Demi ", env!("CARGO_PKG_VERSION")), theme::OWNER)
+    );
+    outln!();
+    report.title("Paths", " (caller environment; need not exist):");
     let config = config::config_path()?;
-    outln!("  Config:         {config:?}");
-    outln!("  SQLite:         {:?}", paths.db());
-    outln!("  State root:     {:?}", paths.state);
-    outln!("  Data root:      {:?}", paths.data);
-    outln!("  Cache root:     {:?}", paths.cache);
-    outln!("  Workspaces:     {:?}", paths.workspaces());
-    outln!("  Daemon log:     {:?}", paths.daemon_log());
-    outln!("  Runtime:        {:?}", paths.runtime);
-    outln!("  Daemon socket:  {:?}", paths.socket());
+    for (label, path) in [
+        ("Config:", config.as_path()),
+        ("SQLite:", &paths.db()),
+        ("State root:", &paths.state),
+        ("Data root:", &paths.data),
+        ("Cache root:", &paths.cache),
+        ("Workspaces:", &paths.workspaces()),
+        ("Daemon log:", &paths.daemon_log()),
+        ("Runtime:", &paths.runtime),
+        ("Daemon socket:", &paths.socket()),
+    ] {
+        report.row(label, format_args!("{path:?}"));
+    }
 
-    outln!("Runtime executables (caller config, working directory and PATH; not daemon's):");
+    outln!();
+    report.title(
+        "Runtime executables",
+        " (caller config, working directory and PATH; not daemon's):",
+    );
     let path = std::env::var_os("PATH");
     let path = path.as_deref();
-    outln!(
-        "  Pi (core):          {}",
-        prefix(config::pi_command(CommandEnv::Caller), path)
+    report.finding(
+        "Pi (core):",
+        prefix(config::pi_command(CommandEnv::Caller), path),
     );
-    outln!(
-        "  jj (workspaces):    {}",
-        executable(&Jj::default().program, path)
-    );
-    outln!(
-        "  zmx (attach):       {}",
-        prefix(config::zmx_command(CommandEnv::Caller), path)
+    report.finding("jj (workspaces):", executable(&Jj::default().program, path));
+    report.finding(
+        "zmx (attach):",
+        prefix(config::zmx_command(CommandEnv::Caller), path),
     );
     let (ntfy, review) = optional(&config, path);
-    outln!("  curl (ntfy):        {ntfy}");
-    outln!("  Viewer (review):    {review}");
+    report.finding("curl (ntfy):", ntfy);
+    report.finding("Viewer (review):", review);
 
     let status = match Client::probe(paths) {
-        DaemonProbe::NoSocket => "not running (no socket at this location)",
-        DaemonProbe::Unreachable => "unreachable (no valid hello reply)",
-        DaemonProbe::Incompatible => "incompatible (hello protocol mismatch)",
-        DaemonProbe::Reachable => "running (compatible hello)",
+        DaemonProbe::NoSocket => Finding("not running (no socket at this location)", theme::MUTED),
+        DaemonProbe::Unreachable => Finding("unreachable (no valid hello reply)", theme::ERROR),
+        DaemonProbe::Incompatible => {
+            Finding("incompatible (hello protocol mismatch)", theme::ERROR)
+        }
+        DaemonProbe::Reachable => Finding("running (compatible hello)", theme::OK),
     };
-    outln!("Daemon: {status}");
+    outln!();
+    report.finding("Daemon:", status);
     Ok(())
 }
 
-fn optional(config: &Path, path: Option<&OsStr>) -> (&'static str, &'static str) {
-    const ABSENT: &str = "not configured";
-    const INVALID: &str = "invalid or unreadable config";
+/// Share the TUI palette, but emit only text and SGR styling. The report
+/// stays in normal scrollback and wraps naturally at the terminal edge.
+struct Report {
+    color: bool,
+}
+
+impl Report {
+    fn new() -> Self {
+        Self {
+            color: io::stdout().is_terminal()
+                && std::env::var_os("TERM").is_some_and(|term| !term.is_empty() && term != "dumb")
+                && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+        }
+    }
+
+    fn styled<T: Display>(&self, content: T, style: Style) -> StyledContent<T> {
+        let style: ContentStyle = if self.color {
+            style.into_crossterm()
+        } else {
+            ContentStyle::default()
+        };
+        style.apply(content)
+    }
+
+    fn title(&self, title: &str, note: &str) {
+        let title = self.styled(title, theme::OWNER);
+        let note = self.styled(note, theme::MUTED);
+        outln!("{title}{note}");
+    }
+
+    fn row(&self, label: &str, value: impl Display) {
+        outln!(
+            " {} {value}",
+            self.styled(format_args!(" {label:<17}"), theme::FOOTER_BADGE)
+        );
+    }
+
+    fn finding(&self, label: &str, finding: Finding) {
+        self.row(label, self.styled(finding.0, finding.1));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Finding(&'static str, Style);
+
+fn optional(config: &Path, path: Option<&OsStr>) -> (Finding, Finding) {
+    const ABSENT: Finding = Finding("not configured", theme::MUTED);
+    const INVALID: Finding = Finding("invalid or unreadable config", theme::ERROR);
     let Ok(commands) = config::optional_commands(config) else {
         return (INVALID, INVALID);
     };
@@ -76,14 +139,14 @@ fn optional(config: &Path, path: Option<&OsStr>) -> (&'static str, &'static str)
     (ntfy, review)
 }
 
-fn prefix(argv: Result<Vec<String>>, path: Option<&OsStr>) -> &'static str {
+fn prefix(argv: Result<Vec<String>>, path: Option<&OsStr>) -> Finding {
     match argv {
         Ok(argv) if has_command_program(&argv) => executable(Path::new(&argv[0]), path),
-        _ => "invalid command override",
+        _ => Finding("invalid command override", theme::ERROR),
     }
 }
 
-fn executable(program: &Path, path: Option<&OsStr>) -> &'static str {
+fn executable(program: &Path, path: Option<&OsStr>) -> Finding {
     let mut found = false;
     let mut check = |candidate: &Path| match fs::metadata(candidate) {
         Ok(meta) => {
@@ -100,13 +163,13 @@ fn executable(program: &Path, path: Option<&OsStr>) -> &'static str {
     } else if let Some(path) = path {
         std::env::split_paths(path).any(|dir| check(&dir.join(program)))
     } else {
-        return "not checked (PATH unset)";
+        return Finding("not checked (PATH unset)", theme::ATTENTION);
     };
     if available {
-        "available"
+        Finding("available", theme::OK)
     } else if found {
-        "missing (not executable or inaccessible)"
+        Finding("missing (not executable or inaccessible)", theme::ATTENTION)
     } else {
-        "missing"
+        Finding("missing", theme::ATTENTION)
     }
 }
