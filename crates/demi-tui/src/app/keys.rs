@@ -794,13 +794,9 @@ impl App {
             self.cycle_thinking();
             return true;
         }
-        if event.modifiers.is_empty()
+        event.modifiers.is_empty()
             && matches!(event.code, CrosstermKeyCode::Up | CrosstermKeyCode::Down)
             && self.recall_history(event.code == CrosstermKeyCode::Up)
-        {
-            return true;
-        }
-        false
     }
 
     fn clear_path_status(&mut self) {

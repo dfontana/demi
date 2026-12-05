@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 
@@ -50,12 +50,19 @@ unsafe_code = "deny"
 dbg_macro = "deny"
 todo = "deny"
 
-# Size-tested release profile; keep opt-level=3 and panic="unwind" defaults.
-# Stripping sacrifices symbolized release backtraces; use dev for diagnostics.
+# Local optimized builds: avoid repeating whole-program optimization per binary.
 [profile.release]
 strip = "symbols"
+lto = "off"
+codegen-units = 16
+incremental = true
+
+# Smaller shipped archives; CI pays the whole-program optimization cost once.
+[profile.dist]
+inherits = "release"
 lto = "fat"
 codegen-units = 1
+incremental = false
 
 [profile.dev]
 debug = "line-tables-only"

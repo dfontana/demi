@@ -27,6 +27,17 @@ demi
 
 The client starts the daemon when needed. When updating an existing installation, follow the [upgrade runbook](docs/OPERATIONS.md#upgrade-an-existing-runtime) before replacing the binary. Demi installs its Pi extension for its own launches; there is no separate Pi plugin installation.
 
+For repeated optimized builds of both the app and the integration-test helper:
+
+```sh
+cargo build --locked --release -p demi -p demi-it
+./target/release/demi --version  # adjust if using a custom target directory
+```
+
+Local release builds keep optimization but disable LTO and cache incremental work.
+CI uses `--profile dist` for smaller release archives; use that profile locally to
+match the shipping settings.
+
 ## A typical session
 
 1. Open `demi` and give the director a task with an absolute repo path. For a change you want to review, ask it to dispatch one isolated project lead. For a direct CLI dispatch, run `demi dispatch --isolated --name lead "Describe the task here"` in a jj checkout.

@@ -36,11 +36,12 @@ fn run(args: &[String]) -> Result<i32, String> {
         .iter()
         .position(|a| a == ATTACH_EXEC_SEPARATOR)
         .ok_or_else(|| format!("missing {ATTACH_EXEC_SEPARATOR} argv"))?;
+    let (pairs, _) = args[..sep].as_chunks::<2>();
     let opt = |k: &str| {
-        args[..sep]
-            .chunks_exact(2)
-            .find(|pair| pair[0] == k)
-            .map(|pair| Path::new(&pair[1]))
+        pairs
+            .iter()
+            .find(|[key, _]| key == k)
+            .map(|[_, value]| Path::new(value))
             .ok_or(format!("missing {k}"))
     };
     let (lock, exit, authority) = (

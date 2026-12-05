@@ -94,7 +94,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Build
-        run: cargo build --release --locked -p demi --target ${{ matrix.target }}
+        run: cargo build --profile dist --locked -p demi --target ${{ matrix.target }}
 
       - name: Package and smoke-test the archive
         shell: bash
@@ -103,7 +103,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           archive="demi-$TARGET.tar.gz"
-          tar -czf "$archive" -C "${CARGO_TARGET_DIR:-target}/$TARGET/release" demi
+          tar -czf "$archive" -C "${CARGO_TARGET_DIR:-target}/$TARGET/dist" demi
           smoke=$(mktemp -d "$RUNNER_TEMP/demi-smoke.XXXXXX")
           tar -xzf "$archive" -C "$smoke"
           [[ $("$smoke/demi" --version) == "demi $VERSION" ]]

@@ -360,10 +360,11 @@ fn owner_journey(narrow: bool, toggle: bool) {
             .filter(|op| matches!(op["kind"].as_str(), Some("prepare" | "apply")))
             .collect();
         assert_eq!(effects.len(), expected.len() * 2);
-        for (pair, action) in effects.chunks_exact(2).zip(expected) {
-            assert_eq!(pair[0]["kind"], "prepare");
-            assert_eq!(pair[0]["actionRef"], action);
-            assert_eq!(pair[1]["kind"], "apply");
+        let (pairs, _) = effects.as_chunks::<2>();
+        for ([prepare, apply], action) in pairs.iter().zip(expected) {
+            assert_eq!(prepare["kind"], "prepare");
+            assert_eq!(prepare["actionRef"], action);
+            assert_eq!(apply["kind"], "apply");
         }
     }
     tui.key(pty::ESC);
