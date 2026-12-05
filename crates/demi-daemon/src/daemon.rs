@@ -251,7 +251,7 @@ impl Daemon {
                 "the primary director identity is missing; refusing removal".to_owned()
             })?;
             if primary.id == *id {
-                return Err("the primary director cannot be removed; use `demi director new` to preserve its history".into());
+                return Err("the primary director cannot be removed; use `demi agent director recreate` to preserve its history".into());
             }
         }
         if crate::panel::fenced(self, id)?
@@ -1341,7 +1341,7 @@ impl Daemon {
             .transpose()?;
         if spec.role == Role::Director && director.is_none() {
             return Err(
-                "directors are managed by `demi director create` and `demi director new`".into(),
+                "directors are managed by `demi agent director add` and `demi agent director recreate`".into(),
             );
         }
         if caller_id.is_some() && spec.role == Role::Director {

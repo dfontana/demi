@@ -53,7 +53,7 @@ fn limits_queue_fifo_survives_restart_and_drains_on_park() {
     assert!(c.request("attach.begin", json!({"id":third})).is_err());
     let mut cli = Command::new(BIN);
     w.env(&mut cli);
-    let out = cli.arg("ls").output().unwrap();
+    let out = cli.arg("agent").arg("ls").output().unwrap();
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("queued"));
 
@@ -92,7 +92,7 @@ fn limits_no_queue_refuses_without_a_row_and_queued_stop_cancels_intent() {
     let mut cli = Command::new(BIN);
     w.env(&mut cli);
     let out = cli
-        .args(["dispatch", "--no-queue", "not admitted"])
+        .args(["agent", "dispatch", "--no-queue", "not admitted"])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -922,7 +922,7 @@ fn concurrent_director_ensure_creates_one_idle_shared_session() {
         refused.unwrap_err()["message"]
             .as_str()
             .unwrap()
-            .contains("director create"),
+            .contains("demi agent director add"),
         "agents.spawn cannot create a director"
     );
 }
@@ -2674,7 +2674,7 @@ fn daemon_crash_requires_explicit_resume_all_with_the_interruption_notice() {
     );
 
     text_case(&w, &resume_text, "resume accepted");
-    assert!(w.ok(&["resume", "--all"]).contains(": resumed"));
+    assert!(w.ok(&["agent", "resume", "--all"]).contains(": resumed"));
     c.idle(&id);
     assert_eq!(journal_prompts(&w, &id, 2), [resume_text]);
     assert!(

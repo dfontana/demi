@@ -43,7 +43,7 @@ impl Actor {
                     .is_some_and(|codec| codec.is_busy() || codec.has_open_requests());
             if busy {
                 return Err(
-                    "director is busy or has an open question; interrupt or let it settle before `demi director new`".into(),
+                    "director is busy or has an open question; interrupt or let it settle before `demi agent director recreate`".into(),
                 );
             }
             return Ok(true);
@@ -79,7 +79,7 @@ impl Actor {
                 Ok(record) if record.role == Role::Director => {
                     answer(
                         reply,
-                        Err("directors never park; use `demi stop --kill` only when you intend to stop one".into()),
+                        Err("directors never park; use `demi agent stop --kill <director>` only when you intend to stop one".into()),
                     );
                     return;
                 }

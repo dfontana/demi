@@ -1,22 +1,18 @@
 //! The multicall `demi` binary (DESIGN §3): the CLI, `demi daemon`,
 //! and the default terminal UI. `demi mcp` arrives in M4.
 
-/// Command output: a closed pipe (`demi ls | head`) exits quietly.
+/// Command output: a closed pipe (`demi agent ls | head`) exits quietly.
 macro_rules! outln {
     () => { $crate::write_stdout(format_args!("\n")) };
     ($($arg:tt)*) => { $crate::write_stdout(format_args!("{}\n", format_args!($($arg)*))) };
 }
-macro_rules! out {
-    ($($arg:tt)*) => { $crate::write_stdout(format_args!($($arg)*)) };
-}
-
 mod artifacts;
 mod attach;
+mod board;
 mod client;
 mod commands;
 mod exec;
 mod host;
-mod repo_board;
 mod review;
 
 use std::path::PathBuf;
@@ -35,20 +31,79 @@ use host::TuiHost;
     name = "demi",
     version,
     about = "One terminal to direct many coding agents",
-    after_help = "With no command, opens the interactive TUI."
+    after_help = "With no command, opens the interactive TUI.",
+    defer(with_root_help)
 )]
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
 
+fn with_root_help(command: clap::Command) -> clap::Command {
+    use std::fmt::Write as _;
+
+    fn collect(command: &clap::Command, depth: usize, rows: &mut Vec<(String, String)>) {
+        for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+            let label = format!("{:indent$}{}", "", sub.get_name(), indent = depth * 2);
+            let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+            rows.push((label, about));
+            collect(sub, depth + 1, rows);
+        }
+    }
+
+    // The root is initialized before clap adds its own `help` subcommand.
+    // Only replace the command list; clap still renders usage and flags.
+    let mut rows = Vec::new();
+    collect(&command, 1, &mut rows);
+    let width = rows.iter().map(|(label, _)| label.len()).max().unwrap_or(0);
+    let mut template = String::from(
+        "\
+{before-help}{about-with-newline}
+{usage-heading} {usage}
+
+Commands:
+",
+    );
+    for (label, about) in rows {
+        match about.lines().next() {
+            Some(line) => writeln!(template, "{label:<width$}  {line}"),
+            None => writeln!(template, "{label}"),
+        }
+        .expect("write to String");
+    }
+    template.push_str("\nOptions:\n{options}{after-help}");
+    command.help_template(template)
+}
+
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create a named director thread or replace the primary session.
-    Director {
+    /// Start, list, and manage agents.
+    #[command(subcommand)]
+    Agent(AgentAction),
+    /// Send messages, interrupt turns, and handle Inbox requests.
+    #[command(subcommand)]
+    Message(MessageAction),
+    /// Inspect models, transcripts, artifacts, and boards.
+    #[command(subcommand)]
+    Data(DataAction),
+    /// Run or manage the daemon. Without an action, runs it in the foreground.
+    Daemon {
         #[command(subcommand)]
-        action: DirectorAction,
+        action: Option<DaemonAction>,
     },
+    /// Exceptional operations for terminal recovery and cache maintenance.
+    #[command(subcommand)]
+    Repair(RepairAction),
+    /// Internal desktop notification helper, launched with the TUI's session environment.
+    #[command(name = "__notify", hide = true)]
+    Notify { summary: String, body: String },
+}
+
+#[derive(Subcommand)]
+enum AgentAction {
+    /// Add an independent director or replace the primary session.
+    #[command(subcommand)]
+    Director(DirectorAction),
     /// Start an agent on a task.
     Dispatch(Dispatch),
     /// List agents.
@@ -56,22 +111,6 @@ enum Cmd {
         /// Print the rows as JSON.
         #[arg(long)]
         json: bool,
-    },
-    /// Send a message: it steers a busy agent and starts a turn on an idle one.
-    Send {
-        agent: String,
-        /// Deliver after the current turn instead of steering it.
-        #[arg(long, conflicts_with = "steer")]
-        follow_up: bool,
-        #[arg(long)]
-        steer: bool,
-        #[arg(required = true, trailing_var_arg = true)]
-        text: Vec<String>,
-    },
-    /// List configured models or switch to provider/model.
-    Model {
-        agent: String,
-        model: Option<String>,
     },
     /// Park agents (end their processes to free memory), or kill them.
     Stop {
@@ -84,7 +123,7 @@ enum Cmd {
     /// its state and continue.
     #[command(
         group = clap::ArgGroup::new("which").required(true).args(["agents", "all"]),
-        override_usage = "demi resume <AGENT>...\n       demi resume --all"
+        override_usage = "demi agent resume <AGENT>...\n       demi agent resume --all"
     )]
     Resume {
         #[arg(value_name = "AGENT")]
@@ -93,58 +132,76 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
-    /// Show an agent's whole transcript.
-    Show { agent: String },
-    /// Remove stopped agents and their Demi logs, freeing their names.
+    /// Remove stopped agents and their logs; also delete workspaces they created.
+    #[command(
+        long_about = "Remove stopped agents and their logs. By default, also forget and delete an eligible creator's managed workspace and its cache. Check and preserve your work before removing a creator. Shared checkouts and joined workspaces are not deleted when removing their users."
+    )]
     Remove {
         #[arg(required = true, value_name = "AGENT")]
         agents: Vec<String>,
-        /// Also forget each agent's owned workspace and delete the directory, as
-        /// `demi forget --delete-dir`. Merge/check changes first.
+        /// Keep the workspace, directory, and cache where retention is allowed.
         #[arg(long)]
-        forget_workspace: bool,
+        keep_workspace: bool,
     },
-    /// Show the full jj diff for an agent's workspace.
-    Diff { agent: String },
-    /// Forget agents' jj workspaces; keep the directories unless requested.
-    Forget {
+}
+
+#[derive(Subcommand)]
+enum MessageAction {
+    /// Send a message: it steers a busy agent and starts a turn on an idle one.
+    Send {
+        agent: String,
+        /// Deliver after the current turn instead of steering it.
+        #[arg(long, conflicts_with = "steer")]
+        follow_up: bool,
+        #[arg(long)]
+        steer: bool,
+        #[arg(required = true, trailing_var_arg = true)]
+        text: Vec<String>,
+    },
+    /// Interrupt the current turn, cancelling open questions and the queue.
+    Interrupt {
         #[arg(required = true, value_name = "AGENT")]
         agents: Vec<String>,
-        /// Also delete the Demi-created workspace directory.
-        #[arg(long)]
-        delete_dir: bool,
     },
-    /// List or remove hosted review artifacts.
-    Artifacts(artifacts::ArtifactArgs),
-    /// Exceptional operations for terminal recovery and cache maintenance.
-    Ops {
-        #[command(subcommand)]
-        action: OpsAction,
-    },
-    /// Read repository boards as JSON: omit IDs to list boards, or supply a board and optional thread.
-    RepoBoard(repo_board::ReadBoard),
-    /// List open questions from all agents.
-    Inbox,
-    /// Answer an open question (a value from `demi inbox`), or cancel it.
-    Answer {
+    /// List or answer open requests.
+    #[command(subcommand)]
+    Inbox(InboxAction),
+}
+
+#[derive(Subcommand)]
+enum InboxAction {
+    /// List open questions from agents.
+    Ls,
+    /// Answer an open question (from `demi message inbox ls`), or cancel it.
+    Reply {
         request: String,
         #[arg(required_unless_present = "cancel")]
         value: Option<String>,
         #[arg(long)]
         cancel: bool,
     },
-    /// Run or manage the daemon. Without an action, runs it in the foreground.
-    Daemon {
-        #[command(subcommand)]
-        action: Option<DaemonAction>,
-    },
-    /// Internal desktop notification helper, launched with the TUI's session environment.
-    #[command(name = "__notify", hide = true)]
-    Notify { summary: String, body: String },
 }
 
 #[derive(Subcommand)]
-enum OpsAction {
+enum DataAction {
+    /// List configured models or switch to provider/model.
+    Models {
+        agent: String,
+        model: Option<String>,
+    },
+    /// Show an agent's whole transcript.
+    Transcript { agent: String },
+    /// List or remove hosted review artifacts.
+    Artifacts(artifacts::ArtifactArgs),
+    /// Read an agent's board, or select repository boards with --repo. Prints JSON.
+    Board(board::ReadBoard),
+}
+
+#[derive(Subcommand)]
+enum RepairAction {
+    /// Inspect and prune managed cache scopes.
+    #[command(subcommand)]
+    Cache(CacheAction),
     /// Hand an agent to its own TUI; detaching does not release the lease.
     Attach {
         /// Agent name or ID prefix; use --id to select an exact full ID.
@@ -165,19 +222,18 @@ enum OpsAction {
         #[arg(long, conflicts_with = "force")]
         release: bool,
     },
-    /// Interrupt the current turn, cancelling open questions and the queue.
-    Interrupt {
-        #[arg(required = true, value_name = "AGENT")]
-        agents: Vec<String>,
-    },
+}
+
+#[derive(Subcommand)]
+enum CacheAction {
     /// List managed cache scopes.
-    Cache {
+    Ls {
         /// Print the inventory as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Preview a cache prune; deletion requires --apply.
-    PruneCache {
+    Prune {
         #[arg(value_name = "SCOPE_ID")]
         scope_id: String,
         /// Delete the selected cache if it is eligible.
@@ -228,9 +284,9 @@ struct Dispatch {
 #[derive(Subcommand)]
 enum DirectorAction {
     /// Retire the primary director and start a fresh session for its tree.
-    New,
+    Recreate,
     /// Start an independent named director without replacing any other session.
-    Create {
+    Add {
         name: String,
         /// Optional initial task for the new conversation.
         #[arg(long)]
@@ -346,15 +402,12 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
             action: Some(action),
         }) => daemon(paths, action),
         Some(Cmd::Notify { summary, body }) => notify(&summary, &body),
-        Some(Cmd::Ops {
-            action:
-                OpsAction::Attach {
-                    agent,
-                    id,
-                    force,
-                    release,
-                },
-        }) => {
+        Some(Cmd::Repair(RepairAction::Attach {
+            agent,
+            id,
+            force,
+            release,
+        })) => {
             let mut client = Client::connect(paths)?;
             let agent = match (agent, id) {
                 (Some(agent), None) => resolve(&mut client, &agent)?,
@@ -373,7 +426,7 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
             }
             attach::run(paths, client, &agent, force)
         }
-        Some(Cmd::Artifacts(args)) => artifacts::run(paths, args),
+        Some(Cmd::Data(DataAction::Artifacts(args))) => artifacts::run(paths, args),
         Some(cmd) => command(&mut Client::connect(paths)?, cmd),
     }
 }
@@ -442,7 +495,7 @@ mod tests {
             &["--isolated", "--base", "main"],
             &["--base", "main"],
         ] {
-            let argv = ["demi", "dispatch"]
+            let argv = ["demi", "agent", "dispatch"]
                 .into_iter()
                 .chain(flags.iter().copied())
                 .chain(["task"]);
@@ -454,7 +507,7 @@ mod tests {
             &["--join", "workspace", "--base", "main"],
             &["--shared", "--base", "main"],
         ] {
-            let argv = ["demi", "dispatch"]
+            let argv = ["demi", "agent", "dispatch"]
                 .into_iter()
                 .chain(flags.iter().copied())
                 .chain(["task"]);
@@ -466,96 +519,59 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
-    fn ops_attach_accepts_name_or_explicit_exact_id() {
-        let named = Cli::try_parse_from(["demi", "ops", "attach", "worker"]).unwrap();
+    fn repair_attach_accepts_name_or_explicit_exact_id() {
+        let named = Cli::try_parse_from(["demi", "repair", "attach", "worker"]).unwrap();
         assert!(matches!(
             named.cmd,
-            Some(Cmd::Ops {
-                action: OpsAction::Attach {
-                    agent: Some(agent),
-                    id: None,
-                    force: false,
-                    release: false,
-                }
-            }) if agent == "worker"
+            Some(Cmd::Repair(RepairAction::Attach {
+                agent: Some(agent), id: None, force: false, release: false,
+            })) if agent == "worker"
         ));
 
         let exact =
-            Cli::try_parse_from(["demi", "ops", "attach", "--id", "ULID-123", "--force"]).unwrap();
+            Cli::try_parse_from(["demi", "repair", "attach", "--id", "ULID-123", "--force"])
+                .unwrap();
         assert!(matches!(
             exact.cmd,
-            Some(Cmd::Ops {
-                action: OpsAction::Attach {
-                    agent: None,
-                    id: Some(id),
-                    force: true,
-                    release: false,
-                }
-            }) if id == "ULID-123"
+            Some(Cmd::Repair(RepairAction::Attach {
+                agent: None, id: Some(id), force: true, release: false,
+            })) if id == "ULID-123"
         ));
 
         for args in [
-            &["demi", "ops", "attach"][..],
-            &["demi", "ops", "attach", "worker", "--id", "ULID-123"][..],
-            &["demi", "ops", "attach", "worker", "--force", "--release"][..],
+            &[][..],
+            &["worker", "--id", "ULID-123"],
+            &["worker", "--force", "--release"],
         ] {
             assert!(
-                Cli::try_parse_from(args.iter().copied()).is_err(),
+                parse(["repair", "attach"].into_iter().chain(args.iter().copied())).is_err(),
                 "{args:?}"
             );
         }
+        let help = parse(["repair", "attach", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("--id <AGENT_ID>"), "{help}");
     }
 
     #[test]
     fn cache_cli_defaults_to_preview_and_supports_json() {
-        let cli = Cli::try_parse_from(["demi", "ops", "prune-cache", "ws-123"]).unwrap();
+        let cli = parse(["repair", "cache", "prune", "ws-123"]).unwrap();
         assert!(matches!(
             cli.cmd,
-            Some(Cmd::Ops {
-                action: OpsAction::PruneCache {
-                    scope_id,
-                    apply: false,
-                    json: false,
-                }
-            }) if scope_id == "ws-123"
+            Some(Cmd::Repair(RepairAction::Cache(CacheAction::Prune {
+                scope_id, apply: false, json: false,
+            }))) if scope_id == "ws-123"
         ));
-        let cli = Cli::try_parse_from([
-            "demi",
-            "ops",
-            "prune-cache",
-            "repo-123",
-            "--apply",
-            "--json",
-        ])
-        .unwrap();
+        let cli = parse(["repair", "cache", "prune", "repo-123", "--apply", "--json"]).unwrap();
         assert!(matches!(
             cli.cmd,
-            Some(Cmd::Ops {
-                action: OpsAction::PruneCache {
-                    scope_id,
-                    apply: true,
-                    json: true,
-                }
-            }) if scope_id == "repo-123"
+            Some(Cmd::Repair(RepairAction::Cache(CacheAction::Prune {
+                scope_id, apply: true, json: true,
+            }))) if scope_id == "repo-123"
         ));
-        assert!(Cli::try_parse_from(["demi", "ops", "cache", "--json"]).is_ok());
-        for retired in [
-            &["demi", "tui"][..],
-            &["demi", "compact", "worker"][..],
-            &["demi", "thinking", "worker"][..],
-            &["demi", "dequeue", "worker"][..],
-            &["demi", "attach", "worker"][..],
-            &["demi", "interrupt", "worker"][..],
-            &["demi", "cache", "list"][..],
-        ] {
-            assert!(
-                Cli::try_parse_from(retired.iter().copied()).is_err(),
-                "{retired:?}"
-            );
-        }
-        assert!(Cli::try_parse_from(["demi", "ops", "cache", "list"]).is_err());
-        assert!(Cli::try_parse_from(["demi", "ops", "cache", "inventory"]).is_err());
-        assert!(Cli::try_parse_from(["demi", "ops", "prune-cache", "ws-123", "--apply"]).is_ok());
+        assert!(parse(["repair", "cache", "ls", "--json"]).is_ok());
     }
 
     #[test]
@@ -570,54 +586,214 @@ mod tests {
     }
 
     #[test]
-    fn cli_help_keeps_tui_entry_and_only_the_promised_flat_ops_surface() {
-        let help = Cli::command().render_help().to_string();
-        for visible in ["daemon", "ls", "stop", "resume", "ops"] {
-            assert!(help.contains(visible), "missing {visible}: {help}");
+    fn public_cli_has_exact_leaves_with_parseable_help() {
+        use std::collections::BTreeSet;
+        fn leaves(command: &clap::Command, prefix: &str, names: &mut BTreeSet<String>) {
+            if !command.has_subcommands() {
+                names.insert(prefix.to_owned());
+            }
+            for child in command.get_subcommands().filter(|c| !c.is_hide_set()) {
+                let path = format!("{prefix} {}", child.get_name());
+                leaves(child, path.trim_start(), names);
+            }
         }
-        assert!(
-            help.contains("With no command, opens the interactive TUI."),
-            "missing the no-command TUI entry point: {help}"
+        let expected = [
+            ("agent director recreate", ""),
+            ("agent director add", "peer --task hello"),
+            ("agent dispatch", "--shared task"),
+            ("agent ls", "--json"),
+            ("agent stop", "--kill worker"),
+            ("agent resume", "--all"),
+            ("agent remove", "--keep-workspace worker"),
+            ("message send", "worker --follow-up hello there"),
+            ("message interrupt", "worker"),
+            ("message inbox ls", ""),
+            ("message inbox reply", "request yes"),
+            ("data models", "worker provider/model"),
+            ("data transcript", "worker"),
+            ("data artifacts ls", "--json"),
+            ("data artifacts remove", "--creator ID report"),
+            ("data board", "--repo"),
+            ("daemon status", ""),
+            ("daemon stop", ""),
+            ("daemon restart", ""),
+            ("repair cache ls", "--json"),
+            ("repair cache prune", "scope"),
+            ("repair attach", "--id ID"),
+        ];
+        let command = Cli::command();
+        let mut actual = BTreeSet::new();
+        leaves(&command, "", &mut actual);
+        assert_eq!(
+            actual,
+            expected.iter().map(|(p, _)| p.to_string()).collect()
         );
-        for retired in [
-            "tui",
-            "compact",
-            "thinking",
-            "dequeue",
-            "attach",
-            "interrupt",
-            "cache",
-        ] {
+        for (path, args) in expected {
+            let leaf = path.split_whitespace();
             assert!(
-                !help
-                    .lines()
-                    .any(|line| line.starts_with(&format!("  {retired}"))),
-                "retired top-level command {retired} still visible: {help}"
+                parse(leaf.clone().chain(args.split_whitespace())).is_ok(),
+                "{path} {args}"
+            );
+            let help = parse(leaf.chain(["--help"])).err().unwrap();
+            assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+            assert!(
+                help.to_string().contains(&format!("Usage: demi {path}")),
+                "{help}"
             );
         }
-        let mut command = Cli::command();
-        let ops = command.find_subcommand_mut("ops").unwrap();
-        let ops_help = ops.render_help().to_string();
-        for visible in ["attach", "interrupt", "cache", "prune-cache"] {
-            assert!(ops_help.contains(visible), "missing {visible}: {ops_help}");
-        }
-        let attach_help = ops
-            .find_subcommand_mut("attach")
-            .unwrap()
-            .render_help()
-            .to_string();
-        assert!(attach_help.contains("--id <AGENT_ID>"), "{attach_help}");
-        let cache_help = ops
-            .find_subcommand_mut("cache")
-            .unwrap()
-            .render_help()
-            .to_string();
-        assert!(cache_help.contains("--json"), "{cache_help}");
+        let help = Cli::command().render_help().to_string();
         assert!(
-            !cache_help
-                .lines()
-                .any(|line| line.starts_with("  inventory")),
-            "{cache_help}"
+            help.contains("With no command, opens the interactive TUI."),
+            "{help}"
         );
+        assert!(parse([]).unwrap().cmd.is_none());
+        assert!(matches!(
+            parse(["daemon"]).unwrap().cmd,
+            Some(Cmd::Daemon { action: None })
+        ));
+    }
+
+    #[test]
+    fn both_root_help_flags_show_the_command_tree_without_private_entries() {
+        use clap::error::ErrorKind;
+
+        let help = |flag| {
+            let err = parse([flag]).err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+            err.to_string()
+        };
+        let short = help("-h");
+        assert_eq!(short, help("--help"));
+        assert!(short.contains("With no command, opens the interactive TUI."));
+        assert!(short.contains("-h, --help") && short.contains("-V, --version"));
+        assert!(short.contains("Preview a cache prune; deletion requires --apply"));
+
+        let (_, rest) = short.split_once("Commands:\n").unwrap();
+        let (tree, _) = rest.split_once("\n\nOptions:\n").unwrap();
+        let rows: Vec<_> = tree
+            .lines()
+            .map(|line| {
+                let contents = line.trim_start();
+                let name = contents.split_whitespace().next().unwrap();
+                (line.len() - contents.len(), name)
+            })
+            .collect();
+        assert_eq!(
+            rows.iter()
+                .filter_map(|&(indent, name)| (indent == 2).then_some(name))
+                .collect::<Vec<_>>(),
+            ["agent", "message", "data", "daemon", "repair"]
+        );
+        for branch in [
+            [(4, "director"), (6, "recreate"), (6, "add")],
+            [(4, "inbox"), (6, "ls"), (6, "reply")],
+            [(4, "artifacts"), (6, "ls"), (6, "remove")],
+            [(4, "cache"), (6, "ls"), (6, "prune")],
+        ] {
+            assert!(rows.windows(branch.len()).any(|w| w == branch), "{short}");
+        }
+        for hidden in [
+            "__notify",
+            ATTACH_EXEC_COMMAND,
+            review::VIEWER_ENTRY,
+            demi_daemon::guard::ENTRY_ARG,
+            "forget",
+            "diff",
+        ] {
+            assert!(rows.iter().all(|&(_, name)| name != hidden), "{short}");
+        }
+        assert_eq!(
+            parse(["--tree"]).err().unwrap().kind(),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
+    fn nested_help_stays_scoped_and_keeps_long_descriptions() {
+        for args in [["agent", "remove", "--help"], ["help", "agent", "remove"]] {
+            let err = parse(args).err().unwrap();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+            let help = err.to_string();
+            assert!(help.contains("Usage: demi agent remove"), "{help}");
+            assert!(
+                help.contains("Shared checkouts and joined workspaces"),
+                "{help}"
+            );
+            assert!(help.contains("--keep-workspace"), "{help}");
+            assert!(!help.contains("Commands:") && !help.contains("Preview a cache prune"));
+        }
+    }
+
+    #[test]
+    fn retired_paths_and_flags_are_not_even_hidden_aliases() {
+        for retired in [
+            "director new",
+            "director create peer",
+            "dispatch task",
+            "ls",
+            "send worker hi",
+            "model worker",
+            "stop worker",
+            "resume worker",
+            "show worker",
+            "remove worker",
+            "diff worker",
+            "forget worker",
+            "artifacts list",
+            "ops attach worker",
+            "repo-board",
+            "inbox",
+            "answer request yes",
+            "tui",
+            "compact worker",
+            "thinking worker",
+            "dequeue worker",
+            "attach worker",
+            "interrupt worker",
+            "cache list",
+            "agent director new",
+            "agent director create peer",
+            "agent diff worker",
+            "agent forget worker",
+            "agent remove --forget-workspace worker",
+            "data inbox",
+            "data artifacts list",
+            "repair cache inventory",
+            "repair prune-cache scope",
+        ] {
+            assert!(parse(retired.split_whitespace()).is_err(), "{retired}");
+        }
+    }
+
+    #[test]
+    fn board_requires_a_selector_except_for_repo_catalog() {
+        for args in [
+            "--repo",
+            "--repo repo thread --limit 50 --after CURSOR",
+            "agent",
+            "agent thread --after CURSOR --limit 1",
+        ] {
+            assert!(
+                parse(["data", "board"].into_iter().chain(args.split_whitespace())).is_ok(),
+                "{args}"
+            );
+        }
+        for args in [
+            "",
+            "--repo --limit 1",
+            "--repo --after CURSOR",
+            "agent --limit 0",
+            "--repo repo --limit 51",
+            "agent thread extra",
+        ] {
+            assert!(
+                parse(["data", "board"].into_iter().chain(args.split_whitespace())).is_err(),
+                "{args}"
+            );
+        }
+    }
+
+    fn parse<'a>(args: impl IntoIterator<Item = &'a str>) -> std::result::Result<Cli, clap::Error> {
+        Cli::try_parse_from(["demi"].into_iter().chain(args))
     }
 }

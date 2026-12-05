@@ -155,7 +155,7 @@ fn configured_name_renames_an_existing_director_without_replacing_or_replaying_i
     // CLI name lookup, worker dispatch and message attribution use the same row.
     let mut show = Command::new(BIN);
     w.env(&mut show);
-    let out = show.args(["show", "Demi"]).output().unwrap();
+    let out = show.args(["data", "transcript", "Demi"]).output().unwrap();
     assert!(
         out.status.success(),
         "{}",

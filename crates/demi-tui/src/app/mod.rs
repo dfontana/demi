@@ -1436,15 +1436,16 @@ impl App {
     fn exit_notice(&self) -> Option<String> {
         let pending = self.action.as_ref()?;
         let name = self.agent_name(&pending.agent);
+        let id = &pending.agent.0;
         Some(match pending.attach_phase()? {
             AttachPhase::Queued => format!(
                 "demi: quit before the attach to {name} was sent. Demi did not start this attach."
             ),
             AttachPhase::Waiting => format!(
-                "demi: quit while the attach request for {name} was waiting. The lease status is not confirmed; quitting did not cancel the request. Inspect {name} before trying another action. If the handoff became ready, `demi ops attach {name}` reaches the interactive session."
+                "demi: quit while the attach request for {name} was waiting. The lease status is not confirmed; quitting did not cancel the request. Inspect {name} before trying another action. If the handoff became ready, `demi repair attach --id {id}` reaches the interactive session."
             ),
             AttachPhase::Ready => format!(
-                "demi: quit before demid confirmed handback from the attach to {name}. Inspect the agent before resuming. If its interactive session is still running, `demi ops attach {name}` reconnects."
+                "demi: quit before demid confirmed handback from the attach to {name}. Inspect the agent before resuming. If its interactive session is still running, `demi repair attach --id {id}` reconnects."
             ),
         })
     }
@@ -1888,7 +1889,7 @@ impl App {
             let feedback = PaneFeedback::collect(self, false, false);
             let notice = feedback.draw_strip(frame, &mut inner, 0);
             frame.render_widget(
-                Paragraph::new("No agents yet. Dispatch one with `demi dispatch`."),
+                Paragraph::new("No agents yet. Dispatch one with `demi agent dispatch`."),
                 inner,
             );
             return notice;

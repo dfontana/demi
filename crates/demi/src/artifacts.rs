@@ -21,7 +21,7 @@ pub(super) struct ArtifactArgs {
 #[derive(Subcommand)]
 enum ArtifactAction {
     /// List current publications and, for the owner, the catalog link.
-    List {
+    Ls {
         /// Restrict the list to this exact agent ID.
         #[arg(long, value_name = "ID")]
         creator: Option<String>,
@@ -50,7 +50,7 @@ pub(super) fn run(paths: &Paths, args: ArtifactArgs) -> Result<()> {
     }
     let mut c = Client::connect_cli_as(paths, caller)?;
     match args.action {
-        ArtifactAction::List { creator, json } => {
+        ArtifactAction::Ls { creator, json } => {
             let result = c.artifacts_list(ArtifactListParams {
                 creator: creator.map(AgentId),
             })?;
@@ -120,19 +120,29 @@ fn print_receipt(receipt: &ArtifactReceipt) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cli, Cmd};
+    use crate::{Cli, Cmd, DataAction};
     use clap::Parser;
 
     #[test]
     fn artifacts_parse_creator_and_json_flags() {
-        let cli =
-            Cli::try_parse_from(["demi", "artifacts", "list", "--creator", "agent", "--json"])
-                .unwrap();
-        assert!(matches!(cli.cmd, Some(Cmd::Artifacts(ArtifactArgs {
-            action: ArtifactAction::List { creator: Some(creator), json: true },
-        })) if creator == "agent"));
         let cli = Cli::try_parse_from([
             "demi",
+            "data",
+            "artifacts",
+            "ls",
+            "--creator",
+            "agent",
+            "--json",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.cmd, Some(Cmd::Data(DataAction::Artifacts(ArtifactArgs {
+            action: ArtifactAction::Ls { creator: Some(creator), json: true },
+        }))) if creator == "agent")
+        );
+        let cli = Cli::try_parse_from([
+            "demi",
+            "data",
             "artifacts",
             "remove",
             "--creator",
@@ -140,10 +150,12 @@ mod tests {
             "report",
         ])
         .unwrap();
-        assert!(matches!(cli.cmd, Some(Cmd::Artifacts(ArtifactArgs {
+        assert!(
+            matches!(cli.cmd, Some(Cmd::Data(DataAction::Artifacts(ArtifactArgs {
             action: ArtifactAction::Remove { creator: Some(creator), key, json: false },
-        })) if creator == "agent" && key == "report"));
-        assert!(Cli::try_parse_from(["demi", "artifacts", "publish", "report"]).is_err());
+        }))) if creator == "agent" && key == "report")
+        );
+        assert!(Cli::try_parse_from(["demi", "data", "artifacts", "publish", "report"]).is_err());
     }
 
     #[test]

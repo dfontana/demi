@@ -172,7 +172,7 @@ pub fn validate_prompt(text: &str) -> Result<(), String> {
         )),
         Some(CommandAction::Compact) => Err("use `/compact` in Demi's input".into()),
         Some(CommandAction::Model) => {
-            Err("use `demi model <agent> [provider/model]` or `/model` in Demi".into())
+            Err("use `demi data models <agent> [provider/model]` or `/model` in Demi".into())
         }
         Some(CommandAction::Thinking) => Err("use `/thinking` in Demi's input".into()),
         // Pi runs these only in its interactive screen; as a prompt they would

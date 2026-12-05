@@ -216,7 +216,7 @@ fn named_thread_identity_survives_restart_and_cli_new_replaces_only_primary() {
     let mut owner = w.client();
     let primary = ensure_director(&mut owner);
     assert!(
-        w.ok(&["director", "create", "release"])
+        w.ok(&["agent", "director", "add", "release"])
             .contains("independent director")
     );
     let peer = owner.ok("agents.resolve", json!({"agent":"release"}))["id"]

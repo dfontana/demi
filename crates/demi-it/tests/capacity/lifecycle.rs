@@ -43,7 +43,7 @@ fn idle_auto_park_and_send_relaunches_workers_but_not_directors() {
     }
     // Explicit relaunch starts the new idle baseline without replaying tasks.
     w.scripted(json!({"reusable":pi_telemetry(),"cases":[]}));
-    w.ok(&["resume", "--all"]);
+    w.ok(&["agent", "resume", "--all"]);
     for id in [&worker, &beside, &director] {
         c.idle(id);
     }
@@ -144,7 +144,7 @@ fn limits_resume_all_queues_excess_and_never_auto_resumes_interrupted() {
         assert!(!w.agent_dir(id).join("launch.2.json").exists());
     }
 
-    let output = w.ok(&["resume", "--all"]);
+    let output = w.ok(&["agent", "resume", "--all"]);
     assert_eq!(output.matches(": queued").count(), 2, "{output}");
     assert!(wait(|| {
         let rows = c.ok("agents.list", json!({}));

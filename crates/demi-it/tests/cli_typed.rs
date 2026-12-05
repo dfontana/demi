@@ -15,9 +15,9 @@ fn invalid_attach_command_payload_still_notifies_end_with_the_saved_lease() {
     let w = World::socket_only();
     let out = script(
         &w,
-        &["ops", "attach", "--force", "one"],
+        &["repair", "attach", "--id", "AAA", "--force"],
         vec![
-            resolved("one", row("one", "AAA", "running")),
+            listing(json!([row("one", "AAA", "running")])),
             (
                 "attach.begin",
                 json!({"id":"AAA", "force":true}),
@@ -144,7 +144,7 @@ fn typed_send_and_configuration_keep_modes_identity_and_output() {
         (Some("--follow-up"), "follow_up"),
         (Some("--steer"), "steer"),
     ] {
-        let mut args = vec!["send", "worker"];
+        let mut args = vec!["message", "send", "worker"];
         if let Some(flag) = flag {
             args.push(flag);
         }
@@ -166,7 +166,7 @@ fn typed_send_and_configuration_keep_modes_identity_and_output() {
     }
     let out = script(
         &w,
-        &["model", "worker", "fake/fake-2"],
+        &["data", "models", "worker", "fake/fake-2"],
         vec![
             resolved("worker", row("worker", "AAA", "running")),
             (
@@ -187,10 +187,10 @@ fn resume_all_reports_failures_like_named_resumes() {
         row("one", "AAA", "interrupted"),
         row("two", "BBB", "interrupted")
     ]);
-    // One target: its error as is, like `demi resume one`.
+    // One target: its error as is, like `demi agent resume one`.
     let single = script(
         &w,
-        &["resume", "--all"],
+        &["agent", "resume", "--all"],
         vec![
             listing(json!([row("one", "AAA", "interrupted")])),
             ("agents.resume", json!({"id":"AAA"}), Err("refused")),
@@ -204,7 +204,7 @@ fn resume_all_reports_failures_like_named_resumes() {
     // rest still run.
     let refresh = script(
         &w,
-        &["resume", "--all"],
+        &["agent", "resume", "--all"],
         vec![
             listing(rows.clone()),
             ("agents.resume", json!({"id":"AAA"}), Ok(json!({}))),

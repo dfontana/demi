@@ -107,6 +107,7 @@ fn explicit_shared_and_isolated_are_distinct_and_bad_source_or_base_never_falls_
     world.expect_prompt("implement", "isolated task done");
     expect_held_task(&world, "isolated external source");
     world.ok(&[
+        "agent",
         "dispatch",
         "--shared",
         "--cwd",
@@ -120,6 +121,7 @@ fn explicit_shared_and_isolated_are_distinct_and_bad_source_or_base_never_falls_
     assert_eq!(shared["cwd"], repo.display().to_string());
 
     world.ok(&[
+        "agent",
         "dispatch",
         "--isolated",
         "--base",
@@ -215,6 +217,7 @@ fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace() {
     expect_held_task(&world, "UI worker");
     expect_held_task(&world, "API worker");
     world.ok(&[
+        "agent",
         "dispatch",
         "--isolated",
         "--base",
@@ -238,6 +241,7 @@ fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace() {
         &lead_path,
         &lead_id,
         &[
+            "agent",
             "dispatch",
             "--shared",
             "--cwd",
@@ -393,14 +397,17 @@ fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace() {
     assert!(workspaces.lines().any(|name| name == lead_workspace_name));
     assert!(!workspaces.lines().any(|name| name == api_jj_name));
 
-    // Verify the retained lineage directly, and the still-supported live diff.
+    // Verify the retained lineage directly, and the retained workspace-diff RPC.
     let tip = commit_id(&world, &lead_path, "@");
     assert_ne!(tip, pre_fold_tip, "folded work must advance the lead tip");
     assert_eq!(commit_id(&world, &lead_path, "@-"), base);
     assert_eq!(commit_id(&world, &repo, "main"), base);
-    let diff = world.ok(&["diff", "lead"]);
-    assert!(diff.contains("+API implementation"), "{diff}");
-    assert!(diff.contains("+UI integration"), "{diff}");
+    let diff = owner.ok("workspaces.diff", json!({"id":lead_id}));
+    assert!(
+        diff.as_str().unwrap().contains("+API implementation"),
+        "{diff}"
+    );
+    assert!(diff.as_str().unwrap().contains("+UI integration"), "{diff}");
 }
 
 #[test]

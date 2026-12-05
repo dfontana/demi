@@ -259,7 +259,11 @@ fn cli_show_pages_to_the_start() {
         c.idle(&id);
         c.park(&w, &id);
     }
-    let out = w.cmd(BIN).args(["show", "long"]).output().unwrap();
+    let out = w
+        .cmd(BIN)
+        .args(["data", "transcript", "long"])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
@@ -310,8 +314,11 @@ fn cli_remove_refuses_live_then_reuses_name_and_never_deletes_sessions() {
     c.idle(&id2);
     c.park(&w, &id2);
     until(|| !lock_held(&w.agent_dir(&id2)));
-    assert!(w.ok(&["remove", "reuse"]).contains("reuse: removed"));
-    assert!(w.ok(&["ls", "--json"]).contains("[]"));
+    assert!(
+        w.ok(&["agent", "remove", "reuse"])
+            .contains("reuse: removed")
+    );
+    assert!(w.ok(&["agent", "ls", "--json"]).contains("[]"));
 }
 
 fn lock_held(dir: &std::path::Path) -> bool {
@@ -376,8 +383,8 @@ fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
             .contains(row["jjWorkspace"].as_str().unwrap())
     );
     fs::write(ws_path.join("unsaved.txt"), "agent edit\n").unwrap();
-    // Removed together, the shared workspace is forgotten by its last user.
-    let out = w.ok(&["remove", "reviewer", "owner", "--forget-workspace"]);
+    // Remove the joiner first; the creator then forgets its workspace.
+    let out = w.ok(&["agent", "remove", "reviewer", "owner"]);
     assert!(
         out.contains("reviewer: removed") && out.contains("owner: removed"),
         "{out}"
@@ -403,7 +410,7 @@ fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
 }
 
 #[test]
-fn kept_workspace_message_and_forgetting_a_missing_workspace_dir() {
+fn kept_workspace_message_and_default_cleanup_of_a_missing_workspace_dir() {
     let mut w = World::new();
     w.work_jj(&["git", "init", "--colocate"]);
     fs::write(w.path("work/source.txt"), "base\n").unwrap();
@@ -426,19 +433,20 @@ fn kept_workspace_message_and_forgetting_a_missing_workspace_dir() {
     let kept = isolated("kept");
     let gone = isolated("gone");
     let pre = isolated("pre");
-    assert!(w.ok(&["forget", "pre"]).contains("pre: forgotten"));
-    let out = w.ok(&["remove", "pre"]);
+    let pre_id = w.row("pre")["id"].as_str().unwrap().to_owned();
+    c.ok("workspaces.forget", json!({"id":pre_id,"deleteDir":false}));
+    let refused = w.demi(&["agent", "remove", "pre"]);
+    assert!(!refused.status.success());
+    let refusal = String::from_utf8_lossy(&refused.stderr);
+    assert!(refusal.contains("workspace already forgotten"), "{refusal}");
+    assert!(refusal.contains("--keep-workspace"), "{refusal}");
+    let out = w.ok(&["agent", "remove", "pre", "--keep-workspace"]);
     assert!(!out.contains("Workspace kept"), "already forgotten: {out}");
     assert!(PathBuf::from(&pre).is_dir());
-    let out = w.ok(&["remove", "kept"]);
+    let out = w.ok(&["agent", "remove", "kept", "--keep-workspace"]);
     assert!(
-        out.contains(&format!(
-            "Workspace kept at {kept}; forget it from its repo with `jj workspace forget demi-"
-        )),
-        "{out}"
-    );
-    assert!(
-        out.contains("run `demi forget kept` before `demi remove`"),
+        out.contains(&format!("Workspace kept at {kept}."))
+            && out.contains("Once no agent uses it and you've saved unmerged work, you can unregister it from its repo with"),
         "{out}"
     );
     assert!(PathBuf::from(&kept).is_dir());
@@ -451,10 +459,7 @@ fn kept_workspace_message_and_forgetting_a_missing_workspace_dir() {
         .unwrap();
     // A workspace directory deleted by hand is still forgotten in jj.
     fs::remove_dir_all(&gone).unwrap();
-    assert!(
-        w.ok(&["remove", "gone", "--forget-workspace"])
-            .contains("gone: removed")
-    );
+    assert!(w.ok(&["agent", "remove", "gone"]).contains("gone: removed"));
     let names = w.work_jj(&["workspace", "list", "-T", "name ++ \"\\n\""]);
     assert_eq!(
         names
@@ -495,7 +500,11 @@ fn configured_zero_retention_prunes_finished_artifacts_but_preserves_fresh_live_
     let t = c.ok("transcript.get", json!({"id":old}));
     assert_eq!(t["unavailableLaunches"], json!([1]));
     assert!(t["entries"].as_array().unwrap().is_empty());
-    let out = w.cmd(BIN).args(["show", "old"]).output().unwrap();
+    let out = w
+        .cmd(BIN)
+        .args(["data", "transcript", "old"])
+        .output()
+        .unwrap();
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),

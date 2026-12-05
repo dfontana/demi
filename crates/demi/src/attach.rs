@@ -52,7 +52,7 @@ pub(crate) fn run(paths: &Paths, mut client: Client, agent: &AgentRow, force: bo
         "{}",
         describe(
             &status,
-            &format!("run `demi ops attach --id {id}` to reconnect"),
+            &format!("run `demi repair attach --id {id}` to reconnect"),
         )
     );
     if let Some(detail) = &status.notice {
@@ -77,7 +77,7 @@ fn waiting_line(client: &mut Client, agent: &AgentRow) -> Option<String> {
         _ if pending => None,
         RunStatus::Idle | RunStatus::Starting => None,
         RunStatus::WaitingInput => Some(format!(
-            "{name} is waiting on an open question; attaching once it is answered (`demi inbox`, `demi answer`, or the TUI) and the turn finishes (Ctrl+C to cancel; --force interrupts instead)"
+            "{name} is waiting on an open question; attaching once it is answered (`demi message inbox ls`, `demi message inbox reply`, or the TUI) and the turn finishes (Ctrl+C to cancel; --force interrupts instead)"
         )),
         _ => Some(format!(
             "waiting for {name}'s turn to finish before attaching (Ctrl+C to cancel; --force interrupts instead)"
@@ -152,7 +152,6 @@ fn begin_or_cancel(
             continue;
         }
         let interrupt = signal == Signal::SIGINT as i32;
-        let name = &agent.name;
         match cancel(paths, agent) {
             Cancel::Done(message) => return Err(message),
             // Begin has not reached demid yet: try again on the next tick.
@@ -160,7 +159,8 @@ fn begin_or_cancel(
             Cancel::TooLate if interrupt => eprintln!("too late to cancel; attaching now"),
             Cancel::TooLate => {
                 return Err(format!(
-                    "too late to cancel the attach; run `demi ops attach {name}` to reach it"
+                    "too late to cancel the attach; run `demi repair attach --id {id}` to reach it",
+                    id = agent.id
                 ));
             }
             Cancel::Failed(e) if interrupt => {
@@ -168,7 +168,8 @@ fn begin_or_cancel(
             }
             Cancel::Failed(e) => {
                 return Err(format!(
-                    "could not cancel the attach: {e}; run `demi ops attach {name}` or `demi ops attach --release {name}` once demid answers"
+                    "could not cancel the attach: {e}; run `demi repair attach --id {id}` or `demi repair attach --release --id {id}` once demid answers",
+                    id = agent.id
                 ));
             }
         }

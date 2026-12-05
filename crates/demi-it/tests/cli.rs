@@ -124,9 +124,9 @@ fn kill_harness(world: &World, name: &str) {
 fn bridge_install_failure_fails_the_agent_with_a_useful_reason() {
     let world = World::sandbox();
     fs::write(world.path("home/data"), "not a directory").unwrap();
-    world.ok(&["dispatch", "bridge install must fail"]);
+    world.ok(&["agent", "dispatch", "bridge install must fail"]);
     world.until("w1", "failed", |row| row["lifecycle"]["state"] == "failed");
-    let listing = world.ok(&["ls"]);
+    let listing = world.ok(&["agent", "ls"]);
     assert!(
         listing.contains("demi bridge: create directory"),
         "{listing}"
@@ -142,7 +142,7 @@ fn pi_startup_failure_keeps_the_diagnostic_in_the_cli_lifecycle_reason() {
         "DEMI_PI_COMMAND".into(),
         json!(["sh", "-c", "printf '%s\\n' \"$0\" >&2; exit 1", diagnostic]).to_string(),
     ));
-    let output = world.demi(&["dispatch", "bridge startup diagnostic"]);
+    let output = world.demi(&["agent", "dispatch", "bridge startup diagnostic"]);
     assert!(
         output.status.success(),
         "dispatch: {}{}",
@@ -152,7 +152,7 @@ fn pi_startup_failure_keeps_the_diagnostic_in_the_cli_lifecycle_reason() {
     world.until("w1", "interrupted", |row| {
         row["lifecycle"]["state"] == "interrupted"
     });
-    let listing = world.ok(&["ls"]);
+    let listing = world.ok(&["agent", "ls"]);
     assert!(listing.contains("w1 interrupted: exit code 1"), "{listing}");
     assert!(listing.contains(diagnostic), "{listing}");
 }
@@ -165,14 +165,14 @@ fn first_command_dispatch_send_show_and_cli_autostart_use_one_daemon() {
         common::pi_text_exchange("again", "second explicit response")
     ]}));
     assert!(world.ok(&["daemon", "status"]).contains("not running"));
-    let out = world.ok(&["dispatch", "hello", "there"]);
+    let out = world.ok(&["agent", "dispatch", "hello", "there"]);
     assert!(out.starts_with("w1  "), "{out}");
     world.idle("w1");
     assert_eq!(world.row("w1")["cwd"], json!(world.path("work")));
 
-    assert_eq!(world.ok(&["send", "w1", "again"]), "w1: sent\n");
+    assert_eq!(world.ok(&["message", "send", "w1", "again"]), "w1: sent\n");
     world.idle("w1");
-    let show = world.ok(&["show", "w1"]);
+    let show = world.ok(&["data", "transcript", "w1"]);
     for want in [
         "> hello there",
         "first explicit response",
@@ -181,7 +181,7 @@ fn first_command_dispatch_send_show_and_cli_autostart_use_one_daemon() {
     ] {
         assert!(show.contains(want), "{want} in:\n{show}");
     }
-    let ls = world.ok(&["ls"]);
+    let ls = world.ok(&["agent", "ls"]);
     assert!(ls.lines().nth(1).unwrap().starts_with("w1 "), "{ls}");
     assert!(
         world
@@ -189,7 +189,7 @@ fn first_command_dispatch_send_show_and_cli_autostart_use_one_daemon() {
             .contains("1 agents (1 running)")
     );
 
-    let bad = world.demi(&["send", "nobody", "x"]);
+    let bad = world.demi(&["message", "send", "nobody", "x"]);
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("no agent named nobody"));
     world.check_script_exit("w1");
@@ -202,6 +202,7 @@ fn concurrent_first_commands_start_one_daemon() {
         .map(|_| {
             world
                 .cmd(BIN)
+                .arg("agent")
                 .arg("ls")
                 .stdout(std::process::Stdio::null())
                 .spawn()
@@ -219,7 +220,7 @@ fn concurrent_first_commands_start_one_daemon() {
 #[test]
 fn dispatch_persists_launch_options_and_rejects_invalid_tools_before_creation() {
     let world = World::sandbox();
-    let invalid = world.demi(&["dispatch", "--tools", "read,+edit", "invalid"]);
+    let invalid = world.demi(&["agent", "dispatch", "--tools", "read,+edit", "invalid"]);
     let error = String::from_utf8_lossy(&invalid.stderr);
     assert!(!invalid.status.success());
     assert!(error.contains("cannot mix a plain allowlist"), "{error}");
@@ -230,6 +231,7 @@ fn dispatch_persists_launch_options_and_rejects_invalid_tools_before_creation() 
 
     world.expect_prompt("launch options", "task completed");
     world.ok(&[
+        "agent",
         "dispatch",
         "--thinking",
         "high",
@@ -252,8 +254,8 @@ fn dispatch_persists_launch_options_and_rejects_invalid_tools_before_creation() 
             .any(|pair| pair == ["--mcp", "linear,github"])
     );
 
-    world.ok(&["stop", "w1"]);
-    world.ok(&["resume", "w1"]);
+    world.ok(&["agent", "stop", "w1"]);
+    world.ok(&["agent", "resume", "w1"]);
     world.idle("w1");
     let resumed: Value = serde_json::from_slice(
         &fs::read(world.path(&format!("home/state/demi/agents/{id}/launch.2.json"))).unwrap(),
@@ -269,7 +271,7 @@ fn dispatch_persists_launch_options_and_rejects_invalid_tools_before_creation() 
 
     for (task, selection) in [("mcp none", "none"), ("mcp inherit", "inherit")] {
         world.expect_prompt(task, "task completed");
-        world.ok(&["dispatch", "--mcp", selection, task]);
+        world.ok(&["agent", "dispatch", "--mcp", selection, task]);
         let name = if selection == "none" { "w2" } else { "w3" };
         world.idle(name);
         let id = world.row(name)["id"].as_str().unwrap().to_owned();
@@ -299,6 +301,7 @@ fn isolated_dispatch_cli_uses_a_colocated_workspace() {
     let repo = world.init_repo("repo", "a.txt", "one\n", true);
     world.expect_prompt("isolated task", "isolated reply");
     let out = world.ok(&[
+        "agent",
         "dispatch",
         "--cwd",
         repo.to_str().unwrap(),
@@ -335,7 +338,11 @@ fn isolated_dispatch_cli_uses_a_colocated_workspace() {
     );
     let list = String::from_utf8_lossy(&list.stdout);
     assert!(list.contains("demi-w1: "), "{list}");
-    assert!(world.ok(&["show", "w1"]).contains("isolated reply"));
+    assert!(
+        world
+            .ok(&["data", "transcript", "w1"])
+            .contains("isolated reply")
+    );
 }
 
 #[test]
@@ -350,19 +357,19 @@ fn inbox_answer_and_parked_agent_relaunch_follow_explicit_pi_records() {
             "thanks for choosing blue",
         ),
     );
-    world.ok(&["dispatch", "ask for a colour"]);
+    world.ok(&["agent", "dispatch", "ask for a colour"]);
     world.until("w1", "open a question", |row| row["openRequests"] == 1);
-    let inbox = world.ok(&["inbox"]);
+    let inbox = world.ok(&["message", "inbox", "ls"]);
     assert!(inbox.contains("w1  Pick a colour  [red | blue]"), "{inbox}");
     let request_id = inbox.split_whitespace().next().unwrap().to_owned();
-    let wrong = world.demi(&["answer", &request_id, "green"]);
+    let wrong = world.demi(&["message", "inbox", "reply", &request_id, "green"]);
     assert!(!wrong.status.success(), "a select answer must be an option");
-    world.ok(&["answer", &request_id, "blue"]);
+    world.ok(&["message", "inbox", "reply", &request_id, "blue"]);
     world.idle("w1");
-    assert_eq!(world.ok(&["inbox"]), "");
+    assert_eq!(world.ok(&["message", "inbox", "ls"]), "");
     assert!(
         world
-            .ok(&["show", "w1"])
+            .ok(&["data", "transcript", "w1"])
             .contains("thanks for choosing blue")
     );
 
@@ -385,34 +392,41 @@ fn inbox_answer_and_parked_agent_relaunch_follow_explicit_pi_records() {
         ),
     ] {
         world.expect_case("worker", confirm_case(task, id, confirmed, result));
-        world.ok(&["send", "w1", task]);
+        world.ok(&["message", "send", "w1", task]);
         world.until("w1", "open confirmation", |row| row["openRequests"] == 1);
         let request_id = world
-            .ok(&["inbox"])
+            .ok(&["message", "inbox", "ls"])
             .split_whitespace()
             .next()
             .unwrap()
             .to_owned();
-        let wrong = world.demi(&["answer", &request_id, "maybe"]);
+        let wrong = world.demi(&["message", "inbox", "reply", &request_id, "maybe"]);
         assert_eq!(
             String::from_utf8_lossy(&wrong.stderr),
             "demi: answer yes or no\n"
         );
         assert_eq!(world.row("w1")["openRequests"], 1);
-        assert_eq!(world.ok(&["answer", &request_id, answer]), "");
+        assert_eq!(
+            world.ok(&["message", "inbox", "reply", &request_id, answer]),
+            ""
+        );
         world.idle("w1");
-        assert!(world.ok(&["show", "w1"]).contains(result));
+        assert!(world.ok(&["data", "transcript", "w1"]).contains(result));
     }
 
-    assert_eq!(world.ok(&["stop", "w1"]), "w1: parked\n");
+    assert_eq!(world.ok(&["agent", "stop", "w1"]), "w1: parked\n");
     assert_eq!(world.row("w1")["lifecycle"]["state"], "parked");
     world.expect_prompt("continue after park", "relaunched response");
     assert_eq!(
-        world.ok(&["send", "w1", "continue after park"]),
+        world.ok(&["message", "send", "w1", "continue after park"]),
         "w1: relaunched\n"
     );
     world.idle("w1");
-    assert!(world.ok(&["show", "w1"]).contains("relaunched response"));
+    assert!(
+        world
+            .ok(&["data", "transcript", "w1"])
+            .contains("relaunched response")
+    );
 }
 
 #[test]
@@ -433,17 +447,17 @@ fn ops_interrupt_ends_the_turn_and_clears_queued_followups() {
             {"reply":{"success":true}}
         ]})
     ]);
-    world.ok(&["dispatch", "hold this turn"]);
+    world.ok(&["agent", "dispatch", "hold this turn"]);
     world.until("w1", "start the held turn", |row| {
         row["status"] == "thinking"
     });
-    world.ok(&["send", "--follow-up", "w1", "do", "this", "next"]);
+    world.ok(&["message", "send", "--follow-up", "w1", "do", "this", "next"]);
     assert_eq!(
-        world.ok(&["ops", "interrupt", "w1"]),
+        world.ok(&["message", "interrupt", "w1"]),
         "w1: cleared from the queue: do this next\nw1: interrupted\n"
     );
     world.idle("w1");
-    let show = world.ok(&["show", "w1"]);
+    let show = world.ok(&["data", "transcript", "w1"]);
     assert!(show.contains("partial before interrupt"), "{show}");
     assert!(!show.contains("do this next"), "{show}");
 }
@@ -465,11 +479,11 @@ fn dequeue_via_owner_rpc_preserves_a_pending_confirmation() {
         response,
     ]);
     world.expect_case("worker", script);
-    world.ok(&["dispatch", "wait for confirmation"]);
+    world.ok(&["agent", "dispatch", "wait for confirmation"]);
     world.until("w1", "open the original confirmation", |row| {
         row["openRequests"] == 1
     });
-    let inbox = world.ok(&["inbox"]);
+    let inbox = world.ok(&["message", "inbox", "ls"]);
     assert!(inbox.contains("w1  Continue?"), "{inbox}");
     let request_id = inbox.split_whitespace().next().unwrap().to_owned();
     let id = world.row("w1")["id"].as_str().unwrap().to_owned();
@@ -480,24 +494,27 @@ fn dequeue_via_owner_rpc_preserves_a_pending_confirmation() {
         json!({"cleared":[]})
     );
     assert_eq!(
-        world.ok(&["inbox"]),
+        world.ok(&["message", "inbox", "ls"]),
         inbox,
         "empty dequeue leaves the dialog open"
     );
-    world.ok(&["send", "--follow-up", "w1", "do", "this", "next"]);
+    world.ok(&["message", "send", "--follow-up", "w1", "do", "this", "next"]);
     assert_eq!(
         client.ok("agents.dequeue", json!({"id":id})),
         json!({"cleared":["do this next"]})
     );
     assert_eq!(
-        world.ok(&["inbox"]),
+        world.ok(&["message", "inbox", "ls"]),
         inbox,
         "dequeue does not answer the dialog"
     );
 
-    assert_eq!(world.ok(&["answer", &request_id, "YES"]), "");
+    assert_eq!(
+        world.ok(&["message", "inbox", "reply", &request_id, "YES"]),
+        ""
+    );
     world.idle("w1");
-    let show = world.ok(&["show", "w1"]);
+    let show = world.ok(&["data", "transcript", "w1"]);
     assert!(
         show.lines()
             .any(|line| line == "finished the original turn"),
@@ -562,34 +579,42 @@ fn model_cli_control_uses_current_pi_rpc_shapes() {
         common::pi_text_exchange("after fake/fake-1", "ok: after fake/fake-1"),
         session_stats(100_000)
     ]}));
-    world.ok(&["dispatch", "open controls"]);
+    world.ok(&["agent", "dispatch", "open controls"]);
     world.idle("w1");
 
-    let listed = world.ok(&["model", "w1"]);
+    let listed = world.ok(&["data", "models", "w1"]);
     assert!(listed.contains("w1: current model fake/fake-1"), "{listed}");
     assert!(listed.contains("fake/fake-2"), "{listed}");
-    let changed = world.ok(&["model", "w1", "fake/fake-2"]);
+    let changed = world.ok(&["data", "models", "w1", "fake/fake-2"]);
     assert!(changed.contains("w1: model fake/fake-2"), "{changed}");
 
-    world.ok(&["send", "w1", "after fake/fake-2"]);
+    world.ok(&["message", "send", "w1", "after fake/fake-2"]);
     let fake2 = world.until("w1", "observe fake-2 context", |row| {
         row["status"] == "idle"
             && row["model"] == "fake/fake-2"
             && row["usage"]["context"]["window"] == 200_000
     });
     assert_eq!(fake2["usage"]["context"]["window"], 200_000);
-    assert!(world.ok(&["show", "w1"]).contains("ok: after fake/fake-2"));
+    assert!(
+        world
+            .ok(&["data", "transcript", "w1"])
+            .contains("ok: after fake/fake-2")
+    );
 
-    let changed = world.ok(&["model", "w1", "fake/fake-1"]);
+    let changed = world.ok(&["data", "models", "w1", "fake/fake-1"]);
     assert!(changed.contains("w1: model fake/fake-1"), "{changed}");
-    world.ok(&["send", "w1", "after fake/fake-1"]);
+    world.ok(&["message", "send", "w1", "after fake/fake-1"]);
     let fake1 = world.until("w1", "observe fake-1 context", |row| {
         row["status"] == "idle"
             && row["model"] == "fake/fake-1"
             && row["usage"]["context"]["window"] == 100_000
     });
     assert_eq!(fake1["usage"]["context"]["window"], 100_000);
-    assert!(world.ok(&["show", "w1"]).contains("ok: after fake/fake-1"));
+    assert!(
+        world
+            .ok(&["data", "transcript", "w1"])
+            .contains("ok: after fake/fake-1")
+    );
 }
 
 #[test]
@@ -597,12 +622,12 @@ fn daemon_restart_interrupts_clean_launch_until_explicit_resume_all() {
     let world = World::sandbox();
     let reply = "completed before restart";
     world.expect_prompt("work before restart", reply);
-    world.ok(&["dispatch", "work before restart"]);
+    world.ok(&["agent", "dispatch", "work before restart"]);
     let row = world.idle("w1");
     let id = row["id"].as_str().unwrap();
     let first = pi_pid(&world, id, 1);
     let assert_history_once = || {
-        let shown = world.ok(&["show", "w1"]);
+        let shown = world.ok(&["data", "transcript", "w1"]);
         assert_eq!(
             shown.lines().filter(|line| *line == reply).count(),
             1,
@@ -619,7 +644,7 @@ fn daemon_restart_interrupts_clean_launch_until_explicit_resume_all() {
     assert!(!world.agent_dir(id).join("launch.2.json").exists());
     assert_history_once();
 
-    assert_eq!(world.ok(&["resume", "--all"]), "w1: resumed\n");
+    assert_eq!(world.ok(&["agent", "resume", "--all"]), "w1: resumed\n");
     world.idle("w1");
     let second = pi_pid(&world, id, 2);
     assert_history_once();
@@ -636,7 +661,7 @@ fn daemon_restart_interrupts_clean_launch_until_explicit_resume_all() {
 fn daemon_sigterm_drains_the_guard_before_releasing_writer_authority() {
     let world = World::sandbox();
     world.expect_prompt("before SIGTERM", "completed before SIGTERM");
-    world.ok(&["dispatch", "before SIGTERM"]);
+    world.ok(&["agent", "dispatch", "before SIGTERM"]);
     let row = world.idle("w1");
     let id = row["id"].as_str().unwrap();
     let pi = pi_pid(&world, id, 1);
@@ -652,7 +677,7 @@ fn daemon_sigterm_drains_the_guard_before_releasing_writer_authority() {
     assert_eq!(world.row("w1")["lifecycle"]["state"], "interrupted");
     assert!(
         world
-            .ok(&["show", "w1"])
+            .ok(&["data", "transcript", "w1"])
             .contains("completed before SIGTERM")
     );
     assert!(!world.agent_dir(id).join("launch.2.json").exists());
@@ -664,7 +689,7 @@ fn legacy_no_pid_requires_exact_offline_evidence_and_targeted_owner() {
     let mut w = World::sandbox();
     w.start_daemon(&[]);
     w.expect_prompt("legacy repair", "history anchor");
-    w.ok(&["dispatch", "legacy repair"]);
+    w.ok(&["agent", "dispatch", "legacy repair"]);
     let row = w.idle("w1");
     let id = row["id"].as_str().unwrap();
     let child = pi_pid(&w, id, 1);
@@ -678,7 +703,7 @@ fn legacy_no_pid_requires_exact_offline_evidence_and_targeted_owner() {
     fs::remove_file(dir.join("writer.headless-1.group.json")).unwrap();
     w.start_daemon(&[]);
     assert_eq!(w.row("w1")["lifecycle"]["state"], "interrupted");
-    let refused = w.demi(&["resume", "w1"]);
+    let refused = w.demi(&["agent", "resume", "w1"]);
     assert!(String::from_utf8_lossy(&refused.stderr).contains("no group witness"));
     let lock = fs::File::open(dir.join("shim.lock")).unwrap();
     lock.try_lock().unwrap();
@@ -690,9 +715,9 @@ fn legacy_no_pid_requires_exact_offline_evidence_and_targeted_owner() {
     let attested = dir.join("writer.headless-1.owner-attestation.json");
     let mut receipt = json!({"agent_id":id,"generation":"headless-1","session_file":session,"lock_dev":meta.dev(),"lock_ino":meta.ino(),"finding":"owner-verified-stopped"});
     fs::write(&attested, receipt.to_string()).unwrap();
-    assert!(!w.demi(&["resume", "w1"]).status.success());
+    assert!(!w.demi(&["agent", "resume", "w1"]).status.success());
     drop(lock);
-    assert!(!w.demi(&["resume", "--all"]).status.success());
+    assert!(!w.demi(&["agent", "resume", "--all"]).status.success());
     assert!(
         w.agent_client(id)
             .request("agents.resume", json!({"id":id,"repair":true}))
@@ -700,34 +725,37 @@ fn legacy_no_pid_requires_exact_offline_evidence_and_targeted_owner() {
     );
     receipt["generation"] = json!("headless-2");
     fs::write(&attested, receipt.to_string()).unwrap();
-    assert!(!w.demi(&["resume", "w1"]).status.success());
+    assert!(!w.demi(&["agent", "resume", "w1"]).status.success());
     receipt["generation"] = json!("headless-1");
     fs::write(&attested, receipt.to_string()).unwrap();
     // A corrupt group record is not "no record"; never fall through to legacy.
     let group = dir.join("writer.headless-1.group.json");
     fs::write(&group, "{broken").unwrap();
-    assert!(!w.demi(&["resume", "w1"]).status.success());
+    assert!(!w.demi(&["agent", "resume", "w1"]).status.success());
     fs::remove_file(group).unwrap();
     let lock_path = dir.join("shim.lock");
     let original = dir.join("saved.lock");
     fs::rename(&lock_path, &original).unwrap();
-    assert!(!w.demi(&["resume", "w1"]).status.success());
+    assert!(!w.demi(&["agent", "resume", "w1"]).status.success());
     assert!(
         !lock_path.exists(),
         "repair must not create a replacement lock"
     );
     fs::File::create(&lock_path).unwrap();
-    assert!(!w.demi(&["resume", "w1"]).status.success());
+    assert!(!w.demi(&["agent", "resume", "w1"]).status.success());
     fs::rename(original, lock_path).unwrap();
     assert!(!proof.exists());
     assert!(!dir.join("launch.2.json").exists());
-    w.ok(&["resume", "w1"]);
+    w.ok(&["agent", "resume", "w1"]);
     w.idle("w1");
     assert_eq!(
         fs::read_to_string(proof).unwrap(),
         "headless-1 owner-verified-stopped\n"
     );
-    assert!(w.ok(&["show", "w1"]).contains("history anchor"));
+    assert!(
+        w.ok(&["data", "transcript", "w1"])
+            .contains("history anchor")
+    );
 }
 
 #[test]
@@ -761,7 +789,7 @@ fn targeted_resume_refuses_live_orphan_then_proves_group_gone() {
         .unwrap()
         .push(json!({"wait":gate.path()}));
     w.expect_case("worker", vec![exchange]);
-    w.ok(&["dispatch", "orphan case"]);
+    w.ok(&["agent", "dispatch", "orphan case"]);
     let row = w.idle("w1");
     let id = row["id"].as_str().unwrap();
     let dir = w.agent_dir(id);
@@ -780,7 +808,7 @@ fn targeted_resume_refuses_live_orphan_then_proves_group_gone() {
     w.start_daemon(&[]);
     assert_eq!(w.row("w1")["lifecycle"]["state"], "interrupted");
     assert!(common::process_alive(child.as_raw()));
-    let refused = w.demi(&["resume", "w1"]);
+    let refused = w.demi(&["agent", "resume", "w1"]);
     assert!(!refused.status.success());
     let reason = String::from_utf8_lossy(&refused.stderr);
     assert!(reason.contains("PID or group is live"), "{reason}");
@@ -793,11 +821,11 @@ fn targeted_resume_refuses_live_orphan_then_proves_group_gone() {
     let mut ambiguous: Value = serde_json::from_slice(&witness).unwrap();
     ambiguous["domain"] = Value::Null;
     fs::write(&group, ambiguous.to_string()).unwrap();
-    assert!(!w.demi(&["resume", "w1"]).status.success());
+    assert!(!w.demi(&["agent", "resume", "w1"]).status.success());
     fs::write(group, witness).unwrap();
-    assert!(!w.demi(&["resume", "--all"]).status.success());
+    assert!(!w.demi(&["agent", "resume", "--all"]).status.success());
     assert!(!dir.join("launch.2.json").exists());
-    w.ok(&["resume", "w1"]);
+    w.ok(&["agent", "resume", "w1"]);
     w.idle("w1");
     assert_eq!(
         fs::read_to_string(dir.join("writer.headless-1.proof")).unwrap(),
@@ -814,7 +842,7 @@ fn cli_crash_history_resume_park_remove_journey() {
     let world = World::sandbox();
     let reply = "persisted history anchor";
     world.expect_prompt("history anchor", reply);
-    world.ok(&["dispatch", "history anchor"]);
+    world.ok(&["agent", "dispatch", "history anchor"]);
     let row = world.idle("w1");
     let id = row["id"].as_str().unwrap();
     let pi = pi_pid(&world, id, 1);
@@ -829,7 +857,7 @@ fn cli_crash_history_resume_park_remove_journey() {
 
     // The next owner command starts a daemon and reads history, not work.
     let assert_history_once = || {
-        let shown = world.ok(&["show", "w1"]);
+        let shown = world.ok(&["data", "transcript", "w1"]);
         assert_eq!(
             shown.lines().filter(|line| *line == reply).count(),
             1,
@@ -840,16 +868,16 @@ fn cli_crash_history_resume_park_remove_journey() {
     assert_eq!(world.row("w1")["lifecycle"]["state"], "interrupted");
     assert!(!world.agent_dir(id).join("launch.2.json").exists());
 
-    assert_eq!(world.ok(&["resume", "--all"]), "w1: resumed\n");
+    assert_eq!(world.ok(&["agent", "resume", "--all"]), "w1: resumed\n");
     world.idle("w1");
     let resumed = pi_pid(&world, id, 2);
     assert_history_once();
 
-    world.ok(&["stop", "w1"]);
+    world.ok(&["agent", "stop", "w1"]);
     wait_for_child_exit(resumed);
     world.assert_script_exit(id, 2);
     assert_eq!(world.row("w1")["lifecycle"]["state"], "parked");
-    assert!(world.ok(&["remove", "w1"]).contains("w1: removed"));
+    assert!(world.ok(&["agent", "remove", "w1"]).contains("w1: removed"));
     assert!(world.rows().is_empty());
 }
 
@@ -869,17 +897,17 @@ fn killed_harness_keeps_its_stderr_in_ls_and_stop_reports_interrupted() {
         .to_string(),
     ));
     world.expect_case("worker", vec![held_prompt("work before the harness dies")]);
-    world.ok(&["dispatch", "work before the harness dies"]);
+    world.ok(&["agent", "dispatch", "work before the harness dies"]);
     world.until("w1", "start its turn", |row| row["status"] == "thinking");
     kill_harness(&world, "w1");
-    let listing = world.ok(&["ls"]);
+    let listing = world.ok(&["agent", "ls"]);
     assert!(
         listing.contains(&format!(
             "w1 interrupted: killed by SIGKILL\n  | {diagnostic}"
         )),
         "{listing}"
     );
-    assert_eq!(world.ok(&["stop", "w1"]), "w1: interrupted\n");
+    assert_eq!(world.ok(&["agent", "stop", "w1"]), "w1: interrupted\n");
 }
 
 #[test]
@@ -898,13 +926,19 @@ fn rate_limit_records_stop_the_agent_without_fabricated_resume_work() {
             {"record":{"type":"agent_settled","aborted":false}}
         ]
     })]);
-    world.ok(&["dispatch", "--name", "limited", "check quota status"]);
+    world.ok(&[
+        "agent",
+        "dispatch",
+        "--name",
+        "limited",
+        "check quota status",
+    ]);
     world.until("limited", "stop on rate limit", |row| {
         row["lifecycle"]["state"] == "stopped"
             && row["lifecycle"]["reason"] == "rate_limited"
             && row["status"] == "idle"
     });
-    let ls = world.ok(&["ls"]);
+    let ls = world.ok(&["agent", "ls"]);
     assert!(
         ls.lines().any(|line| {
             line.split_whitespace().take(2).collect::<Vec<_>>() == ["limited", "rate-limited"]
@@ -917,17 +951,23 @@ fn rate_limit_records_stop_the_agent_without_fabricated_resume_work() {
 fn resume_all_selects_interrupted_and_rate_limited_not_parked_or_user_stopped() {
     let world = World::sandbox();
     world.expect_case("worker", vec![held_prompt("seed interrupted")]);
-    world.ok(&["dispatch", "--name", "interrupted", "seed interrupted"]);
+    world.ok(&[
+        "agent",
+        "dispatch",
+        "--name",
+        "interrupted",
+        "seed interrupted",
+    ]);
     world.until("interrupted", "start its turn", |row| {
         row["status"] == "thinking"
     });
     for (name, task) in [("parked", "seed parked"), ("killed", "seed killed")] {
         world.expect_prompt(task, "seed complete");
-        world.ok(&["dispatch", "--name", name, task]);
+        world.ok(&["agent", "dispatch", "--name", name, task]);
         world.idle(name);
     }
-    world.ok(&["stop", "parked"]);
-    world.ok(&["stop", "--kill", "killed"]);
+    world.ok(&["agent", "stop", "parked"]);
+    world.ok(&["agent", "stop", "--kill", "killed"]);
     world.expect_case(
         "worker",
         vec![rate_limit_case(
@@ -935,7 +975,13 @@ fn resume_all_selects_interrupted_and_rate_limited_not_parked_or_user_stopped() 
             "429 TOO MANY REQUESTS",
         )],
     );
-    world.ok(&["dispatch", "--name", "limited", "seed rate limited"]);
+    world.ok(&[
+        "agent",
+        "dispatch",
+        "--name",
+        "limited",
+        "seed rate limited",
+    ]);
     world.until("limited", "stop on a rate limit", |row| {
         row["lifecycle"]["state"] == "stopped"
             && row["lifecycle"]["reason"] == "rate_limited"
@@ -964,17 +1010,17 @@ fn resume_all_selects_interrupted_and_rate_limited_not_parked_or_user_stopped() 
     );
     world.expect_prompt(&rate_continuation, "resumed rate-limited continuation");
 
-    let bare = world.demi(&["resume"]);
+    let bare = world.demi(&["agent", "resume"]);
     assert!(!bare.status.success(), "an agent or --all");
     assert!(String::from_utf8_lossy(&bare.stderr).contains("--all"));
     assert!(
         !world
-            .demi(&["resume", "interrupted", "--all"])
+            .demi(&["agent", "resume", "interrupted", "--all"])
             .status
             .success()
     );
     let mut resumed: Vec<_> = world
-        .ok(&["resume", "--all"])
+        .ok(&["agent", "resume", "--all"])
         .lines()
         .map(str::to_owned)
         .collect();
@@ -984,18 +1030,18 @@ fn resume_all_selects_interrupted_and_rate_limited_not_parked_or_user_stopped() 
     world.idle("limited");
     assert!(
         world
-            .ok(&["show", "interrupted"])
+            .ok(&["data", "transcript", "interrupted"])
             .contains("resumed continuation response")
     );
     assert!(
         world
-            .ok(&["show", "limited"])
+            .ok(&["data", "transcript", "limited"])
             .contains("resumed rate-limited continuation")
     );
     assert_eq!(world.row("parked")["lifecycle"]["state"], "parked");
     assert_eq!(world.row("killed")["lifecycle"]["reason"], "user");
     assert_eq!(
-        world.ok(&["resume", "--all"]),
+        world.ok(&["agent", "resume", "--all"]),
         "no interrupted or rate-limited agents\n"
     );
 
@@ -1003,6 +1049,7 @@ fn resume_all_selects_interrupted_and_rate_limited_not_parked_or_user_stopped() 
     // still resumes after failures rather than short-circuiting the command.
     let interrupted_id = world.row("interrupted")["id"].as_str().unwrap().to_owned();
     let named = world.demi(&[
+        "agent",
         "resume",
         "interrupted",
         &interrupted_id,
@@ -1027,6 +1074,7 @@ fn failed_isolated_dispatch_shows_recovery_and_removal_advice() {
     fs::write(world.path("home/data"), "not a directory").unwrap();
     for name in ["bad", "bad2"] {
         world.ok(&[
+            "agent",
             "dispatch",
             "--cwd",
             repo.to_str().unwrap(),
@@ -1056,14 +1104,14 @@ fn failed_isolated_dispatch_shows_recovery_and_removal_advice() {
             .join("launch.1.json")
             .exists()
     );
-    let ls = world.ok(&["ls"]);
+    let ls = world.ok(&["agent", "ls"]);
     assert!(
         ls.lines().any(|line| {
             line.split_whitespace().take(3).collect::<Vec<_>>() == ["bad", "failed", "failed"]
         }),
         "{ls}"
     );
-    let attach = world.demi(&["ops", "attach", "bad"]);
+    let attach = world.demi(&["repair", "attach", "--id", row["id"].as_str().unwrap()]);
     assert!(!attach.status.success());
     let error = String::from_utf8_lossy(&attach.stderr);
     assert!(
@@ -1071,16 +1119,13 @@ fn failed_isolated_dispatch_shows_recovery_and_removal_advice() {
         "{error}"
     );
     assert!(
-        error.contains("`demi remove bad` and dispatch it again"),
+        error.contains("`demi agent remove <agent>` and dispatch again"),
         "{error}"
     );
-    assert!(!error.contains("demi send"), "{error}");
+    assert!(!error.contains("demi message send"), "{error}");
     // Provisioning never created a directory to advise the owner to forget.
-    assert_eq!(world.ok(&["remove", "bad"]), "bad: removed\n");
-    assert_eq!(
-        world.ok(&["remove", "--forget-workspace", "bad2"]),
-        "bad2: removed\n"
-    );
+    assert_eq!(world.ok(&["agent", "remove", "bad"]), "bad: removed\n");
+    assert_eq!(world.ok(&["agent", "remove", "bad2"]), "bad2: removed\n");
     assert!(world.rows().is_empty());
 }
 
@@ -1092,52 +1137,55 @@ fn failed_dispatch_without_workspace_keeps_send_and_resume_advice() {
         .extra_env
         .push(("DEMI_PI_COMMAND".into(), json!([missing_pi]).to_string()));
     let name = "plain worker";
-    world.ok(&["dispatch", "--shared", "--name", name, "hi"]);
+    world.ok(&["agent", "dispatch", "--shared", "--name", name, "hi"]);
     let plain = world.until(name, "failed without workspace", |row| {
         row["lifecycle"]["state"] == "failed"
     });
     assert!(plain["workspaceId"].is_null());
     let id = plain["id"].as_str().unwrap();
-    let attach = world.demi(&["ops", "attach", "--id", id]);
+    let attach = world.demi(&["repair", "attach", "--id", id]);
     assert!(!attach.status.success());
     let expected = format!(
-        "demi: {name} failed: {}; `demi send` or `demi resume` relaunches it, then attach with ID: `demi ops attach --id {id}`\n",
+        "demi: {name} failed: {}; `demi message send` or `demi agent resume` relaunches it, then attach with ID: `demi repair attach --id {id}`\n",
         plain["lifecycle"]["message"].as_str().unwrap()
     );
     assert_eq!(String::from_utf8_lossy(&attach.stderr), expected);
 
-    let unknown_id = world.demi(&["ops", "attach", "--id", name]);
+    let unknown_id = world.demi(&["repair", "attach", "--id", name]);
     assert!(!unknown_id.status.success());
     assert_eq!(
         String::from_utf8_lossy(&unknown_id.stderr),
         format!("demi: no agent with id {name}\n")
     );
-    assert_eq!(world.ok(&["remove", name]), "plain worker: removed\n");
+    assert_eq!(
+        world.ok(&["agent", "remove", name]),
+        "plain worker: removed\n"
+    );
 }
 
 #[test]
-fn ops_attach_exact_id_wins_over_a_name_equal_to_that_id() {
+fn repair_attach_exact_id_wins_over_a_name_equal_to_that_id() {
     let mut world = World::sandbox();
     let missing_pi = world.path("missing-pi");
     world
         .extra_env
         .push(("DEMI_PI_COMMAND".into(), json!([missing_pi]).to_string()));
     let failed_name = "plain worker";
-    world.ok(&["dispatch", "--shared", "--name", failed_name, "hi"]);
+    world.ok(&["agent", "dispatch", "--shared", "--name", failed_name, "hi"]);
     let failed = world.until(failed_name, "failed without workspace", |row| {
         row["lifecycle"]["state"] == "failed"
     });
     let id = failed["id"].as_str().unwrap();
 
-    let first_hint = world.demi(&["ops", "attach", "--id", id]);
+    let first_hint = world.demi(&["repair", "attach", "--id", id]);
     assert!(!first_hint.status.success());
     let first_error = String::from_utf8_lossy(&first_hint.stderr);
     assert!(
-        first_error.contains(&format!("`demi ops attach --id {id}`")),
+        first_error.contains(&format!("`demi repair attach --id {id}`")),
         "{first_error}"
     );
 
-    world.ok(&["dispatch", "--shared", "--name", id, "hi"]);
+    world.ok(&["agent", "dispatch", "--shared", "--name", id, "hi"]);
     let collision = world.until(
         id,
         "failed with a name equal to another agent's ID",
@@ -1145,7 +1193,7 @@ fn ops_attach_exact_id_wins_over_a_name_equal_to_that_id() {
     );
     assert_ne!(collision["id"].as_str().unwrap(), id);
 
-    let exact = world.demi(&["ops", "attach", "--id", id]);
+    let exact = world.demi(&["repair", "attach", "--id", id]);
     assert!(!exact.status.success());
     let exact_error = String::from_utf8_lossy(&exact.stderr);
     assert!(
@@ -1153,7 +1201,7 @@ fn ops_attach_exact_id_wins_over_a_name_equal_to_that_id() {
         "{exact_error}"
     );
 
-    let ordinary = world.demi(&["ops", "attach", id]);
+    let ordinary = world.demi(&["repair", "attach", id]);
     assert!(!ordinary.status.success());
     let ordinary_error = String::from_utf8_lossy(&ordinary.stderr);
     assert!(
@@ -1166,12 +1214,13 @@ fn ops_attach_exact_id_wins_over_a_name_equal_to_that_id() {
 fn ls_into_a_closed_pipe_exits_quietly() {
     let world = World::sandbox();
     world.expect_prompt("seed for pipe", "seeded");
-    world.ok(&["dispatch", "seed for pipe"]);
+    world.ok(&["agent", "dispatch", "seed for pipe"]);
     world.idle("w1");
     let (read, write) = std::io::pipe().unwrap();
     drop(read);
     let out = world
         .cmd(BIN)
+        .arg("agent")
         .arg("ls")
         .stdout(std::process::Stdio::from(write))
         .stderr(std::process::Stdio::piped())

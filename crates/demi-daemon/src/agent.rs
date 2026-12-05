@@ -81,11 +81,11 @@ pub(crate) enum AttachReleaseError {
     NoActiveLease,
     #[error("too late to cancel: the turn settled and the handoff is under way")]
     TooLate,
-    /// A harness holds the session lock; `agent` names the agent to attach.
+    /// A harness holds the session lock; `agent_id` is its exact full ID.
     #[error(
-        "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi ops attach {agent}`, otherwise the handoff is still finishing: retry in a moment"
+        "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi repair attach --id {agent_id}`, otherwise the handoff is still finishing: retry in a moment"
     )]
-    SessionLocked { agent: String },
+    SessionLocked { agent_id: String },
     #[error("zmx session {session} is live; attach and quit Pi first")]
     ZmxSessionLive { session: String },
     #[error("lease lost")]

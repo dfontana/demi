@@ -51,7 +51,11 @@ impl World {
 
     fn begin_attach(&self, id: &str) {
         let _ = fs::remove_file(self.path(&format!("home/finish-{id}")));
-        let attached = self.command().args(["ops", "attach", id]).output().unwrap();
+        let attached = self
+            .command()
+            .args(["repair", "attach", "--id", id])
+            .output()
+            .unwrap();
         assert!(
             attached.status.success(),
             "{}",
@@ -95,7 +99,7 @@ impl Client {
         w.expect_prompt("seed", "ok: seed");
         let dispatched = w
             .command()
-            .args(["dispatch", "--cwd"])
+            .args(["agent", "dispatch", "--cwd"])
             .arg(w.path("work"))
             .arg("seed")
             .output()
@@ -326,7 +330,11 @@ fn two_attach_hydrations_compaction_restart_and_park_do_not_reinject_history() {
         requests,
         "ordinary relaunch does not rehydrate"
     );
-    let shown = w.command().args(["show", &id]).output().unwrap();
+    let shown = w
+        .command()
+        .args(["data", "transcript", &id])
+        .output()
+        .unwrap();
     assert!(
         shown.status.success(),
         "{}",

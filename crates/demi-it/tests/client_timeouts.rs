@@ -33,6 +33,7 @@ fn cli_times_out_on_unanswered_hello_without_retrying() {
 
     let mut child = world
         .cmd(BIN)
+        .arg("agent")
         .arg("ls")
         .env("DEMI_RPC_TIMEOUT_MS", "200")
         .stdin(Stdio::null())
@@ -49,7 +50,7 @@ fn cli_times_out_on_unanswered_hello_without_retrying() {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("demi ls hung on an unanswered hello");
+            panic!("demi agent ls hung on an unanswered hello");
         }
         thread::sleep(Duration::from_millis(20));
     };

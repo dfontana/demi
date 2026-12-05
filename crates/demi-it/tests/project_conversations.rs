@@ -227,7 +227,7 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
     await_message(&mut owner, &root, "user_message_chunk", &push);
     owner.idle(&root);
     assert!(message(&mut owner, &root, "user_message_chunk", prompt).is_none());
-    let cli = world.ok(&["show", LEAD]);
+    let cli = world.ok(&["data", "transcript", LEAD]);
     assert!(cli.contains(prompt) && cli.contains(reply), "{cli}");
     wait_new(&mut owner, &root, json!([lead]));
     let unseen = replies(&mut owner, &root, &lead);

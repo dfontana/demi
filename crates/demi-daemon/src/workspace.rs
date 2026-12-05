@@ -271,7 +271,7 @@ impl Jj {
         let root_commit = self.resolve(&source, "root()")?;
         if commit == root_commit {
             return Err(Error::BadBase(format!(
-                "{revset} resolves to the root commit; choose a non-root base with CLI `demi dispatch --base <rev>` or the native `dispatch` tool's `base` argument"
+                "{revset} resolves to the root commit; choose a non-root base with CLI `demi agent dispatch --base <rev>` or the native `dispatch` tool's `base` argument"
             )));
         }
         if revset.trim() == "@" {
@@ -329,7 +329,7 @@ impl Jj {
         let root_commit = self.resolve(&source, "root()")?;
         if base_commit == root_commit {
             return Err(Error::BadBase(format!(
-                "{} resolves to the root commit; choose a non-root base with CLI `demi dispatch --base <rev>` or the native `dispatch` tool's `base` argument",
+                "{} resolves to the root commit; choose a non-root base with CLI `demi agent dispatch --base <rev>` or the native `dispatch` tool's `base` argument",
                 plan.base
             )));
         }

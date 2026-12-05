@@ -173,7 +173,7 @@ impl World {
             !agent_dir.join("exit.1.json").exists(),
             "first launch already exited"
         );
-        self.ok(&["stop", name]);
+        self.ok(&["agent", "stop", name]);
         self.assert_script_exit(id, 1);
         assert!(
             !agent_dir.join("events.2.log").exists(),
@@ -282,7 +282,7 @@ impl World {
     }
 
     pub fn rows(&self) -> Vec<Value> {
-        serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap()
+        serde_json::from_str(&self.ok(&["agent", "ls", "--json"])).unwrap()
     }
 
     pub fn row(&self, name: &str) -> Value {

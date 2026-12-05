@@ -77,6 +77,7 @@ impl Actor {
     /// Every refusal and the admission reservation that precede an attach's
     /// committed lease.
     async fn attach_admit(&mut self) -> Result<Admit> {
+        let agent_id = self.id.0.clone();
         if let Some(l) = &self.attach.lease {
             if l.status.state == LeaseState::Attached {
                 let rec = self.record()?;
@@ -87,11 +88,11 @@ impl Actor {
                 return Err(if l.status.state == LeaseState::Releasing {
                     format!(
                         "an attach to {name} is already waiting for its turn to settle; \
-                         run `demi ops attach --release {name}` to cancel it"
+                         run `demi repair attach --id {agent_id} --release` to cancel it"
                     )
                 } else {
                     format!(
-                        "{name} is returning from an attach; run `demi ops attach {name}` again in a moment"
+                        "{name} is returning from an attach; run `demi repair attach --id {agent_id}` again in a moment"
                     )
                 });
             }
@@ -116,10 +117,10 @@ impl Actor {
             return Err(match workspace {
                 // send/resume refuse this too: there is nothing to relaunch.
                 Some(state) => format!(
-                    "{name} failed: {reason}; its workspace is {state}, so `demi remove {name}` and dispatch it again"
+                    "{name} failed: {reason}; its workspace is {state}. If you intend to discard an eligible workspace, use `demi agent remove <agent>` and dispatch again"
                 ),
                 None => format!(
-                    "{name} failed: {reason}; `demi send` or `demi resume` relaunches it, then attach with ID: `demi ops attach --id {}`",
+                    "{name} failed: {reason}; `demi message send` or `demi agent resume` relaunches it, then attach with ID: `demi repair attach --id {}`",
                     self.id.0
                 ),
             });
@@ -135,8 +136,8 @@ impl Actor {
             // A cancelled queued dispatch has never prepared its
             // workspace. Attaching now would run in the source cwd.
             return Err(format!(
-                "{} has never launched; run `demi resume {}` before attaching",
-                rec.name, rec.name
+                "{} has never launched; run `demi agent resume <agent>` before attaching",
+                rec.name
             ));
         }
         if reserved {
@@ -399,8 +400,10 @@ impl Actor {
                 .map(|l| l.status.clone())
                 .ok_or(AttachReleaseError::LeaseLost);
         }
-        let agent = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
-        let locked = || AttachReleaseError::SessionLocked { agent };
+        let agent_id = self.id.0.clone();
+        let locked = || AttachReleaseError::SessionLocked {
+            agent_id: agent_id.clone(),
+        };
         if self.conn.is_some() {
             return Err(locked());
         }

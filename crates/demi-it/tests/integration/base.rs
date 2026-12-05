@@ -43,7 +43,7 @@ fn bridge_dispatch_can_choose_main_when_trunk_resolves_to_root() {
         .unwrap_err();
     let message = refused["message"].as_str().unwrap();
     assert!(message.contains("root commit"), "{message}");
-    assert!(message.contains("demi dispatch --base"), "{message}");
+    assert!(message.contains("demi agent dispatch --base"), "{message}");
     assert!(
         message.contains("dispatch` tool's `base` argument"),
         "{message}"

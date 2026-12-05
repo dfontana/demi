@@ -23,12 +23,12 @@ const DIALOG_WIDTH: u16 = 76;
 /// What happens to the agent's workspace when it is removed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RemoveChoice {
-    /// `demi remove`: the jj workspace and its directory stay.
+    /// `demi agent remove --keep-workspace`: the jj workspace and directory stay.
     Keep,
     /// Forget under the removal's checks; the directory and cache stay.
     Forget,
-    /// `demi remove --forget-workspace`: forget, then delete the Demi-owned
-    /// directory and its cache.
+    /// `demi agent remove`: forget and delete an eligible Demi-owned directory
+    /// and its cache by default.
     Delete,
 }
 
@@ -108,7 +108,7 @@ impl App {
         if row.role == Role::Director && self.primary_director_id.as_ref() == Some(&row.id) {
             self.notice(
                 Severity::Warning,
-                format!("Delete {name} refused: this is the primary director; use `demi director new` to preserve its history"),
+                format!("Delete {name} refused: this is the primary director; use `demi agent director recreate` to preserve its history"),
             );
             return;
         }
@@ -333,7 +333,7 @@ impl App {
         });
     }
 
-    /// What became of the workspace, as `demi remove` reports it.
+    /// What became of the workspace after agent removal.
     fn workspace_line(&self, id: &AgentId, choice: RemoveChoice, r: &RemoveResult) -> String {
         let Some(path) = &r.workspace_path else {
             return match r.workspace_id {

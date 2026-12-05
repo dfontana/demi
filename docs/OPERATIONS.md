@@ -55,14 +55,14 @@ are issued. Check `demid.log`, fix the problem, then restart.
    so Pi receives its own stage. This directory is input, not a web root.
 2. Select the agent in the TUI and press **Space**, then lowercase **a**. Use
    **Enter** to copy the highlighted link and **Ctrl+R** to refresh the list. Or run
-   `demi artifacts list [--creator ID]` in an owner shell for current receipts
+   `demi data artifacts ls [--creator ID]` in an owner shell for current receipts
    and the owner catalog link. Nothing opens a browser automatically.
 3. Ask the same agent to publish the same key to revise the bundle. Reload the
    same URL; the manifest is replaced as a whole. A rejected update leaves the
    last successful publication intact.
 4. Park, stop, attach and restart retain publications. Removing their creator
    unpublishes them even if the workspace is kept or the viewer is off. Run
-   `demi artifacts remove --creator ID KEY` to unpublish just one key.
+   `demi data artifacts remove --creator ID KEY` to unpublish just one key.
    For durable delivery, ask the agent to copy files to a chosen location
    before removing its record. There is no artifact version history.
 
@@ -155,7 +155,7 @@ An ordinary `demi daemon restart` interrupts headless work. A stable interactive
 
 Do not let a short-lived `systemd-run` helper auto-start demid: service teardown can kill both the daemon and its guards. Run foreground `demi daemon` in a dedicated service or durable owner terminal instead.
 
-If cleanup of an **interrupted headless Pi** is unproved, use the TUI’s selected-agent Resume or `demi resume <agent>`. With the original lock held, Demi checks the registered launch and session. New guards record the actual Pi PID and process group before acknowledging readiness. Both must be absent: a live or reused number, a permission error, an attach handoff, or a mismatched record retains the fence. Recovery checks the boot identity and (on Linux) PID namespace before interpreting PID numbers. If the kernel identity cannot be read, recovery refuses. It only probes groups for the standard direct `pi` command, not custom command prefixes. The `pi` executable must be the writer, not a wrapper handing the session to a detached daemon. No process listing, title, signal delivery, or session copy is involved. Successful recovery leaves an audited `group-gone` proof, not a fabricated exit status.
+If cleanup of an **interrupted headless Pi** is unproved, use the TUI’s selected-agent Resume or `demi agent resume <agent>`. With the original lock held, Demi checks the registered launch and session. New guards record the actual Pi PID and process group before acknowledging readiness. Both must be absent: a live or reused number, a permission error, an attach handoff, or a mismatched record retains the fence. Recovery checks the boot identity and (on Linux) PID namespace before interpreting PID numbers. If the kernel identity cannot be read, recovery refuses. It only probes groups for the standard direct `pi` command, not custom command prefixes. The `pi` executable must be the writer, not a wrapper handing the session to a detached daemon. No process listing, title, signal delivery, or session copy is involved. Successful recovery leaves an audited `group-gone` proof, not a fabricated exit status.
 
 Older launches and a guard killed before publishing its group may have no witness. In that case ordinary Resume **cannot establish absence**. Only an independently verified, backed-up offline cutover may supply an owner attestation bound to the agent, generation, registered session and original lock identity. Targeted Resume distinguishes that evidence as `owner-verified-stopped`; there is no force command. If there is any uncertainty about whether the original writer survived, leave it fenced. Do not move state into a different PID namespace or copy an attestation between runtimes. Startup, sends, resume-all, agent clients, attach and destructive operations never initiate repair.
 
@@ -191,17 +191,17 @@ The Linux artifacts use glibc because that is the native build and test environm
 
 ## Remove an agent or a workspace
 
-Stop the agent and deal with children and other workspace users first. In the TUI, press Space, `o`, then `d` to open **Delete** for the selected stopped agent. The confirmation separates keeping the workspace, forgetting it without deleting its directory, and deleting the eligible directory and cache. The CLI still calls agent deletion `demi remove`.
+Stop the agent and deal with children and other workspace users first. In the TUI, press Space, `o`, then `d` to open **Delete** for the selected stopped agent. The confirmation still offers keeping the workspace, forgetting it while keeping its directory, or deleting the eligible directory and cache. The CLI uses `demi agent remove`.
 
-A standalone owner forget can leave dormant agents without a usable workspace; combined removal refuses other registered users even while dormant. Inspect or preserve the work before selecting destruction:
+Inspect or preserve the work before selecting destruction:
 
-- `demi remove <agent>` removes Demi's agent record and launch logs; it keeps the workspace. It never deletes the harness session.
-- `demi forget <creator>` unregisters an eligible workspace but keeps its directory. If you want Demi to delete an owned source directory, request `--delete-dir` **on the initial forget**; retaining it relinquishes ownership and there is no later Demi delete of that directory. If the workspace is stale, Demi refuses before unregistering or deleting it.
-- `demi remove <creator> --forget-workspace` combines eligible destructive forget and removal. Removing only a joiner must not dispose of the creator's workspace. See [cache cleanup](STORAGE.md#clean-up-safely) if you only need disk space.
+- `demi agent remove <agent>` removes Demi's agent record and launch logs; it never deletes the harness session. By default, it also forgets and deletes an eligible creator's managed workspace and cache. Before deleting an eligible managed workspace, Demi snapshots it into jj; stale state or a refused snapshot blocks source deletion and leaves the agent registered. Merge or save work, or resolve the blocker before retrying.
+- `demi agent remove --keep-workspace <agent>` removes the record while keeping the workspace, directory and cache where retention is allowed. Removing a shared-mode agent or a joiner only removes that user; it does not dispose of another creator's workspace. Other registered users block cleanup, including when dormant; use `--keep-workspace` when retaining a co-used workspace is appropriate.
+- If you keep a workspace but later want to unregister its jj working copy, wait until its other users are done, inspect or preserve its work, then run `jj workspace forget <workspace-name>` from its repository. Demi does not later delete a directory whose ownership was relinquished. Cleanup refuses a stale workspace before deleting it; recover it as described below rather than bypassing that check. See [cache cleanup](STORAGE.md#clean-up-safely) if you only need disk space.
 
 Before a new turn or relaunch in an eligible managed workspace, Demi lets jj reconcile a stale working copy and continues the send or resume. This applies only to a verified Demi-owned workspace used by its creator with no other active or protected Demi users. jj may preserve unsnapshotted edits in a separate commit rather than in `@`; use `jj log -r 'divergent()'` and inspect the relevant commits if edits appear missing.
 
-Diff and forget do not repair stale workspaces. To reconcile one manually, run `jj workspace update-stale` in its exact path, and inspect jj's output and any separately preserved edits before retrying. If recovery fails at admission, the refused immediate send was not delivered; an admitted relaunch may still have held messages you can deliver with an explicit resume after fixing the failure. Demi does not retry prompts automatically or inject restore or abandon commands.
+Removal does not repair stale workspaces. To reconcile one manually, run `jj workspace update-stale` in its exact path, and inspect jj's output and any separately preserved edits before retrying. If recovery fails at admission, the refused immediate send was not delivered; an admitted relaunch may still have held messages you can deliver with an explicit resume after fixing the failure. Demi does not retry prompts automatically or inject restore or abandon commands.
 
 A cache warning can mean source deletion already succeeded. Inspect the message and fix the cause before retrying. Combined removal keeps the creator on a cache-deletion failure so you can retry that removal.
 

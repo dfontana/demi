@@ -20,9 +20,11 @@ use demi_protocol::daemon::{
 use demi_protocol::history::RemoveWorkspace;
 use demi_protocol::ids::{AgentId, WorkspaceId};
 use demi_protocol::interaction::{InteractionResponse, RequestBody};
-use demi_protocol::workspace::ForgetWorkspaceParams;
 
-use super::{Client, Cmd, DirectorAction, Dispatch, OpsAction};
+use super::{
+    AgentAction, CacheAction, Client, Cmd, DataAction, DirectorAction, Dispatch, InboxAction,
+    MessageAction, RepairAction,
+};
 
 const NAME_MIN_WIDTH: usize = 10;
 const STATE_MIN_WIDTH: usize = 13;
@@ -34,12 +36,45 @@ const REQUESTS_WIDTH: usize = 3;
 
 pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Director {
-            action: DirectorAction::New,
-        } => director_new(c),
-        Cmd::Director {
-            action: DirectorAction::Create { name, task },
-        } => {
+        Cmd::Agent(action) => agents(c, action),
+        Cmd::Message(MessageAction::Send {
+            agent,
+            follow_up,
+            steer,
+            text,
+        }) => send(c, agent, follow_up, steer, text),
+        Cmd::Message(MessageAction::Interrupt { agents }) => {
+            each_agent(c, agents, "interrupted", interrupt)
+        }
+        Cmd::Message(MessageAction::Inbox(InboxAction::Ls)) => inbox(c),
+        Cmd::Message(MessageAction::Inbox(InboxAction::Reply {
+            request,
+            value,
+            cancel,
+        })) => answer(c, request, value, cancel),
+        Cmd::Data(DataAction::Models {
+            agent,
+            model: value,
+        }) => model(c, agent, value),
+        Cmd::Data(DataAction::Transcript { agent }) => show(c, agent),
+        Cmd::Data(DataAction::Board(read)) => super::board::read(c, read),
+        Cmd::Repair(RepairAction::Cache(CacheAction::Ls { json })) => cache_list(c, json),
+        Cmd::Repair(RepairAction::Cache(CacheAction::Prune {
+            scope_id,
+            apply,
+            json,
+        })) => cache_prune(c, scope_id, apply, json),
+        Cmd::Daemon { .. }
+        | Cmd::Notify { .. }
+        | Cmd::Data(DataAction::Artifacts(_))
+        | Cmd::Repair(RepairAction::Attach { .. }) => unreachable!("handled before connecting"),
+    }
+}
+
+fn agents(c: &mut Client, action: AgentAction) -> Result<()> {
+    match action {
+        AgentAction::Director(DirectorAction::Recreate) => director_new(c),
+        AgentAction::Director(DirectorAction::Add { name, task }) => {
             let result = c.director_create(DirectorCreateParams {
                 name,
                 task,
@@ -48,49 +83,16 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             outln!("{}  {} (independent director)", result.name, result.id);
             Ok(())
         }
-        Cmd::Dispatch(d) => dispatch(c, d),
-        Cmd::Ls { json } => list(c, json),
-        Cmd::Send {
-            agent,
-            follow_up,
-            steer,
-            text,
-        } => send(c, agent, follow_up, steer, text),
-        Cmd::Model {
-            agent,
-            model: value,
-        } => model(c, agent, value),
-        Cmd::Stop { agents, kill } => each_agent(c, agents, "stopped", |c, a| stop(c, a, kill)),
-        Cmd::Resume { agents, all } => resume(c, agents, all),
-        Cmd::Remove {
+        AgentAction::Dispatch(d) => dispatch(c, d),
+        AgentAction::Ls { json } => list(c, json),
+        AgentAction::Stop { agents, kill } => {
+            each_agent(c, agents, "stopped", |c, a| stop(c, a, kill))
+        }
+        AgentAction::Resume { agents, all } => resume(c, agents, all),
+        AgentAction::Remove {
             agents,
-            forget_workspace,
-        } => remove(c, agents, forget_workspace),
-        Cmd::Show { agent } => show(c, agent),
-        Cmd::Diff { agent } => diff(c, agent),
-        Cmd::Forget { agents, delete_dir } => {
-            each_agent(c, agents, "forgotten", |c, a| forget(c, a, delete_dir))
-        }
-        Cmd::Ops { action } => match action {
-            OpsAction::Interrupt { agents } => each_agent(c, agents, "interrupted", interrupt),
-            OpsAction::Cache { json } => cache_list(c, json),
-            OpsAction::PruneCache {
-                scope_id,
-                apply,
-                json,
-            } => cache_prune(c, scope_id, apply, json),
-            OpsAction::Attach { .. } => unreachable!("handled before connecting"),
-        },
-        Cmd::RepoBoard(read) => super::repo_board::read(c, read),
-        Cmd::Inbox => inbox(c),
-        Cmd::Answer {
-            request,
-            value,
-            cancel,
-        } => answer(c, request, value, cancel),
-        Cmd::Daemon { .. } | Cmd::Notify { .. } | Cmd::Artifacts(_) => {
-            unreachable!("handled before connecting")
-        }
+            keep_workspace,
+        } => remove(c, agents, keep_workspace),
     }
 }
 
@@ -189,7 +191,7 @@ fn cache_prune(c: &mut Client, scope_id: String, apply: bool, json: bool) -> Res
             result.entry.path.display()
         );
         outln!(
-            "Run `demi ops prune-cache {} --apply` to remove it.",
+            "Run `demi repair cache prune {} --apply` to remove it.",
             result.entry.scope_id
         );
     }
@@ -489,7 +491,16 @@ fn resumed_line(c: &mut Client, a: &AgentRow) -> Result<()> {
     Ok(())
 }
 
-fn remove(c: &mut Client, agents: Vec<String>, forget_workspace: bool) -> Result<()> {
+fn creator_workspace(a: &AgentRow) -> Option<&WorkspaceId> {
+    a.workspace_id.as_ref().filter(|ws| {
+        a.workspace_creator.as_ref() == Some(&a.id)
+            // A legacy isolated row has no creator field. Its derived ID
+            // identifies a candidate only; the daemon must prove ownership.
+            || a.workspace_creator.is_none() && ws.0 == a.id.0.to_ascii_lowercase()
+    })
+}
+
+fn remove(c: &mut Client, agents: Vec<String>, keep_workspace: bool) -> Result<()> {
     let mut pending = resolve_targets(c, agents);
     pending.sort_by_key(|(_, r)| std::cmp::Reverse(r.as_ref().map_or(0, |r| r.depth)));
     let mut targets = Vec::with_capacity(pending.len());
@@ -506,8 +517,10 @@ fn remove(c: &mut Client, agents: Vec<String>, forget_workspace: bool) -> Result
                         .any(|other| {
                             other.id != a.id
                                 && (other.parent_id.as_ref() == Some(&a.id)
-                                    || (forget_workspace
-                                        && other.workspace_creator.as_ref() == Some(&a.id)))
+                                    || (!keep_workspace
+                                        && creator_workspace(a).is_some_and(|ws| {
+                                            other.workspace_id.as_ref() == Some(ws)
+                                        })))
                         })
                 })
             })
@@ -515,29 +528,36 @@ fn remove(c: &mut Client, agents: Vec<String>, forget_workspace: bool) -> Result
         targets.push(pending.remove(next));
     }
     each_target(c, targets, "removed", |c, a| {
-        let creator = a.workspace_creator.as_ref() == Some(&a.id);
-        // Ask the daemon to prove legacy isolated ownership; only it can
-        // distinguish an original creator from an ambiguous or joined row.
-        let unknown_creator = a.workspace_id.is_some() && a.workspace_creator.is_none();
-        let forget = forget_workspace && (creator || unknown_creator);
-        let workspace = if forget {
+        let creator = creator_workspace(a).is_some();
+        let workspace = if creator && !keep_workspace {
             RemoveWorkspace::Forget
         } else {
             RemoveWorkspace::Keep
         };
-        let r = c.remove(a.id.clone(), workspace)?;
+        let r = c.remove(a.id.clone(), workspace).map_err(|e| {
+            let mut message = e.to_string();
+            // Add CLI guidance to known refusals, never retry with Keep.
+            if workspace == RemoveWorkspace::Forget {
+                if message.starts_with("workspace is still used by agent(s):") {
+                    message.push_str("; remove its other users first to clean up, or pass --keep-workspace to retain it where allowed");
+                } else if message.starts_with("workspace already forgotten;") {
+                    message.push_str("; pass --keep-workspace to remove just the agent without touching source or cache, where retention is allowed");
+                }
+            }
+            message
+        })?;
         outln!("{}: removed", a.name);
         if creator
             && !r.workspace_forgotten
             && let Some(path) = r.workspace_path
-            && !workspace_in_use(c, r.workspace_id.as_ref())?
         {
-            outln!(
-                "Workspace kept at {}; forget it from its repo with `jj workspace forget {}`. Next time, run `demi forget {}` before `demi remove`.",
-                path.display(),
-                r.jj_workspace.as_deref().unwrap_or("demi-<id>"),
-                a.name
-            );
+            outln!("Workspace kept at {}.", path.display());
+            if workspace_in_use(c, r.workspace_id.as_ref()) == Ok(false) {
+                outln!(
+                    "Once no agent uses it and you've saved unmerged work, you can unregister it from its repo with `jj workspace forget {}`.",
+                    r.jj_workspace.as_deref().unwrap_or("demi-<id>"),
+                );
+            }
         }
         Ok(())
     })
@@ -580,34 +600,6 @@ fn show(c: &mut Client, agent: String) -> Result<()> {
             outln!("{line}");
         }
     }
-    Ok(())
-}
-
-fn diff(c: &mut Client, agent: String) -> Result<()> {
-    let a = resolve(c, &agent)?;
-    let diff = c.workspace_diff(&a.id)?;
-    match diff.as_str() {
-        "" => outln!("(no changes)"),
-        diff => out!("{diff}"),
-    }
-    Ok(())
-}
-
-fn forget(c: &mut Client, a: &AgentRow, delete_dir: bool) -> Result<()> {
-    let result = c.workspace_forget(ForgetWorkspaceParams {
-        id: a.id.clone(),
-        delete_dir,
-    })?;
-    if delete_dir {
-        outln!("{}: forgotten; directory deleted", a.name);
-    } else {
-        outln!(
-            "{}: forgotten; directory kept at {}",
-            a.name,
-            result.path.display()
-        );
-    }
-    cache_warning_line(&a.name, result.cache_warning.as_deref());
     Ok(())
 }
 
@@ -712,12 +704,6 @@ fn parse_mcp_selection(value: &str) -> McpSel {
                 .map(str::to_owned)
                 .collect(),
         ),
-    }
-}
-
-fn cache_warning_line(name: &str, warning: Option<&str>) {
-    if let Some(w) = warning {
-        eprintln!("{name}: warning: {w}; inspect with `demi ops cache` before retrying");
     }
 }
 

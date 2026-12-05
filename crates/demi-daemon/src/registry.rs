@@ -1454,7 +1454,7 @@ impl Registry {
                 .optional()?;
             let primary = Self::primary_director_on(tx)?;
             if primary.as_ref().is_some_and(|director| director.id == *id) {
-                return Err("the primary director cannot be removed; use `demi director new` to preserve its history".into());
+                return Err("the primary director cannot be removed; use `demi agent director recreate` to preserve its history".into());
             }
             if agent.as_ref().is_some_and(AgentRecord::is_root_director)
                 && primary.is_none()

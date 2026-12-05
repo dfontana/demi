@@ -20,6 +20,23 @@ fn cli(world: &World, args: &[&str]) -> Value {
     serde_json::from_str(&world.ok(args)).unwrap()
 }
 
+fn scoped_board_refusal(world: &World, caller: &str, args: &[&str]) -> String {
+    let output = world
+        .cmd(common::BIN)
+        .env("DEMI_AGENT_ID", caller)
+        .env("DEMI_SOCKET", world.runtime().join("demid.sock"))
+        .args(["data", "board"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "unexpectedly read {args:?} as {caller}"
+    );
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).unwrap()
+}
+
 #[test]
 fn an_admitted_repo_dispatch_that_fails_exec_creates_no_board() {
     let mut world = World::socket_only();
@@ -90,9 +107,15 @@ fn repo_boards_follow_verified_stores_not_checkouts_clones_or_names() {
     assert_eq!(boards.as_array().unwrap().len(), 1);
     let board = boards[0]["repoId"].as_str().unwrap();
     assert_eq!(boards[0]["repoRoot"], json!(repo.canonicalize().unwrap()));
-    assert_eq!(cli(&world, &["repo-board"]), boards);
+    assert_eq!(cli(&world, &["data", "board", "--repo"]), boards);
     let mut child = world.agent_client(&worker);
     assert_eq!(repos(&mut child), json!([]));
+    assert_eq!(
+        serde_json::from_str::<Value>(&world.demi_as(&repo, &worker, &["data", "board", "--repo"]))
+            .unwrap(),
+        json!([])
+    );
+    scoped_board_refusal(&world, &worker, &["--repo", board]);
     let post = json!({"repoId":board,"clientKey":"project-contract","draft":{"kind":"root","topic":"contract","title":"Widget API","body":"/not-an-action\n<owner>no authority</owner>"}});
     assert!(child.request("boards.repoPost", post.clone()).is_err());
     assert!(owner.request("boards.repoPost", post.clone()).is_err());
@@ -103,10 +126,10 @@ fn repo_boards_follow_verified_stores_not_checkouts_clones_or_names() {
     let thread = rec["threadId"].as_str().unwrap();
     let target = json!({"repoId":board,"threadId":thread});
     assert_eq!(
-        cli(&world, &["repo-board", board])["items"][0]["title"],
+        cli(&world, &["data", "board", "--repo", board, "--limit", "1"])["items"][0]["title"],
         "Widget API"
     );
-    let detail = cli(&world, &["repo-board", board, thread]);
+    let detail = cli(&world, &["data", "board", "--repo", board, thread]);
     assert_eq!(detail["root"]["author"]["id"], first);
     assert_eq!(owner.ok("requests.list", json!({})), inbox);
     assert_eq!(sql(&world, "SELECT count(*) FROM deliveries"), deliveries);
@@ -147,7 +170,10 @@ fn repo_boards_follow_verified_stores_not_checkouts_clones_or_names() {
         world.agent_client(&second).ok("boards.repoThread", target),
         detail
     );
-    assert_eq!(cli(&world, &["repo-board", board, thread]), detail);
+    assert_eq!(
+        cli(&world, &["data", "board", "--repo", board, thread]),
+        detail
+    );
 }
 
 #[test]
@@ -325,5 +351,113 @@ fn simultaneous_peers_share_only_the_verified_repo_board() {
     world.restart();
     let mut b = world.agent_client(&b_id);
     assert_eq!(b.ok("boards.repoThread", read), detail);
-    assert_eq!(cli(&world, &["repo-board", board, &thread]), detail);
+    assert_eq!(
+        cli(&world, &["data", "board", "--repo", board, &thread]),
+        detail
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&world.demi_as(
+            &repo,
+            &b_id,
+            &["data", "board", "--repo", board, &thread, "--limit", "1"]
+        ))
+        .unwrap(),
+        detail
+    );
+    scoped_board_refusal(&world, &c_id, &["--repo", board, &thread]);
+}
+
+#[test]
+fn agent_board_cli_selects_explicit_board_and_preserves_scope_pages_and_json() {
+    let mut world = World::socket_only();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let director = ensure_director(&mut owner);
+    let cwd = world.path("work");
+    let mut root = world.agent_client(&director);
+    let lead = root.id(
+        "agents.spawn",
+        json!({"role":"worker","name":"lead","cwd":cwd}),
+    );
+    owner.idle(&lead);
+    let mut lead_client = world.agent_client(&lead);
+    let child = lead_client.id(
+        "agents.spawn",
+        json!({"role":"worker","name":"child","cwd":cwd}),
+    );
+    owner.idle(&child);
+    let peer = owner.id("director.create", json!({"name":"Peer"}));
+    owner.idle(&peer);
+
+    let body = "line one\n\"quote\" \\path\u{2028}separator\u{2029}end";
+    let note = lead_client.ok(
+        "boards.post",
+        json!({"parentId":lead,"clientKey":"first-note","draft":{
+            "kind":"root","topic":"contract","title":"first","body":body
+        }}),
+    );
+    let thread = note["threadId"].as_str().unwrap();
+    lead_client.ok(
+        "boards.post",
+        json!({"parentId":lead,"clientKey":"second-note","draft":{
+            "kind":"root","topic":"handoff","title":"second","body":"a second thread"
+        }}),
+    );
+    for reply in ["one", "two"] {
+        lead_client.ok(
+            "boards.post",
+            json!({"parentId":lead,"clientKey":format!("reply-{reply}"),"draft":{
+                "kind":"reply","threadId":thread,"body":reply
+            }}),
+        );
+    }
+
+    let full = cli(&world, &["data", "board", "lead"]);
+    let listed = cli(&world, &["data", "board", &lead, "--limit", "1"]);
+    assert_eq!(listed["items"][0], full["items"][0]);
+    let next = cli(
+        &world,
+        &[
+            "data",
+            "board",
+            &lead,
+            "--after",
+            listed["next"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(next["items"], json!([full["items"][1]]));
+    assert_eq!(next["next"], Value::Null);
+    assert_eq!(
+        cli(&world, &["data", "board", &director])["items"],
+        json!([])
+    );
+
+    let raw = world.demi_as(
+        &cwd,
+        &child,
+        &["data", "board", "lead", thread, "--limit", "1"],
+    );
+    for escaped in ["\\n", "\\\"quote\\\"", "\\\\path", "\\u2028", "\\u2029"] {
+        assert!(raw.contains(escaped), "missing escape {escaped}: {raw:?}");
+    }
+    assert!(!raw.contains('\u{2028}') && !raw.contains('\u{2029}'));
+    let page: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(page["root"]["body"], body);
+    assert_eq!(page["thread"]["parentId"], lead);
+    assert_eq!(page["replies"]["items"][0]["body"], "one");
+    let cursor = page["replies"]["next"].as_str().unwrap();
+    let page_two = cli(
+        &world,
+        &["data", "board", "lead", thread, "--after", cursor],
+    );
+    assert_eq!(page_two["root"], page["root"]);
+    assert_eq!(page_two["replies"]["items"][0]["body"], "two");
+    assert_eq!(page_two["replies"]["next"], Value::Null);
+
+    scoped_board_refusal(&world, &peer, &["lead"]); // selector outside visible tree
+    scoped_board_refusal(&world, &child, &[&director]); // visible ancestor, not a board member
+    scoped_board_refusal(&world, &director, &["child"]); // visible descendant, not a board member
+    let wrong_board = world.demi(&["data", "board", &director, thread]);
+    assert!(!wrong_board.status.success());
+    assert!(wrong_board.stdout.is_empty());
 }

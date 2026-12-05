@@ -25,7 +25,6 @@ use demi_protocol::history::{
 };
 use demi_protocol::ids::RequestId;
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
-use demi_protocol::workspace::{ForgetWorkspaceParams, ForgetWorkspaceResult};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{AgentId, CallError, CallResult, Client, Value};
@@ -291,21 +290,6 @@ impl Client {
         params: BoardThreadParams,
     ) -> CallResult<BoardThreadPage> {
         self.request(method::BOARDS_THREAD, &params, "decode board thread")
-    }
-
-    pub(crate) fn workspace_diff(&mut self, id: &AgentId) -> CallResult<String> {
-        self.by_id(method::WORKSPACES_DIFF, id, "decode workspace diff")
-    }
-
-    pub(crate) fn workspace_forget(
-        &mut self,
-        params: ForgetWorkspaceParams,
-    ) -> CallResult<ForgetWorkspaceResult> {
-        self.request(
-            method::WORKSPACES_FORGET,
-            &params,
-            "decode workspace forget",
-        )
     }
 
     pub(crate) fn cache_list(&mut self) -> CallResult<CacheListResult> {

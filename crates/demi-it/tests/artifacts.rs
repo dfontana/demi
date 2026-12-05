@@ -34,7 +34,7 @@ exec "$0" scripted-pi "$@"
 
 fn launch(world: &World, name: &str, repo: Option<&Path>) -> (String, PathBuf) {
     world.expect_prompt(name, "Report inputs ready");
-    let mut args = vec!["dispatch", "--name", name];
+    let mut args = vec!["agent", "dispatch", "--name", name];
     if let Some(repo) = repo {
         args.extend([
             "--isolated",
@@ -72,6 +72,7 @@ fn publish(world: &World, id: &str, key: &str, title: &str, files: &[&str]) -> V
 
 fn unpublish(world: &World, creator: &str, key: &str) {
     let result: Value = serde_json::from_str(&world.ok(&[
+        "data",
         "artifacts",
         "remove",
         "--creator",
@@ -84,7 +85,7 @@ fn unpublish(world: &World, creator: &str, key: &str) {
 }
 
 fn list(world: &World, creator: Option<&str>) -> Value {
-    let mut args = vec!["artifacts", "list", "--json"];
+    let mut args = vec!["data", "artifacts", "ls", "--json"];
     if let Some(id) = creator {
         args.extend(["--creator", id]);
     }
@@ -340,14 +341,17 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
     shelf.get(review, 200);
 
     assert!(
-        !world.demi(&["remove", "reporter"]).status.success(),
+        !world
+            .demi(&["agent", "remove", "reporter"])
+            .status
+            .success(),
         "reap must refuse a live writer"
     );
     shelf.get(review, 200);
     world.check_script_exit("reporter");
     assert_eq!(world.row("reporter")["lifecycle"]["state"], "parked");
     shelf.get(review, 200);
-    world.ok(&["remove", "reporter"]);
+    world.ok(&["agent", "remove", "reporter", "--keep-workspace"]);
     assert_eq!(
         fs::read_to_string(workspace.join("keep.txt")).unwrap(),
         "workspace data\n"
@@ -398,7 +402,7 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
         "disabled viewer is still listening"
     );
     unpublish(&world, &other_id, KEY);
-    world.ok(&["remove", "other-reporter"]);
+    world.ok(&["agent", "remove", "other-reporter"]);
     assert!(
         !other_stage.exists(),
         "disabled reap must reclaim the creator's stage"
@@ -425,7 +429,13 @@ fn a_busy_viewer_port_does_not_block_demi() {
     assert_eq!(result["status"], "unavailable");
     assert!(result["catalog_url"].is_null());
     world.expect_prompt("Keep dispatching", "Done");
-    world.ok(&["dispatch", "--name", "still-works", "Keep dispatching"]);
+    world.ok(&[
+        "agent",
+        "dispatch",
+        "--name",
+        "still-works",
+        "Keep dispatching",
+    ]);
     world.idle("still-works");
     world.check_script_exit("still-works");
     world.stop_daemon();

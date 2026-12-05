@@ -1598,6 +1598,7 @@ esac
     ));
     world.expect_prompt("review my change", "lead ready");
     world.ok(&[
+        "agent",
         "dispatch",
         "--cwd",
         repo.to_str().unwrap(),
@@ -1675,7 +1676,7 @@ esac
     assert_eq!(pi_pid(world, id, 1), pid, "review changed Pi writer");
     assert!(
         !world
-            .ok(&["show", "review-lead"])
+            .ok(&["data", "transcript", "review-lead"])
             .contains("Keep this edge case.")
     );
     let feedback = |base: &str, note: &str| {
@@ -1815,13 +1816,13 @@ fn quitting_during_an_attach_wait_explains_the_retained_lease() {
         screen.contains("The lease status is not confirmed"),
         "{screen}"
     );
-    assert!(screen.contains("`demi ops attach w1`"), "{screen}");
+    assert!(screen.contains("`demi repair attach --id "), "{screen}");
     assert!(
         screen.contains("quitting did not cancel the request"),
         "{screen}"
     );
     assert!(
-        !screen.contains("parked") && !screen.contains("demi resume"),
+        !screen.contains("parked") && !screen.contains("demi agent resume"),
         "{screen}"
     );
     assert_terminal_restored(&world, &terminal);
@@ -1855,6 +1856,7 @@ fn tui_sends_from_editor_and_restores_the_terminal() {
         common::pi_text_exchange("message from pty", "received the editor text")
     ]}));
     world.ok(&[
+        "agent",
         "dispatch",
         "--cwd",
         repo.to_str().unwrap(),
@@ -1953,7 +1955,7 @@ fn custom_answer_journey(columns: u16) {
             {"record":{"type":"agent_settled","aborted":false}}
         ]}
     ]}));
-    world.ok(&["dispatch", "ask for a color"]);
+    world.ok(&["agent", "dispatch", "ask for a color"]);
     world.until("w1", "question is open", |r| r["openRequests"] == 1);
     let mut tui = TuiPty::spawn(&world, 30, columns, &[]);
     tui.wait_for("initial request title", WAIT, |t| {
@@ -2074,7 +2076,7 @@ fn global_director_journey(director_name: &str) {
     );
     assert!(
         world
-            .ok(&["director", "new"])
+            .ok(&["agent", "director", "recreate"])
             .contains("fresh director session")
     );
     let end = Instant::now() + WAIT;
@@ -2117,7 +2119,11 @@ fn global_director_journey(director_name: &str) {
     let child = rows.iter().find(|row| row["id"] == child_id).unwrap();
     assert_eq!(child["parentId"], new["id"]);
     assert_eq!(child["depth"], 1);
-    assert!(world.ok(&["show", &old_id]).contains("director reply"));
+    assert!(
+        world
+            .ok(&["data", "transcript", &old_id])
+            .contains("director reply")
+    );
     terminal.wait_for("replacement director chat", WAIT, |t| {
         t.shown(&format!("to {director_name} ·")) && !t.shown("director reply")
     });
@@ -2215,19 +2221,27 @@ fn chat_header_project_journey(cols: u16) {
     terminal.wait_for("Lead selected without the director draft", WAIT, |t| {
         t.shown("to Lead ·") && !t.shown("Agenda draft") && !t.shown("Projects")
     });
-    assert!(!world.ok(&["show", "director"]).contains("Lead instruction"));
+    assert!(
+        !world
+            .ok(&["data", "transcript", "director"])
+            .contains("Lead instruction")
+    );
 
     terminal.key(b"iLead instruction\r");
     terminal.wait_for("lead-only response", WAIT, |t| {
         t.shown("to Lead ·") && t.shown("Lead reply")
     });
-    let lead_transcript = world.ok(&["show", "Lead"]);
+    let lead_transcript = world.ok(&["data", "transcript", "Lead"]);
     assert!(
         lead_transcript.contains("Lead instruction"),
         "{lead_transcript}"
     );
     assert!(lead_transcript.contains("Lead reply"), "{lead_transcript}");
-    assert!(!world.ok(&["show", "Nested"]).contains("Lead instruction"));
+    assert!(
+        !world
+            .ok(&["data", "transcript", "Nested"])
+            .contains("Lead instruction")
+    );
 
     // The same Projects chooser exposes the deeper agent as its own target.
     terminal.send(b"\x1b[27u\x1b[27u\t\t\r");
@@ -2246,7 +2260,7 @@ fn chat_header_project_journey(cols: u16) {
     terminal.wait_for("nested-only response", WAIT, |t| {
         t.shown("to Nested ·") && t.shown("Nested reply")
     });
-    let nested_transcript = world.ok(&["show", "Nested"]);
+    let nested_transcript = world.ok(&["data", "transcript", "Nested"]);
     assert!(
         nested_transcript.contains("Nested instruction")
             && nested_transcript.contains("Nested reply"),
@@ -2566,7 +2580,11 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
     );
     terminal.expect_signal_exit(Signal::SIGTERM);
     assert_eq!(world.idle("director")["lifecycle"]["state"], "running");
-    assert!(world.ok(&["show", "director"]).contains("draft accepted"));
+    assert!(
+        world
+            .ok(&["data", "transcript", "director"])
+            .contains("draft accepted")
+    );
 }
 
 #[test]
@@ -2761,7 +2779,7 @@ fn tui_parks_kills_with_confirmation_resumes_and_resumes_all() {
     for index in 1..=4 {
         let task = format!("hi-{index}");
         world.expect_prompt(&task, "done");
-        world.ok(&["dispatch", &task]);
+        world.ok(&["agent", "dispatch", &task]);
     }
     let end = Instant::now() + WAIT;
     while !world
@@ -2894,6 +2912,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
         let task = format!("task {name}");
         world.expect_prompt(&task, "done");
         world.ok(&[
+            "agent",
             "dispatch",
             "--cwd",
             repo.to_str().unwrap(),
@@ -2909,7 +2928,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
         world.idle(name);
     }
     for name in &names[1..] {
-        world.ok(&["stop", "--kill", name]);
+        world.ok(&["agent", "stop", "--kill", name]);
         world.until(name, "stopped", |row| {
             row["lifecycle"]["state"] == "stopped"
         });
@@ -3205,8 +3224,16 @@ fn tui_launches_named_peer_switches_transcripts_and_preserves_primary_without_pa
         "switching roots paused the older peer"
     );
     assert!(!world.agent_dir(&older_peer_id).join("exit.1.json").exists());
-    assert!(world.ok(&["show", "director"]).contains("primary reply"));
-    assert!(world.ok(&["show", "Peer"]).contains("peer reply"));
+    assert!(
+        world
+            .ok(&["data", "transcript", "director"])
+            .contains("primary reply")
+    );
+    assert!(
+        world
+            .ok(&["data", "transcript", "Peer"])
+            .contains("peer reply")
+    );
     let directors: Vec<_> = world
         .rows()
         .into_iter()

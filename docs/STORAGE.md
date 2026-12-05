@@ -24,19 +24,19 @@ Use a separate target in shells outside Demi: pointing a shell at a Demi scope d
 List registered scopes and preview by exact ID:
 
 ```sh
-demi ops cache
+demi repair cache ls
 scope_id='replace-with-an-id-from-the-list'
-demi ops prune-cache "$scope_id"
+demi repair cache prune "$scope_id"
 ```
 
 Review the checkout and clear any blockers before applying separately:
 
 ```sh
-demi ops prune-cache "$scope_id" --apply
+demi repair cache prune "$scope_id" --apply
 ```
 
 Prune preserves source, sessions, logs and durable state. Stop live and queued users, return attach leases, and ensure no out-of-band builds are using the scope. Idle Pi still blocks prune; external checkouts also require clearing dormant agent claims. After a successful prune, the next scoped launch starts cold.
 
-Ordinary agent removal and a keep-directory forget leave the cache separately addressable. An eligible destructive workspace forget also tries to delete its independently verified cache. If cache deletion is partial, resolve the obstruction and explicitly retry the same scope; don't remove proof files or mount other storage into a disposable scope. Demi refuses a substituted path and does not list, migrate, adopt, scan for cleanup, or delete unmanaged directories.
+Removing an agent with `--keep-workspace` leaves its cache separately addressable. By default, removing an eligible workspace creator also tries to delete its independently verified cache. If cache deletion is partial, resolve the obstruction and explicitly retry the same scope; don't remove proof files or mount other storage into a disposable scope. Demi refuses a substituted path and does not list, migrate, adopt, scan for cleanup, or delete unmanaged directories.
 
-Use the matching CLI with the daemon: `demi ops cache` uses `cache.list`, and its JSON now returns only `entries`, which the previous storage CLI cannot decode against the new daemon.
+Use the matching CLI with the daemon: `demi repair cache ls` uses `cache.list`, and its JSON now returns only `entries`, which older storage CLIs cannot decode against the new daemon.
