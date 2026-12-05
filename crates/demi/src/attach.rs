@@ -50,7 +50,10 @@ pub(crate) fn run(paths: &Paths, mut client: Client, agent: &AgentRow, force: bo
     )?;
     outln!(
         "{}",
-        describe(&status, &format!("run `demi ops attach {id}` to reconnect"))
+        describe(
+            &status,
+            &format!("run `demi ops attach --id {id}` to reconnect"),
+        )
     );
     if let Some(detail) = &status.notice {
         outln!("Demi: {detail}");
@@ -193,7 +196,7 @@ fn cancel(paths: &Paths, agent: &AgentRow) -> Cancel {
         Ok(_) => {}
         Err(error) => return classify(error),
     }
-    let now = crate::resolve(&mut c, &agent.id.0)
+    let now = crate::resolve_id(&mut c, &agent.id.0)
         .map_or_else(|_| "back".to_owned(), |r| crate::lifecycle(&r.lifecycle));
     Cancel::Done(format!(
         "attach cancelled; {} is {now} under Demi",

@@ -236,6 +236,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
         "initial task",
     ]);
     world.idle_polled("w1");
+    let w1_id = world.row("w1")["id"].as_str().unwrap().to_owned();
     let launches = world.wait_for_pi_launches(1);
     fn option<'a>(args: &'a [String], flag: &str) -> &'a str {
         args.windows(2)
@@ -255,6 +256,10 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
 
     let first = world.ok(&["ops", "attach", "--force", "w1"]);
     assert!(first.contains("lease retained"), "{first}");
+    assert!(
+        first.contains(&format!("`demi ops attach --id {w1_id}`")),
+        "{first}"
+    );
     let launches = world.wait_for_pi_launches(2);
     assert_eq!(option(&launches[1], "--model"), "provider/dispatch-model");
     assert_eq!(option(&launches[1], "--thinking"), "high");

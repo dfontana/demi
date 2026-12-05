@@ -23,7 +23,7 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
 use client::Client;
-use commands::{command, lifecycle, resolve};
+use commands::{command, lifecycle, resolve, resolve_id};
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::attach::ATTACH_EXEC_COMMAND;
@@ -144,7 +144,16 @@ enum Cmd {
 enum OpsAction {
     /// Hand an agent to its own TUI; detaching does not release the lease.
     Attach {
-        agent: String,
+        /// Agent name or ID prefix; use --id to select an exact full ID.
+        #[arg(
+            value_name = "AGENT",
+            required_unless_present = "id",
+            conflicts_with = "id"
+        )]
+        agent: Option<String>,
+        /// Resolve only this exact full agent ID; never fall back to a name or prefix.
+        #[arg(long, value_name = "AGENT_ID", conflicts_with = "agent")]
+        id: Option<String>,
         /// Interrupt the current turn instead of waiting for it to settle.
         #[arg(long)]
         force: bool,
@@ -338,15 +347,20 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
             action:
                 OpsAction::Attach {
                     agent,
+                    id,
                     force,
                     release,
                 },
         }) => {
             let mut client = Client::connect(paths)?;
-            let agent = resolve(&mut client, &agent)?;
+            let agent = match (agent, id) {
+                (Some(agent), None) => resolve(&mut client, &agent)?,
+                (None, Some(id)) => resolve_id(&mut client, &id)?,
+                _ => return Err("select an agent by name or ID".into()),
+            };
             if release {
                 client.attach_release(&agent.id)?;
-                let now = resolve(&mut client, &agent.id.0)?;
+                let now = resolve_id(&mut client, &agent.id.0)?;
                 outln!(
                     "{}: lease released; {}",
                     agent.name,
@@ -448,6 +462,47 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn ops_attach_accepts_name_or_explicit_exact_id() {
+        let named = Cli::try_parse_from(["demi", "ops", "attach", "worker"]).unwrap();
+        assert!(matches!(
+            named.cmd,
+            Some(Cmd::Ops {
+                action: OpsAction::Attach {
+                    agent: Some(agent),
+                    id: None,
+                    force: false,
+                    release: false,
+                }
+            }) if agent == "worker"
+        ));
+
+        let exact =
+            Cli::try_parse_from(["demi", "ops", "attach", "--id", "ULID-123", "--force"]).unwrap();
+        assert!(matches!(
+            exact.cmd,
+            Some(Cmd::Ops {
+                action: OpsAction::Attach {
+                    agent: None,
+                    id: Some(id),
+                    force: true,
+                    release: false,
+                }
+            }) if id == "ULID-123"
+        ));
+
+        for args in [
+            &["demi", "ops", "attach"][..],
+            &["demi", "ops", "attach", "worker", "--id", "ULID-123"][..],
+            &["demi", "ops", "attach", "worker", "--force", "--release"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(args.iter().copied()).is_err(),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn cache_cli_defaults_to_preview_and_supports_json() {
         let cli = Cli::try_parse_from(["demi", "ops", "prune-cache", "ws-123"]).unwrap();
         assert!(matches!(
@@ -542,6 +597,12 @@ mod tests {
         for visible in ["attach", "interrupt", "cache", "prune-cache"] {
             assert!(ops_help.contains(visible), "missing {visible}: {ops_help}");
         }
+        let attach_help = ops
+            .find_subcommand_mut("attach")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(attach_help.contains("--id <AGENT_ID>"), "{attach_help}");
         let cache_help = ops
             .find_subcommand_mut("cache")
             .unwrap()

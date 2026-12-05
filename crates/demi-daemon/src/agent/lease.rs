@@ -119,7 +119,7 @@ impl Actor {
                     "{name} failed: {reason}; its workspace is {state}, so `demi remove {name}` and dispatch it again"
                 ),
                 None => format!(
-                    "{name} failed: {reason}; `demi send` or `demi resume` relaunches it, then attach with ID: `demi ops attach {}`",
+                    "{name} failed: {reason}; `demi send` or `demi resume` relaunches it, then attach with ID: `demi ops attach --id {}`",
                     self.id.0
                 ),
             });

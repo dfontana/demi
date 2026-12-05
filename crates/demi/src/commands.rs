@@ -686,6 +686,15 @@ pub(super) fn resolve(c: &mut Client, who: &str) -> Result<AgentRow> {
     Ok(c.resolve(who)?)
 }
 
+/// Resolve only an exact full ID. This intentionally does not use `agents.resolve`,
+/// whose name-first and ID-prefix behavior is retained for ordinary selectors.
+pub(super) fn resolve_id(c: &mut Client, id: &str) -> Result<AgentRow> {
+    c.agents()?
+        .into_iter()
+        .find(|agent| agent.id.0 == id)
+        .ok_or_else(|| format!("no agent with id {id}"))
+}
+
 fn model_label(model: &ModelInfo) -> String {
     let label = model.name.as_deref().unwrap_or(&model.id);
     format!("{}/{} · {}", model.provider, model.id, label)

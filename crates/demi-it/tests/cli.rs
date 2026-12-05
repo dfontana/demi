@@ -1098,14 +1098,68 @@ fn failed_dispatch_without_workspace_keeps_send_and_resume_advice() {
     });
     assert!(plain["workspaceId"].is_null());
     let id = plain["id"].as_str().unwrap();
-    let attach = world.demi(&["ops", "attach", id]);
+    let attach = world.demi(&["ops", "attach", "--id", id]);
     assert!(!attach.status.success());
     let expected = format!(
-        "demi: {name} failed: {}; `demi send` or `demi resume` relaunches it, then attach with ID: `demi ops attach {id}`\n",
+        "demi: {name} failed: {}; `demi send` or `demi resume` relaunches it, then attach with ID: `demi ops attach --id {id}`\n",
         plain["lifecycle"]["message"].as_str().unwrap()
     );
     assert_eq!(String::from_utf8_lossy(&attach.stderr), expected);
+
+    let unknown_id = world.demi(&["ops", "attach", "--id", name]);
+    assert!(!unknown_id.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&unknown_id.stderr),
+        format!("demi: no agent with id {name}\n")
+    );
     assert_eq!(world.ok(&["remove", name]), "plain worker: removed\n");
+}
+
+#[test]
+fn ops_attach_exact_id_wins_over_a_name_equal_to_that_id() {
+    let mut world = World::sandbox();
+    let missing_pi = world.path("missing-pi");
+    world
+        .extra_env
+        .push(("DEMI_PI_COMMAND".into(), json!([missing_pi]).to_string()));
+    let failed_name = "plain worker";
+    world.ok(&["dispatch", "--shared", "--name", failed_name, "hi"]);
+    let failed = world.until(failed_name, "failed without workspace", |row| {
+        row["lifecycle"]["state"] == "failed"
+    });
+    let id = failed["id"].as_str().unwrap();
+
+    let first_hint = world.demi(&["ops", "attach", "--id", id]);
+    assert!(!first_hint.status.success());
+    let first_error = String::from_utf8_lossy(&first_hint.stderr);
+    assert!(
+        first_error.contains(&format!("`demi ops attach --id {id}`")),
+        "{first_error}"
+    );
+
+    world.ok(&["dispatch", "--shared", "--name", id, "hi"]);
+    let collision = world.until(
+        id,
+        "failed with a name equal to another agent's ID",
+        |row| row["lifecycle"]["state"] == "failed",
+    );
+    assert_ne!(collision["id"].as_str().unwrap(), id);
+
+    let exact = world.demi(&["ops", "attach", "--id", id]);
+    assert!(!exact.status.success());
+    let exact_error = String::from_utf8_lossy(&exact.stderr);
+    assert!(
+        exact_error.starts_with("demi: plain worker failed:"),
+        "{exact_error}"
+    );
+
+    let ordinary = world.demi(&["ops", "attach", id]);
+    assert!(!ordinary.status.success());
+    let ordinary_error = String::from_utf8_lossy(&ordinary.stderr);
+    assert!(
+        ordinary_error.starts_with(&format!("demi: {id} failed:")),
+        "{ordinary_error}"
+    );
 }
 
 #[test]
