@@ -1,12 +1,12 @@
 # Attach: host handoff and recovery
 
-Pi cannot share a session writer between RPC and its interactive UI. Demi pauses its transcript while attached and catches up after Pi exits. Detaching with `Ctrl+\` only closes the zmx client; reattach with `space o a` or `demi attach <agent>`. Quit Pi to give control back. Switching to another session in Pi (for example with `/new` or `/resume`) isn't supported: those files remain in Pi, and Demi resumes its original session. Make persistent model/thinking changes through Demi, not only in the attached UI.
+Pi cannot share a session writer between RPC and its interactive UI. Demi pauses its transcript while attached and catches up after Pi exits. Detaching with `Ctrl+\` only closes the zmx client; reattach with `space o a` or `demi ops attach <agent>`. Quit Pi to give control back. Switching to another session in Pi (for example with `/new` or `/resume`) isn't supported: those files remain in Pi, and Demi resumes its original session. Make persistent model/thinking changes through Demi, not only in the attached UI.
 
 ## Owner recovery
 
-Default attach waits for a settled turn; answer an outstanding question in the inbox to let that turn finish. From the CLI, Ctrl+C cancels a still-cancellable wait; in the TUI it interrupts the selected agent. To cancel a pending wait explicitly, use `demi attach --release <agent>` before RPC stdin closes. Quitting or disconnecting a waiting TUI doesn't cancel its request. `demi attach --force <agent>` aborts the turn and discards queued input.
+Default attach waits for a settled turn; answer an outstanding question in the inbox to let that turn finish. From the CLI, Ctrl+C cancels a still-cancellable wait; in the TUI it interrupts the selected agent. To cancel a pending wait explicitly, use `demi ops attach --release <agent>` before RPC stdin closes. Quitting or disconnecting a waiting TUI doesn't cancel its request. `demi ops attach --force <agent>` aborts the turn and discards queued input.
 
-If a lease remains after an apparent exit, inspect the refusal and the daemon log. `demi attach --release <agent>` can also end a stranded lease: it refuses a listed zmx session and requires positive writer proof even if the zmx probe fails. It does not start Pi. If proof is missing, a free lock or absent PID is not enough; don't remove lock or proof files. See [upgrade and rollback](../../docs/OPERATIONS.md#upgrade-an-existing-runtime) before replacing binaries.
+If a lease remains after an apparent exit, inspect the refusal and the daemon log. `demi ops attach --release <agent>` can also end a stranded lease: it refuses a listed zmx session and requires positive writer proof even if the zmx probe fails. It does not start Pi. If proof is missing, a free lock or absent PID is not enough; don't remove lock or proof files. See [upgrade and rollback](../../docs/OPERATIONS.md#upgrade-an-existing-runtime) before replacing binaries.
 
 ## Host integration
 

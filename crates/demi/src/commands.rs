@@ -22,7 +22,7 @@ use demi_protocol::ids::{AgentId, WorkspaceId};
 use demi_protocol::interaction::{InteractionResponse, RequestBody};
 use demi_protocol::workspace::ForgetWorkspaceParams;
 
-use super::{CacheAction, CacheCmd, Client, Cmd, DirectorAction, Dispatch};
+use super::{Client, Cmd, DirectorAction, Dispatch, OpsAction};
 
 const NAME_MIN_WIDTH: usize = 10;
 const STATE_MIN_WIDTH: usize = 13;
@@ -56,17 +56,10 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             steer,
             text,
         } => send(c, agent, follow_up, steer, text),
-        Cmd::Compact {
-            agent,
-            instructions,
-        } => compact(c, agent, instructions),
         Cmd::Model {
             agent,
             model: value,
         } => model(c, agent, value),
-        Cmd::Thinking { agent, level } => thinking(c, agent, level),
-        Cmd::Interrupt { agents } => each_agent(c, agents, "interrupted", interrupt),
-        Cmd::Dequeue { agents } => each_agent(c, agents, "dequeued", dequeue),
         Cmd::Stop { agents, kill } => each_agent(c, agents, "stopped", |c, a| stop(c, a, kill)),
         Cmd::Resume { agents, all } => resume(c, agents, all),
         Cmd::Remove {
@@ -78,7 +71,16 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
         Cmd::Forget { agents, delete_dir } => {
             each_agent(c, agents, "forgotten", |c, a| forget(c, a, delete_dir))
         }
-        Cmd::Cache(cache) => cache_command(c, cache),
+        Cmd::Ops { action } => match action {
+            OpsAction::Interrupt { agents } => each_agent(c, agents, "interrupted", interrupt),
+            OpsAction::Cache { json } => cache_list(c, json),
+            OpsAction::PruneCache {
+                scope_id,
+                apply,
+                json,
+            } => cache_prune(c, scope_id, apply, json),
+            OpsAction::Attach { .. } => unreachable!("handled before connecting"),
+        },
         Cmd::RepoBoard(read) => super::repo_board::read(c, read),
         Cmd::Inbox => inbox(c),
         Cmd::Answer {
@@ -86,7 +88,7 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
             value,
             cancel,
         } => answer(c, request, value, cancel),
-        Cmd::Tui | Cmd::Attach { .. } | Cmd::Daemon { .. } | Cmd::Notify { .. } => {
+        Cmd::Daemon { .. } | Cmd::Notify { .. } => {
             unreachable!("handled before connecting")
         }
     }
@@ -96,17 +98,6 @@ fn director_new(c: &mut Client) -> Result<()> {
     let result = c.director_new()?;
     outln!("{}  {} (fresh director session)", result.name, result.id);
     Ok(())
-}
-
-fn cache_command(c: &mut Client, command: CacheCmd) -> Result<()> {
-    match command.action {
-        CacheAction::List { json } => cache_list(c, json),
-        CacheAction::Prune {
-            scope_id,
-            apply,
-            json,
-        } => cache_prune(c, scope_id, apply, json),
-    }
 }
 
 fn cache_list(c: &mut Client, json: bool) -> Result<()> {
@@ -198,7 +189,7 @@ fn cache_prune(c: &mut Client, scope_id: String, apply: bool, json: bool) -> Res
             result.entry.path.display()
         );
         outln!(
-            "Run `demi cache prune {} --apply` to remove it.",
+            "Run `demi ops prune-cache {} --apply` to remove it.",
             result.entry.scope_id
         );
     }
@@ -406,23 +397,6 @@ fn send(
     Ok(())
 }
 
-fn compact(c: &mut Client, agent: String, instructions: Vec<String>) -> Result<()> {
-    let a = resolve(c, &agent)?;
-    let instructions = (!instructions.is_empty()).then(|| instructions.join(" "));
-    let result = c.compact(a.id, instructions)?;
-    let before = result
-        .tokens_before
-        .map_or_else(|| "unknown".into(), |n| n.to_string());
-    let after = result
-        .estimated_tokens_after
-        .map_or_else(|| "unknown".into(), |n| n.to_string());
-    outln!(
-        "{}: compacted ({before} tokens before; ~{after} after)",
-        a.name
-    );
-    Ok(())
-}
-
 fn model(c: &mut Client, agent: String, model: Option<String>) -> Result<()> {
     let a = resolve(c, &agent)?;
     let Some(model) = model else {
@@ -440,27 +414,6 @@ fn model(c: &mut Client, agent: String, model: Option<String>) -> Result<()> {
         &a.name,
         ("model", result.model),
         ("thinking", result.thinking),
-    );
-    Ok(())
-}
-
-fn thinking(c: &mut Client, agent: String, level: Option<String>) -> Result<()> {
-    let a = resolve(c, &agent)?;
-    let Some(level) = level else {
-        let result = c.models(&a.id)?;
-        outln!(
-            "{}: thinking {}",
-            a.name,
-            result.thinking.as_deref().unwrap_or("unknown")
-        );
-        outln!("  {}", result.thinking_levels.join(" · "));
-        return Ok(());
-    };
-    let result = c.configure(a.id, None, Some(level))?;
-    configured(
-        &a.name,
-        ("thinking", result.thinking),
-        ("model", result.model),
     );
     Ok(())
 }
@@ -483,14 +436,6 @@ fn interrupt(c: &mut Client, a: &AgentRow) -> Result<()> {
         outln!("{}: cleared from the queue: {text}", a.name);
     }
     outln!("{}: interrupted", a.name);
-    Ok(())
-}
-
-fn dequeue(c: &mut Client, a: &AgentRow) -> Result<()> {
-    for text in c.dequeue(&a.id)?.cleared {
-        outln!("{}: cleared from the queue: {text}", a.name);
-    }
-    outln!("{}: dequeued", a.name);
     Ok(())
 }
 
@@ -763,7 +708,7 @@ fn parse_mcp_selection(value: &str) -> McpSel {
 
 fn cache_warning_line(name: &str, warning: Option<&str>) {
     if let Some(w) = warning {
-        eprintln!("{name}: warning: {w}; inspect with `demi cache list` before retrying");
+        eprintln!("{name}: warning: {w}; inspect with `demi ops cache` before retrying");
     }
 }
 

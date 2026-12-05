@@ -195,7 +195,7 @@ fn ensure_scope(
     let create = match record.state {
         CacheScopeState::PendingDelete => {
             return Err(format!(
-                "cache scope {scope_id} has a pending delete; retry `demi cache prune {scope_id} --apply`"
+                "cache scope {scope_id} has a pending delete; retry `demi ops prune-cache {scope_id} --apply`"
             ));
         }
         CacheScopeState::Creating => {
@@ -732,7 +732,7 @@ pub(crate) async fn retry_forget(d: &Daemon, workspace_id: &WorkspaceId) -> Resu
         || record.pending_intent != Some(CacheDeleteIntent::WorkspaceForget)
     {
         return Err(format!(
-            "workspace cache scope {scope_id} has no verified pending forget; use `demi cache prune {scope_id} --apply`"
+            "workspace cache scope {scope_id} has no verified pending forget; use `demi ops prune-cache {scope_id} --apply`"
         ));
     }
     let configured_root = configured_cache_base(d)?;

@@ -15,7 +15,7 @@ fn invalid_attach_command_payload_still_notifies_end_with_the_saved_lease() {
     let w = World::socket_only();
     let out = script(
         &w,
-        &["attach", "--force", "one"],
+        &["ops", "attach", "--force", "one"],
         vec![
             resolved("one", row("one", "AAA", "running")),
             (
@@ -164,37 +164,20 @@ fn typed_send_and_configuration_keep_modes_identity_and_output() {
         );
         assert_eq!(stdout(&out), "worker: sent\n");
     }
-    for (command, field, value, expected) in [
-        (
-            "model",
-            "model",
-            "fake/fake-2",
-            "worker: model fake/fake-2 · thinking low\n",
-        ),
-        (
-            "thinking",
-            "thinking",
-            "low",
-            "worker: thinking low · model fake/fake-2\n",
-        ),
-    ] {
-        let mut params = json!({"id":"AAA"});
-        params[field] = json!(value);
-        let out = script(
-            &w,
-            &[command, "worker", value],
-            vec![
-                resolved("worker", row("worker", "AAA", "running")),
-                (
-                    "agents.configure",
-                    params,
-                    Ok(json!({"model":"fake/fake-2", "thinking":"low"})),
-                ),
-            ],
-            false,
-        );
-        assert_eq!(stdout(&out), expected);
-    }
+    let out = script(
+        &w,
+        &["model", "worker", "fake/fake-2"],
+        vec![
+            resolved("worker", row("worker", "AAA", "running")),
+            (
+                "agents.configure",
+                json!({"id":"AAA", "model":"fake/fake-2"}),
+                Ok(json!({"model":"fake/fake-2", "thinking":"low"})),
+            ),
+        ],
+        false,
+    );
+    assert_eq!(stdout(&out), "worker: model fake/fake-2 · thinking low\n");
 }
 
 #[test]

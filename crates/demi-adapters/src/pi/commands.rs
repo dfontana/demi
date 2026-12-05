@@ -170,15 +170,11 @@ pub fn validate_prompt(text: &str) -> Result<(), String> {
         Some(CommandAction::AttachOnly | CommandAction::NativePanel) => Err(format!(
             "Pi command `/{name}` needs Pi's TUI; attach with `space o a`"
         )),
-        Some(CommandAction::Compact) => {
-            Err("use `demi compact <agent>` or `/compact` in Demi".into())
-        }
+        Some(CommandAction::Compact) => Err("use `/compact` in Demi's input".into()),
         Some(CommandAction::Model) => {
             Err("use `demi model <agent> [provider/model]` or `/model` in Demi".into())
         }
-        Some(CommandAction::Thinking) => {
-            Err("use `demi thinking <agent> [level]` or `/thinking` in Demi".into())
-        }
+        Some(CommandAction::Thinking) => Err("use `/thinking` in Demi's input".into()),
         // Pi runs these only in its interactive screen; as a prompt they would
         // become model text. Demi's input runs them over RPC.
         Some(

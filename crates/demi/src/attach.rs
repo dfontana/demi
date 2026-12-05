@@ -50,7 +50,7 @@ pub(crate) fn run(paths: &Paths, mut client: Client, agent: &AgentRow, force: bo
     )?;
     outln!(
         "{}",
-        describe(&status, &format!("run `demi attach {id}` to reconnect"))
+        describe(&status, &format!("run `demi ops attach {id}` to reconnect"))
     );
     if let Some(detail) = &status.notice {
         outln!("Demi: {detail}");
@@ -157,7 +157,7 @@ fn begin_or_cancel(
             Cancel::TooLate if interrupt => eprintln!("too late to cancel; attaching now"),
             Cancel::TooLate => {
                 return Err(format!(
-                    "too late to cancel the attach; run `demi attach {name}` to reach it"
+                    "too late to cancel the attach; run `demi ops attach {name}` to reach it"
                 ));
             }
             Cancel::Failed(e) if interrupt => {
@@ -165,7 +165,7 @@ fn begin_or_cancel(
             }
             Cancel::Failed(e) => {
                 return Err(format!(
-                    "could not cancel the attach: {e}; run `demi attach {name}` or `demi attach --release {name}` once demid answers"
+                    "could not cancel the attach: {e}; run `demi ops attach {name}` or `demi ops attach --release {name}` once demid answers"
                 ));
             }
         }

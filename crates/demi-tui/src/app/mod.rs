@@ -1435,10 +1435,10 @@ impl App {
                 "demi: quit before the attach to {name} was sent. Demi did not start this attach."
             ),
             AttachPhase::Waiting => format!(
-                "demi: quit while the attach request for {name} was waiting. The lease status is not confirmed; quitting did not cancel the request. Inspect {name} before trying another action. If the handoff became ready, `demi attach {name}` reaches the interactive session."
+                "demi: quit while the attach request for {name} was waiting. The lease status is not confirmed; quitting did not cancel the request. Inspect {name} before trying another action. If the handoff became ready, `demi ops attach {name}` reaches the interactive session."
             ),
             AttachPhase::Ready => format!(
-                "demi: quit before demid confirmed handback from the attach to {name}. Inspect the agent before resuming. If its interactive session is still running, `demi attach {name}` reconnects."
+                "demi: quit before demid confirmed handback from the attach to {name}. Inspect the agent before resuming. If its interactive session is still running, `demi ops attach {name}` reconnects."
             ),
         })
     }

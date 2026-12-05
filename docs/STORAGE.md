@@ -24,19 +24,19 @@ Use a separate target in shells outside Demi: pointing a shell at a Demi scope d
 List registered scopes and preview by exact ID:
 
 ```sh
-demi cache list
+demi ops cache
 scope_id='replace-with-an-id-from-the-list'
-demi cache prune "$scope_id"
+demi ops prune-cache "$scope_id"
 ```
 
 Review the checkout and clear any blockers before applying separately:
 
 ```sh
-demi cache prune "$scope_id" --apply
+demi ops prune-cache "$scope_id" --apply
 ```
 
 Prune preserves source, sessions, logs and durable state. Stop live and queued users, return attach leases, and ensure no out-of-band builds are using the scope. Idle Pi still blocks prune; external checkouts also require clearing dormant agent claims. After a successful prune, the next scoped launch starts cold.
 
 Ordinary agent removal and a keep-directory forget leave the cache separately addressable. An eligible destructive workspace forget also tries to delete its independently verified cache. If cache deletion is partial, resolve the obstruction and explicitly retry the same scope; don't remove proof files or mount other storage into a disposable scope. Demi refuses a substituted path and does not list, migrate, adopt, scan for cleanup, or delete unmanaged directories.
 
-Use the matching CLI with the daemon: `cache.list` and CLI JSON now return only `entries`, which the previous storage CLI cannot decode against the new daemon.
+Use the matching CLI with the daemon: `demi ops cache` uses `cache.list`, and its JSON now returns only `entries`, which the previous storage CLI cannot decode against the new daemon.

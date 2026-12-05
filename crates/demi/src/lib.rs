@@ -33,7 +33,8 @@ use host::TuiHost;
 #[command(
     name = "demi",
     version,
-    about = "One terminal to direct many coding agents"
+    about = "One terminal to direct many coding agents",
+    after_help = "With no command, opens the interactive TUI."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -42,8 +43,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Open the interactive terminal UI.
-    Tui,
     /// Create a named director thread or replace the primary session.
     Director {
         #[command(subcommand)]
@@ -68,31 +67,10 @@ enum Cmd {
         #[arg(required = true, trailing_var_arg = true)]
         text: Vec<String>,
     },
-    /// Ask Pi to compact the session; instructions are optional.
-    Compact {
-        agent: String,
-        #[arg(value_name = "INSTRUCTIONS", trailing_var_arg = true, num_args = 0..)]
-        instructions: Vec<String>,
-    },
     /// List configured models or switch to provider/model.
     Model {
         agent: String,
         model: Option<String>,
-    },
-    /// List the current model's thinking levels or select one.
-    Thinking {
-        agent: String,
-        level: Option<String>,
-    },
-    /// Interrupt the current turn, cancelling open questions and the queue.
-    Interrupt {
-        #[arg(required = true, value_name = "AGENT")]
-        agents: Vec<String>,
-    },
-    /// Owner only: take back queued owner messages without interrupting the turn.
-    Dequeue {
-        #[arg(required = true, value_name = "AGENT")]
-        agents: Vec<String>,
     },
     /// Park agents (end their processes to free memory), or kill them.
     Stop {
@@ -135,8 +113,11 @@ enum Cmd {
         #[arg(long)]
         delete_dir: bool,
     },
-    /// Inspect and explicitly prune owner-managed build caches.
-    Cache(CacheCmd),
+    /// Exceptional operations for terminal recovery and cache maintenance.
+    Ops {
+        #[command(subcommand)]
+        action: OpsAction,
+    },
     /// Read repository boards as JSON: omit IDs to list boards, or supply a board and optional thread.
     RepoBoard(repo_board::ReadBoard),
     /// List open questions from all agents.
@@ -149,6 +130,18 @@ enum Cmd {
         #[arg(long)]
         cancel: bool,
     },
+    /// Run or manage the daemon. Without an action, runs it in the foreground.
+    Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonAction>,
+    },
+    /// Internal desktop notification helper, launched with the TUI's session environment.
+    #[command(name = "__notify", hide = true)]
+    Notify { summary: String, body: String },
+}
+
+#[derive(Subcommand)]
+enum OpsAction {
     /// Hand an agent to its own TUI; detaching does not release the lease.
     Attach {
         agent: String,
@@ -160,32 +153,19 @@ enum Cmd {
         #[arg(long, conflicts_with = "force")]
         release: bool,
     },
-    /// Run or manage the daemon. Without an action, runs it in the foreground.
-    Daemon {
-        #[command(subcommand)]
-        action: Option<DaemonAction>,
+    /// Interrupt the current turn, cancelling open questions and the queue.
+    Interrupt {
+        #[arg(required = true, value_name = "AGENT")]
+        agents: Vec<String>,
     },
-    /// Internal desktop notification helper, launched with the TUI's session environment.
-    #[command(name = "__notify", hide = true)]
-    Notify { summary: String, body: String },
-}
-
-#[derive(Args)]
-struct CacheCmd {
-    #[command(subcommand)]
-    action: CacheAction,
-}
-
-#[derive(Subcommand)]
-enum CacheAction {
     /// List managed cache scopes.
-    List {
+    Cache {
         /// Print the inventory as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Preview a cache prune; deletion requires --apply.
-    Prune {
+    PruneCache {
         #[arg(value_name = "SCOPE_ID")]
         scope_id: String,
         /// Delete the selected cache if it is eligible.
@@ -346,7 +326,7 @@ fn exit_code(result: Result<()>) -> i32 {
 
 fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
     match cmd {
-        None | Some(Cmd::Tui) => demi_tui::run(TuiHost::new(paths.clone())),
+        None => demi_tui::run(TuiHost::new(paths.clone())),
         Some(Cmd::Daemon { action: None }) => {
             demi_daemon::Config::from_env().and_then(demi_daemon::run)
         }
@@ -354,10 +334,13 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
             action: Some(action),
         }) => daemon(paths, action),
         Some(Cmd::Notify { summary, body }) => notify(&summary, &body),
-        Some(Cmd::Attach {
-            agent,
-            force,
-            release,
+        Some(Cmd::Ops {
+            action:
+                OpsAction::Attach {
+                    agent,
+                    force,
+                    release,
+                },
         }) => {
             let mut client = Client::connect(paths)?;
             let agent = resolve(&mut client, &agent)?;
@@ -466,30 +449,54 @@ mod tests {
 
     #[test]
     fn cache_cli_defaults_to_preview_and_supports_json() {
-        let cli = Cli::try_parse_from(["demi", "cache", "prune", "ws-123"]).unwrap();
+        let cli = Cli::try_parse_from(["demi", "ops", "prune-cache", "ws-123"]).unwrap();
         assert!(matches!(
             cli.cmd,
-            Some(Cmd::Cache(CacheCmd {
-                action: CacheAction::Prune {
+            Some(Cmd::Ops {
+                action: OpsAction::PruneCache {
                     scope_id,
                     apply: false,
                     json: false,
                 }
-            })) if scope_id == "ws-123"
+            }) if scope_id == "ws-123"
         ));
-        let cli = Cli::try_parse_from(["demi", "cache", "prune", "repo-123", "--apply", "--json"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "demi",
+            "ops",
+            "prune-cache",
+            "repo-123",
+            "--apply",
+            "--json",
+        ])
+        .unwrap();
         assert!(matches!(
             cli.cmd,
-            Some(Cmd::Cache(CacheCmd {
-                action: CacheAction::Prune {
+            Some(Cmd::Ops {
+                action: OpsAction::PruneCache {
                     scope_id,
                     apply: true,
                     json: true,
                 }
-            })) if scope_id == "repo-123"
+            }) if scope_id == "repo-123"
         ));
-        assert!(Cli::try_parse_from(["demi", "cache", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["demi", "ops", "cache", "--json"]).is_ok());
+        for retired in [
+            &["demi", "tui"][..],
+            &["demi", "compact", "worker"][..],
+            &["demi", "thinking", "worker"][..],
+            &["demi", "dequeue", "worker"][..],
+            &["demi", "attach", "worker"][..],
+            &["demi", "interrupt", "worker"][..],
+            &["demi", "cache", "list"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(retired.iter().copied()).is_err(),
+                "{retired:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["demi", "ops", "cache", "list"]).is_err());
+        assert!(Cli::try_parse_from(["demi", "ops", "cache", "inventory"]).is_err());
+        assert!(Cli::try_parse_from(["demi", "ops", "prune-cache", "ws-123", "--apply"]).is_ok());
     }
 
     #[test]
@@ -501,5 +508,51 @@ mod tests {
         );
         let help = Cli::command().render_help().to_string();
         assert!(!help.contains("__notify"), "{help}");
+    }
+
+    #[test]
+    fn cli_help_keeps_tui_entry_and_only_the_promised_flat_ops_surface() {
+        let help = Cli::command().render_help().to_string();
+        for visible in ["daemon", "ls", "stop", "resume", "ops"] {
+            assert!(help.contains(visible), "missing {visible}: {help}");
+        }
+        assert!(
+            help.contains("With no command, opens the interactive TUI."),
+            "missing the no-command TUI entry point: {help}"
+        );
+        for retired in [
+            "tui",
+            "compact",
+            "thinking",
+            "dequeue",
+            "attach",
+            "interrupt",
+            "cache",
+        ] {
+            assert!(
+                !help
+                    .lines()
+                    .any(|line| line.starts_with(&format!("  {retired}"))),
+                "retired top-level command {retired} still visible: {help}"
+            );
+        }
+        let mut command = Cli::command();
+        let ops = command.find_subcommand_mut("ops").unwrap();
+        let ops_help = ops.render_help().to_string();
+        for visible in ["attach", "interrupt", "cache", "prune-cache"] {
+            assert!(ops_help.contains(visible), "missing {visible}: {ops_help}");
+        }
+        let cache_help = ops
+            .find_subcommand_mut("cache")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(cache_help.contains("--json"), "{cache_help}");
+        assert!(
+            !cache_help
+                .lines()
+                .any(|line| line.starts_with("  inventory")),
+            "{cache_help}"
+        );
     }
 }

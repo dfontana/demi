@@ -87,11 +87,11 @@ impl Actor {
                 return Err(if l.status.state == LeaseState::Releasing {
                     format!(
                         "an attach to {name} is already waiting for its turn to settle; \
-                         run `demi attach --release {name}` to cancel it"
+                         run `demi ops attach --release {name}` to cancel it"
                     )
                 } else {
                     format!(
-                        "{name} is returning from an attach; run `demi attach {name}` again in a moment"
+                        "{name} is returning from an attach; run `demi ops attach {name}` again in a moment"
                     )
                 });
             }
@@ -119,7 +119,8 @@ impl Actor {
                     "{name} failed: {reason}; its workspace is {state}, so `demi remove {name}` and dispatch it again"
                 ),
                 None => format!(
-                    "{name} failed: {reason}; `demi send` or `demi resume` relaunches it, then attach"
+                    "{name} failed: {reason}; `demi send` or `demi resume` relaunches it, then attach with ID: `demi ops attach {}`",
+                    self.id.0
                 ),
             });
         }

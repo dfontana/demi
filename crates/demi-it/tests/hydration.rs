@@ -51,7 +51,7 @@ impl World {
 
     fn begin_attach(&self, id: &str) {
         let _ = fs::remove_file(self.path(&format!("home/finish-{id}")));
-        let attached = self.command().args(["attach", id]).output().unwrap();
+        let attached = self.command().args(["ops", "attach", id]).output().unwrap();
         assert!(
             attached.status.success(),
             "{}",

@@ -253,7 +253,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
             .any(|arg| arg == "--append-system-prompt")
     );
 
-    let first = world.ok(&["attach", "--force", "w1"]);
+    let first = world.ok(&["ops", "attach", "--force", "w1"]);
     assert!(first.contains("lease retained"), "{first}");
     let launches = world.wait_for_pi_launches(2);
     assert_eq!(option(&launches[1], "--model"), "provider/dispatch-model");
@@ -272,7 +272,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
         String::from_utf8_lossy(&denied.stderr)
     );
 
-    let second = world.ok(&["attach", "w1"]);
+    let second = world.ok(&["ops", "attach", "w1"]);
     assert!(second.contains("lease retained"), "{second}");
     let calls = world.host_calls();
     assert_eq!(calls.len(), 2, "each CLI attach runs one foreground client");
@@ -297,7 +297,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     assert_eq!(calls[2]["inherited"], "keep-this-env");
 
     // The escape hatch refuses while the interactive Pi holds the session.
-    let refused = world.demi(&["attach", "--release", "w1"]);
+    let refused = world.demi(&["ops", "attach", "--release", "w1"]);
     assert!(!refused.status.success());
     assert!(
         ["lock", "is live"]
@@ -308,14 +308,14 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     );
     // Quitting Pi returns the agent at once; no "lease retained".
     fs::write(world.path("home/quit-pi"), "").unwrap();
-    let quit = world.ok(&["attach", "w1"]);
+    let quit = world.ok(&["ops", "attach", "w1"]);
     assert!(!quit.contains("lease retained"), "{quit}");
     assert!(
         quit.contains("lease returned to Demi") || quit.contains("back under Demi"),
         "{quit}"
     );
     world.idle_polled("w1");
-    let none = world.demi(&["attach", "--release", "w1"]);
+    let none = world.demi(&["ops", "attach", "--release", "w1"]);
     assert!(
         String::from_utf8_lossy(&none.stderr).contains("no active attach lease"),
         "{}",
@@ -348,7 +348,7 @@ fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
     assert_eq!(director, ["subagent,other_tool"], "{launches:?}");
 
     // The interactive (attached) director launch excludes them too.
-    let attached = world.ok(&["attach", "Demi"]);
+    let attached = world.ok(&["ops", "attach", "Demi"]);
     assert!(attached.contains("lease retained"), "{attached}");
     let launches = world.wait_for_pi_launches(3);
     assert_eq!(
@@ -362,7 +362,7 @@ fn replacing_an_attached_director_is_refused_without_creating_a_second() {
     let world = World::new();
     world.ok(&["director", "new"]);
     world.idle_polled("director");
-    let attached = world.ok(&["attach", "director"]);
+    let attached = world.ok(&["ops", "attach", "director"]);
     assert!(attached.contains("lease retained"), "{attached}");
     assert_eq!(world.rows()[0]["lifecycle"]["state"], "attached");
 
@@ -626,7 +626,7 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
     let result_file = cwd.join("command-result.json");
     let output = world
         .cmd(BIN)
-        .args(["attach", "--force", "w1"])
+        .args(["ops", "attach", "--force", "w1"])
         .env("HOME", &home)
         .env("DEMI_RUNTIME_DIR", &runtime)
         .env("CARRY", "inherited-value")
@@ -677,7 +677,7 @@ fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
 
     let mut waiting = world
         .cmd(BIN)
-        .args(["attach", "w1"])
+        .args(["ops", "attach", "w1"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -695,10 +695,10 @@ fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
     // Once its begin is in, a second attach names the CLI command that
     // cancels the first.
     wait_releasing(&world);
-    let again = world.demi(&["attach", "w1"]);
+    let again = world.demi(&["ops", "attach", "w1"]);
     let again = String::from_utf8_lossy(&again.stderr);
     assert!(
-        again.contains("already waiting") && again.contains("`demi attach --release w1`"),
+        again.contains("already waiting") && again.contains("`demi ops attach --release w1`"),
         "{again}"
     );
     // That attach does not wait, so it does not say it does.
@@ -746,7 +746,7 @@ fn hangup_during_the_wait_cancels_the_pending_handoff() {
     }
     let waiting = world
         .cmd(BIN)
-        .args(["attach", "w1"])
+        .args(["ops", "attach", "w1"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -796,7 +796,7 @@ fn ctrl_c_too_late_to_cancel_attaches_instead_of_hiding_pi() {
     fs::write(world.path("home/zmx-slow-create"), "").unwrap();
     let attach = world
         .cmd(BIN)
-        .args(["attach", "w1"])
+        .args(["ops", "attach", "w1"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -834,7 +834,7 @@ fn ctrl_c_before_the_zmx_client_takes_the_terminal_still_ends_the_attach() {
         use std::os::unix::process::CommandExt;
         world
             .cmd(BIN)
-            .args(["attach", "w1"])
+            .args(["ops", "attach", "w1"])
             .process_group(0)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

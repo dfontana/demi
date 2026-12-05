@@ -1,7 +1,6 @@
 //! End-to-end TUI tests over portable Unix PTYs and a maintained VT100 parser.
 use std::fs;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,7 +10,7 @@ use serde_json::{Value, json};
 mod common;
 #[path = "common/pty.rs"]
 mod pty;
-use common::{BIN, Client, WAIT, World};
+use common::{Client, WAIT, World};
 use common::{pi_pid, process_alive};
 use pty::{ScriptedPeer, TuiPty, kill_pid, terminal_mode, wait_for_world};
 
@@ -1816,7 +1815,7 @@ fn quitting_during_an_attach_wait_explains_the_retained_lease() {
         screen.contains("The lease status is not confirmed"),
         "{screen}"
     );
-    assert!(screen.contains("`demi attach w1`"), "{screen}");
+    assert!(screen.contains("`demi ops attach w1`"), "{screen}");
     assert!(
         screen.contains("quitting did not cancel the request"),
         "{screen}"
@@ -2474,10 +2473,12 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
     terminal.wait_for("initial command catalog", Duration::from_secs(12), |_| {
         log_has("\"command\":\"get_commands\"")
     });
-    let mut compact = world.cmd(BIN);
-    compact.args(["compact", "director"]);
-    compact.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let compact = compact.spawn().unwrap();
+    let socket = world.runtime().join("demid.sock");
+    let director_id = director["id"].as_str().unwrap().to_owned();
+    let compact = thread::spawn(move || {
+        let mut client = Client::new(&socket);
+        client.ok("agents.compact", json!({"id":director_id}));
+    });
     terminal.wait_for("external compaction starts", Duration::from_secs(12), |t| {
         log_has("\"type\":\"compaction_start\"")
             && world.row("director")["status"] == "compacting"
@@ -2490,12 +2491,7 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
         |t| t.shown("currently compacting") && t.shown("preserved draft"),
     );
     gate.release();
-    let output = compact.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    compact.join().unwrap();
     world.idle("director");
     terminal.key(b"\r");
     terminal.wait_for("retained draft is sent", Duration::from_secs(12), |t| {

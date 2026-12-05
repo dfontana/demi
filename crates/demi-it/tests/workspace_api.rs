@@ -646,7 +646,7 @@ fn lifecycle_commands_take_several_agents_and_carry_on_past_a_failure() {
     }
 
     assert_eq!(
-        world.ok(&["interrupt", "x", "y"]),
+        world.ok(&["ops", "interrupt", "x", "y"]),
         "x: interrupted\ny: interrupted\n"
     );
     let out = world.demi(&["stop", "x", "nope", "y", "x"]);
@@ -1400,7 +1400,7 @@ fn a_cache_delete_failure_still_forgets_the_workspace_and_names_the_path() {
     let list = world.jj(&repo, &["workspace", "list"]);
     assert!(!list.contains("demi-stuck"), "{list}");
     world.restart();
-    world.ok(&["cache", "prune", stuck_id, "--apply"]);
+    world.ok(&["ops", "prune-cache", stuck_id, "--apply"]);
     assert!(!stuck_cache.exists());
 }
 
@@ -1523,7 +1523,7 @@ fn recycled_cache_inode_cannot_supply_a_missing_generation_witness() {
             metadata.ino()
         ),
     );
-    let blocked = world.demi(&["cache", "prune", &scope, "--apply"]);
+    let blocked = world.demi(&["ops", "prune-cache", &scope, "--apply"]);
     assert!(!blocked.status.success());
     assert!(
         String::from_utf8_lossy(&blocked.stderr).contains("witness"),
@@ -1585,9 +1585,9 @@ fn owner_prunes_a_retained_workspace_cache_and_resumes_cold() {
     assert_eq!(entries.len(), 1, "{list}");
     assert_eq!(list.as_object().unwrap().len(), 1, "{list}");
     let list_json: serde_json::Value =
-        serde_json::from_str(&world.ok(&["cache", "list", "--json"])).unwrap();
+        serde_json::from_str(&world.ok(&["ops", "cache", "--json"])).unwrap();
     assert_eq!(list_json, list);
-    let display = world.ok(&["cache", "list"]);
+    let display = world.ok(&["ops", "cache"]);
     assert!(display.contains(cache.to_str().unwrap()), "{display}");
     for neighbor in ["ws", "repo", "owner-files"] {
         assert!(
@@ -1605,7 +1605,7 @@ fn owner_prunes_a_retained_workspace_cache_and_resumes_cold() {
         .current_dir(&source)
         .env("DEMI_AGENT_ID", lead["id"].as_str().unwrap())
         .env("DEMI_SOCKET", world.path("rt/demid.sock"))
-        .args(["cache", "prune", id, "--apply"])
+        .args(["ops", "prune-cache", id, "--apply"])
         .output()
         .unwrap();
     assert!(!worker_denied.status.success());
@@ -1626,18 +1626,18 @@ fn owner_prunes_a_retained_workspace_cache_and_resumes_cold() {
     assert!(!blocked["entry"]["blockers"].as_array().unwrap().is_empty());
     assert!(
         !world
-            .demi(&["cache", "prune", id, "--apply"])
+            .demi(&["ops", "prune-cache", id, "--apply"])
             .status
             .success()
     );
     assert!(cache.join("scratch/output").is_file());
     world.ok(&["stop", "joined", "--kill"]);
-    world.ok(&["cache", "prune", id]);
+    world.ok(&["ops", "prune-cache", id]);
     assert!(
         cache.join("scratch/output").is_file(),
         "preview is read-only"
     );
-    world.ok(&["cache", "prune", id, "--apply"]);
+    world.ok(&["ops", "prune-cache", id, "--apply"]);
     assert!(!cache.exists());
     for neighbor in ["ws", "repo", "owner-files"] {
         assert_eq!(
@@ -1700,13 +1700,13 @@ fn queued_join_blocks_cache_prune_even_if_the_creator_is_dormant() {
     assert!(!preview["entry"]["blockers"].as_array().unwrap().is_empty());
     assert!(
         !world
-            .demi(&["cache", "prune", id, "--apply"])
+            .demi(&["ops", "prune-cache", id, "--apply"])
             .status
             .success()
     );
     assert!(Path::new(&cache).is_dir());
     world.ok(&["stop", "queued", "--kill"]);
-    world.ok(&["cache", "prune", id, "--apply"]);
+    world.ok(&["ops", "prune-cache", id, "--apply"]);
     assert!(!Path::new(&cache).exists());
 }
 
@@ -1739,13 +1739,13 @@ fn shared_checkout_cache_survives_a_dormant_claim_but_not_owner_prune() {
     world.ok(&["stop", "external", "--kill"]);
     assert!(
         !world
-            .demi(&["cache", "prune", id, "--apply"])
+            .demi(&["ops", "prune-cache", id, "--apply"])
             .status
             .success()
     );
     world.ok(&["remove", "external"]);
     assert!(Path::new(&cache).exists());
-    world.ok(&["cache", "prune", id, "--apply"]);
+    world.ok(&["ops", "prune-cache", id, "--apply"]);
     assert!(!Path::new(&cache).exists() && repo.join("seed.txt").is_file());
 }
 

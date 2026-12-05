@@ -83,7 +83,7 @@ pub(crate) enum AttachReleaseError {
     TooLate,
     /// A harness holds the session lock; `agent` names the agent to attach.
     #[error(
-        "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi attach {agent}`, otherwise the handoff is still finishing: retry in a moment"
+        "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi ops attach {agent}`, otherwise the handoff is still finishing: retry in a moment"
     )]
     SessionLocked { agent: String },
     #[error("zmx session {session} is live; attach and quit Pi first")]

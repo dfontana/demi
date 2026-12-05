@@ -416,7 +416,7 @@ fn inbox_answer_and_parked_agent_relaunch_follow_explicit_pi_records() {
 }
 
 #[test]
-fn dequeue_returns_owner_followups_and_interrupt_ends_the_same_turn() {
+fn ops_interrupt_ends_the_turn_and_clears_queued_followups() {
     let world = World::sandbox();
     world.expect_case("worker", vec![held_prompt("hold this turn")]);
     world.expect_case(
@@ -424,8 +424,6 @@ fn dequeue_returns_owner_followups_and_interrupt_ends_the_same_turn() {
         vec![queued_prompt("do this next"), clear_queue("do this next")],
     );
     world.expect_case("worker", vec![
-        queued_prompt("and this"),
-        clear_queue("and this"),
         json!({"expect":{"type":"abort"},"emit":[
             {"record":{"type":"message_start","message":{"role":"assistant"}}},
             {"record":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"partial before interrupt"}}},
@@ -441,31 +439,17 @@ fn dequeue_returns_owner_followups_and_interrupt_ends_the_same_turn() {
     });
     world.ok(&["send", "--follow-up", "w1", "do", "this", "next"]);
     assert_eq!(
-        world.ok(&["dequeue", "w1"]),
-        "w1: cleared from the queue: do this next\nw1: dequeued\n"
-    );
-    assert_eq!(
-        world.row("w1")["status"],
-        "thinking",
-        "dequeue does not abort"
-    );
-
-    world.ok(&["send", "--follow-up", "w1", "and", "this"]);
-    assert_eq!(
-        world.ok(&["interrupt", "w1"]),
-        "w1: cleared from the queue: and this\nw1: interrupted\n"
+        world.ok(&["ops", "interrupt", "w1"]),
+        "w1: cleared from the queue: do this next\nw1: interrupted\n"
     );
     world.idle("w1");
     let show = world.ok(&["show", "w1"]);
     assert!(show.contains("partial before interrupt"), "{show}");
-    assert!(
-        !show.contains("do this next") && !show.contains("and this"),
-        "{show}"
-    );
+    assert!(!show.contains("do this next"), "{show}");
 }
 
 #[test]
-fn dequeue_can_pull_queued_work_and_finish_the_original_confirmation() {
+fn dequeue_via_owner_rpc_preserves_a_pending_confirmation() {
     let world = World::sandbox();
     let mut script = confirm_case(
         "wait for confirmation",
@@ -478,8 +462,6 @@ fn dequeue_can_pull_queued_work_and_finish_the_original_confirmation() {
         clear_empty_queue(),
         queued_prompt("do this next"),
         clear_queue("do this next"),
-        queued_prompt("and this"),
-        clear_queue("and this"),
         response,
     ]);
     world.expect_case("worker", script);
@@ -490,8 +472,13 @@ fn dequeue_can_pull_queued_work_and_finish_the_original_confirmation() {
     let inbox = world.ok(&["inbox"]);
     assert!(inbox.contains("w1  Continue?"), "{inbox}");
     let request_id = inbox.split_whitespace().next().unwrap().to_owned();
+    let id = world.row("w1")["id"].as_str().unwrap().to_owned();
 
-    assert_eq!(world.ok(&["dequeue", "w1"]), "w1: dequeued\n");
+    let mut client = world.client();
+    assert_eq!(
+        client.ok("agents.dequeue", json!({"id":id})),
+        json!({"cleared":[]})
+    );
     assert_eq!(
         world.ok(&["inbox"]),
         inbox,
@@ -499,27 +486,14 @@ fn dequeue_can_pull_queued_work_and_finish_the_original_confirmation() {
     );
     world.ok(&["send", "--follow-up", "w1", "do", "this", "next"]);
     assert_eq!(
-        world.ok(&["dequeue", "w1"]),
-        "w1: cleared from the queue: do this next\nw1: dequeued\n"
+        client.ok("agents.dequeue", json!({"id":id})),
+        json!({"cleared":["do this next"]})
     );
     assert_eq!(
         world.ok(&["inbox"]),
         inbox,
         "dequeue does not answer the dialog"
     );
-
-    world.ok(&["send", "--follow-up", "w1", "and", "this"]);
-    let mixed = world.demi(&["dequeue", "w1", "missing"]);
-    assert!(!mixed.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&mixed.stdout),
-        "w1: cleared from the queue: and this\nw1: dequeued\n"
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&mixed.stderr),
-        "missing: not dequeued: no agent named missing\ndemi: 1 of 2 agents not dequeued\n"
-    );
-    assert_eq!(world.ok(&["inbox"]), inbox);
 
     assert_eq!(world.ok(&["answer", &request_id, "YES"]), "");
     world.idle("w1");
@@ -529,14 +503,11 @@ fn dequeue_can_pull_queued_work_and_finish_the_original_confirmation() {
             .any(|line| line == "finished the original turn"),
         "{show}"
     );
-    assert!(
-        !show.contains("do this next") && !show.contains("and this"),
-        "{show}"
-    );
+    assert!(!show.contains("do this next"), "{show}");
 }
 
 #[test]
-fn compact_model_and_thinking_cli_controls_use_current_pi_rpc_shapes() {
+fn model_cli_control_uses_current_pi_rpc_shapes() {
     let world = World::sandbox();
     let mut telemetry = common::pi_telemetry();
     telemetry.as_array_mut().unwrap().retain(|exchange| {
@@ -573,10 +544,6 @@ fn compact_model_and_thinking_cli_controls_use_current_pi_rpc_shapes() {
         state("fake-1", "minimal"),
         common::pi_text_exchange("open controls", "ready"),
         session_stats(100_000),
-        rpc_reply(
-            json!({"type":"compact","customInstructions":"preserve the plan"}),
-            json!({"success":true,"data":{"summary":"fake summary","tokensBefore":10,"estimatedTokensAfter":2}}),
-        ),
         models(),
         levels(),
         state("fake-1", "minimal"),
@@ -585,50 +552,24 @@ fn compact_model_and_thinking_cli_controls_use_current_pi_rpc_shapes() {
             json!({"success":true,"data":{"provider":"fake","id":"fake-2"}}),
         ),
         state("fake-2", "minimal"),
-        models(),
-        levels(),
-        state("fake-2", "minimal"),
-        rpc_reply(
-            json!({"type":"set_thinking_level","level":"high"}),
-            json!({"success":true}),
-        ),
-        state("fake-2", "high"),
         common::pi_text_exchange("after fake/fake-2", "ok: after fake/fake-2"),
         session_stats(200_000),
         rpc_reply(
             json!({"type":"set_model","provider":"fake","modelId":"fake-1"}),
             json!({"success":true,"data":{"provider":"fake","id":"fake-1"}}),
         ),
-        state("fake-1", "high"),
+        state("fake-1", "minimal"),
         common::pi_text_exchange("after fake/fake-1", "ok: after fake/fake-1"),
         session_stats(100_000)
     ]}));
     world.ok(&["dispatch", "open controls"]);
     world.idle("w1");
 
-    assert!(
-        world
-            .ok(&["compact", "w1", "preserve", "the", "plan"])
-            .contains("w1: compacted (10 tokens before; ~2 after)")
-    );
-
     let listed = world.ok(&["model", "w1"]);
     assert!(listed.contains("w1: current model fake/fake-1"), "{listed}");
     assert!(listed.contains("fake/fake-2"), "{listed}");
     let changed = world.ok(&["model", "w1", "fake/fake-2"]);
     assert!(changed.contains("w1: model fake/fake-2"), "{changed}");
-
-    let levels = world.ok(&["thinking", "w1"]);
-    assert!(levels.contains("w1: thinking minimal"), "{levels}");
-    assert!(
-        levels.contains("off · minimal · low · medium · high"),
-        "{levels}"
-    );
-    assert!(
-        world
-            .ok(&["thinking", "w1", "high"])
-            .contains("w1: thinking high")
-    );
 
     world.ok(&["send", "w1", "after fake/fake-2"]);
     let fake2 = world.until("w1", "observe fake-2 context", |row| {
@@ -1122,7 +1063,7 @@ fn failed_isolated_dispatch_shows_recovery_and_removal_advice() {
         }),
         "{ls}"
     );
-    let attach = world.demi(&["attach", "bad"]);
+    let attach = world.demi(&["ops", "attach", "bad"]);
     assert!(!attach.status.success());
     let error = String::from_utf8_lossy(&attach.stderr);
     assert!(
@@ -1150,19 +1091,21 @@ fn failed_dispatch_without_workspace_keeps_send_and_resume_advice() {
     world
         .extra_env
         .push(("DEMI_PI_COMMAND".into(), json!([missing_pi]).to_string()));
-    world.ok(&["dispatch", "--shared", "--name", "plain", "hi"]);
-    let plain = world.until("plain", "failed without workspace", |row| {
+    let name = "plain worker";
+    world.ok(&["dispatch", "--shared", "--name", name, "hi"]);
+    let plain = world.until(name, "failed without workspace", |row| {
         row["lifecycle"]["state"] == "failed"
     });
     assert!(plain["workspaceId"].is_null());
-    let attach = world.demi(&["attach", "plain"]);
+    let id = plain["id"].as_str().unwrap();
+    let attach = world.demi(&["ops", "attach", id]);
     assert!(!attach.status.success());
     let expected = format!(
-        "demi: plain failed: {}; `demi send` or `demi resume` relaunches it, then attach\n",
+        "demi: {name} failed: {}; `demi send` or `demi resume` relaunches it, then attach with ID: `demi ops attach {id}`\n",
         plain["lifecycle"]["message"].as_str().unwrap()
     );
     assert_eq!(String::from_utf8_lossy(&attach.stderr), expected);
-    assert_eq!(world.ok(&["remove", "plain"]), "plain: removed\n");
+    assert_eq!(world.ok(&["remove", name]), "plain worker: removed\n");
 }
 
 #[test]

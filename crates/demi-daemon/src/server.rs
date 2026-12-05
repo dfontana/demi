@@ -2401,7 +2401,7 @@ mod tests {
                     agent: "scout".into(),
                 },
                 RpcError::ATTACH_SESSION_LOCKED,
-                "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi attach scout`, otherwise the handoff is still finishing: retry in a moment",
+                "a harness still holds the agent's session lock; if Pi is attached, quit it from `demi ops attach scout`, otherwise the handoff is still finishing: retry in a moment",
             ),
             (
                 AttachReleaseError::ZmxSessionLive {
