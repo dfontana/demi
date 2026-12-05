@@ -755,12 +755,36 @@ fn workspaces_are_named_after_the_agent_with_an_id_suffix_on_collision() {
     assert!(names.lines().any(|n| n == want), "{names}");
 }
 
+fn rewrite_workspace_parent(world: &World, repo: &Path, workspace: &Path, seed: &str) {
+    // Rewrite the parent in the default checkout, not the worker's `@`.
+    // Verify the failure mode of the old admission snapshot without repair.
+    let old = fs::read_to_string(workspace.join("seed.txt")).unwrap();
+    world.jj(repo, &["new", "main"]);
+    fs::write(repo.join("seed.txt"), seed).unwrap();
+    world.jj(repo, &["squash"]);
+    let probe = world
+        .cmd("jj")
+        .current_dir(workspace)
+        .args([
+            "--config=snapshot.auto-update-stale=false",
+            "util",
+            "snapshot",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&probe.stderr);
+    assert!(
+        !probe.status.success() && stderr.contains("working copy is stale"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(workspace.join("seed.txt")).unwrap(), old);
+}
+
 #[test]
-fn stale_workspace_refuses_diff_turn_and_relaunch_until_the_owner_updates_it() {
+fn stale_live_send_recovers_once_and_preserves_dirty_edits_in_jj() {
     let world = World::new();
-    world.config("[limits]\nmax_running = 1\n");
-    let repo = world.repo("stale");
-    // Even a repository opt-in must not silently repair the agent's workspace.
+    let repo = world.repo("stale-live");
+    // A repo setting must not enable recovery on passive diff.
     world.jj(
         &repo,
         &[
@@ -771,98 +795,213 @@ fn stale_workspace_refuses_diff_turn_and_relaunch_until_the_owner_updates_it() {
             "true",
         ],
     );
-    dispatch_isolated(&world, &repo, "worker");
+    let id = dispatch_isolated(&world, &repo, "worker");
     let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
-    fs::write(workspace.join("done.txt"), "agent work\n").unwrap();
-    expect_task(&world, "record it", "recorded edit");
-    world.ok(&["send", "worker", "record it"]);
-    world.until("worker", "settle with the edit", |row| {
-        row["status"] == "idle" && row["diffstat"]["files"] == 1
-    });
+    let old_change = world.change_id(&workspace, "@");
+    rewrite_workspace_parent(&world, &repo, &workspace, "rewritten\n");
+    fs::write(workspace.join("dirty.txt"), "unsnapshotted agent edit\n").unwrap();
+    let default_commit = world.commit_id(&repo, "@");
+    fs::write(repo.join("owner.txt"), "unrelated unsnapshotted edit\n").unwrap();
 
-    world.jj(&repo, &["squash", "--from", "demi-worker@", "--into", "@"]);
-    assert_eq!(
-        fs::read_to_string(repo.join("done.txt")).unwrap(),
-        "agent work\n"
-    );
     let diff = world.demi(&["diff", "worker"]);
-    assert!(!diff.status.success());
     let stderr = String::from_utf8_lossy(&diff.stderr);
     assert!(
-        stderr.contains(workspace.to_str().unwrap()) && stderr.contains("update-stale"),
+        !diff.status.success() && stderr.contains("update-stale"),
         "{stderr}"
     );
-    world.until("worker", "show stale", |row| row["workspaceStale"] == true);
-    let refused = world.demi(&["send", "worker", "do not start a turn"]);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("workspace update-stale"));
-    assert!(workspace.join("done.txt").exists());
-    let ls = world.ok(&["ls"]);
-    assert!(ls.contains("stale"), "{ls}");
-
-    // Staleness is separate from the persisted Active state. Reconciliation
-    // must not auto-update it; the next turn probes it again after restart.
-    world.ok(&["daemon", "restart"]);
-    assert!(world.row("worker").get("workspaceStale").is_none());
     assert_eq!(
-        sql(&world, "SELECT state FROM workspaces"),
-        json!([["active"]])
+        fs::read_to_string(workspace.join("seed.txt")).unwrap(),
+        "base\n"
     );
-    let launches = sql(&world, "SELECT COUNT(*) FROM launches");
-    let refused = world.demi(&["send", "worker", "do not relaunch"]);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("workspace update-stale"));
-    assert!(workspace.join("done.txt").exists());
-    assert_eq!(sql(&world, "SELECT COUNT(*) FROM launches"), launches);
-    assert!(world.row("worker").get("held").is_none()); // synchronous refusal wasn't accepted
+    world.until("worker", "show stale", |row| row["workspaceStale"] == true);
 
-    // Queue ordinary input to the dormant worker. Once admitted, refusal
-    // happens before the child or prompt; accepted text stays held for retry.
-    let hold = "hold capacity for stale retry";
+    let prompt = "live delivery after parent rewrite";
+    expect_task(&world, prompt, "live prompt handled");
+    world.ok(&["send", "worker", prompt]);
+    let show = show_until(&world, "worker", "live prompt handled");
+    assert_eq!(show.matches(prompt).count(), 1, "{show}");
+    world.until("worker", "clear the stale flag", |row| {
+        row["status"] == "idle" && row.get("workspaceStale").is_none()
+    });
+    assert_eq!(
+        fs::read_to_string(workspace.join("seed.txt")).unwrap(),
+        "rewritten\n"
+    );
+    assert_eq!(
+        world.commit_id(&repo, "@"),
+        default_commit,
+        "do not snapshot the default checkout"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("owner.txt")).unwrap(),
+        "unrelated unsnapshotted edit\n"
+    );
+
+    // Native JJ recovery preserves this edit in a divergent commit, not @.
+    let preserved = world.commit_id(
+        &repo,
+        &format!("divergent() & change_id({old_change}) & files(dirty.txt)"),
+    );
+    assert_eq!(preserved.len(), 40, "{preserved}");
+    assert_eq!(
+        world.jj(
+            &repo,
+            &[
+                "--ignore-working-copy",
+                "file",
+                "show",
+                "-r",
+                &preserved,
+                "dirty.txt"
+            ]
+        ),
+        "unsnapshotted agent edit\n"
+    );
+    assert!(!workspace.join("dirty.txt").exists());
+    world.check_script_exit("worker");
+    assert!(!world.agent_dir(&id).join("events.2.log").exists());
+}
+
+#[test]
+fn stale_parked_send_resume_and_deferred_send_refresh_at_admission() {
+    let world = World::new();
+    world.config("[limits]\nmax_running = 1\n");
+    let repo = world.repo("stale-parked");
+    let id = dispatch_isolated(&world, &repo, "worker");
+    let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
+    let park = |launch| {
+        world.ok(&["stop", "worker"]);
+        world.until("worker", "park", |r| r["lifecycle"]["state"] == "parked");
+        world.assert_script_exit(&id, launch);
+    };
+
+    park(1);
+    rewrite_workspace_parent(&world, &repo, &workspace, "before parked send\n");
+    let parked = "parked delivery";
+    expect_task(&world, parked, "parked prompt handled");
+    world.ok(&["send", "worker", parked]);
+    let show = show_until(&world, "worker", "parked prompt handled");
+    assert_eq!(show.matches(parked).count(), 1, "{show}");
+    assert_eq!(
+        fs::read_to_string(workspace.join("seed.txt")).unwrap(),
+        "before parked send\n"
+    );
+    park(2);
+
+    let hold = "hold capacity for deferred launch";
     world.expect_case("worker", vec![held_task(hold)]);
     world.ok(&World::dispatch_args(&repo, "main", "blocker", hold));
     world.until("blocker", "hold the only slot", |r| {
         r["status"] == "thinking"
     });
-    let launches = sql(&world, "SELECT COUNT(*) FROM launches");
-    assert!(
-        world
-            .ok(&["send", "worker", "the accepted text"])
-            .contains("queued")
-    );
+    let first = "first deferred message";
+    let second = "second deferred message";
+    for (prompt, response) in [(first, "first handled"), (second, "second handled")] {
+        expect_task(&world, prompt, response);
+        assert!(world.ok(&["send", "worker", prompt]).contains("queued"));
+    }
+    // The checkout can become stale after the sends are already accepted.
+    rewrite_workspace_parent(&world, &repo, &workspace, "after enqueue\n");
+    assert!(!world.agent_dir(&id).join("events.3.log").exists());
     world.ok(&["stop", "blocker", "--kill"]);
-    world.until("worker", "hold refused input", |r| {
-        r["lifecycle"]["state"] == "failed" && r["held"] == 1 && r["workspaceStale"] == true
-    });
-    assert_eq!(sql(&world, "SELECT COUNT(*) FROM launches"), launches);
-    assert!(!world.ok(&["show", "worker"]).contains("the accepted text"));
-
-    // Ordinary owner jj honors the repository opt-in, unlike every Demi command.
-    let native = world
-        .cmd("jj")
-        .current_dir(&workspace)
-        .arg("status")
-        .output()
-        .unwrap();
+    let show = show_until(&world, "worker", "second handled");
+    assert_eq!(show.matches(first).count(), 1, "{show}");
+    assert_eq!(show.matches(second).count(), 1, "{show}");
     assert!(
-        native.status.success(),
-        "{}",
-        String::from_utf8_lossy(&native.stderr)
+        show.find(first).unwrap() < show.find(second).unwrap(),
+        "{show}"
     );
-    assert!(!workspace.join("done.txt").exists());
+    assert_eq!(
+        fs::read_to_string(workspace.join("seed.txt")).unwrap(),
+        "after enqueue\n"
+    );
+    assert!(world.idle("worker").get("held").is_none());
+    park(3);
 
-    expect_task(&world, "the accepted text", "handled after retry");
+    // A normal JJ conflict in the recovered target is not an admission error.
+    fs::write(workspace.join("seed.txt"), "agent side\n").unwrap();
+    world.ok(&["diff", "worker"]);
+    rewrite_workspace_parent(&world, &repo, &workspace, "default side\n");
+    assert_eq!(world.log_template(&workspace, "@", "conflict"), "true");
     world.ok(&["resume", "worker"]);
-    let show = show_until(&world, "worker", "handled after retry");
-    assert_eq!(show.matches("the accepted text").count(), 1, "{show}");
-    let row = world.until("worker", "settle updated", |row| {
-        row["status"] == "idle"
-            && row.get("workspaceStale").is_none()
-            && row["diffstat"]["files"] == 0
-    });
-    assert!(row.get("held").is_none(), "{row}");
-    assert!(!workspace.join("done.txt").exists());
-    assert!(world.ok(&["diff", "worker"]).contains("(no changes)"));
+    world.idle("worker");
+    let seed = fs::read_to_string(workspace.join("seed.txt")).unwrap();
+    assert!(
+        seed.contains("agent side") && seed.contains("default side"),
+        "{seed}"
+    );
+    assert_eq!(world.log_template(&workspace, "@", "conflict"), "true");
+    park(4);
+    assert!(!world.agent_dir(&id).join("events.5.log").exists());
+}
+
+#[test]
+fn stale_unmanaged_shared_checkout_is_left_alone_on_send() {
+    let world = World::new();
+    let repo = world.repo("stale-default");
+    world.ok(&["ls"]);
+    rpc(
+        &world,
+        "agents.spawn",
+        json!({
+            "name": "shared", "role": "worker", "cwd": repo, "workspace": {"kind": "shared"}
+        }),
+    );
+    world.idle("shared");
+    let other = world.path("other-checkout");
+    world.jj(
+        &repo,
+        &["workspace", "add", "-r", "main", other.to_str().unwrap()],
+    );
+    rewrite_workspace_parent(&world, &other, &repo, "logical default parent\n");
+    let prompt = "shared send without repairing its checkout";
+    expect_task(&world, prompt, "shared prompt handled");
+    world.ok(&["send", "shared", prompt]);
+    let show = show_until(&world, "shared", "shared prompt handled");
+    assert_eq!(show.matches(prompt).count(), 1, "{show}");
+    assert_eq!(fs::read_to_string(repo.join("seed.txt")).unwrap(), "base\n");
+    world.check_script_exit("shared");
+}
+
+#[test]
+fn non_stale_jj_error_refuses_turn_and_relaunch_without_delivery() {
+    let world = World::new();
+    let repo = world.repo("snapshot-error");
+    let id = dispatch_isolated(&world, &repo, "worker");
+    let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
+    let config = |value| {
+        world.jj(
+            &repo,
+            &[
+                "config",
+                "set",
+                "--repo",
+                "snapshot.max-new-file-size",
+                value,
+            ],
+        )
+    };
+    let assert_refused = |prompt| {
+        let send = world.demi(&["send", "worker", prompt]);
+        let stderr = String::from_utf8_lossy(&send.stderr);
+        assert!(!send.status.success(), "{send:?}");
+        assert!(
+            stderr.contains(workspace.to_str().unwrap())
+                && stderr.contains("snapshot.max-new-file-size"),
+            "{stderr}"
+        );
+        assert!(!world.ok(&["show", "worker"]).contains(prompt));
+        assert!(!world.agent_dir(&id).join("events.2.log").exists());
+    };
+    config("invalid-size");
+    assert_refused("refused live text");
+    assert!(world.row("worker").get("workspaceStale").is_none());
+    // Keep the stop path independent from the snapshot failure under test.
+    config("0");
+    world.check_script_exit("worker");
+    config("invalid-size");
+    assert_refused("refused parked text");
+    assert!(world.row("worker").get("held").is_none());
 }
 
 fn dispatch_isolated_quiet(world: &World, repo: &Path, name: &str) -> Output {

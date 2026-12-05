@@ -2,8 +2,8 @@ use super::Actor;
 use crate::util::Result;
 
 impl Actor {
-    /// Check only a sole creator's verified workspace, between turns.
-    pub(super) async fn check_workspace_fresh(&mut self) -> Result<()> {
+    /// Snapshot only a sole creator's verified workspace, between turns.
+    pub(super) async fn prepare_workspace_for_turn(&mut self) -> Result<()> {
         let rec = self.record()?;
         let Some((ws, _guard)) = self.d.lock_launch_workspace(&rec).await? else {
             return Ok(());
@@ -17,10 +17,7 @@ impl Actor {
         {
             return Ok(());
         }
-        let (jj, path) = (self.d.cfg.jj.clone(), ws.path);
-        let result = tokio::task::spawn_blocking(move || jj.snapshot(&path))
-            .await
-            .map_err(crate::util::ctx("jj snapshot task"))?;
+        let result = self.d.cfg.jj.snapshot_for_admission(&ws.path).await;
         self.d.workspace_result(&ws.id, result)
     }
 

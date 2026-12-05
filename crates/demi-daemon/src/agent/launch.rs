@@ -149,7 +149,7 @@ impl Actor {
         }
         self.prepare_workspace().await?;
         let resume_notice = prompts.take_sender_prompt(&mut intent);
-        if let Err(error) = self.check_workspace_fresh().await {
+        if let Err(error) = self.prepare_workspace_for_turn().await {
             // The synchronous sender retries its own text. Keep only the
             // original interruption notice, which Failed won't regenerate.
             if let Some(text) = resume_notice {

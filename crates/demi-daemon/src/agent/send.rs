@@ -80,7 +80,7 @@ impl Actor {
                     return Err("parent relaunch queued for capacity".into());
                 }
             } else if self.ready_for_new_turn() {
-                self.check_workspace_fresh().await?;
+                self.prepare_workspace_for_turn().await?;
             }
             let codec = self.codec.as_mut().ok_or(AGENT_NOT_RUNNING)?;
             let command = match provenance {
@@ -471,8 +471,8 @@ impl Actor {
                 disposition = Disposition::Relaunched;
             } else {
                 if self.ready_for_new_turn() {
-                    // Probe only between turns, never during an active turn.
-                    self.check_workspace_fresh().await?;
+                    // Snapshot only between turns, never during an active turn.
+                    self.prepare_workspace_for_turn().await?;
                 }
                 // Messages a queued stop held (an attach since then launched
                 // without them) go ahead of this one, in their own modes.

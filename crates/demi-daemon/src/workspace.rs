@@ -1,20 +1,19 @@
 //! jj workspaces for isolated agents (DESIGN §9).
 //!
-//! Every jj command sets `snapshot.auto-update-stale=false`. Queries against
-//! the owner's repo use `--ignore-working-copy`, so Demi never snapshots the
-//! owner's own working copy; diffs run inside the agent's workspace so they
-//! see its unsnapshotted edits. Demi deletes a directory only if it created
-//! it and it lies under the workspaces root.
-//!
-//! One exception: `jj workspace add` must run with a working copy (jj 0.46
-//! fails it under `--ignore-working-copy`), so creating a non-nested
-//! workspace snapshots the owner's working copy, as any jj command would.
+//! Demi disables automatic stale recovery except for the snapshot before
+//! starting work in a verified, solely used managed workspace. Queries use
+//! `--ignore-working-copy`; diffs and forget can snapshot the managed checkout
+//! but do not recover it. Pinning a literal `@` and provisioning via
+//! `jj workspace add` can snapshot the source checkout without recovering it.
+//! Demi deletes a directory only if it created it under the workspaces root.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use demi_protocol::agent::Diffstat;
+use tokio::io::AsyncReadExt;
 
 /// Local board identity: a verified canonical owning checkout plus the
 /// filesystem identity of its `.jj/repo` directory (never a remote URL).
@@ -50,6 +49,8 @@ pub enum Error {
         "workspace {0} is stale; run `jj workspace update-stale` there, inspect any divergent commit containing unsaved edits, then retry"
     )]
     Stale(PathBuf),
+    #[error("jj admission snapshot for {path} failed: {}", .detail.trim())]
+    AdmissionSnapshot { path: PathBuf, detail: String },
     /// The base revset doesn't resolve to exactly one commit.
     #[error("bad base revision: {0}")]
     BadBase(String),
@@ -99,12 +100,9 @@ impl From<std::io::Error> for Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Arguments shared by every jj invocation Demi runs.
-const FIXED_ARGS: [&str; 4] = [
-    "--no-pager",
-    "--color=never",
-    "--config",
-    "snapshot.auto-update-stale=false",
-];
+const DISPLAY_ARGS: [&str; 2] = ["--no-pager", "--color=never"];
+const NO_STALE_RECOVERY: [&str; 2] = ["--config", "snapshot.auto-update-stale=false"];
+const ADMISSION_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The default base: the target repo's trunk.
 pub(crate) const DEFAULT_BASE: &str = "trunk()";
@@ -147,7 +145,8 @@ impl Jj {
         let out = command
             .arg("--repository")
             .arg(repo)
-            .args(FIXED_ARGS)
+            .args(DISPLAY_ARGS)
+            .args(NO_STALE_RECOVERY)
             .args(extra)
             .args(&args)
             .output()?;
@@ -180,7 +179,8 @@ impl Jj {
     fn root_output(&self, dir: &Path) -> Result<Vec<u8>> {
         let out = self
             .command()
-            .args(FIXED_ARGS)
+            .args(DISPLAY_ARGS)
+            .args(NO_STALE_RECOVERY)
             .args(["root", "--ignore-working-copy"])
             .current_dir(dir)
             .output()?;
@@ -537,6 +537,62 @@ impl Jj {
     /// Records the workspace's current files in its working-copy commit.
     pub fn snapshot(&self, path: &Path) -> Result<()> {
         self.run(path, &[], ["util", "snapshot"]).map(drop)
+    }
+
+    /// Snapshot just before a turn, allowing jj's normal stale recovery. The
+    /// caller holds the repo lock and has verified this owned workspace and
+    /// ruled out other Demi users. Do not use for observation or cleanup.
+    pub(crate) async fn snapshot_for_admission(&self, path: &Path) -> Result<()> {
+        let failure = |detail: String| Error::AdmissionSnapshot {
+            path: path.to_owned(),
+            detail,
+        };
+        let mut child = tokio::process::Command::from(self.command())
+            .current_dir(path)
+            .arg("--repository")
+            .arg(path)
+            .args(DISPLAY_ARGS)
+            .args([
+                "--config",
+                "snapshot.auto-update-stale=true",
+                "util",
+                "snapshot",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| failure(e.to_string()))?;
+        let mut stderr = child.stderr.take().expect("piped jj stderr");
+        let mut bytes = Vec::new();
+        let output = tokio::time::timeout(ADMISSION_SNAPSHOT_TIMEOUT, async {
+            tokio::try_join!(child.wait(), stderr.read_to_end(&mut bytes))
+        })
+        .await;
+        let diagnostic = |reason: String| {
+            let stderr = String::from_utf8_lossy(&bytes);
+            if stderr.trim().is_empty() {
+                failure(reason)
+            } else {
+                failure(format!("{reason}\n{}", stderr.trim_end()))
+            }
+        };
+        let reason = match output {
+            Ok(Ok((status, _))) if status.success() => return Ok(()),
+            Ok(Ok((status, _))) => return Err(diagnostic(status.to_string())),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => format!(
+                "timed out after {}s; jj may already have updated the working copy",
+                ADMISSION_SNAPSHOT_TIMEOUT.as_secs()
+            ),
+        };
+        // Do not leave a mutating jj process behind the repo lock.
+        child
+            .kill()
+            .await
+            .map_err(|e| diagnostic(format!("{reason}; stopping jj: {e}")))?;
+        Err(diagnostic(reason))
     }
 
     /// Forgets the jj workspace (and its git worktree, if colocated).

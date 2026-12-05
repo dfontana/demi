@@ -2513,6 +2513,18 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
             w.jj(&workspace, &["util", "snapshot"]);
             let wc = format!("{}@", c.row(&limited)["jjWorkspace"].as_str().unwrap());
             w.jj(&repo, &["squash", "--from", &wc, "--into", "@"]);
+            // Staleness alone no longer refuses an admitted launch. Fail
+            // JJ's snapshot for a separate reason to test durable holding.
+            w.jj(
+                &repo,
+                &[
+                    "config",
+                    "set",
+                    "--repo",
+                    "snapshot.max-new-file-size",
+                    "invalid-size",
+                ],
+            );
         }
         assert_eq!(c.row(&limited)["lifecycle"]["state"], "queued");
         assert!(!w.agent_dir(&limited).join("launch.2.json").exists());
@@ -2522,12 +2534,19 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
         // A pre-writer refusal changes the lifecycle to Failed: retry cannot
         // rederive the original rate-limit notice, so both prompts must survive.
         if action == "resume" {
-            c.until(&limited, "hold stale continuation and followup", |r| {
-                r["lifecycle"]["state"] == "failed" && r["held"] == 2 && r["workspaceStale"] == true
-            });
+            c.until(
+                &limited,
+                "hold continuation and followup on snapshot error",
+                |r| r["lifecycle"]["state"] == "failed" && r["held"] == 2,
+            );
             assert!(!w.agent_dir(&limited).join("launch.2.json").exists());
-            w.jj(&workspace, &["workspace", "update-stale"]);
+            assert!(workspace.join("work.txt").is_file());
+            w.jj(
+                &repo,
+                &["config", "unset", "--repo", "snapshot.max-new-file-size"],
+            );
             c.ok("agents.resume", json!({"id":limited}));
+            assert!(!workspace.join("work.txt").exists());
             assert!(wait(|| c
                 .user_texts(&limited)
                 .last()
@@ -2570,9 +2589,9 @@ fn configured_rate_limit_continuations_wait_in_fifo_and_keep_normalized_origin()
 }
 
 #[test]
-fn stale_immediate_send_keeps_only_the_rate_limit_notice_for_retry() {
+fn failed_snapshot_on_immediate_send_keeps_only_the_rate_limit_notice_for_retry() {
     let mut w = World::new();
-    let repo = w.init_repo("immediate-stale", "seed", "base\n", true);
+    let repo = w.init_repo("immediate-snapshot-error", "seed", "base\n", true);
     error_case(&w, "worker", "original task", "429 rate limit");
     w.start();
     let mut c = w.client();
@@ -2581,16 +2600,21 @@ fn stale_immediate_send_keeps_only_the_rate_limit_notice_for_retry() {
         json!({"role":"worker","cwd":repo,"task":"original task",
         "workspace":{"kind":"isolated","base":"main"}}),
     );
-    let row = c.until(&id, "rate limited", |r| {
+    c.until(&id, "rate limited", |r| {
         r["lifecycle"]["reason"] == "rate_limited"
     });
     wait_for_child_exit(pi_pid(&w, &id, 1));
     let notice = common::pi_resume_text(&w, &id, 1, "the previous turn stopped on a rate limit");
-    let workspace = Path::new(row["cwd"].as_str().unwrap());
-    fs::write(workspace.join("work.txt"), "worker\n").unwrap();
-    w.jj(workspace, &["util", "snapshot"]);
-    let wc = format!("{}@", row["jjWorkspace"].as_str().unwrap());
-    w.jj(&repo, &["squash", "--from", &wc, "--into", "@"]);
+    w.jj(
+        &repo,
+        &[
+            "config",
+            "set",
+            "--repo",
+            "snapshot.max-new-file-size",
+            "invalid-size",
+        ],
+    );
 
     let error = c
         .request("agents.send", json!({"id":id,"text":"refused input"}))
@@ -2599,11 +2623,14 @@ fn stale_immediate_send_keeps_only_the_rate_limit_notice_for_retry() {
         error["message"]
             .as_str()
             .unwrap()
-            .contains("workspace update-stale")
+            .contains("snapshot.max-new-file-size")
     );
     assert!(!w.agent_dir(&id).join("launch.2.json").exists());
     assert_eq!(c.row(&id)["held"], 1);
-    w.jj(workspace, &["workspace", "update-stale"]);
+    w.jj(
+        &repo,
+        &["config", "unset", "--repo", "snapshot.max-new-file-size"],
+    );
     text_case(&w, &notice, "interruption noted");
     text_case(&w, "replacement input", "retried");
     c.ok("agents.send", json!({"id":id,"text":"replacement input"}));

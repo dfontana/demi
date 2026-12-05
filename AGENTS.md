@@ -12,7 +12,7 @@
 - Linux and macOS are equally first-class; no Windows. You develop on Linux; the release workflow runs the full test suite on Linux x64 and builds and smoke-tests archives on the three native runners. The owner's real-Mac check is still required for interactive macOS validation. Write no hand-written OS-specific code paths (`cfg(target_os)`): use cross-Unix crates (`nix` POSIX APIs, `notify-rust`, `arboard`, tokio). Use XDG paths on both OSes. If an OS-specific branch seems unavoidable, stop and raise it with the owner.
 - Respect the [architecture boundary](docs/DESIGN.md#3-architecture-boundary). Only `demi-adapters` knows harness wire formats, and rendering sees only `demi-protocol` types. The Pi bridge stays thin and uses types generated from the Rust schema.
 - Harness session files are the truth. One writer per session (the attach lease). Never replay or auto-resume work. Persist intent before external work, and reconcile on start.
-- Every jj command Demi runs sets `snapshot.auto-update-stale=false`. Never delete a directory Demi didn't create.
+- Only the admission snapshot for an eligible, verified Demi-owned workspace enables `snapshot.auto-update-stale`; all other Demi jj commands disable it. Never delete a directory Demi didn't create.
 - Make no sandbox or security claims: agents run with the owner's authority. Distinguish source checks and offline tests from live evidence. Ask before expanding the owner-defined product boundaries.
 
 ## Validation
