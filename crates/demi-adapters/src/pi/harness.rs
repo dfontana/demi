@@ -103,15 +103,15 @@ pub struct PiHarness {
     pub data: PathBuf,
 }
 
+/// `DEMI_PI_COMMAND` (a JSON string array) overrides `pi`.
+pub fn pi_command(scope: demi_protocol::env::CommandEnv) -> Result<Vec<String>, String> {
+    demi_protocol::env::command_override("DEMI_PI_COMMAND", "pi", scope)
+}
+
 impl PiHarness {
-    /// `DEMI_PI_COMMAND` (a JSON string array) overrides `pi`.
     pub fn from_env(data: &Path) -> Result<Self, String> {
-        let command = match std::env::var("DEMI_PI_COMMAND") {
-            Ok(s) => serde_json::from_str(&s).map_err(|e| format!("DEMI_PI_COMMAND: {e}"))?,
-            Err(_) => vec!["pi".into()],
-        };
         Ok(PiHarness {
-            command,
+            command: pi_command(demi_protocol::env::CommandEnv::Daemon)?,
             data: data.to_owned(),
         })
     }

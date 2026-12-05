@@ -27,6 +27,36 @@ pub const CACHE_DIR: &str = "DEMI_CACHE_DIR";
 pub const SCRATCH_DIR: &str = "DEMI_SCRATCH_DIR";
 pub const ARTIFACT_STAGE: &str = "DEMI_ARTIFACT_STAGE";
 
+#[derive(Clone, Copy)]
+pub enum CommandEnv {
+    /// Keep the daemon's existing fallback for non-Unicode overrides.
+    Daemon,
+    /// Report non-Unicode overrides instead of claiming to check the default.
+    Caller,
+}
+
+/// Parse a command prefix without interpreting it as shell input.
+pub fn command_override(
+    var: &str,
+    default: &str,
+    scope: CommandEnv,
+) -> Result<Vec<String>, String> {
+    match std::env::var(var) {
+        Ok(value) => serde_json::from_str(&value)
+            .map_err(|_| format!("{var} must be a JSON array of strings")),
+        Err(std::env::VarError::NotUnicode(_)) if matches!(scope, CommandEnv::Caller) => {
+            Err(format!("{var} must be UTF-8"))
+        }
+        Err(_) => Ok(vec![default.into()]),
+    }
+}
+
+/// Only validate the executable here, not the arguments supplied to a wrapper.
+pub fn has_command_program(argv: &[String]) -> bool {
+    argv.first()
+        .is_some_and(|program| !program.trim().is_empty() && !program.contains('\0'))
+}
+
 /// Cargo's legacy environment alias for `build.target-dir`.
 pub const CARGO_TARGET_DIR: &str = "CARGO_TARGET_DIR";
 /// Cargo's config-key environment spelling for `build.target-dir`.

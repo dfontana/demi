@@ -11,6 +11,7 @@ mod attach;
 mod board;
 mod client;
 mod commands;
+mod doctor;
 mod exec;
 mod host;
 mod review;
@@ -91,7 +92,7 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<DaemonAction>,
     },
-    /// Exceptional operations for terminal recovery and cache maintenance.
+    /// Diagnose infrastructure, recover terminal sessions, and maintain managed caches.
     #[command(subcommand)]
     Repair(RepairAction),
     /// Internal desktop notification helper, launched with the TUI's session environment.
@@ -199,6 +200,8 @@ enum DataAction {
 
 #[derive(Subcommand)]
 enum RepairAction {
+    /// Check paths, runtime executables, and an existing daemon without changing state.
+    Doctor,
     /// Inspect and prune managed cache scopes.
     #[command(subcommand)]
     Cache(CacheAction),
@@ -402,6 +405,7 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
             action: Some(action),
         }) => daemon(paths, action),
         Some(Cmd::Notify { summary, body }) => notify(&summary, &body),
+        Some(Cmd::Repair(RepairAction::Doctor)) => doctor::run(paths),
         Some(Cmd::Repair(RepairAction::Attach {
             agent,
             id,
@@ -617,6 +621,7 @@ mod tests {
             ("daemon status", ""),
             ("daemon stop", ""),
             ("daemon restart", ""),
+            ("repair doctor", ""),
             ("repair cache ls", "--json"),
             ("repair cache prune", "scope"),
             ("repair attach", "--id ID"),
@@ -667,6 +672,7 @@ mod tests {
         assert!(short.contains("With no command, opens the interactive TUI."));
         assert!(short.contains("-h, --help") && short.contains("-V, --version"));
         assert!(short.contains("Preview a cache prune; deletion requires --apply"));
+        assert!(short.contains("Check paths, runtime executables, and an existing daemon"));
 
         let (_, rest) = short.split_once("Commands:\n").unwrap();
         let (tree, _) = rest.split_once("\n\nOptions:\n").unwrap();
@@ -758,6 +764,7 @@ mod tests {
             "agent remove --forget-workspace worker",
             "data inbox",
             "data artifacts list",
+            "doctor",
             "repair cache inventory",
             "repair prune-cache scope",
         ] {

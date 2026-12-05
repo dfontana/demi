@@ -18,6 +18,23 @@ The optional name affects the primary director, not its Pi `/name` label or peer
 - Pi session files and linked workspaces are under `$XDG_DATA_HOME/demi` (default `~/.local/share/demi`). Logs and build caches are not substitutes for session files or source backups.
 - The socket and Demi's zmx runtime default to `/tmp/demi-$UID`. If overriding with `DEMI_RUNTIME_DIR`, keep the path short. For alternate executables or wrappers, set `DEMI_PI_COMMAND` and `DEMI_ZMX_COMMAND` as nonempty JSON argv arrays in the daemon environment, not shell snippets.
 
+## Diagnose infrastructure
+
+Run `demi repair doctor` for a read-only report, even before starting Demi.
+It shows the effective paths, including the main SQLite file (SQLite may
+also maintain `-wal` and `-shm` sidecars), and checks Pi, jj, and zmx. If
+configured, it also checks curl for ntfy and the external review executable.
+These are runtime programs, not build tools such as Cargo or a separate
+SQLite CLI; SQLite is bundled in Demi.
+
+Executable checks use the caller's config, working directory, and `PATH`,
+not those of a running daemon or agent. For wrappers, Demi checks only the
+first argv entry. “Available” means an executable file was found; it does not
+verify versions, interpreters, wrapper targets, credentials, or services.
+The daemon check sends a short hello to the selected local socket if present;
+it never starts or stops the daemon, opens the database, or lists agents.
+Missing tools or an offline daemon are findings, not command failures.
+
 ## Review artifacts
 
 Artifact hosting is off unless you add a startup-only port and run

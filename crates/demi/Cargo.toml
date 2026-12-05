@@ -16,7 +16,7 @@ clap.workspace = true
 demi-daemon = { path = "../demi-daemon" }
 demi-protocol = { path = "../demi-protocol" }
 demi-tui = { path = "../demi-tui" }
-nix.workspace = true
+nix = { workspace = true, features = ["poll", "socket"] }
 notify-rust.workspace = true
 serde.workspace = true
 serde_json.workspace = true

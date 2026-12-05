@@ -251,9 +251,14 @@ impl Default for RawNotify {
     }
 }
 
-pub use crate::push::Ntfy;
+pub use crate::push::{NTFY_PROGRAM, Ntfy};
+pub use demi_adapters::pi::pi_command;
 
-pub(crate) fn config_path() -> Result<PathBuf> {
+pub fn zmx_command(scope: demi_protocol::env::CommandEnv) -> Result<Vec<String>> {
+    demi_protocol::env::command_override("DEMI_ZMX_COMMAND", "zmx", scope)
+}
+
+pub fn config_path() -> Result<PathBuf> {
     let xdg = Xdg::new().map_err(|e| format!("home directory: {e}"))?;
     Ok(xdg.config_dir().join("demi/config.toml"))
 }
@@ -264,6 +269,19 @@ pub(crate) fn settings_from_env() -> Result<Settings> {
 
 /// Client-only configuration: a single argv prefix implementing the tuicr CLI.
 pub fn external_review_command() -> Result<Vec<String>> {
+    let path = config_path()?;
+    let missing = || "Set [review] command = [\"tuicr\"] in Demi's config.toml".to_owned();
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            missing()
+        } else {
+            format!("read {}: {error}", path.display())
+        }
+    })?;
+    review_command(&path, &text)?.ok_or_else(missing)
+}
+
+fn review_command(path: &Path, text: &str) -> Result<Option<Vec<String>>> {
     #[derive(Deserialize)]
     struct ClientConfig {
         review: Option<ReviewConfig>,
@@ -274,25 +292,50 @@ pub fn external_review_command() -> Result<Vec<String>> {
         command: Vec<String>,
     }
 
-    let path = config_path()?;
-    let missing = || "Set [review] command = [\"tuicr\"] in Demi's config.toml".to_owned();
-    let text = std::fs::read_to_string(&path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            missing()
-        } else {
-            format!("read {}: {error}", path.display())
-        }
-    })?;
     let parsed: ClientConfig =
-        toml::from_str(&text).map_err(|error| config_parse_error(&path, &text, &error))?;
-    let command = parsed.review.ok_or_else(missing)?.command;
-    if command
-        .first()
-        .is_none_or(|program| program.trim().is_empty())
-    {
-        return Err(missing());
+        toml::from_str(text).map_err(|error| config_parse_error(path, text, &error))?;
+    let Some(review) = parsed.review else {
+        return Ok(None);
+    };
+    if !demi_protocol::env::has_command_program(&review.command) {
+        return Err("[review] command must name a nonempty executable".into());
     }
-    Ok(command)
+    Ok(Some(review.command))
+}
+
+pub struct OptionalCommands {
+    pub ntfy_configured: Result<bool>,
+    pub review: Result<Option<Vec<String>>>,
+}
+
+/// Inspect just the two features with optional external programs. Each uses
+/// its normal config parsing, independent of unrelated settings.
+pub fn optional_commands(path: &Path) -> Result<OptionalCommands> {
+    #[derive(Deserialize)]
+    struct NotifyConfig {
+        #[serde(default)]
+        notify: RawNotify,
+    }
+
+    // Don't read a directory, device or named pipe as configuration.
+    let read = match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => std::fs::read_to_string(path),
+        Ok(_) => return Err("config is not a regular file".into()),
+        Err(e) => Err(e),
+    };
+    match read {
+        Ok(text) => Ok(OptionalCommands {
+            ntfy_configured: toml::from_str::<NotifyConfig>(&text)
+                .map(|parsed| parsed.notify.ntfy.is_some())
+                .map_err(|_| "invalid notify config".into()),
+            review: review_command(path, &text),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(OptionalCommands {
+            ntfy_configured: Ok(false),
+            review: Ok(None),
+        }),
+        Err(_) => Err("could not read config".into()),
+    }
 }
 
 pub fn logs_from_env() -> Result<Logs> {

@@ -90,12 +90,6 @@ impl Config {
     /// Paths from the XDG environment. `DEMI_ZMX_COMMAND` (a JSON string
     /// array) overrides zmx; the harness reads its own overrides.
     pub fn from_env() -> Result<Config> {
-        let argv = |var: &str, default: Vec<String>| -> Result<Vec<String>> {
-            match std::env::var(var) {
-                Ok(s) => serde_json::from_str(&s).map_err(ctx(var)),
-                Err(_) => Ok(default),
-            }
-        };
         let exe = std::env::current_exe()
             .map_err(ctx("current exe"))?
             .to_string_lossy()
@@ -113,7 +107,7 @@ impl Config {
             paths,
             exec: vec![exe.clone(), ATTACH_EXEC_COMMAND.into()],
             harness,
-            zmx: argv("DEMI_ZMX_COMMAND", vec!["zmx".into()])?,
+            zmx: crate::config::zmx_command(demi_protocol::env::CommandEnv::Daemon)?,
             jj: Jj::default(),
             logs: settings.logs,
             limits,

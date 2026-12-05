@@ -67,7 +67,9 @@ pub(super) fn command(c: &mut Client, cmd: Cmd) -> Result<()> {
         Cmd::Daemon { .. }
         | Cmd::Notify { .. }
         | Cmd::Data(DataAction::Artifacts(_))
-        | Cmd::Repair(RepairAction::Attach { .. }) => unreachable!("handled before connecting"),
+        | Cmd::Repair(RepairAction::Doctor | RepairAction::Attach { .. }) => {
+            unreachable!("handled before connecting")
+        }
     }
 }
 

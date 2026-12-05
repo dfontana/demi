@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -22,6 +22,7 @@ use demi_protocol::env;
 use demi_protocol::ids::AgentId;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 mod api;
@@ -31,6 +32,7 @@ const START_LOCK_WAIT: Duration = Duration::from_secs(10);
 pub(crate) const START_POLL: Duration = Duration::from_millis(20);
 const CHILD_CLEANUP_WAIT: Duration = Duration::from_secs(1);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT_MS: u16 = 500;
 /// Overrides the ordinary call deadline in milliseconds (tests, diagnosis).
 const CALL_TIMEOUT_ENV: &str = "DEMI_RPC_TIMEOUT_MS";
 /// Methods whose reply may legitimately outlast [`CALL_TIMEOUT`] because the
@@ -156,7 +158,27 @@ fn inherited_agent_id(paths: &Paths) -> Option<AgentId> {
         .map(AgentId)
 }
 
+pub(super) enum DaemonProbe {
+    NoSocket,
+    Unreachable,
+    Incompatible,
+    Reachable,
+}
+
 impl Client {
+    /// Anonymous CLI hello only: no autostart, agent identity, presence or status inventory.
+    pub(super) fn probe(paths: &Paths) -> DaemonProbe {
+        let socket = paths.socket();
+        match fs::metadata(&socket) {
+            Ok(meta) if meta.file_type().is_socket() => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return DaemonProbe::NoSocket,
+            _ => return DaemonProbe::Unreachable,
+        }
+        connect_probe(&socket)
+            .and_then(probe_hello)
+            .unwrap_or(DaemonProbe::Unreachable)
+    }
+
     fn open(paths: &Paths) -> std::io::Result<Client> {
         Self::from_stream(UnixStream::connect(paths.socket())?, RpcTimeouts::default())
     }
@@ -429,6 +451,98 @@ impl Client {
         self.poisoned = true;
         let _ = self.r.shutdown(Shutdown::Both);
         let _ = self.w.shutdown(Shutdown::Both);
+    }
+}
+
+/// Don't let a full accept queue block the doctor before RPC timeouts apply.
+fn connect_probe(path: &std::path::Path) -> io::Result<UnixStream> {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    use nix::poll::{PollFd, PollFlags, poll};
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
+
+    let addr = UnixAddr::new(path)?;
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::empty(),
+        None,
+    )?;
+    fcntl(&fd, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+    let connected = connect(fd.as_raw_fd(), &addr);
+    let stream = UnixStream::from(fd);
+    match connected {
+        Ok(()) => {}
+        Err(Errno::EINPROGRESS) => {
+            let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLOUT)];
+            if poll(&mut fds, PROBE_TIMEOUT_MS)? == 0 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if let Some(error) = stream.take_error()? {
+                return Err(error);
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+// This one-shot connection expects only a small hello reply, not an event
+// stream. Bound the whole exchange (including trickled bytes) and its memory.
+fn probe_hello(mut stream: UnixStream) -> io::Result<DaemonProbe> {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(PROBE_TIMEOUT_MS));
+    let hello = Hello {
+        panel_launch: None,
+        client: ClientKind::Cli,
+        protocol_version: PROTOCOL_VERSION,
+        desktop_environment: None,
+        agent_id: None,
+    };
+    let id = 1;
+    let request = json!({"jsonrpc": "2.0", "id": id, "method": method::HELLO, "params": hello});
+    write_until(&mut stream, format!("{request}\n").as_bytes(), deadline)?;
+
+    let mut buf = [0_u8; 8192];
+    let mut used = 0;
+    while used < buf.len() {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        match stream.read(&mut buf[used..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(lf) = buf[used..used + n].iter().position(|&b| b == b'\n') {
+                    let reply: Value = serde_json::from_slice(&buf[..used + lf])?;
+                    return Ok(probe_reply(reply, id));
+                }
+                used += n;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(DaemonProbe::Unreachable)
+}
+
+fn probe_reply(reply: Value, id: u64) -> DaemonProbe {
+    if reply["jsonrpc"] != "2.0" || reply["id"] != id {
+        return DaemonProbe::Unreachable;
+    }
+    match (reply.get("result"), reply.get("error")) {
+        (Some(info), None) => match DaemonInfo::deserialize(info) {
+            Ok(info) if info.protocol_version == PROTOCOL_VERSION => DaemonProbe::Reachable,
+            Ok(_) => DaemonProbe::Incompatible,
+            Err(_) => DaemonProbe::Unreachable,
+        },
+        (None, Some(error))
+            if matches!(
+                RpcError::deserialize(error).ok().map(|e| e.code),
+                Some(RpcError::VERSION | RpcError::METHOD_NOT_FOUND)
+            ) =>
+        {
+            DaemonProbe::Incompatible
+        }
+        _ => DaemonProbe::Unreachable,
     }
 }
 

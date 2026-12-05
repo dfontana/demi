@@ -29,6 +29,7 @@ const fn default_settled_active_grace_seconds() -> u64 {
 const CURL_CONNECT_TIMEOUT_SECS: u64 = 5;
 const CURL_MAX_TIME_SECS: u64 = 10;
 const CURL_TIMEOUT: Duration = Duration::from_secs(CURL_MAX_TIME_SECS + 2);
+pub const NTFY_PROGRAM: &str = "curl";
 /// ntfy's normal priority; the only one Demi sends.
 const PRIORITY_HEADER: &str = "Priority: 3";
 /// The director name in a push body is cut to this many characters.
@@ -498,7 +499,7 @@ impl Default for PushService {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
-            curl: "curl".into(),
+            curl: NTFY_PROGRAM.into(),
             cancel: tokio::sync::watch::channel(false).0,
             tasks: Mutex::default(),
         }

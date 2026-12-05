@@ -25,7 +25,7 @@ cargo install --locked --path crates/demi
 demi
 ```
 
-The client starts the daemon when needed. When updating an existing installation, follow the [upgrade runbook](docs/OPERATIONS.md#upgrade-an-existing-runtime) before replacing the binary. Demi installs its Pi extension for its own launches; there is no separate Pi plugin installation.
+Run [`demi repair doctor`](docs/OPERATIONS.md#diagnose-infrastructure) to check the install without starting the daemon. The client starts the daemon when needed. When updating an existing installation, follow the [upgrade runbook](docs/OPERATIONS.md#upgrade-an-existing-runtime) before replacing the binary. Demi installs its Pi extension for its own launches; there is no separate Pi plugin installation.
 
 For repeated optimized builds of both the app and the integration-test helper:
 

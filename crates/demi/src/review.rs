@@ -49,12 +49,7 @@ impl Drop for Session {
 impl Session {
     fn new(paths: &Paths, lead: AgentId, target: ReviewTarget) -> Result<Self> {
         let viewer = demi_daemon::config::external_review_command()?;
-        let zmx = match std::env::var("DEMI_ZMX_COMMAND") {
-            Ok(value) => serde_json::from_str::<Vec<String>>(&value)
-                .map_err(|e| format!("DEMI_ZMX_COMMAND: {e}"))?,
-            Err(std::env::VarError::NotPresent) => vec!["zmx".into()],
-            Err(error) => return Err(format!("DEMI_ZMX_COMMAND: {error}")),
-        };
+        let zmx = demi_daemon::config::zmx_command(demi_protocol::env::CommandEnv::Caller)?;
         command(&zmx)?;
         // The CLI does not expose the full revision range of an existing saved
         // review. Do not adopt a pre-existing file on the strength of a short slug.
