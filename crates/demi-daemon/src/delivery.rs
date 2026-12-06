@@ -145,23 +145,49 @@ impl Claim {
             return None;
         }
         let lead = &self.deliveries.first()?.worker_id;
-        if self.deliveries.iter().any(|row| {
-            row.parent_id.as_ref() != Some(parent)
-                || &row.worker_id != lead
-                || row.status != TurnStatus::Done
-                || row.error.is_some()
-        }) {
-            return None;
-        }
-        // Settle-time proof rejects pending legacy and reparented rows.
-        self.d
-            .reg
-            .all_in_live_lead_lane(parent, lead, &self.ids())
-            .unwrap_or(false)
-            .then(|| ProjectResultProvenance {
+        let direct_lane = self.deliveries.iter().all(|row| {
+            row.parent_id.as_ref() == Some(parent)
+                && &row.worker_id == lead
+                && row.status == TurnStatus::Done
+                && row.error.is_none()
+        });
+        if direct_lane
+            // Preserve existing direct-lead batch classification exactly.
+            // Settle-time proof rejects pending legacy and reparented rows.
+            && self
+                .d
+                .reg
+                .all_in_live_lead_lane(parent, lead, &self.ids())
+                .unwrap_or(false)
+        {
+            return Some(ProjectResultProvenance {
                 root_id: parent.clone(),
                 lead_id: lead.clone(),
-            })
+            });
+        }
+
+        // Nested attribution is deliberately narrower than direct-lead
+        // attribution: one successful child settlement, with a canonical
+        // source and the exact frozen live parent/child edge. Mixed batches,
+        // legacy rows, and retargeted deliveries remain unlabelled.
+        if self.deliveries.len() != 1 {
+            return None;
+        }
+        let child = &self.deliveries[0];
+        (child.parent_id.as_ref() == Some(parent)
+            && child.status == TurnStatus::Done
+            && child.error.is_none()
+            && self
+                .d
+                .reg
+                .exact_live_child_result(parent, &child.worker_id, &child.id)
+                .unwrap_or(false))
+        .then(|| ProjectResultProvenance {
+            // The existing typed names represent this immediate edge on the
+            // child session: root_id is its parent, lead_id is the child.
+            root_id: parent.clone(),
+            lead_id: child.worker_id.clone(),
+        })
     }
 }
 impl Drop for Claim {
@@ -653,6 +679,7 @@ pub fn queued_text(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::daemon::test_support::{director_record, record, scratch_daemon, settle};
+    use demi_adapters::driver::Settlement;
     use demi_protocol::ids::Timestamp;
 
     #[test]
@@ -767,6 +794,133 @@ mod tests {
         assert_eq!(nested.deliveries.len(), 1);
         assert_eq!(nested.deliveries[0].worker_id, subagent.id);
         assert_eq!(nested.project_result(&root.id), None);
+    }
+
+    #[tokio::test]
+    async fn one_exact_nested_settlement_projects_as_its_parent_child_edge() {
+        let (_temp, d) = scratch_daemon();
+        let root = director_record("root".into());
+        d.reg.insert_agent(&root).unwrap();
+        let mut lead = record("lead".into());
+        lead.parent_id = Some(root.id.clone());
+        lead.spec.parent_id = lead.parent_id.clone();
+        d.reg.insert_agent(&lead).unwrap();
+        let mut first = record("first-child".into());
+        first.parent_id = Some(lead.id.clone());
+        first.spec.parent_id = first.parent_id.clone();
+        d.reg.insert_agent(&first).unwrap();
+        let mut second = record("second-child".into());
+        second.parent_id = Some(lead.id.clone());
+        second.spec.parent_id = second.parent_id.clone();
+        d.reg.insert_agent(&second).unwrap();
+
+        let settle_canonical = |child: &crate::registry::AgentRecord, seq: u64| {
+            d.reg
+                .settle(
+                    child,
+                    1,
+                    seq,
+                    Timestamp(seq),
+                    Settlement {
+                        source_message_id: Some(format!("assistant-{seq}")),
+                        text: format!("result {seq}"),
+                        status: TurnStatus::Done,
+                        error: None,
+                        usage: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        };
+        settle_canonical(&first, 1);
+        let one = wait(
+            d.clone(),
+            Some(lead.id.clone()),
+            WaitParams {
+                ids: Some(vec![first.id.clone()]),
+                timeout_ms: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(one.deliveries.len(), 1);
+        assert_eq!(
+            one.project_result(&lead.id),
+            Some(ProjectResultProvenance {
+                root_id: lead.id.clone(),
+                lead_id: first.id.clone(),
+            })
+        );
+        drop(one);
+
+        // A canonical settlement mixed with another result is not one exact
+        // source, even when both share the same live lead edge.
+        settle_canonical(&second, 2);
+        let mixed = wait(
+            d.clone(),
+            Some(lead.id.clone()),
+            WaitParams {
+                ids: Some(vec![first.id.clone(), second.id.clone()]),
+                timeout_ms: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(mixed.deliveries.len(), 2);
+        assert_eq!(mixed.project_result(&lead.id), None);
+        drop(mixed);
+
+        // Old or uncorrelated results do not gain provenance from their
+        // current ancestry alone, including when mixed with a canonical row.
+        let mut legacy = record("legacy-child".into());
+        legacy.parent_id = Some(lead.id.clone());
+        legacy.spec.parent_id = legacy.parent_id.clone();
+        d.reg.insert_agent(&legacy).unwrap();
+        settle(&d.reg, &legacy, 3, TurnStatus::Done, "legacy");
+        let stale_mixed = wait(
+            d.clone(),
+            Some(lead.id.clone()),
+            WaitParams {
+                ids: Some(vec![first.id.clone(), legacy.id.clone()]),
+                timeout_ms: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stale_mixed.deliveries.len(), 2);
+        assert_eq!(stale_mixed.project_result(&lead.id), None);
+        drop(stale_mixed);
+        let plain = wait(
+            d.clone(),
+            Some(lead.id.clone()),
+            WaitParams {
+                ids: Some(vec![legacy.id.clone()]),
+                timeout_ms: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain.project_result(&lead.id), None);
+
+        // A root replacement retargets direct delivery metadata but does not
+        // carry frozen child proof onto the new lead lane.
+        let first_row = d
+            .reg
+            .pending_deliveries()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.worker_id == first.id)
+            .unwrap();
+        let replacement = director_record("replacement-root".into());
+        d.reg
+            .replace_director(&root.id, &replacement, None, None)
+            .unwrap();
+        let stale = Claim {
+            d: d.clone(),
+            deliveries: vec![first_row],
+            owner_message: false,
+        };
+        assert_eq!(stale.project_result(&lead.id), None);
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod chat_header;
 mod feedback_layout;
 mod general;
 mod help;
+mod history_step;
 mod host;
 mod inbox;
 mod issue_export;
@@ -48,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::editor::{self, Editor};
 use crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
 use demi_protocol::agent::{AgentRow, Role};
+use demi_protocol::chat::{ChatBlockKey, ChatBlockKind};
 use demi_protocol::control::{AgentCommand, ModelsResult};
 use demi_protocol::daemon::{Notification, SendMode, TuiPresenceParams};
 use demi_protocol::event::{EventEnvelope, QueuedMessage, TranscriptEntry, WidgetPlacement};
@@ -155,7 +157,6 @@ const PICKER_WIDTH_PERCENT: u16 = 76;
 const PICKER_HEIGHT_PERCENT: u16 = 70;
 const INBOX_PROMPT_HEIGHT_PERCENT: u16 = 40;
 const LEADER_POPUP_WIDTH: u16 = 62;
-const TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS: u16 = 2;
 const PAGE_ROWS: usize = 10;
 const WHEEL_ROWS: usize = 3;
 /// Shown while a slash input waits for the agent's command catalog.
@@ -372,34 +373,68 @@ fn transcript_item_keys(entries: &[TranscriptEntry]) -> Vec<TranscriptItemKey> {
         .collect()
 }
 
-#[derive(Default)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ViewportKey {
+    Block(ChatBlockKey),
+    Native(TranscriptItemKey),
+}
+
+#[derive(Clone, Default)]
 struct TranscriptContext {
-    expanded: Vec<TranscriptItemKey>,
-    focused: Option<TranscriptItemKey>,
+    expanded: Vec<ViewportKey>,
+    focused: Option<ViewportKey>,
     scroll: usize,
+    anchor: Option<(ViewportKey, isize)>,
     follow_bottom: bool,
 }
 
 impl TranscriptContext {
-    fn capture(view: &TranscriptView, entries: &[TranscriptEntry], previous_max: usize) -> Self {
+    fn capture(
+        view: &TranscriptView,
+        entries: &[TranscriptEntry],
+        blocks: &HashMap<u64, ChatBlockKey>,
+        previous_max: usize,
+    ) -> Self {
         let keys = transcript_item_keys(entries);
+        let key = |id| {
+            blocks
+                .get(&id)
+                .cloned()
+                .map(ViewportKey::Block)
+                .or_else(|| keys.get(id as usize).cloned().map(ViewportKey::Native))
+        };
         Self {
-            expanded: view
-                .expanded
-                .iter()
-                .filter_map(|id| keys.get(*id as usize).cloned())
-                .collect(),
-            focused: view.focused.and_then(|id| keys.get(id as usize).cloned()),
+            expanded: view.expanded.iter().copied().filter_map(key).collect(),
+            focused: view.focused.and_then(key),
             scroll: view.scroll,
+            anchor: view.scroll_anchor().and_then(|anchor| {
+                let (id, offset) = anchor.parts();
+                Some((key(id)?, offset))
+            }),
             follow_bottom: view.scroll >= previous_max,
         }
     }
 
-    fn restore(self, view: &mut TranscriptView, entries: &[TranscriptEntry]) -> bool {
+    fn waits_for_index(&self) -> bool {
+        self.focused.iter().chain(self.anchor.as_ref().map(|(key, _)| key))
+            .any(|key| matches!(key, ViewportKey::Block(block) if block.kind == ChatBlockKind::Settlement))
+    }
+
+    fn restore(
+        self,
+        view: &mut TranscriptView,
+        entries: &[TranscriptEntry],
+        blocks: &HashMap<u64, ChatBlockKey>,
+    ) -> (bool, Option<demi_render::view::ScrollAnchor>) {
         let indices: HashMap<_, _> = transcript_item_keys(entries)
             .into_iter()
             .enumerate()
-            .map(|(index, key)| (key, index as u64))
+            .map(|(index, key)| (ViewportKey::Native(key), index as u64))
+            .chain(
+                blocks
+                    .iter()
+                    .map(|(index, key)| (ViewportKey::Block(key.clone()), *index)),
+            )
             .collect();
         view.expanded = self
             .expanded
@@ -411,7 +446,17 @@ impl TranscriptContext {
             .as_ref()
             .and_then(|key| indices.get(key).copied());
         view.scroll = self.scroll;
-        self.follow_bottom
+        let had_anchor = self.anchor.is_some();
+        let anchor = self.anchor.and_then(|(key, offset)| {
+            Some(demi_render::view::ScrollAnchor::from_parts(
+                *indices.get(&key)?,
+                offset,
+            ))
+        });
+        (
+            self.follow_bottom || (had_anchor && anchor.is_none()),
+            anchor,
+        )
     }
 }
 
@@ -683,9 +728,11 @@ struct TranscriptState {
     older: Option<TranscriptPosition>,
     older_due: bool,
     older_fetch: Option<TranscriptPosition>,
+    older_step: Option<history_step::OlderStep>,
     history_gap: bool,
     previous_max: usize,
     restore_follow_bottom: Option<bool>,
+    restore_anchor: Option<demi_render::view::ScrollAnchor>,
     /// The terminal confirmed kitty graphics at startup; `None` keeps every
     /// image and diagram as text, and nothing graphical is written.
     kitty: Option<Kitty>,
@@ -742,6 +789,8 @@ struct HitRects {
     /// The last draw hid the transcript behind Inbox or a native panel, so
     /// `transcript_inner` is stale and must not take clicks.
     transcript_hidden: bool,
+    /// Transcript bounds before the pager adds its own status row.
+    transcript_area: Rect,
     transcript_inner: Rect,
     input_rect: Rect,
     /// Where the popup was drawn and its first row's match index.
@@ -782,6 +831,7 @@ struct TranscriptDrag {
     end: (usize, usize),
     selectable: bool,
     moved: bool,
+    indicator: Option<general::ChatIndicatorPress>,
 }
 
 impl TranscriptDrag {
@@ -867,19 +917,19 @@ struct App {
     /// A successful create receipt can precede its subscribed row update.
     pending_root_focus: Option<AgentId>,
     /// Viewport and expansion state keyed by transcript owner across switches.
-    transcript_context: HashMap<AgentId, TranscriptContext>,
+    transcript_context: HashMap<(AgentId, bool), TranscriptContext>,
+    last_chat_presentation: HashMap<AgentId, bool>,
     focus: Focus,
     prior_focus: Focus,
     editor: Editor,
     inbox: InboxState,
     chat_header: chat_header::ChatHeader,
     project_attention: project_attention::ProjectAttention,
+    chat: general::Chat,
     board: BoardState,
     artifacts: Artifacts,
     panels: panel::Panels,
     transcript: TranscriptState,
-    /// Owners can switch any director to All activity without changing who receives input.
-    raw_general: HashSet<AgentId>,
     transcript_drag: Option<TranscriptDrag>,
     copied_until: Option<Instant>,
     clipboard: Box<dyn TextClipboard>,
@@ -951,17 +1001,18 @@ impl Default for App {
             root_selection: HashMap::new(),
             pending_root_focus: None,
             transcript_context: HashMap::new(),
+            last_chat_presentation: HashMap::new(),
             focus: Focus::Transcript,
             prior_focus: Focus::Transcript,
             editor: Editor::default(),
             inbox,
             chat_header: chat_header::ChatHeader::default(),
             project_attention: project_attention::ProjectAttention::default(),
+            chat: general::Chat::default(),
             board: BoardState::default(),
             artifacts: Artifacts::default(),
             panels: Default::default(),
             transcript,
-            raw_general: HashSet::new(),
             transcript_drag: None,
             copied_until: None,
             clipboard: Box::<SystemClipboard>::default(),
@@ -1123,7 +1174,7 @@ impl App {
     /// Caller-specific title invalidation and terminal error handling stay at
     /// the call sites; only visibility/presence and image bookkeeping is shared.
     fn begin_terminal_handoff(&mut self, worker: Option<&Worker>) {
-        self.close_project_reader();
+        self.cancel_chat_intent();
         self.visible = false;
         self.link.last_input_monotonic_ms = None;
         if self.link.reported_input_monotonic_ms.is_some() {
@@ -1279,7 +1330,8 @@ impl App {
     }
 
     fn terminal_resized(&mut self) {
-        self.invalidate_project_hits();
+        self.cancel_chat_intent();
+        self.project_layout_only();
         self.panels.reset_review();
         self.hit_rects = HitRects::default();
         self.transcript_drag = None;
@@ -1326,6 +1378,7 @@ impl App {
             }
             if std::mem::take(&mut self.transcript.model_changed) {
                 self.transcript.view.sync(self.transcript.model.entries());
+                self.rebuild_chat_keys();
                 self.dirty = true;
             }
             let now = Instant::now();
@@ -1493,7 +1546,7 @@ impl App {
         let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
         self.hit_rects = HitRects::default();
-        self.invalidate_project_hits();
+        self.clear_project_paint();
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
         self.chat_header.clear_buttons();
@@ -1544,30 +1597,21 @@ impl App {
             _ => false,
         };
         let mut hints = Vec::new();
-        if !typing && !self.chat_header.is_open() && !self.project_reader_open() {
+        if !typing && !self.chat_header.is_open() {
             hints.push("? help");
+        }
+        if self.global_shortcuts_available() && !self.chat_header.is_open() {
+            hints.push("q quit");
         }
         if self.focus == Focus::Transcript
             && !self.chat_header.is_open()
-            && self.general_transcript_selected()
+            && self.chat_transcript_selected()
         {
-            hints.push(
-                if self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|id| self.raw_general.contains(id))
-                {
-                    "v quiet General"
-                } else {
-                    "v all activity"
-                },
-            );
-        }
-        if self.global_shortcuts_available()
-            && !self.chat_header.is_open()
-            && !self.project_reader_open()
-        {
-            hints.push("q quit");
+            hints.push(if self.chat_all_activity() {
+                "v quiet"
+            } else {
+                "v all"
+            });
         }
         if !hints.is_empty() {
             lead.push(Span::styled(
@@ -1592,8 +1636,8 @@ impl App {
         frame.render_widget(Paragraph::new(Line::from(lead)), footer);
         self.draw_notice(frame, notice_area);
         if self.message.is_open() {
-            // A result can arrive while the reader owns input. Keep the
-            // queued form intact without painting it over the reader.
+            self.discard_indicator_drag();
+            self.discard_indicator_intent();
             self.draw_message(frame, body);
             self.draw_quit_confirmation(frame, body);
             return;
@@ -1627,17 +1671,6 @@ impl App {
             )
         };
         self.draw_chat_picker(frame, chooser);
-        let reply_area = if transcript.height >= 5 {
-            transcript
-        } else {
-            Rect::new(
-                body.x,
-                body.y + below_header,
-                body.width,
-                body.height - below_header,
-            )
-        };
-        self.draw_project_reader(frame, reply_area);
         self.draw_remove(frame, area);
         self.draw_director_create(frame, area);
         self.draw_quit_confirmation(frame, body);
@@ -1894,7 +1927,7 @@ impl App {
             );
             return notice;
         };
-        self.configure_general(&agent);
+        self.configure_chat(&agent);
         self.editor
             .set_viewport_width(editor::content_width(area.width));
         let desired_editor_height =
@@ -2178,19 +2211,23 @@ impl App {
             format!("{} · {percent} · {cost} · {tokens}", status_label(agent)),
             theme::MUTED,
         )];
-        if director && agent.parent_id.is_none() {
-            let mode = if self.raw_general.contains(&agent.id) {
-                "All activity"
-            } else {
-                "Quiet General"
-            };
-            second.insert(0, Span::styled(format!("{mode} · "), theme::ACCENT));
-        }
+        let mode = if self.chat_all_activity() {
+            "All"
+        } else {
+            "Quiet"
+        };
         if !director {
             second.push(Span::raw(format!(" · {diff}")));
         }
         if agent.workspace_stale {
             second.push(Span::styled(" · stale", theme::ATTENTION));
+        }
+        let mode = Span::styled(format!("{mode} · "), theme::ACCENT);
+        if director
+            || second.iter().map(Span::width).sum::<usize>() + mode.width()
+                <= usize::from(area.width)
+        {
+            second.insert(0, mode);
         }
         let model = Span::raw(format!(" · {model}"));
         let mut lines = self.chat_header_lines(area, agent, address, model, second);
@@ -2207,6 +2244,10 @@ impl App {
     }
 
     fn draw_transcript(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        if self.transcript.agent.is_some() && self.transcript.agent != self.selected {
+            self.hit_rects.transcript_hidden = true;
+            return;
+        }
         // Keep a one-cell gutter on either side without spending rows on a frame.
         let mut inner = Rect::new(
             area.x.saturating_add(1),
@@ -2214,6 +2255,8 @@ impl App {
             area.width.saturating_sub(2),
             area.height,
         );
+        self.hit_rects.transcript_area = area;
+        self.check_older_step();
         let history = if self.older_history_pending() {
             Some(Line::styled("Loading older history…", theme::ACCENT))
         } else if self.transcript.agent.is_some()
@@ -2233,25 +2276,9 @@ impl App {
             let strip = take_rows(&mut inner, 1);
             draw_feedback_rows(frame, strip, &[history]);
         }
-        let tail = self.project_tail_row(frame.area(), inner);
-        inner.height -= u16::from(tail.is_some());
+        self.layout_chat_transcript(inner);
         self.hit_rects.transcript_inner = inner;
-        let height = inner.height as usize;
-        self.transcript.view.graphics = self.transcript.kitty;
-        let was_at_bottom = self
-            .transcript
-            .restore_follow_bottom
-            .take()
-            .unwrap_or(self.transcript.view.scroll >= self.transcript.previous_max);
-        // Warm the layout cache before reading scroll bounds, visible rows and images.
-        self.transcript.view.layout(inner.width as usize);
-        let max_scroll = self.transcript.view.max_scroll(height);
-        if was_at_bottom {
-            self.transcript.view.scroll = max_scroll;
-        } else {
-            self.transcript.view.scroll = self.transcript.view.scroll.min(max_scroll);
-        }
-        self.transcript.previous_max = max_scroll;
+        let height = usize::from(inner.height);
         if self.transcript.kitty.is_some() && !self.feedback_overlay_open() && !self.panels.active()
         {
             self.transcript.frame_images = self.transcript.view.visible_images(height);
@@ -2288,7 +2315,33 @@ impl App {
                 toast,
             );
         }
-        self.draw_project_tail(frame, tail);
+    }
+
+    fn layout_chat_transcript(&mut self, inner: Rect) {
+        let view = &mut self.transcript.view;
+        view.graphics = self.transcript.kitty;
+        let was_at_bottom = self.transcript.restore_follow_bottom.take().unwrap_or(
+            self.transcript.older_step.is_none() && view.scroll >= self.transcript.previous_max,
+        );
+        let width = usize::from(inner.width);
+        // A resize must not move the logical anchor just because earlier
+        // rows wrap differently at the new width.
+        let anchor = self.transcript.restore_anchor.take().or_else(|| {
+            (view.layout_width() != Some(width))
+                .then(|| view.scroll_anchor())
+                .flatten()
+        });
+        view.layout(width);
+        let max_scroll = view.max_scroll(usize::from(inner.height));
+        if was_at_bottom {
+            view.scroll = max_scroll;
+        } else {
+            if let Some(anchor) = anchor {
+                view.restore_anchor(anchor);
+            }
+            view.scroll = view.scroll.min(max_scroll);
+        }
+        self.transcript.previous_max = max_scroll;
     }
 
     fn draw_picker(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {

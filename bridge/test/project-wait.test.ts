@@ -44,14 +44,13 @@ test("only the installed wait's exact successful direct RPC tool result bears it
   }]);
 });
 
-test("changed, failed, nested, non-director and attached results carry no witness", () => {
+test("changed, failed, mismatched and attached results carry no witness", () => {
   for (const [overrides, mode, director] of [
     [{ toolCallId: "different" }, "rpc", true],
     [{ toolName: "result" }, "rpc", true],
     [{ isError: true }, "rpc", true],
     [{ parentToolCallId: "outer" }, "rpc", true],
     [{ content: [{ type: "text", text: "rewritten" }] }, "rpc", true],
-    [{}, "rpc", false],
     [{}, "tui", true],
   ] as const) {
     const { marks, track, details, run } = fixture(director);
@@ -59,6 +58,30 @@ test("changed, failed, nested, non-director and attached results carry no witnes
     run(overrides, mode);
     assert.deepEqual(marks, []);
   }
+});
+
+test("a worker wait witnesses only one exact nested child settlement", () => {
+  const nested = {
+    ...result,
+    projectResult: { rootId: "lead", leadId: "nested" },
+    deliveries: [{
+      ...deliveries[0]!, id: "nested/1/2", workerId: "nested", parentId: "lead", workerName: "Subagent",
+    }],
+  };
+  const { marks, track, details, run } = fixture(false);
+  track("call-1", nested, details, renderedResults);
+  run();
+  assert.deepEqual(marks, [{ toolCallId: "call-1", projectResult: nested.projectResult,
+    sha256: createHash("sha256").update(renderedResults, "utf8").digest("hex"),
+  }]);
+
+  const mixedFixture = fixture(false);
+  mixedFixture.track("call-1", {
+    ...nested,
+    deliveries: [nested.deliveries[0]!, { ...nested.deliveries[0]!, workerId: "sibling" }],
+  }, mixedFixture.details, renderedResults);
+  mixedFixture.run();
+  assert.deepEqual(mixedFixture.marks, []);
 });
 
 test("legacy, empty, inconsistent and owner-interrupted wait replies stay unmarked", () => {

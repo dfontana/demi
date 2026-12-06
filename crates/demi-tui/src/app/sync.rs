@@ -4,8 +4,8 @@ use super::text::{session_summary, slash_parts};
 use super::tree::lifecycle_name;
 use super::{
     AgentDraft, App, AttachPhase, DirectorCreateDialog, Focus, Foreground, Hydration, Link,
-    NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerKind, RECONNECT, TranscriptContext,
-    clipboard_unavailable, disconnected_status,
+    NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerKind, RECONNECT, clipboard_unavailable,
+    disconnected_status,
 };
 use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
 use demi_protocol::agent::{Lifecycle, Role};
@@ -197,7 +197,9 @@ impl App {
     }
 
     pub(super) fn older_history_pending(&self) -> bool {
-        self.transcript.older_due || self.transcript.older_fetch.is_some()
+        self.transcript.older_due
+            || self.transcript.older_fetch.is_some()
+            || self.transcript.older_step.is_some()
     }
 
     pub(super) fn slash_catalog_error(&self, id: &AgentId) -> Option<&str> {
@@ -260,7 +262,8 @@ impl App {
     /// The subscription is gone: subscribe again from the last cursor.
     pub(super) fn lost(&mut self, status: String) {
         self.dismiss_panel();
-        self.close_project_reader();
+        self.cancel_chat_intent();
+        self.refresh_chat();
         self.link.feed = None;
         self.drop_input_reporter();
         if self.link.state != Link::Subscribing {
@@ -286,6 +289,8 @@ impl App {
         self.root_selection
             .retain(|root, selected| existing.contains(root) && existing.contains(selected));
         self.transcript_context
+            .retain(|(agent, _), _| existing.contains(agent));
+        self.last_chat_presentation
             .retain(|agent, _| existing.contains(agent));
         if self
             .pending_root_focus
@@ -316,6 +321,7 @@ impl App {
         self.commands.retain(|id, _| existing.contains(id));
         self.command_errors.retain(|id, _| existing.contains(id));
         self.prune_project_attention();
+        self.chat_tree_changed();
         if self.focus == Focus::Board
             && self
                 .board
@@ -369,17 +375,24 @@ impl App {
         self.transcript.older = None;
         self.transcript.older_due = false;
         self.transcript.older_fetch = None;
+        self.transcript.older_step = None;
         self.transcript.history_gap = false;
         self.transcript.previous_max = 0;
         self.transcript.restore_follow_bottom = None;
+        self.transcript.restore_anchor = None;
         self.dirty = true;
     }
 
     /// Fetch the newest page again; events meanwhile wait for it.
     pub(super) fn rehydrate(&mut self) {
+        self.save_chat_context();
+        self.cancel_chat_intent();
+        self.project_layout_only();
+        self.refresh_chat();
         self.transcript.hydration = Hydration::Loading(Vec::new());
         self.transcript.hydrate_due = true;
         self.transcript.older_due = false;
+        self.transcript.older_fetch = None;
     }
 
     /// Where to resume the focused agent's events after a reconnect.
@@ -420,7 +433,8 @@ impl App {
             for n in notes {
                 if n == Notification::Lagged {
                     // Not a lost daemon: resubscribe at once.
-                    self.close_project_reader();
+                    self.cancel_chat_intent();
+                    self.refresh_chat();
                     self.link.feed = None;
                     self.drop_input_reporter();
                     self.link.state = Link::Down(Instant::now());
@@ -446,12 +460,15 @@ impl App {
         match n {
             Notification::Event(e) => self.event(e),
             Notification::Row(row) => {
+                if self.transcript.agent.as_ref() == Some(&row.id) {
+                    self.refresh_chat();
+                }
                 // Settlement and another owner's mark both publish the
                 // actual row. It can be identical, including on a running lead.
                 if row.role == Role::Worker
                     && let Some(root) = &row.parent_id
                 {
-                    self.project_replies_changed(root.clone());
+                    self.project_lead_row(root);
                 }
                 if self
                     .agents
@@ -574,67 +591,106 @@ impl App {
     fn apply_event(&mut self, e: EventEnvelope) {
         match e.event {
             AgentEvent::Update(u) => {
+                if matches!(&u, demi_protocol::acp::SessionUpdate::AgentMessageChunk(chunk)
+                    if matches!(&chunk.content, demi_protocol::acp::ContentBlock::Text(text) if !text.text.trim().is_empty()))
+                    && self.transcript.view.scroll >= self.transcript.previous_max
+                {
+                    self.rearm_project_tail();
+                }
                 self.transcript.model.apply(e.at, &u);
                 self.transcript.model_changed = true;
+                self.invalidate_project_hits();
             }
             AgentEvent::Hydrated => self.rehydrate(),
             _ => {}
         }
     }
 
+    fn page_current(&self, before: Option<TranscriptPosition>) -> bool {
+        match (&self.transcript.hydration, before) {
+            (Hydration::Ready(_), Some(_)) => self.transcript.older == before,
+            // Another resync arrived after the newest-page request began.
+            (Hydration::Loading(_), None) => !self.transcript.hydrate_due,
+            _ => false,
+        }
+    }
+
     pub(super) fn hydrated(&mut self, before: Option<TranscriptPosition>, page: TranscriptPage) {
+        if !self.page_current(before) {
+            return;
+        }
         let unavailable = (!page.unavailable_launches.is_empty()).then(|| {
             format!(
                 "History incomplete for launches {:?} (missing or incomplete logs)",
                 page.unavailable_launches
             )
         });
-        if before.is_some() {
-            // An older page: only onto the history it was asked for.
-            if !matches!(self.transcript.hydration, Hydration::Ready(_))
-                || self.transcript.older != before
-            {
-                return;
-            }
+        if let Some(requested) = before {
             self.transcript.history_gap |= unavailable.is_some();
             if unavailable.is_some()
                 && let Some(id) = self.transcript.agent.clone()
             {
                 self.note_project_gap(&id);
             }
+            self.check_older_step();
+            let backward = self.transcript.older_step.take().is_some();
+            // Coverage is reported per launch. The pager may also report
+            // newer launches it inspected or an older gap from its lookahead.
+            // Neither interrupts a step within this returned interval.
+            let step_gap = page.unavailable_launches.iter().any(|&launch| {
+                launch <= requested.launch && page.before.is_none_or(|next| launch >= next.launch)
+            });
+            if page.before.is_some_and(|next| {
+                (next.launch, next.index) >= (requested.launch, requested.index)
+            }) {
+                self.notice(Severity::Warning, "Older history did not advance");
+                return;
+            }
             let added = page.transcript.entries.len();
-            let width = self.hit_rects.transcript_inner.width as usize;
-            let rows = self.transcript.view.layout(width).len();
+            let width = self
+                .transcript
+                .view
+                .layout_width()
+                .unwrap_or(usize::from(self.hit_rects.transcript_inner.width));
+            self.transcript.view.layout(width);
+            let anchor = self.transcript.view.scroll_anchor();
             self.transcript.model.prepend(&page.transcript.entries);
             self.transcript.older = page.before;
+            let shifted = |i: u64| if i < 1 << 63 { i + added as u64 } else { i };
             self.transcript.view.expanded = self
                 .transcript
                 .view
                 .expanded
                 .iter()
-                .map(|i| i + added as u64)
+                .copied()
+                .map(shifted)
                 .collect();
-            self.transcript.view.focused = self.transcript.view.focused.map(|i| i + added as u64);
+            self.transcript.view.focused = self.transcript.view.focused.map(shifted);
             self.transcript.view.sync(self.transcript.model.entries());
-            let grown = self
-                .transcript
-                .view
-                .layout(width)
-                .len()
-                .saturating_sub(rows);
-            self.transcript.view.scroll += grown;
-            self.transcript.previous_max += grown;
-            if let Some(gap) = unavailable {
+            self.rebuild_chat_keys();
+            self.transcript.view.layout(width);
+            if let Some(anchor) = anchor {
+                let (id, offset) = anchor.parts();
+                self.transcript
+                    .view
+                    .restore_anchor(demi_render::view::ScrollAnchor::from_parts(
+                        shifted(id),
+                        offset,
+                    ));
+            }
+            self.transcript.restore_follow_bottom = Some(false);
+            self.project_layout_only();
+            if backward && !step_gap {
+                self.continue_older_step(added);
+            }
+            // Keep general gap chrome, but don't add a second banner that
+            // reflows an ongoing step for a gap outside this interval.
+            if let Some(gap) = unavailable.filter(|_| !backward || step_gap) {
                 self.notice(Severity::Warning, gap);
-            } else if self.transcript.older.is_none() {
+            } else if self.transcript.older.is_none() && !self.transcript.history_gap {
                 self.notice(Severity::Info, "Start of history");
             }
             self.dirty = true;
-            return;
-        }
-        // A resync/reconnect arrived after this fetch started. The next
-        // queued fetch must cover it; do not install the now-stale page.
-        if self.transcript.hydrate_due {
             return;
         }
         let Hydration::Loading(buffer) = &mut self.transcript.hydration else {
@@ -647,12 +703,6 @@ impl App {
         self.transcript.restore_follow_bottom = None;
         self.transcript.model = Transcript::from_entries(page.transcript.entries);
         self.transcript.view.sync(self.transcript.model.entries());
-        if let Some(id) = self.transcript.agent.clone()
-            && let Some(context) = self.transcript_context.remove(&id)
-        {
-            self.transcript.restore_follow_bottom =
-                Some(context.restore(&mut self.transcript.view, self.transcript.model.entries()));
-        }
         self.transcript.older = page.before;
         self.transcript.history_gap = unavailable.is_some();
         self.transcript.hydration = Hydration::Ready(page.transcript.cursor);
@@ -660,6 +710,9 @@ impl App {
         for e in buffer {
             self.event(e);
         }
+        self.rebuild_chat_keys();
+        self.restore_chat_context(self.chat_all_activity());
+        self.refresh_chat();
         if let Some(notice) = unavailable {
             if let Some(id) = self.transcript.agent.clone() {
                 self.note_project_gap(&id);
@@ -731,26 +784,13 @@ impl App {
             self.complete(reply);
         }
         if self.transcript.agent != self.selected {
-            if let Some(previous) = self
-                .transcript
-                .agent
-                .as_ref()
-                .filter(|id| self.agents.iter().any(|agent| &agent.id == *id))
-                && !self.transcript.view.items.is_empty()
-            {
-                self.transcript_context.insert(
-                    previous.clone(),
-                    TranscriptContext::capture(
-                        &self.transcript.view,
-                        self.transcript.model.entries(),
-                        self.transcript.previous_max,
-                    ),
-                );
-            }
+            self.save_chat_context();
             self.reset_transcript();
             self.transcript.agent = self.selected.clone();
+            self.reset_chat();
             self.transcript.hydrate_due = self.selected.is_some() && self.link.state == Link::Up;
         }
+        self.check_older_step();
         if self.busy {
             return None;
         }
@@ -794,13 +834,18 @@ impl App {
             Some(Work::Commands(id))
         } else if self.transcript.hydrate_due && self.selected.is_some() {
             self.transcript.hydrate_due = false;
-            self.selected
-                .clone()
-                .map(|id| Work::Hydrate { id, before: None })
-        } else if std::mem::take(&mut self.transcript.older_due) && self.transcript.older.is_some()
+            self.selected.clone().map(|id| Work::Hydrate {
+                id,
+                visit: self.chat.visit,
+                before: None,
+            })
+        } else if (std::mem::take(&mut self.transcript.older_due)
+            || self.transcript.older_step.is_some())
+            && self.transcript.older.is_some()
         {
             self.selected.clone().map(|id| Work::Hydrate {
                 id,
+                visit: self.chat.visit,
                 before: self.transcript.older,
             })
         } else {
@@ -838,6 +883,23 @@ impl App {
                         self.board.retry_due();
                     }
                     match work {
+                        Work::Hydrate {
+                            before: Some(_), ..
+                        } => {
+                            self.cancel_older_step();
+                            self.notice(
+                                Severity::Error,
+                                "Older history not loaded: host worker unavailable",
+                            );
+                        }
+                        Work::ChatState(request) => {
+                            self.chat_state_loaded(request, Err("Host worker unavailable".into()))
+                        }
+                        Work::SetChatBlockSeen(params) => {
+                            self.chat_seen_done(params, Err("Host worker unavailable".into()))
+                        }
+                        Work::SetChatPresentation(params) => self
+                            .chat_presentation_done(params, Err("Host worker unavailable".into())),
                         Work::OpenPanel { generation, .. } | Work::Panel { generation, .. } => {
                             self.panel_not_dispatched(generation);
                         }
@@ -1066,21 +1128,32 @@ impl App {
                 self.dirty = true;
             }
             Completion::NewLeadReplies { root, result } => self.project_new_loaded(root, result),
-            Completion::LeadReplies { params, result } => self.project_page_loaded(params, result),
             Completion::SawLeadReplies { params, result } => {
                 self.project_receipt_done(params, result)
             }
-            Completion::Hydrated { id, before, result }
-                if self.transcript.agent.as_ref() == Some(&id) =>
+            Completion::ChatState { request, result } => self.chat_state_loaded(request, result),
+            Completion::SetChatBlockSeen { params, result } => self.chat_seen_done(params, result),
+            Completion::SetChatPresentation { params, result } => {
+                self.chat_presentation_done(params, result)
+            }
+            Completion::Hydrated {
+                id,
+                visit,
+                before,
+                result,
+            } if visit == self.chat.visit
+                && self.transcript.agent.as_ref() == Some(&id)
+                && self.selected.as_ref() == Some(&id) =>
             {
                 if self.transcript.older_fetch == before {
                     self.transcript.older_fetch = None;
                 }
                 match result {
                     Ok(page) => self.hydrated(before, page),
-                    Err(error) => {
+                    Err(error) if self.page_current(before) => {
                         self.lost(disconnected_status(format_args!("transcript: {error}")))
                     }
+                    Err(_) => {}
                 }
             }
             Completion::Hydrated { .. } => {}

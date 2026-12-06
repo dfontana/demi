@@ -6,8 +6,8 @@
 use super::*;
 #[cfg(feature = "codegen")]
 use crate::{
-    agent::*, artifact::*, attach::*, board::*, cache::*, control::*, delivery::*, history::*,
-    ids::AgentId, interaction::*, mcp::*, panel::*, project::*, workspace::*,
+    agent::*, artifact::*, attach::*, board::*, cache::*, chat::*, control::*, delivery::*,
+    history::*, ids::AgentId, interaction::*, mcp::*, panel::*, project::*, workspace::*,
 };
 
 macro_rules! methods {
@@ -49,6 +49,11 @@ methods! {
     PROJECT_NEW_LEAD_REPLIES: "project.newLeadReplies", NewLeadRepliesParams => Vec<AgentId>;
     PROJECT_LEAD_REPLIES: "project.leadReplies", LeadRepliesParams => LeadReplyPage;
     PROJECT_SEE_LEAD_REPLIES: "project.seeLeadReplies", SeeLeadRepliesParams => Empty;
+    PROJECT_LEAD_REPLY_HISTORY: "project.leadReplyHistory", LeadRepliesParams => LeadReplyHistoryPage;
+    PROJECT_SET_LEAD_REPLY_SEEN: "project.setLeadReplySeen", SetLeadReplySeenParams => Empty;
+    CHAT_STATE: "chat.state", ChatStateParams => ChatState;
+    CHAT_SET_PRESENTATION: "chat.setPresentation", SetChatPresentationParams => Empty;
+    CHAT_SET_BLOCK_SEEN: "chat.setBlockSeen", SetChatBlockSeenParams => Empty;
     AGENTS_LIST: "agents.list", Empty => Vec<AgentRow>;
     AGENTS_GET: "agents.get", IdParams => AgentDetail;
     AGENTS_RESOLVE: "agents.resolve", ResolveParams => AgentRow;

@@ -26,7 +26,7 @@ const PROJECT_WAIT_STATUS = "demi.project_wait.v1";
  * final native output, since later hooks may rewrite the content. */
 export function registerProjectWaitWitness(pi: ExtensionAPI, director: boolean) {
   const witnesses = new WeakMap<object, { toolCallId: string; projectResult: ProjectResultProvenance; text: string }>();
-  if (director) pi.on("tool_result", (event, ctx) => {
+  pi.on("tool_result", (event, ctx) => {
     const details = event.details;
     if (typeof details !== "object" || details === null) return;
     const witness = witnesses.get(details);
@@ -44,8 +44,11 @@ export function registerProjectWaitWitness(pi: ExtensionAPI, director: boolean) 
   });
   return (toolCallId: string, result: WaitResult, details: object, text: string): void => {
     const projectResult = result.projectResult;
-    if (!director || !boundedId(toolCallId, 512) || !projectResult || result.ownerMessage
-      || !result.renderedResults || !Array.isArray(result.deliveries) || !result.deliveries.length) return;
+    if (!boundedId(toolCallId, 512) || !projectResult || result.ownerMessage
+      || !result.renderedResults || !Array.isArray(result.deliveries) || !result.deliveries.length
+      // Directories may report the established same-lead batch witness. A
+      // worker can only witness one exact nested child settlement.
+      || (!director && result.deliveries.length !== 1)) return;
     const { rootId, leadId } = projectResult;
     if (!boundedId(rootId, 64) || !boundedId(leadId, 64) || rootId === leadId
       || result.deliveries.some((row) => row?.parentId !== rootId || row.workerId !== leadId || row.status !== "done" || row.error != null)) return;

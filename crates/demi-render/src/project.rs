@@ -1,19 +1,23 @@
-//! Reversible General projection. Attribution comes from normalized metadata
-//! joined to the live director/lead IDs, never from envelope headings.
+//! Reversible chat projection. Attribution comes from uniquely identified
+//! normalized evidence, never from envelope text or the current agent list.
 use crate::graphics::{self, Gfx};
 use crate::model::{ItemBody, ItemId, Tool, ToolOut};
 use crate::selection::{CopyRow, Row};
 use crate::theme;
 use crate::wrap::{wrap_rows, wrap_rows_indent};
+use demi_protocol::chat::ChatBlockKey;
 use demi_protocol::ids::AgentId;
 use demi_protocol::meta::{ProjectReplyContext, ProjectResultProvenance};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 // Rosé Pine Dawn Foam and Love have useful contrast on light and dark panes.
 const FOAM: Style = Style::new().fg(Color::Rgb(86, 148, 159));
 const LOVE: Style = Style::new().fg(Color::Rgb(180, 99, 122));
+/// A neutral gray on either light or dark themes, not a theme's ANSI gray slot.
+pub(crate) const DIRECT_RAIL: Style = Style::new().fg(Color::Indexed(248));
 
 #[derive(PartialEq)]
 pub(crate) struct Scope {
@@ -23,20 +27,31 @@ pub(crate) struct Scope {
     pub raw: bool,
 }
 
+fn own_child(parent: &AgentId, project: &ProjectResultProvenance) -> bool {
+    parent == &project.root_id
+        && parent != &project.lead_id
+        && ChatBlockKey::valid_transcript_id(&project.lead_id.0)
+}
+
 impl Scope {
-    pub fn label(&self, project: &ProjectResultProvenance) -> Option<&str> {
-        if self.root == project.root_id {
-            self.leads.get(&project.lead_id).map(String::as_str)
-        } else {
-            None
+    fn child_label(&self, child: &AgentId) -> String {
+        match self.leads.get(child) {
+            Some(name) => display_name(name, "Project lead"),
+            None => format!("Child {}", display_name(&child.0, "(unknown ID)")),
         }
     }
 }
 
 pub(crate) enum Activity {
-    Source(ProjectReplyContext),
+    /// Keep unverified candidates too: a matching loaded ID is not absent
+    /// history, and a sibling with the same typed ID makes folding ambiguous.
+    Source {
+        key: ChatBlockKey,
+        project: Option<ProjectResultProvenance>,
+    },
     Reply(ProjectReplyContext),
-    OwnerText,
+    /// An actual agent-authored transcript message without a proven reply edge.
+    Agent,
 }
 
 /// The projection is in the per-item cache key. A rename, mode/scope change,
@@ -45,46 +60,102 @@ pub(crate) enum Activity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Projection {
     Native,
-    OwnerText,
     Source {
         label: String,
         rail: Style,
         raw: bool,
     },
-    Reply {
+    /// A message authored by the selected agent, with or without an attributed child source.
+    Agent {
         label: String,
-        rail: Style,
     },
+}
+
+#[derive(Default)]
+pub(crate) struct SourceIndex {
+    duplicate_keys: HashSet<ItemId>,
+    // Reply context carries an untyped source ID. Either domain can conflict.
+    by_id: HashMap<String, Option<ItemId>>,
+}
+
+impl SourceIndex {
+    pub fn new(activities: &HashMap<ItemId, Activity>) -> Self {
+        let mut index = Self::default();
+        let mut first = HashMap::new();
+        for (&id, activity) in activities {
+            let Activity::Source { key, .. } = activity else {
+                continue;
+            };
+            index
+                .by_id
+                .entry(key.id.clone())
+                .and_modify(|source| *source = None)
+                .or_insert(Some(id));
+            if let Some(other) = first.insert(key, id) {
+                index.duplicate_keys.extend([other, id]);
+            }
+        }
+        index
+    }
+
+    pub fn source<'a>(
+        &self,
+        parent: &AgentId,
+        id: ItemId,
+        activity: Option<&'a Activity>,
+    ) -> Option<(&'a ChatBlockKey, &'a ProjectResultProvenance)> {
+        let Some(Activity::Source {
+            key,
+            project: Some(project),
+        }) = activity
+        else {
+            return None;
+        };
+        (!self.duplicate_keys.contains(&id) && own_child(parent, project)).then_some((key, project))
+    }
+
+    fn reply_matches(
+        &self,
+        id: ItemId,
+        ctx: &ProjectReplyContext,
+        activities: &HashMap<ItemId, Activity>,
+    ) -> bool {
+        match self.by_id.get(&ctx.source_id) {
+            // Independently witnessed replies do not require their source page
+            // to be loaded. A conflicting or ambiguous loaded source does not match.
+            None => true,
+            Some(Some(source)) => {
+                *source < id
+                    && matches!(activities.get(source),
+                Some(Activity::Source { project: Some(project), .. }) if project == &ctx.project)
+            }
+            Some(None) => false,
+        }
+    }
 }
 
 pub(crate) struct Groups<'a> {
     rails: HashMap<ItemId, Style>,
-    // None means that this ID is ambiguous in the loaded transcript. Keep
-    // also out-of-scope sources to distinguish a mismatch from absent history.
-    sources: HashMap<&'a str, Option<(ItemId, &'a ProjectResultProvenance)>>,
+    index: &'a SourceIndex,
+    activities: &'a HashMap<ItemId, Activity>,
 }
 
 impl<'a> Groups<'a> {
     pub fn new(
         scope: Option<&Scope>,
-        activities: impl Iterator<Item = (ItemId, &'a Activity)>,
+        items: impl Iterator<Item = ItemId>,
+        index: &'a SourceIndex,
+        activities: &'a HashMap<ItemId, Activity>,
     ) -> Self {
         let mut groups = Self {
             rails: HashMap::new(),
-            sources: HashMap::new(),
+            index,
+            activities,
         };
-        let Some(scope) = scope else {
-            return groups;
-        };
-        let mut next = FOAM;
-        for (id, activity) in activities {
-            if let Activity::Source(ctx) = activity {
-                groups
-                    .sources
-                    .entry(&ctx.source_id)
-                    .and_modify(|existing| *existing = None)
-                    .or_insert(Some((id, &ctx.project)));
-                if scope.label(&ctx.project).is_some() {
+        if let Some(scope) = scope {
+            let mut next = FOAM;
+            for id in items {
+                if index.source(&scope.root, id, activities.get(&id)).is_some() {
                     groups.rails.insert(id, next);
                     next = if next == FOAM { LOVE } else { FOAM };
                 }
@@ -103,42 +174,31 @@ impl<'a> Groups<'a> {
             return Projection::Native;
         };
         match activity {
-            Activity::OwnerText => Projection::OwnerText,
-            Activity::Source(ctx) => {
-                let Some(label) = scope.label(&ctx.project) else {
-                    return Projection::Native;
-                };
-                Projection::Source {
-                    label: display_name(label, "Project lead"),
-                    rail: self.rails[&id],
-                    raw: scope.raw,
-                }
-            }
-            Activity::Reply(ctx) => {
-                let Some(lead) = scope.label(&ctx.project) else {
-                    return Projection::Native;
-                };
-                let rail = match self.sources.get(ctx.source_id.as_str()) {
-                    Some(Some((source, project))) if *source < id && *project == &ctx.project => {
-                        self.rails[source]
-                    }
-                    // Missing history need not hide independently attested
-                    // reply attribution. Without a source, it gets no group color.
-                    None => theme::MUTED,
-                    _ => return Projection::Native,
-                };
-                let director = display_name(&scope.director, "Demi");
-                let lead = display_name(lead, "Project lead");
-                Projection::Reply {
-                    label: format!("{director} · re {lead}"),
+            Activity::Agent => Projection::Agent {
+                label: display_name(&scope.director, "Demi"),
+            },
+            Activity::Source { project, .. } => match (self.rails.get(&id), project) {
+                (Some(&rail), Some(project)) => Projection::Source {
+                    label: scope.child_label(&project.lead_id),
                     rail,
+                    raw: scope.raw,
+                },
+                _ => Projection::Native,
+            },
+            Activity::Reply(ctx) => {
+                let mut label = display_name(&scope.director, "Demi");
+                if own_child(&scope.root, &ctx.project)
+                    && self.index.reply_matches(id, ctx, self.activities)
+                {
+                    label = format!("{label} · re {}", scope.child_label(&ctx.project.lead_id));
                 }
+                Projection::Agent { label }
             }
         }
     }
 }
 
-fn display_name(name: &str, fallback: &str) -> String {
+pub(crate) fn display_name(name: &str, fallback: &str) -> String {
     fn unsafe_inline(c: char) -> bool {
         c.is_control()
             || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -179,13 +239,7 @@ fn result_envelopes(text: &str) -> Option<Vec<crate::markup::Envelope<'_>>> {
 /// ordinary Markdown for each body: nested tags are literal data, not senders.
 fn source_rows(text: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
     let Some(envelopes) = result_envelopes(text) else {
-        let rows = crate::markdown::document(text, width, gfx);
-        // Preserve visible data even when Markdown has only hidden definitions.
-        return if rows.is_empty() {
-            literal_rows(text, width)
-        } else {
-            rows
-        };
+        return correspondence_rows(text, width, gfx);
     };
     let mut rows = Vec::new();
     for envelope in envelopes {
@@ -195,14 +249,20 @@ fn source_rows(text: &str, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<R
         // The producer guards literal end tags inside bodies. This layout
         // can restore them because `document` never interprets them as mail.
         let text = envelope.body.replace("<\\/agent-result", "</agent-result");
-        let body = crate::markdown::document(&text, width, gfx.as_deref_mut());
-        rows.extend(if body.is_empty() {
-            literal_rows(&text, width)
-        } else {
-            body
-        });
+        rows.extend(correspondence_rows(&text, width, gfx.as_deref_mut()));
     }
     rows
+}
+
+/// Render correspondence without reinterpreting tags in its body as senders.
+pub(crate) fn correspondence_rows(text: &str, width: usize, gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
+    let rows = crate::markdown::document(text, width, gfx);
+    // Preserve visible data even when Markdown has only hidden definitions.
+    if rows.is_empty() {
+        literal_rows(text, width)
+    } else {
+        rows
+    }
 }
 
 fn literal_rows(text: &str, width: usize) -> Vec<Row> {
@@ -225,81 +285,141 @@ fn text_outputs(tool: &Tool) -> impl Iterator<Item = &str> {
     })
 }
 
+pub(crate) struct RenderedRows {
+    pub rows: Vec<Row>,
+    /// Physical rows belonging to the message body, excluding its UI label.
+    pub body: Range<usize>,
+    /// First row of the message heading relative to the item. An All
+    /// projection of wait has tool chrome before its child-result heading.
+    pub heading: usize,
+    /// Terminal columns occupied by the colored rail/gutter, if present.
+    pub gutter: Option<Range<usize>>,
+}
+
+pub(crate) fn receipt_marker(seen: bool) -> (&'static str, Style) {
+    if seen {
+        ("Read", theme::MUTED)
+    } else {
+        ("Unread", theme::ACCENT)
+    }
+}
+
+fn receipt_heading(label: &str, seen: bool, style: Style) -> Line<'static> {
+    let (marker, marker_style) = receipt_marker(seen);
+    Line::from(vec![
+        Span::styled(marker, marker_style),
+        Span::styled(" · ", theme::MUTED),
+        Span::styled(label.to_owned(), theme::STRONG.patch(style)),
+    ])
+}
+
 pub(crate) fn rows(
     projection: &Projection,
     body: &ItemBody,
     width: usize,
     expanded: bool,
+    chat_state: Option<Option<bool>>,
     mut gfx: Option<&mut Gfx<'_>>,
-) -> Vec<Row> {
+) -> RenderedRows {
+    let folded = chat_state == Some(Some(true));
+    let seen = chat_state.map(|state| state.unwrap_or(false));
     let (label, style) = match projection {
-        Projection::Source { label, rail, .. } | Projection::Reply { label, rail } => {
-            (label, *rail)
-        }
-        Projection::OwnerText => {
-            return match body {
-                ItemBody::User(text) | ItemBody::Mail(text) => wrap_rows_indent(
-                    Line::from(Span::raw(text.clone())).style(theme::OWNER),
-                    width,
-                    Some(0),
-                ),
-                _ => Vec::new(),
-            };
-        }
+        Projection::Source { label, rail, .. } => (label, *rail),
+        Projection::Agent { label } => (label, DIRECT_RAIL),
         Projection::Native => unreachable!("native rows use the normal layout"),
     };
-    // Drop the padding before the rail so wide graphemes still fit at width
-    // three. At width one the content wins.
-    let indent = match width {
-        0 | 1 => 0,
-        2 | 3 => 1,
-        _ => 2,
-    };
+    let indent = rail_indent(width);
     let inner = width - indent;
-    let heading = theme::STRONG.patch(style);
-    let mut rows = wrap_rows(Line::from(Span::styled(label.clone(), heading)), inner);
+    let label_style = if matches!(projection, Projection::Agent { .. }) {
+        theme::MUTED
+    } else {
+        style
+    };
+    let all_wait = match (projection, body) {
+        (Projection::Source { raw: true, .. }, ItemBody::Tool(tool)) => Some(tool),
+        _ => None,
+    };
+    let label = if all_wait.is_some() {
+        format!("{label} · wait result")
+    } else {
+        label.clone()
+    };
+    let heading = match seen {
+        Some(seen) => receipt_heading(&label, seen, label_style),
+        None => Line::from(Span::styled(label, theme::STRONG.patch(label_style))),
+    };
+    let mut rows = wrap_rows(heading, inner);
     for label_row in &mut rows {
         // The label and gutter are UI, not part of either underlying message.
         label_row.copy = CopyRow::default();
     }
-    match (projection, body) {
-        (Projection::Source { raw: false, .. }, ItemBody::User(text) | ItemBody::Mail(text)) => {
-            rows.extend(source_rows(text, inner, gfx));
-        }
-        (Projection::Source { raw: true, .. }, ItemBody::User(text) | ItemBody::Mail(text)) => {
-            if expanded {
-                rows.extend(literal_rows(text, inner));
-            } else {
-                rows.push(Row::from(crate::wrap::truncate(source_gist(text), inner)));
-            }
-        }
-        (Projection::Source { raw: false, .. }, ItemBody::Tool(tool)) => {
-            for text in text_outputs(tool) {
-                rows.extend(source_rows(text, inner, gfx.as_deref_mut()));
-            }
-        }
-        (Projection::Source { raw: true, .. }, ItemBody::Tool(tool)) => {
-            let summary = text_outputs(tool)
-                .next()
-                .map(|text| source_gist(text).to_string())
-                .unwrap_or_default();
-            rows.push(Row::from(crate::tool::header_with_summary(
-                tool, inner, summary,
-            )));
-            if expanded {
-                for text in text_outputs(tool) {
+    let body_start = rows.len();
+    if !folded {
+        match (projection, body) {
+            (
+                Projection::Source { raw: false, .. },
+                ItemBody::User(text) | ItemBody::Mail(text),
+            ) => rows.extend(source_rows(text, inner, gfx)),
+            (Projection::Source { raw: true, .. }, ItemBody::User(text) | ItemBody::Mail(text)) => {
+                if expanded {
                     rows.extend(literal_rows(text, inner));
+                } else {
+                    rows.push(Row::from(crate::wrap::truncate(source_gist(text), inner)));
                 }
             }
+            (Projection::Source { raw: false, .. }, ItemBody::Tool(tool)) => {
+                for text in text_outputs(tool) {
+                    rows.extend(source_rows(text, inner, gfx.as_deref_mut()));
+                }
+            }
+            (Projection::Source { raw: true, .. }, ItemBody::Tool(tool)) => {
+                for text in text_outputs(tool) {
+                    if expanded {
+                        rows.extend(literal_rows(text, inner));
+                    } else {
+                        rows.push(Row::from(crate::wrap::truncate(source_gist(text), inner)));
+                    }
+                }
+            }
+            (Projection::Agent { .. }, ItemBody::Assistant(md)) => {
+                rows.extend(crate::markdown::document(md, inner, gfx));
+            }
+            (Projection::Agent { .. }, ItemBody::Image(image)) => {
+                rows.extend(graphics::lines(image, inner, gfx));
+            }
+            _ => {}
         }
-        (Projection::Reply { .. }, ItemBody::Assistant(md)) => {
-            rows.extend(crate::markdown::document(md, inner, gfx));
-        }
-        (Projection::Reply { .. }, ItemBody::Image(image)) => {
-            rows.extend(graphics::lines(image, inner, gfx));
-        }
-        _ => {}
     }
+    let body_end = rows.len();
+    let mut rendered = with_rail(rows, body_start..body_end, indent, style);
+    if let Some(tool) = all_wait {
+        // Keep the ordinary wait header, even when its child result is
+        // folded. It carries no result text and never supplies a marker.
+        let mut chrome = Row::from(crate::tool::header_with_summary(tool, inner, String::new()));
+        chrome.indent(indent);
+        rendered.rows.insert(0, chrome);
+        rendered.body = body_start + 1..body_end + 1;
+        rendered.heading = 1;
+    }
+    rendered
+}
+
+pub(crate) fn rail_indent(width: usize) -> usize {
+    // Drop the padding before the rail so wide graphemes still fit at width
+    // three. At width one the content wins.
+    match width {
+        0 | 1 => 0,
+        2 | 3 => 1,
+        _ => 2,
+    }
+}
+
+pub(crate) fn with_rail(
+    mut rows: Vec<Row>,
+    body: Range<usize>,
+    indent: usize,
+    style: Style,
+) -> RenderedRows {
     if indent > 0 {
         for row in &mut rows {
             // Don't patch the line or the other spans: Kitty placeholder cells
@@ -309,5 +429,10 @@ pub(crate) fn rows(
                 Span::styled(if indent == 2 { "│ " } else { "│" }, style.not_reversed());
         }
     }
-    rows
+    RenderedRows {
+        rows,
+        body,
+        heading: 0,
+        gutter: (indent > 0).then_some(0..indent),
+    }
 }

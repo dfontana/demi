@@ -89,8 +89,10 @@ pub struct WaitResult {
     /// caller; it arrives when this call returns. Respond, then wait again.
     #[serde(default, skip_serializing_if = "crate::is_default")]
     pub owner_message: bool,
-    /// Display-only evidence that the entire claim came from one live direct
-    /// project lead. Absent for owner returns, mixed claims and legacy rows.
+    /// Display-only evidence that the claim came from one live direct project
+    /// lead, or one exact nested child settlement on its frozen direct edge.
+    /// For a nested result, `rootId` is the parent worker and `leadId` the child.
+    /// Absent for owner returns, mixed claims and legacy rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_result: Option<ProjectResultProvenance>,
 }

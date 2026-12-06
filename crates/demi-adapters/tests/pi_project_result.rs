@@ -25,6 +25,20 @@ fn codec() -> PiCodec {
     PiCodec::new("root".into(), 1, "session", "/repo")
 }
 
+fn nested_lane() -> ProjectResultProvenance {
+    ProjectResultProvenance {
+        root_id: "lead".into(),
+        lead_id: "nested-child".into(),
+    }
+}
+
+fn nested_delivery() -> HarnessCommand {
+    HarnessCommand::DeliverProjectResult {
+        text: BODY.to_owned(),
+        provenance: nested_lane(),
+    }
+}
+
 fn send(origin: Origin) -> HarnessCommand {
     HarnessCommand::Send {
         text: BODY.to_owned(),
@@ -149,6 +163,43 @@ fn project_result_is_a_journal_annotation_with_identical_pi_prompt_and_replay() 
         let unrelated = users(&mut c, &opening(&user(BODY, 5)));
         assert_eq!(unrelated, vec![(BODY.to_owned(), DemiMeta::default())]);
     }
+}
+
+#[test]
+fn headless_worker_rpc_witness_accepts_nested_parent_child_provenance() {
+    let mut c = PiCodec::new("lead".into(), 1, "session", "/repo");
+    let (input, id) = encode(&mut c, &nested_delivery());
+    ready(&mut c);
+    c.decode_input(input.as_bytes(), Timestamp(1));
+    witnessed(&mut c, &id, "started", 1);
+    let observed = users(&mut c, &opening(&user(BODY, 3)));
+    assert_eq!(
+        observed,
+        [(
+            BODY.to_owned(),
+            DemiMeta {
+                origin: Some(Origin::Demi),
+                project_result: Some(nested_lane()),
+                ..Default::default()
+            }
+        )]
+    );
+
+    // The same typed input on a worker session without the exact outer-run
+    // witness remains visible but plain.
+    let mut unwitnessed = PiCodec::new("lead".into(), 1, "session", "/repo");
+    let (input, _) = encode(&mut unwitnessed, &nested_delivery());
+    unwitnessed.decode_input(input.as_bytes(), Timestamp(1));
+    assert_eq!(
+        users(&mut unwitnessed, &opening(&user(BODY, 3))),
+        [(
+            BODY.to_owned(),
+            DemiMeta {
+                origin: Some(Origin::Demi),
+                ..Default::default()
+            }
+        )]
+    );
 }
 
 #[test]
@@ -728,9 +779,50 @@ fn relay_can_run_a_routine_tool_but_not_consume_other_result_mail() {
     }
 }
 
-fn wait_marker(digest: &str) -> Value {
+fn wait_marker_for(project: ProjectResultProvenance, digest: &str) -> Value {
     json!({"type":"extension_ui_request","method":"setStatus","statusKey":"demi.project_wait.v1",
-        "statusText":json!({"toolCallId":"one-call","projectResult":lane(),"sha256":digest}).to_string()})
+        "statusText":json!({"toolCallId":"one-call","projectResult":project,"sha256":digest}).to_string()})
+}
+
+fn wait_marker(digest: &str) -> Value {
+    wait_marker_for(lane(), digest)
+}
+
+#[test]
+fn worker_wait_projects_one_nested_child_reply_with_existing_witnesses() {
+    let project = nested_lane();
+    let mut c = PiCodec::new("lead".into(), 1, "session", "/repo");
+    let mut transcript = Transcript::default();
+    ready(&mut c);
+    let input = submit(&mut c, &send(Origin::Human));
+    witnessed(&mut c, &input, "started", 1);
+    let source = user(BODY, 3);
+    for record in opening(&source) {
+        apply(&mut c, &mut transcript, &record);
+    }
+
+    let digest = format!("{:x}", Sha256::digest(BODY.as_bytes()));
+    let marker = wait_marker_for(project.clone(), &digest);
+    let [tool_call, tool_result] = tool_turn(&mut c, &mut transcript, "wait", &[marker]);
+    let assistant = complete_assistant("Nested child response");
+    for record in assistant_records(&assistant) {
+        apply(&mut c, &mut transcript, &record);
+    }
+    settle(
+        &mut c,
+        &mut transcript,
+        &[source, tool_call, tool_result, assistant],
+    );
+    assert_eq!(
+        replies(&transcript),
+        [(
+            "Nested child response",
+            Some(ProjectReplyContext {
+                project,
+                source_id: "one-call".to_owned(),
+            })
+        )]
+    );
 }
 
 #[test]

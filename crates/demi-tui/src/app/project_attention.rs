@@ -1,59 +1,23 @@
-//! Owner attention is independent of parent delivery and transcript hydration.
-//! Only a typed reply with frame evidence, or a deliberate action on a typed
-//! card reached from the lead's live tail, can write a receipt.
+//! New is a distinct lane from both parent delivery and explicit folds.
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::agent::Role;
 use demi_protocol::ids::{AgentId, DeliveryId};
-use demi_protocol::project::{LeadRepliesParams, LeadReply, LeadReplyPage, SeeLeadRepliesParams};
-use demi_render::{selection::selected_text, theme, wrap};
-use ratatui::layout::{Position, Rect};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use demi_protocol::project::{MAX_LEAD_REPLY_BATCH, SeeLeadRepliesParams};
+use demi_render::selection::selected_text;
+use ratatui::layout::Rect;
 
 use super::board::safe_inline;
-use super::mouse::wheel_delta;
 use super::{App, Focus, Hydration, Link, message::Severity};
 use crate::worker::Work;
 
-const READ_HINT: &str = "New · r read";
 pub(super) const PROJECT_HISTORY_GAP: &str = "History incomplete";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Lead {
     root: AgentId,
     id: AgentId,
-}
-
-impl Lead {
-    fn replies(&self, before: Option<DeliveryId>) -> LeadRepliesParams {
-        LeadRepliesParams {
-            root_id: self.root.clone(),
-            lead_id: self.id.clone(),
-            before,
-        }
-    }
-
-    fn receipt(&self, ids: Vec<DeliveryId>) -> SeeLeadRepliesParams {
-        SeeLeadRepliesParams {
-            root_id: self.root.clone(),
-            lead_id: self.id.clone(),
-            ids,
-        }
-    }
-}
-
-#[derive(Default)]
-struct Reader {
-    index: usize,
-    older_page: bool,
-    scroll: usize,
-    max_scroll: usize,
-    /// An exact card and action painted together on the last frame.
-    mark: Option<(DeliveryId, Rect)>,
-    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -63,17 +27,12 @@ pub(super) struct ProjectAttention {
     fresh: BTreeMap<AgentId, BTreeSet<AgentId>>,
     due_roots: BTreeSet<AgentId>,
     gaps: HashSet<AgentId>,
-    page: Option<LeadReplyPage>,
-    due_page: Option<LeadRepliesParams>,
-    page_error: Option<String>,
-    reader: Option<Reader>,
-    tail_hit: Rect,
     rendered: Option<SeeLeadRepliesParams>,
-    explicit: Option<SeeLeadRepliesParams>,
-    writing: bool,
-    /// Optional terminal reports revoke proof until a focus-gained event.
     terminal_blurred: bool,
-    /// Do not automatically retry a write with an uncertain outcome.
+    /// Layout actions don't rearm receipts for replies that were already
+    /// known. A later settlement while this chat is away is still new.
+    layout_only_through: BTreeMap<AgentId, u32>,
+    /// Do not retry a write whose outcome was uncertain.
     auto_blocked: HashSet<DeliveryId>,
 }
 
@@ -126,13 +85,8 @@ impl App {
             self.refresh_project_attention();
         }
         if self.project_attention.lead != lead {
-            self.close_project_reader();
-            let book = &mut self.project_attention;
-            book.lead = lead;
-            book.page = None;
-            book.page_error = None;
-            book.due_page = None;
-            self.refresh_project_page();
+            self.project_attention.lead = lead;
+            self.invalidate_project_hits();
         }
     }
 
@@ -165,6 +119,10 @@ impl App {
         }
     }
 
+    pub(super) fn project_lead_row(&mut self, root: &AgentId) {
+        self.project_replies_changed(root.clone());
+    }
+
     pub(super) fn note_project_gap(&mut self, id: &AgentId) {
         if let Some(root) = self.director_root_for(id)
             && self.known_project_lead(&root, id)
@@ -194,25 +152,9 @@ impl App {
             .retain(|lead| agents.iter().any(|row| &row.id == lead));
         book.due_roots
             .retain(|root| agents.iter().any(|row| &row.id == root));
+        book.layout_only_through
+            .retain(|id, _| agents.iter().any(|row| &row.id == id));
         self.reconcile_project_attention();
-    }
-
-    fn refresh_project_page(&mut self) {
-        let book = &mut self.project_attention;
-        if book.reader.is_none()
-            && let Some(lead) = &book.lead
-        {
-            if book
-                .fresh
-                .get(&lead.root)
-                .is_some_and(|ids| ids.contains(&lead.id))
-            {
-                book.due_page = Some(lead.replies(None));
-            } else {
-                book.due_page = None;
-                book.page = None;
-            }
-        }
     }
 
     pub(super) fn project_new_loaded(
@@ -235,51 +177,8 @@ impl App {
                 .filter(|id| self.known_project_lead(&root, id))
                 .collect();
             self.project_attention.fresh.insert(root.clone(), leads);
-            if self
-                .project_attention
-                .lead
-                .as_ref()
-                .is_some_and(|lead| lead.root == root)
-            {
-                self.refresh_project_page();
-            }
             self.dirty = true;
         }
-    }
-
-    pub(super) fn project_page_loaded(
-        &mut self,
-        params: LeadRepliesParams,
-        result: Result<LeadReplyPage, String>,
-    ) {
-        let book = &mut self.project_attention;
-        let Some(lead) = &book.lead else { return };
-        if lead.root != params.root_id
-            || lead.id != params.lead_id
-            || self.link.state != Link::Up
-            || (book.reader.is_some() && book.page.is_some() && params.before.is_none())
-            || (book.reader.is_none() && params.before.is_some())
-        {
-            return;
-        }
-        match result {
-            Ok(mut page) => {
-                page.replies.retain(|reply| reply.result.id == lead.id);
-                book.page = Some(page);
-                book.page_error = None;
-                if let Some(reader) = &mut book.reader {
-                    reader.index = 0;
-                    reader.older_page = params.before.is_some();
-                    reader.scroll = 0;
-                    reader.mark = None;
-                    reader.error = None;
-                }
-            }
-            Err(error) => {
-                book.page_error = Some(format!("Could not load replies: {}", safe_inline(&error)));
-            }
-        }
-        self.dirty = true;
     }
 
     pub(super) fn project_receipt_done(
@@ -288,99 +187,92 @@ impl App {
         result: Result<(), String>,
     ) {
         let book = &mut self.project_attention;
-        book.writing = false;
         book.rendered = None;
-        book.due_roots.insert(params.root_id.clone());
-        match result {
-            Ok(()) => {
-                if book
-                    .lead
-                    .as_ref()
-                    .is_some_and(|lead| lead.root == params.root_id && lead.id == params.lead_id)
-                    && let Some(page) = &mut book.page
-                {
-                    page.replies.retain(|reply| !params.ids.contains(&reply.id));
-                    if let Some(reader) = &mut book.reader {
-                        reader.scroll = 0;
-                        reader.mark = None;
-                        reader.error = None;
-                        reader.index = reader.index.min(page.replies.len().saturating_sub(1));
-                        if page.replies.is_empty() {
-                            if let Some(before) = page.older_before.clone()
-                                && let Some(lead) = &book.lead
-                            {
-                                book.due_page = Some(lead.replies(Some(before)));
-                                book.page = None;
-                            } else {
-                                self.close_project_reader();
-                            }
-                        }
+        book.due_roots.insert(params.root_id);
+        if result.is_ok() {
+            if self.transcript.agent.as_ref() == Some(&params.lead_id) {
+                for id in params.ids {
+                    if let Some(entry) = self.chat.replies.get_mut(&id) {
+                        entry.seen = true;
                     }
                 }
+                self.refresh_chat();
             }
-            Err(error) => {
-                book.auto_blocked.extend(params.ids);
-                let message = format!(
+        } else if let Err(error) = result {
+            book.auto_blocked.extend(params.ids);
+            self.notice(
+                Severity::Warning,
+                format!(
                     "Seen receipt uncertain: {}. Not retried.",
                     safe_inline(&error)
-                );
-                if book
-                    .lead
-                    .as_ref()
-                    .is_some_and(|lead| lead.root == params.root_id && lead.id == params.lead_id)
-                    && let Some(reader) = &mut book.reader
-                {
-                    reader.scroll = 0;
-                    reader.error = Some(message.clone());
-                }
-                self.notice(Severity::Warning, message);
-            }
+                ),
+            );
         }
         self.dirty = true;
     }
 
-    pub(super) fn project_work(&mut self) -> Option<Work> {
-        if self.live_project_tail() {
-            let book = &mut self.project_attention;
-            // A queued manual action still needs the exact painted card. Auto
-            // evidence cannot survive a modal or a pending transcript change.
-            let receipt = if let Some(reader) = &book.reader {
-                book.explicit.take().filter(|params| {
-                    book.fresh
-                        .get(&params.root_id)
-                        .is_some_and(|ids| ids.contains(&params.lead_id))
-                        && reader.mark.as_ref().is_some_and(|(id, _)| {
-                            params.ids.as_slice() == std::slice::from_ref(id)
-                        })
-                })
-            } else if !self.transcript.model_changed && self.copied_until.is_none() {
-                book.rendered.take()
-            } else {
-                None
-            };
-            if let Some(receipt) = receipt {
-                book.writing = true;
-                return Some(Work::SeeLeadReplies(receipt));
-            }
+    pub(super) fn project_explicit_done(&mut self, id: &DeliveryId, confirmed: bool) {
+        if confirmed {
+            self.project_attention.auto_blocked.remove(id);
+        } else {
+            self.project_attention.auto_blocked.insert(id.clone());
         }
-        let book = &mut self.project_attention;
-        book.explicit = None;
-        book.rendered = None;
-        if let Some(root) = book.due_roots.pop_first() {
-            return Some(Work::NewLeadReplies(root));
-        }
-        book.due_page.take().map(Work::LeadReplies)
     }
 
-    fn can_show_project_tail(&self) -> bool {
+    pub(super) fn project_work(&mut self) -> Option<Work> {
+        if let Some(work) = self.chat_work() {
+            return Some(work);
+        }
+        let live_tail = self.live_project_tail();
+        let book = &mut self.project_attention;
+        if let Some(receipt) = book.rendered.take().filter(|_| live_tail) {
+            return Some(Work::SeeLeadReplies(receipt));
+        }
+        book.due_roots.pop_first().map(Work::NewLeadReplies)
+    }
+
+    pub(super) fn project_layout_only(&mut self) {
+        self.suppress_layout_receipts();
+        self.invalidate_project_hits();
+    }
+
+    /// A marker press suppresses passive receipts, but does not change the painted layout.
+    pub(super) fn suppress_layout_receipts(&mut self) {
+        self.project_attention.rendered = None;
+        if let Some(id) = &self.transcript.agent {
+            let through = if self.chat.ready {
+                self.chat
+                    .replies
+                    .values()
+                    .map(|entry| entry.reply.result.turn)
+                    .max()
+                    .unwrap_or(0)
+            } else {
+                u32::MAX
+            };
+            self.project_attention
+                .layout_only_through
+                .insert(id.clone(), through);
+        }
+    }
+
+    pub(super) fn rearm_project_tail(&mut self) {
+        if let Some(id) = &self.transcript.agent {
+            self.project_attention.layout_only_through.remove(id);
+        }
+        self.invalidate_project_hits();
+        self.dirty = true;
+    }
+
+    pub(super) fn can_use_chat_controls(&self) -> bool {
+        self.focus == Focus::Transcript && self.chat_controls_visible()
+    }
+
+    pub(super) fn chat_controls_visible(&self) -> bool {
         self.visible
             && !self.project_attention.terminal_blurred
-            && self.focus == Focus::Transcript
             && self.link.state == Link::Up
-            && self.project_attention.lead.as_ref().is_some_and(|lead| {
-                self.selected.as_ref() == Some(&lead.id)
-                    && self.transcript.agent.as_ref() == Some(&lead.id)
-            })
+            && self.chat_transcript_selected()
             && matches!(self.transcript.hydration, Hydration::Ready(_))
             && !self.chat_header.is_open()
             && !self.help
@@ -397,81 +289,57 @@ impl App {
     }
 
     fn live_project_tail(&self) -> bool {
-        self.can_show_project_tail()
+        self.can_use_chat_controls()
+            && self.project_attention.lead.is_some()
+            && !self.transcript.model_changed
+            && self.copied_until.is_none()
+            && !self.older_history_pending()
             && !self.hit_rects.transcript_hidden
             && !self.hit_rects.transcript_inner.is_empty()
             && self.transcript.view.scroll >= self.transcript.previous_max
     }
 
-    /// Reserve a stable row while unread exists, avoiding a one-row scroll
-    /// bounce when the user leaves the live tail. The affordance itself is
-    /// painted only on the unobscured, focused tail.
-    pub(super) fn project_tail_row(&self, screen: Rect, inner: Rect) -> Option<Rect> {
-        let lead = self.project_attention.lead.as_ref()?;
-        (inner.height >= 2
-            && screen.bottom().saturating_sub(inner.y) >= 6 // excluding footer, must fit reader
-            && usize::from(inner.width) >= READ_HINT.len()
-            && self.selected.as_ref() == Some(&lead.id)
-            && self.transcript.agent.as_ref() == Some(&lead.id)
-            && self.lead_has_new(&lead.root, &lead.id))
-        .then(|| Rect::new(inner.x, inner.bottom() - 1, inner.width, 1))
-    }
-
     pub(super) fn project_terminal_focus(&mut self, focused: bool) {
         self.project_attention.terminal_blurred = !focused;
         if !focused {
-            self.close_project_reader();
+            self.cancel_chat_intent();
+            self.transcript_drag = None;
         }
         self.dirty = true;
     }
 
     pub(super) fn invalidate_project_hits(&mut self) {
-        let book = &mut self.project_attention;
-        book.tail_hit = Rect::default();
-        book.rendered = None;
-        // Explicit input originates in a painted frame. Ordinary redraws
-        // regenerate reader.mark before dispatch; resize/handoff clear both.
-        if let Some(reader) = &mut book.reader {
-            reader.mark = None;
-        }
+        self.clear_project_paint();
+        self.discard_indicator_drag();
+        self.discard_indicator_intent();
     }
 
-    pub(super) fn draw_project_tail(&mut self, frame: &mut ratatui::Frame<'_>, tail: Option<Rect>) {
-        if self.project_reader_open() || !self.live_project_tail() {
-            return;
-        }
-        if let Some(area) = tail {
-            frame.render_widget(
-                Paragraph::new(Span::styled(READ_HINT, theme::ATTENTION_BOLD)),
-                area,
-            );
-            self.project_attention.tail_hit = area;
-        }
+    pub(super) fn clear_project_paint(&mut self) {
+        self.project_attention.rendered = None;
+        self.invalidate_chat_paint();
     }
 
-    /// Called after all widgets have finished drawing, before this frame is
-    /// flushed. No receipt work is dispatched from within the draw.
+    /// Only normalized, exact-source content, fully visible and unobscured
+    /// after all widgets draw, can supply passive live-tail evidence.
     pub(super) fn capture_project_frame(&mut self, frame: &mut ratatui::Frame<'_>) {
-        if self.project_reader_open()
-            || !self.live_project_tail()
-            || self.copied_until.is_some()
-            || self.transcript.model_changed
-            || self.project_attention.writing
-        {
+        self.capture_chat_selection(frame);
+        if !self.live_project_tail() {
             return;
         }
         let book = &self.project_attention;
-        let Some((lead, page)) = book.lead.as_ref().zip(book.page.as_ref()) else {
+        let Some(lead) = &book.lead else { return };
+        if self.chat.lead.as_ref() != Some(&lead.root) {
             return;
-        };
+        }
         let inner = self.hit_rects.transcript_inner;
         let toast = self.message.preview();
         let view = &self.transcript.view;
-        let copy_rows = view.visible_copy_rows(usize::from(inner.height));
+        let height = usize::from(inner.height);
+        let copy_rows = view.visible_copy_rows(height);
         let entries = self.transcript.model.entries();
         let ids = view
-            .fully_visible_items(usize::from(inner.height))
-            .filter_map(|(item, rows)| {
+            .fully_visible_bodies(height)
+            .filter_map(|(item, rows, gutter)| {
                 let item_rect = Rect::new(
                     inner.x,
                     inner.y + rows.start as u16,
@@ -481,29 +349,32 @@ impl App {
                 if toast.intersects(item_rect) {
                     return None;
                 }
+                let key = self.chat.keys.get(&item)?;
                 let SessionUpdate::AgentMessageChunk(chunk) = &entries.get(item as usize)?.update
                 else {
                     return None;
                 };
-                let (Some(message_id), ContentBlock::Text(content)) =
-                    (&chunk.message_id, &chunk.content)
-                else {
+                let ContentBlock::Text(content) = &chunk.content else {
                     return None;
                 };
-                let message_id = message_id.to_string();
-                let reply = page.replies.iter().find(|reply| {
-                    reply.result.id == lead.id
-                        && !reply.result.truncated
-                        && reply.result.status == demi_protocol::delivery::TurnStatus::Done
-                        && reply.result.error.is_none()
-                        && !book.auto_blocked.contains(&reply.id)
-                        && reply.result.source_message_id.as_deref() == Some(message_id.as_str())
-                        && reply.result.text == content.text
-                })?;
-                // Logical display provenance preserves soft-wrap whitespace,
-                // but must not stand in for Markdown syntax/whitespace that
-                // the renderer removed. Also verify the unobscured cell text:
-                // provenance alone can outlive a clipped row or a placeholder.
+                let entry = self.exact_assistant_reply(key)?;
+                let reply = &entry.reply;
+                if reply.result.id != lead.id
+                    || book
+                        .layout_only_through
+                        .get(&lead.id)
+                        .is_some_and(|turn| reply.result.turn <= *turn)
+                    || entry.seen
+                    || reply.result.truncated
+                    || reply.result.status != demi_protocol::delivery::TurnStatus::Done
+                    || reply.result.error.is_some()
+                    || book.auto_blocked.contains(&reply.id)
+                    || reply.result.text != content.text
+                {
+                    return None;
+                }
+                // Identity is typed; text comparison is only display proof.
+                // Provenance for copy alone may outlive a placeholder or clip.
                 let source_rows = copy_rows.get(rows.clone())?;
                 if content.text.chars().any(|ch| ch.is_control() && ch != '\n')
                     || selected_text(source_rows, (0, 0), (rows.len() - 1, usize::MAX))
@@ -513,8 +384,22 @@ impl App {
                 }
                 let mut displayed = String::new();
                 for row in rows {
-                    for x in inner.x..inner.right() {
-                        displayed.push_str(frame.buffer_mut()[(x, inner.y + row as u16)].symbol());
+                    if let Some(rail) = &gutter
+                        && (rail.end > usize::from(inner.width)
+                            || frame.buffer_mut()
+                                [(inner.x + rail.start as u16, inner.y + row as u16)]
+                                .symbol()
+                                != "│")
+                    {
+                        return None;
+                    }
+                    for offset in 0..usize::from(inner.width) {
+                        if !gutter.as_ref().is_some_and(|rail| rail.contains(&offset)) {
+                            displayed.push_str(
+                                frame.buffer_mut()[(inner.x + offset as u16, inner.y + row as u16)]
+                                    .symbol(),
+                            );
+                        }
                     }
                 }
                 let raw = content.text.chars().filter(|ch| !ch.is_whitespace());
@@ -524,302 +409,15 @@ impl App {
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
+            .take(MAX_LEAD_REPLY_BATCH)
             .collect::<Vec<_>>();
         if !ids.is_empty() {
-            self.project_attention.rendered = Some(lead.receipt(ids));
+            self.project_attention.rendered = Some(SeeLeadRepliesParams {
+                root_id: lead.root.clone(),
+                lead_id: lead.id.clone(),
+                ids,
+            });
         }
-    }
-
-    pub(super) fn project_reader_open(&self) -> bool {
-        self.project_attention.reader.is_some()
-    }
-
-    pub(super) fn close_project_reader(&mut self) {
-        let book = &mut self.project_attention;
-        book.explicit = None;
-        let closed = book.reader.take();
-        if closed.as_ref().is_some_and(|reader| reader.older_page) {
-            // Reopening starts with the newest unseen result.
-            book.page = None;
-        }
-        self.invalidate_project_hits();
-        if closed.is_some() {
-            self.refresh_project_page();
-            self.dirty = true;
-        }
-    }
-
-    fn open_project_reader(&mut self) -> bool {
-        if self.project_attention.tail_hit.is_empty() || !self.live_project_tail() {
-            return false;
-        }
-        let book = &mut self.project_attention;
-        let Some(lead) = &book.lead else { return false };
-        if book.page.is_none() || book.page_error.is_some() {
-            book.due_page = Some(lead.replies(None));
-            book.page_error = None;
-        } else {
-            book.due_page = None;
-        }
-        book.reader = Some(Reader::default());
-        book.rendered = None;
-        self.transcript_drag = None;
-        self.dirty = true;
-        true
-    }
-
-    fn reader_reply(&self) -> Option<&LeadReply> {
-        let book = &self.project_attention;
-        book.page.as_ref()?.replies.get(book.reader.as_ref()?.index)
-    }
-
-    fn mark_project_reply(&mut self) {
-        let book = &self.project_attention;
-        if book.writing || !self.live_project_tail() {
-            return;
-        }
-        if let Some((id, _)) = book.reader.as_ref().and_then(|reader| reader.mark.as_ref())
-            && self.reader_reply().is_some_and(|reply| &reply.id == id)
-            && let Some(lead) = &book.lead
-        {
-            self.project_attention.explicit = Some(lead.receipt(vec![id.clone()]));
-        }
-    }
-
-    fn scroll_project_reader(&mut self, delta: isize) {
-        if let Some(reader) = &mut self.project_attention.reader {
-            reader.scroll = reader
-                .scroll
-                .saturating_add_signed(delta)
-                .min(reader.max_scroll);
-            reader.mark = None;
-            self.dirty = true;
-        }
-    }
-
-    fn next_project_reply(&mut self, next: bool) {
-        let book = &mut self.project_attention;
-        let Some(reader) = &mut book.reader else {
-            return;
-        };
-        if book.writing || book.due_page.is_some() {
-            return;
-        }
-        if !next && reader.index == 0 && reader.older_page {
-            if let Some(lead) = &book.lead {
-                book.due_page = Some(lead.replies(None));
-                book.page = None;
-            }
-        } else if let Some(page) = &book.page {
-            if !next {
-                reader.index = reader.index.saturating_sub(1);
-            } else if reader.index + 1 < page.replies.len() {
-                reader.index += 1;
-            } else if let (Some(lead), Some(before)) = (&book.lead, page.older_before.clone()) {
-                book.due_page = Some(lead.replies(Some(before)));
-                book.page = None;
-            }
-        }
-        reader.scroll = 0;
-        reader.mark = None;
-        reader.error = None;
-        self.dirty = true;
-    }
-
-    pub(super) fn project_reader_key(&mut self, key: KeyEvent) -> bool {
-        if !self.project_reader_open() {
-            return key.modifiers.is_empty()
-                && key.kind == KeyEventKind::Press
-                && key.code == KeyCode::Char('r')
-                && self.open_project_reader();
-        }
-        if key.modifiers.is_empty() {
-            match key.code {
-                KeyCode::Esc => self.close_project_reader(),
-                KeyCode::Up | KeyCode::Char('k') => self.scroll_project_reader(-1),
-                KeyCode::Down | KeyCode::Char('j') => self.scroll_project_reader(1),
-                KeyCode::PageUp => self.scroll_project_reader(-8),
-                KeyCode::PageDown => self.scroll_project_reader(8),
-                KeyCode::Char('p') if key.kind == KeyEventKind::Press => {
-                    self.next_project_reply(false)
-                }
-                KeyCode::Char('n') if key.kind == KeyEventKind::Press => {
-                    self.next_project_reply(true)
-                }
-                KeyCode::Char('m') if key.kind == KeyEventKind::Press => self.mark_project_reply(),
-                _ => {}
-            }
-        }
-        true
-    }
-
-    pub(super) fn project_reader_mouse(&mut self, kind: MouseEventKind, at: Position) -> bool {
-        if let Some(reader) = &self.project_attention.reader {
-            if let Some(delta) = wheel_delta(kind) {
-                self.scroll_project_reader(delta);
-            } else if kind == MouseEventKind::Down(MouseButton::Left)
-                && reader
-                    .mark
-                    .as_ref()
-                    .is_some_and(|(_, rect)| rect.contains(at))
-            {
-                self.mark_project_reply();
-            }
-            return true;
-        }
-        kind == MouseEventKind::Down(MouseButton::Left)
-            && self.project_attention.tail_hit.contains(at)
-            && self.open_project_reader()
-    }
-
-    pub(super) fn draw_project_reader(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        if !self.project_reader_open() {
-            return;
-        }
-        // The reader was invoked from the live tail and owns scrolling while
-        // open. A target, connection, hydration or focus change revokes it.
-        if !self.live_project_tail() {
-            self.close_project_reader();
-            return;
-        }
-        let older_boundary = self
-            .project_attention
-            .reader
-            .as_ref()
-            .is_some_and(|reader| reader.older_page && reader.index == 0);
-        let title = if older_boundary {
-            " Older page · p newest "
-        } else {
-            " New project reply "
-        };
-        let block = Block::bordered().border_style(theme::ACCENT).title(title);
-        let content = block.inner(area);
-        if content.height < 3 || content.width < 10 {
-            self.close_project_reader();
-            return;
-        }
-        let book = &self.project_attention;
-        let still_new = book
-            .lead
-            .as_ref()
-            .is_some_and(|lead| self.lead_has_new(&lead.root, &lead.id));
-        let width = usize::from(content.width);
-        let body_rows = usize::from(content.height - 2);
-        let mut lines = Vec::new();
-        if book
-            .lead
-            .as_ref()
-            .is_some_and(|lead| self.project_history_incomplete(&lead.id))
-        {
-            lines.extend(wrap::wrap_line(
-                Line::styled(PROJECT_HISTORY_GAP, theme::ATTENTION),
-                width,
-            ));
-        }
-        let (heading, id, truncated) = if let Some(reply) = self.reader_reply() {
-            let result = &reply.result;
-            if result.truncated {
-                lines.extend(wrap::wrap_line(
-                    Line::styled(
-                        "Result text truncated · full text may be in the lead chat.",
-                        theme::ATTENTION,
-                    ),
-                    width,
-                ));
-            }
-            if let Some(error) = &result.error {
-                lines.extend(wrap::wrap_line(
-                    Line::styled(safe_inline(error), theme::ATTENTION),
-                    width,
-                ));
-            }
-            for text in result.text.split('\n') {
-                lines.extend(wrap::wrap_line(Line::from(safe_inline(text)), width));
-            }
-            (
-                format!(
-                    "{} · turn {} · {:?}",
-                    safe_inline(&result.name),
-                    result.turn,
-                    result.status
-                ),
-                Some(reply.id.clone()),
-                result.truncated,
-            )
-        } else {
-            lines.extend(wrap::wrap_line(
-                Line::from(
-                    book.page_error
-                        .as_deref()
-                        .unwrap_or_else(|| {
-                            if book.page.is_some() {
-                                "No more new replies."
-                            } else {
-                                "Loading reply…"
-                            }
-                        })
-                        .to_owned(),
-                ),
-                width,
-            ));
-            ("New reply".into(), None, false)
-        };
-        let book = &mut self.project_attention;
-        let reader = book.reader.as_mut().expect("reader open");
-        if let Some(error) = &reader.error {
-            lines.splice(
-                0..0,
-                wrap::wrap_line(Line::styled(error.clone(), theme::ATTENTION), width),
-            );
-        }
-        reader.max_scroll = lines.len().saturating_sub(body_rows);
-        reader.scroll = reader.scroll.min(reader.max_scroll);
-        let body = Rect::new(content.x, content.y + 1, content.width, content.height - 2);
-        let menu = Rect::new(content.x, body.bottom(), content.width, 1);
-        let action = if truncated {
-            if width >= "m acknowledge excerpt".len() {
-                "m acknowledge excerpt"
-            } else {
-                "m ack excerpt"
-            }
-        } else {
-            "m mark seen"
-        };
-        let controls = if book.writing {
-            if truncated {
-                "Acknowledging excerpt…"
-            } else {
-                "Marking seen…"
-            }
-            .to_owned()
-        } else if !still_new {
-            "No unseen replies · Esc close".to_owned()
-        } else if id.is_some() && width >= action.len() {
-            reader.mark = id.map(|id| (id, Rect::new(menu.x, menu.y, action.len() as u16, 1)));
-            format!("{action} · Esc close · ↑↓ scroll · n/p replies")
-        } else {
-            "Esc close".to_owned()
-        };
-        frame.render_widget(Clear, area);
-        frame.render_widget(block, area);
-        frame.render_widget(
-            Paragraph::new(wrap::truncate(
-                Line::styled(heading, theme::ATTENTION_BOLD),
-                width,
-            )),
-            Rect::new(content.x, content.y, content.width, 1),
-        );
-        frame.render_widget(
-            Paragraph::new(
-                lines
-                    .into_iter()
-                    .skip(reader.scroll)
-                    .take(body_rows)
-                    .collect::<Vec<_>>(),
-            ),
-            body,
-        );
-        frame.render_widget(Paragraph::new(Line::styled(controls, theme::ACCENT)), menu);
     }
 }
 

@@ -4,10 +4,27 @@
 
 use std::collections::HashMap;
 
-use crate::acp::{ContentBlock, SessionUpdate, ToolCall, ToolCallStatus};
+use crate::acp::{ContentBlock, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus};
 use crate::event::TranscriptEntry;
 use crate::ids::Timestamp;
-use crate::meta::DemiMeta;
+use crate::meta::{DemiMeta, ProjectResultProvenance};
+
+/// A wait is a child source only when the adapter annotated its intact
+/// successful direct return. Keep the witnessed shape (one nonblank text
+/// block) at the consumers too; a mixed or partial row stays tool activity.
+pub fn verified_wait_project(tool: &ToolCall) -> Option<ProjectResultProvenance> {
+    let [ToolCallContent::Content(part)] = tool.content.as_slice() else {
+        return None;
+    };
+    if tool.name.as_deref() != Some("wait")
+        || tool.status != ToolCallStatus::Completed
+        || tool.tool_call_id.to_string().trim().is_empty()
+        || !matches!(&part.content, ContentBlock::Text(t) if !t.text.trim().is_empty())
+    {
+        return None;
+    }
+    DemiMeta::read(tool.meta.as_ref()).project_result
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
@@ -47,15 +64,21 @@ impl Transcript {
                     Some(i) => {
                         if let SessionUpdate::ToolCall(t) = &mut self.entries[i].update {
                             t.update(u.fields.clone());
-                            // The adapter can verify the source only when
-                            // the active call's result arrives. Don't give
-                            // a sliced/orphan update an attributed row.
-                            if u.fields.status == Some(ToolCallStatus::Completed)
-                                && let Some(source) = DemiMeta::read(u.meta.as_ref()).project_result
+                            // A witness belongs to this return, not to every
+                            // subsequent output on the same tool call ID.
+                            // A sliced/orphan update cannot supply it either.
+                            if t.name.as_deref() == Some("wait")
+                                && (u.fields.status.is_some() || u.fields.content.is_some())
                             {
                                 let mut meta = DemiMeta::read(t.meta.as_ref());
-                                meta.project_result = Some(source);
-                                meta.write(&mut t.meta);
+                                let project = (u.fields.status == Some(ToolCallStatus::Completed)
+                                    && u.fields.content.is_some())
+                                .then(|| DemiMeta::read(u.meta.as_ref()).project_result)
+                                .flatten();
+                                if project != meta.project_result {
+                                    meta.project_result = project;
+                                    meta.write(&mut t.meta);
+                                }
                             }
                         }
                     }
@@ -188,8 +211,8 @@ fn chunk_mut(u: &mut SessionUpdate) -> Option<&mut ContentBlock> {
 mod tests {
     use super::*;
     use crate::acp::{
-        CompactionStatus, CompactionUpdate, ContentChunk, MessageId, TextContent, ToolCallUpdate,
-        ToolCallUpdateFields,
+        CompactionStatus, CompactionUpdate, Content, ContentChunk, MessageId, TextContent,
+        ToolCallUpdate, ToolCallUpdateFields,
     };
     use crate::meta::{Origin, ProjectReplyContext, ProjectResultProvenance};
 
@@ -272,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_project_tool_metadata_applies_only_to_existing_call() {
+    fn completed_project_tool_metadata_belongs_only_to_the_witnessed_return() {
         let mut meta = None;
         DemiMeta {
             project_result: Some(lane()),
@@ -282,8 +305,13 @@ mod tests {
         let mut t = Transcript::default();
         t.apply(
             Timestamp(1),
-            &SessionUpdate::ToolCall(ToolCall::new("actual", "wait")),
+            &SessionUpdate::ToolCall(ToolCall::new("actual", "wait").name("wait")),
         );
+        let output = |text: &str| {
+            vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
+                TextContent::new(text),
+            )))]
+        };
         for (id, status) in [
             ("sliced", ToolCallStatus::Completed),
             ("actual", ToolCallStatus::Failed),
@@ -291,8 +319,13 @@ mod tests {
             t.apply(
                 Timestamp(2),
                 &SessionUpdate::ToolCallUpdate(
-                    ToolCallUpdate::new(id, ToolCallUpdateFields::new().status(status))
-                        .meta(meta.clone()),
+                    ToolCallUpdate::new(
+                        id,
+                        ToolCallUpdateFields::new()
+                            .status(status)
+                            .content(output("return")),
+                    )
+                    .meta(meta.clone()),
                 ),
             );
         }
@@ -300,7 +333,7 @@ mod tests {
             let SessionUpdate::ToolCall(tool) = &entry.update else {
                 unreachable!()
             };
-            DemiMeta::read(tool.meta.as_ref()).project_result
+            verified_wait_project(tool)
         };
         assert!(t.entries().iter().all(|e| provenance(e).is_none()));
         t.apply(
@@ -308,13 +341,23 @@ mod tests {
             &SessionUpdate::ToolCallUpdate(
                 ToolCallUpdate::new(
                     "actual",
-                    ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+                    ToolCallUpdateFields::new()
+                        .status(ToolCallStatus::Completed)
+                        .content(output("Verified return")),
                 )
                 .meta(meta),
             ),
         );
         assert_eq!(provenance(&t.entries()[0]), Some(lane()));
         assert_eq!(provenance(&t.entries()[1]), None);
+        t.apply(
+            Timestamp(4),
+            &SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                "actual",
+                ToolCallUpdateFields::new().content(output("Unwitnessed replacement")),
+            )),
+        );
+        assert_eq!(provenance(&t.entries()[0]), None);
     }
 
     #[test]

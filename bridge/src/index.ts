@@ -20,7 +20,8 @@ export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<voi
   const client = createBridgeClient({ socketPath, agentId, panelLaunch: () => rpcSession ? launch : undefined,
     log: (message) => process.stderr.write(`${message}\n`) });
   if (validPanelLaunch(launch)) registerNativePanels(pi, client, launch);
-  registerProjectOrigin(pi, process.env.DEMI_ROLE === "director");
+  const role = process.env.DEMI_ROLE;
+  registerProjectOrigin(pi, role === "director" || role === "worker");
   pi.on("session_start", (_event, ctx) => {
     if (closed) return;
     rpcSession = ctx.mode === "rpc" ? ctx : undefined;
@@ -39,6 +40,6 @@ export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<voi
   });
   registerRolePrompt(pi, process.env, agentId, (id, deadline) =>
     client.callWith(method.AGENTS_GET, { id }, { deadline }).then(({ row }) => row));
-  registerDemiTools(pi, client, process.env.DEMI_ROLE === "director", process.env.DEMI_ARTIFACT_STAGE);
+  registerDemiTools(pi, client, role === "director", process.env.DEMI_ARTIFACT_STAGE);
   registerAckedPush(pi, client);
 }

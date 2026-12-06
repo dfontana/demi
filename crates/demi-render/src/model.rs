@@ -27,6 +27,7 @@ pub enum ToolStatus {
     Done,
     Failed,
 }
+#[derive(PartialEq, Eq)]
 pub enum ToolOut {
     Text(String),
     Markdown(String),
@@ -38,6 +39,7 @@ pub enum ToolOut {
     Terminal(String),
     Image(Image),
 }
+#[derive(PartialEq, Eq)]
 pub struct Tool {
     pub name: String, // harness tool name, MCP unwrapped ("linear.get_issue")
     pub kind: ToolKind,
@@ -52,13 +54,24 @@ pub enum Level {
     Warn,
     Error,
 }
+#[derive(PartialEq, Eq)]
 pub enum ItemBody {
     User(String),
-    /// A user turn made only of Demi envelopes (pushed results, agent
-    /// messages): collapsed to one row; expands like a tool.
+    /// Plain director-origin input, such as a dispatch task.
+    DirectorInput(String),
+    /// A user turn made only of result/request envelopes: collapsed to one
+    /// row each; expands like a tool. A display label isn't receipt evidence.
     Mail(String),
+    /// One intact message-shaped input with agent or director origin. The
+    /// envelope's display name does not attest the individual sender.
+    AgentMail {
+        name: String,
+        markdown: String,
+    },
     /// Markdown.
     Assistant(String),
+    /// A selected reply in an alternate, presentation-only transcript view.
+    Reply(Reply),
     /// An image in a user or agent message.
     Image(Image),
     /// Collapsed to one tool-style row; expands like a tool.
@@ -72,6 +85,20 @@ pub enum ItemBody {
         text: String,
     },
 }
+#[derive(PartialEq, Eq)]
+pub struct Reply {
+    pub label: String,
+    pub read: bool,
+    pub body: ReplyBody,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum ReplyBody {
+    Markdown(String),
+    Indexed { label: String, text: String },
+}
+
+#[derive(PartialEq, Eq)]
 pub struct Item {
     pub id: ItemId,
     pub rev: u64,

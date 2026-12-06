@@ -6,8 +6,10 @@ use demi_protocol::acp::{
     CompactionStatus, ContentBlock, NoticeSeverity, PlanEntryStatus, SessionUpdate, ToolCall,
     ToolCallContent, ToolCallStatus, ToolKind as AcpKind,
 };
+use demi_protocol::chat::{ChatBlockKey, ChatBlockKind};
 use demi_protocol::event::TranscriptEntry;
-use demi_protocol::meta::{DemiMeta, ExtraToolKind, Origin, ProjectReplyContext};
+use demi_protocol::meta::{DemiMeta, ExtraToolKind, Origin};
+use demi_protocol::transcript::verified_wait_project;
 
 use crate::model::{Image, Item, ItemBody, ItemId, Level, Tool, ToolKind, ToolOut, ToolStatus};
 use crate::project::Activity;
@@ -125,8 +127,38 @@ fn body(u: &SessionUpdate) -> ItemBody {
     match u {
         SessionUpdate::UserMessageChunk(c) => {
             let t = text(&c.content);
-            if crate::markup::envelopes(&t).is_some() {
-                ItemBody::Mail(t)
+            // A skipped journal record can have hidden a competing prompt;
+            // don't turn the surviving text match into a sender heading.
+            let origin = if c
+                .message_id
+                .as_ref()
+                .is_some_and(|id| id.0.starts_with("gap:"))
+            {
+                None
+            } else {
+                DemiMeta::read(c.meta.as_ref()).origin
+            };
+            match origin {
+                Some(Origin::Agent | Origin::Director) => {
+                    // Dispatch shares this role annotation but is plain text.
+                    // Only one complete daemon-shaped envelope gets a sender
+                    // display label. Neither origin nor syntax proves who sent it.
+                    if let Some((name, markdown)) = demi_protocol::envelope::parse_agent_message(&t)
+                    {
+                        return ItemBody::AgentMail { name, markdown };
+                    }
+                }
+                None | Some(Origin::Demi | Origin::Harness)
+                    if crate::markup::envelopes(&t).is_some_and(|all| {
+                        all.iter().all(|e| e.kind != crate::markup::Kind::Message)
+                    }) =>
+                {
+                    return ItemBody::Mail(t);
+                }
+                _ => {}
+            }
+            if origin == Some(Origin::Director) {
+                ItemBody::DirectorInput(t)
             } else {
                 ItemBody::User(t)
             }
@@ -181,39 +213,39 @@ fn body(u: &SessionUpdate) -> ItemBody {
 /// Trust typed metadata on the normalized row, never a name or ID in the text.
 pub(crate) fn project_activity(entry: &TranscriptEntry) -> Option<Activity> {
     match &entry.update {
-        SessionUpdate::UserMessageChunk(c) if matches!(c.content, ContentBlock::Text(_)) => {
+        SessionUpdate::UserMessageChunk(c) => {
+            let key = ChatBlockKey::from_transcript(
+                ChatBlockKind::User,
+                c.message_id.as_ref()?.to_string(),
+            )?;
             let meta = DemiMeta::read(c.meta.as_ref());
-            if matches!(meta.origin, Some(Origin::Human | Origin::Director)) {
-                return Some(Activity::OwnerText);
-            }
-            let source_id = c.message_id.as_ref()?.to_string();
-            if meta.origin != Some(Origin::Demi) || source_id.trim().is_empty() {
-                return None;
-            }
-            let project = meta.project_result?;
-            Some(Activity::Source(ProjectReplyContext { project, source_id }))
+            let project = meta.project_result.filter(|_| {
+                meta.origin == Some(Origin::Demi)
+                    && matches!(&c.content, ContentBlock::Text(t) if !t.text.trim().is_empty())
+            });
+            Some(Activity::Source { key, project })
         }
         SessionUpdate::AgentMessageChunk(c) => {
-            let context = DemiMeta::read(c.meta.as_ref()).project_reply_to?;
-            (!context.source_id.trim().is_empty()).then_some(Activity::Reply(context))
+            let reply = DemiMeta::read(c.meta.as_ref())
+                .project_reply_to
+                .filter(|ctx| {
+                    ChatBlockKey::valid_transcript_id(&ctx.source_id)
+                        && c.message_id
+                            .as_ref()
+                            .is_some_and(|id| ChatBlockKey::valid_transcript_id(&id.0))
+                        && matches!(&c.content, ContentBlock::Text(t) if !t.text.trim().is_empty())
+                });
+            Some(reply.map_or(Activity::Agent, Activity::Reply))
         }
-        SessionUpdate::ToolCall(t)
-            if t.name.as_deref() == Some("wait") && t.status == ToolCallStatus::Completed =>
-        {
-            let source_id = t.tool_call_id.to_string();
-            let project = DemiMeta::read(t.meta.as_ref()).project_result?;
-            // The adapter attests the intact wait output. A nontextual or
-            // missing body cannot be replaced by a label in this view.
-            if source_id.trim().is_empty()
-                || t.content.is_empty()
-                || !t.content.iter().all(|part| {
-                    matches!(part, ToolCallContent::Content(c)
-                        if matches!(&c.content, ContentBlock::Text(t) if !t.text.trim().is_empty()))
-                })
-            {
-                return None;
-            }
-            Some(Activity::Source(ProjectReplyContext { project, source_id }))
+        SessionUpdate::ToolCall(t) => {
+            let key = ChatBlockKey::from_transcript(
+                ChatBlockKind::ChildTool,
+                t.tool_call_id.to_string(),
+            )?;
+            Some(Activity::Source {
+                key,
+                project: verified_wait_project(t),
+            })
         }
         _ => None,
     }

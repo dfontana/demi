@@ -154,6 +154,8 @@ fn click_toggles_tools_but_drag_does_not_and_expanded_output_has_no_gutters() {
         summary: None,
         output: vec![ToolOut::Text("first output\nsecond output".into())],
     }));
+    app.transcript.agent = app.selected.clone();
+    app.chat.all_activity = true;
     screen(&mut app, 60, 16);
     press(&mut app, 0, 3);
     assert!(!app.transcript.view.expanded.contains(&0));

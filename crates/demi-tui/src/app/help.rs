@@ -139,9 +139,9 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "Transcript",
         &[
             ("j/k, ↑/↓", "scroll"),
-            (",/.", "prev/next expandable row"),
-            ("v", "General: quiet / all activity"),
-            ("r", "lead live tail: read New replies"),
+            (",/.", "prev/next message or tool"),
+            ("v", "Quiet / All"),
+            ("enter", "mark selected message read/unread; expand tools"),
         ],
     ),
     (

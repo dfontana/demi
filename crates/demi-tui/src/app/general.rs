@@ -1,50 +1,1041 @@
-//! Quiet General changes the projection only. It never edits the normalized
-//! transcript, submits input, or touches an owner/parent receipt.
-use super::{App, Focus};
-use demi_protocol::agent::{AgentRow, Role};
+//! Quiet Chat is a projection of a single transcript. Desired-state writes
+//! require a confirmed read baseline and a deliberately selected painted row.
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use demi_protocol::acp::{ContentBlock, SessionUpdate};
+use demi_protocol::agent::{AgentRow, Lifecycle, Role, RunStatus};
+use demi_protocol::chat::{
+    ChatBlockKey, ChatBlockKind, ChatState, ChatStateParams, SetChatBlockSeenParams,
+    SetChatPresentationParams,
+};
+use demi_protocol::event::TranscriptEntry;
+use demi_protocol::ids::{AgentId, DeliveryId};
+use demi_protocol::project::LeadReplyHistoryItem;
+use demi_render::model::{Item, ItemBody, ItemId, Reply, ReplyBody};
+use ratatui::Frame;
+use ratatui::layout::{Position, Rect};
+
+use super::board::safe_inline;
+use super::{App, Focus, Hydration, Link, message::Severity};
+use crate::worker::{ChatStateRequest, Work};
+
+const INDEXED: ItemId = 1 << 63;
+
+#[derive(Default)]
+pub(super) struct Chat {
+    pub(super) visit: u64,
+    pub(super) ready: bool,
+    refresh: bool,
+    due: BTreeSet<ChatBlockKey>,
+    states: HashMap<ChatBlockKey, Option<bool>>,
+    /// Keep the last confirmed fold visible, but don't act on it again
+    /// until a read reconciles a write with an uncertain outcome.
+    uncertain: HashSet<ChatBlockKey>,
+    pub(super) keys: HashMap<ItemId, ChatBlockKey>,
+    painted_child_labels: HashMap<AgentId, String>,
+    pub(super) lead: Option<AgentId>,
+    pub(super) replies: BTreeMap<DeliveryId, LeadReplyHistoryItem>,
+    indexed: BTreeSet<DeliveryId>,
+    exact_assistant: HashMap<String, DeliveryId>,
+    pub(super) all_activity: bool,
+    explicit: Option<(ChatBlockTarget, SetChatBlockSeenParams)>,
+    presentation: Option<SetChatPresentationParams>,
+    presentation_uncertain: bool,
+    writing: bool,
+    painted: Option<SetChatBlockSeenParams>,
+    indicators: Vec<PaintedChatIndicator>,
+}
+
+#[derive(PartialEq, Clone)]
+struct PaintedChatIndicator {
+    item: ItemId,
+    area: Rect,
+    viewport: Rect,
+    scroll: usize,
+    visit: u64,
+    all_activity: bool,
+    params: SetChatBlockSeenParams,
+}
+
+pub(super) struct ChatIndicatorPress {
+    indicator: PaintedChatIndicator,
+    pane: Focus,
+    focused_item: Option<ItemId>,
+}
+
+enum ChatBlockTarget {
+    Keyboard,
+    Indicator(PaintedChatIndicator),
+}
+
+fn assistant_keys(entries: &[TranscriptEntry]) -> HashMap<ItemId, ChatBlockKey> {
+    let mut unique = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let SessionUpdate::AgentMessageChunk(chunk) = &entry.update else {
+            continue;
+        };
+        let markable = matches!(&chunk.content, ContentBlock::Text(t) if !t.text.trim().is_empty());
+        if let Some(key) = chunk
+            .message_id
+            .as_ref()
+            .and_then(|id| ChatBlockKey::from_transcript(ChatBlockKind::Assistant, id.to_string()))
+        {
+            // Count nontext siblings too: a shared ID cannot identify a single part.
+            unique
+                .entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(markable.then_some(index as ItemId));
+        }
+    }
+    unique
+        .into_iter()
+        .filter_map(|(key, id)| Some((id?, key)))
+        .collect()
+}
 
 impl App {
-    pub(super) fn configure_general(&mut self, agent: &AgentRow) {
-        if agent.role == Role::Director && agent.parent_id.is_none() {
-            let leads = self
-                .agents
-                .iter()
-                .filter(|row| row.role == Role::Worker && row.parent_id.as_ref() == Some(&agent.id))
-                .map(|row| (row.id.clone(), row.name.clone()))
-                .collect();
-            self.transcript.view.general_scope(Some((
-                &agent.id,
-                &agent.name,
-                leads,
-                self.raw_general.contains(&agent.id),
-            )));
-        } else {
-            self.transcript.view.general_scope(None);
+    pub(super) fn chat_all_activity(&self) -> bool {
+        self.selected == self.transcript.agent && self.chat.all_activity
+    }
+
+    pub(super) fn chat_transcript_selected(&self) -> bool {
+        self.selected.is_some() && self.selected == self.transcript.agent
+    }
+
+    pub(super) fn configure_chat(&mut self, agent: &AgentRow) {
+        let children = self.chat_child_labels(&agent.id);
+        self.chat.painted_child_labels.clone_from(&children);
+        self.transcript.view.general_scope(Some((
+            &agent.id,
+            &agent.name,
+            children,
+            self.chat_all_activity(),
+        )));
+    }
+
+    pub(super) fn reset_chat(&mut self) {
+        self.chat = Chat {
+            visit: self.chat.visit.wrapping_add(1),
+            refresh: true,
+            all_activity: self
+                .transcript
+                .agent
+                .as_ref()
+                .and_then(|id| self.last_chat_presentation.get(id))
+                .copied()
+                .unwrap_or(false),
+            ..Chat::default()
+        };
+    }
+
+    pub(super) fn refresh_chat(&mut self) {
+        self.chat.refresh = true;
+    }
+
+    pub(super) fn chat_layout_write_pending(&self) -> bool {
+        self.chat.writing || self.chat.presentation.is_some()
+    }
+
+    pub(super) fn cancel_chat_block_intent(&mut self) {
+        self.chat.explicit = None;
+    }
+
+    pub(super) fn cancel_chat_intent(&mut self) {
+        self.cancel_older_step();
+        self.cancel_chat_block_intent();
+        self.chat.presentation = None;
+        self.invalidate_project_hits();
+    }
+
+    pub(super) fn invalidate_chat_paint(&mut self) {
+        self.chat.painted = None;
+        self.chat.indicators.clear();
+    }
+
+    pub(super) fn discard_indicator_intent(&mut self) {
+        if matches!(self.chat.explicit, Some((ChatBlockTarget::Indicator(_), _))) {
+            self.chat.explicit = None;
         }
     }
 
-    /// Modes belong to the selected root, not the presence of project mail:
-    /// a director using tools with no leads is also a useful quiet transcript.
-    pub(super) fn general_transcript_selected(&self) -> bool {
-        self.selected.as_ref().is_some_and(|id| {
-            self.transcript.agent.as_ref() == Some(id)
-                && self.agents.iter().any(|row| {
-                    &row.id == id && row.role == Role::Director && row.parent_id.is_none()
+    fn chat_child_labels(&self, id: &AgentId) -> HashMap<AgentId, String> {
+        self.agents
+            .iter()
+            .filter(|row| row.role == Role::Worker && row.parent_id.as_ref() == Some(id))
+            .map(|row| (row.id.clone(), row.name.clone()))
+            .collect()
+    }
+
+    pub(super) fn chat_tree_changed(&mut self) {
+        if self.chat_transcript_selected()
+            && self
+                .transcript
+                .agent
+                .as_ref()
+                .is_some_and(|id| self.chat_child_labels(id) != self.chat.painted_child_labels)
+        {
+            // Labels can reflow without changing the historical fold keys.
+            self.cancel_chat_block_intent();
+            self.invalidate_project_hits();
+        }
+    }
+
+    pub(super) fn rebuild_chat_keys(&mut self) {
+        let Some(id) = self.transcript.agent.as_ref() else {
+            return;
+        };
+        let entries = self.transcript.model.entries();
+        self.chat.keys = assistant_keys(entries);
+        self.chat.keys.extend(
+            self.transcript
+                .view
+                .child_source_keys(id)
+                .map(|(item, key)| (item, key.clone())),
+        );
+        self.chat.due.extend(
+            self.chat
+                .keys
+                .values()
+                .filter(|k| !self.chat.states.contains_key(*k))
+                .cloned(),
+        );
+        self.install_chat_blocks();
+    }
+
+    fn install_chat_blocks(&mut self) {
+        let mut folds = HashMap::new();
+        self.chat.keys.retain(|id, _| *id < INDEXED);
+        for (item, key) in &self.chat.keys {
+            folds.insert(*item, self.chat.states.get(key).copied().flatten());
+        }
+        let mut indexed = Vec::new();
+        // Only show an indexed copy after the pager has exhausted the source.
+        // Never add one beside a loaded source with the same ID, even if the
+        // source is mixed or too ambiguous to use for a durable write.
+        if self.transcript.older.is_none()
+            && self.chat_transcript_selected()
+            && matches!(self.transcript.hydration, Hydration::Ready(_))
+            && !self.chat_all_activity()
+        {
+            let sources: Vec<_> = self
+                .transcript
+                .model
+                .entries()
+                .iter()
+                .filter_map(|entry| {
+                    let SessionUpdate::AgentMessageChunk(chunk) = &entry.update else {
+                        return None;
+                    };
+                    Some(chunk.message_id.as_ref().map(ToString::to_string))
                 })
+                .collect();
+            let known: HashSet<_> = sources
+                .iter()
+                .filter_map(|source| source.as_deref())
+                .collect();
+            // A surviving partial/hydrated message may be an alias of a
+            // missing log row without a provable cross-domain identity.
+            let unproven = sources.iter().any(|source| {
+                source.as_ref().is_none_or(|id| {
+                    id.starts_with("gap:") || id.starts_with("pi:") || id.trim().is_empty()
+                })
+            });
+            for history in self
+                .chat
+                .indexed
+                .iter()
+                .filter_map(|id| self.chat.replies.get(id))
+            {
+                let reply = &history.reply;
+                let result = &reply.result;
+                if self.transcript.agent.as_ref() != Some(&result.id)
+                    || match result.source_message_id.as_deref() {
+                        Some(source) => known.contains(source) || unproven,
+                        None => !sources.is_empty(),
+                    }
+                {
+                    continue;
+                }
+                let id = INDEXED | ItemId::from(result.turn);
+                let Some(key) =
+                    ChatBlockKey::from_transcript(ChatBlockKind::Settlement, reply.id.to_string())
+                else {
+                    continue;
+                };
+                self.chat.keys.insert(id, key.clone());
+                folds.insert(id, self.chat.states.get(&key).copied().flatten());
+                if !self.chat.states.contains_key(&key) {
+                    self.chat.due.insert(key);
+                }
+                let reason = if result.source_message_id.is_some() {
+                    "Rich reply unavailable"
+                } else {
+                    "No verified source"
+                };
+                let kind = if result.truncated {
+                    "indexed excerpt (truncated)"
+                } else {
+                    "indexed text"
+                };
+                indexed.push(Item {
+                    id,
+                    rev: 0,
+                    body: ItemBody::Reply(Reply {
+                        label: format!(
+                            "{} · turn {} · {kind}",
+                            safe_inline(&result.name),
+                            result.turn
+                        ),
+                        read: false,
+                        body: ReplyBody::Indexed {
+                            label: reason.into(),
+                            text: result
+                                .text
+                                .split('\n')
+                                .map(safe_inline)
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        },
+                    }),
+                });
+            }
+        }
+        indexed.sort_by_key(|item| item.id);
+        self.transcript.view.set_indexed_chat_blocks(indexed);
+        self.transcript.view.set_chat_blocks(folds);
+    }
+
+    pub(super) fn toggle_chat(&mut self) {
+        if !self.can_use_chat_controls() || self.chat.writing || self.chat.presentation.is_some() {
+            return;
+        }
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        if self.chat.presentation_uncertain {
+            self.notice(
+                Severity::Info,
+                "Chat presentation is uncertain; refreshing state",
+            );
+            self.refresh_chat();
+            return;
+        }
+        self.chat.presentation = Some(SetChatPresentationParams {
+            id,
+            all_activity: !self.chat.all_activity,
+        });
+        self.project_layout_only();
+    }
+
+    pub(super) fn enter_chat_block(&mut self) {
+        let Some(item) = self.transcript.view.focused else {
+            return;
+        };
+        if self.chat.keys.contains_key(&item) {
+            self.request_chat_block(item, ChatBlockTarget::Keyboard);
+        } else {
+            self.project_layout_only();
+            self.transcript.view.toggle_focused();
+        }
+    }
+
+    fn request_chat_block(&mut self, item: ItemId, target: ChatBlockTarget) {
+        if !self.can_use_chat_controls() || self.chat.writing || self.chat.explicit.is_some() {
+            return;
+        }
+        let Some(key) = self.chat.keys.get(&item) else {
+            return;
+        };
+        if self.chat.uncertain.contains(key) || !self.chat.states.contains_key(key) {
+            // Refresh only. A new deliberate action is needed from a
+            // newly painted, confirmed state; never replay this intent.
+            self.refresh_chat();
+            self.notice(Severity::Info, "Refreshing message read state");
+        } else if let Some(params) = self.painted_chat_intent(&target) {
+            self.chat.explicit = Some((target, params));
+        }
+    }
+
+    pub(super) fn capture_chat_selection(&mut self, frame: &mut Frame<'_>) {
+        self.chat.painted = self.visible_keyboard_intent();
+        self.chat.indicators = if self.can_target_indicator() {
+            let view = &self.transcript.view;
+            view.chat_indicators()
+                .filter_map(|(item, row, cols)| {
+                    let viewport = self.hit_rects.transcript_inner;
+                    let row = row.checked_sub(view.scroll)?;
+                    if row >= usize::from(viewport.height) || cols.end > usize::from(viewport.width)
+                    {
+                        return None;
+                    }
+                    let area = Rect::new(
+                        viewport.x + cols.start as u16,
+                        viewport.y + row as u16,
+                        cols.len() as u16,
+                        1,
+                    );
+                    let params = self.chat_block_params(item)?;
+                    let marker = if params.seen { "Unread" } else { "Read" };
+                    if !self.chat_indicator_uncovered(area)
+                        || usize::from(area.width) != marker.len()
+                        || !(area.x..area.right()).zip(marker.bytes()).all(|(x, byte)| {
+                            frame.buffer_mut()[(x, area.y)].symbol().as_bytes() == [byte]
+                        })
+                    {
+                        return None;
+                    }
+                    Some(PaintedChatIndicator {
+                        item,
+                        area,
+                        viewport,
+                        scroll: view.scroll,
+                        visit: self.chat.visit,
+                        all_activity: self.chat.all_activity,
+                        params,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if self
+            .transcript_drag
+            .as_ref()
+            .and_then(|drag| drag.indicator.as_ref())
+            .is_some_and(|press| !self.chat.indicators.contains(&press.indicator))
+        {
+            self.discard_indicator_drag();
+        }
+        if let Some((ChatBlockTarget::Indicator(hit), _)) = &self.chat.explicit
+            && (self.focus != Focus::Transcript
+                || self.transcript.view.focused != Some(hit.item)
+                || !self.chat.indicators.contains(hit))
+        {
+            self.discard_indicator_intent();
+        }
+    }
+
+    pub(super) fn press_chat_indicator(&self, at: Position) -> Option<ChatIndicatorPress> {
+        let indicator = self
+            .chat
+            .indicators
+            .iter()
+            .find(|hit| hit.area.contains(at))?;
+        self.live_chat_indicator(indicator)
+            .then(|| ChatIndicatorPress {
+                indicator: indicator.clone(),
+                pane: self.focus,
+                focused_item: self.transcript.view.focused,
+            })
+    }
+
+    pub(super) fn release_chat_indicator(&mut self, press: ChatIndicatorPress, at: Position) {
+        let hit = press.indicator;
+        if !hit.area.contains(at)
+            || press.pane != self.focus
+            || press.focused_item != self.transcript.view.focused
+            || !self.chat.indicators.contains(&hit)
+            || !self.live_chat_indicator(&hit)
+        {
+            return;
+        }
+        self.focus = Focus::Transcript;
+        self.transcript.view.focused = Some(hit.item);
+        self.request_chat_block(hit.item, ChatBlockTarget::Indicator(hit));
+    }
+
+    fn painted_chat_intent(&self, target: &ChatBlockTarget) -> Option<SetChatBlockSeenParams> {
+        if !self.can_use_chat_controls() {
+            return None;
+        }
+        match target {
+            ChatBlockTarget::Keyboard => {
+                let candidate = self.visible_keyboard_intent()?;
+                (self.chat.painted.as_ref() == Some(&candidate)).then_some(candidate)
+            }
+            ChatBlockTarget::Indicator(hit) => (self.transcript.view.focused == Some(hit.item)
+                && self.chat.indicators.contains(hit)
+                && self.live_chat_indicator(hit))
+            .then(|| hit.params.clone()),
+        }
+    }
+
+    fn chat_viewport_available(&self) -> bool {
+        !self.hit_rects.transcript_hidden
+            && !self.transcript.model_changed
+            && self.copied_until.is_none()
+            && !self.older_history_pending()
+    }
+
+    fn can_target_indicator(&self) -> bool {
+        matches!(self.focus, Focus::Input | Focus::Transcript)
+            && self.chat_controls_visible()
+            && self.chat_viewport_available()
+    }
+
+    fn chat_indicator_uncovered(&self, area: Rect) -> bool {
+        !self.message.preview().intersects(area)
+            && !self
+                .hit_rects
+                .slash_popup
+                .is_some_and(|(popup, _)| popup.intersects(area))
+    }
+
+    fn live_chat_indicator(&self, hit: &PaintedChatIndicator) -> bool {
+        let view = &self.transcript.view;
+        self.can_target_indicator()
+            && hit.visit == self.chat.visit
+            && hit.all_activity == self.chat.all_activity
+            && hit.viewport == self.hit_rects.transcript_inner
+            && hit.scroll == view.scroll
+            && view.layout_width() == Some(usize::from(hit.viewport.width))
+            && self.chat_indicator_uncovered(hit.area)
+            && self.chat_block_params(hit.item).as_ref() == Some(&hit.params)
+            && view.chat_indicators().any(|(item, row, cols)| {
+                item == hit.item
+                    && row.checked_sub(view.scroll)
+                        == Some(usize::from(hit.area.y - hit.viewport.y))
+                    && cols
+                        == (usize::from(hit.area.x - hit.viewport.x)
+                            ..usize::from(hit.area.right() - hit.viewport.x))
+            })
+    }
+
+    fn visible_keyboard_intent(&self) -> Option<SetChatBlockSeenParams> {
+        if !self.can_use_chat_controls() || !self.chat_viewport_available() {
+            return None;
+        }
+        let view = &self.transcript.view;
+        let item = view.focused?;
+        let inner = self.hit_rects.transcript_inner;
+        let row = view.chat_heading_row(item)?.checked_sub(view.scroll)?;
+        if row >= usize::from(inner.height)
+            || inner.width == 0
+            || self.message.preview().intersects(Rect::new(
+                inner.x,
+                inner.y + row as u16,
+                inner.width,
+                1,
+            ))
+        {
+            return None;
+        }
+        self.chat_block_params(item)
+    }
+
+    fn chat_block_params(&self, item: ItemId) -> Option<SetChatBlockSeenParams> {
+        if !self.transcript.view.chat_block_is_selectable(item) {
+            return None;
+        }
+        let key = self.chat.keys.get(&item)?;
+        if self.chat.uncertain.contains(key) {
+            return None;
+        }
+        let seen = !self.chat.states.get(key)?.unwrap_or(false);
+        let id = self.selected.clone()?;
+        // We have no normalized message-end row. While a run can still
+        // append to its trailing assistant message, don't fold it before
+        // its settlement can supply the exact lead receipt.
+        if key.kind == ChatBlockKind::Assistant
+            && !self.chat.exact_assistant.contains_key(&key.id)
+            && self.agents.iter().any(|row| {
+                row.id == id
+                    && matches!(row.lifecycle, Lifecycle::Starting | Lifecycle::Running)
+                    && !matches!(
+                        row.status,
+                        RunStatus::Idle | RunStatus::Error | RunStatus::RateLimited
+                    )
+            })
+            && !self
+                .transcript
+                .model
+                .entries()
+                .iter()
+                .skip(item as usize + 1)
+                .any(|entry| {
+                    matches!(
+                        entry.update,
+                        SessionUpdate::AgentMessageChunk(_) | SessionUpdate::UserMessageChunk(_)
+                    )
+                })
+        {
+            return None;
+        }
+        let lead_receipt = match key.kind {
+            ChatBlockKind::Assistant => self.chat.exact_assistant.get(&key.id).cloned(),
+            ChatBlockKind::Settlement => Some(DeliveryId(key.id.clone())),
+            _ => None,
+        };
+        Some(SetChatBlockSeenParams {
+            id,
+            key: key.clone(),
+            seen,
+            lead_receipt,
         })
     }
 
-    pub(super) fn toggle_general(&mut self) {
-        let Some(id) = self.selected.as_ref() else {
-            return;
-        };
-        if self.focus != Focus::Transcript || !self.general_transcript_selected() {
+    pub(super) fn chat_work(&mut self) -> Option<Work> {
+        if let Some((target, params)) = self.chat.explicit.take()
+            && !self.chat.writing
+            && self.painted_chat_intent(&target).as_ref() == Some(&params)
+        {
+            self.chat.writing = true;
+            self.project_layout_only();
+            return Some(Work::SetChatBlockSeen(params));
+        }
+        if let Some(params) = self.chat.presentation.take()
+            && self.can_use_chat_controls()
+            && self.selected.as_ref() == Some(&params.id)
+        {
+            self.chat.writing = true;
+            return Some(Work::SetChatPresentation(params));
+        }
+        if !self.chat_transcript_selected()
+            || !matches!(self.transcript.hydration, Hydration::Ready(_))
+            || self.transcript.model_changed
+            || self.link.state != Link::Up
+        {
+            return None;
+        }
+        let refresh = std::mem::take(&mut self.chat.refresh);
+        if refresh {
+            self.chat.due.extend(self.chat.keys.values().cloned());
+        }
+        let keys_now: HashSet<_> = self.chat.keys.values().collect();
+        self.chat.due.retain(|key| keys_now.contains(key));
+        if !refresh && self.chat.due.is_empty() {
+            return None;
+        }
+        let keys = (0..demi_protocol::chat::MAX_CHAT_KEYS)
+            .map_while(|_| self.chat.due.pop_first())
+            .collect();
+        Some(Work::ChatState(ChatStateRequest {
+            visit: self.chat.visit,
+            params: ChatStateParams {
+                id: self.transcript.agent.clone()?,
+                keys,
+            },
+        }))
+    }
+
+    pub(super) fn chat_state_loaded(
+        &mut self,
+        request: ChatStateRequest,
+        result: Result<ChatState, String>,
+    ) {
+        if self.chat.visit != request.visit
+            || self.link.state != Link::Up
+            || self.selected.as_ref() != Some(&request.params.id)
+            || self.transcript.agent.as_ref() != Some(&request.params.id)
+        {
             return;
         }
-        if !self.raw_general.remove(id) {
-            self.raw_general.insert(id.clone());
+        let Ok(state) = result else { return };
+        let first = !self.chat.ready;
+        self.apply_chat_presentation(state.all_activity);
+        self.chat.ready = true;
+        self.chat.presentation_uncertain = false;
+        let requested_assistants: HashSet<_> = request
+            .params
+            .keys
+            .iter()
+            .filter(|key| key.kind == ChatBlockKind::Assistant)
+            .map(|key| key.id.as_str())
+            .collect();
+        let requested_settlements: HashSet<_> = request
+            .params
+            .keys
+            .iter()
+            .filter(|key| key.kind == ChatBlockKind::Settlement)
+            .map(|key| key.id.as_str())
+            .collect();
+        for key in &request.params.keys {
+            self.chat.states.insert(key.clone(), None);
+            self.chat.uncertain.remove(key);
         }
-        self.transcript_drag = None;
+        self.chat
+            .exact_assistant
+            .retain(|source, _| !requested_assistants.contains(source.as_str()));
+        for key in state.read {
+            self.chat.states.insert(key, Some(true));
+        }
+        for key in state.unread {
+            self.chat.states.insert(key, Some(false));
+        }
+        self.chat.lead = state.lead.as_ref().map(|lead| lead.root_id.clone());
+        self.chat.indexed.clear();
+        if let Some(lead) = state.lead {
+            for entry in &lead.replies {
+                if entry.reply.result.id == request.params.id
+                    && let Some(source) = &entry.reply.result.source_message_id
+                    && requested_assistants.contains(source.as_str())
+                    && !requested_settlements.contains(entry.reply.id.0.as_str())
+                {
+                    self.chat
+                        .exact_assistant
+                        .insert(source.clone(), entry.reply.id.clone());
+                }
+            }
+            self.chat
+                .indexed
+                .extend(lead.recent.iter().map(|entry| entry.reply.id.clone()));
+            for entry in lead.replies.into_iter().chain(lead.recent) {
+                self.chat.replies.insert(entry.reply.id.clone(), entry);
+            }
+            let sources: HashSet<_> = self
+                .chat
+                .keys
+                .values()
+                .filter(|key| key.kind == ChatBlockKind::Assistant)
+                .map(|key| key.id.as_str())
+                .collect();
+            self.chat.replies.retain(|id, entry| {
+                self.chat.indexed.contains(id)
+                    || entry
+                        .reply
+                        .result
+                        .source_message_id
+                        .as_deref()
+                        .is_some_and(|source| sources.contains(source))
+            });
+            self.chat
+                .exact_assistant
+                .retain(|source, _| sources.contains(source.as_str()));
+        } else {
+            self.chat.replies.clear();
+            self.chat.exact_assistant.clear();
+        }
+        self.install_chat_blocks();
+        if first
+            && self
+                .transcript_context
+                .contains_key(&(request.params.id, self.chat.all_activity))
+        {
+            self.restore_chat_context(self.chat.all_activity);
+        }
         self.dirty = true;
+    }
+
+    pub(super) fn chat_seen_done(
+        &mut self,
+        params: SetChatBlockSeenParams,
+        result: Result<(), String>,
+    ) {
+        self.chat.writing = false;
+        if let Some(delivery) = &params.lead_receipt {
+            self.project_explicit_done(delivery, result.is_ok());
+        }
+        if self.selected.as_ref() == Some(&params.id)
+            && self.transcript.agent.as_ref() == Some(&params.id)
+        {
+            if result.is_ok() {
+                // Preserve the painted heading if it is still the selection.
+                // An acknowledgment from an earlier visit must not make a new
+                // viewport stop following its tail.
+                if self
+                    .transcript
+                    .view
+                    .focused
+                    .and_then(|item| self.chat.keys.get(&item))
+                    == Some(&params.key)
+                {
+                    self.transcript.restore_follow_bottom = Some(false);
+                }
+                self.chat.states.insert(params.key, Some(params.seen));
+                self.install_chat_blocks();
+            } else {
+                self.chat.uncertain.insert(params.key);
+            }
+            self.refresh_chat();
+        }
+        if let Err(error) = result {
+            self.notice(
+                Severity::Warning,
+                format!(
+                    "Read state uncertain: {}. Not retried.",
+                    safe_inline(&error)
+                ),
+            );
+        }
+        self.invalidate_project_hits();
+        self.dirty = true;
+    }
+
+    pub(super) fn chat_presentation_done(
+        &mut self,
+        params: SetChatPresentationParams,
+        result: Result<(), String>,
+    ) {
+        self.chat.writing = false;
+        if self.selected.as_ref() == Some(&params.id)
+            && self.transcript.agent.as_ref() == Some(&params.id)
+        {
+            if result.is_ok() {
+                self.apply_chat_presentation(params.all_activity);
+            } else {
+                self.chat.presentation_uncertain = true;
+            }
+            self.refresh_chat();
+        }
+        if let Err(error) = result {
+            self.notice(
+                Severity::Warning,
+                format!("Chat view uncertain: {}. Not retried.", safe_inline(&error)),
+            );
+        }
+        self.dirty = true;
+    }
+
+    fn apply_chat_presentation(&mut self, all_activity: bool) {
+        if self.chat.all_activity != all_activity {
+            self.cancel_older_step();
+            // A newly hydrated default view has not yet been visited.
+            if self.chat.ready {
+                self.save_chat_context();
+                if let Some(id) = self.transcript.agent.clone()
+                    && let Some(context) = self
+                        .transcript_context
+                        .get(&(id.clone(), self.chat.all_activity))
+                        .cloned()
+                {
+                    // The first switch keeps the same logical place when
+                    // possible; later visits restore their own anchor.
+                    self.transcript_context
+                        .entry((id, all_activity))
+                        .or_insert(context);
+                }
+            }
+            self.chat.all_activity = all_activity;
+            self.install_chat_blocks();
+            self.restore_chat_context(all_activity);
+            self.transcript_drag = None;
+            if self.chat.ready {
+                self.project_layout_only();
+            } else {
+                self.invalidate_project_hits();
+            }
+        }
+        if let Some(id) = self.transcript.agent.clone() {
+            self.last_chat_presentation.insert(id, all_activity);
+        }
+    }
+
+    pub(super) fn exact_assistant_reply(
+        &self,
+        key: &ChatBlockKey,
+    ) -> Option<&LeadReplyHistoryItem> {
+        if key.kind != ChatBlockKind::Assistant
+            || self.chat.uncertain.contains(key)
+            || *self.chat.states.get(key)? == Some(false)
+        {
+            return None;
+        }
+        self.chat
+            .replies
+            .get(self.chat.exact_assistant.get(&key.id)?)
+    }
+
+    pub(super) fn save_chat_context(&mut self) {
+        if let Some(id) = self.transcript.agent.as_ref()
+            && !self.transcript.view.items.is_empty()
+            && self.agents.iter().any(|row| &row.id == id)
+            && self.transcript.restore_follow_bottom.is_none()
+        {
+            self.transcript_context.insert(
+                (id.clone(), self.chat.all_activity),
+                super::TranscriptContext::capture(
+                    &self.transcript.view,
+                    self.transcript.model.entries(),
+                    &self.chat.keys,
+                    self.transcript.previous_max,
+                ),
+            );
+        }
+    }
+
+    pub(super) fn restore_chat_context(&mut self, all_activity: bool) {
+        self.transcript.restore_anchor = None;
+        if let Some(id) = self.transcript.agent.clone()
+            && (self.chat.ready
+                || !self
+                    .transcript_context
+                    .get(&(id.clone(), all_activity))
+                    .is_some_and(super::TranscriptContext::waits_for_index))
+            && let Some(context) = self.transcript_context.remove(&(id, all_activity))
+        {
+            let (follow, anchor) = context.restore(
+                &mut self.transcript.view,
+                self.transcript.model.entries(),
+                &self.chat.keys,
+            );
+            self.transcript.restore_follow_bottom = Some(follow);
+            self.transcript.restore_anchor = anchor;
+        } else {
+            self.transcript.view.focused = None;
+            self.transcript.view.expanded.clear();
+            self.transcript.restore_follow_bottom = Some(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use demi_protocol::acp::{
+        Content, ContentChunk, MessageId, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
+    };
+    use demi_protocol::ids::Timestamp;
+    use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
+    use demi_render::view::TranscriptView;
+
+    fn source_keys(entries: &[TranscriptEntry], owner: &AgentId) -> HashMap<ItemId, ChatBlockKey> {
+        let mut keys = assistant_keys(entries);
+        keys.extend(
+            TranscriptView::from_entries(entries)
+                .child_source_keys(owner)
+                .map(|(id, key)| (id, key.clone())),
+        );
+        keys
+    }
+
+    fn message(user: bool, id: &str, meta: DemiMeta) -> TranscriptEntry {
+        // Identical text across all roles cannot establish a dispatch or reply.
+        let mut metadata = None;
+        meta.write(&mut metadata);
+        let chunk = ContentChunk::new(ContentBlock::Text(TextContent::new("Same text")))
+            .message_id(MessageId::new(id))
+            .meta(metadata);
+        TranscriptEntry {
+            at: Timestamp(1),
+            update: if user {
+                SessionUpdate::UserMessageChunk(chunk)
+            } else {
+                SessionUpdate::AgentMessageChunk(chunk)
+            },
+        }
+    }
+
+    #[test]
+    fn only_an_intact_witnessed_child_wait_gets_a_tool_key() {
+        let scope = AgentId::from("selected");
+        let child = AgentId::from("child");
+        let mut meta = None;
+        DemiMeta {
+            project_result: Some(ProjectResultProvenance {
+                root_id: scope.clone(),
+                lead_id: child.clone(),
+            }),
+            ..Default::default()
+        }
+        .write(&mut meta);
+        let text = ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(
+            "Only an adapter witness makes this text eligible",
+        ))));
+        let call = |id: &'static str, name: &str, content: Vec<ToolCallContent>| {
+            ToolCall::new(id, name)
+                .name(name)
+                .content(content)
+                .status(ToolCallStatus::Completed)
+                .meta(meta.clone())
+        };
+        let entries = [
+            call("exact", "wait", vec![text.clone()]),
+            call("mixed", "wait", vec![text.clone(), text.clone()]),
+            call("generic", "wait", vec![text.clone()]).meta(None),
+            call("missing", "wait", vec![]),
+            call("other", "result", vec![text.clone()]),
+            call("failed", "wait", vec![text.clone()]).status(ToolCallStatus::Failed),
+            call("duplicate", "wait", vec![text.clone()]),
+            call("duplicate", "wait", vec![text]).meta(None),
+        ]
+        .into_iter()
+        .map(|tool| TranscriptEntry {
+            at: Timestamp(1),
+            update: SessionUpdate::ToolCall(tool),
+        })
+        .collect::<Vec<_>>();
+        let keys = source_keys(&entries, &scope);
+        assert_eq!(
+            keys,
+            [(
+                0,
+                ChatBlockKey::from_transcript(ChatBlockKind::ChildTool, "exact".into()).unwrap()
+            )]
+            .into()
+        );
+        assert!(source_keys(&entries, &child).is_empty());
+    }
+
+    #[test]
+    fn receipt_keys_require_reply_role_or_typed_child_result_not_page_position() {
+        let scope = AgentId::from("selected");
+        let child = AgentId::from("child");
+        let project_result = ProjectResultProvenance {
+            root_id: scope.clone(),
+            lead_id: child.clone(),
+        };
+        let child_meta = DemiMeta {
+            origin: Some(Origin::Demi),
+            project_result: Some(project_result.clone()),
+            ..Default::default()
+        };
+        let entries = [
+            // The first surviving row on a capped/older page can be a reply.
+            message(true, "actual-child", child_meta.clone()),
+            message(
+                true,
+                "dispatch",
+                DemiMeta {
+                    origin: Some(Origin::Director),
+                    ..Default::default()
+                },
+            ),
+            message(
+                true,
+                "parent",
+                DemiMeta {
+                    origin: Some(Origin::Agent),
+                    ..Default::default()
+                },
+            ),
+            message(
+                true,
+                "owner",
+                DemiMeta {
+                    origin: Some(Origin::Human),
+                    project_result: Some(project_result),
+                    ..Default::default()
+                },
+            ),
+            message(true, "pi:older-input", DemiMeta::default()),
+            message(false, "actual-assistant", DemiMeta::default()),
+            message(true, "mixed-id", child_meta.clone()),
+            message(true, "mixed-id", DemiMeta::default()),
+            message(true, "gap:child", child_meta),
+        ];
+        assert_eq!(
+            source_keys(&entries, &scope),
+            [
+                (
+                    0,
+                    ChatBlockKey::from_transcript(ChatBlockKind::User, "actual-child".into())
+                        .unwrap()
+                ),
+                (
+                    5,
+                    ChatBlockKey::from_transcript(
+                        ChatBlockKind::Assistant,
+                        "actual-assistant".into()
+                    )
+                    .unwrap()
+                )
+            ]
+            .into(),
+        );
+        assert_eq!(source_keys(&entries, &child).len(), 1);
+        assert_eq!(
+            source_keys(&entries[5..], &scope)[&0].id,
+            "actual-assistant"
+        );
     }
 }

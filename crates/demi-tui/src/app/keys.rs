@@ -6,8 +6,8 @@ use super::tree::resume_all_order;
 use super::{
     App, AtState, AttachAtQuit, Confirmation, ConfirmationKind, DirectorCreateDialog,
     ExternalEditorTarget, Focus, HISTORY, LEADER_TIMEOUT, Listing, NO_AGENT_SELECTED,
-    NO_THINKING_LEVELS, PAGE_ROWS, PickerKind, Submission, TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS,
-    UNKNOWN_LEADER_KEY, is_slash_command_prefix, model_query_from_draft, owner_queued,
+    NO_THINKING_LEVELS, PAGE_ROWS, PickerKind, Submission, UNKNOWN_LEADER_KEY,
+    is_slash_command_prefix, model_query_from_draft, owner_queued,
 };
 use crate::editor::{Outcome, SubmitKind};
 use crate::files;
@@ -41,6 +41,16 @@ impl App {
     ) -> Option<HostAction> {
         let now = Instant::now();
         self.expire_leader(now);
+        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            && (key.code != CrosstermKeyCode::Char(',') || !key.modifiers.is_empty())
+        {
+            self.cancel_older_step();
+        }
+        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            && !matches!(key.code, CrosstermKeyCode::Enter)
+        {
+            self.cancel_chat_block_intent();
+        }
         if self.quit_confirmation.is_some() {
             self.confirmation_key(key);
             return None;
@@ -58,10 +68,7 @@ impl App {
             self.director_create_key(key);
             return None;
         }
-        if self.route_remove_dialog(key)
-            || self.route_chat_picker_key(key)
-            || self.project_reader_key(key)
-        {
+        if self.route_remove_dialog(key) || self.route_chat_picker_key(key) {
             return None;
         }
         if matches!(self.focus, Focus::Board | Focus::Artifacts) {
@@ -149,6 +156,9 @@ impl App {
             _ if self.shared_key(key) => {}
             Focus::Transcript => self.transcript_key(key),
             Focus::Directors | Focus::Projects => self.chat_header_key(key),
+        }
+        if self.focus != focus {
+            self.cancel_chat_intent();
         }
         None
     }
@@ -878,20 +888,19 @@ impl App {
     fn transcript_key(&mut self, key: KeyEvent) {
         match key.code {
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
+                self.rearm_project_tail();
                 self.transcript.view.scroll = self.transcript.view.scroll.saturating_add(1)
             }
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.scroll_up(1),
-            CrosstermKeyCode::Char(step @ ('.' | ',')) => {
-                let height = self
-                    .hit_rects
-                    .transcript_inner
-                    .height
-                    .saturating_sub(TRANSCRIPT_FOCUS_STEP_RESERVED_ROWS)
-                    as usize;
-                self.transcript.view.focus_step(step == '.', height);
+            CrosstermKeyCode::Char('.') if key.modifiers.is_empty() => {
+                self.project_layout_only();
+                let height = usize::from(self.hit_rects.transcript_inner.height);
+                self.transcript.view.focus_step(true, height);
+                self.dirty = true;
             }
-            CrosstermKeyCode::Char('v') if key.modifiers.is_empty() => self.toggle_general(),
-            CrosstermKeyCode::Enter => self.transcript.view.toggle_focused(),
+            CrosstermKeyCode::Char(',') if is_shortcut_press(key) => self.previous_block(),
+            CrosstermKeyCode::Char('v') if is_shortcut_press(key) => self.toggle_chat(),
+            CrosstermKeyCode::Enter if is_shortcut_press(key) => self.enter_chat_block(),
             CrosstermKeyCode::Char('i') => self.focus_input(),
             _ => {}
         }

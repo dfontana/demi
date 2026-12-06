@@ -9,6 +9,9 @@ use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::agent::{Lifecycle, Role, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
 use demi_protocol::cache::CachePruneParams;
+use demi_protocol::chat::{
+    self, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
+};
 use demi_protocol::control::{
     AgentControlParams, CommandAction, CommandSource, CompactParams, ConfigureParams,
     ModelScopeQuery, ModelScopeReply,
@@ -726,8 +729,12 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         "director.repo-choices.v1".into(),
         "boards.repo.v1".into(),
         project::CAPABILITY.into(),
+        project::HISTORY_CAPABILITY.into(),
         "artifacts.v1".into(),
     ];
+    if is_owner_client(Some(h.client), h.agent_id.as_ref()) {
+        capabilities.push(chat::CAPABILITY.into());
+    }
     if h.client == ClientKind::Tui
         && h.agent_id.is_none()
         && d.cfg
@@ -1152,9 +1159,20 @@ async fn call(
     }
     if matches!(
         method,
+        rpc_method::CHAT_STATE
+            | rpc_method::CHAT_SET_PRESENTATION
+            | rpc_method::CHAT_SET_BLOCK_SEEN
+    ) && !is_owner_client(caller_kind, caller_id.as_ref())
+    {
+        return Err(refused("Quiet Chat is owner-only"));
+    }
+    if matches!(
+        method,
         rpc_method::PROJECT_NEW_LEAD_REPLIES
             | rpc_method::PROJECT_LEAD_REPLIES
             | rpc_method::PROJECT_SEE_LEAD_REPLIES
+            | rpc_method::PROJECT_LEAD_REPLY_HISTORY
+            | rpc_method::PROJECT_SET_LEAD_REPLY_SEEN
     ) && !is_owner_client(caller_kind, caller_id.as_ref())
     {
         return Err(refused("lead reply attention is owner-only"));
@@ -1171,6 +1189,35 @@ async fn call(
                 // Owner event subscribers refetch the authoritative New state.
                 // This ordinary row has no attention payload and doesn't run ntfy.
                 d.publish_replayed_row(&p.lead_id);
+            }
+            ok(Empty::default())
+        }
+        rpc_method::PROJECT_LEAD_REPLY_HISTORY => {
+            ok(d.reg.lead_reply_history(params(p)?).map_err(refused)?)
+        }
+        rpc_method::PROJECT_SET_LEAD_REPLY_SEEN => {
+            let p = params::<project::SetLeadReplySeenParams>(p)?;
+            if d.reg.set_lead_reply_seen(&p).map_err(refused)? {
+                // Seen and unseen changes use the same payload-free refresh hint.
+                d.publish_replayed_row(&p.lead_id);
+            }
+            ok(Empty::default())
+        }
+        rpc_method::CHAT_STATE => {
+            let p = params::<ChatStateParams>(p)?;
+            ok(d.reg.chat_state(&p).map_err(refused)?)
+        }
+        rpc_method::CHAT_SET_PRESENTATION => {
+            let p = params::<SetChatPresentationParams>(p)?;
+            if d.reg.set_chat_presentation(&p).map_err(refused)? {
+                d.publish_replayed_row(&p.id);
+            }
+            ok(Empty::default())
+        }
+        rpc_method::CHAT_SET_BLOCK_SEEN => {
+            let p = params::<SetChatBlockSeenParams>(p)?;
+            if d.reg.set_chat_block_seen(&p).map_err(refused)? {
+                d.publish_replayed_row(&p.id);
             }
             ok(Empty::default())
         }
@@ -1767,10 +1814,21 @@ mod tests {
             )
             .await;
             assert!(response.error.is_none());
+            assert!(
+                !response.result.unwrap()["capabilities"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(chat::CAPABILITY))
+            );
             for method in [
+                rpc_method::CHAT_STATE,
+                rpc_method::CHAT_SET_PRESENTATION,
+                rpc_method::CHAT_SET_BLOCK_SEEN,
                 rpc_method::PROJECT_NEW_LEAD_REPLIES,
                 rpc_method::PROJECT_LEAD_REPLIES,
                 rpc_method::PROJECT_SEE_LEAD_REPLIES,
+                rpc_method::PROJECT_LEAD_REPLY_HISTORY,
+                rpc_method::PROJECT_SET_LEAD_REPLY_SEEN,
             ] {
                 let response = rpc(
                     &mut client,
@@ -1799,6 +1857,18 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&json!(project::CAPABILITY))
+        );
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(project::HISTORY_CAPABILITY))
+        );
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(chat::CAPABILITY))
         );
         let (watch_server, mut watcher) =
             connected_rpc(d.clone(), temp.path().join("watch.sock")).await;
@@ -1883,6 +1953,218 @@ mod tests {
         assert_eq!(d.reg.pending_deliveries().unwrap(), pending);
         assert!(d.existing_handle(&root.id).is_none());
         assert!(d.existing_handle(&lead.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn lead_reply_history_and_desired_seen_rpc_emit_change_hints_both_ways() {
+        use crate::daemon::test_support::{director_record, record, scratch_daemon, settle};
+        use demi_protocol::delivery::TurnStatus;
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let (temp, d) = scratch_daemon();
+        let root = director_record("history-root".into());
+        let mut lead = record("history-lead".into());
+        lead.parent_id = Some(root.id.clone());
+        lead.spec.parent_id = lead.parent_id.clone();
+        d.reg.insert_agent(&root).unwrap();
+        d.reg.insert_agent(&lead).unwrap();
+        settle(&d.reg, &lead, 1, TurnStatus::Done, "history reply");
+        let delivery_id = d.reg.pending_deliveries().unwrap()[0].id.clone();
+
+        let (server, mut client) = connected_rpc(d.clone(), temp.path().join("history.sock")).await;
+        let hello = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":1, "method":rpc_method::HELLO,
+                "params":{"client":"tui", "protocolVersion":PROTOCOL_VERSION}}),
+        )
+        .await;
+        assert!(hello.error.is_none());
+        let expected_hint = Notification::Row(d.reg.row(&lead).unwrap());
+        let mut hints = d.bus.subscribe();
+        let read_history = |id| {
+            json!({
+                "jsonrpc":"2.0", "id":id, "method":rpc_method::PROJECT_LEAD_REPLY_HISTORY,
+                "params":{"rootId":root.id, "leadId":lead.id}
+            })
+        };
+        let history = rpc(&mut client, read_history(2)).await.result.unwrap();
+        let history: project::LeadReplyHistoryPage = serde_json::from_value(history).unwrap();
+        assert_eq!(history.replies.len(), 1);
+        assert_eq!(history.replies[0].reply.id, delivery_id);
+        assert_eq!(history.replies[0].reply.result.text, "history reply");
+        assert!(!history.replies[0].seen);
+
+        let set_seen = |id, seen| {
+            json!({
+                "jsonrpc":"2.0", "id":id, "method":rpc_method::PROJECT_SET_LEAD_REPLY_SEEN,
+                "params":{"rootId":root.id, "leadId":lead.id, "id":delivery_id, "seen":seen}
+            })
+        };
+        let response = rpc(&mut client, set_seen(3, true)).await;
+        assert_eq!(response.result.unwrap(), json!({}));
+        assert_eq!(hints.try_recv().unwrap(), expected_hint);
+        let history = rpc(&mut client, read_history(4)).await.result.unwrap();
+        assert_eq!(history["replies"][0]["seen"], json!(true));
+        assert_eq!(
+            rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":5,
+                "method":rpc_method::PROJECT_LEAD_REPLIES,
+                "params":{"rootId":root.id, "leadId":lead.id}})
+            )
+            .await
+            .result
+            .unwrap()["replies"],
+            json!([]),
+            "the existing unseen RPC reflects the desired receipt"
+        );
+        assert_eq!(
+            rpc(&mut client, set_seen(6, true)).await.result.unwrap(),
+            json!({})
+        );
+        assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
+
+        assert_eq!(
+            rpc(&mut client, set_seen(7, false)).await.result.unwrap(),
+            json!({})
+        );
+        assert_eq!(hints.try_recv().unwrap(), expected_hint);
+        let history = rpc(&mut client, read_history(8)).await.result.unwrap();
+        assert_eq!(history["replies"][0]["seen"], json!(false));
+        let unseen = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":9,
+                "method":rpc_method::PROJECT_LEAD_REPLIES,
+                "params":{"rootId":root.id, "leadId":lead.id}}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(unseen["replies"][0]["id"], json!(delivery_id));
+        assert_eq!(
+            rpc(&mut client, set_seen(10, false)).await.result.unwrap(),
+            json!({})
+        );
+        assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
+
+        let unavailable = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":11,
+                "method":rpc_method::PROJECT_SET_LEAD_REPLY_SEEN,
+                "params":{"rootId":lead.id, "leadId":lead.id, "id":delivery_id, "seen":true}}),
+        )
+        .await;
+        assert_eq!(unavailable.error.unwrap().code, RpcError::REFUSED);
+        assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
+
+        drop(client);
+        server.await.unwrap();
+        assert!(d.existing_handle(&root.id).is_none());
+        assert!(d.existing_handle(&lead.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn quiet_chat_rpc_notifies_only_actual_changes_and_guards_automatic_receipts() {
+        use crate::daemon::test_support::{director_record, record, scratch_daemon, settle};
+        use demi_protocol::delivery::TurnStatus;
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let (temp, d) = scratch_daemon();
+        let root = director_record("chat-root".into());
+        let mut lead = record("chat-lead".into());
+        lead.parent_id = Some(root.id.clone());
+        lead.spec.parent_id = lead.parent_id.clone();
+        d.reg.insert_agent(&root).unwrap();
+        d.reg.insert_agent(&lead).unwrap();
+        settle(&d.reg, &lead, 1, TurnStatus::Done, "chat result");
+        let delivery = d.reg.pending_deliveries().unwrap()[0].id.clone();
+
+        let (server, mut client) = connected_rpc(d.clone(), temp.path().join("chat.sock")).await;
+        let hello = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":1, "method":rpc_method::HELLO,
+                "params":{"client":"tui", "protocolVersion":PROTOCOL_VERSION}}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(chat::CAPABILITY))
+        );
+        let expected = Notification::Row(d.reg.row(&lead).unwrap());
+        let mut hints = d.bus.subscribe();
+        let set_presentation = |id, all| {
+            json!({"jsonrpc":"2.0", "id":id, "method":rpc_method::CHAT_SET_PRESENTATION,
+                "params":{"id":lead.id, "allActivity":all}})
+        };
+        assert_eq!(
+            rpc(&mut client, set_presentation(2, true))
+                .await
+                .result
+                .unwrap(),
+            json!({})
+        );
+        assert_eq!(hints.try_recv().unwrap(), expected);
+        assert_eq!(
+            rpc(&mut client, set_presentation(3, true))
+                .await
+                .result
+                .unwrap(),
+            json!({})
+        );
+        assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
+
+        let set_seen = |id, seen| {
+            json!({"jsonrpc":"2.0", "id":id, "method":rpc_method::CHAT_SET_BLOCK_SEEN,
+                "params":{"id":lead.id, "key":{"kind":"settlement", "id":delivery.0},
+                    "seen":seen, "leadReceipt":delivery.0}})
+        };
+        assert_eq!(
+            rpc(&mut client, set_seen(4, true)).await.result.unwrap(),
+            json!({})
+        );
+        assert_eq!(hints.try_recv().unwrap(), expected);
+        assert_eq!(
+            rpc(&mut client, set_seen(5, true)).await.result.unwrap(),
+            json!({})
+        );
+        assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(
+            rpc(&mut client, set_seen(6, false)).await.result.unwrap(),
+            json!({})
+        );
+        assert_eq!(hints.try_recv().unwrap(), expected);
+
+        let automatic = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":7, "method":rpc_method::PROJECT_SEE_LEAD_REPLIES,
+                "params":{"rootId":root.id, "leadId":lead.id, "ids":[delivery.0]}}),
+        )
+        .await;
+        assert_eq!(automatic.result.unwrap(), json!({}));
+        assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
+        let state = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":8, "method":rpc_method::CHAT_STATE,
+                "params":{"id":lead.id, "keys":[{"kind":"settlement", "id":delivery.0}]}}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(state["allActivity"], json!(true));
+        assert_eq!(state["read"], json!([]));
+        assert_eq!(
+            state["unread"],
+            json!([{"kind":"settlement", "id":delivery.0}])
+        );
+        assert_eq!(state["lead"]["recent"][0]["seen"], json!(false));
+        assert_eq!(d.reg.pending_deliveries().unwrap().len(), 1);
+
+        drop(client);
+        server.await.unwrap();
     }
 
     #[tokio::test]

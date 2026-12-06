@@ -3388,6 +3388,8 @@ fn transcript_mouse_and_keyboard_navigation_use_the_borderless_viewport() {
     for (width, height) in [(120, 16), (60, 16)] {
         let mut app = app();
         app.focus = Focus::Transcript;
+        app.transcript.agent = app.selected.clone();
+        app.chat.all_activity = true;
         app.transcript.view = TranscriptView::new(
             (0..40)
                 .map(|id| Item {
@@ -4764,13 +4766,15 @@ fn transcript_scroll_and_expansion_restore_when_returning_to_a_peer_agent() {
     app.transcript.hydration = Hydration::Ready(initial.transcript.cursor);
     app.transcript.model = Transcript::from_entries(initial.transcript.entries);
     app.transcript.view.sync(app.transcript.model.entries());
-    app.transcript.view.expanded.insert(0);
+    app.rebuild_chat_keys();
+    // Focus is an exact normalized block; the stable ID survives prepending.
     app.transcript.view.focused = Some(0);
     let _ = screen(&mut app, 80, 12);
     assert!(app.transcript.previous_max > 1);
     app.transcript.view.scroll = app.transcript.previous_max / 2;
     let _ = screen(&mut app, 80, 12);
     let saved_scroll = app.transcript.view.scroll;
+    let (saved_item, saved_offset) = app.transcript.view.scroll_anchor().unwrap().parts();
     assert!(saved_scroll < app.transcript.previous_max);
     app.link.state = Link::Subscribing;
 
@@ -4786,14 +4790,14 @@ fn transcript_scroll_and_expansion_restore_when_returning_to_a_peer_agent() {
     app.pump(&worker);
     assert!(
         app.transcript_context
-            .contains_key(&AgentId::from("agent-a"))
+            .contains_key(&(AgentId::from("agent-a"), false))
     );
 
     app.selected = Some("agent-a".into());
     app.pump(&worker);
     assert_eq!(
         app.transcript_context
-            .get(&AgentId::from("agent-a"))
+            .get(&(AgentId::from("agent-a"), false))
             .map(|context| context.scroll),
         Some(saved_scroll),
         "an empty, still-hydrating thread must not replace its saved context"
@@ -4802,14 +4806,13 @@ fn transcript_scroll_and_expansion_restore_when_returning_to_a_peer_agent() {
     shifted.extend(entries);
     app.hydrated(None, page(shifted, Some(cursor(60)), None));
 
-    assert!(!app.transcript.view.expanded.contains(&0));
-    assert!(app.transcript.view.expanded.contains(&1));
     assert_eq!(app.transcript.view.focused, Some(1));
     assert_eq!(app.transcript.view.scroll, saved_scroll);
     let _ = screen(&mut app, 80, 12);
     assert_eq!(
-        app.transcript.view.scroll, saved_scroll,
-        "drawing must preserve the saved page"
+        app.transcript.view.scroll_anchor().unwrap().parts(),
+        (saved_item + 1, saved_offset),
+        "prepending must preserve the item and offset, not the numeric scroll row"
     );
 }
 
@@ -4817,6 +4820,7 @@ fn transcript_scroll_and_expansion_restore_when_returning_to_a_peer_agent() {
 fn newest_page_replacement_resets_renderer_state_and_returns_to_the_tail() {
     let mut app = app();
     app.transcript.agent = Some("agent-a".into());
+    app.chat.all_activity = true;
     let mut initial = vec![tool_call(
         "agent-a",
         1,
@@ -4999,6 +5003,346 @@ fn scrolling_above_the_page_prepends_older_history_in_place() {
     assert_eq!(texts(&app).len(), 2);
 }
 
+fn comma_position(index: usize) -> TranscriptPosition {
+    TranscriptPosition { launch: 1, index }
+}
+
+fn comma_pager() -> (
+    App,
+    Worker,
+    mpsc::Receiver<Work>,
+    mpsc::SyncSender<Completion>,
+) {
+    let mut app = app();
+    app.link.state = Link::Up;
+    app.transcript.agent = app.selected.clone();
+    app.focus = Focus::Transcript;
+    app.hydrated(
+        None,
+        page(
+            vec![say("agent-a", 1000, "new", "Newest response")],
+            Some(cursor(1000)),
+            Some(comma_position(900)),
+        ),
+    );
+    // The live loop acknowledges this after syncing the view, before draw.
+    app.transcript.model_changed = false;
+    let (commands, rx) = mpsc::sync_channel(1);
+    let (tx, replies) = mpsc::sync_channel(1);
+    app.link.reported_presence = Some(app.presence());
+    screen(&mut app, 36, 10);
+    app.key(key(','));
+    assert_eq!(app.transcript.view.focused, Some(0));
+    assert!(
+        !app.older_history_pending(),
+        "first comma selects the loaded reply"
+    );
+    (app, Worker { commands, replies }, rx, tx)
+}
+
+fn expect_comma_page(rx: &mpsc::Receiver<Work>, visit: u64, index: usize) {
+    assert!(
+        matches!(rx.try_recv(), Ok(Work::Hydrate { id, visit: v, before: Some(before) })
+        if id == "agent-a".into() && v == visit && before == comma_position(index))
+    );
+}
+
+#[test]
+fn comma_pages_past_quiet_only_rows_and_stops_at_the_nearest_new_heading() {
+    let (mut app, worker, rx, tx) = comma_pager();
+    let visit = app.chat.visit;
+    app.key(key('.'));
+    assert!(!app.older_history_pending());
+    app.key(key(','));
+    app.pump(&worker);
+    expect_comma_page(&rx, visit, 900);
+    for (current, next) in [(900, 700), (700, 500)] {
+        let report = screen(&mut app, 36, 10);
+        assert!(report.contains("Loading older history"), "{report}");
+        let focused = app.transcript.view.focused.unwrap();
+        app.key(key(',')); // no additional work, even on another press while waiting
+        app.pump(&worker);
+        assert!(rx.try_recv().is_err());
+        tx.send(Completion::Hydrated {
+            id: "agent-a".into(),
+            visit,
+            before: Some(comma_position(current)),
+            result: Ok(page(
+                vec![tool_call(
+                    "agent-a",
+                    current as u64,
+                    &format!("hidden-{current}"),
+                    "quiet",
+                )],
+                None,
+                Some(comma_position(next)),
+            )),
+        })
+        .unwrap();
+        app.pump(&worker);
+        expect_comma_page(&rx, visit, next);
+        assert_eq!(app.transcript.view.focused, Some(focused + 1));
+    }
+    tx.send(Completion::Hydrated {
+        id: "agent-a".into(),
+        visit,
+        before: Some(comma_position(500)),
+        result: Ok(page(
+            vec![
+                say("agent-a", 399, "older", "Another prior response"),
+                say("agent-a", 400, "nearest", "Nearest prior response"),
+                tool_call("agent-a", 401, "hidden", "quiet"),
+            ],
+            None,
+            Some(comma_position(300)),
+        )),
+    })
+    .unwrap();
+    app.pump(&worker);
+    assert_eq!(app.transcript.view.focused, Some(1));
+    let image = screen(&mut app, 36, 10);
+    assert!(image.contains("Nearest prior response"), "{image}");
+    assert!(!app.older_history_pending());
+    assert!(!matches!(
+        rx.try_recv(),
+        Ok(Work::Hydrate { .. } | Work::SeeLeadReplies(_) | Work::SetChatBlockSeen(_))
+    ));
+}
+
+#[test]
+fn comma_stops_on_exhaustion_gap_and_nonadvancing_cursor() {
+    let gap = Some(comma_position(700));
+    for (before, unavailable, notice, len) in [
+        (None, vec![], "Start of history", 2),
+        (gap, vec![1], "History incomplete", 2),
+        (
+            Some(comma_position(900)),
+            vec![],
+            "Older history did not advance",
+            1,
+        ),
+        (
+            Some(comma_position(901)),
+            vec![],
+            "Older history did not advance",
+            1,
+        ),
+    ] {
+        let (mut app, worker, rx, tx) = comma_pager();
+        let visit = app.chat.visit;
+        app.key(key(','));
+        app.pump(&worker);
+        expect_comma_page(&rx, visit, 900);
+        let entry = if unavailable.is_empty() {
+            tool_call("agent-a", 800, "hidden", "quiet")
+        } else {
+            // Rows beyond a gap are still browsable, but not proven nearest.
+            say("agent-a", 800, "beyond", "Visible beyond gap")
+        };
+        let mut older = page(vec![entry], None, before);
+        older.unavailable_launches = unavailable;
+        tx.send(Completion::Hydrated {
+            id: "agent-a".into(),
+            visit,
+            before: Some(comma_position(900)),
+            result: Ok(older),
+        })
+        .unwrap();
+        app.pump(&worker);
+        assert!(!app.older_history_pending());
+        assert!(app.notice_text().contains(notice));
+        assert_eq!(app.transcript.model.entries().len(), len);
+        assert_eq!(app.transcript.view.focused, Some(len as u64 - 1));
+        assert!(!matches!(
+            rx.try_recv(),
+            Ok(Work::Hydrate { .. } | Work::SeeLeadReplies(_) | Work::SetChatBlockSeen(_))
+        ));
+    }
+}
+
+#[test]
+fn stale_comma_completion_never_moves_the_current_selection() {
+    for cancel in [
+        "focus",
+        "resize",
+        "viewport",
+        "dot",
+        "composer",
+        "visit",
+        "failure",
+        "presentation",
+    ] {
+        let (mut app, worker, rx, tx) = comma_pager();
+        let visit = app.chat.visit;
+        app.key(key(','));
+        app.pump(&worker);
+        expect_comma_page(&rx, visit, 900);
+        match cancel {
+            "focus" => {
+                app.project_terminal_focus(false);
+                app.project_terminal_focus(true);
+            }
+            "resize" => app.terminal_resized(),
+            "viewport" => {
+                screen(&mut app, 45, 11);
+            }
+            "dot" => {
+                app.key(key('.'));
+            }
+            "composer" => {
+                app.key(key('i'));
+            }
+            "visit" => {
+                app.selected = Some("agent-b".into());
+                app.pump(&worker);
+                app.selected = Some("agent-a".into());
+                app.pump(&worker);
+                app.transcript.hydrate_due = false;
+                app.hydrated(
+                    None,
+                    page(
+                        vec![say("agent-a", 1000, "returned", "New visit")],
+                        Some(cursor(1000)),
+                        Some(comma_position(900)),
+                    ),
+                );
+                app.transcript.model_changed = false;
+                screen(&mut app, 36, 10);
+                app.focus = Focus::Transcript;
+                app.key(key(','));
+                assert_ne!(app.chat.visit, visit);
+            }
+            "presentation" => app.chat_presentation_done(
+                demi_protocol::chat::SetChatPresentationParams {
+                    id: "agent-a".into(),
+                    all_activity: true,
+                },
+                Ok(()),
+            ),
+            "failure" => {}
+            _ => unreachable!(),
+        }
+        tx.send(Completion::Hydrated {
+            id: "agent-a".into(),
+            visit,
+            before: Some(comma_position(900)),
+            result: if cancel == "failure" {
+                Err("RPC ended".into())
+            } else {
+                Ok(page(
+                    vec![say("agent-a", 800, "late", "Late reply")],
+                    None,
+                    Some(comma_position(700)),
+                ))
+            },
+        })
+        .unwrap();
+        app.pump(&worker);
+        let len = if matches!(cancel, "visit" | "failure") {
+            1
+        } else {
+            2
+        };
+        assert_eq!(app.transcript.model.entries().len(), len, "{cancel}");
+        let expected_selection = (cancel != "presentation").then_some(len as u64 - 1);
+        assert_eq!(app.transcript.view.focused, expected_selection, "{cancel}");
+        assert!(!app.older_history_pending(), "{cancel}");
+        assert!(!matches!(
+            rx.try_recv(),
+            Ok(Work::Hydrate { .. } | Work::SeeLeadReplies(_) | Work::SetChatBlockSeen(_))
+        ));
+        if cancel == "failure" {
+            assert!(matches!(app.link.state, Link::Down(_)));
+        }
+    }
+}
+
+#[test]
+fn rehydrate_fences_a_delayed_older_page_error_without_losing_the_link() {
+    let (mut app, worker, rx, tx) = comma_pager();
+    let visit = app.chat.visit;
+    app.key(key(','));
+    app.pump(&worker);
+    expect_comma_page(&rx, visit, 900);
+    app.rehydrate();
+    assert!(!app.older_history_pending());
+    tx.send(Completion::Hydrated {
+        id: "agent-a".into(),
+        visit,
+        before: Some(comma_position(900)),
+        result: Err("superseded older request failed".into()),
+    })
+    .unwrap();
+    app.pump(&worker);
+    assert_eq!(app.link.state, Link::Up);
+    assert!(
+        matches!(rx.try_recv(), Ok(Work::Hydrate { id, visit: v, before: None })
+        if id == "agent-a".into() && v == visit)
+    );
+    assert!(matches!(app.transcript.hydration, Hydration::Loading(_)));
+}
+
+#[test]
+fn comma_still_steps_through_loaded_history_when_offline() {
+    let (mut app, _, _, _) = comma_pager();
+    app.transcript.view.focused = None;
+    app.lost("offline".into());
+    screen(&mut app, 36, 10);
+    app.key(key(','));
+    assert_eq!(app.transcript.view.focused, Some(0));
+    app.key(key(','));
+    assert!(!app.older_history_pending());
+}
+
+#[test]
+fn comma_ignores_reported_gaps_outside_the_returned_launch_interval() {
+    let (mut app, worker, rx, tx) = comma_pager();
+    let visit = app.chat.visit;
+    let start = TranscriptPosition {
+        launch: 4,
+        index: 100,
+    };
+    let middle = TranscriptPosition {
+        launch: 3,
+        index: 50,
+    };
+    let end = TranscriptPosition {
+        launch: 2,
+        index: 50,
+    };
+    app.transcript.older = Some(start);
+    app.key(key(','));
+    app.pump(&worker);
+    for (requested, next, entries, gap) in [
+        (start, middle, vec![], 5), // A newer missing launch was already passed.
+        (
+            middle,
+            end,
+            vec![say("agent-a", 55, "found", "Nearest available reply")],
+            1,
+        ),
+    ] {
+        assert!(
+            matches!(rx.try_recv(), Ok(Work::Hydrate { before: Some(before), .. }) if before == requested)
+        );
+        let mut older = page(entries, None, Some(next));
+        older.unavailable_launches = vec![gap];
+        tx.send(Completion::Hydrated {
+            id: "agent-a".into(),
+            visit,
+            before: Some(requested),
+            result: Ok(older),
+        })
+        .unwrap();
+        app.pump(&worker);
+        screen(&mut app, 36, 10);
+        assert!(app.transcript.history_gap, "the wider gap is still visible");
+    }
+    assert_eq!(app.transcript.view.focused, Some(0));
+    assert!(!app.older_history_pending());
+    assert!(screen(&mut app, 36, 10).contains("History gap"));
+}
+
 /// The TUI shows a page as served, even one repeating message keys; a live
 /// chunk merges into the last copy only.
 #[test]
@@ -5036,8 +5380,11 @@ fn unavailable_history_is_visible_and_a_failed_page_reconnects_instead_of_stalli
     assert!(
         app.notice_text().contains("History incomplete") && app.notice_text().contains("[1, 2]")
     );
+    app.rehydrate();
+    app.transcript.hydrate_due = false; // the newest-page request is in flight
     app.complete(Completion::Hydrated {
         id: "agent-a".into(),
+        visit: app.chat.visit,
         before: None,
         result: Err("connection closed".into()),
     });
@@ -5832,6 +6179,8 @@ fn full_screen_uses_the_terminal_background_and_palette() {
         },
         ..App::default()
     };
+    app.transcript.agent = app.selected.clone();
+    app.chat.all_activity = true;
     app.transcript.view.expanded.insert(4);
     app.transcript.view.focused = Some(5);
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -6189,7 +6538,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     .unwrap();
     let worker = header_stats(&app.agents[0]);
     assert!(
-        worker == "idle · 36% · $1.2346 · ↓12.3k ↑2.0m · diff —",
+        worker == "Quiet · idle · 36% · $1.2346 · ↓12.3k ↑2.0m · diff —",
         "{worker}"
     );
     assert!(!worker.contains("cache"), "{worker}");
@@ -6199,7 +6548,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     app.agents[0].role = Role::Director;
     let director = header_stats(&app.agents[0]);
     assert!(
-        director == "Quiet General · idle · 36% · $1.2346 · ↓12.3k ↑2.0m",
+        director == "Quiet · idle · 36% · $1.2346 · ↓12.3k ↑2.0m",
         "{director}"
     );
     assert!(!director.contains("cache"), "{director}");
@@ -6211,7 +6560,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     .unwrap();
     let missing_context_and_cost = header_stats(&app.agents[0]);
     assert!(
-        missing_context_and_cost == "Quiet General · idle · — · — · ↓0 ↑0",
+        missing_context_and_cost == "Quiet · idle · — · — · ↓0 ↑0",
         "{missing_context_and_cost}"
     );
     assert!(
@@ -6226,7 +6575,7 @@ fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
     app.agents[0].usage = None;
     let missing_usage = header_stats(&app.agents[0]);
     assert!(
-        missing_usage == "Quiet General · idle · — · — · tokens —",
+        missing_usage == "Quiet · idle · — · — · tokens —",
         "{missing_usage}"
     );
     assert!(!missing_usage.contains("cache"), "{missing_usage}");

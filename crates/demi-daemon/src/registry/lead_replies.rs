@@ -3,7 +3,8 @@
 //! are settlements. A missing row is *not* evidence that the owner has read it.
 
 use demi_protocol::project::{
-    LeadRepliesParams, LeadReply, LeadReplyPage, MAX_LEAD_REPLY_BATCH, SeeLeadRepliesParams,
+    LeadRepliesParams, LeadReply, LeadReplyHistoryItem, LeadReplyHistoryPage, LeadReplyPage,
+    MAX_LEAD_REPLY_BATCH, SeeLeadRepliesParams, SetLeadReplySeenParams,
 };
 
 use super::{
@@ -136,6 +137,86 @@ impl Registry {
         })
     }
 
+    pub(crate) fn lead_reply_history(&self, p: LeadRepliesParams) -> Result<LeadReplyHistoryPage> {
+        self.with_tx(|tx| {
+            require_lane(tx, &p.root_id, &p.lead_id)?;
+            let boundary = match p.before {
+                None => i64::MAX,
+                Some(id) => tx
+                    .query_row(
+                        "SELECT turn FROM lead_replies
+                         WHERE root_id=?1 AND lead_id=?2 AND delivery_id=?3",
+                        params![p.root_id.0, p.lead_id.0, id.0],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .ok_or("lead reply cursor is unavailable in this lane")?,
+            };
+            let mut q = tx.prepare(
+                "SELECT v.delivery_id, d.payload, v.seen
+                 FROM lead_replies v JOIN deliveries d ON v.delivery_id=d.id
+                 WHERE v.root_id=?1 AND v.lead_id=?2 AND v.turn<?3
+                 ORDER BY v.turn DESC LIMIT ?4",
+            )?;
+            let mut replies = q
+                .query_map(
+                    params![
+                        p.root_id.0,
+                        p.lead_id.0,
+                        boundary,
+                        MAX_LEAD_REPLY_BATCH as i64 + 1
+                    ],
+                    |r| {
+                        Ok(LeadReplyHistoryItem {
+                            reply: LeadReply {
+                                id: DeliveryId(r.get(0)?),
+                                result: from_json(&r.get::<_, String>(1)?)?,
+                            },
+                            seen: r.get(2)?,
+                        })
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let older_before = if replies.len() > MAX_LEAD_REPLY_BATCH {
+                replies.truncate(MAX_LEAD_REPLY_BATCH);
+                replies.last().map(|r| r.reply.id.clone())
+            } else {
+                None
+            };
+            Ok(LeadReplyHistoryPage {
+                replies,
+                older_before,
+            })
+        })
+    }
+
+    /// Set the receipt for one tracked reply to an exact desired state. The
+    /// lane check, membership check and write share a transaction.
+    pub(crate) fn set_lead_reply_seen(&self, p: &SetLeadReplySeenParams) -> Result<bool> {
+        self.with_tx(|tx| {
+            require_lane(tx, &p.root_id, &p.lead_id)?;
+            let state = i64::from(p.seen);
+            let changed = tx.execute(
+                "UPDATE lead_replies SET seen=?4
+                 WHERE root_id=?1 AND lead_id=?2 AND delivery_id=?3 AND seen<>?4",
+                params![p.root_id.0, p.lead_id.0, p.id.0, state],
+            )?;
+            if changed == 1 {
+                return Ok(true);
+            }
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lead_replies
+                 WHERE root_id=?1 AND lead_id=?2 AND delivery_id=?3)",
+                params![p.root_id.0, p.lead_id.0, p.id.0],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err("lead reply ID is unavailable in this lane".into());
+            }
+            Ok(false)
+        })
+    }
+
     /// Return whether any unseen row became seen, only after the transaction commits.
     pub(crate) fn see_lead_replies(&self, p: &SeeLeadRepliesParams) -> Result<bool> {
         if p.ids.len() > MAX_LEAD_REPLY_BATCH {
@@ -156,6 +237,15 @@ impl Registry {
             let mut changed = false;
             for id in &p.ids {
                 let scope = params![p.root_id.0, p.lead_id.0, id.0];
+                if super::chat::explicit_unread_receipt(tx, &p.root_id, &p.lead_id, id)? {
+                    if !exists.query_row(scope, |r| r.get::<_, bool>(0))? {
+                        return Err("lead reply ID is unavailable in this lane".into());
+                    }
+                    // `project.seeLeadReplies` is an automatic receipt. A
+                    // deliberate Quiet Chat unread choice wins, while rows
+                    // without that explicit choice retain legacy behavior.
+                    continue;
+                }
                 if mark.execute(scope)? == 1 {
                     changed = true;
                 } else if !exists.query_row(scope, |r| r.get::<_, bool>(0))? {

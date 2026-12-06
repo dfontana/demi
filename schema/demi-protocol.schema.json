@@ -3853,7 +3853,7 @@
           "type": "boolean"
         },
         "projectResult": {
-          "description": "Display-only evidence that the entire claim came from one live direct\nproject lead. Absent for owner returns, mixed claims and legacy rows.",
+          "description": "Display-only evidence that the claim came from one live direct project\nlead, or one exact nested child settlement on its frozen direct edge.\nFor a nested result, `rootId` is the parent worker and `leadId` the child.\nAbsent for owner returns, mixed claims and legacy rows.",
           "anyOf": [
             {
               "$ref": "#/$defs/ProjectResultProvenance"
@@ -3948,7 +3948,7 @@
       ]
     },
     "ProjectResultProvenance": {
-      "description": "Display-only source of a headless result batch, not proof the lead or\nowner has read it. Absent unless the entire message belongs to this lane.",
+      "description": "Display-only source of a normalized result batch, not proof its parent or\nthe owner has read it. For a direct lead result, `root_id` is the director\nand `lead_id` the lead. For one exact nested child result, those existing\nwire names denote the immediate parent worker and child respectively.\nAbsent unless the entire batch belongs to the verified lane.",
       "type": "object",
       "properties": {
         "rootId": {

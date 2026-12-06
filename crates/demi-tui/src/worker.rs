@@ -8,6 +8,9 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::artifact::ArtifactListResult;
+use demi_protocol::chat::{
+    ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
+};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
@@ -15,7 +18,7 @@ use demi_protocol::daemon::{Notification, SpawnResult, StopMode, TuiPresencePara
 use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
-use demi_protocol::project::{LeadRepliesParams, LeadReplyPage, SeeLeadRepliesParams};
+use demi_protocol::project::SeeLeadRepliesParams;
 
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
@@ -26,6 +29,11 @@ use crate::files::{self, Entry, Source};
 /// Notifications buffered between the stream reader and the UI. A UI this
 /// far behind stops reading; demid then reports it lagged.
 const FEED: usize = 1024;
+
+pub(crate) struct ChatStateRequest {
+    pub visit: u64,
+    pub params: ChatStateParams,
+}
 
 pub(crate) enum Work {
     Subscribe(BTreeMap<AgentId, Cursor>),
@@ -44,10 +52,13 @@ pub(crate) enum Work {
         request: BoardRead,
     },
     NewLeadReplies(AgentId),
-    LeadReplies(LeadRepliesParams),
     SeeLeadReplies(SeeLeadRepliesParams),
+    ChatState(ChatStateRequest),
+    SetChatBlockSeen(SetChatBlockSeenParams),
+    SetChatPresentation(SetChatPresentationParams),
     Hydrate {
         id: AgentId,
+        visit: u64,
         before: Option<TranscriptPosition>,
     },
     Send(Submission),
@@ -134,16 +145,25 @@ pub(crate) enum Completion {
         root: AgentId,
         result: Result<Vec<AgentId>, String>,
     },
-    LeadReplies {
-        params: LeadRepliesParams,
-        result: Result<LeadReplyPage, String>,
-    },
     SawLeadReplies {
         params: SeeLeadRepliesParams,
         result: Result<(), String>,
     },
+    ChatState {
+        request: ChatStateRequest,
+        result: Result<ChatState, String>,
+    },
+    SetChatBlockSeen {
+        params: SetChatBlockSeenParams,
+        result: Result<(), String>,
+    },
+    SetChatPresentation {
+        params: SetChatPresentationParams,
+        result: Result<(), String>,
+    },
     Hydrated {
         id: AgentId,
+        visit: u64,
         before: Option<TranscriptPosition>,
         result: Result<TranscriptPage, String>,
     },
@@ -277,17 +297,30 @@ impl Worker {
                         result: host.new_lead_replies(&root),
                         root,
                     },
-                    Work::LeadReplies(params) => Completion::LeadReplies {
-                        result: host.lead_replies(params.clone()),
-                        params,
-                    },
                     Work::SeeLeadReplies(params) => Completion::SawLeadReplies {
                         result: host.see_lead_replies(params.clone()),
                         params,
                     },
-                    Work::Hydrate { id, before } => {
+                    Work::ChatState(request) => Completion::ChatState {
+                        result: host.chat_state(request.params.clone()),
+                        request,
+                    },
+                    Work::SetChatBlockSeen(params) => Completion::SetChatBlockSeen {
+                        result: host.set_chat_block_seen(params.clone()),
+                        params,
+                    },
+                    Work::SetChatPresentation(params) => Completion::SetChatPresentation {
+                        result: host.set_chat_presentation(params.clone()),
+                        params,
+                    },
+                    Work::Hydrate { id, visit, before } => {
                         let result = host.transcript(&id, before);
-                        Completion::Hydrated { id, before, result }
+                        Completion::Hydrated {
+                            id,
+                            visit,
+                            before,
+                            result,
+                        }
                     }
                     Work::Send(submission) => Completion::Sent {
                         result: host.send(&submission.id, submission.text, submission.mode),

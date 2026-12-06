@@ -39,8 +39,11 @@ pub enum ExtraToolKind {
     Question,
 }
 
-/// Display-only source of a headless result batch, not proof the lead or
-/// owner has read it. Absent unless the entire message belongs to this lane.
+/// Display-only source of a normalized result batch, not proof its parent or
+/// the owner has read it. For a direct lead result, `root_id` is the director
+/// and `lead_id` the lead. For one exact nested child result, those existing
+/// wire names denote the immediate parent worker and child respectively.
+/// Absent unless the entire batch belongs to the verified lane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectResultProvenance {

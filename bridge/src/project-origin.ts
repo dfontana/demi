@@ -4,11 +4,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 // Private Pi stdout/journal marker; the adapter consumes it, not a client UI.
 const STATUS_KEY = "demi.project_origin.v1";
 
-/** Witness all outer run attempts in the RPC director, including those started
- * by other extensions. The RPC prompt receipt alone can precede a failure to
- * acquire the actual agent loop if two prompt preflights overlapped. */
-export function registerProjectOrigin(pi: ExtensionAPI, director: boolean): void {
-  if (!director) return;
+/** Witness all outer run attempts in headless Demi agent sessions, including
+ * those started by other extensions. The RPC prompt receipt alone can precede a
+ * failure to acquire the actual agent loop if two prompt preflights overlapped. */
+export function registerProjectOrigin(pi: ExtensionAPI, agentSession: boolean): void {
+  if (!agentSession) return;
   const epoch = randomUUID();
   let attempt = 0;
   let phase: "startup" | "idle" | "prepared" | "running" | "disabled" = "startup";

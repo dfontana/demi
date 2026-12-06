@@ -4,6 +4,9 @@ use demi_protocol::board::{
     BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
     RepoBoard, RepoThreadParams, RepoThreadSummary, RepoThreadsParams,
 };
+use demi_protocol::chat::{
+    ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
+};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
@@ -14,7 +17,7 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
-use demi_protocol::project::{LeadRepliesParams, LeadReplyPage, SeeLeadRepliesParams};
+use demi_protocol::project::SeeLeadRepliesParams;
 use std::collections::BTreeMap;
 
 /// Agent rows and the open inbox, fetched once per subscription; pushed
@@ -145,8 +148,14 @@ pub trait Host {
     fn new_lead_replies(&mut self, _: &AgentId) -> Result<Vec<AgentId>, String> {
         Err("Project replies unavailable".into())
     }
-    fn lead_replies(&mut self, _: LeadRepliesParams) -> Result<LeadReplyPage, String> {
-        Err("Project replies unavailable".into())
+    fn chat_state(&mut self, _: ChatStateParams) -> Result<ChatState, String> {
+        Err("Quiet Chat state unavailable".into())
+    }
+    fn set_chat_block_seen(&mut self, _: SetChatBlockSeenParams) -> Result<(), String> {
+        Err("Quiet Chat state unavailable".into())
+    }
+    fn set_chat_presentation(&mut self, _: SetChatPresentationParams) -> Result<(), String> {
+        Err("Quiet Chat state unavailable".into())
     }
     fn see_lead_replies(&mut self, _: SeeLeadRepliesParams) -> Result<(), String> {
         Err("Project replies unavailable".into())

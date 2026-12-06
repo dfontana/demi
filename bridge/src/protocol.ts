@@ -1649,8 +1649,10 @@ export interface WaitResult {
    */
   ownerMessage?: boolean;
   /**
-   * Display-only evidence that the entire claim came from one live direct
-   * project lead. Absent for owner returns, mixed claims and legacy rows.
+   * Display-only evidence that the claim came from one live direct project
+   * lead, or one exact nested child settlement on its frozen direct edge.
+   * For a nested result, `rootId` is the parent worker and `leadId` the child.
+   * Absent for owner returns, mixed claims and legacy rows.
    */
   projectResult?: ProjectResultProvenance | null;
 }
@@ -1690,8 +1692,11 @@ export interface Delivery {
 }
 
 /**
- * Display-only source of a headless result batch, not proof the lead or
- * owner has read it. Absent unless the entire message belongs to this lane.
+ * Display-only source of a normalized result batch, not proof its parent or
+ * the owner has read it. For a direct lead result, `root_id` is the director
+ * and `lead_id` the lead. For one exact nested child result, those existing
+ * wire names denote the immediate parent worker and child respectively.
+ * Absent unless the entire batch belongs to the verified lane.
  */
 export interface ProjectResultProvenance {
   rootId: AgentId;

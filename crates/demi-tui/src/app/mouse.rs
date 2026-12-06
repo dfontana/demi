@@ -20,6 +20,7 @@ pub(super) fn wheel_delta(kind: MouseEventKind) -> Option<isize> {
 
 impl App {
     pub(super) fn paste(&mut self, text: &str) {
+        self.cancel_older_step();
         if self.panel_paste(text) {
             return;
         }
@@ -28,7 +29,7 @@ impl App {
             confirm.pressed_accept = false;
             return;
         }
-        if self.message.is_open() || self.project_reader_open() {
+        if self.message.is_open() {
             return;
         }
         if let Some(dialog) = &mut self.director_create {
@@ -78,8 +79,18 @@ impl App {
     }
 
     pub(super) fn mouse_at(&mut self, kind: MouseEventKind, x: u16, y: u16, now: Instant) {
+        if matches!(
+            kind,
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        ) {
+            self.cancel_older_step();
+            self.cancel_chat_block_intent();
+        }
         let at = Position::new(x, y);
         let wheel = wheel_delta(kind);
+        if !self.chat_controls_visible() {
+            self.discard_indicator_drag();
+        }
         if self.panel_mouse(wheel, at) {
             return;
         }
@@ -166,7 +177,7 @@ impl App {
             }
             return;
         }
-        if self.project_reader_mouse(kind, at) || self.drag_mouse(kind, x, y, now) {
+        if self.drag_mouse(kind, x, y, now) {
             return;
         }
         if self.message_mouse(kind, at, now) || self.chat_header_mouse(kind, at) {
@@ -246,6 +257,15 @@ impl App {
                         .to_vec();
                     let column = usize::from(x - self.hit_rects.transcript_inner.x);
                     let selectable = rows.get(row).is_some_and(|r| r.contains(column));
+                    let indicator = self.press_chat_indicator(at);
+                    if indicator.is_some() {
+                        // Do not change focus (and possibly reflow the pane) before
+                        // this marker has a matching release. No passive receipt either.
+                        self.suppress_layout_receipts();
+                    } else {
+                        self.project_layout_only();
+                        self.focus = Focus::Transcript;
+                    }
                     self.transcript_drag = Some(TranscriptDrag {
                         rows,
                         rect: self.hit_rects.transcript_inner,
@@ -255,9 +275,10 @@ impl App {
                         end: (row, column),
                         selectable,
                         moved: false,
+                        indicator,
                     });
-                    self.focus = Focus::Transcript;
                 } else if self.hit_rects.input_rect.contains(at) {
+                    self.cancel_chat_intent();
                     self.focus = Focus::Input;
                 }
             }
@@ -266,6 +287,7 @@ impl App {
                     if delta < 0 {
                         self.scroll_up(delta.unsigned_abs());
                     } else {
+                        self.rearm_project_tail();
                         self.transcript.view.scroll =
                             self.transcript.view.scroll.saturating_add_signed(delta);
                     }
@@ -297,19 +319,41 @@ impl App {
         }
         drag.end = drag.endpoint(x, y);
         drag.moved |= drag.end != drag.anchor;
+        if (drag.moved || kind == MouseEventKind::Drag(Left)) && drag.indicator.take().is_some() {
+            // Once this is a drag, never promote it back into a marker click.
+            drag.moved = true;
+            self.focus = Focus::Transcript;
+            self.project_layout_only();
+        }
         if kind == MouseEventKind::Up(Left) {
             if drag.moved && drag.selectable {
                 let text = selected_text(&drag.rows, drag.anchor, drag.end);
                 self.copy_selection(text, now);
             } else if !drag.moved && self.transcript_visible(x, y) {
-                // Defer a click until release: expanding on press would reflow a selection.
-                self.transcript.view.click(drag.anchor.0);
+                if let Some(press) = drag.indicator {
+                    self.release_chat_indicator(press, Position::new(x, y));
+                } else {
+                    // Defer a click until release: expanding on press would reflow a selection.
+                    self.transcript.view.click(drag.anchor.0);
+                    self.cancel_chat_intent();
+                    self.project_layout_only();
+                }
             }
         } else {
             self.transcript_drag = Some(drag);
         }
         self.dirty = true;
         true
+    }
+
+    pub(super) fn discard_indicator_drag(&mut self) {
+        if self
+            .transcript_drag
+            .as_ref()
+            .is_some_and(|drag| drag.indicator.is_some())
+        {
+            self.transcript_drag = None;
+        }
     }
 
     pub(super) fn copy_selection(&mut self, text: String, now: Instant) {
@@ -345,7 +389,11 @@ impl App {
 
     /// Scrolling up past the top fetches the preceding page.
     pub(super) fn scroll_up(&mut self, rows: usize) {
-        if self.transcript.view.scroll == 0 && self.transcript.older.is_some() {
+        self.project_layout_only();
+        if self.transcript.view.scroll == 0
+            && self.transcript.older.is_some()
+            && self.transcript.older_fetch.is_none()
+        {
             self.transcript.older_due = true;
             self.dirty = true;
         }

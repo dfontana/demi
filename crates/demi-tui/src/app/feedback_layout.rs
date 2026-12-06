@@ -167,7 +167,6 @@ impl App {
             || self.popup.picker.is_some()
             || self.leader.is_some()
             || self.chat_header.is_open()
-            || self.project_reader_open()
             || self.remove.is_some()
             || self.director_create.is_some()
             || self.quit_confirmation.is_some()

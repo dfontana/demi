@@ -18,8 +18,6 @@ const LEAD: &str = "Atlas";
 const OTHER: &str = "Beacon";
 const PICKER: &str = "Projects · director";
 const OPEN_PROJECTS: &[u8] = b" w";
-const READ: &str = "New · r read";
-const READER: &str = "New project reply";
 
 fn spawn_lead(world: &World, root: &str, name: &str) -> String {
     let lead = world.agent_client(root).id(
@@ -38,6 +36,16 @@ fn open_tui(world: &World) -> TuiPty {
 
 fn show(tui: &mut TuiPty, text: &str) {
     tui.wait_for(text, WAIT, |t| t.shown(text));
+}
+
+fn presentation_shown(tui: &TuiPty, prefix: &str) -> bool {
+    tui.screen_rows()
+        .get(1)
+        .is_some_and(|row| row.starts_with(prefix))
+}
+
+fn show_presentation(tui: &mut TuiPty, prefix: &str) {
+    tui.wait_for(prefix, WAIT, |t| presentation_shown(t, prefix));
 }
 
 fn expand(tui: &mut TuiPty, needle: &str) {
@@ -86,6 +94,73 @@ fn new_leads(owner: &mut Client, root: &str) -> Value {
     owner.ok("project.newLeadReplies", json!({"rootId":root}))
 }
 
+fn history(owner: &mut Client, root: &str, lead: &str) -> Value {
+    owner.ok(
+        "project.leadReplyHistory",
+        json!({"rootId":root,"leadId":lead}),
+    )
+}
+
+fn reply_seen(page: &Value, text: &str) -> Option<bool> {
+    page["replies"]
+        .as_array()?
+        .iter()
+        .find(|item| item["result"]["text"] == text)?["seen"]
+        .as_bool()
+}
+
+fn wait_reply_seen(owner: &mut Client, root: &str, lead: &str, text: &str, seen: bool) {
+    let mut page = Value::Null;
+    assert!(
+        wait(|| {
+            page = history(owner, root, lead);
+            reply_seen(&page, text) == Some(seen)
+        }),
+        "expected reply {text:?} seen={seen}, got {page}"
+    );
+}
+
+fn block_key(kind: &str, id: &str) -> Value {
+    json!({"kind":kind,"id":id})
+}
+
+fn chat_state(owner: &mut Client, id: &str, key: &Value) -> Value {
+    owner.ok("chat.state", json!({"id":id,"keys":[key]}))
+}
+
+fn block_is_read(state: &Value, key: &Value) -> bool {
+    state["read"]
+        .as_array()
+        .is_some_and(|keys| keys.iter().any(|candidate| candidate == key))
+}
+
+fn block_is_unread(state: &Value, key: &Value) -> bool {
+    state["unread"]
+        .as_array()
+        .is_some_and(|keys| keys.iter().any(|candidate| candidate == key))
+}
+
+fn wait_block_read(owner: &mut Client, id: &str, key: &Value, read: bool) {
+    let mut state = Value::Null;
+    assert!(
+        wait(|| {
+            state = chat_state(owner, id, key);
+            block_is_read(&state, key) == read
+        }),
+        "expected chat block {key} read={read}, got {state}"
+    );
+}
+
+fn composer_for(tui: &TuiPty, recipient: &str) {
+    let marker = format!("to {recipient} ·");
+    let screen = tui.screen();
+    assert_eq!(
+        screen.matches(&marker).count(),
+        1,
+        "expected one composer addressed to {recipient}:\n{screen}"
+    );
+}
+
 fn wait_new(owner: &mut Client, root: &str, expected: Value) {
     assert!(
         wait(|| new_leads(owner, root) == expected),
@@ -99,6 +174,7 @@ fn replies(owner: &mut Client, root: &str, lead: &str) -> Value {
 }
 
 fn result_prompt(lead: &str, name: &str, turn: u32, prompt: &str, reply: &str) -> String {
+    let prompt = demi_protocol::delivery::owner_prompt_excerpt(prompt);
     format!(
         "<agent-result id=\"{lead}\" name=\"{name}\" turn=\"{turn}\" status=\"done\" prompted_by=\"owner\" prompt=\"{prompt}\">\n{reply}\n</agent-result>"
     )
@@ -111,13 +187,22 @@ fn project_witness(kind: &str, attempt: u64) -> Value {
 }
 
 fn enable_director_witness(world: &mut World) {
+    enable_project_witness(world, "director");
+}
+
+fn enable_worker_witness(world: &mut World) {
+    enable_project_witness(world, "worker");
+}
+
+fn enable_project_witness(world: &mut World, role: &str) {
     // The command-driven fake cannot emit unsolicited startup output. This
     // wrapper emits the bridge-ready record once, then runs the same strict peer.
     let command = json!([
         "sh",
         "-c",
-        "if [ \"$DEMI_ROLE\" = director ]; then printf '%s\\n' \"$1\"; fi; shift; exec \"$@\"",
+        "if [ \"$DEMI_ROLE\" = \"$1\" ]; then printf '%s\\n' \"$2\"; fi; shift 2; exec \"$@\"",
         "project-witness",
+        role,
         project_witness("ready", 0).to_string(),
         BIN,
         "scripted-pi"
@@ -198,7 +283,95 @@ fn wait_clear(tui: &mut TuiPty, owner: &mut Client, root: &str, lead: &str, body
 }
 
 #[test]
-fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
+fn comma_finds_the_previous_reply_through_multiple_quiet_history_pages() {
+    let mut world = World::sandbox();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let earlier = "The first earlier reply.";
+    let nearest = "The nearest earlier reply.";
+    let latest = "The current reply.";
+    let mut final_turn = pi_text_exchange("Load the long turn", latest);
+    // Two entirely filtered pages, between the adjacent selectable replies.
+    // These are fake records; the read tool is never executed.
+    let tools = (0..610).flat_map(|i| {
+        let id = format!("routine-{i}");
+        [
+            json!({"record":{"type":"tool_execution_start","toolCallId":id,
+                "toolName":"read","args":{"path":"/fixture"}}}),
+            json!({"record":{"type":"tool_execution_end","toolCallId":id,
+                "toolName":"read","isError":false,"result":{"content":[{"type":"text","text":"routine"}]}}}),
+        ]
+    });
+    final_turn["emit"]
+        .as_array_mut()
+        .unwrap()
+        .splice(3..3, tools);
+    world.expect_case(
+        "director",
+        vec![
+            pi_text_exchange("Start the history", earlier),
+            pi_text_exchange("Add another reply", nearest),
+            final_turn,
+        ],
+    );
+    for (prompt, reply) in [
+        ("Start the history", earlier),
+        ("Add another reply", nearest),
+        ("Load the long turn", latest),
+    ] {
+        owner.ok("agents.send", json!({"id":root,"text":prompt}));
+        settled_reply(&mut owner, &root, reply);
+        owner.idle(&root);
+    }
+    let reply = message(&mut owner, &root, "agent_message_chunk", latest).unwrap();
+    let newest_key = block_key("assistant", reply["messageId"].as_str().unwrap());
+    let mut tui = TuiPty::spawn(&world, 14, 50, &[("TERM", "xterm-256color")]);
+    show(&mut tui, latest);
+    transcript_focus(&mut tui);
+    assert!(!tui.shown(nearest));
+    tui.key(b",");
+    assert!(
+        !tui.shown(nearest),
+        "the first comma selects the newest reply"
+    );
+    tui.key(b",");
+    show(&mut tui, nearest);
+    assert!(!block_is_read(
+        &chat_state(&mut owner, &root, &newest_key),
+        &newest_key
+    ));
+    // Verify the selected row, not just that an earlier page was painted.
+    let full = owner.ok("transcript.get", json!({"id":root,"limit":1000}));
+    let key = |text| {
+        block_key(
+            "assistant",
+            full["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| &e["update"])
+                .find(|u| u["content"]["text"] == text)
+                .unwrap()["messageId"]
+                .as_str()
+                .unwrap(),
+        )
+    };
+    let nearest_key = key(nearest);
+    let earlier_key = key(earlier);
+    tui.key(b"\r");
+    wait_block_read(&mut owner, &root, &nearest_key, true);
+    assert!(!block_is_read(
+        &chat_state(&mut owner, &root, &earlier_key),
+        &earlier_key
+    ));
+    tui.key(b",");
+    show(&mut tui, earlier);
+    tui.quit();
+}
+
+#[test]
+fn exact_new_requires_focused_lead_reply_and_survives_focus_or_overlay() {
     let mut world = World::sandbox();
     world.start_daemon(&[]);
     let mut owner = world.client();
@@ -250,6 +423,7 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
     assert_eq!(replies(&mut owner, &root, &lead), unseen);
     tui.key(b"k\r");
     wait_clear(&mut tui, &mut owner, &root, &lead, reply);
+    wait_reply_seen(&mut owner, &root, &lead, reply, true);
 
     // Test both guards independently: an unobscured reply in an unfocused
     // terminal, and a reply under a chooser opened from the transcript.
@@ -291,7 +465,7 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
             assert!(tui.shown(&format!("{LEAD} New")));
         } else {
             tui.wait_for("reply visible while terminal lacks focus", WAIT, |t| {
-                t.shown(reply) && t.shown(&format!("New · {LEAD}")) && !t.shown(READ)
+                t.shown(reply) && t.shown(&format!("New · {LEAD}"))
             });
         }
         assert_eq!(new_leads(&mut owner, &root), json!([lead]));
@@ -304,76 +478,603 @@ fn new_survives_closing_and_requires_the_focused_lead_reply_or_explicit_read() {
         wait_clear(&mut tui, &mut owner, &root, &lead, reply);
     }
 
-    let long_reply = (0..48)
-        .map(|n| format!("Audit detail {n:02}."))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    for (turn, prompt, reply, head, tail, attested) in [
-        (
-            4,
-            "Check the import flag",
-            "Import flag is disabled.",
-            "Import flag is disabled.",
-            "Import flag is disabled.",
-            false,
-        ),
-        (
-            5,
-            "List the audit details",
-            long_reply.as_str(),
-            "Audit detail 00.",
-            "Audit detail 47.",
-            true,
-        ),
-    ] {
-        let mut exchange = pi_text_exchange(prompt, reply);
-        if !attested {
-            // Display the exact settlement text without emitting the Pi
-            // assistant start record that would give it a trustworthy ID.
-            exchange["emit"].as_array_mut().unwrap().remove(3);
-        }
-        world.expect_case("worker", vec![exchange]);
-        let push = result_prompt(&lead, LEAD, turn, prompt, reply);
-        declare_push(&world, &push, "Received the detailed finding.", None);
-        owner.ok("agents.send", json!({"id":lead,"text":prompt}));
-        show(&mut tui, tail);
-        show(&mut tui, READ);
-        let unseen = replies(&mut owner, &root, &lead);
-        assert_eq!(unseen.as_array().unwrap().len(), 1);
-        assert_eq!(unseen[0]["result"]["text"], reply);
-        assert_eq!(unseen[0]["result"]["truncated"], false);
-        assert_eq!(unseen[0]["result"]["sourceMessageId"].is_string(), attested);
-        if attested {
-            assert!(!tui.shown(head), "long reply cannot fit the viewport");
-        }
-        tui.key(b"r");
-        tui.wait_for("typed reply body with explicit receipt action", WAIT, |t| {
-            t.shown(READER)
-                && t.shown(&format!("{LEAD} · turn {turn}"))
-                && t.shown(head)
-                && t.shown("m mark seen")
-        });
-        if attested {
-            assert!(
-                !tui.shown(tail),
-                "reader starts at the top of the long body"
-            );
-            for _ in 0..16 {
-                tui.key(b"\x1b[6~"); // PageDown through the card, not the underlying chat.
-                if tui.shown(tail) {
-                    break;
-                }
-            }
-            show(&mut tui, tail);
-            assert!(tui.shown(READER));
-        }
-        assert_eq!(replies(&mut owner, &root, &lead), unseen);
-        tui.key(b"m");
-        wait_clear(&mut tui, &mut owner, &root, &lead, tail);
-        assert!(!tui.shown(READER));
-        await_message(&mut owner, &root, "user_message_chunk", &push);
-        owner.idle(&root);
+    tui.quit();
+}
+
+#[test]
+fn quiet_chat_folds_messages_and_preserves_composer_receipts_and_presentation() {
+    let mut world = World::sandbox();
+    enable_director_witness(&mut world);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let lead = spawn_lead(&world, &root, LEAD);
+
+    let root_prompt = "Summarize the release plan";
+    let root_reply = "The release plan has two checked stages.";
+    world.expect_case(
+        "director",
+        vec![director_exchange(root_prompt, root_reply, Some(1))],
+    );
+
+    let mut tui = open_tui(&world);
+    composer_for(&tui, "director");
+    send(&mut tui, root_prompt);
+    let root_user = await_message(&mut owner, &root, "user_message_chunk", root_prompt);
+    let root_response = settled_reply(&mut owner, &root, root_reply);
+    let root_key = block_key("assistant", root_response["messageId"].as_str().unwrap());
+    let user_key = block_key("user", root_user["messageId"].as_str().unwrap());
+    show_presentation(&mut tui, "Quiet ·");
+    show(&mut tui, root_reply);
+
+    let general_draft = "A General follow-up that stays unsent.";
+    tui.key(format!("i{general_draft}").as_bytes());
+    show(&mut tui, general_draft);
+    composer_for(&tui, "director");
+    transcript_focus(&mut tui);
+    tui.key(b","); // From an unselected transcript, comma picks the live-tail block.
+    tui.wait_for("assistant heading is selected as Unread", WAIT, |t| {
+        t.shown("Unread · director") && t.shown(root_reply)
+    });
+    tui.key(b"\r");
+    tui.wait_for(
+        "Enter folds and marks the selected assistant Read",
+        WAIT,
+        |t| t.shown("Read · director") && !t.shown(root_reply) && t.shown(general_draft),
+    );
+    wait_block_read(&mut owner, &root, &root_key, true);
+    assert!(message(&mut owner, &root, "user_message_chunk", general_draft).is_none());
+
+    tui.key(b"\r");
+    tui.wait_for(
+        "Enter expands the selected assistant as Unread",
+        WAIT,
+        |t| t.shown("Unread · director") && t.shown(root_reply) && t.shown(general_draft),
+    );
+    wait_block_read(&mut owner, &root, &root_key, false);
+    tui.key(b"\r");
+    tui.wait_for("assistant can be folded Read again", WAIT, |t| {
+        t.shown("Read · director") && !t.shown(root_reply)
+    });
+    wait_block_read(&mut owner, &root, &root_key, true);
+
+    // Owner input has neither a marker nor a durable read state. Clicking it
+    // does not write or change the adjacent assistant's folded state.
+    show(&mut tui, root_prompt);
+    assert!(!tui.shown("Read · You") && !tui.shown("Unread · You"));
+    expand(&mut tui, root_prompt);
+    let state = chat_state(&mut owner, &root, &user_key);
+    assert!(!block_is_read(&state, &user_key) && !block_is_unread(&state, &user_key));
+    wait_block_read(&mut owner, &root, &root_key, true);
+    // Simulate a fold left by the previous QA build. Both presentations must
+    // ignore it, not mutate it on navigation or manufacture a lead receipt.
+    owner.ok(
+        "chat.setBlockSeen",
+        json!({"id":root,"key":user_key,"seen":true}),
+    );
+
+    // Presentation belongs to the selected chat, not to a second reader.
+    // The same recipient and single composer remain present through each view.
+    transcript_focus(&mut tui);
+    tui.key(b"v");
+    show_presentation(&mut tui, "All ·");
+    show(&mut tui, root_prompt);
+    assert!(!tui.shown("Read · You") && !tui.shown("Unread · You"));
+    composer_for(&tui, "director");
+    choose_project(&mut tui, b"j\r", LEAD);
+    show_presentation(&mut tui, "Quiet ·");
+    composer_for(&tui, LEAD);
+    assert!(!tui.shown(general_draft));
+    transcript_focus(&mut tui);
+    tui.wait_for("Atlas's empty transcript is hydrated", WAIT, |t| {
+        t.shown("v all") && !t.shown("Refreshing transcript")
+    });
+    tui.key(b"v");
+    show_presentation(&mut tui, "All ·");
+    tui.key(b"v");
+    show_presentation(&mut tui, "Quiet ·");
+
+    // Leave an independently retained draft in Atlas, then leave the chat
+    // before its exact result settles. The result in General cannot consume
+    // Atlas's New receipt or fold its source block.
+    let lead_prompt = "Check release readiness";
+    let lead_reply = "Atlas confirms the release is ready.";
+    let lead_copy = "I will use Atlas's readiness finding.";
+    let push = result_prompt(&lead, LEAD, 1, lead_prompt, lead_reply);
+    let gate = gate_before_assistant(&world, "worker", pi_text_exchange(lead_prompt, lead_reply));
+    declare_push(&world, &push, lead_copy, Some(2));
+    choose_project(&mut tui, b"k\r", "director");
+    show_presentation(&mut tui, "All ·");
+    show(&mut tui, general_draft);
+    composer_for(&tui, "director");
+    choose_project(&mut tui, b"j\r", LEAD);
+    show_presentation(&mut tui, "Quiet ·");
+    composer_for(&tui, LEAD);
+    send(&mut tui, lead_prompt);
+    let finish = gate.wait_for_peer();
+    await_message(&mut owner, &lead, "user_message_chunk", lead_prompt);
+    let lead_draft = "An Atlas follow-up that stays unsent.";
+    tui.key(format!("i{lead_draft}").as_bytes());
+    show(&mut tui, lead_draft);
+    transcript_focus(&mut tui);
+    choose_project(&mut tui, b"k\r", "director");
+    show_presentation(&mut tui, "All ·");
+    show(&mut tui, general_draft);
+    composer_for(&tui, "director");
+
+    finish.release();
+    let source = await_message(&mut owner, &root, "user_message_chunk", &push);
+    let parent_response = settled_reply(&mut owner, &root, lead_copy);
+    owner.idle(&root);
+    assert_eq!(
+        source["_meta"]["demi"]["projectResult"],
+        json!({"rootId":root,"leadId":lead})
+    );
+    assert_eq!(
+        parent_response["_meta"]["demi"]["projectReplyTo"],
+        json!({"project":{"rootId":root,"leadId":lead},"sourceId":source["messageId"]})
+    );
+    let lead_response = await_message(&mut owner, &lead, "agent_message_chunk", lead_reply);
+    owner.idle(&lead);
+    let lead_key = block_key("assistant", lead_response["messageId"].as_str().unwrap());
+    wait_new(&mut owner, &root, json!([lead]));
+    transcript_focus(&mut tui);
+    tui.key(b"v");
+    show_presentation(&mut tui, "Quiet ·");
+    tui.wait_for(
+        "verified project copy stays in General with New intact",
+        WAIT,
+        |t| t.shown(lead_reply) && t.shown(lead_copy) && t.shown("New · General"),
+    );
+    let lead_state = chat_state(&mut owner, &lead, &lead_key);
+    assert!(!block_is_read(&lead_state, &lead_key));
+    assert!(!block_is_unread(&lead_state, &lead_key));
+
+    // Fold only the director's parent copy. It is not an exact lead settlement
+    // and must never consume Atlas's badge. Quiet's saved selection is still
+    // the earlier director answer, so period advances over source then reply.
+    transcript_focus(&mut tui);
+    tui.key(b".");
+    tui.key(b".");
+    tui.wait_for("director's parent reply is selected", WAIT, |t| {
+        t.shown("Unread · director · re Atlas") && t.shown(lead_copy)
+    });
+    tui.key(b"\r");
+    tui.wait_for("parent copy folds as Read", WAIT, |t| {
+        t.shown("Read · director · re Atlas") && !t.shown(lead_copy)
+    });
+    let parent_key = block_key("assistant", parent_response["messageId"].as_str().unwrap());
+    wait_block_read(&mut owner, &root, &parent_key, true);
+    wait_new(&mut owner, &root, json!([lead]));
+    tui.key(OPEN_PROJECTS);
+    show(&mut tui, PICKER);
+    show(&mut tui, &format!("{LEAD} New"));
+    tui.key(ESC);
+    transcript_focus(&mut tui);
+    tui.key(b"v");
+    show_presentation(&mut tui, "All ·");
+
+    // Opening Atlas passively receipts the exact verified assistant, but that
+    // receipt does not change its independent durable fold state.
+    choose_project(&mut tui, b"j\r", LEAD);
+    show_presentation(&mut tui, "Quiet ·");
+    show(&mut tui, lead_reply);
+    wait_clear(&mut tui, &mut owner, &root, &lead, lead_reply);
+    wait_reply_seen(&mut owner, &root, &lead, lead_reply, true);
+    assert!(!block_is_read(
+        &chat_state(&mut owner, &lead, &lead_key),
+        &lead_key
+    ));
+    tui.wait_for(
+        "passive New receipt leaves the reply expanded Unread",
+        WAIT,
+        |t| t.shown("Unread · Atlas") && t.shown(lead_reply) && t.shown(lead_draft),
+    );
+    assert!(message(&mut owner, &lead, "user_message_chunk", lead_draft).is_none());
+
+    // Explicit Enter on the exact assistant folds/read-receipts; the next Enter
+    // expands/unreads it and restores only that lead's New badge.
+    transcript_focus(&mut tui);
+    tui.key(b",");
+    tui.wait_for("Atlas's exact assistant block is selected", WAIT, |t| {
+        t.shown("Unread · Atlas") && t.shown(lead_reply)
+    });
+    tui.key(b"\r");
+    tui.wait_for("explicit read folds Atlas's reply", WAIT, |t| {
+        t.shown("Read · Atlas") && !t.shown(lead_reply) && t.shown(lead_draft)
+    });
+    wait_block_read(&mut owner, &lead, &lead_key, true);
+    wait_new(&mut owner, &root, json!([]));
+    tui.key(b"\r");
+    tui.wait_for("explicit unread expands Atlas's reply", WAIT, |t| {
+        t.shown("Unread · Atlas") && t.shown(lead_reply) && t.shown(lead_draft)
+    });
+    wait_block_read(&mut owner, &lead, &lead_key, false);
+    assert!(block_is_unread(
+        &chat_state(&mut owner, &lead, &lead_key),
+        &lead_key
+    ));
+    wait_reply_seen(&mut owner, &root, &lead, lead_reply, false);
+    wait_new(&mut owner, &root, json!([lead]));
+
+    // The composer draft, recipient, per-chat presentation, and exact fold keys
+    // survive chat switches and a private daemon restart.
+    transcript_focus(&mut tui);
+    choose_project(&mut tui, b"k\r", "director");
+    show_presentation(&mut tui, "All ·");
+    show(&mut tui, general_draft);
+    composer_for(&tui, "director");
+    assert!(block_is_read(
+        &chat_state(&mut owner, &root, &root_key),
+        &root_key
+    ));
+    assert!(block_is_read(
+        &chat_state(&mut owner, &root, &parent_key),
+        &parent_key
+    ));
+    wait_new(&mut owner, &root, json!([lead]));
+
+    tui.quit();
+    world.restart();
+    owner = world.client();
+    let root_state = chat_state(&mut owner, &root, &root_key);
+    let parent_state = chat_state(&mut owner, &root, &parent_key);
+    let lead_state = chat_state(&mut owner, &lead, &lead_key);
+    assert_eq!(root_state["allActivity"], true);
+    assert_eq!(lead_state["allActivity"], false);
+    assert!(block_is_read(&root_state, &root_key));
+    assert!(block_is_read(&parent_state, &parent_key));
+    assert!(!block_is_read(&lead_state, &lead_key));
+    assert!(block_is_unread(&lead_state, &lead_key));
+    wait_reply_seen(&mut owner, &root, &lead, lead_reply, false);
+    wait_new(&mut owner, &root, json!([lead]));
+
+    let mut restarted = open_tui(&world);
+    show_presentation(&mut restarted, "All ·");
+    show(&mut restarted, root_prompt);
+    assert!(!restarted.shown("Read · You") && !restarted.shown("Unread · You"));
+    assert!(block_is_read(
+        &chat_state(&mut owner, &root, &user_key),
+        &user_key
+    ));
+    composer_for(&restarted, "director");
+    choose_project(&mut restarted, b"j\r", LEAD);
+    show_presentation(&mut restarted, "Quiet ·");
+    show(&mut restarted, &format!("Unread · {LEAD}"));
+    show(&mut restarted, lead_reply);
+    composer_for(&restarted, LEAD);
+    choose_project(&mut restarted, b"k\r", "director");
+    show_presentation(&mut restarted, "All ·");
+    restarted.quit();
+}
+
+#[test]
+fn dispatch_prompt_stays_open_while_clicking_exact_reply_markers_across_views() {
+    let mut world = World::sandbox();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let task = "Unread is ordinary text in this dispatch task.";
+    let reply = "I completed the director's dispatch task.";
+    let gate = gate_before_assistant(&world, "worker", pi_text_exchange(task, reply));
+    let lead = world.agent_client(&root).id(
+        "agents.spawn",
+        json!({
+            "role":"worker", "cwd":world.path("work"), "name":LEAD, "task":task
+        }),
+    );
+    let finish = gate.wait_for_peer();
+    let pushed = format!(
+        "<agent-result id=\"{lead}\" name=\"{LEAD}\" turn=\"1\" status=\"done\">\n{reply}\n</agent-result>"
+    );
+    declare_push(&world, &pushed, "Thanks for the dispatch result.", None);
+    let prompt = await_message(&mut owner, &lead, "user_message_chunk", task);
+    assert_eq!(prompt["_meta"]["demi"]["origin"], "director");
+    let task_key = block_key("user", prompt["messageId"].as_str().unwrap());
+    finish.release();
+    let response = settled_reply(&mut owner, &lead, reply);
+    let reply_key = block_key("assistant", response["messageId"].as_str().unwrap());
+    owner.idle(&root);
+
+    let mut tui = open_tui(&world);
+    choose_project(&mut tui, b"j\r", LEAD);
+    wait_clear(&mut tui, &mut owner, &root, &lead, reply);
+    show(&mut tui, "│ Unread · Atlas");
+    show(&mut tui, task);
+    expand(&mut tui, task); // "Unread" in body text is not an indicator.
+    expand(&mut tui, reply); // A body click selects but does not toggle.
+    let task_state = chat_state(&mut owner, &lead, &task_key);
+    assert!(!block_is_read(&task_state, &task_key) && !block_is_unread(&task_state, &task_key));
+    assert!(tui.shown(reply));
+    assert!(tui.screen_rows().iter().any(|row| row.trim() == "Director"));
+    assert!(!tui.shown("Unread · Director"));
+    assert!(!block_is_read(
+        &chat_state(&mut owner, &lead, &reply_key),
+        &reply_key
+    ));
+    owner.ok(
+        "chat.setBlockSeen",
+        json!({"id":lead,"key":task_key,"seen":true}),
+    );
+
+    let draft = "An unsent draft for Atlas";
+    tui.key(format!("i{draft}").as_bytes());
+    show(&mut tui, draft);
+    expand(&mut tui, "Unread · Atlas");
+    tui.wait_for("Quiet marker folds the exact reply", WAIT, |t| {
+        t.shown("│ Read · Atlas") && !t.shown(reply) && t.shown(task) && t.shown(draft)
+    });
+    wait_block_read(&mut owner, &lead, &reply_key, true);
+    expand(&mut tui, "Read · Atlas");
+    tui.wait_for("Quiet marker expands the exact folded reply", WAIT, |t| {
+        t.shown("│ Unread · Atlas") && t.shown(reply)
+    });
+    wait_block_read(&mut owner, &lead, &reply_key, false);
+    wait_reply_seen(&mut owner, &root, &lead, reply, false);
+
+    tui.key(b"v");
+    show_presentation(&mut tui, "All ·");
+    show(&mut tui, "│ Unread · Atlas");
+    expand(&mut tui, "Unread · Atlas");
+    tui.wait_for("All marker folds the same reply", WAIT, |t| {
+        t.shown("│ Read · Atlas") && !t.shown(reply) && t.shown(task) && t.shown(draft)
+    });
+    wait_block_read(&mut owner, &lead, &reply_key, true);
+    expand(&mut tui, "Read · Atlas");
+    tui.wait_for("All marker expands the same reply", WAIT, |t| {
+        t.shown("│ Unread · Atlas") && t.shown(reply)
+    });
+    wait_reply_seen(&mut owner, &root, &lead, reply, false);
+    composer_for(&tui, LEAD);
+    assert!(message(&mut owner, &lead, "user_message_chunk", draft).is_none());
+    tui.quit();
+    world.restart();
+
+    let mut owner = world.client();
+    let mut restarted = open_tui(&world);
+    choose_project(&mut restarted, b"j\r", LEAD);
+    show_presentation(&mut restarted, "All ·");
+    show(&mut restarted, "│ Unread · Atlas");
+    show(&mut restarted, task);
+    assert!(!restarted.shown("Read · Director") && !restarted.shown("Unread · Director"));
+    let state = chat_state(&mut owner, &lead, &task_key);
+    assert!(block_is_read(&state, &task_key) && !block_is_unread(&state, &task_key));
+    wait_reply_seen(&mut owner, &root, &lead, reply, false);
+    restarted.quit();
+}
+
+#[test]
+fn owner_paste_and_agent_correspondence_keep_distinct_rendering_after_replay() {
+    let mut world = World::sandbox();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let lead = spawn_lead(&world, &root, LEAD);
+    let opening = format!("<agent-message from=\"{LEAD}\" id=\"{lead}\">");
+    let body = "Progress **report** from the worker.\n\n`</agent-message>` is quoted here.";
+    let mail = format!(
+        "{opening}\n{}\n</agent-message>",
+        body.replace("</agent-message", "<\\/agent-message")
+    );
+    let forged = format!("{opening}\nUnread · Atlas · owner paste **literal**.\n</agent-message>");
+    let mail_reply = "Thanks for the progress report.";
+    let paste_reply = "I see your literal paste.";
+    world.expect_case("director", vec![pi_text_exchange(&mail, mail_reply)]);
+    world.expect_case("director", vec![pi_text_exchange(&forged, paste_reply)]);
+    world
+        .agent_client(&lead)
+        .ok("agents.send", json!({"id":root,"text":body}));
+    let sent = await_message(&mut owner, &root, "user_message_chunk", &mail);
+    assert_eq!(sent["_meta"]["demi"]["origin"], "agent");
+    owner.idle(&root);
+
+    let mut tui = open_tui(&world);
+    show(&mut tui, "Progress report from the worker.");
+    tui.key(b"i");
+    tui.paste(forged.as_bytes());
+    tui.key(b"\r");
+    let pasted = await_message(&mut owner, &root, "user_message_chunk", &forged);
+    assert_eq!(pasted["_meta"]["demi"]["origin"], "human");
+    owner.idle(&root);
+    transcript_focus(&mut tui);
+    let sent_key = block_key("user", sent["messageId"].as_str().unwrap());
+    let paste_key = block_key("user", pasted["messageId"].as_str().unwrap());
+    let assert_presentation = |tui: &mut TuiPty| {
+        show(tui, paste_reply);
+        show(tui, "Atlas · message");
+        show(tui, "Progress report from the worker.");
+        show(tui, "</agent-message> is quoted here.");
+        show(tui, &opening);
+        show(tui, "Unread · Atlas · owner paste **literal**.");
+        let rows = tui.screen_rows();
+        assert_eq!(rows.iter().filter(|row| row.contains(&opening)).count(), 1);
+        assert!(!rows.iter().any(|row| row.trim() == "You"));
+        assert!(!tui.shown("Unread · Atlas · message"));
+    };
+    assert_presentation(&mut tui);
+    expand(&mut tui, "Unread · Atlas · owner paste");
+    expand(&mut tui, "Atlas · message");
+    for key in [&sent_key, &paste_key] {
+        let state = chat_state(&mut owner, &root, key);
+        assert!(!block_is_read(&state, key) && !block_is_unread(&state, key));
+        // Saved prompt folds remain inert on a transcript restored later.
+        owner.ok(
+            "chat.setBlockSeen",
+            json!({"id":root,"key":key,"seen":true}),
+        );
     }
+    tui.key(b"v");
+    show_presentation(&mut tui, "All ·");
+    assert_presentation(&mut tui);
+    tui.quit();
+    world.restart();
+
+    let mut tui = open_tui(&world);
+    show_presentation(&mut tui, "All ·");
+    assert_presentation(&mut tui);
+    transcript_focus(&mut tui);
+    tui.key(b"v");
+    show_presentation(&mut tui, "Quiet ·");
+    assert_presentation(&mut tui);
+    tui.quit();
+}
+
+#[test]
+fn quiet_lead_shows_a_verified_nested_wait_result_under_its_child() {
+    let mut world = World::sandbox();
+    enable_worker_witness(&mut world);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let lead = spawn_lead(&world, &root, LEAD);
+    let child = spawn_lead(&world, &lead, "Reviewer");
+
+    let lead_prompt = "Use the reviewer's release check";
+    let lead_summary = "The release is ready after the review.";
+    let child_prompt = "Check release readiness";
+    let child_reply = "The release check passes.";
+    let child_project = json!({"rootId":lead,"leadId":child});
+    let parent_push = result_prompt(&lead, LEAD, 1, lead_prompt, lead_summary);
+    let director_summary = "The reviewer confirmed Atlas's release check.";
+    declare_push(&world, &parent_push, director_summary, None);
+    let child_input =
+        format!("<agent-message from=\"{LEAD}\" id=\"{lead}\">\n{child_prompt}\n</agent-message>");
+    let rendered = format!(
+        "<agent-result id=\"{child}\" name=\"Reviewer\" turn=\"1\" status=\"done\">\n{child_reply}\n</agent-result>"
+    );
+    let digest = world
+        .cmd("node")
+        .args([
+            "-e",
+            "process.stdout.write(require('node:crypto').createHash('sha256').update(process.argv[1]).digest('hex'))",
+            &rendered,
+        ])
+        .output()
+        .expect("digest nested wait fixture using Node's standard library");
+    assert!(digest.status.success());
+    let digest = String::from_utf8(digest.stdout).unwrap();
+
+    let child_tool_id = "nested-wait-1";
+    let child_gate = world.pi_gate("wait on actual Reviewer result");
+    let mut exchange = director_exchange(lead_prompt, lead_summary, Some(1));
+    let records = exchange["emit"].as_array_mut().unwrap();
+    let assistant_start = records
+        .iter()
+        .position(|event| event["record"]["message"]["role"] == "assistant")
+        .unwrap();
+    let args = json!({"agent_ids":[child],"timeout_ms":0});
+    let call = json!({"type":"toolCall","id":child_tool_id,"name":"wait","arguments":args});
+    let at = records[assistant_start]["record"]["message"]["timestamp"]
+        .as_u64()
+        .unwrap();
+    let tool_start =
+        json!({"role":"assistant","timestamp":at-2,"stopReason":"pending","content":[]});
+    let tool_turn =
+        json!({"role":"assistant","timestamp":at-2,"stopReason":"toolUse","content":[call]});
+    let result = json!({"content":[{"type":"text","text":rendered}]});
+    let result_message = json!({"role":"toolResult","timestamp":at-1,"toolCallId":child_tool_id,
+        "toolName":"wait","isError":false,"content":result["content"]});
+    let marker = json!({"toolCallId":child_tool_id,"projectResult":child_project,"sha256":digest});
+    records.splice(assistant_start..assistant_start, [
+        json!({"record":{"type":"message_start","message":tool_start}}),
+        json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","id":child_tool_id,"toolName":"wait","contentIndex":0}}}),
+        json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","toolCall":call,"contentIndex":0}}}),
+        json!({"record":{"type":"message_end","message":tool_turn}}),
+        json!({"record":{"type":"tool_execution_start","toolName":"wait","toolCallId":child_tool_id,"args":args}}),
+        json!({"wait":child_gate.path()}),
+        json!({"record":{"type":"extension_ui_request","method":"setStatus","statusKey":"demi.project_wait.v1","statusText":marker.to_string()}}),
+        json!({"record":{"type":"tool_execution_end","toolName":"wait","toolCallId":child_tool_id,"isError":false,"result":result}}),
+        json!({"record":{"type":"message_start","message":result_message}}),
+        json!({"record":{"type":"message_end","message":result_message}}),
+        json!({"record":{"type":"turn_end","message":tool_turn,"toolResults":[result_message]}}),
+        json!({"record":{"type":"turn_start"}}),
+    ]);
+    let run_messages = records
+        .iter_mut()
+        .find(|event| event["record"]["type"] == "agent_end")
+        .unwrap()["record"]["messages"]
+        .as_array_mut()
+        .unwrap();
+    run_messages.splice(1..1, [tool_turn, result_message]);
+    world.expect_case("worker", vec![exchange]);
+    world.expect_prompt(&child_input, child_reply);
+
+    let mut tui = open_tui(&world);
+    choose_project(&mut tui, b"j\r", LEAD);
+    show_presentation(&mut tui, "Quiet ·");
+    composer_for(&tui, LEAD);
+    send(&mut tui, lead_prompt);
+    let finish = child_gate.wait_for_peer();
+    owner.until(&lead, "lead is inside the native wait tool", |row| {
+        row["status"] == "tool"
+    });
+
+    let mut lead_owner = world.agent_client(&lead);
+    lead_owner.ok("agents.send", json!({"id":child,"text":child_prompt}));
+    await_message(&mut owner, &child, "user_message_chunk", &child_input);
+    let child_response = await_message(&mut owner, &child, "agent_message_chunk", child_reply);
+    assert!(child_response["messageId"].is_string());
+    owner.idle(&child);
+    let claimed = lead_owner.ok("agents.wait", json!({"ids":[child],"timeoutMs":0}));
+    assert_eq!(claimed["projectResult"], child_project);
+    assert_eq!(claimed["renderedResults"], rendered);
+    assert!(claimed["ownerMessage"].is_null());
+    assert_eq!(claimed["deliveries"].as_array().unwrap().len(), 1);
+    finish.release();
+
+    let parent_response = settled_reply(&mut owner, &lead, lead_summary);
+    await_message(&mut owner, &root, "user_message_chunk", &parent_push);
+    settled_reply(&mut owner, &root, director_summary);
+    owner.idle(&root);
+    let transcript = owner.transcript(&lead);
+    let tool_source = transcript["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["update"])
+        .find(|update| update["toolCallId"] == child_tool_id)
+        .expect("normalized nested wait result");
+    assert_eq!(tool_source["_meta"]["demi"]["projectResult"], child_project);
+    assert!(parent_response["messageId"].is_string());
+    wait_new(&mut owner, &root, json!([lead]));
+    tui.wait_for(
+        "Quiet lead shows the exact Reviewer child result and lead response",
+        WAIT,
+        |t| {
+            presentation_shown(t, "Quiet ·")
+                && source_label(t, "Reviewer")
+                && t.shown(child_reply)
+                && t.shown(&format!("{LEAD} · re Reviewer"))
+                && t.shown(lead_summary)
+        },
+    );
+    let key = block_key("child_tool", child_tool_id);
+    show(&mut tui, "Unread · Reviewer");
+    // Leave Insert while keeping the composer focused. The marker click,
+    // not a visit to the focused live tail, must make this explicit write.
+    tui.key(ESC);
+    expand(&mut tui, "Unread · Reviewer");
+    show(&mut tui, "Read · Reviewer");
+    wait_block_read(&mut owner, &lead, &key, true);
+    wait_new(&mut owner, &root, json!([lead]));
+    world.ok(&["agent", "stop", &child]);
+    world.ok(&["agent", "remove", &child]);
+    let historical = format!("Read · Child {child}");
+    show(&mut tui, &historical);
+    assert!(!tui.shown(child_reply));
+    wait_new(&mut owner, &root, json!([lead]));
+    tui.quit();
+
+    world.restart();
+    let mut owner = world.client();
+    wait_new(&mut owner, &root, json!([lead]));
+    assert!(block_is_read(&chat_state(&mut owner, &lead, &key), &key));
+    assert!(!block_is_read(&chat_state(&mut owner, &root, &key), &key));
+    let mut tui = open_tui(&world);
+    choose_project(&mut tui, b"j\r", LEAD);
+    show(&mut tui, &historical);
+    show(&mut tui, &format!("{LEAD} · re Child {child}"));
+    assert!(!tui.shown(child_reply));
     tui.quit();
 }
 
@@ -424,7 +1125,7 @@ fn quiet_general_shows_verified_lead_replies_without_becoming_the_lead_chat() {
         "Atlas's full reply and a separate director summary",
         WAIT,
         |t| {
-            t.shown("Quiet General")
+            presentation_shown(t, "Quiet ·")
                 && source_label(t, LEAD)
                 && t.shown(head)
                 && t.shown(detail)
@@ -457,28 +1158,37 @@ fn quiet_general_shows_verified_lead_replies_without_becoming_the_lead_chat() {
     assert_eq!(beacon_unseen.as_array().unwrap().len(), 1);
 
     tui.key(b"v");
-    tui.wait_for(
-        "All activity keeps original mail and director text",
-        WAIT,
-        |t| {
-            t.shown("All activity")
-                && t.shown(LEAD)
-                && t.shown(OTHER)
-                && t.shown(head)
-                && t.shown(summary)
-                && t.shown(other_reply)
-        },
-    );
+    tui.wait_for("All keeps original mail and director text", WAIT, |t| {
+        presentation_shown(t, "All ·")
+            && t.shown(LEAD)
+            && t.shown(OTHER)
+            && t.shown(head)
+            && t.shown(summary)
+            && t.shown(other_reply)
+    });
     if !tui.shown(detail) {
-        expand(&mut tui, head);
-        show(&mut tui, detail);
+        // All presents the original source as one raw block. Select
+        // the Atlas source behind the two newest Beacon/Atlas reply rows,
+        // then Enter once to fold/read and again to expand/unread it.
+        transcript_focus(&mut tui);
+        for _ in 0..4 {
+            tui.key(b",");
+        }
+        tui.key(b"\r");
+        tui.wait_for("raw Atlas source folds as Read", WAIT, |t| {
+            t.shown("Read · Atlas") && !t.shown(detail)
+        });
+        tui.key(b"\r");
+        tui.wait_for("raw Atlas source expands as Unread", WAIT, |t| {
+            t.shown("Unread · Atlas") && t.shown(detail)
+        });
     }
     tui.key(b"v");
     tui.wait_for(
-        "Quiet General restores the inline project groups",
+        "Quiet in General restores the inline project groups",
         WAIT,
         |t| {
-            t.shown("Quiet General")
+            presentation_shown(t, "Quiet ·")
                 && t.shown(detail)
                 && t.shown("director · re Atlas")
                 && t.shown("director · re Beacon")
@@ -509,6 +1219,38 @@ fn quiet_general_shows_verified_lead_replies_without_becoming_the_lead_chat() {
     }
     assert_eq!(replies(&mut owner, &root, &lead), atlas_unseen);
     assert_eq!(replies(&mut owner, &root, &other), beacon_unseen);
+
+    let source = message(&mut owner, &root, "user_message_chunk", &push).unwrap();
+    let key = block_key("user", source["messageId"].as_str().unwrap());
+    tui.wait_for("Atlas's parent-side marker is ready", WAIT, |t| {
+        t.shown("Unread · Atlas")
+    });
+    expand(&mut tui, "Unread · Atlas");
+    wait_block_read(&mut owner, &root, &key, true);
+    let new = new_leads(&mut owner, &root);
+    assert!(
+        new == json!([lead, other]) || new == json!([other, lead]),
+        "{new}"
+    );
+    world.ok(&["agent", "stop", &lead]);
+    world.ok(&["agent", "remove", &lead]);
+    let historical = format!("Child {lead}");
+    let folded = format!("Read · {historical}");
+    show(&mut tui, &folded);
+    assert!(!tui.shown(detail));
+    wait_new(&mut owner, &root, json!([other]));
+    tui.quit();
+
+    world.restart();
+    let mut owner = world.client();
+    let mut tui = open_tui(&world);
+    show(&mut tui, &folded);
+    show(&mut tui, &format!("director · re {historical}"));
+    assert!(!tui.shown(detail));
+    expand(&mut tui, &folded);
+    show(&mut tui, detail);
+    assert!(block_is_unread(&chat_state(&mut owner, &root, &key), &key));
+    assert_eq!(replies(&mut owner, &root, &other), beacon_unseen);
     tui.quit();
 }
 
@@ -521,10 +1263,15 @@ fn choose_project(tui: &mut TuiPty, selection: &[u8], recipient: &str) {
 
 fn source_label(tui: &TuiPty, name: &str) -> bool {
     // The source name must be visible independently of the director's label.
-    // Don't couple the journey to a particular rail glyph or indentation.
-    tui.screen_rows()
-        .iter()
-        .any(|row| row.trim_matches(|ch: char| !ch.is_alphanumeric()) == name)
+    // Read/Unread are explicit receipt prefixes; don't match prose or a `re`
+    // attribution containing the same name.
+    tui.screen_rows().iter().any(|row| {
+        let label = row
+            .trim()
+            .trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '·' && ch != ' ')
+            .trim();
+        label == name || label == format!("Read · {name}") || label == format!("Unread · {name}")
+    })
 }
 
 fn assert_project_exchange(owner: &mut Client, root: &str, lead: &str, push: &str, summary: &str) {
@@ -602,7 +1349,7 @@ fn quiet_general_keeps_mixed_unwitnessed_and_owner_pasted_mail_readable_without_
         expand(&mut tui, reply_a);
         show(&mut tui, reply_b);
     }
-    assert!(tui.shown("Quiet General"));
+    assert!(presentation_shown(&tui, "Quiet ·"));
     assert!(!tui.shown("director · re "));
     assert!(!source_label(&tui, LEAD) && !source_label(&tui, OTHER));
 
@@ -760,7 +1507,7 @@ fn quiet_general_shows_the_lead_result_returned_by_the_directors_wait() {
         "Atlas's wait result and the director's distinctly labeled reply",
         WAIT,
         |t| {
-            t.shown("Quiet General")
+            presentation_shown(t, "Quiet ·")
                 && source_label(t, LEAD)
                 && t.shown(head)
                 && t.shown(detail)
@@ -768,7 +1515,61 @@ fn quiet_general_shows_the_lead_result_returned_by_the_directors_wait() {
                 && t.shown(summary)
         },
     );
+    let key = block_key("child_tool", tool_id);
     wait_new(&mut owner, &root, json!([lead]));
+    tui.key(b"v");
+    show_presentation(&mut tui, "All ·");
+    let result_heading = "Unread · Atlas · wait result";
+    show(&mut tui, result_heading);
+    show(&mut tui, "wait ✓");
+    let rows = tui.screen_rows();
+    let chrome = rows.iter().position(|row| row.contains("wait ✓")).unwrap();
+    assert!(!rows[chrome].contains("Unread") && !rows[chrome].contains(head));
+    assert!(rows[chrome + 1].contains(result_heading));
+    assert!(!tui.shown(detail));
+    expand(&mut tui, "wait ✓");
+    show(&mut tui, detail);
+    let state = chat_state(&mut owner, &root, &key);
+    assert!(!block_is_read(&state, &key) && !block_is_unread(&state, &key));
+    expand(&mut tui, result_heading);
+    wait_block_read(&mut owner, &root, &key, true);
+    show(&mut tui, "Read · Atlas · wait result");
+    assert!(tui.shown("wait ✓") && !tui.shown(head) && !tui.shown(detail));
+    wait_new(&mut owner, &root, json!([lead]));
+    expand(&mut tui, "Read · Atlas · wait result");
+    wait_block_read(&mut owner, &root, &key, false);
+    show(&mut tui, detail);
+    expand(&mut tui, "wait ✓");
+    tui.wait_for(
+        "wait chrome collapses without marking the result",
+        WAIT,
+        |t| t.shown(result_heading) && !t.shown(detail),
+    );
+    wait_new(&mut owner, &root, json!([lead]));
+    world.ok(&["agent", "stop", &lead]);
+    world.ok(&["agent", "remove", &lead]);
+    let historical = format!("Child {lead}");
+    let result_heading = format!("Unread · {historical} · wait result");
+    let folded = format!("Read · {historical} · wait result");
+    show(&mut tui, &result_heading);
+    expand(&mut tui, &result_heading);
+    wait_block_read(&mut owner, &root, &key, true);
+    show(&mut tui, &folded);
+    wait_new(&mut owner, &root, json!([]));
+    tui.quit();
+    world.restart();
+
+    let mut tui = open_tui(&world);
+    let mut owner = world.client();
+    show_presentation(&mut tui, "All ·");
+    show(&mut tui, &folded);
+    show(&mut tui, "wait ✓");
+    show(&mut tui, &format!("director · re {historical}"));
+    assert!(!tui.shown(detail));
+    expand(&mut tui, &folded);
+    wait_block_read(&mut owner, &root, &key, false);
+    show(&mut tui, &result_heading);
+    wait_new(&mut owner, &root, json!([]));
     tui.quit();
 }
 
@@ -784,6 +1585,14 @@ fn all_activity_restores_native_thought_and_tool_rows_without_project_mail() {
     let output = "Seven parcels in the warehouse.";
     let call = json!({"type":"toolCall","id":"inventory","name":"read","arguments":{"path":file}});
     let result = json!({"content":[{"type":"text","text":output}]});
+    let unwitnessed_id = "ordinary-wait";
+    let wait_call = json!({"type":"toolCall","id":unwitnessed_id,"name":"wait","arguments":{}});
+    let unwitnessed = "This wait has mixed, unwitnessed output.";
+    let second_wait_part = "Second tool output stays inspectable.";
+    let wait_result = json!({"content":[
+        {"type":"text","text":unwitnessed},
+        {"type":"text","text":second_wait_part}
+    ]});
     let mut exchange = pi_text_exchange(prompt, "");
     exchange["emit"].as_array_mut().unwrap().splice(
         3..6,
@@ -794,6 +1603,11 @@ fn all_activity_restores_native_thought_and_tool_rows_without_project_mail() {
             json!({"record":{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"thinking","thinking":thought}, call]}}}),
             json!({"record":{"type":"tool_execution_start","toolCallId":"inventory","toolName":"read","args":{"path":file}}}),
             json!({"record":{"type":"tool_execution_end","toolCallId":"inventory","toolName":"read","isError":false,"result":result}}),
+            json!({"record":{"type":"message_start","message":{"role":"assistant"}}}),
+            json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","id":unwitnessed_id,"toolName":"wait"}}}),
+            json!({"record":{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[wait_call]}}}),
+            json!({"record":{"type":"tool_execution_start","toolCallId":unwitnessed_id,"toolName":"wait","args":{}}}),
+            json!({"record":{"type":"tool_execution_end","toolCallId":unwitnessed_id,"toolName":"wait","isError":false,"result":wait_result}}),
         ],
     );
     world.expect_case("director", vec![exchange]);
@@ -815,24 +1629,34 @@ fn all_activity_restores_native_thought_and_tool_rows_without_project_mail() {
     }));
     transcript_focus(&mut tui);
     tui.wait_for(
-        "Quiet General hides native activity with no mail",
-        WAIT,
-        |t| t.shown("Quiet General") && t.shown(prompt) && !t.shown(thought) && !t.shown(file),
-    );
-    tui.key(b"v");
-    tui.wait_for(
-        "All activity reveals the thought and actual tool call",
-        WAIT,
-        |t| t.shown("All activity") && t.shown(thought) && t.shown(file),
-    );
-    expand(&mut tui, file);
-    show(&mut tui, output);
-    tui.key(b"v");
-    tui.wait_for(
-        "Quiet General hides the expanded tool and thought",
+        "Quiet in General hides native activity with no mail",
         WAIT,
         |t| {
-            t.shown("Quiet General")
+            presentation_shown(t, "Quiet ·")
+                && t.shown(prompt)
+                && !t.shown(thought)
+                && !t.shown(file)
+        },
+    );
+    tui.key(b"v");
+    tui.wait_for("All reveals the thought and actual tool call", WAIT, |t| {
+        presentation_shown(t, "All ·") && t.shown(thought) && t.shown(file)
+    });
+    expand(&mut tui, file);
+    show(&mut tui, output);
+    show(&mut tui, "wait ✓");
+    assert!(!tui.shown("Unread") && !tui.shown("· wait result"));
+    expand(&mut tui, "wait ✓");
+    show(&mut tui, second_wait_part);
+    let key = block_key("child_tool", unwitnessed_id);
+    let state = chat_state(&mut owner, &root, &key);
+    assert!(!block_is_read(&state, &key) && !block_is_unread(&state, &key));
+    tui.key(b"v");
+    tui.wait_for(
+        "Quiet in General hides the expanded tool and thought",
+        WAIT,
+        |t| {
+            presentation_shown(t, "Quiet ·")
                 && t.shown(prompt)
                 && !t.shown(thought)
                 && !t.shown(file)

@@ -1,4 +1,4 @@
-//! Consume a bridge witness for an intact, directly executed director wait
+//! Consume a bridge witness for an intact, directly executed project wait
 //! result. Neither a tool's name alone nor tool-authored result metadata can
 //! mark a source. The marker comes from the registered bridge's result hook.
 

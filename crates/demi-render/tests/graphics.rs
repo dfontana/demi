@@ -317,11 +317,17 @@ fn general_graphics_keep_kitty_ids_beneath_narrow_project_rails() {
         assert_eq!(placements.len(), 2);
         assert!(rows.iter().all(|r| r.width() <= width));
         let copy = v.visible_copy_rows(rows.len());
+        let child = v.item_start(2).unwrap();
         for (i, row) in rows.iter().enumerate().filter(|(_, r)| is_image_row(r)) {
             assert!(copy[i].cells.is_empty());
             let placeholder_index = usize::from(width > 1);
             if width > 1 {
-                assert_eq!(row.spans[0].style.fg, Some(Color::Rgb(86, 148, 159)));
+                let rail = if i < child {
+                    Color::Rgb(86, 148, 159)
+                } else {
+                    Color::Indexed(248)
+                };
+                assert_eq!(row.spans[0].style.fg, Some(rail));
             }
             let fg = row.spans[placeholder_index].style.fg;
             assert!(

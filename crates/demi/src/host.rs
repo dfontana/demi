@@ -6,6 +6,9 @@ use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::artifact::{ArtifactListParams, ArtifactListResult};
+use demi_protocol::chat::{
+    self, ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
+};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CompactResult,
     ConfigureResult, ModelsResult,
@@ -18,9 +21,7 @@ use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, Tran
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
-use demi_protocol::project::{
-    self, LeadRepliesParams, LeadReplyPage, NewLeadRepliesParams, SeeLeadRepliesParams,
-};
+use demi_protocol::project::{self, NewLeadRepliesParams, SeeLeadRepliesParams};
 use demi_tui::{OperationError, OperationResult};
 
 use crate::client::{CallError, CallResult};
@@ -84,6 +85,15 @@ fn require_lead_replies(client: &Client) -> CallResult<()> {
     if !client.has_capability(project::CAPABILITY) {
         return Err(CallError::message(
             "Lead reply attention unavailable (daemon does not advertise project.lead-replies.v1)",
+        ));
+    }
+    Ok(())
+}
+
+fn require_quiet_chat(client: &Client) -> CallResult<()> {
+    if !client.has_capability(chat::CAPABILITY) {
+        return Err(CallError::message(
+            "This daemon does not support durable Quiet Chat state",
         ));
     }
     Ok(())
@@ -256,14 +266,38 @@ impl demi_tui::Host for TuiHost {
         })
     }
 
-    fn lead_replies(&mut self, params: LeadRepliesParams) -> Result<LeadReplyPage> {
+    fn chat_state(&mut self, params: ChatStateParams) -> Result<ChatState> {
         self.rpc(|c| {
-            require_lead_replies(c)?;
+            require_quiet_chat(c)?;
             c.request(
-                demi_protocol::daemon::method::PROJECT_LEAD_REPLIES,
+                demi_protocol::daemon::method::CHAT_STATE,
                 &params,
-                "decode lead replies",
+                "decode chat state",
             )
+        })
+    }
+
+    fn set_chat_block_seen(&mut self, params: SetChatBlockSeenParams) -> Result<()> {
+        self.rpc(|c| {
+            require_quiet_chat(c)?;
+            c.request::<_, demi_protocol::daemon::Empty>(
+                demi_protocol::daemon::method::CHAT_SET_BLOCK_SEEN,
+                &params,
+                "decode message read state",
+            )
+            .map(drop)
+        })
+    }
+
+    fn set_chat_presentation(&mut self, params: SetChatPresentationParams) -> Result<()> {
+        self.rpc(|c| {
+            require_quiet_chat(c)?;
+            c.request::<_, demi_protocol::daemon::Empty>(
+                demi_protocol::daemon::method::CHAT_SET_PRESENTATION,
+                &params,
+                "decode chat presentation",
+            )
+            .map(drop)
         })
     }
 
