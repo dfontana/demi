@@ -180,6 +180,22 @@ impl Actor {
         Ok(())
     }
 
+    pub(super) async fn relaunch_for_delivery(&mut self) -> Result<bool> {
+        let rec = self.record()?;
+        let repo = self.d.writer_repo(&rec).await?;
+        if !self.d.submit_for_delivery(&self.id, repo.as_deref())? {
+            return Ok(false);
+        }
+        self.launch_admitted(
+            LaunchIntent {
+                prompt: None,
+                followups: Vec::new(),
+            },
+            LaunchPrompts::All,
+        )
+        .await
+    }
+
     pub(super) async fn relaunch(&mut self, prompt: Option<Prompt>) -> Result<bool> {
         let rec = self.record()?;
         let repo = self.d.writer_repo(&rec).await?;
@@ -203,6 +219,14 @@ impl Actor {
         if !self.d.submit(&self.id, repo, &mut intent)? {
             return Ok(false);
         }
+        self.launch_admitted(intent, prompts).await
+    }
+
+    async fn launch_admitted(
+        &mut self,
+        intent: LaunchIntent,
+        prompts: LaunchPrompts,
+    ) -> Result<bool> {
         if let Err(error) = self.execute_launch(intent, prompts).await {
             self.fail(error.clone());
             return Err(error);

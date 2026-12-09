@@ -11,7 +11,7 @@ use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    DirectorRepo, Notification, NotificationSettings, SendMode, SpawnResult, StopMode,
+    DirectorRepo, Disposition, Notification, NotificationSettings, SendMode, SpawnResult, StopMode,
     TuiPresenceParams,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
@@ -166,7 +166,7 @@ pub trait Host {
         id: &AgentId,
         before: Option<TranscriptPosition>,
     ) -> Result<TranscriptPage, String>;
-    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> OperationResult<()>;
+    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> OperationResult<Disposition>;
     /// Returns the queued messages the interrupt cleared, so they are not lost.
     fn interrupt(&mut self, id: &AgentId) -> OperationResult<Vec<String>>;
     /// Returns the queued messages taken back; the running turn continues.
@@ -198,11 +198,8 @@ pub trait Host {
         Err("Native panel unavailable".into())
     }
     fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>, String>;
-    fn compact(
-        &mut self,
-        id: &AgentId,
-        instructions: Option<String>,
-    ) -> OperationResult<CompactResult>;
+    /// Build (do not run) a one-shot RPC on a separate connection.
+    fn compact_job(&mut self, id: AgentId, instructions: Option<String>) -> CompactionJob;
     fn configure(
         &mut self,
         id: &AgentId,
@@ -235,5 +232,7 @@ pub trait ActionJob: Send {
     /// (e.g. the lease notification or a draft to offer on viewer return).
     fn finish(&mut self, result: Result<(), String>) -> OperationResult<ActionOutput>;
 }
+
+pub type CompactionJob = Box<dyn FnOnce() -> OperationResult<CompactResult> + Send>;
 
 pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>;

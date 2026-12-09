@@ -11,8 +11,8 @@ use demi_protocol::agent::RunStatus;
 use demi_protocol::agent::StopReason;
 use demi_protocol::control::AgentControl;
 use demi_protocol::control::AgentControlResult;
-use demi_protocol::control::CompactResult;
 use demi_protocol::control::ConfigureResult;
+use demi_protocol::daemon::Disposition;
 use demi_protocol::daemon::{SpawnResult, StopMode};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::history::TranscriptPage;
@@ -792,6 +792,69 @@ fn slash_catalog_failure_stops_waiting_and_does_not_replay_the_deferred_submissi
 }
 
 #[test]
+fn compaction_receipt_does_not_complete_another_wait_or_clear_new_drafts() {
+    let mut app = app();
+    let a = AgentId::from("agent-a");
+    let b = AgentId::from("agent-b");
+    app.focus = Focus::Input;
+    let revision = app.editor_revision;
+    app.compacting.insert(
+        a.clone(),
+        sync::CompactionWait {
+            revision,
+            observed_start: false,
+        },
+    );
+    app.paste("new A draft");
+    let submission = Submission::new(
+        a.clone(),
+        "new A draft".into(),
+        SendMode::Auto,
+        app.editor_revision,
+    );
+    assert!(
+        !app.queue(Work::Send(submission)),
+        "before native admission, a Send could overtake /compact"
+    );
+    assert_eq!(app.editor.text(), "new A draft");
+    app.selected = Some(b.clone());
+    app.sync_editor_agent();
+    app.compacting.insert(
+        b.clone(),
+        sync::CompactionWait {
+            revision: app.editor_revision,
+            observed_start: false,
+        },
+    );
+    app.paste("new B draft");
+    let (commands, rx) = mpsc::sync_channel(1);
+    let (tx, replies) = mpsc::sync_channel(1);
+    let worker = Worker { commands, replies };
+    app.busy = true;
+    app.mutation_pending = true;
+    let reply = demi_protocol::control::CompactResult {
+        tokens_before: Some(12),
+        estimated_tokens_after: Some(2),
+    };
+    tx.try_send(Completion::Compacted {
+        id: a.clone(),
+        revision,
+        result: Ok(reply),
+    })
+    .unwrap();
+    app.pump(&worker);
+    assert!(app.busy && app.mutation_pending);
+    assert!(rx.try_recv().is_err());
+    assert!(!app.compacting.contains_key(&a));
+    assert!(app.compacting.contains_key(&b));
+    assert_eq!(app.selected, Some(b));
+    assert_eq!(app.editor.text(), "new B draft");
+    app.selected = Some(a);
+    app.sync_editor_agent();
+    assert_eq!(app.editor.text(), "new A draft");
+}
+
+#[test]
 fn successful_send_and_inbox_response_clear_only_matching_progress() {
     let mut sent = app();
     sent.editor.set_text("prompt");
@@ -808,7 +871,7 @@ fn successful_send_and_inbox_response_clear_only_matching_progress() {
     sent.complete(Completion::Sent {
         id: "agent-a".into(),
         revision: 0,
-        result: Ok(()),
+        result: Ok(Disposition::Sent),
     });
     assert_eq!(
         sent.notice_text(),
@@ -857,7 +920,7 @@ fn successful_send_and_inbox_response_clear_only_matching_progress() {
     newer_status.complete(Completion::Sent {
         id: "agent-a".into(),
         revision: 0,
-        result: Ok(()),
+        result: Ok(Disposition::Sent),
     });
     assert_eq!(newer_status.notice_text(), "A newer actionable status");
 
@@ -896,7 +959,7 @@ fn accepted_send_clears_its_draft_without_undoing_an_earlier_esc() {
     app.complete(Completion::Sent {
         id: "agent-a".into(),
         revision,
-        result: Ok(()),
+        result: Ok(Disposition::Sent),
     });
     assert!(
         app.editor.text().is_empty(),
@@ -938,7 +1001,7 @@ fn typing_after_enter_survives_the_accepted_reply_of_the_earlier_send() {
     app.complete(Completion::Sent {
         id: "agent-a".into(),
         revision,
-        result: Ok(()),
+        result: Ok(Disposition::Sent),
     });
     assert_eq!(text, "first message", "only the queued text was sent");
     assert_eq!(
@@ -1580,7 +1643,7 @@ fn prompt_stash_is_scoped_to_the_agent_even_through_undo_and_late_send() {
     app.complete(Completion::Sent {
         id: "agent-a".into(),
         revision: before,
-        result: Ok(()),
+        result: Ok(Disposition::Sent),
     });
     assert_eq!(app.editor.text(), "unsent A\n");
     assert!(!screen(&mut app, 110, 24).contains("● stashed"));
@@ -1715,7 +1778,7 @@ fn pushed_selection_change_keeps_late_send_and_queue_results_with_their_agent() 
     app.complete(Completion::Sent {
         id: "agent-a".into(),
         revision,
-        result: Ok(()),
+        result: Ok(Disposition::Sent),
     });
     assert_eq!(app.editor.text(), "draft for b");
     assert_eq!(app.drafts[&AgentId::from("agent-a")].editor.text(), "");
@@ -4602,7 +4665,7 @@ impl Host for FakeHost {
         self.events.send("transcript").unwrap();
         Ok(page(vec![], None, None))
     }
-    fn send(&mut self, _: &AgentId, _: String, _: SendMode) -> OperationResult<()> {
+    fn send(&mut self, _: &AgentId, _: String, _: SendMode) -> OperationResult<Disposition> {
         self.events.send("send").unwrap();
         if let Some(gate) = self.send_gate.take() {
             gate.recv().unwrap();
@@ -4612,7 +4675,7 @@ impl Host for FakeHost {
                 "ambiguous transport failure".into(),
             ))
         } else {
-            Ok(())
+            Ok(Disposition::Sent)
         }
     }
     fn interrupt(&mut self, _: &AgentId) -> OperationResult<Vec<String>> {
@@ -4652,8 +4715,8 @@ impl Host for FakeHost {
     fn commands(&mut self, _: &AgentId) -> Result<Vec<AgentCommand>, String> {
         Err("command discovery is unavailable".into())
     }
-    fn compact(&mut self, _: &AgentId, _: Option<String>) -> OperationResult<CompactResult> {
-        Err("compaction is unavailable".into())
+    fn compact_job(&mut self, _: AgentId, _: Option<String>) -> crate::CompactionJob {
+        Box::new(|| Err("compaction is unavailable".into()))
     }
     fn configure(
         &mut self,

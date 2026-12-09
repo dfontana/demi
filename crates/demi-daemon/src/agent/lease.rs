@@ -193,6 +193,7 @@ impl Actor {
                     // In particular a staged slash preflight has not yet
                     // produced a pending prompt or invalidated Pi's idle sample.
                     let candidate = matches!(self.status, RunStatus::Idle | RunStatus::Starting)
+                        && !self.compacting()
                         && !self.awaiting_input
                         && !conn.input_pending();
                     if candidate && !self.attach.closed {

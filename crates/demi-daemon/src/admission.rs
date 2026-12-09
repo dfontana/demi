@@ -164,12 +164,21 @@ impl Daemon {
         let Some(mut intent) = self.queued_intent(id)? else {
             return Ok(false);
         };
+        // An unattended relaunch may already be waiting for capacity. An
+        // explicit Send claims the earlier held input before its own text.
+        let held = self.reg.held_prompts(id)?;
+        let had_held = !held.is_empty();
+        intent.merge_held(held);
         if intent.prompt.is_none() {
             intent.prompt = Some(prompt);
         } else {
             intent.followups.push(prompt);
         }
-        self.reg.set_queued_intent(id, &intent)
+        let updated = self.reg.set_queued_intent(id, &intent, had_held)?;
+        if updated && had_held {
+            self.publish_row(id);
+        }
+        Ok(updated)
     }
 
     /// Takes the messages a queued stop held (see [`Self::cancel_queued`]).
@@ -202,6 +211,26 @@ impl Daemon {
         repo: Option<&Path>,
         intent: &mut LaunchIntent,
     ) -> Result<bool> {
+        self.submit_intent(id, repo, intent, true)
+    }
+
+    /// A result/request can wake a parked writer, but it is not an explicit
+    /// Send or Resume for owner input left in the held list.
+    pub(crate) fn submit_for_delivery(&self, id: &AgentId, repo: Option<&Path>) -> Result<bool> {
+        let mut intent = LaunchIntent {
+            prompt: None,
+            followups: Vec::new(),
+        };
+        self.submit_intent(id, repo, &mut intent, false)
+    }
+
+    fn submit_intent(
+        &self,
+        id: &AgentId,
+        repo: Option<&Path>,
+        intent: &mut LaunchIntent,
+        merge_held: bool,
+    ) -> Result<bool> {
         let _gate = self.admission.lock().unwrap();
         self.require_open()?;
         if self.writer_busy(id)? {
@@ -210,12 +239,13 @@ impl Daemon {
         // A guard can finish after startup's bounded wait. Its proof makes
         // the old terminal intent obsolete before this next generation.
         self.reg.set_stop_intent(id, None)?;
-        intent.merge_held(self.reg.held_prompts(id)?);
+        if merge_held {
+            intent.merge_held(self.reg.held_prompts(id)?);
+        }
         let admitted = self.is_primary_director(id)?
             || (self.reg.queue()?.is_empty() && self.capacity(repo)?);
         self.reg
-            .schedule(id, repo, (!admitted).then_some(&*intent))?;
-        self.reg.set_held_prompts(id, &[])?;
+            .schedule(id, repo, (!admitted).then_some(&*intent), merge_held)?;
         self.publish_row(id);
         Ok(admitted)
     }
@@ -311,7 +341,7 @@ impl Daemon {
             );
         }
         self.reg.set_stop_intent(id, None)?;
-        self.reg.schedule(id, repo, None)
+        self.reg.schedule(id, repo, None, false)
     }
 }
 

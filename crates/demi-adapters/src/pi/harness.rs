@@ -376,6 +376,10 @@ impl Driver for PiDriver {
         self.codec.is_busy()
     }
 
+    fn is_compacting(&self) -> bool {
+        self.codec.is_compacting()
+    }
+
     fn run_generation(&self) -> u64 {
         self.codec.run_generation()
     }

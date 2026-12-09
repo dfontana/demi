@@ -35,7 +35,9 @@ impl Actor {
             return Err("director is already stopping".into());
         }
         if self.conn.is_some() {
-            let busy = self.status.is_starting_or_mid_turn()
+            let busy = self.compacting()
+                || self.compaction_queued != 0
+                || self.status.is_starting_or_mid_turn()
                 || self.awaiting_input
                 || self
                     .codec
@@ -157,7 +159,8 @@ impl Actor {
             StopMode::Park => {
                 // Only idle and starting may close stdin without an
                 // interrupt; rate-limited and error statuses still need one.
-                let busy = !matches!(self.status, RunStatus::Idle | RunStatus::Starting);
+                let busy = self.compacting()
+                    || !matches!(self.status, RunStatus::Idle | RunStatus::Starting);
                 let dialogs = self.codec.as_ref().is_some_and(|c| c.has_open_requests());
                 if busy || dialogs {
                     let _ = self.interrupt(None).await;

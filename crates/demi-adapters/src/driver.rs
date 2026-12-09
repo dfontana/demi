@@ -178,6 +178,10 @@ pub trait Driver: Send {
     fn set_rate_limit_patterns(&mut self, _patterns: &[String]) {}
     /// Running, or input sent that the harness has not started on yet.
     fn is_busy(&self) -> bool;
+    /// Compaction may run outside an outer agent turn.
+    fn is_compacting(&self) -> bool {
+        false
+    }
     /// Monotonic per-launch outer agent-run identity. Manual compaction and
     /// automatic retries inside an unsettled run do not advance it.
     fn run_generation(&self) -> u64 {

@@ -4,7 +4,7 @@
 //! one-shot sequences, selected by exact first request; a test may append
 //! new cases to an atomically replaced file. `reusable` contains literal
 //! probe replies. An exchange's `emit` list holds `reply` fields (correlated
-//! to the request), raw `record`s, and optionally one `wait` socket before
+//! to the request), raw `record`s, and optional `wait` sockets before
 //! deferred output. `disconnect` ends the process after its records.
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -135,15 +135,6 @@ fn validate(script: &Script) -> Result<(), String> {
         {
             return Err("reusable exchanges must be read-only probes with a literal reply".into());
         }
-        if step
-            .emit
-            .iter()
-            .filter(|o| matches!(o, Output::Wait(_)))
-            .count()
-            > 1
-        {
-            return Err("an exchange can only wait on one gate".into());
-        }
         for item in &step.emit {
             match item {
                 Output::Wait(path) if path.is_absolute() && !step.disconnect => {}
@@ -185,22 +176,27 @@ fn drive(
     std::thread::scope(|scope| {
         let mut deferred = Vec::new();
         let result = drive_requests(script, input, reload, |step, request, reusable| {
-            if let Some((index, Output::Wait(path))) = step
-                .emit
-                .iter()
-                .enumerate()
-                .find(|(_, o)| matches!(o, Output::Wait(_)))
-            {
+            if let Some(index) = step.emit.iter().position(|o| matches!(o, Output::Wait(_))) {
                 Exchange::write(&step.emit[..index], &request, &output)
                     .map_err(|e| format!("{} output: {e}", step.expect["type"]))?;
-                let path = path.clone();
                 let output = &output;
                 let fatal = &fatal;
                 deferred.push(scope.spawn(move || {
-                    let result = wait_for_gate(&path).and_then(|()| {
-                        Exchange::write(&step.emit[index + 1..], &request, output)
-                            .map_err(|e| format!("{} gated output: {e}", step.expect["type"]))
-                    });
+                    let result = (|| {
+                        let mut pending = &step.emit[index..];
+                        while let [Output::Wait(path), rest @ ..] = pending {
+                            wait_for_gate(path)?;
+                            let next = rest
+                                .iter()
+                                .position(|o| matches!(o, Output::Wait(_)))
+                                .unwrap_or(rest.len());
+                            Exchange::write(&rest[..next], &request, output).map_err(|e| {
+                                format!("{} gated output: {e}", step.expect["type"])
+                            })?;
+                            pending = &rest[next..];
+                        }
+                        Ok::<(), String>(())
+                    })();
                     if let Err(error) = &result {
                         fatal(error);
                     }

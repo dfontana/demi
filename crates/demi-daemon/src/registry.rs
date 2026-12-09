@@ -391,6 +391,8 @@ struct Live {
     status: BTreeMap<String, String>,
     widgets: BTreeMap<String, ExtensionWidget>,
     queued: Vec<QueuedMessage>,
+    /// This writer's active durable suffix; not present in Pi yet.
+    compaction_queue: Vec<QueuedMessage>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1110,11 +1112,14 @@ impl Registry {
 
     /// Durable FIFO intent and lifecycle change are one transaction. Admitted
     /// rows retain only the writer's repository key, never replayable work.
+    /// If `take_held`, the caller already merged the held input into the
+    /// launch intent. Consume both in the same transaction.
     pub(crate) fn schedule(
         &self,
         id: &AgentId,
         repo: Option<&Path>,
         intent: Option<&crate::admission::LaunchIntent>,
+        take_held: bool,
     ) -> Result<()> {
         let lifecycle = if intent.is_some() {
             Lifecycle::Queued
@@ -1123,6 +1128,9 @@ impl Registry {
         };
         self.transition_admission(id, &lifecycle, RunStatus::Starting, |tx| {
             tx.execute("DELETE FROM admissions WHERE agent_id = ?1", [&id.0])?;
+            if take_held {
+                tx.execute("DELETE FROM held_prompts WHERE agent_id = ?1", [&id.0])?;
+            }
             Self::insert_admission_on(tx, id, repo, intent)
         })
     }
@@ -1153,18 +1161,23 @@ impl Registry {
         })
     }
 
-    /// Rewrite a still-queued intent. False if it was admitted or cancelled.
+    /// Rewrite a still-queued intent and take any input merged into it.
+    /// If already admitted/cancelled, leave held input alone.
     pub(crate) fn set_queued_intent(
         &self,
         id: &AgentId,
         intent: &crate::admission::LaunchIntent,
+        take_held: bool,
     ) -> Result<bool> {
-        self.with(|c| {
-            c.execute(
+        self.with_tx(|tx| {
+            let updated = tx.execute(
                 "UPDATE admissions SET intent = ?1 WHERE agent_id = ?2 AND intent IS NOT NULL",
                 params![to_json(intent), id.0],
-            )
-            .map(|n| n > 0)
+            )? != 0;
+            if updated && take_held {
+                tx.execute("DELETE FROM held_prompts WHERE agent_id = ?1", [&id.0])?;
+            }
+            Ok(updated)
         })
     }
 
@@ -1368,6 +1381,33 @@ impl Registry {
         })
     }
 
+    pub(crate) fn set_live_compaction_queue(
+        &self,
+        id: &AgentId,
+        prompts: &[crate::admission::Prompt],
+    ) {
+        self.live
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_default()
+            .compaction_queue = prompts
+            .iter()
+            .map(|prompt| QueuedMessage {
+                text: prompt
+                    .text
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(QUEUED_PREVIEW)
+                    .collect(),
+                follow_up: prompt.mode == demi_protocol::daemon::SendMode::FollowUp,
+                origin: Some(prompt.origin),
+            })
+            .collect();
+    }
+
     /// A new launch reports afresh.
     pub fn clear_live(&self, id: &AgentId) {
         self.live.lock().unwrap().remove(id);
@@ -1379,11 +1419,14 @@ impl Registry {
         let Some(live) = map.get_mut(id) else {
             return false;
         };
-        let changed =
-            !live.status.is_empty() || !live.widgets.is_empty() || !live.queued.is_empty();
+        let changed = !live.status.is_empty()
+            || !live.widgets.is_empty()
+            || !live.queued.is_empty()
+            || !live.compaction_queue.is_empty();
         live.status.clear();
         live.widgets.clear();
         live.queued.clear();
+        live.compaction_queue.clear();
         changed
     }
 
@@ -1853,8 +1896,15 @@ impl Registry {
             workspace_stale: stale,
             extension_status: live.status,
             widgets: live.widgets.into_values().collect(),
-            queued: live.queued,
-            held: self.held_prompts(&a.id)?.len() as u32,
+            held: self
+                .held_prompts(&a.id)?
+                .len()
+                .saturating_sub(live.compaction_queue.len()) as u32,
+            queued: live
+                .queued
+                .into_iter()
+                .chain(live.compaction_queue)
+                .collect(),
         })
     }
 }
@@ -2326,7 +2376,7 @@ mod tests {
         );
         reg.replace_director(&old.id, &next, None, Some(&intent))
             .unwrap();
-        reg.schedule(&worker.id, Some(&repo), None).unwrap();
+        reg.schedule(&worker.id, Some(&repo), None, false).unwrap();
 
         let rows: Vec<(i64, String, Option<String>, Option<String>)> = reg
             .with(|c| {
@@ -2345,6 +2395,61 @@ mod tests {
         assert_eq!(rows[1].2.as_deref(), Some(repo.to_string_lossy().as_ref()));
         assert_eq!(rows[1].3, None);
         assert!(rows[0].0 > 1 && rows[1].0 > rows[0].0);
+    }
+
+    #[test]
+    fn held_input_transfer_is_atomic_and_requires_a_matching_intent() {
+        use crate::admission::{LaunchIntent, Prompt};
+        use demi_protocol::{daemon::SendMode, meta::Origin};
+
+        let (_dir, reg) = temp_registry();
+        let worker = record("W", "worker");
+        let empty = LaunchIntent {
+            prompt: None,
+            followups: vec![],
+        };
+        reg.insert_scheduled_agent(&worker, None, Some(&empty))
+            .unwrap();
+        let prompt = Prompt {
+            text: "exact held input".into(),
+            mode: SendMode::FollowUp,
+            origin: Origin::Human,
+        };
+        reg.set_held_prompts(&worker.id, std::slice::from_ref(&prompt))
+            .unwrap();
+        let merged = LaunchIntent {
+            prompt: Some(prompt),
+            followups: vec![],
+        };
+        let existing = director_state(&reg);
+        let held = to_json(&reg.held_prompts(&worker.id).unwrap());
+        reg.with(|c| c.execute_batch("CREATE TEMP TRIGGER refuse_held_delete BEFORE DELETE ON held_prompts BEGIN SELECT RAISE(ABORT, 'held delete refused'); END;")).unwrap();
+
+        let error = reg
+            .set_queued_intent(&worker.id, &merged, true)
+            .unwrap_err();
+        assert!(error.contains("held delete refused"));
+        assert_eq!(director_state(&reg), existing);
+        assert_eq!(to_json(&reg.held_prompts(&worker.id).unwrap()), held);
+
+        for intent in [Some(&merged), None] {
+            let error = reg.schedule(&worker.id, None, intent, true).unwrap_err();
+            assert!(error.contains("held delete refused"));
+            assert_eq!(director_state(&reg), existing);
+            assert_eq!(to_json(&reg.held_prompts(&worker.id).unwrap()), held);
+        }
+
+        // Unattended scheduling never tries to delete held input; a stale
+        // append against the now-admitted row must not delete it either.
+        reg.schedule(&worker.id, None, None, false).unwrap();
+        assert!(!reg.set_queued_intent(&worker.id, &merged, true).unwrap());
+        assert_eq!(to_json(&reg.held_prompts(&worker.id).unwrap()), held);
+
+        reg.with(|c| c.execute_batch("DROP TRIGGER refuse_held_delete;"))
+            .unwrap();
+        reg.schedule(&worker.id, None, Some(&merged), true).unwrap();
+        assert!(reg.held_prompts(&worker.id).unwrap().is_empty());
+        assert_eq!(to_json(&reg.queue().unwrap()[0].2), to_json(&merged));
     }
 
     #[test]

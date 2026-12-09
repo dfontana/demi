@@ -230,6 +230,7 @@ pub struct PiCodec {
     rate_limit_patterns: Vec<String>,
     model: Option<String>,
     compactions: u64,
+    compacting: bool,
     commands: u64,
 }
 
@@ -334,6 +335,7 @@ impl PiCodec {
                 .collect(),
             model: None,
             compactions: 0,
+            compacting: false,
             commands: 0,
         }
     }
@@ -365,6 +367,10 @@ impl PiCodec {
     /// The driver must not close stdin for a waiting attach in this gap.
     pub fn is_busy(&self) -> bool {
         self.running || self.starting || !self.pending_prompts.is_empty()
+    }
+
+    pub(crate) fn is_compacting(&self) -> bool {
+        self.compacting
     }
 
     /// Prompts written whose correlated receipt has not arrived. A get_state
@@ -704,6 +710,8 @@ impl PiCodec {
             "tool_execution_update" => self.tool_update(r, out),
             "tool_execution_end" => self.tool_end(r, wait_source, out),
             "compaction_start" => {
+                self.compacting = true;
+                self.idle_confirmed = false;
                 self.compactions += 1;
                 let id = format!("c{}", self.compactions);
                 Self::update(
@@ -1270,6 +1278,7 @@ impl PiCodec {
     }
 
     fn compaction_end(&mut self, r: &Value, out: &mut Vec<Decoded>) {
+        self.compacting = false;
         if r["willRetry"].as_bool() == Some(true) {
             // Overflow recovery: the failed prompt is retried after compaction.
             self.pending_errors.clear();

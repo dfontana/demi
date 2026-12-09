@@ -167,7 +167,7 @@ pub(crate) enum Completion {
     Sent {
         id: AgentId,
         revision: u64,
-        result: OperationResult<()>,
+        result: OperationResult<demi_protocol::daemon::Disposition>,
     },
     /// The agent and texts taken back from its queue without interrupting it.
     Dequeued {
@@ -206,6 +206,12 @@ pub(crate) enum Completion {
 
         disconnect: Option<Box<dyn FnOnce() + Send>>,
         result: Result<demi_protocol::panel::PanelReply, String>,
+    },
+    CompactDispatched,
+    CompactNotDispatched {
+        id: AgentId,
+        revision: u64,
+        error: String,
     },
     Compacted {
         id: AgentId,
@@ -386,11 +392,26 @@ impl Worker {
                         id,
                         instructions,
                         revision,
-                    } => Completion::Compacted {
-                        result: host.compact(&id, instructions),
-                        id,
-                        revision,
-                    },
+                    } => {
+                        let job = host.compact_job(id.clone(), instructions);
+                        let finished = tx.clone();
+                        let target = id.clone();
+                        match spawn_named("demi-compact", "compaction worker", move || {
+                            let result = job();
+                            let _ = finished.send(Completion::Compacted {
+                                id: target,
+                                revision,
+                                result,
+                            });
+                        }) {
+                            Ok(()) => Completion::CompactDispatched,
+                            Err(error) => Completion::CompactNotDispatched {
+                                id,
+                                revision,
+                                error,
+                            },
+                        }
+                    }
                     Work::Configure {
                         id,
                         model,

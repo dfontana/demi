@@ -318,7 +318,11 @@ impl Actor {
                                 }));
                             }
                             if let Some(r) = clearing.reply {
-                                cleared.push((r, texts));
+                                let result = self.take_compaction_queue().map(|remaining| {
+                                    texts.extend(remaining);
+                                    texts
+                                });
+                                cleared.push((r, result));
                             }
                         }
                     }
@@ -369,8 +373,8 @@ impl Actor {
             self.begin_rate_limit_stop();
         }
         self.checkpoint(&r);
-        for (reply, texts) in cleared {
-            let _ = reply.send(Ok(texts));
+        for (reply, result) in cleared {
+            let _ = reply.send(result);
         }
         // Accepted may follow Control for the same Pi response. Commit the
         // pending prompt marker before releasing either caller.
@@ -426,6 +430,7 @@ impl Actor {
             self.snapshot_diffstat().await;
         }
         if ready
+            && !self.compacting()
             && let Some(s) = self.stopping.as_mut()
             && s.mode == StopMode::Park
             && !s.escalated
@@ -546,6 +551,7 @@ impl Actor {
 
     /// The harness is gone: close what it left open.
     fn finish_launch(&mut self) {
+        self.compaction_queued = 0; // Unattempted input now requires Send or Resume.
         // The process's extension UI and
         // queue went with it.
         if self.d.reg.end_live_process(&self.id) {

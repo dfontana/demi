@@ -2447,6 +2447,7 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
                             {"reply":{"success":true,"data":{"tokensBefore":10,"estimatedTokensAfter":2}}}
                         ]
                     }),
+                    common::pi_text_exchange("external compact queue", "sent after external compact"),
                     json!({
                         "expect":{"type":"prompt","message":"preserved draft","streamingBehavior":"steer"},
                         "emit":[{"reply":{"success":false,"error":"currently compacting"}}]
@@ -2498,15 +2499,16 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
             && world.row("director")["status"] == "compacting"
             && t.shown("compacting")
     });
-    terminal.send(b"ipreserved draft\r");
-    terminal.wait_for(
-        "draft refused but retained during compaction",
-        Duration::from_secs(8),
-        |t| t.shown("currently compacting") && t.shown("preserved draft"),
-    );
+    terminal.send(b"iexternal compact queue\r");
+    wait_shown(&mut terminal, "Message queued for director");
+    assert!(!log_has("\"message\":\"external compact queue\""));
     gate.release();
     compact.join().unwrap();
-    world.idle("director");
+    wait_shown(&mut terminal, "sent after external compact");
+    terminal.send(b"preserved draft\r");
+    terminal.wait_for("normal send refusal retains draft", WAIT, |t| {
+        t.shown("currently compacting") && t.shown("preserved draft")
+    });
     terminal.key(b"\r");
     terminal.wait_for("retained draft is sent", Duration::from_secs(12), |t| {
         t.shown("draft accepted") && !t.shown("Action pending")
@@ -2585,6 +2587,208 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
             .ok(&["data", "transcript", "director"])
             .contains("draft accepted")
     );
+}
+
+#[test]
+fn tui_compact_keeps_parked_visits_deletion_and_owner_input_live() {
+    let world = World::new();
+    let gate = world.pi_gate("hold owner compaction");
+    let reply_gate = world.pi_gate("hold correlated compact reply after Idle");
+    world.scripted_role("director", json!({
+        "reusable":telemetry_except(&[]),
+        "steps":[
+            {"expect":{"type":"compact"},"emit":[
+                {"record":{"type":"compaction_start","reason":"manual"}},
+                {"wait":gate.path()},
+                {"record":{"type":"compaction_end","reason":"manual","result":{"summary":"new summary"}}},
+                {"wait":reply_gate.path()},
+                {"reply":{"success":true,"data":{"tokensBefore":10,"estimatedTokensAfter":2}}}
+            ]},
+            common::pi_text_exchange("keep  the exact first text", "first queued reply"),
+            common::pi_text_exchange("then the second text", "second queued reply")
+        ]
+    }));
+    for (name, task, response) in [
+        (
+            "parked-story",
+            "park story fixture",
+            "unique parked transcript",
+        ),
+        (
+            "parked-delete",
+            "park delete fixture",
+            "delete only this fixture",
+        ),
+    ] {
+        world.expect_prompt(task, response);
+        world.ok(&["agent", "dispatch", "--name", name, task]);
+        world.idle(name);
+        world.ok(&["agent", "stop", name]);
+        world.until(name, "parked", |r| r["lifecycle"]["state"] == "parked");
+    }
+    let mut tui = TuiPty::spawn(&world, 32, 116, &[]);
+    wait_shown(&mut tui, "to director ·");
+    let director = world.idle("director");
+    let log = world
+        .agent_dir(director["id"].as_str().unwrap())
+        .join("events.1.log");
+    tui.send(b"i/compact\r");
+    let release = gate.wait_for_peer();
+    wait_shown(&mut tui, "Compacting director");
+    tui.send(b"\x1b[27u\x1b[27u");
+    choose_project_chat(&mut tui, "parked-story");
+    wait_shown(&mut tui, "unique parked transcript");
+    choose_project_chat(&mut tui, "parked-delete");
+    tui.send(b" od");
+    wait_shown(&mut tui, "Delete parked-delete (parked)?");
+    tui.key(b"\r");
+    wait_shown(&mut tui, "Deleted parked-delete.");
+    tui.key(b"x");
+    assert!(!world.rows().iter().any(|r| r["name"] == "parked-delete"));
+    assert_eq!(world.row("director")["status"], "compacting");
+    // Select the director root again; the two visits above must not retarget
+    // either the outstanding /compact or the next Send.
+    tui.send(b" w");
+    wait_shown(&mut tui, "Projects");
+    tui.send(b"kkk\r");
+    wait_shown(&mut tui, "to director ·");
+    tui.send(b"ikeep  the exact first text\r");
+    wait_shown(&mut tui, "Message queued for director");
+    tui.wait_for("first owner prompt is in the editable queue", WAIT, |t| {
+        t.shown("alt+↑ to edit your queued messages")
+            && world.row("director")["queued"]
+                .as_array()
+                .is_some_and(|q| q.len() == 1)
+    });
+    release.release();
+    let finish = reply_gate.wait_for_peer();
+    tui.wait_for("observed Idle before correlated compact reply", WAIT, |t| {
+        t.shown("Quiet · idle ·")
+            && t.shown("Compacting director")
+            && world.row("director")["status"] == "idle"
+    });
+    tui.send(b"then the second text\r");
+    tui.wait_for("two prompts accepted by Demi", WAIT, |t| {
+        t.shown("then the second text")
+            && world.row("director")["queued"]
+                .as_array()
+                .is_some_and(|q| q.len() == 2)
+    });
+    let written_prompts = || -> Vec<String> {
+        fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let record: Value = serde_json::from_str(line.splitn(4, '\t').nth(3)?).ok()?;
+                (record["type"] == "prompt").then(|| record["message"].as_str().unwrap().to_owned())
+            })
+            .collect()
+    };
+    assert!(
+        written_prompts().is_empty(),
+        "no native prompts while compacting"
+    );
+    // Completion of the background operation must not consume a newer draft.
+    tui.send(b"draft stays here");
+    finish.release();
+    wait_shown(&mut tui, "second queued reply");
+    assert!(tui.shown("draft stays here"));
+    assert_eq!(
+        written_prompts(),
+        ["keep  the exact first text", "then the second text"]
+    );
+    assert_eq!(
+        world.row("director")["held"].as_u64().unwrap_or_default(),
+        0
+    );
+    tui.expect_signal_exit(Signal::SIGTERM);
+}
+
+#[test]
+fn tui_takes_back_the_compaction_queue_without_touching_native_input() {
+    let mut world = World::new();
+    let gate = world.pi_gate("hold manual compact during Alt+Up");
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let director = owner.id("director.ensure", json!({}));
+    owner.idle(&director);
+    let sender = world.agent_client(&director).id(
+        "agents.spawn",
+        json!({
+            "cwd":world.path("work"),"role":"worker","name":"sender"
+        }),
+    );
+    owner.idle(&sender);
+    let foreign = demi_protocol::envelope::format_agent_message(
+        "sender",
+        &sender.as_str().into(),
+        "foreign native input",
+    );
+    world.expect_case(
+        "director",
+        vec![json!({
+            "expect":{"type":"prompt","message":foreign,"streamingBehavior":"followUp"},
+            "emit":[
+                {"reply":{"success":true,"data":{"disposition":"queued"}}},
+                {"record":{"type":"agent_start"}},
+                {"record":{"type":"agent_settled","aborted":true}},
+                {"record":{"type":"queue_update","steering":[],"followUp":[foreign]}}
+            ]
+        })],
+    );
+    assert_eq!(
+        world.agent_client(&sender).ok(
+            "agents.send",
+            json!({"id":director,"text":"foreign native input","mode":"follow_up"})
+        ),
+        "sent"
+    );
+    world.expect_case(
+        "director",
+        vec![json!({"expect":{"type":"compact"},"emit":[
+            {"record":{"type":"compaction_start","reason":"manual"}},
+            {"wait":gate.path()},
+            {"record":{"type":"compaction_end","reason":"manual","result":{"summary":"done"}}},
+            {"reply":{"success":true,"data":{}}}
+        ]})],
+    );
+    let mut tui = TuiPty::spawn(&world, 30, 112, &[]);
+    wait_shown(&mut tui, "to director ·");
+    wait_shown(&mut tui, "Also queued: 1 from agents");
+    assert!(!tui.shown("alt+↑ to edit your queued messages"));
+    tui.send(b"i/compact\r");
+    let release = gate.wait_for_peer();
+    tui.wait_for("compact is active", WAIT, |t| t.shown("Quiet · compacting"));
+    tui.send(b"take back this text\r");
+    wait_shown(&mut tui, "Message queued for director");
+    wait_shown(&mut tui, "alt+↑ to edit your queued messages");
+    tui.send(b"leave my new draft");
+    wait_shown(&mut tui, "leave my new draft");
+    tui.key(b"\x1b[1;3A");
+    tui.wait_for(
+        "only active Demi text is restored ahead of the new draft",
+        WAIT,
+        |t| {
+            !t.shown("alt+↑ to edit your queued messages")
+                && t.shown("take back this text")
+                && t.shown("leave my new draft")
+                && t.shown("Also queued: 1 from agents")
+        },
+    );
+    release.release();
+    wait_shown(&mut tui, "Compacted director");
+    let row = owner.row(&director);
+    assert_eq!(
+        row["queued"][0]["text"],
+        "from sender: foreign native input"
+    );
+    assert_eq!(row["queued"].as_array().unwrap().len(), 1);
+    assert!(row.get("held").is_none());
+    let journal = fs::read_to_string(world.agent_dir(&director).join("events.1.log")).unwrap();
+    assert!(
+        !journal.contains("take back this text") && !journal.contains("\"type\":\"clear_queue\"")
+    );
+    tui.expect_signal_exit(Signal::SIGTERM);
 }
 
 #[test]

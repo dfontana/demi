@@ -20,8 +20,9 @@ mod text;
 mod tree;
 
 pub use host::{
-    ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    InputReporter, OperationError, OperationResult, ReviewNotes, Snapshot, Subscription,
+    ActionJob, ActionOutput, BoardRead, BoardReadResult, CompactionJob, ForegroundAction, Host,
+    HostAction, InputReporter, OperationError, OperationResult, ReviewNotes, Snapshot,
+    Subscription,
 };
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
@@ -956,6 +957,7 @@ struct App {
     busy: bool,
     mutation_pending: bool,
     mutation_progress: Option<sync::Progress>,
+    compacting: std::collections::BTreeMap<AgentId, sync::CompactionWait>,
     spinner_frame: usize,
     spinner_next_tick: Option<Instant>,
     mail_pulse_frame: bool,
@@ -1033,6 +1035,7 @@ impl Default for App {
             busy: false,
             mutation_pending: false,
             mutation_progress: None,
+            compacting: Default::default(),
             spinner_frame: 0,
             spinner_next_tick: None,
             mail_pulse_frame: false,
@@ -2552,11 +2555,10 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
             theme::MUTED,
         ));
     }
-    // Messages a stop took out of the capacity queue: delivered with the
-    // next send or resume.
+    // Durable unsent messages, not yet in Pi's own queue.
     if agent.held > 0 {
         above.push(Line::styled(
-            format!("Held: {} until the next send or resume", agent.held),
+            format!("Held by Demi: {} unsent", agent.held),
             theme::MUTED,
         ));
     }

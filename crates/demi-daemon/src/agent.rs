@@ -403,6 +403,9 @@ struct Actor {
     conn: Option<Stdio>,
     staged_input: VecDeque<StagedInput>,
     staged_waiting: Option<String>,
+    /// Active suffix of durable held_prompts, owned by this live writer only.
+    /// The earlier prefix (including after a restart) requires Send or Resume.
+    compaction_queued: usize,
     transcript: Transcript,
     cursor: Option<Cursor>,
     last_seq: u64,
@@ -459,6 +462,7 @@ impl Actor {
             conn: None,
             staged_input: VecDeque::new(),
             staged_waiting: None,
+            compaction_queued: 0,
             transcript: Transcript::default(),
             cursor: None,
             last_seq: 0,
@@ -534,6 +538,10 @@ impl Actor {
                 break;
             }
             self.pump_staged_input();
+            // Already-received Stop/Dequeue/Attach must beat a dispatch.
+            if rx.is_empty() {
+                self.pump_compaction_queue().await;
+            }
             if !self.notification_restored.swap(true, Ordering::Relaxed) {
                 self.d.push.check(&self.d, std::time::Instant::now());
             }
@@ -784,11 +792,7 @@ impl Actor {
                     eprintln!("demid: {}: interrupt: {e}", self.id);
                 }
             }
-            Cmd::Dequeue { reply } => {
-                let _ = self
-                    .clear_queue(HarnessCommand::Dequeue, true, Some(reply))
-                    .await;
-            }
+            Cmd::Dequeue { reply } => self.dequeue(reply).await,
             Cmd::AttachRelease { reply } => {
                 let _ = reply.send(self.attach_release().await);
             }

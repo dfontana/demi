@@ -10,12 +10,12 @@ use demi_protocol::chat::{
     self, ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
 };
 use demi_protocol::control::{
-    AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CompactResult,
-    ConfigureResult, ModelsResult,
+    AgentCommand, AgentControl, AgentControlParams, AgentControlResult, ConfigureResult,
+    ModelsResult,
 };
 use demi_protocol::daemon::{
-    DirectorCreateParams, Notification, RequestsListParams, RpcError, SendMode, SpawnResult,
-    StopMode, SubscribeParams, TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams,
+    DirectorCreateParams, Disposition, Notification, RequestsListParams, RpcError, SendMode,
+    SpawnResult, StopMode, SubscribeParams, TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -319,8 +319,8 @@ impl demi_tui::Host for TuiHost {
         self.rpc(|c| c.transcript(id.clone(), before, None))
     }
 
-    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> OperationResult<()> {
-        self.operation(|c| c.send(id.clone(), text, mode)).map(drop)
+    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> OperationResult<Disposition> {
+        self.operation(|c| c.send(id.clone(), text, mode))
     }
 
     fn interrupt(&mut self, id: &AgentId) -> OperationResult<Vec<String>> {
@@ -440,12 +440,16 @@ impl demi_tui::Host for TuiHost {
         self.rpc(|c| c.panel(&call))
     }
 
-    fn compact(
+    fn compact_job(
         &mut self,
-        id: &AgentId,
+        id: AgentId,
         instructions: Option<String>,
-    ) -> OperationResult<CompactResult> {
-        self.operation(|c| c.compact(id.clone(), instructions))
+    ) -> demi_tui::CompactionJob {
+        let paths = self.paths.clone();
+        Box::new(move || {
+            let mut client = Client::connect_tui(&paths).map_err(OperationError::Refused)?;
+            client.compact(id, instructions).map_err(operation_error)
+        })
     }
 
     fn configure(

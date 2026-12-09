@@ -9,6 +9,7 @@ use demi_protocol::agent::{Lifecycle, RunStatus, StopReason};
 use demi_protocol::control::{CommandAction, CommandSource};
 use demi_protocol::daemon::{Disposition, SendMode};
 use demi_protocol::meta::{Origin, ProjectResultProvenance};
+use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 
 use super::stdio::InputError;
@@ -76,9 +77,11 @@ impl Actor {
                 }
                 // The delivery row remains pending while its parent's idle
                 // relaunch queues; do not store/replay a second prompt intent.
-                if !self.relaunch(None).await? {
+                if !self.relaunch_for_delivery().await? {
                     return Err("parent relaunch queued for capacity".into());
                 }
+            } else if self.compacting() || self.draining_compaction_queue() {
+                return Err("agent is compacting or draining queued owner input".into());
             } else if self.ready_for_new_turn() {
                 self.prepare_workspace_for_turn().await?;
             }
@@ -397,6 +400,179 @@ impl Actor {
         self.d.cfg.harness.validate_prompt(text)
     }
 
+    /// Keep confirmed owner input in the durable held list. Only this
+    /// writer's suffix may run automatically; existing held input remains
+    /// bound to a later explicit send/resume.
+    fn queue_for_compaction(&mut self, prompt: Prompt) -> Result<()> {
+        if prompt.origin != Origin::Human || prompt.text.trim_start().starts_with('/') {
+            return Err("agent is compacting or draining queued input; only ordinary owner messages can queue".into());
+        }
+        if !self.receipts.clearing.is_empty() {
+            return Err(
+                "the agent is clearing its queue; wait for the reply before sending".into(),
+            );
+        }
+        self.d.require_open()?;
+        self.validate_prompt(&prompt.text)?;
+        // Validate the same transport limits as a direct prompt before
+        // acknowledging durable acceptance. This encoding is not written.
+        let encoded =
+            self.codec
+                .as_mut()
+                .ok_or(AGENT_NOT_RUNNING)?
+                .encode(&HarnessCommand::Send {
+                    text: prompt.text.clone(),
+                    mode: prompt.mode,
+                    origin: prompt.origin,
+                })?;
+        self.conn
+            .as_ref()
+            .ok_or(AGENT_NOT_RUNNING)?
+            .validate_input(&encoded.lines)
+            .map_err(|error| error.message())?;
+        let mut held = self.d.reg.held_prompts(&self.id)?;
+        held.push(prompt);
+        self.d.reg.set_held_prompts(&self.id, &held)?;
+        self.compaction_queued += 1;
+        self.update_compaction_queue_preview(&held);
+        self.d.publish_row(&self.id);
+        Ok(())
+    }
+
+    fn update_compaction_queue_preview(&self, held: &[Prompt]) {
+        let active = held
+            .len()
+            .checked_sub(self.compaction_queued)
+            .map_or(&[][..], |start| &held[start..]);
+        self.d.reg.set_live_compaction_queue(&self.id, active);
+    }
+
+    pub(super) async fn dequeue(&mut self, reply: oneshot::Sender<Result<Vec<String>>>) {
+        if self.compaction_queued != 0 {
+            // Don't clear Pi's queue here: returning its foreign messages
+            // would require submitting prompts while Pi may still be compacting.
+            let _ = reply.send(self.take_compaction_queue());
+        } else if self.compacting() {
+            let _ = reply.send(Err(
+                "Pi is still compacting; wait before editing its native queue".into(),
+            ));
+        } else {
+            let _ = self
+                .clear_queue(HarnessCommand::Dequeue, true, Some(reply))
+                .await;
+        }
+    }
+
+    pub(super) fn hold_compaction_queue(&mut self, reason: &str) {
+        if std::mem::take(&mut self.compaction_queued) != 0 {
+            self.update_compaction_queue_preview(&[]);
+            self.d.publish_row(&self.id);
+            eprintln!(
+                "demid: {}: holding unsent compaction queue: {reason}",
+                self.id
+            );
+        }
+    }
+
+    pub(super) fn hold_refused_compaction_prompt(&mut self, prompt: Prompt, reason: &str) {
+        let result = (|| -> Result<()> {
+            let mut held = self.d.reg.held_prompts(&self.id)?;
+            let start = held
+                .len()
+                .checked_sub(self.compaction_queued)
+                .ok_or("compaction queue changed")?;
+            held.insert(start, prompt);
+            self.d.reg.set_held_prompts(&self.id, &held)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            eprintln!(
+                "demid: {}: could not restore refused compaction input: {error}",
+                self.id
+            );
+        }
+        if self.compaction_queued == 0 {
+            self.d.publish_row(&self.id);
+        } else {
+            self.hold_compaction_queue(reason);
+        }
+    }
+
+    pub(super) fn take_compaction_queue(&mut self) -> Result<Vec<String>> {
+        if self.compaction_queued == 0 {
+            return Ok(Vec::new());
+        }
+        let mut held = self.d.reg.held_prompts(&self.id)?;
+        let start = held
+            .len()
+            .checked_sub(self.compaction_queued)
+            .ok_or("compaction queue changed")?;
+        let texts = held.drain(start..).map(|p| p.text).collect();
+        self.d.reg.set_held_prompts(&self.id, &held)?;
+        self.compaction_queued = 0;
+        self.update_compaction_queue_preview(&held);
+        self.d.publish_row(&self.id);
+        Ok(texts)
+    }
+
+    pub(super) async fn pump_compaction_queue(&mut self) {
+        if self.compaction_queued == 0
+            || !self.rpc_live.load(Ordering::Relaxed)
+            || self.stopping.is_some()
+            || self.attach.awaiting_hydrate
+            || self
+                .attach
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.active())
+            || !self.receipts.clearing.is_empty()
+            || !matches!(self.status, RunStatus::Idle | RunStatus::Error)
+            || !self.new_turn_barriers_clear()
+            || crate::panel::fenced(&self.d, &self.id).unwrap_or(true)
+        {
+            return;
+        }
+        if let Err(error) = self.dispatch_compaction_prompt().await {
+            self.hold_compaction_queue(&error);
+            eprintln!("demid: {}: compaction queue dispatch: {error}", self.id);
+        }
+    }
+
+    async fn dispatch_compaction_prompt(&mut self) -> Result<()> {
+        self.d.require_open()?;
+        self.prepare_workspace_for_turn().await?;
+        let mut held = self.d.reg.held_prompts(&self.id)?;
+        let start = held
+            .len()
+            .checked_sub(self.compaction_queued)
+            .ok_or("compaction queue changed")?;
+        let prompt = held.remove(start);
+        self.validate_prompt(&prompt.text)?;
+        let command = HarnessCommand::Send {
+            text: prompt.text.clone(),
+            mode: prompt.mode,
+            origin: prompt.origin,
+        };
+        // Persist the dequeue before the first possible pipe write. If the
+        // write/receipt is ambiguous, never reinsert or retry this head.
+        self.d.reg.set_held_prompts(&self.id, &held)?;
+        self.compaction_queued -= 1;
+        self.update_compaction_queue_preview(&held);
+        let result = self.write_control_in(
+            command,
+            PendingControl::CompactionPrompt(prompt.clone()),
+            InputPolicy::Direct,
+        );
+        if result.is_err() {
+            // A prompt is one line: synchronous validation/journaling
+            // errors happen before it can enter the pipe's write queue.
+            held.insert(start, prompt);
+            self.d.reg.set_held_prompts(&self.id, &held)?;
+        }
+        self.d.publish_row(&self.id);
+        result
+    }
+
     /// A send to a stopped agent relaunches it; one interrupted mid-turn
     /// gets the resume message ahead of the text, as `resume` would send.
     pub(super) async fn send(
@@ -411,6 +587,10 @@ impl Actor {
                 return Err(AGENT_STOPPING.into());
             }
             let mut disposition = Disposition::Sent;
+            if self.conn.is_some() && (self.compacting() || self.draining_compaction_queue()) {
+                self.queue_for_compaction(prompt.clone())?;
+                return Ok(Disposition::Queued);
+            }
             if self.conn.is_none() {
                 self.validate_prompt(&prompt.text)?;
                 let rec = self.record()?;
@@ -625,6 +805,8 @@ impl Actor {
     /// Telemetry only; it never changes lifecycle, admission or the codec.
     pub(super) fn busy_for_notifications(&self, commands_waiting: bool) -> bool {
         commands_waiting
+            || self.compaction_queued != 0
+            || self.compacting()
             || self.conn.as_ref().is_some_and(|c| c.input_pending())
             || self.stopping.is_some()
             || self.receipts.outstanding()
@@ -643,6 +825,8 @@ impl Actor {
             return false;
         }
         commands_waiting
+            || self.compaction_queued != 0
+            || self.compacting()
             || self.conn.as_ref().is_some_and(|c| c.input_pending())
             || self.stopping.is_some()
             // Not a waiting_input status alone: an extension command's dialog
@@ -659,16 +843,29 @@ impl Actor {
             || self.receipts.controls.values().any(|p| {
                 matches!(
                     p,
-                    PendingControl::Prompt { .. } | PendingControl::SendPreflight { .. }
+                    PendingControl::Prompt { .. } | PendingControl::SendPreflight { .. } | PendingControl::CompactionPrompt(_)
                 )
             })
+    }
+
+    fn draining_compaction_queue(&self) -> bool {
+        self.compaction_queued != 0
+            || self
+                .receipts
+                .controls
+                .values()
+                .any(|p| matches!(p, PendingControl::CompactionPrompt(_)))
     }
 
     /// No turn is running or waiting to start: the next prompt starts one.
     /// Unlike post-record actions, this waits for pending prompts/input and
     /// a non-busy driver, but permits an absent driver.
     pub(super) fn ready_for_new_turn(&self) -> bool {
-        self.status.is_settled()
+        self.status.is_settled() && self.new_turn_barriers_clear()
+    }
+
+    fn new_turn_barriers_clear(&self) -> bool {
+        !self.compacting()
             && !self.conn.as_ref().is_some_and(|conn| conn.input_pending())
             && !self.awaiting_input
             && self
@@ -678,7 +875,9 @@ impl Actor {
             && !self.receipts.controls.values().any(|p| {
                 matches!(
                     p,
-                    PendingControl::Prompt { .. } | PendingControl::SendPreflight { .. }
+                    PendingControl::Prompt { .. }
+                        | PendingControl::SendPreflight { .. }
+                        | PendingControl::CompactionPrompt(_)
                 )
             })
     }

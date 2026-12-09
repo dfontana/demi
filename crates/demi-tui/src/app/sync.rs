@@ -8,10 +8,10 @@ use super::{
     disconnected_status,
 };
 use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
-use demi_protocol::agent::{Lifecycle, Role};
+use demi_protocol::agent::{Lifecycle, Role, RunStatus};
 use demi_protocol::attach::LeaseState;
 use demi_protocol::control::{AgentControl, AgentControlResult, ModelsResult};
-use demi_protocol::daemon::{Notification, SendMode, StopMode};
+use demi_protocol::daemon::{Disposition, Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -20,6 +20,11 @@ use demi_render::TranscriptView;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{TryRecvError, TrySendError};
 use std::time::Instant;
+
+pub(super) struct CompactionWait {
+    pub revision: u64,
+    pub observed_start: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProgressOwner {
@@ -48,6 +53,10 @@ impl App {
     /// changes another operation's progress.
     pub(super) fn operation_progress(&self) -> Vec<Progress> {
         let mut progress: Vec<_> = self.mutation_progress.iter().cloned().collect();
+        progress.extend(self.compacting.keys().map(|id| Progress {
+            owner: ProgressOwner::Pane,
+            text: format!("Compacting {}…", self.agent_name(id)),
+        }));
         if let Some(action) = &self.action {
             let name = self.agent_name(&action.agent);
             let text = match action.attach_phase() {
@@ -237,6 +246,9 @@ impl App {
                     && snapshot.agents.iter().any(|row| &row.id == primary)
                 {
                     self.selected = Some(primary.clone());
+                }
+                for row in &snapshot.agents {
+                    self.observe_compaction_start(&row.id, row.status);
                 }
                 self.agents = snapshot.agents;
                 self.inbox.requests = snapshot.requests;
@@ -456,6 +468,14 @@ impl App {
         caught_up
     }
 
+    fn observe_compaction_start(&mut self, id: &AgentId, status: RunStatus) {
+        if status == RunStatus::Compacting
+            && let Some(wait) = self.compacting.get_mut(id)
+        {
+            wait.observed_start = true;
+        }
+    }
+
     pub(super) fn notify(&mut self, n: Notification) {
         if self.link.snapshot_inflight {
             self.link.snapshot_notifications.push(n);
@@ -464,6 +484,7 @@ impl App {
         match n {
             Notification::Event(e) => self.event(e),
             Notification::Row(row) => {
+                self.observe_compaction_start(&row.id, row.status);
                 if self.transcript.agent.as_ref() == Some(&row.id) {
                     self.refresh_chat();
                 }
@@ -730,6 +751,37 @@ impl App {
             self.pending_submission_notice();
             return false;
         }
+        let observed_compacting = |id: &AgentId| {
+            self.agents
+                .iter()
+                .any(|row| &row.id == id && row.status == RunStatus::Compacting)
+        };
+        match &work {
+            Work::Compact { id, .. }
+                if self.compacting.contains_key(id) || observed_compacting(id) =>
+            {
+                self.notice(
+                    Severity::Info,
+                    format!("Compaction already in progress for {}", self.agent_name(id)),
+                );
+                return false;
+            }
+            // The compaction connection and this worker are independent.
+            // Don't let an immediate Send overtake an unobserved /compact.
+            Work::Send(submission)
+                if self
+                    .compacting
+                    .get(&submission.id)
+                    .is_some_and(|wait| !wait.observed_start) =>
+            {
+                self.notice(
+                    Severity::Info,
+                    "Wait for compaction to start or finish, then send; draft kept",
+                );
+                return false;
+            }
+            _ => {}
+        }
         self.mutation_progress = self.progress_for_work(&work);
         let slash_draft = match &work {
             Work::Compact { id, revision, .. }
@@ -784,7 +836,9 @@ impl App {
             return Some(foreground);
         }
         if let Ok(reply) = worker.replies.try_recv() {
-            self.busy = false;
+            if !matches!(reply, Completion::Compacted { .. }) {
+                self.busy = false;
+            }
             self.dirty = true;
             self.complete(reply);
         }
@@ -859,6 +913,10 @@ impl App {
         if let Some(work) = work {
             let snapshot = matches!(&work, Work::Snapshot);
             let action = matches!(&work, Work::Action(_));
+            let compact = match &work {
+                Work::Compact { id, revision, .. } => Some((id.clone(), *revision)),
+                _ => None,
+            };
             let older = match &work {
                 Work::Hydrate { before, .. } => *before,
                 _ => None,
@@ -867,6 +925,16 @@ impl App {
                 Ok(()) => {
                     self.busy = true;
                     self.dirty |= action;
+                    if let Some((id, revision)) = compact {
+                        self.finish_mutation();
+                        self.compacting.insert(
+                            id,
+                            CompactionWait {
+                                revision,
+                                observed_start: false,
+                            },
+                        );
+                    }
                     if older.is_some() {
                         self.transcript.older_fetch = older;
                         self.dirty = true;
@@ -1170,7 +1238,12 @@ impl App {
                 self.finish_mutation();
                 let name = self.agent_name(&id);
                 match result {
-                    Ok(()) => self.clear_sent_draft(&id, revision),
+                    Ok(disposition) => {
+                        self.clear_sent_draft(&id, revision);
+                        if disposition == Disposition::Queued {
+                            self.notice(Severity::Info, format!("Message queued for {name}"));
+                        }
+                    }
                     Err(OperationError::Refused(error)) => {
                         self.notice(Severity::Error, format!("Send to {name} refused: {error}"));
                     }
@@ -1358,12 +1431,27 @@ impl App {
                 }
                 self.dirty = true;
             }
+            Completion::CompactDispatched => {}
+            Completion::CompactNotDispatched {
+                id,
+                revision,
+                error,
+            } => {
+                self.complete(Completion::Compacted {
+                    id,
+                    revision,
+                    result: Err(OperationError::Refused(error)),
+                });
+            }
             Completion::Compacted {
                 id,
                 revision,
                 result,
             } => {
-                self.finish_mutation();
+                if self.compacting.get(&id).map(|wait| wait.revision) != Some(revision) {
+                    return;
+                }
+                self.compacting.remove(&id);
                 let name = self.agent_name(&id);
                 match result {
                     Ok(r) => {

@@ -20,6 +20,7 @@ pub(super) enum PendingControl {
         reply: Option<oneshot::Sender<Result<Disposition>>>,
         disposition: Disposition,
     },
+    CompactionPrompt(Prompt),
     Commands(oneshot::Sender<Result<Vec<AgentCommand>>>),
     SendPreflight {
         prompt: Prompt,
@@ -46,6 +47,7 @@ fn fail_control(pending: PendingControl, error: String) {
         PendingControl::Prompt { reply, .. } => {
             answer(reply, Err(error));
         }
+        PendingControl::CompactionPrompt(_) => (),
         PendingControl::Commands(reply) => reply_error(reply, error),
         PendingControl::SendPreflight { reply, .. } => {
             answer(reply, Err(error));
@@ -111,8 +113,15 @@ impl Actor {
 
     pub(super) fn fail_control_write(&mut self, id: &str, error: String) {
         if let Some(pending) = self.receipts.controls.remove(id) {
-            fail_control(pending, error);
+            self.fail_pending_control(pending, error);
         }
+    }
+
+    fn fail_pending_control(&mut self, pending: PendingControl, error: String) {
+        if matches!(pending, PendingControl::CompactionPrompt(_)) {
+            self.hold_compaction_queue(&error);
+        }
+        fail_control(pending, error);
     }
 
     pub(super) async fn compact(
@@ -120,7 +129,7 @@ impl Actor {
         instructions: Option<String>,
         reply: oneshot::Sender<Result<CompactResult>>,
     ) -> Result<()> {
-        if self.control_busy() {
+        if self.control_busy() || self.compaction_queued != 0 {
             let error = "refusing to compact while the agent is busy; Pi manual compaction aborts the active turn";
             let _ = reply.send(Err(error.into()));
             return Err(error.into());
@@ -132,9 +141,23 @@ impl Actor {
         .await
     }
 
+    pub(super) fn compacting(&self) -> bool {
+        self.status == RunStatus::Compacting
+            || self
+                .codec
+                .as_ref()
+                .is_some_and(|codec| codec.is_compacting())
+            || self
+                .receipts
+                .controls
+                .values()
+                .any(|p| matches!(p, PendingControl::Compact(_)))
+    }
+
     fn control_busy(&self) -> bool {
-        self.awaiting_input
+        self.compacting() || self.awaiting_input
             || self.codec.as_ref().is_some_and(|codec| codec.is_busy())
+            || self.receipts.controls.values().any(|p| matches!(p, PendingControl::SendPreflight { .. }))
             // Error blocks compaction too, though it is not mid-turn.
             || self.status.is_mid_turn()
             || self.status == RunStatus::Error
@@ -230,11 +253,18 @@ impl Actor {
         let response = match result {
             Ok(response) => response,
             Err(error) => {
-                fail_control(pending, error);
+                if let PendingControl::CompactionPrompt(prompt) = pending {
+                    // A correlated native refusal is different from a
+                    // missing receipt or a failing pipe write.
+                    self.hold_refused_compaction_prompt(prompt, &error);
+                } else {
+                    fail_control(pending, error);
+                }
                 return;
             }
         };
         match (pending, response) {
+            (PendingControl::CompactionPrompt(_), ControlResponse::Prompt { .. }) => {}
             (PendingControl::Prompt { reply, disposition }, ControlResponse::Prompt { .. }) => {
                 // `handled` says only that this prompt did not start a run.
                 // Extension-triggered work is tracked by normal lifecycle events.
@@ -386,7 +416,9 @@ impl Actor {
             ) => {
                 let _ = reply.send(Ok(AgentControlResult::AssistantText { text }));
             }
-            (pending, _) => fail_control(pending, "unexpected Pi control response".into()),
+            (pending, _) => {
+                self.fail_pending_control(pending, "unexpected Pi control response".into())
+            }
         }
     }
 
