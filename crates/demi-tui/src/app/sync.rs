@@ -261,6 +261,7 @@ impl App {
 
     /// The subscription is gone: subscribe again from the last cursor.
     pub(super) fn lost(&mut self, status: String) {
+        self.invalidate_artifacts();
         self.dismiss_panel();
         self.cancel_chat_intent();
         self.refresh_chat();
@@ -332,12 +333,7 @@ impl App {
             self.focus = Focus::Transcript;
             self.notice(Severity::Warning, "Board parent is no longer registered");
         }
-        if self.focus == Focus::Artifacts
-            && self.artifacts.creator.as_ref() != self.selected.as_ref()
-        {
-            self.close_artifacts();
-            self.notice(Severity::Warning, "Artifact creator is no longer selected");
-        }
+        self.check_artifacts_topology();
     }
 
     /// Rings for open questions not seen before. The first list only marks
@@ -410,9 +406,11 @@ impl App {
         }
     }
 
-    pub(super) fn drain_feed(&mut self) {
+    /// False when the bounded batch might have left queued notifications.
+    pub(super) fn drain_feed(&mut self) -> bool {
         let mut ended = None;
         let mut any = false;
+        let mut caught_up = true;
         if let Some(feed) = &self.link.feed {
             let mut notes = Vec::new();
             while notes.len() < NOTES_PER_TURN {
@@ -430,9 +428,11 @@ impl App {
                 }
             }
             any = !notes.is_empty();
+            caught_up = notes.len() < NOTES_PER_TURN;
             for n in notes {
                 if n == Notification::Lagged {
                     // Not a lost daemon: resubscribe at once.
+                    self.invalidate_artifacts();
                     self.cancel_chat_intent();
                     self.refresh_chat();
                     self.link.feed = None;
@@ -450,6 +450,10 @@ impl App {
         if let Some(status) = ended {
             self.lost(status);
         }
+        if !caught_up {
+            self.invalidate_artifacts();
+        }
+        caught_up
     }
 
     pub(super) fn notify(&mut self, n: Notification) {
@@ -775,6 +779,7 @@ impl App {
         self.reconcile_project_attention();
         self.refresh_listings();
         self.check_panel_target();
+        self.check_artifacts_target();
         if let Some(foreground) = self.action_event() {
             return Some(foreground);
         }
@@ -909,7 +914,7 @@ impl App {
                                 Err("Host worker unavailable".into()),
                             );
                         }
-                        Work::ArtifactsList { generation, .. } => {
+                        Work::ArtifactsList(generation) => {
                             self.artifacts
                                 .complete(generation, Err("Host worker unavailable".into()));
                             self.notice(
@@ -1114,7 +1119,7 @@ impl App {
                 }
             }
             Completion::ArtifactsListed(generation, result) => {
-                if self.focus == Focus::Artifacts {
+                if self.check_artifacts_target() {
                     self.artifacts.complete(generation, result);
                     self.dirty = true;
                 }

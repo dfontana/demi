@@ -191,7 +191,7 @@ impl demi_tui::Host for TuiHost {
         })
     }
 
-    fn artifacts_list(&mut self, creator: &AgentId) -> Result<ArtifactListResult> {
+    fn artifacts_list(&mut self) -> Result<ArtifactListResult> {
         self.rpc(|client| {
             if !client.has_capability("artifacts.v1") {
                 return Err(CallError::message(
@@ -200,9 +200,7 @@ impl demi_tui::Host for TuiHost {
             }
             client.request(
                 demi_protocol::daemon::method::ARTIFACTS_LIST,
-                &ArtifactListParams {
-                    creator: Some(creator.clone()),
-                },
+                &ArtifactListParams::default(),
                 "decode artifacts list",
             )
         })

@@ -24,6 +24,8 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use super::Endpoint;
 use super::store::{Item, Store, valid_path};
 
+mod annotation;
+
 const CONNECTIONS: usize = 24;
 const READS: usize = 4;
 const HEADER_BYTES: usize = 8 * 1024;
@@ -108,6 +110,8 @@ fn router(viewer: Viewer) -> Router {
         .route("/i/{key}/", get(read_catalog))
         .route("/r/{id}/", get(read_review))
         .route("/b/{id}/{*path}", get(read_asset))
+        .route("/a/{id}/", get(redirect_review))
+        .route("/v/{id}/{edition}/{*path}", get(annotation::read_resource))
         .fallback(async |method: Method| not_found(method == Method::HEAD))
         .method_not_allowed_fallback(method_not_allowed)
         // Applies to routes and fallback before any handler extracts Path.
@@ -128,7 +132,9 @@ fn fixed_header(
 enum Lookup {
     Catalog,
     Review(String),
+    ReviewAlias(String),
     Asset(String, String),
+    Rendition(String, i64, String),
 }
 
 fn valid_id(s: &str) -> bool {
@@ -220,6 +226,18 @@ async fn read_review(
     lookup(viewer, Lookup::Review(id), head).await
 }
 
+async fn redirect_review(
+    State(viewer): State<Arc<Viewer>>,
+    method: Method,
+    Path(id): Path<String>,
+) -> Response {
+    let head = method == Method::HEAD;
+    if !valid_id(&id) {
+        return not_found(head);
+    }
+    lookup(viewer, Lookup::ReviewAlias(id), head).await
+}
+
 async fn read_asset(
     State(viewer): State<Arc<Viewer>>,
     method: Method,
@@ -252,14 +270,19 @@ fn load(viewer: &Viewer, lookup: Lookup, head: bool) -> Response {
         Lookup::Catalog => match viewer.store.list(None) {
             Ok(mut items) => {
                 items.retain(|item| valid_id(&item.id) && (viewer.creator_exists)(&item.creator));
-                html(catalog(&items), head, chrome_policy(None))
+                html(catalog(&items), head, catalog_policy())
             }
             Err(_) => unavailable(head),
         },
-        Lookup::Review(id) => match viewer.store.item(&id) {
+        Lookup::Review(id) => annotation::shell(viewer, &id, head),
+        Lookup::ReviewAlias(id) => match viewer.store.item(&id) {
             Ok(Some(item)) if valid_path(&item.entry) && (viewer.creator_exists)(&item.creator) => {
-                let prefix = viewer.bundle_prefix(&id);
-                html(wrapper(&id, &item), head, chrome_policy(Some(&prefix)))
+                let mut res = message(StatusCode::TEMPORARY_REDIRECT, "", head);
+                res.headers_mut().insert(
+                    header::LOCATION,
+                    HeaderValue::try_from(format!("/r/{id}/")).expect("validated capability"),
+                );
+                res
             }
             Ok(_) => not_found(head),
             Err(_) => unavailable(head),
@@ -284,6 +307,9 @@ fn load(viewer: &Viewer, lookup: Lookup, head: bool) -> Response {
                 Ok(_) => not_found(head),
                 Err(_) => unavailable(head),
             }
+        }
+        Lookup::Rendition(id, edition, path) => {
+            annotation::resource(viewer, &id, edition, &path, head)
         }
     }
 }
@@ -349,12 +375,11 @@ fn response(
     response
 }
 
-fn chrome_policy(frame_src: Option<&str>) -> HeaderValue {
-    let src = frame_src.unwrap_or("'none'");
+fn catalog_policy() -> HeaderValue {
     HeaderValue::try_from(format!(
-        "{DENY_POLICY}; style-src 'unsafe-inline'; frame-src {src}"
+        "{DENY_POLICY}; style-src 'unsafe-inline'; frame-src 'none'"
     ))
-    .expect("fixed policy and validated frame source")
+    .expect("fixed catalog policy")
 }
 
 fn payload_policy(origin: &str, bundle: &str) -> HeaderValue {
@@ -371,11 +396,8 @@ const STYLE: &str = "
 *{box-sizing:border-box}body{margin:0}main{max-width:56rem;margin:auto;padding:1rem}
 h1{font-size:1.4rem;margin:.5rem 0;overflow-wrap:anywhere}a{color:LinkText}
 p{margin:.35rem 0;overflow-wrap:anywhere}ul{padding:0;list-style:none}
-li{padding:.8rem 0;border-top:1px solid GrayText}li p,header p{font-size:.9rem}
-.eyebrow{font-size:.75rem;letter-spacing:.13em;font-weight:700}
-.review{height:100dvh;display:flex;flex-direction:column}
-header{padding:.75rem 1rem;border-bottom:1px solid GrayText}
-iframe{display:block;border:0;width:100%;min-height:0;flex:1;background:white}";
+li{padding:.8rem 0;border-top:1px solid GrayText}li p{font-size:.9rem}
+.eyebrow{font-size:.75rem;letter-spacing:.13em;font-weight:700}";
 
 fn page(title: &str, class: &str) -> String {
     format!(
@@ -405,19 +427,6 @@ fn catalog(items: &[Item]) -> String {
         out.push_str("</ul>");
     }
     out.push_str("</main></body></html>");
-    out
-}
-
-fn wrapper(id: &str, item: &Item) -> String {
-    let mut out = page(&item.title, "review");
-    let _ = write!(
-        out,
-        "<header><p class=\"eyebrow\">DEMI / REVIEW</p><h1>{}</h1><p>{}</p></header>\
-         <iframe title=\"Artifact preview\" sandbox=\"\" src=\"/b/{id}/{}\"></iframe></body></html>",
-        escape_html(&item.title),
-        metadata(item),
-        escape_html(&item.entry),
-    );
     out
 }
 
@@ -484,7 +493,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loopback_serves_catalog_wrapper_and_exact_assets_then_hides_dead_creator() {
+    async fn loopback_serves_catalog_shell_and_exact_assets_then_hides_dead_creator() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(&temp.path().join("artifacts")).unwrap();
         let creator = AgentId::from("01ARZ3NDEKTSV4RRFFQ69G5FAV");
@@ -503,11 +512,13 @@ mod tests {
                         bytes: body.as_bytes().to_vec(),
                     }],
                     warnings: vec![],
+                    review: None,
                 },
             )
             .unwrap();
         let catalog = format!("/i/{}/", store.catalog_key());
-        let wrapper = format!("/r/{}/", item.id);
+        let shell = format!("/r/{}/", item.id);
+        let alias = format!("/a/{}/", item.id);
         let asset = format!("/b/{}/pages/report.html", item.id);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -523,7 +534,7 @@ mod tests {
         };
         assert_eq!(
             artifacts.receipt(item.clone()).url.unwrap(),
-            format!("http://{authority}{wrapper}")
+            format!("http://{authority}{shell}")
         );
         let live = Arc::new(AtomicBool::new(true));
         let flag = live.clone();
@@ -536,17 +547,28 @@ mod tests {
         let (headers, page) = request(port, &get(&catalog)).await;
         assert!(headers.starts_with("HTTP/1.1 200"));
         assert!(headers.contains("frame-ancestors 'none'"));
-        assert!(page.contains(&format!("href=\"{wrapper}\"")));
+        assert!(page.contains(&format!("href=\"{shell}\"")));
+        assert!(!page.contains(&alias));
         assert!(!page.contains(&catalog));
         assert!(page.contains("Release &lt;readiness&gt; &amp; notes"));
 
-        let (headers, page) = request(port, &get(&wrapper)).await;
+        let (headers, page) = request(port, &get(&shell)).await;
         assert!(headers.starts_with("HTTP/1.1 200"));
         assert!(headers.contains("frame-ancestors 'none'"));
-        assert!(headers.contains(&format!("frame-src http://{authority}/b/{}/", item.id)));
+        assert!(headers.contains(&format!("frame-src http://{authority}/b/{}/\r\n", item.id)));
         assert!(page.contains(&format!("sandbox=\"\" src=\"{asset}\"")));
+        assert!(page.contains("&quot;available&quot;:false"));
         assert!(!page.contains(body));
         assert!(!page.contains(&catalog));
+
+        let (headers, page) = request(port, &get(&alias)).await;
+        assert!(headers.starts_with("HTTP/1.1 307"));
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.strip_prefix("location: ") == Some(shell.as_str()))
+        );
+        assert!(page.is_empty());
 
         let forwarded = format!(
             "GET {asset} HTTP/1.1\r\nHost: WorkBox.HOME:{port}\r\nX-Forwarded-Host: other.home\r\nX-Forwarded-Proto: https\r\n\r\n"
@@ -595,8 +617,8 @@ mod tests {
         let (headers, page) = request(port, &get(&catalog)).await;
         assert!(headers.starts_with("HTTP/1.1 200"));
         assert!(page.contains("No artifacts"));
-        assert!(!page.contains(&wrapper));
-        for path in [&wrapper, &asset] {
+        assert!(!page.contains(&shell));
+        for path in [&shell, &alias, &asset] {
             let (headers, _) = request(port, &get(path)).await;
             assert!(headers.starts_with("HTTP/1.1 404"));
         }

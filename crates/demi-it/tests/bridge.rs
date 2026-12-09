@@ -1,27 +1,36 @@
-//! Runs the dependency-free Pi bridge tests with Node's built-in runner.
+//! Offline JavaScript unit tests. The annotation suite exercises controller logic;
+//! DOM mocks aren't evidence about a real browser's sandbox, layout or gestures.
 
 mod common;
 use common::World;
 
 #[test]
 fn bridge_node_tests() {
+    run("bridge/test", ".test.ts");
+}
+
+#[test]
+fn annotation_controller_tests() {
+    run("crates/demi-daemon/src/artifacts/ui", ".test.cjs");
+}
+
+fn run(dir: &str, suffix: &str) {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let tests_dir = root.join("bridge/test");
+    let tests_dir = root.join(dir);
     let mut tests: Vec<_> = std::fs::read_dir(&tests_dir)
         .unwrap_or_else(|e| panic!("read {}: {e}", tests_dir.display()))
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "ts"))
         .filter(|path| {
             path.file_name()
                 .unwrap()
                 .to_string_lossy()
-                .ends_with(".test.ts")
+                .ends_with(suffix)
         })
         .collect();
     tests.sort();
     assert!(
         !tests.is_empty(),
-        "no bridge Node tests in {}",
+        "no Node tests in {}",
         tests_dir.display()
     );
 
@@ -45,10 +54,10 @@ fn bridge_node_tests() {
         .current_dir(&root);
     let output = command
         .output()
-        .expect("Node 22.19+ is required for the bridge built-in test runner");
+        .expect("Node 22.19+ is required for the built-in test runner");
     assert!(
         output.status.success(),
-        "bridge Node tests failed\nstdout:\n{}\nstderr:\n{}",
+        "{dir} Node tests failed\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );

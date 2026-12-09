@@ -73,8 +73,10 @@ are issued. Check `demid.log`, fix the problem, then restart.
    `artifact_publish({key, title, entry, files})`. `entry` must be one of the
    explicitly listed files. Launch or reattach the agent after enabling hosting
    so Pi receives its own stage. This directory is input, not a web root.
-2. Select the agent in the TUI and press **Space**, then lowercase **a**. Use
-   **Enter** to copy the highlighted link and **Ctrl+R** to refresh the list. Or run
+2. Select a chat in the TUI and press **Space**, then lowercase **a** for
+   publications by that agent and its registered descendants. Each row names
+   its creator. Use **Enter** to copy the highlighted link and **Ctrl+R** to
+   refresh the list. Or run
    `demi data artifacts ls [--creator ID]` in an owner shell for current receipts
    and the owner catalog link. Nothing opens a browser automatically.
 3. Ask the same agent to publish the same key to revise the bundle. Reload the
@@ -86,8 +88,8 @@ are issued. Check `demid.log`, fix the problem, then restart.
    For durable delivery, ask the agent to copy files to a chosen location
    before removing its record. There is no artifact version history.
 
-Use static HTML, Markdown (with supported Mermaid diagrams), CSS and local
-raster images. HTML scripts are not executed; external references are inactive
+Use static HTML, Markdown (with supported Mermaid diagrams), UTF-8 plain text
+(`.txt`), CSS and local raster images. HTML scripts are not executed; external references are inactive
 and network-bearing styles are not supported. JS-dependent sites need a static
 export. The store under `$XDG_DATA_HOME/demi/artifacts/v1/` contains disposable
 previews, not source backups. The store limits live payload to 512 MiB and reuses
@@ -96,6 +98,34 @@ journals. Deleting a publication doesn't necessarily shrink the file. The
 owner-writable staging area is not an OS disk quota. If Demi can't verify a
 reaped creator's staging directory, it leaves those inputs alone and logs a
 cleanup warning; the publication is still gone.
+
+### Annotate an entry
+
+Open the artifact link to read and follow links inside the bundle. Turn on
+**Comment mode** to mark up its entry page. Click or tap once to outline a
+target, then pick the same target again to open the editor. With a keyboard,
+Tab to the target and press Enter twice. To comment on part of a block,
+select its text and choose **Comment on selection**. Check the quotation,
+type your comment, then choose **Save**. Esc or a tap outside the editor
+closes it without saving; **Comments** lets you resume a typed draft. Turn
+the mode off to follow links again. Older publications without a review
+rendition can still be read normally.
+
+A gray outline marks a verified target with a saved comment; the active
+outline shows what you picked. Open **Comments** to read the list or use
+**Copy all**. Choose a comment’s target label to see its reference on the
+page. From Read, this opens Comment mode; turn it off to return to the
+passive preview. Earlier-version and unmatched labels are plain text. If the
+rendition can’t show the exact target, it won’t substitute a similar one.
+Use the pencil beside the number to edit or delete the comment instead.
+Comments stay in this browser profile at this viewer origin (including port);
+the server never receives them. After a republish, reload the page. Older
+comments retain their quotations until you explicitly reattach them. Deleting
+and recreating a key starts a new set. Copy before unpublishing or clearing
+browser data. If the
+browser can't copy automatically, the viewer selects the exact text for you
+to copy manually. Choose the recipient yourself, inspect what you paste, and
+send it there.
 
 Treat review links as private capabilities: anyone who can reach the listener
 and has a link can read that artifact's current and future revisions until

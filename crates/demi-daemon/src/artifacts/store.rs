@@ -27,6 +27,7 @@ use crate::cache::fs::{self as scoped_fs, Identity};
 pub(crate) const MAX_FILES: usize = 128;
 pub(crate) const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REVIEW_INDEX_BYTES: usize = 256 * 1024;
 const MAX_ITEMS: i64 = 500;
 const MAX_LIVE_BYTES: i64 = 512 * 1024 * 1024;
 // Single 4 KiB page database, rollback journal (not an accumulating WAL).
@@ -76,6 +77,22 @@ pub(crate) struct ReadAsset {
     pub(crate) len: usize,
 }
 
+pub(crate) struct ReviewView {
+    pub(crate) item: Item,
+    pub(crate) notebook: String,
+    pub(crate) edition: i64,
+    pub(crate) index: Option<String>,
+}
+
+pub(crate) enum ReviewResource {
+    Document {
+        html: String,
+        index: String,
+        notebook: String,
+    },
+    Asset(ReadAsset),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StageCleanup {
     Complete,
@@ -102,7 +119,7 @@ impl Store {
             .context("open private staging root")?;
         ensure_db_file(&root_fd)?;
         let root = parent.join(name);
-        let db = Connection::open_with_flags(
+        let mut db = Connection::open_with_flags(
             root.join(DB_NAME),
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
@@ -124,7 +141,8 @@ impl Store {
             page_bytes == PAGE_BYTES && max_pages == MAX_PAGES,
             "artifact database exceeds storage ceiling"
         );
-        db.execute_batch(
+        let tx = db.transaction()?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS settings (
                  name TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL
              );
@@ -141,9 +159,29 @@ impl Store {
                  id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
                  path TEXT NOT NULL, mime TEXT NOT NULL, bytes BLOB NOT NULL,
                  PRIMARY KEY (id, path)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS review_editions (
+                 id TEXT PRIMARY KEY NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                 notebook TEXT NOT NULL UNIQUE,
+                 edition INTEGER NOT NULL CHECK (typeof(edition) = 'integer' AND edition >= 1),
+                 html TEXT, node_index TEXT,
+                 CHECK ((html IS NULL) = (node_index IS NULL))
              ) WITHOUT ROWID;",
         )?;
-        let key = db
+        // Older daemons always assign `entry` when replacing an item, even
+        // for identical content. Invalidate any existing review before the
+        // assets change. A current publish installs its new projection and
+        // already-computed edition in the same transaction, not a second bump.
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS invalidate_review_on_replace
+             AFTER UPDATE OF entry ON items BEGIN
+                 UPDATE review_editions
+                 SET edition = edition + 1, html = NULL, node_index = NULL
+                 WHERE id = NEW.id;
+             END;",
+        )?;
+        initialize_review_editions(&tx)?;
+        let key = tx
             .query_row(
                 "SELECT value FROM settings WHERE name = 'catalog_key'",
                 [],
@@ -157,10 +195,11 @@ impl Store {
             }
             None => {
                 let key = random_id()?;
-                db.execute("INSERT INTO settings VALUES ('catalog_key', ?1)", [&key])?;
+                tx.execute("INSERT INTO settings VALUES ('catalog_key', ?1)", [&key])?;
                 key
             }
         };
+        tx.commit()?;
         Ok(Self(Arc::new(Inner {
             db: Mutex::new(db),
             stage,
@@ -292,9 +331,17 @@ impl Store {
         let tx = db.transaction()?;
         let prior = tx
             .query_row(
-                "SELECT id, byte_count FROM items WHERE creator = ?1 AND key = ?2",
+                "SELECT i.id, i.byte_count, r.notebook, r.edition FROM items i
+                 LEFT JOIN review_editions r ON r.id = i.id WHERE i.creator = ?1 AND i.key = ?2",
                 params![&creator.0, key],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
             )
             .optional()?;
         let (count, used): (i64, i64) = tx.query_row(
@@ -303,18 +350,42 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let created = prior.is_none();
-        let replaced = prior.as_ref().map_or(0, |(_, bytes)| *bytes);
+        let replaced = prior.as_ref().map_or(0, |(_, bytes, _, _)| *bytes);
         ensure!(
             count + i64::from(created) <= MAX_ITEMS,
             "artifact count quota exceeded"
         );
+        let remaining = MAX_LIVE_BYTES - (used - replaced);
         ensure!(
-            used - replaced + byte_count as i64 <= MAX_LIVE_BYTES,
+            byte_count as i64 <= remaining,
             "artifact byte quota exceeded"
         );
-        let id = match prior {
-            Some((id, _)) => id,
-            None => random_id()?,
+        // Count both projections in the same quotas. If the review alone
+        // would exceed a bound, keep the passive publication available.
+        let projection = bundle.review.filter(|review| {
+            if review.html.is_empty()
+                || review.html.len() > MAX_FILE_BYTES
+                || review.index.is_empty()
+                || review.index.len() > MAX_REVIEW_INDEX_BYTES
+            {
+                return false;
+            }
+            let total = byte_count + review.html.len() + review.index.len();
+            if total > MAX_BUNDLE_BYTES || total as i64 > remaining {
+                return false;
+            }
+            byte_count = total;
+            true
+        });
+        let (id, notebook, edition) = match prior {
+            Some((id, _, notebook, edition)) => (
+                id,
+                notebook,
+                edition
+                    .checked_add(1)
+                    .context("artifact edition exhausted")?,
+            ),
+            None => (random_id()?, random_notebook()?, 1),
         };
         let updated_at_ms = crate::util::now().0;
         tx.execute(
@@ -330,6 +401,19 @@ impl Store {
                 &bundle.entry,
                 i64::try_from(updated_at_ms)?,
                 byte_count as i64
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO review_editions (id, notebook, edition, html, node_index)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET edition = excluded.edition,
+                 html = excluded.html, node_index = excluded.node_index",
+            params![
+                &id,
+                &notebook,
+                edition,
+                projection.as_ref().map(|r| r.html.as_str()),
+                projection.as_ref().map(|r| r.index.as_str())
             ],
         )?;
         if !created {
@@ -393,14 +477,115 @@ impl Store {
         };
         Ok(self
             .db()?
-            .query_row(query, params![id, path], |r| {
-                Ok(ReadAsset {
-                    mime: r.get(0)?,
-                    len: r.get::<_, u32>(1)? as usize,
-                    bytes: if head { Vec::new() } else { r.get(2)? },
-                })
-            })
+            .query_row(query, params![id, path], |r| asset_from_row(r, head))
             .optional()?)
+    }
+
+    pub(crate) fn review(
+        &self,
+        id: &str,
+        creator_exists: impl FnOnce(&AgentId) -> bool,
+    ) -> Result<Option<ReviewView>> {
+        if !valid_id(id) {
+            return Ok(None);
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let review = tx
+            .query_row(
+                "SELECT i.creator, i.key, i.title, i.id, i.entry, i.updated_at_ms,
+                        r.notebook, r.edition, r.node_index
+                 FROM items i JOIN review_editions r ON r.id = i.id WHERE i.id = ?1",
+                [id],
+                |row| {
+                    Ok(ReviewView {
+                        item: item_from_row(row)?,
+                        notebook: row.get(6)?,
+                        edition: row.get(7)?,
+                        index: row.get(8)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(review.filter(|r| {
+            valid_notebook(&r.notebook)
+                && r.edition > 0
+                && valid_path(&r.item.entry)
+                && valid_creator(&r.item.creator)
+                && creator_exists(&r.item.creator)
+        }))
+    }
+
+    pub(crate) fn review_resource(
+        &self,
+        id: &str,
+        edition: i64,
+        path: &str,
+        head: bool,
+        creator_exists: impl FnOnce(&AgentId) -> bool,
+    ) -> Result<Option<ReviewResource>> {
+        if !valid_id(id) || edition <= 0 || !valid_path(path) {
+            return Ok(None);
+        }
+        // Pin the current publication for both membership and bytes. The
+        // registry liveness callback runs in the snapshot; it must not call
+        // back into Store. The transaction ends before any HTTP writes.
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let current = tx
+            .query_row(
+                "SELECT i.creator, i.entry, r.notebook
+                 FROM items i JOIN review_editions r ON r.id = i.id
+                 WHERE i.id = ?1 AND r.edition = ?2 AND r.html IS NOT NULL",
+                params![id, edition],
+                |row| {
+                    Ok((
+                        AgentId(row.get(0)?),
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((creator, entry, notebook)) = current else {
+            return Ok(None);
+        };
+        if !valid_path(&entry)
+            || !valid_notebook(&notebook)
+            || !valid_creator(&creator)
+            || !creator_exists(&creator)
+        {
+            return Ok(None);
+        }
+        if path == entry {
+            // Even HEAD needs the full generated document + manifest to
+            // calculate the length after appending review frame scaffolding.
+            return Ok(Some(tx.query_row(
+                "SELECT html, node_index FROM review_editions WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(ReviewResource::Document {
+                        html: row.get(0)?,
+                        index: row.get(1)?,
+                        notebook,
+                    })
+                },
+            )?));
+        }
+        let Some(expected_mime) = review_media_mime(path) else {
+            return Ok(None);
+        };
+        let query = if head {
+            "SELECT mime, length(bytes), NULL FROM assets WHERE id = ?1 AND path = ?2 AND mime = ?3"
+        } else {
+            "SELECT mime, length(bytes), bytes FROM assets WHERE id = ?1 AND path = ?2 AND mime = ?3"
+        };
+        Ok(tx
+            .query_row(query, params![id, path, expected_mime], |row| {
+                asset_from_row(row, head)
+            })
+            .optional()?
+            .map(ReviewResource::Asset))
     }
 
     pub(crate) fn remove(&self, creator: &AgentId, key: &str) -> Result<bool> {
@@ -504,9 +689,53 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
     })
 }
 
+fn asset_from_row(row: &Row<'_>, head: bool) -> rusqlite::Result<ReadAsset> {
+    Ok(ReadAsset {
+        mime: row.get(0)?,
+        len: row.get::<_, u32>(1)? as usize,
+        bytes: if head { Vec::new() } else { row.get(2)? },
+    })
+}
+
+fn review_media_mime(path: &str) -> Option<&'static str> {
+    let (_, extension) = path.rsplit_once('.')?;
+    match extension.to_ascii_lowercase().as_str() {
+        "css" => Some("text/css; charset=utf-8"),
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn initialize_review_editions(db: &Connection) -> Result<()> {
+    // Pre-review stores start at edition 1 without guessing at old prepared
+    // content. Preserve capabilities and current Read bundles unchanged.
+    let mut missing = db.prepare(
+        "SELECT i.id FROM items i LEFT JOIN review_editions r ON r.id = i.id WHERE r.id IS NULL",
+    )?;
+    let ids = missing
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut insert =
+        db.prepare("INSERT INTO review_editions (id, notebook, edition) VALUES (?1, ?2, 1)")?;
+    for id in ids {
+        insert.execute((id, random_notebook()?))?;
+    }
+    Ok(())
+}
+
+fn random_notebook() -> Result<String> {
+    Ok(format!("N_{}", random_id()?))
+}
+
+fn valid_notebook(notebook: &str) -> bool {
+    notebook.strip_prefix("N_").is_some_and(valid_id)
+}
+
 fn random_id() -> Result<String> {
     let mut bytes = [0; 24];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow!("generate artifact capability: {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| anyhow!("generate artifact ID: {e}"))?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -782,7 +1011,7 @@ fn unlink_checked<P: NixPath + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifacts::preview::Asset;
+    use crate::artifacts::preview::{Asset, ReviewProjection};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -808,7 +1037,48 @@ mod tests {
                 })
                 .collect(),
             warnings: Vec::new(),
+            review: None,
         }
+    }
+
+    fn with_review(mut bundle: Prepared, html: &str) -> Prepared {
+        bundle.review = Some(ReviewProjection {
+            html: html.into(),
+            index: "[]".into(),
+        });
+        bundle
+    }
+
+    fn review_bundle(css: &[u8]) -> Prepared {
+        let mut bundle = with_review(
+            prepared(
+                "pages/entry.html",
+                &[
+                    ("pages/entry.html", b"passive entry"),
+                    ("pages/next.html", b"passive non-entry"),
+                    ("pages/fake.css", b"mismatched MIME"),
+                ],
+            ),
+            "<p>review entry</p>",
+        );
+        bundle.files.extend([
+            Asset {
+                path: "pages/theme.CSS".into(),
+                mime: "text/css; charset=utf-8",
+                bytes: css.to_vec(),
+            },
+            Asset {
+                path: "pages/image.jpeg".into(),
+                mime: "image/jpeg",
+                bytes: b"fixture raster".to_vec(),
+            },
+            Asset {
+                path: "pages/no-extension".into(),
+                mime: "image/jpeg",
+                bytes: b"fixture raster".to_vec(),
+            },
+        ]);
+        bundle
     }
 
     #[test]
@@ -901,6 +1171,244 @@ mod tests {
     }
 
     #[test]
+    fn review_reads_pin_entry_and_media_to_the_current_edition() {
+        let (_tmp, root, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let alive = |id: &AgentId| id == &creator;
+        let (item, _) = store
+            .publish(&creator, "report", "Report", review_bundle(b"old styles"))
+            .unwrap();
+        let first = store.review(&item.id, alive).unwrap().unwrap();
+        assert_eq!(first.edition, 1);
+        assert!(valid_notebook(&first.notebook));
+        assert!(!valid_id(&first.notebook));
+        assert_eq!(first.index.as_deref(), Some("[]"));
+        assert!(store.review(&first.notebook, alive).unwrap().is_none());
+        assert!(store.review(&item.id, |_| false).unwrap().is_none());
+        for head in [false, true] {
+            assert!(matches!(
+                store.review_resource(&item.id, 1, &item.entry, head, alive).unwrap(),
+                Some(ReviewResource::Document {html, index, notebook})
+                    if html == "<p>review entry</p>" && index == "[]" && notebook == first.notebook
+            ));
+            assert!(matches!(
+                store.review_resource(&item.id, 1, "pages/theme.CSS", head, alive).unwrap(),
+                Some(ReviewResource::Asset(asset))
+                    if asset.mime == "text/css; charset=utf-8" && asset.len == 10
+                        && asset.bytes == if head { b"".as_slice() } else { b"old styles".as_slice() }
+            ));
+            assert!(matches!(
+                store.review_resource(&item.id, 1, "pages/image.jpeg", head, alive).unwrap(),
+                Some(ReviewResource::Asset(asset)) if asset.mime == "image/jpeg"
+            ));
+            for path in [
+                "pages/next.html",
+                "pages/fake.css",
+                "pages/no-extension",
+                "pages/missing.png",
+                "pages/../pages/image.jpeg",
+            ] {
+                assert!(
+                    store
+                        .review_resource(&item.id, 1, path, head, alive)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            for path in [item.entry.as_str(), "pages/theme.CSS"] {
+                assert!(
+                    store
+                        .review_resource(&item.id, 1, path, head, |_| false)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    store
+                        .review_resource(&first.notebook, 1, path, head, alive)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        let (same, created) = store
+            .publish(&creator, "report", "Report", review_bundle(b"old styles"))
+            .unwrap();
+        assert!(!created);
+        assert_eq!(same.id, item.id);
+        assert_eq!(store.review(&item.id, alive).unwrap().unwrap().edition, 2);
+        store
+            .publish(&creator, "report", "Updated", review_bundle(b"new styles"))
+            .unwrap();
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        let latest = store.review(&item.id, alive).unwrap().unwrap();
+        assert_eq!(latest.item.title, "Updated");
+        assert_eq!(latest.edition, 3);
+        assert_eq!(latest.notebook, first.notebook);
+        for stale in [-1, 0, 1, 2, 4] {
+            for path in [item.entry.as_str(), "pages/theme.CSS", "pages/image.jpeg"] {
+                assert!(
+                    store
+                        .review_resource(&item.id, stale, path, false, alive)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        assert!(matches!(
+            store.review_resource(&item.id, 3, "pages/theme.CSS", false, alive).unwrap(),
+            Some(ReviewResource::Asset(asset)) if asset.bytes == b"new styles"
+        ));
+        assert!(store.remove(&creator, "report").unwrap());
+        assert!(store.review(&item.id, alive).unwrap().is_none());
+        assert!(
+            store
+                .review_resource(&item.id, 3, &item.entry, false, alive)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM review_editions", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let (recreated, _) = store
+            .publish(
+                &creator,
+                "report",
+                "Recreated",
+                review_bundle(b"new styles"),
+            )
+            .unwrap();
+        let current = store.review(&recreated.id, alive).unwrap().unwrap();
+        assert_ne!(recreated.id, item.id);
+        assert_ne!(current.notebook, first.notebook);
+        assert_eq!(current.edition, 1);
+    }
+
+    #[test]
+    fn migration_keeps_legacy_read_links_and_initializes_a_stable_notebook() {
+        let (_tmp, root, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let (legacy, _) = store
+            .publish(&creator, "report", "Legacy", review_bundle(b"old styles"))
+            .unwrap();
+        let catalog_key = store.catalog_key().to_owned();
+        // The baseline schema has these same items/assets/settings tables,
+        // but no edition table or review bytes accounted in item.byte_count.
+        store.db().unwrap().execute_batch(
+            "DROP TRIGGER invalidate_review_on_replace;
+             DROP TABLE review_editions;
+             UPDATE items SET byte_count = (SELECT sum(length(bytes)) FROM assets WHERE id = items.id);",
+        ).unwrap();
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        assert_eq!(store.catalog_key(), catalog_key);
+        let first = store.review(&legacy.id, |_| true).unwrap().unwrap();
+        assert_eq!(first.item.id, legacy.id);
+        assert_eq!(first.edition, 1);
+        assert!(first.index.is_none());
+        assert_eq!(
+            store
+                .asset(&legacy.id, &legacy.entry, false)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"passive entry"
+        );
+        for path in [legacy.entry.as_str(), "pages/theme.CSS"] {
+            assert!(
+                store
+                    .review_resource(&legacy.id, 1, path, false, |_| true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        let again = store.review(&legacy.id, |_| true).unwrap().unwrap();
+        assert_eq!(again.notebook, first.notebook);
+        store
+            .publish(
+                &creator,
+                "report",
+                "Republished",
+                review_bundle(b"new styles"),
+            )
+            .unwrap();
+        let latest = store.review(&legacy.id, |_| true).unwrap().unwrap();
+        assert_eq!(latest.edition, 2);
+        assert_eq!(latest.notebook, first.notebook);
+        assert!(latest.index.is_some());
+    }
+
+    #[test]
+    fn legacy_replacement_revokes_current_review_even_with_identical_entry_and_time() {
+        let (_tmp, root, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let (first, _) = store
+            .publish(&creator, "report", "Report", review_bundle(b"old styles"))
+            .unwrap();
+        let previous = store.review(&first.id, |_| true).unwrap().unwrap();
+        assert_eq!(previous.edition, 1);
+        {
+            let mut db = store.db().unwrap();
+            let tx = db.transaction().unwrap();
+            // The pre-annotation daemon assigns these exact columns, has no
+            // review write, and replaces all assets within this transaction.
+            tx.execute(
+                "INSERT INTO items (id, creator, key, title, entry, updated_at_ms, byte_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(creator, key) DO UPDATE SET title = excluded.title, entry = excluded.entry,
+                     updated_at_ms = excluded.updated_at_ms, byte_count = excluded.byte_count",
+                params![first.id, creator.0, first.key, first.title, first.entry, first.updated_at_ms as i64, 18],
+            ).unwrap();
+            tx.execute("DELETE FROM assets WHERE id = ?1", [&first.id])
+                .unwrap();
+            tx.execute(
+                "INSERT INTO assets (id, path, mime, bytes) VALUES (?1, ?2, ?3, ?4), (?1, ?5, ?6, ?7)",
+                params![first.id, first.entry, "text/html; charset=utf-8", b"new doc", "pages/theme.CSS", "text/css; charset=utf-8", b"new styles!"],
+            ).unwrap();
+            tx.commit().unwrap();
+        }
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        let fallback = store.review(&first.id, |_| true).unwrap().unwrap();
+        assert_eq!(fallback.notebook, previous.notebook);
+        assert_eq!(fallback.edition, 2);
+        assert!(fallback.index.is_none());
+        for edition in [1, 2] {
+            for path in [first.entry.as_str(), "pages/theme.CSS"] {
+                assert!(
+                    store
+                        .review_resource(&first.id, edition, path, false, |_| true)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        assert_eq!(
+            store
+                .asset(&first.id, "pages/theme.CSS", false)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"new styles!"
+        );
+        store
+            .publish(&creator, "report", "Restored", review_bundle(b"final CSS"))
+            .unwrap();
+        let restored = store.review(&first.id, |_| true).unwrap().unwrap();
+        assert_eq!(restored.notebook, previous.notebook);
+        assert_eq!(restored.edition, 3);
+        assert!(restored.index.is_some());
+    }
+
+    #[test]
     fn insertion_failure_rolls_back_metadata_and_files() {
         let (_tmp, _root, store) = fixture();
         let creator = AgentId::from(OWNER);
@@ -909,9 +1417,13 @@ mod tests {
                 &creator,
                 "report",
                 "Draft",
-                prepared("first.html", &[("first.html", b"old")]),
+                with_review(
+                    prepared("first.html", &[("first.html", b"old")]),
+                    "old review",
+                ),
             )
             .unwrap();
+        let first = store.review(&item.id, |_| true).unwrap().unwrap();
         store.db().unwrap().execute_batch(
             "CREATE TEMP TRIGGER simulated_failure BEFORE INSERT ON assets
              WHEN NEW.path = 'stop.html' BEGIN SELECT RAISE(ABORT, 'simulated insert failure'); END;",
@@ -920,9 +1432,12 @@ mod tests {
             &creator,
             "report",
             "Revision",
-            prepared(
-                "next.html",
-                &[("next.html", b"new"), ("stop.html", b"failed")],
+            with_review(
+                prepared(
+                    "next.html",
+                    &[("next.html", b"new"), ("stop.html", b"failed")],
+                ),
+                "new review",
             ),
         );
         assert!(
@@ -941,6 +1456,19 @@ mod tests {
             b"old"
         );
         assert!(store.asset(&item.id, "next.html", false).unwrap().is_none());
+        let after = store.review(&item.id, |_| true).unwrap().unwrap();
+        assert_eq!(after.notebook, first.notebook);
+        assert_eq!(after.edition, first.edition);
+        assert!(matches!(
+            store.review_resource(&item.id, 1, "first.html", false, |_| true).unwrap(),
+            Some(ReviewResource::Document { html, .. }) if html == "old review"
+        ));
+        assert!(
+            store
+                .review_resource(&item.id, 2, "next.html", false, |_| true)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1157,6 +1685,93 @@ mod tests {
             .unwrap();
         assert!(!created);
         assert_eq!(replacement.id, item.id);
+    }
+
+    #[test]
+    fn projection_consumes_quota_without_blocking_passive_replacement() {
+        let (_tmp, _, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let make_bundle =
+            || with_review(prepared("index.html", &[("index.html", b"old")]), "review");
+        let (item, _) = store
+            .publish(&creator, "report", "Report", make_bundle())
+            .unwrap();
+        let view = store.review(&item.id, |_| true).unwrap().unwrap();
+        let read_count = || {
+            store
+                .db()
+                .unwrap()
+                .query_row(
+                    "SELECT byte_count FROM items WHERE id = ?1",
+                    [&item.id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(read_count(), 11); // Three passive bytes, six review bytes, two index bytes.
+        let (other, _) = store
+            .publish(&creator, "other", "Other", make_bundle())
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE items SET byte_count = ?1 WHERE id = ?2",
+                params![MAX_LIVE_BYTES - 3, &other.id],
+            )
+            .unwrap();
+        store
+            .publish(&creator, "report", "Report", make_bundle())
+            .unwrap();
+        let second = store.review(&item.id, |_| true).unwrap().unwrap();
+        assert_eq!(second.edition, 2);
+        assert_eq!(second.notebook, view.notebook);
+        assert!(second.index.is_none());
+        assert_eq!(read_count(), 3);
+        for edition in [1, 2] {
+            assert!(
+                store
+                    .review_resource(&item.id, edition, &item.entry, false, |_| true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(store.asset(&item.id, &item.entry, false).unwrap().is_some());
+        store.remove(&creator, "other").unwrap();
+        let mut over_index = make_bundle();
+        over_index.review.as_mut().unwrap().index = "x".repeat(MAX_REVIEW_INDEX_BYTES + 1);
+        store
+            .publish(&creator, "report", "Report", over_index)
+            .unwrap();
+        assert!(
+            store
+                .review(&item.id, |_| true)
+                .unwrap()
+                .unwrap()
+                .index
+                .is_none()
+        );
+        let mut over_doc = make_bundle();
+        over_doc.review.as_mut().unwrap().html = "x".repeat(MAX_FILE_BYTES + 1);
+        store
+            .publish(&creator, "report", "Report", over_doc)
+            .unwrap();
+        assert!(
+            store
+                .review(&item.id, |_| true)
+                .unwrap()
+                .unwrap()
+                .index
+                .is_none()
+        );
+        store
+            .publish(&creator, "report", "Report", make_bundle())
+            .unwrap();
+        let restored = store.review(&item.id, |_| true).unwrap().unwrap();
+        assert_eq!(restored.edition, 5);
+        assert_eq!(restored.notebook, view.notebook);
+        assert!(restored.index.is_some());
+        assert_eq!(read_count(), 11);
     }
 
     #[test]

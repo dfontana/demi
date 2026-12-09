@@ -43,10 +43,7 @@ pub(crate) enum Work {
         repo_keys: Vec<String>,
     },
     DirectorRepos(u64),
-    ArtifactsList {
-        generation: u64,
-        creator: AgentId,
-    },
+    ArtifactsList(u64),
     BoardRead {
         generation: u64,
         request: BoardRead,
@@ -281,10 +278,9 @@ impl Worker {
                     Work::DirectorRepos(generation) => {
                         Completion::DirectorRepos(generation, host.director_repos())
                     }
-                    Work::ArtifactsList {
-                        generation,
-                        creator,
-                    } => Completion::ArtifactsListed(generation, host.artifacts_list(&creator)),
+                    Work::ArtifactsList(generation) => {
+                        Completion::ArtifactsListed(generation, host.artifacts_list())
+                    }
                     Work::BoardRead {
                         generation,
                         request,

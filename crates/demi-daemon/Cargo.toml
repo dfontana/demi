@@ -27,6 +27,7 @@ thiserror.workspace = true
 rustix = { workspace = true, features = ["event", "process", "stdio", "system"] }
 anyhow = "=1.0.104"
 base64.workspace = true
+sha2.workspace = true
 getrandom = "=0.4.3"
 axum = { version = "=0.8.9", default-features = false, features = ["tokio", "http1"] }
 tower-http = { version = "=0.6.11", default-features = false, features = ["set-header"] }

@@ -138,8 +138,8 @@ pub trait Host {
     fn director_repos(&mut self) -> Result<Vec<DirectorRepo>, String> {
         Err("Director repository choices unavailable".into())
     }
-    /// Fetch the selected creator's receipts on demand; artifacts are never pushed.
-    fn artifacts_list(&mut self, _: &AgentId) -> Result<ArtifactListResult, String> {
+    /// Fetch the bounded owner list on demand; the app filters it to the current subtree.
+    fn artifacts_list(&mut self) -> Result<ArtifactListResult, String> {
         Err("Artifacts unavailable".into())
     }
     /// Fetch one bounded board view on demand; boards are never pushed.

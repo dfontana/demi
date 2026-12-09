@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use demi_protocol::agent::{AgentRow, Role};
 use demi_protocol::artifact::{ArtifactListResult, ArtifactReceipt, ArtifactStatus};
 use demi_protocol::ids::AgentId;
 use demi_render::theme;
@@ -7,13 +10,73 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph};
 
 use super::{
-    App, Focus, NO_AGENT_SELECTED, board::safe_inline, message::Severity, scroll_into_view,
+    App, Focus, Link, NO_AGENT_SELECTED, board::safe_inline, message::Severity, scroll_into_view,
 };
 use crate::worker::Work;
 
+#[derive(PartialEq, Eq)]
+struct ArtifactScope {
+    root: AgentId,
+    parents: HashMap<AgentId, Option<AgentId>>,
+}
+
+impl ArtifactScope {
+    fn from_rows(root: &AgentId, rows: &[AgentRow]) -> Option<Self> {
+        let mut by_id = HashMap::new();
+        for row in rows {
+            by_id
+                .entry(&row.id)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(row));
+        }
+        let selected = by_id.get(root).copied().flatten()?;
+        let mut scope = Self {
+            root: root.clone(),
+            parents: HashMap::from([(root.clone(), selected.parent_id.clone())]),
+        };
+        // A uniquely registered selection always identifies its own receipts.
+        // To include others, verify its lineage without the chat chooser's
+        // visual fallback for malformed or orphaned rows.
+        let mut row = selected;
+        for _ in 0..by_id.len() {
+            let Some(parent) = &row.parent_id else {
+                break;
+            };
+            if row.role == Role::Director {
+                return Some(scope);
+            }
+            let Some(next) = by_id.get(parent).copied().flatten() else {
+                return Some(scope);
+            };
+            row = next;
+        }
+        if row.parent_id.is_some() {
+            return Some(scope);
+        }
+        let mut children: HashMap<&AgentId, Vec<&AgentRow>> = HashMap::new();
+        for row in by_id.values().flatten() {
+            if row.role != Role::Director
+                && let Some(parent) = &row.parent_id
+            {
+                children.entry(parent).or_default().push(row);
+            }
+        }
+        let mut pending = vec![selected];
+        // With unique rows and verified lineage, a descendant cannot reach
+        // the selected row by two paths or join a cycle.
+        while let Some(row) = pending.pop() {
+            scope.parents.insert(row.id.clone(), row.parent_id.clone());
+            if let Some(children) = children.get(&row.id) {
+                pending.extend(children);
+            }
+        }
+        Some(scope)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Artifacts {
-    pub(super) creator: Option<AgentId>,
+    scope: Option<ArtifactScope>,
     generation: u64,
     due: bool,
     result: Option<Result<ArtifactListResult, String>>,
@@ -34,15 +97,22 @@ impl Artifacts {
         if !std::mem::take(&mut self.due) {
             return None;
         }
-        self.creator.clone().map(|creator| Work::ArtifactsList {
-            creator,
-            generation: self.generation,
-        })
+        self.scope
+            .as_ref()
+            .map(|_| Work::ArtifactsList(self.generation))
     }
 
     pub(super) fn complete(&mut self, generation: u64, result: Result<ArtifactListResult, String>) {
-        if generation == self.generation {
-            self.result = Some(result);
+        if generation == self.generation
+            && let Some(scope) = &self.scope
+        {
+            self.result = Some(result.map(|mut result| {
+                result
+                    .receipts
+                    .retain(|receipt| scope.parents.contains_key(&receipt.creator));
+                result.catalog_url = None;
+                result
+            }));
         }
     }
 
@@ -76,7 +146,7 @@ impl Artifacts {
                 ArtifactStatus::Off => "Artifact hosting is off".into(),
                 ArtifactStatus::Unavailable => "Artifact hosting is unavailable".into(),
                 ArtifactStatus::Ready if result.receipts.is_empty() => {
-                    "No published artifacts".into()
+                    "No published artifacts in this subtree".into()
                 }
                 ArtifactStatus::Ready => format!(
                     "{}/{} · {}",
@@ -92,27 +162,80 @@ impl Artifacts {
 }
 
 impl App {
+    fn artifact_tree_current(&self) -> bool {
+        self.authoritative_snapshot_received
+            && self.link.state == Link::Up
+            && self.link.connected
+            && !self.link.lists_due
+            && !self.link.snapshot_inflight
+    }
+
+    fn artifact_scope(&self) -> Option<ArtifactScope> {
+        ArtifactScope::from_rows(self.selected.as_ref()?, &self.agents)
+    }
+
+    pub(super) fn check_artifacts_topology(&mut self) {
+        if self.focus == Focus::Artifacts && self.artifacts.scope != self.artifact_scope() {
+            self.invalidate_artifacts();
+        }
+    }
+
+    pub(super) fn check_artifacts_target(&mut self) -> bool {
+        if self.focus != Focus::Artifacts {
+            return false;
+        }
+        if !self.artifact_tree_current()
+            || !self
+                .artifacts
+                .scope
+                .as_ref()
+                .is_some_and(|scope| self.selected.as_ref() == Some(&scope.root))
+        {
+            self.invalidate_artifacts();
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn invalidate_artifacts(&mut self) {
+        if self.focus == Focus::Artifacts {
+            self.close_artifacts();
+            self.notice(
+                Severity::Warning,
+                "Artifact scope changed; reopen with Space a",
+            );
+        }
+    }
+
     pub(super) fn open_artifacts(&mut self) {
-        let Some(creator) = self
-            .selected
-            .clone()
-            .filter(|id| self.agents.iter().any(|row| &row.id == id))
-        else {
+        let selected = self.selected.clone();
+        if !self.drain_feed() || !self.artifact_tree_current() || self.selected != selected {
+            self.notice(Severity::Warning, "Artifact tree is not current; try again");
+            return;
+        }
+        if self.selected.is_none() {
             self.notice(Severity::Warning, NO_AGENT_SELECTED);
+            return;
+        }
+        let Some(scope) = self.artifact_scope() else {
+            self.notice(
+                Severity::Warning,
+                "Could not verify the selected artifact subtree",
+            );
             return;
         };
         self.transcript_drag = None;
         self.popup.picker = None;
         self.popup.picker_load = None;
         self.take_model_picker_load();
-        self.artifacts.creator = Some(creator);
+        self.artifacts.scope = Some(scope);
         self.artifacts.refresh();
         self.focus = Focus::Artifacts;
         self.dirty = true;
     }
 
     pub(super) fn close_artifacts(&mut self) {
-        self.artifacts.creator = None;
+        self.artifacts.scope = None;
         self.artifacts.due = false;
         self.artifacts.result = None;
         self.focus = Focus::Transcript;
@@ -120,6 +243,13 @@ impl App {
     }
 
     pub(super) fn artifacts_key(&mut self, key: KeyEvent) {
+        // A push can arrive while the terminal waits for this key. Apply it
+        // before refreshing or copying, without routing the same key to chat
+        // if the update closes the picker.
+        self.drain_feed();
+        if !self.check_artifacts_target() {
+            return;
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Esc, KeyModifiers::NONE) => self.close_artifacts(),
             (KeyCode::Char('r'), KeyModifiers::CONTROL) if key.kind == KeyEventKind::Press => {
@@ -148,9 +278,9 @@ impl App {
     pub(super) fn draw_artifacts(&mut self, frame: &mut ratatui::Frame<'_>, body: Rect) {
         let name = self
             .artifacts
-            .creator
+            .scope
             .as_ref()
-            .map(|id| self.agent_name(id))
+            .map(|scope| self.agent_name(&scope.root))
             .unwrap_or_default();
         let block = Block::bordered().title(format!(" Artifacts · {} ", safe_inline(&name)));
         let inner = block.inner(body);
@@ -175,6 +305,7 @@ impl App {
         self.hit_rects.artifact_rows = rows;
         let state = &mut self.artifacts;
         scroll_into_view(&mut state.scroll, state.index, usize::from(rows.height));
+        let state = &self.artifacts;
         let lines: Vec<_> = state
             .receipts()
             .iter()
@@ -185,7 +316,8 @@ impl App {
                 let selected = state.index == index;
                 let marker = if selected { ">" } else { " " };
                 let text = format!(
-                    "{marker} {}  [{}]",
+                    "{marker} {} · {}  [{}]",
+                    safe_inline(&self.agent_name(&receipt.creator)),
                     safe_inline(&receipt.title),
                     safe_inline(&receipt.key)
                 );

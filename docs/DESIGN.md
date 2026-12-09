@@ -46,9 +46,40 @@ listed stage files into a bounded, disposable store; no HTTP request touches
 the workspace or stage. A random read link identifies the current bundle for
 one creator/key pair. Actual creator removal ends that link, not a change in
 writer or workspace state. The coordination registry is authoritative over
-artifact lifetime; startup reconciliation reclaims orphaned data. Authored
-content stays passive and separate from trusted viewer chrome. Capability
-links are not Unix identity or a sandbox.
+artifact lifetime; startup reconciliation reclaims orphaned data. Capability
+links are not Unix identity or a sandbox. The owner TUI filters one bounded
+catalog read by the selected ID and current registered parent/child edges;
+a display grouping, agent name or removed parent is not ancestry.
+
+**One viewer, two isolated frames:** keep authored content out of trusted
+chrome. The same link opens the passive, navigable preview. Turning on
+comment mode uses a *different* entry rendition with
+inert links in an opaque frame. Only Demi's fixed controller can execute
+there. Its targets and the shell's independent text index derive from the
+same publication; entry and asset requests name an edition and never fall
+forward to newer bytes. A fresh frame-bound channel can propose an indexed
+target, not a comment, recipient or action. Hover outlines are local to the
+frame and send no message. A first pick outlines its generated node;
+repeating the pick proposes it for editing. For pointer input the frame
+qualifies the down/up pair, not a browser-generated click that might never
+arrive there. The shell must not treat the tail of that gesture as a tap on
+the editor it just opened. Saved outlines use a separate set of edition-verified
+node IDs from the shell, never note text or paths.
+Revealing a saved reference uses the same bound rendition. The shell resolves
+the stored anchor against its index; the frame receives only a node and any
+range bounds, checks the rendered target, and acknowledges the show request.
+A reveal doesn't generate a pick. The shell owns the editor, local comments
+and manual copy. The storage ID identifies an item instance across
+replacements; it is not its read capability. An edition
+is not a history lookup, nor is a rendered highlight proof of what an author
+meant.
+
+A stylesheet object is not a load receipt (even a blocked request can leave
+one behind). Activate only prepared, edition-relative style references, with
+load/error listeners installed first. If required CSS cannot load, or admitted
+author CSS overrides pointer hit testing, don't offer rendered picks. For native ranges,
+check browser text runs against the canonical record; do not store geometry or
+claim to verify every painted glyph.
 
 ## 6. Harness adapters
 

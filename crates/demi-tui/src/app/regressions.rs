@@ -2214,24 +2214,66 @@ fn leader_remaps_do_not_leave_old_aliases() {
     assert!(app.help, "bare ? still opens help");
 }
 
-#[test]
-fn artifacts_leader_lists_selected_creator_and_copies_the_highlighted_receipt() {
-    use demi_protocol::artifact::{ArtifactListResult, ArtifactReceipt, ArtifactStatus};
-    use std::{cell::RefCell, rc::Rc};
-
-    #[derive(Default, Clone)]
-    struct Clipboard(Rc<RefCell<Vec<String>>>);
-    impl crate::clipboard::TextClipboard for Clipboard {
-        fn set_text(&mut self, text: String) -> Result<(), String> {
-            self.0.borrow_mut().push(text);
-            Ok(())
-        }
-    }
-
+fn artifact_app() -> App {
     let mut app = app();
-    let clipboard = Clipboard::default();
+    app.authoritative_snapshot_received = true;
+    app.link.state = Link::Up;
+    app
+}
+
+fn artifact_ready(entries: &[(&str, Option<&str>)]) -> demi_protocol::artifact::ArtifactListResult {
+    use demi_protocol::artifact::{ArtifactListResult, ArtifactReceipt, ArtifactStatus};
+
+    ArtifactListResult {
+        status: ArtifactStatus::Ready,
+        catalog_url: Some("http://127.0.0.1:4873/i/catalog/".into()),
+        receipts: entries
+            .iter()
+            .map(|(id, url)| ArtifactReceipt {
+                creator: AgentId::from(*id),
+                key: "report".into(),
+                title: format!("Report for {id}"),
+                entry: "index.html".into(),
+                updated_at_ms: 0,
+                url: url.map(str::to_owned),
+            })
+            .collect(),
+    }
+}
+
+#[derive(Default, Clone)]
+struct ArtifactClipboard(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+impl crate::clipboard::TextClipboard for ArtifactClipboard {
+    fn set_text(&mut self, text: String) -> Result<(), String> {
+        self.0.borrow_mut().push(text);
+        Ok(())
+    }
+}
+
+#[test]
+fn artifacts_leader_filters_owner_list_to_selected_subtree_and_copies_exact_url() {
+    let mut app = artifact_app();
+    let clipboard = ArtifactClipboard::default();
     app.clipboard = Box::new(clipboard.clone());
     app.selected = Some("agent-b".into());
+    let mut fake_director = tree_agent("fake-director", "fake director", Some("agent-b"));
+    fake_director.role = Role::Director;
+    app.agents = vec![
+        row("agent-a"),
+        tree_agent("agent-b", "selected", Some("agent-a")),
+        tree_agent("child", "child", Some("agent-b")),
+        tree_agent("grandchild", "leaf author", Some("child")),
+        tree_agent("sibling", "leaf author", Some("agent-a")),
+        tree_agent("orphan", "orphan", Some("unknown")),
+        tree_agent("cyclic", "cyclic", Some("cyclic")),
+        tree_agent("dup", "dup", Some("agent-b")),
+        tree_agent("dup", "dup", Some("agent-a")),
+        tree_agent("ambiguous", "ambiguous", Some("dup")),
+        fake_director,
+        tree_agent("director-child", "director child", Some("fake-director")),
+        row("unrelated"),
+    ];
     app.key(key(' '));
     app.key(KeyEvent::new(
         CrosstermKeyCode::Char('A'),
@@ -2241,41 +2283,60 @@ fn artifacts_leader_lists_selected_creator_and_copies_the_highlighted_receipt() 
     assert!(app.artifacts.take_due().is_none());
     app.key(key(' '));
     app.key(key('a'));
-    let Some(Work::ArtifactsList {
-        generation,
-        creator,
-    }) = app.artifacts.take_due()
-    else {
-        panic!("open requests an artifacts list");
+    let Some(Work::ArtifactsList(generation)) = app.artifacts.take_due() else {
+        panic!("open requests an owner list");
     };
-    assert_eq!(creator, AgentId::from("agent-b"));
     assert!(app.artifacts.take_due().is_none());
     assert!(screen(&mut app, 80, 10).contains("Loading artifacts"));
-    let url = "http://127.0.0.1:4873/r/item-b/";
+    let url = "http://127.0.0.1:4873/r/item-grandchild/";
     app.complete(Completion::ArtifactsListed(
         generation,
-        Ok(ArtifactListResult {
-            status: ArtifactStatus::Ready,
-            catalog_url: Some("http://127.0.0.1:4873/i/catalog/".into()),
-            receipts: [None, Some(url)]
-                .into_iter()
-                .enumerate()
-                .map(|(i, url)| ArtifactReceipt {
-                    creator: creator.clone(),
-                    key: format!("report-{i}"),
-                    title: format!("Report {i}"),
-                    entry: "index.html".into(),
-                    updated_at_ms: 0,
-                    url: url.map(str::to_owned),
-                })
-                .collect(),
-        }),
+        Ok(artifact_ready(&[
+            ("unrelated", Some("http://outsider.invalid/r/")),
+            ("agent-b", None),
+            ("agent-a", None),
+            ("grandchild", Some(url)),
+            ("child", None),
+            ("sibling", None),
+            ("orphan", None),
+            ("cyclic", None),
+            ("dup", None),
+            ("ambiguous", None),
+            ("fake-director", None),
+            ("director-child", None),
+            ("unknown", None),
+        ])),
     ));
-    assert!(screen(&mut app, 80, 10).contains("Artifacts · agent-b"));
+    let display = screen(&mut app, 80, 12);
+    assert!(display.contains("Artifacts · selected") && display.contains("1/3 · No URL"));
+    for included in ["agent-b", "grandchild", "child"] {
+        assert!(
+            display.contains(&format!("Report for {included}")),
+            "{display}"
+        );
+    }
+    for excluded in [
+        "agent-a",
+        "sibling",
+        "orphan",
+        "cyclic",
+        "dup",
+        "ambiguous",
+        "fake-director",
+        "director-child",
+        "unknown",
+        "unrelated",
+    ] {
+        assert!(
+            !display.contains(&format!("Report for {excluded}")),
+            "{display}"
+        );
+    }
+    assert!(display.contains("leaf author · Report for grandchild  [report]"));
     app.key(code(CrosstermKeyCode::Enter));
     assert!(clipboard.0.borrow().is_empty());
     app.key(code(CrosstermKeyCode::Down));
-    assert!(screen(&mut app, 80, 6).contains("> Report 1"));
+    assert!(screen(&mut app, 80, 7).contains("> leaf author · Report for grandchild"));
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(&*clipboard.0.borrow(), &[url]);
     assert!(app.pending.is_none());
@@ -2283,23 +2344,87 @@ fn artifacts_leader_lists_selected_creator_and_copies_the_highlighted_receipt() 
 }
 
 #[test]
+fn artifacts_follow_the_exact_selected_branch_across_directors() {
+    let mut app = artifact_app();
+    let mut director_a = row("director-a");
+    director_a.role = Role::Director;
+    let mut director_b = row("director-b");
+    director_b.role = Role::Director;
+    app.agents = vec![
+        director_a,
+        tree_agent("lead-a", "Lead A", Some("director-a")),
+        tree_agent("nested", "Nested", Some("lead-a")),
+        tree_agent("leaf", "Leaf", Some("nested")),
+        tree_agent("sibling", "Sibling project", Some("director-a")),
+        director_b,
+        tree_agent("lead-b", "Lead B", Some("director-b")),
+    ];
+    let creators = [
+        "director-a",
+        "lead-a",
+        "nested",
+        "leaf",
+        "sibling",
+        "director-b",
+        "lead-b",
+    ];
+    let entries = creators.map(|id| (id, None));
+    let cases: [(&str, &[&str]); 7] = [
+        (
+            "director-a",
+            &["director-a", "lead-a", "nested", "leaf", "sibling"],
+        ),
+        ("lead-a", &["lead-a", "nested", "leaf"]),
+        ("nested", &["nested", "leaf"]),
+        ("leaf", &["leaf"]),
+        ("sibling", &["sibling"]),
+        ("director-b", &["director-b", "lead-b"]),
+        ("lead-b", &["lead-b"]),
+    ];
+    app.select_director_thread(&"director-a".into());
+    for (selected, expected) in cases {
+        if selected == "director-b" {
+            app.select_director_thread(&selected.into());
+        } else if selected != "director-a" {
+            app.selected = Some(selected.into());
+        }
+        assert_eq!(app.selected.as_ref(), Some(&selected.into()));
+        app.open_artifacts();
+        let Some(Work::ArtifactsList(generation)) = app.artifacts.take_due() else {
+            panic!("missing owner list for {selected}");
+        };
+        app.complete(Completion::ArtifactsListed(
+            generation,
+            Ok(artifact_ready(&entries)),
+        ));
+        let display = screen(&mut app, 80, 14);
+        assert!(
+            display.contains(&format!("1/{} ·", expected.len())),
+            "{selected}: {display}"
+        );
+        for creator in creators {
+            assert_eq!(
+                display.contains(&format!("Report for {creator}  [report]")),
+                expected.contains(&creator),
+                "{selected}: wrong visibility for {creator}\n{display}"
+            );
+        }
+        app.close_artifacts();
+    }
+}
+
+#[test]
 fn artifacts_refresh_invalidates_inflight_receipts_and_close_ignores_late_replies() {
     use demi_protocol::artifact::{ArtifactListResult, ArtifactStatus};
 
-    let mut app = app();
+    let mut app = artifact_app();
     app.key(key(' '));
     app.key(key('a'));
-    let Some(Work::ArtifactsList {
-        generation: first, ..
-    }) = app.artifacts.take_due()
-    else {
+    let Some(Work::ArtifactsList(first)) = app.artifacts.take_due() else {
         panic!()
     };
     app.key(ctrl('r'));
-    let Some(Work::ArtifactsList {
-        generation: second, ..
-    }) = app.artifacts.take_due()
-    else {
+    let Some(Work::ArtifactsList(second)) = app.artifacts.take_due() else {
         panic!()
     };
     app.complete(Completion::ArtifactsListed(
@@ -2327,18 +2452,123 @@ fn artifacts_refresh_invalidates_inflight_receipts_and_close_ignores_late_replie
 
     app.key(key(' '));
     app.key(key('a'));
-    let Some(Work::ArtifactsList {
-        generation: third, ..
-    }) = app.artifacts.take_due()
-    else {
+    let Some(Work::ArtifactsList(third)) = app.artifacts.take_due() else {
         panic!()
     };
+    app.complete(Completion::ArtifactsListed(
+        second,
+        Ok(artifact_ready(&[(
+            "agent-a",
+            Some("http://owner.invalid/r/stale/"),
+        )])),
+    ));
+    assert!(screen(&mut app, 80, 10).contains("Loading artifacts"));
     app.complete(Completion::ArtifactsListed(
         third,
         Err("List failed for now".into()),
     ));
     assert!(screen(&mut app, 80, 10).contains("Could not list artifacts: List failed for now"));
     assert!(app.artifacts.take_due().is_none());
+}
+
+#[test]
+fn artifacts_use_only_exact_selected_id_for_unverified_lineage() {
+    let mut app = artifact_app();
+    app.agents[1].parent_id = Some("agent-a".into());
+    app.agents
+        .extend([row("duplicate-parent"), row("duplicate-parent")]);
+    for parent in ["missing", "agent-a", "duplicate-parent"] {
+        app.agents[0].parent_id = Some(parent.into());
+        app.open_artifacts();
+        let Some(Work::ArtifactsList(generation)) = app.artifacts.take_due() else {
+            panic!();
+        };
+        app.complete(Completion::ArtifactsListed(
+            generation,
+            Ok(artifact_ready(&[("agent-a", None), ("agent-b", None)])),
+        ));
+        let display = screen(&mut app, 80, 10);
+        assert!(display.contains("Report for agent-a"), "{parent}");
+        assert!(!display.contains("Report for agent-b"), "{parent}");
+        app.close_artifacts();
+    }
+    for selection in ["missing", "duplicate-parent"] {
+        app.selected = Some(selection.into());
+        app.open_artifacts();
+        assert_eq!(
+            app.notice_text(),
+            "Could not verify the selected artifact subtree"
+        );
+        assert_eq!(app.focus, Focus::Transcript);
+        assert!(app.artifacts.take_due().is_none());
+    }
+}
+
+#[test]
+fn artifacts_cannot_open_with_stale_tree() {
+    for stale in ["no snapshot", "new snapshot", "disconnected"] {
+        let mut app = artifact_app();
+        match stale {
+            "no snapshot" => app.authoritative_snapshot_received = false,
+            "new snapshot" => app.link.snapshot_inflight = true,
+            _ => app.link.connected = false,
+        }
+        app.open_artifacts();
+        assert_eq!(app.notice_text(), "Artifact tree is not current; try again");
+        assert_eq!(app.focus, Focus::Transcript);
+        assert!(app.artifacts.take_due().is_none());
+    }
+}
+
+#[test]
+fn artifacts_never_copy_after_observed_topology_selection_or_link_loss() {
+    for stale in ["reparent", "selection", "lagged", "disconnect", "backlog"] {
+        let mut app = artifact_app();
+        let clipboard = ArtifactClipboard::default();
+        app.clipboard = Box::new(clipboard.clone());
+        app.agents[1].parent_id = Some("agent-a".into());
+        app.open_artifacts();
+        let Some(Work::ArtifactsList(generation)) = app.artifacts.take_due() else {
+            panic!();
+        };
+        let result = artifact_ready(&[("agent-b", Some("http://owner.invalid/r/leaf/"))]);
+        app.complete(Completion::ArtifactsListed(generation, Ok(result.clone())));
+        assert!(screen(&mut app, 80, 10).contains("Report for agent-b"));
+
+        let (tx, rx) = mpsc::channel();
+        app.link.feed = Some(rx);
+        // Routine row updates do not unset a valid selection.
+        let mut renamed = app.agents[1].clone();
+        renamed.name = "renamed".into();
+        app.notify(Notification::Row(renamed.clone()));
+        assert_eq!(app.focus, Focus::Artifacts);
+        match stale {
+            "reparent" => {
+                renamed.parent_id = None;
+                tx.send(Feed::Note(Notification::Row(renamed))).unwrap();
+            }
+            "selection" => app.selected = Some("agent-b".into()),
+            "lagged" => tx.send(Feed::Note(Notification::Lagged)).unwrap(),
+            "backlog" => {
+                for _ in 0..NOTES_PER_TURN {
+                    tx.send(Feed::Note(Notification::Row(renamed.clone())))
+                        .unwrap();
+                }
+                tx.send(Feed::Note(Notification::RowRemoved(
+                    demi_protocol::daemon::IdParams { id: renamed.id },
+                )))
+                .unwrap();
+            }
+            _ => tx.send(Feed::Closed("socket closed".into())).unwrap(),
+        }
+        // The topology/connection update may only be queued at the key press.
+        app.key(code(CrosstermKeyCode::Enter));
+        app.complete(Completion::ArtifactsListed(generation, Ok(result)));
+        assert!(clipboard.0.borrow().is_empty(), "{stale}");
+        assert_eq!(app.focus, Focus::Transcript, "{stale}");
+        assert!(!screen(&mut app, 80, 10).contains("Report for agent-b"));
+        assert!(app.artifacts.take_due().is_none(), "{stale}");
+    }
 }
 
 #[test]

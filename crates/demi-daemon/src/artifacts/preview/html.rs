@@ -1,14 +1,26 @@
 //! Parse with HTML5 tree construction (including namespaces, table insertion
 //! and raw text), then serialize only explicitly admitted markup. No original
 //! tags, attribute syntax, doctype, comments or foreign markup are emitted.
-use std::{borrow::Cow, cell::RefCell, collections::HashMap, fmt::Write, rc::Rc};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    rc::Rc,
+};
 
 use anyhow::{Result, ensure};
 use html5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{Attribute, ParseOpts, QualName, ns, parse_document};
 
-use super::{Kind, Notes, Reference, css, escape_into, escaped, member_url};
+mod review;
+
+use super::{
+    Asset, CSS, Kind, Notes, Reference, ReviewProjection, css, escape_into, escaped, member_parts,
+    member_url,
+};
+pub(super) use review::review_text;
 
 pub(super) fn passive(
     source: &str,
@@ -16,18 +28,95 @@ pub(super) fn passive(
     members: &HashMap<String, Kind>,
     notes: &mut Notes,
 ) -> Result<String> {
+    serialize(&parse(source), path, members, notes, None)
+}
+
+/// Parse the already prepared entry, so omitted markup and rejected references
+/// cannot participate in the target table. Use the same allowlisted writer for
+/// the rendition; only the generated markers and removal of navigation differ.
+pub(super) fn review(
+    source: &str,
+    path: &str,
+    members: &HashMap<String, Kind>,
+    files: &[Asset],
+) -> Option<ReviewProjection> {
+    let mut tree = parse(source);
+    if members[path] == Kind::Markdown {
+        tree = review::markdown_sections(tree);
+    }
+    let (markers, index) = review::build(&tree, path, files)?;
+    let marks = ReviewMarks {
+        by_node: &markers,
+        outline_only: pointer_override(&tree, path, files),
+    };
+    let html = serialize(&tree, path, members, &mut Notes::default(), Some(marks)).ok()?;
+    review::projection(html, index)
+}
+
+fn pointer_override(tree: &[Node], page: &str, files: &[Asset]) -> bool {
+    let sheets: HashMap<_, _> = files
+        .iter()
+        .filter(|asset| asset.mime == CSS)
+        .map(|asset| {
+            (
+                asset.path.as_str(),
+                std::str::from_utf8(&asset.bytes).expect("prepared CSS is UTF-8"),
+            )
+        })
+        .collect();
+    let mut checked = HashSet::new();
+    tree.iter().enumerate().any(|(index, node)| {
+        let Some(element) = node
+            .element
+            .as_ref()
+            .filter(|element| element.name.ns == ns!(html))
+        else {
+            return false;
+        };
+        if attr(&node.attrs, "style").is_some_and(css::pointer_override) {
+            return true;
+        }
+        match element.name.local.as_ref() {
+            "style" => css::pointer_override(&raw_text(tree, index)),
+            "link" => attr(&node.attrs, "href")
+                .and_then(|src| member_parts(src, page))
+                .map(|(_, parts)| parts.join("/"))
+                .filter(|path| checked.insert(path.clone()))
+                .and_then(|path| sheets.get(path.as_str()))
+                .is_some_and(|css| css::pointer_override(css)),
+            _ => false,
+        }
+    })
+}
+
+fn parse(source: &str) -> Vec<Node> {
     let mut opts = ParseOpts::default();
     opts.tree_builder.drop_doctype = true;
-    let tree = parse_document(Tree::default(), opts).one(source);
+    parse_document(Tree::default(), opts).one(source)
+}
+
+fn serialize(
+    tree: &[Node],
+    path: &str,
+    members: &HashMap<String, Kind>,
+    notes: &mut Notes,
+    review: Option<ReviewMarks<'_>>,
+) -> Result<String> {
     let mut preview = Preview {
-        tree: &tree,
+        tree,
         path,
         members,
         notes,
+        review,
         out: String::from("<!doctype html>\n"),
     };
     preview.children(0, 0)?;
     Ok(preview.out)
+}
+
+struct ReviewMarks<'a> {
+    by_node: &'a HashMap<usize, usize>,
+    outline_only: bool,
 }
 
 struct Preview<'a> {
@@ -35,6 +124,7 @@ struct Preview<'a> {
     path: &'a str,
     members: &'a HashMap<String, Kind>,
     notes: &'a mut Notes,
+    review: Option<ReviewMarks<'a>>,
     out: String,
 }
 
@@ -92,9 +182,17 @@ impl Preview<'_> {
                 } else if let Some(url) =
                     attr(&node.attrs, "href").and_then(|url| self.reference(url, Reference::Style))
                 {
+                    // Review must witness a successful stylesheet load. The
+                    // frame controller activates the prepared relative URL
+                    // only after installing load/error listeners on this link.
+                    let attr = if self.review.is_some() {
+                        "data-demi-style"
+                    } else {
+                        "href"
+                    };
                     write!(
                         self.out,
-                        "<link rel=\"stylesheet\" href=\"{}\">",
+                        "<link rel=\"stylesheet\" {attr}=\"{}\">",
                         escaped(&url)
                     )
                     .unwrap();
@@ -109,7 +207,7 @@ impl Preview<'_> {
             }
             "title" => {
                 self.out.push_str("<title>");
-                let title = self.text(index);
+                let title = raw_text(self.tree, index);
                 escape_into(&mut self.out, &title);
                 self.out.push_str("</title>");
             }
@@ -122,6 +220,14 @@ impl Preview<'_> {
             | "tfoot" | "tr" | "th" | "td" | "colgroup" | "col" | "a" | "img" | "br" | "hr"
             | "wbr" | "details" | "summary" => {
                 write!(self.out, "<{tag}").unwrap();
+                if let Some(review) = &self.review {
+                    if let Some(id) = review.by_node.get(&index) {
+                        write!(self.out, " data-demi-node=\"{id}\"").unwrap();
+                    }
+                    if tag == "html" && review.outline_only {
+                        self.out.push_str(" data-demi-outline-only");
+                    }
+                }
                 for attribute in &node.attrs {
                     self.attribute(tag, attribute);
                 }
@@ -130,6 +236,18 @@ impl Preview<'_> {
                     self.out.push_str("<meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
                 }
                 if !matches!(tag, "img" | "br" | "hr" | "wbr" | "col") {
+                    // HTML parsing ignores the first LF immediately after a
+                    // <pre> start tag. Preserve the prepared tree's text when
+                    // serializing the separately parsed review rendition.
+                    if self.review.is_some()
+                        && tag == "pre"
+                        && node
+                            .first
+                            .and_then(|first| self.tree[first].text.as_ref())
+                            .is_some_and(|text| text.starts_with('\n'))
+                    {
+                        self.out.push('\n');
+                    }
                     self.children(index, depth + 1)?;
                     write!(self.out, "</{tag}>").unwrap();
                 }
@@ -164,6 +282,7 @@ impl Preview<'_> {
                 }
                 Cow::Borrowed(value)
             }
+            ("a", "href") if self.review.is_some() => return,
             ("a", "href") => {
                 let Some(url) = self.reference(value, Reference::Page) else {
                     return;
@@ -196,21 +315,8 @@ impl Preview<'_> {
         self.out.push('"');
     }
 
-    fn text(&self, index: usize) -> String {
-        let mut out = String::new();
-        let mut child = self.tree[index].first;
-        while let Some(index) = child {
-            let node = &self.tree[index];
-            if let Some(text) = &node.text {
-                out.push_str(text);
-            }
-            child = node.next;
-        }
-        out
-    }
-
     fn style(&mut self, index: usize) {
-        let css = self.text(index);
+        let css = raw_text(self.tree, index);
         if css::passive(&css) {
             self.out.push_str("<style>");
             self.out.push_str(&css);
@@ -219,6 +325,19 @@ impl Preview<'_> {
             self.notes.css = true;
         }
     }
+}
+
+fn raw_text(tree: &[Node], index: usize) -> String {
+    let mut out = String::new();
+    let mut child = tree[index].first;
+    while let Some(index) = child {
+        let node = &tree[index];
+        if let Some(text) = &node.text {
+            out.push_str(text);
+        }
+        child = node.next;
+    }
+    out
 }
 
 fn attr<'a>(attrs: &'a [Attribute], local: &str) -> Option<&'a str> {

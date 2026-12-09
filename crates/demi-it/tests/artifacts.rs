@@ -7,6 +7,9 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[path = "artifact-browser/mod.rs"]
+mod artifact_browser;
+
 use serde_json::{Value, json};
 
 mod common;
@@ -95,6 +98,16 @@ fn list(world: &World, creator: Option<&str>) -> Value {
 struct Shelf(SocketAddrV4);
 
 impl Shelf {
+    fn ephemeral() -> Self {
+        // Config requires a nonzero port. Release the OS reservation before
+        // daemon startup; callers also assert viewer readiness after bind.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        match listener.local_addr().unwrap() {
+            std::net::SocketAddr::V4(addr) => Self(addr),
+            std::net::SocketAddr::V6(_) => unreachable!("IPv4 bind"),
+        }
+    }
+
     fn config(&self, world: &World) {
         world.config(format!("[artifacts]\nport = {}\n", self.0.port()));
     }
@@ -109,19 +122,30 @@ impl Shelf {
     }
 
     fn get(&self, path: &str, status: u16) -> String {
+        let (_, body) = self.request("GET", path, status);
+        String::from_utf8(body).unwrap()
+    }
+
+    fn request(&self, method: &str, path: &str, status: u16) -> (String, Vec<u8>) {
         let deadline = Duration::from_secs(5);
         let mut stream = TcpStream::connect_timeout(&self.0.into(), deadline).unwrap();
         stream.set_read_timeout(Some(deadline)).unwrap();
         stream.set_write_timeout(Some(deadline)).unwrap();
         write!(
             stream,
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             self.0
         )
         .unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let (head, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let boundary = response
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .expect("HTTP response");
+        let body = response.split_off(boundary + 4);
+        response.truncate(boundary);
+        let head = String::from_utf8(response).unwrap();
         assert_eq!(
             head.split_whitespace()
                 .nth(1)
@@ -129,9 +153,10 @@ impl Shelf {
                 .parse::<u16>()
                 .unwrap(),
             status,
-            "GET {path}: {head}\n{body}"
+            "{method} {path}: {head}\n{}",
+            String::from_utf8_lossy(&body)
         );
-        body.to_owned()
+        (head, body)
     }
 }
 
@@ -174,18 +199,7 @@ fn review_in_terminal(world: &World) {
 fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
     let mut world = World::socket_only();
     record_stage_on_launch(&mut world);
-    // Config uses a nonzero port. Ask the OS for a free candidate and drop
-    // the reservation before startup; readiness below also checks the bind.
-    let shelf = Shelf(
-        match TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-        {
-            std::net::SocketAddr::V4(addr) => addr,
-            std::net::SocketAddr::V6(_) => unreachable!("IPv4 bind"),
-        },
-    );
+    let shelf = Shelf::ephemeral();
     shelf.config(&world);
     world.start_daemon(&[]);
     assert_eq!(
@@ -203,28 +217,24 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
     fs::create_dir(&inputs).unwrap();
     fs::write(
         inputs.join("index.html"),
-        r#"<link rel="stylesheet" href="old.css"><h1>First rollout</h1>"#,
+        r#"<link rel="stylesheet" href="old.css"><h1>First rollout</h1><p><a href="siblings.html">Sibling</a></p><script>alert('author JS')</script>"#,
     )
     .unwrap();
     fs::write(inputs.join("old.css"), "h1 { color: green; }").unwrap();
     fs::write(inputs.join("private.html"), "Unlisted scratch notes").unwrap();
+    fs::write(inputs.join("siblings.html"), "<h1>Passive sibling</h1>").unwrap();
+    let first_files = ["index.html", "old.css", "siblings.html"];
     assert!(
         world
             .client()
             .request(
                 "artifacts.publish",
-                publication(KEY, "Rollout draft", &["index.html", "old.css"]),
+                publication(KEY, "Rollout draft", &first_files),
             )
             .is_err(),
         "owner cannot publish as an agent"
     );
-    let first = publish(
-        &world,
-        &id,
-        KEY,
-        "Rollout draft",
-        &["index.html", "old.css"],
-    );
+    let first = publish(&world, &id, KEY, "Rollout draft", &first_files);
     assert_eq!(first["created"], true);
     assert_eq!(first["receipt"]["creator"], id);
     let review = shelf.path(first["receipt"]["url"].as_str().unwrap());
@@ -237,19 +247,77 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
     let catalog_page = shelf.get(catalog, 200);
     assert!(catalog_page.contains("Rollout draft") && catalog_page.contains(review));
     shelf.get("/", 404);
-    let page = shelf.get(review, 200);
-    assert!(page.contains(&format!("{payload}index.html")), "{page}");
+    let (shell_headers, shell_bytes) = shelf.request("GET", review, 200);
+    let shell = String::from_utf8(shell_bytes).unwrap();
+    assert!(shell.contains(&format!("{payload}index.html")), "{shell}");
+    assert!(shell.contains("review-data") && shell.contains("First rollout"));
+    assert!(shell.contains("id=\"read-frame\""));
+    assert!(shell_headers.contains("content-security-policy:"));
+    assert!(shell_headers.contains("frame-ancestors 'none'"));
     assert!(
-        shelf
-            .get(&format!("{payload}index.html"), 200)
-            .contains("First rollout")
+        shell_headers.contains("connect-src 'none'")
+            || shell_headers.contains("default-src 'none'")
     );
+    assert!(shell_headers.contains("cache-control: no-store"));
+
+    let annotation = review.replacen("/r/", "/a/", 1);
+    let rendition = review.replacen("/r/", "/v/", 1);
+    for method in ["GET", "HEAD"] {
+        let (head, body) = shelf.request(method, &annotation, 307);
+        assert!(
+            head.lines()
+                .any(|line| line == format!("location: {review}"))
+        );
+        assert!(
+            body.is_empty(),
+            "compatibility alias must not serve a shell"
+        );
+    }
+    shelf.get("/a/not-a-capability/", 404);
+    let passive = shelf.get(&format!("{payload}index.html"), 200);
+    assert!(passive.contains("First rollout"));
+    assert!(passive.contains(r#"href="siblings.html""#));
+    assert!(!passive.contains("<script"));
     assert!(
         shelf
             .get(&format!("{payload}old.css"), 200)
             .contains("green")
     );
     shelf.get(&format!("{payload}private.html"), 404);
+    shelf.get(&format!("{payload}siblings.html"), 200);
+
+    let frame_path = format!("{rendition}1/index.html");
+    let (headers, body) = shelf.request("GET", &frame_path, 200);
+    assert!(headers.contains("content-security-policy:"));
+    assert!(headers.contains("sandbox allow-scripts"));
+    assert!(!headers.contains("allow-same-origin"));
+    assert!(headers.contains("script-src 'sha256-"));
+    let (head, empty) = shelf.request("HEAD", &frame_path, 200);
+    assert!(empty.is_empty());
+    assert!(
+        head.lines()
+            .any(|line| line == format!("content-length: {}", body.len()))
+    );
+    let frame = String::from_utf8(body).unwrap();
+    assert!(frame.contains("First rollout") && frame.contains("data-demi-node="));
+    assert!(!frame.contains("author JS") && !frame.contains(r#"href="siblings.html""#));
+    assert!(
+        shelf
+            .get(&format!("{rendition}1/old.css"), 200)
+            .contains("green")
+    );
+    for path in [
+        "1/siblings.html",
+        "1/private.html",
+        "0/index.html",
+        "01/index.html",
+        "2/index.html",
+    ] {
+        shelf.get(&format!("{rendition}{path}"), 404);
+    }
+    shelf.request("POST", review, 405);
+    shelf.request("POST", &annotation, 405);
+    shelf.request("POST", &frame_path, 405);
 
     // Same logical key, different entry and explicit file set. The old CSS
     // remains in the stage but is no longer part of the served revision.
@@ -269,6 +337,12 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
             .contains("Reviewed rollout")
     );
     shelf.get(&format!("{payload}old.css"), 404);
+    shelf.get(&frame_path, 404);
+    shelf.get(&format!("{rendition}1/old.css"), 404);
+    assert!(shelf.get(review, 200).contains("Reviewed rollout"));
+    shelf.get(&annotation, 307);
+    let current_frame = format!("{rendition}2/final.html");
+    assert!(shelf.get(&current_frame, 200).contains("Reviewed rollout"));
 
     // A missing declared input is an ordinary publish error. Even with a
     // changed staged entry, it can't replace the last successful revision.
@@ -358,6 +432,8 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
     );
     shelf.get(review, 404);
     shelf.get(&format!("{payload}final.html"), 404);
+    shelf.get(&annotation, 404);
+    shelf.get(&current_frame, 404);
     shelf.get(other_review, 200);
     assert!(!stage.exists(), "reap must reclaim the creator's stage");
     assert_eq!(list(&world, None)["receipts"], json!([other["receipt"]]));
@@ -416,6 +492,12 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
     shelf.get(other_review, 404);
     shelf.get(cleanup_review, 404);
     world.stop_daemon();
+}
+
+#[test]
+#[ignore = "requires an explicit path to a locally cached headless Chromium"]
+fn annotation_browser_journey() {
+    artifact_browser::journey();
 }
 
 #[test]

@@ -3,32 +3,49 @@
 use cssparser::{ParseError, Parser, Token};
 
 pub(super) fn passive(css: &str) -> bool {
+    analyze(css).is_some()
+}
+
+/// Pointer-transparent author content breaks the frame's top-hit witness.
+/// Inspect decoded CSS identifiers (including escapes and nested rules), not
+/// the spelling of the property or just the styles computed on the hit.
+pub(super) fn pointer_override(css: &str) -> bool {
+    analyze(css) == Some(true)
+}
+
+fn analyze(css: &str) -> Option<bool> {
     // Embedded <style> is HTML raw text, so no literal HTML delimiter is safe
     // to reserialize there. Use the same subset for inline and external CSS.
     if css.contains(['<', '\0']) {
-        return false;
+        return None;
     }
-    components(&mut Parser::new(css), 0).is_ok()
+    let mut pointer_override = false;
+    components(&mut Parser::new(css), 0, &mut pointer_override).ok()?;
+    Some(pointer_override)
 }
 
-fn components(input: &mut Parser<'_>, depth: u8) -> Result<(), ParseError<()>> {
+fn components(
+    input: &mut Parser<'_>,
+    depth: u8,
+    pointer_override: &mut bool,
+) -> Result<(), ParseError<()>> {
     if depth == 16 {
         return Err(ParseError::unexpected_token());
     }
     while !input.is_exhausted() {
         match input.next()?.clone() {
             Token::Function(name) if plain_function(&name) => {
-                input.parse_nested_block(|body| components(body, depth + 1))?;
+                input.parse_nested_block(|body| components(body, depth + 1, pointer_override))?;
             }
             Token::CurlyBracketBlock | Token::SquareBracketBlock | Token::ParenthesisBlock => {
-                input.parse_nested_block(|body| components(body, depth + 1))?;
+                input.parse_nested_block(|body| components(body, depth + 1, pointer_override))?;
             }
             Token::AtKeyword(name)
                 if ["media", "supports", "container"]
                     .iter()
                     .any(|item| name.eq_ignore_ascii_case(item)) => {}
-            Token::Ident(_)
-            | Token::Hash(_)
+            Token::Ident(name) => *pointer_override |= name.eq_ignore_ascii_case("pointer-events"),
+            Token::Hash(_)
             | Token::IDHash(_)
             | Token::QuotedString(_)
             | Token::Number { .. }

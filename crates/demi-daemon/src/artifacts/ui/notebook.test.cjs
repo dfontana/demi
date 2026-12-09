@@ -1,0 +1,830 @@
+const assert = require('node:assert/strict');
+const {readFileSync} = require('node:fs');
+const {join} = require('node:path');
+const {setImmediate: nextTurn} = require('node:timers/promises');
+const {runInNewContext} = require('node:vm');
+const test = require('node:test');
+
+const SCRIPT = readFileSync(join(__dirname, 'notebook.js'), 'utf8');
+const NOTEBOOK = `N_${'n'.repeat(32)}`;
+const edition = {v: 1, notebook: NOTEBOOK, creator: 'creator', key: 'guide',
+  title: 'Field guide', page: 'guide.html', edition: '1', available: true};
+const paragraph = {node: 1, kind: 'paragraph', label: 'Paragraph 1', quote: 'after dusk', source: 'outline'};
+const whole = node => ({...paragraph, node, label: `Paragraph ${node}`});
+const tick = async () => {
+  // Drain fake-database opens and the serialized get/commit queue for two tabs.
+  for (let i = 0; i < 6; i++) await nextTurn();
+};
+
+// Minimal offline doubles. A get/put/commit holds a per-store queue; forced
+// failure aborts after staging the put. No harness, browser, disk or clipboard.
+function storage() {
+  const result = {rows: new Map(), created: false, writes: 0, refuse: false, modes: []};
+  let waiting = [];
+  const db = {
+    close() {},
+    createObjectStore() { result.created = true; },
+    transaction(_store, mode) {
+      result.modes.push(mode);
+      let requested, pending, aborted = false;
+      const tx = {
+        objectStore: () => ({
+          get(key) { requested = {key}; return requested; },
+          put(value) { pending = structuredClone(value); },
+        }),
+        abort() { aborted = true; },
+      };
+      waiting.push(() => {
+        requested.result = structuredClone(result.rows.get(requested.key));
+        requested.onsuccess();
+        if (!aborted && pending && result.refuse) {
+          tx.error = new DOMException('test quota', 'QuotaExceededError');
+          aborted = true;
+        }
+        if (aborted) tx.onabort();
+        else {
+          if (pending) { result.rows.set(pending.notebook, pending); result.writes++; }
+          tx.oncomplete();
+        }
+        waiting.shift();
+        if (waiting.length) setImmediate(waiting[0]);
+      });
+      if (waiting.length === 1) setImmediate(waiting[0]);
+      return tx;
+    },
+  };
+  result.open = () => {
+    const req = {result: db};
+    setImmediate(() => {
+      if (!result.created) {
+        let aborted = false;
+        req.transaction = {abort() { aborted = true; }};
+        req.onupgradeneeded();
+        if (aborted) { req.onerror(); return; }
+      }
+      req.onsuccess();
+    });
+    return req;
+  };
+  return result;
+}
+
+function events() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, listener) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(listener);
+    },
+    removeEventListener(type, listener) { listeners.get(type)?.delete(listener); },
+    emit(type, fields = {}) {
+      const e = {type, isTrusted: true, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; },
+        stopPropagation() { this.stopped = true; }, ...fields};
+      for (const listener of listeners.get(type) || []) listener(e);
+      return e;
+    },
+  };
+}
+
+function shell(indexedDB, meta = edition, anchor = paragraph, options = {}) {
+  const copies = [], marks = [], saved = [], reveals = [];
+  let legacyCalls = 0, pickCalls = 0, inClick = false, pointerHit;
+  const document = events();
+  function element(tag) {
+    return Object.assign({
+      tag, tagName: tag.toUpperCase(), textContent: '', value: '', children: [],
+      hidden: false, disabled: false, inert: false, attrs: {},
+      get isConnected() { return this === document.body || Boolean(this.parent?.isConnected); },
+      append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } },
+      replaceChildren(...nodes) { for (const n of this.children) n.parent = null; this.children = []; this.append(...nodes); },
+      setAttribute(name, value) { this.attrs[name] = value; },
+      remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; },
+      replaceWith(n) {
+        this.parent.children[this.parent.children.indexOf(this)] = n;
+        n.parent = this.parent;
+        this.parent = null;
+      },
+      focus(opts) {
+        if (this.parent?.inert || document.activeElement === this) return;
+        const old = document.activeElement;
+        document.activeElement = this;
+        this.focusOpts = opts;
+        old?.emit('blur');
+      },
+      select() { this.selected = true; },
+    }, events());
+  }
+  document.body = element('body');
+  document.createElement = element;
+  document.hasFocus = () => true;
+  document.getElementById = id => descendants(document.body).find(n => n.id === id);
+  document.elementFromPoint = () => pointerHit;
+  document.execCommand = (command) => {
+    if (!window.isSecureContext) assert.ok(inClick, 'plain HTTP copy must run in the trusted click stack');
+    assert.equal(command, 'copy');
+    assert.equal(document.activeElement.className, 'notebook-copy-buffer');
+    assert.ok(document.activeElement.selected);
+    legacyCalls++;
+    if (options.legacyThrows) throw new Error('clipboard unavailable');
+    if (options.legacyResult === true) copies.push(document.activeElement.value);
+    return options.legacyResult;
+  };
+  const window = Object.assign(events(), {
+    location: {pathname: `/r/${'s'.repeat(32)}/`}, indexedDB,
+    isSecureContext: options.secure ?? true,
+    navigator: {clipboard: {async writeText(text) {
+      if (options.clipboardRefused) throw new Error('clipboard denied');
+      copies.push(text);
+    }}},
+  });
+  runInNewContext(SCRIPT, {window, document, AbortController});
+  const notes = window.DemiNotebook.mount(meta, {
+    validateTarget: target => meta.available && target.edition === meta.edition && target.page === meta.page &&
+      [anchor, ...(options.targets ?? [])].some(a =>
+        ['node', 'kind', 'label', 'quote', 'context', 'start', 'end', 'from', 'through', 'digest']
+          .every(k => target[k] === a[k])),
+    requestPick() { pickCalls++; assert.equal(dialog(), undefined); return options.pickAvailable; },
+    markTarget(a) { marks.push(a.node); return true; },
+    clearTarget() { marks.push(null); },
+    savedChanged(anchors) { saved.push(Array.from(anchors, a => a.node)); },
+    canShowTarget() { return Boolean(options.canShow); },
+    showTarget(target, lease) { reveals.push({target, lease}); return true; },
+  });
+  const root = element('main');
+  root.id = 'review-app';
+  const mode = element('input');
+  mode.id = 'comment-mode';
+  const add = element('iframe');
+  root.append(add);
+  document.body.append(notes.button, mode, root);
+  const dialog = () => document.getElementById('demi-notebook');
+  const visible = (node) => Boolean(node && !node.hidden && (!node.parent || visible(node.parent)));
+  const text = () => descendants(document.body).filter(visible).map(n => n.textContent).join('\n');
+  const node = cls => descendants(dialog()).find(n => n.className === cls);
+  const findButton = label => descendants(dialog()).find(n => n.tag === 'button' &&
+    (n.attrs['aria-label'] || n.textContent) === label && visible(n));
+  const textareas = () => descendants(dialog()).filter(n => n.tag === 'textarea');
+  const labels = () => descendants(dialog()).filter(n => n.tag === 'button' && visible(n))
+    .map(n => n.attrs['aria-label'] || n.textContent);
+  const backdrop = () => descendants(document.body).find(n => n.className === 'notebook-backdrop');
+  const deliverClick = (target, fields) => {
+    inClick = true;
+    try {
+      const event = {target, detail: 0, ...fields};
+      if (dialog() && descendants(dialog()).includes(target) && dialog().emit('click', event).stopped) return;
+      return target.emit('click', event);
+    }
+    finally { inClick = false; }
+  };
+  const click = (label, fields) => {
+    const b = findButton(label);
+    assert.ok(b, `button ${label} exists; current contents: ${text()}`);
+    assert.ok(!b.disabled, `button ${label} enabled`);
+    return deliverClick(b, fields);
+  };
+  const pointer = (type, target, {hit = target, ...fields} = {}) => {
+    pointerHit = hit;
+    // A touch can keep its original target through implicit capture when the hit changes.
+    const event = {target, button: 0, isPrimary: true,
+      pointerId: 1, pointerType: 'mouse', clientX: 12, clientY: 24, ...fields};
+    if (dialog() && descendants(dialog()).includes(target)) dialog().emit(type, event);
+    return target.emit(type, event);
+  };
+  const tap = (target, fields) => {
+    pointer('pointerdown', target, fields);
+    pointer('pointerup', target, fields);
+    return deliverClick(target, {detail: 1});
+  };
+  const type = value => {
+    const field = node('notebook-editor');
+    field.value = value;
+    field.emit('input');
+  };
+  async function save(request) {
+    notes.add(anchor, add);
+    type(request);
+    click('Save');
+    await tick();
+  }
+  async function copyReport() {
+    click('Copy all');
+    await tick();
+    return copies.at(-1);
+  }
+  return {notes, root, add, mode, dialog, click, text, type, save, node, window, document, copies, marks, saved, reveals,
+    findButton, textareas, copyReport, labels, backdrop, deliverClick, pointer, tap,
+    open: () => deliverClick(notes.button),
+    outside: () => tap(backdrop()),
+    legacyCalls: () => legacyCalls,
+    pickCalls: () => pickCalls};
+}
+
+function descendants(node) { return node.children.flatMap(n => [n, ...descendants(n)]); }
+
+test('one nonmodal popover; Escape and outside restore focus without losing or retargeting the draft', async () => {
+  const db = storage();
+  const other = whole(2);
+  const s = shell(db, edition, paragraph, {targets: [other]});
+  await tick();
+  s.notes.button.emit('click', {isTrusted: false});
+  assert.equal(s.dialog(), undefined);
+  s.notes.add(paragraph, s.add);
+  assert.equal(s.dialog().attrs.role, 'dialog');
+  assert.equal(s.dialog().attrs['aria-modal'], undefined);
+  assert.ok(s.root.inert);
+  assert.equal(s.document.activeElement, s.node('notebook-editor'));
+  s.type('draft with\n\nblank line');
+  s.notes.add(other, s.add);
+  assert.match(s.text(), /Paragraph 1/);
+  const e = s.document.emit('keydown', {key: 'Escape'});
+  assert.ok(e.defaultPrevented);
+  assert.equal(s.dialog(), undefined);
+  assert.equal(s.root.inert, false);
+  assert.equal(s.document.activeElement, s.add);
+  assert.equal(db.created, false);
+  assert.ok(s.window.emit('beforeunload').defaultPrevented);
+
+  s.notes.add(other, s.add);
+  assert.match(s.text(), /Resume this draft before choosing another target/);
+  assert.match(s.text(), /Paragraph 1/);
+  assert.equal(s.node('notebook-editor').value, 'draft with\n\nblank line');
+  s.outside();
+  assert.equal(s.document.activeElement, s.add);
+  s.open();
+  assert.match(await s.copyReport(), /Unsaved draft.*Paragraph 1/);
+  s.click('Resume draft');
+  s.click('Save', {isTrusted: false});
+  assert.equal(db.writes, 0);
+  s.click('Save');
+  await tick();
+  assert.equal(s.dialog(), undefined);
+  assert.equal(s.document.activeElement, s.notes.button);
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].anchor.node, 1);
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].request, 'draft with\n\nblank line');
+  assert.ok(!s.window.emit('beforeunload').defaultPrevented);
+});
+
+test('trusted compatibility clicks from an earlier frame tap cannot operate the new editor', async () => {
+  const s = shell(storage());
+  await tick();
+  s.notes.add(paragraph, s.add);
+  const editor = s.dialog();
+  const field = s.node('notebook-editor');
+  s.type('keep this draft');
+  // The confirming contact happened in the frame, not on this new backdrop or button.
+  assert.ok(s.backdrop().emit('mousedown').defaultPrevented, 'compatibility mousedown must not blur the editor');
+  assert.ok(editor.emit('mousedown', {target: s.findButton('Cancel')}).defaultPrevented);
+  s.deliverClick(s.backdrop(), {detail: 1});
+  assert.ok(s.dialog() === editor, 'orphaned pointer click cannot dismiss the backdrop');
+  s.deliverClick(s.backdrop(), {detail: 0});
+  assert.ok(s.dialog() === editor, 'the non-interactive backdrop needs a fresh pointer press even at detail zero');
+  s.click('Cancel', {detail: 2});
+  assert.ok(s.dialog() === editor, 'orphaned pointer click cannot run Cancel');
+  assert.equal(s.document.activeElement, field);
+  assert.equal(field.value, 'keep this draft');
+
+  s.tap(s.backdrop(), {pointerType: 'touch'});
+  assert.equal(s.dialog(), undefined);
+  assert.equal(s.document.activeElement, s.add);
+  s.tap(s.notes.button);
+  s.click('Resume draft'); // Trusted keyboard/assistive activation has detail zero.
+  assert.equal(s.node('notebook-editor').value, 'keep this draft');
+  s.click('Cancel');
+  assert.doesNotMatch(s.text(), /Resume draft/);
+});
+
+test('tap-away needs a fresh primary press and release on the backdrop, not a swipe or cancellation', async () => {
+  const s = shell(storage());
+  await tick();
+  s.notes.add(paragraph, s.add);
+  const backdrop = s.backdrop();
+  const editor = s.dialog();
+  const pointer = (type, fields = {}, target = backdrop) => s.pointer(type, target, {pointerType: 'touch', ...fields});
+  for (const [reason, attempt] of [
+    ['no down on this backdrop', () => pointer('pointerup')],
+    ['not released', () => pointer('pointerdown')],
+    ['synthetic down', () => { pointer('pointerdown', {isTrusted: false}); pointer('pointerup'); }],
+    ['nonprimary down', () => { pointer('pointerdown', {isPrimary: false}); pointer('pointerup'); }],
+    ['not the left button', () => { pointer('pointerdown', {button: 2}); pointer('pointerup'); }],
+    ['down in the editor', () => { pointer('pointerdown', {}, editor); pointer('pointerup'); }],
+    ['released over the popup under implicit capture', () => {
+      pointer('pointerdown');
+      pointer('pointerup', {hit: editor});
+    }],
+    ['released by another pointer', () => { pointer('pointerdown'); pointer('pointerup', {pointerId: 2}); }],
+    ['release too far away', () => { pointer('pointerdown'); pointer('pointerup', {clientX: 50}); }],
+    ['swipe away and back', () => { pointer('pointerdown'); pointer('pointermove', {clientX: 50}); pointer('pointerup'); }],
+    ['pointer canceled', () => { pointer('pointerdown'); pointer('pointercancel'); pointer('pointerup'); }],
+  ]) {
+    attempt();
+    s.deliverClick(backdrop, {detail: 1});
+    assert.ok(s.dialog() === editor, reason);
+  }
+  pointer('pointerdown');
+  pointer('pointerup', {clientX: 14});
+  pointer('lostpointercapture');
+  s.deliverClick(backdrop, {isTrusted: false, detail: 1});
+  assert.equal(s.dialog(), editor);
+  s.deliverClick(backdrop, {detail: 1});
+  assert.equal(s.dialog(), undefined);
+});
+
+test('an untouched editor can be dismissed and a different target picked', async () => {
+  const db = storage();
+  const other = whole(2);
+  const s = shell(db, edition, paragraph, {targets: [other]});
+  s.notes.add(paragraph, s.add);
+  s.add.remove();
+  s.outside();
+  assert.equal(s.document.activeElement, s.mode, 'frame gone: focus falls back to Comment mode');
+  s.notes.add(other, s.mode);
+  assert.match(s.text(), /Paragraph 2/);
+  s.type('new pick');
+  s.click('Save');
+  await tick();
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].anchor.node, 2);
+});
+
+test('Add has only Save and Cancel; Cancel dismisses and clears the editor mark without a write', async () => {
+  const db = storage();
+  const s = shell(db);
+  await tick();
+  s.notes.add(paragraph, s.add);
+  s.type('Keep me on the leaf');
+  assert.match(s.text(), /Paragraph 1/);
+  assert.deepEqual(s.labels(), ['Cancel', 'Save']);
+  assert.equal(s.findButton('Save').className, 'notebook-primary');
+  assert.doesNotMatch(s.text(), /^Comment$/m);
+  assert.equal(s.textareas().length, 1);
+  assert.equal(s.node('notebook-editor').attrs['aria-label'], 'Comment');
+  s.click('Cancel');
+  assert.equal(s.dialog(), undefined);
+  assert.deepEqual(s.marks, [1, null]);
+  s.open();
+  assert.equal(s.findButton('Resume draft'), undefined);
+  assert.equal(db.writes, 0);
+});
+
+test('edits and clear update committed records only and keep numbering across reload', async () => {
+  const db = storage();
+  const s = shell(db);
+  s.open();
+  await tick();
+  assert.match(s.text(), /No comments yet/);
+  assert.equal(db.created, false, 'reading an empty notebook does not create storage');
+  s.outside();
+  await s.save('first');
+  const reopened = shell(db);
+  reopened.open();
+  await tick();
+  reopened.click('Edit #1');
+  reopened.type('edited');
+  reopened.outside();
+  reopened.open();
+  assert.match(await reopened.copyReport(), /Unsaved edit of #1.*\n[\s\S]*edited/);
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].request, 'first');
+  assert.doesNotMatch(reopened.text(), /Clear comments/);
+  reopened.click('Resume draft');
+  reopened.click('Save');
+  await tick();
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].request, 'edited');
+  const marksBeforeClear = reopened.marks.slice();
+  reopened.click('Clear comments');
+  assert.equal(reopened.document.getElementById('demi-notebook-heading').textContent, 'Are you sure?');
+  assert.deepEqual(reopened.labels(), ['Cancel', 'Yes']);
+  assert.equal(reopened.findButton('Yes').className, 'notebook-primary');
+  assert.equal(reopened.document.activeElement.textContent, 'Cancel');
+  reopened.click('Cancel');
+  assert.doesNotMatch(reopened.text(), /Are you sure\?/);
+  assert.equal(reopened.document.activeElement.textContent, 'Clear comments');
+  assert.deepEqual(reopened.marks, marksBeforeClear, 'Cancel does not clear the active mark');
+  reopened.click('Clear comments');
+  reopened.outside();
+  reopened.open();
+  assert.doesNotMatch(reopened.text(), /Are you sure\?/);
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].number, 1);
+  reopened.click('Clear comments');
+  reopened.click('Yes');
+  await tick();
+  assert.deepEqual(db.rows.get(NOTEBOOK).notes, []);
+  assert.deepEqual(reopened.saved, [[1], [1], []]);
+  assert.deepEqual(reopened.marks, [...marksBeforeClear, null], 'Clear also clears the active mark');
+  reopened.outside();
+  await reopened.save('second');
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].number, 2);
+  const recreated = shell(db, {...edition, notebook: `N_${'x'.repeat(32)}`});
+  await tick();
+  recreated.open();
+  assert.match(recreated.text(), /No comments yet/);
+});
+
+test('Delete exists only in Edit, confirms exactly one number, preserves drafts on dismissal and reports committed marks', async () => {
+  const db = storage();
+  const other = whole(2);
+  const s = shell(db, edition, paragraph, {targets: [other]});
+  await s.save('first');
+  s.notes.add(other, s.add);
+  s.type('second');
+  s.click('Save');
+  await tick();
+  s.open();
+  const pencil = s.findButton('Edit #1');
+  assert.equal(pencil.parent.className, 'notebook-row');
+  assert.deepEqual(pencil.parent.children.map(n => n.textContent), ['✎', '#1', 'Paragraph 1']);
+  assert.equal(s.findButton('Delete'), undefined);
+  s.click('Edit #2');
+  assert.deepEqual(s.labels(), ['Delete', 'Cancel', 'Save']);
+  s.type('second, unsaved');
+  s.click('Delete');
+  assert.match(s.text(), /Delete comment #2\?/);
+  assert.match(s.text(), /Unsaved edits.*discarded/);
+  assert.deepEqual(s.labels(), ['Cancel', 'Yes']);
+  assert.equal(s.findButton('Yes').className, 'notebook-primary');
+  assert.equal(s.document.activeElement.textContent, 'Cancel');
+  assert.equal(s.textareas().length, 0);
+  s.click('Cancel');
+  assert.equal(s.node('notebook-editor').value, 'second, unsaved');
+  s.click('Delete');
+  s.document.emit('keydown', {key: 'Escape'});
+  s.open();
+  assert.deepEqual(s.labels(), ['Copy all', 'Resume draft', 'Cancel']);
+  s.click('Resume draft');
+  assert.equal(s.node('notebook-editor').value, 'second, unsaved');
+  assert.equal(db.writes, 2);
+  s.click('Delete');
+  s.click('Yes', {isTrusted: false});
+  assert.equal(db.writes, 2);
+  s.click('Yes');
+  assert.deepEqual(s.saved, [[], [1], [1, 2]], 'not reported before the storage commit');
+  await tick();
+  const {next, revision, notes} = db.rows.get(NOTEBOOK);
+  assert.deepEqual(notes.map(n => n.number), [1]);
+  assert.deepEqual(notes.map(n => n.request), ['first']);
+  assert.equal(next, 3);
+  assert.equal(revision, 3);
+  assert.deepEqual(s.saved, [[], [1], [1, 2], [1]]);
+  assert.equal(s.marks.at(-1), null, 'confirmed delete clears its editor mark');
+  s.click('Edit #1');
+  s.click('Delete');
+  s.click('Yes');
+  await tick();
+  assert.deepEqual(s.saved.at(-1), []);
+  assert.equal(s.marks.at(-1), null);
+  assert.match(s.text(), /No comments yet/);
+});
+
+test('stale delete does not remove a newer revision or lose its draft', async () => {
+  const db = storage();
+  const first = shell(db);
+  await first.save('original');
+  const stale = shell(db);
+  first.open();
+  stale.open();
+  await tick();
+  stale.click('Edit #1');
+  stale.type('do not silently lose this draft');
+  stale.click('Delete');
+  first.click('Edit #1');
+  first.type('newer revision');
+  first.click('Save');
+  await tick();
+  stale.click('Yes');
+  await tick();
+  assert.match(stale.text(), /changed in another tab/);
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].request, 'newer revision');
+  assert.deepEqual(stale.saved, [[1]]);
+  stale.click('Cancel');
+  assert.equal(stale.node('notebook-editor').value, 'do not silently lose this draft');
+});
+
+test('Clear preserves an unrelated unsaved add draft', async () => {
+  const db = storage();
+  const other = whole(2);
+  const s = shell(db, edition, paragraph, {targets: [other]});
+  await s.save('first');
+  s.notes.add(other, s.add);
+  s.type('unrelated draft');
+  s.outside();
+  s.open();
+  s.click('Clear comments');
+  assert.deepEqual(s.labels(), ['Cancel', 'Yes']);
+  s.click('Cancel');
+  s.click('Clear comments');
+  s.click('Yes');
+  await tick();
+  assert.deepEqual(s.saved.at(-1), []);
+  assert.equal(db.rows.get(NOTEBOOK).notes.length, 0);
+  assert.match(await s.copyReport(), /Unsaved draft.*Paragraph 2[\s\S]*unrelated draft/);
+  s.click('Resume draft');
+  assert.equal(s.node('notebook-editor').value, 'unrelated draft');
+  s.outside();
+  s.open();
+  s.click('Cancel');
+  assert.match(s.text(), /No comments yet/);
+  assert.ok(!s.window.emit('beforeunload').defaultPrevented);
+});
+
+test('earlier edition never guesses; explicit reattachment retains the earliest quotation and number', async () => {
+  const db = storage();
+  const old = shell(db);
+  await old.save('Clarify the time.');
+  const moved = {...whole(4), quote: 'after dusk (updated)', source: 'rendered'};
+  const next = shell(db, {...edition, edition: '2'}, moved);
+  next.open();
+  await tick();
+  assert.match(next.text(), /From an earlier version/);
+  next.click('Edit #1');
+  assert.deepEqual(next.marks, [], 'no highlighting for old anchors');
+  next.click('Cancel');
+  next.click('Reattach #1…');
+  assert.equal(next.pickCalls(), 1);
+  assert.equal(next.dialog(), undefined);
+  next.notes.add(moved, next.add);
+  assert.match(next.text(), /Saved target[\s\S]*after dusk\nNew target[\s\S]*after dusk \(updated\)/);
+  assert.equal(db.writes, 1);
+  next.outside();
+  next.open();
+  next.click('Review new target');
+  next.click('Keep saved target');
+  assert.equal(db.writes, 1);
+  next.click('Reattach #1…');
+  next.notes.add(moved, next.add);
+  next.click('Reattach #1');
+  await tick();
+  const note = db.rows.get(NOTEBOOK).notes[0];
+  assert.equal(note.original.edition, '1');
+  assert.equal(note.original.quote, 'after dusk');
+  assert.equal(note.anchor.edition, '2');
+  assert.equal(note.anchor.node, 4);
+  assert.equal(note.number, 1);
+  assert.match(await next.copyReport(), /Quote:\nafter dusk \(updated\)\n/);
+  assert.deepEqual(next.saved, [[1], [4]]);
+  assert.equal(next.marks.at(-1), null, 'committed reattachment leaves only its saved mark');
+  const unavailable = shell(db, {...edition, available: false});
+  unavailable.open();
+  await tick();
+  assert.match(unavailable.text(), /From an earlier version/);
+  assert.doesNotMatch(unavailable.text(), /Reattach #1…/);
+});
+
+test('cannot overwrite data on cross-tab conflict, quota refusal or unsupported schema; draft is selectable', async () => {
+  const db = storage();
+  const first = shell(db), second = shell(db);
+  await tick();
+  await Promise.all([first.save('committed'), second.save('stale tab comment')]);
+  assert.equal(db.writes, 1);
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].request, 'committed');
+  assert.match(second.text(), /changed in another tab/);
+  second.outside();
+  second.open();
+  const stale = await second.copyReport();
+  assert.match(stale, /Unsaved draft[\s\S]*stale tab comment/);
+  assert.doesNotMatch(stale, /#1 —/);
+  assert.deepEqual(second.saved, [[]]);
+
+  const quota = shell(db);
+  db.refuse = true;
+  await quota.save('not committed');
+  assert.equal(db.writes, 1);
+  assert.match(quota.text(), /Copy your draft before closing this tab/);
+  quota.outside();
+  quota.open();
+  assert.match(await quota.copyReport(), /committed[\s\S]*Unsaved draft[\s\S]*not committed/);
+  assert.deepEqual(quota.saved, [[1]]);
+
+  db.rows.set(NOTEBOOK, {notebook: NOTEBOOK, v: 99, undecodable: true});
+  const unreadable = shell(db);
+  await unreadable.save('draft after failure');
+  assert.equal(db.writes, 1);
+  assert.equal(db.rows.get(NOTEBOOK).v, 99);
+  assert.match(unreadable.text(), /Existing data was not overwritten/);
+});
+
+test('v1 detached/redacted anchors remain readable and editable under the unchanged notebook identity', async () => {
+  const db = storage();
+  db.created = true;
+  db.rows.set(NOTEBOOK, {
+    v: 1, notebook: NOTEBOOK, creator: edition.creator, key: edition.key, next: 7, revision: 4,
+    notes: [{number: 5, anchor: {...paragraph, node: null, page: '[private link omitted]',
+      quote: '[private link omitted]', edition: '1'}, request: 'old record'}],
+  });
+  const s = shell(db);
+  s.open();
+  await tick();
+  assert.match(s.text(), /No verified target/);
+  s.click('Edit #5');
+  s.type('edited without rewriting legacy anchor');
+  s.click('Save');
+  await tick();
+  const value = db.rows.get(NOTEBOOK);
+  assert.equal(value.revision, 5);
+  assert.equal(value.next, 7);
+  assert.equal(value.notes[0].number, 5);
+  assert.equal(value.notes[0].anchor.quote, '[private link omitted]');
+  assert.equal(value.notes[0].request, 'edited without rewriting legacy anchor');
+});
+
+test('Copy all is in the header; exact export keeps links, markup, blank lines, spacing and Unicode', async () => {
+  const db = storage();
+  const excerpt = '  did you see https://example.invalid?\n\n>Yes. 🌿 ';
+  const request = '  # Heading\n> [x](https://example.test/)\n<code>@example</code>\n\nleave whitespace  ';
+  const target = {...paragraph, quote: excerpt};
+  const s = shell(db, edition, target);
+  await s.save(request);
+  s.open();
+  assert.equal(s.findButton('Copy all').parent.className, 'notebook-header');
+  assert.equal(s.textareas().length, 0);
+  assert.doesNotMatch(s.text(), /Copy preview/);
+  s.click('Copy all', {isTrusted: false});
+  assert.deepEqual(s.copies, []);
+  const exact = await s.copyReport();
+  assert.equal(exact, `Comments on Field guide\nCreator: creator | Key: guide\n\n#1 — Paragraph 1\nQuote:\n${excerpt}\nComment:\n${request}\n`);
+  assert.ok(!exact.includes(s.window.location.pathname));
+  assert.equal(s.textareas().length, 0);
+  assert.match(s.text(), /Copied\./);
+  assert.equal(s.legacyCalls(), 0);
+});
+
+test('nonsecure clipboard fallback runs synchronously and only boolean true counts as success', async () => {
+  const db = storage();
+  const first = shell(db);
+  await first.save('manual-transfer only');
+  first.open();
+  const exact = await first.copyReport();
+  for (const [opts, success] of [[{legacyResult: true}, true], [{legacyResult: false}, false],
+    [{legacyResult: 1}, false], [{legacyThrows: true}, false]]) {
+    const s = shell(db, edition, paragraph, {secure: false, ...opts});
+    s.open();
+    await tick();
+    s.tap(s.findButton('Copy all'));
+    assert.equal(s.legacyCalls(), 1, 'ran before returning from the click');
+    assert.deepEqual(s.copies, success ? [exact] : []);
+    assert.equal(s.textareas().length, success ? 0 : 1);
+    if (success) assert.match(s.text(), /Copied\./);
+    else {
+      assert.match(s.text(), /Not copied\. Copy the selected text manually/);
+      assert.ok(s.node('notebook-report').selected);
+      assert.ok(s.node('notebook-report').readOnly);
+      assert.equal(s.node('notebook-report').value, exact);
+      assert.equal(s.document.activeElement, s.node('notebook-report'));
+    }
+  }
+  for (const legacyResult of [true, false]) {
+    const denied = shell(db, edition, paragraph, {clipboardRefused: true, legacyResult});
+    denied.open();
+    await tick();
+    denied.click('Copy all');
+    await tick();
+    assert.equal(denied.legacyCalls(), 1, 'the browser decides whether legacy copy is still permitted');
+    assert.deepEqual(denied.copies, legacyResult ? [exact] : []);
+    assert.equal(denied.textareas().length, legacyResult ? 0 : 1);
+    assert.match(denied.text(), legacyResult ? /Copied\./ : /Not copied/);
+    if (!legacyResult) assert.ok(denied.node('notebook-report').selected);
+  }
+  const dismissed = shell(db, edition, paragraph, {clipboardRefused: true, legacyResult: true});
+  dismissed.open();
+  await tick();
+  dismissed.click('Copy all');
+  dismissed.outside();
+  await tick();
+  assert.equal(dismissed.legacyCalls(), 0, 'never select text from a list that closed during native copy');
+});
+
+const showFirst = 'Show reference for #1: Paragraph 1';
+
+test('saved request is a literal multiline quotation; native reference occupies the separate target slot', async () => {
+  const db = storage();
+  const other = whole(2);
+  const s = shell(db, edition, paragraph, {canShow: true, targets: [other]});
+  const request = '<em>Count</em>\n\nwith spaces  ';
+  await s.save(request);
+  s.notes.add(other, s.add);
+  s.type('draft stays local');
+  s.outside();
+  s.open();
+  const show = s.findButton(showFirst);
+  assert.equal(show.type, 'button');
+  assert.equal(show.textContent, 'Paragraph 1');
+  assert.equal(show.parent.className, 'notebook-row');
+  const quote = show.parent.parent.children[1];
+  assert.equal(quote.tag, 'blockquote');
+  assert.equal(quote.className, 'notebook-quote notebook-request');
+  assert.equal(quote.textContent, request);
+  assert.equal(quote.dir, 'auto');
+  s.click(showFirst, {isTrusted: false});
+  assert.deepEqual(s.reveals, []);
+  s.click(showFirst);
+  const {target, lease} = s.reveals[0];
+  assert.equal(target.quote, 'after dusk');
+  assert.equal(s.pickCalls(), 0);
+  assert.equal(s.document.activeElement, show);
+  const before = db.modes.length;
+  assert.equal(await lease.verify(), true);
+  assert.deepEqual(db.modes.slice(before), ['readonly']);
+  assert.equal(lease.close(), true);
+  assert.equal(s.root.inert, false);
+  assert.equal(s.dialog(), undefined);
+  assert.notEqual(s.document.activeElement, s.notes.button, 'reveal dismissal does not restore its invoker');
+  assert.equal(db.writes, 1);
+  s.open();
+  s.click('Resume draft');
+  assert.equal(s.node('notebook-editor').value, 'draft stays local');
+});
+
+test('reference action is absent for old, unverifiable, detached, or unavailable targets', async () => {
+  const db = storage();
+  await shell(db).save('Saved.');
+  for (const [meta, target, options, status] of [
+    [{...edition, edition: '2'}, paragraph, {canShow: true}, 'From an earlier version'],
+    [{...edition, available: false}, paragraph, {canShow: true}, 'No verified target'],
+    [edition, {...paragraph, quote: 'changed target'}, {canShow: true}, 'No verified target'],
+    [edition, paragraph, {}, 'Paragraph 1'],
+  ]) {
+    const s = shell(db, meta, target, options);
+    await tick();
+    s.open();
+    assert.ok(s.text().includes(status));
+    assert.equal(s.findButton(showFirst), undefined);
+  }
+  const record = db.rows.get(NOTEBOOK);
+  const verified = shell(db, edition, paragraph, {canShow: true});
+  await tick();
+  verified.open();
+  verified.findButton(showFirst).focus();
+  verified.notes.hideReferences();
+  assert.equal(verified.findButton(showFirst), undefined);
+  assert.equal(verified.document.activeElement.tag, 'strong');
+  assert.equal(verified.document.activeElement.textContent, 'Paragraph 1');
+  assert.ok(verified.document.activeElement.focusOpts.preventScroll);
+  record.notes[0].anchor.node = null;
+  const detached = shell(db, edition, paragraph, {canShow: true});
+  await tick();
+  detached.open();
+  assert.match(detached.text(), /No verified target/);
+  assert.equal(detached.findButton(showFirst), undefined);
+});
+
+test('reference recheck rejects changed revision, changed same-revision record, and corrupt storage', async () => {
+  for (const [change, message] of [
+    [r => { r.revision++; }, /changed in another tab/],
+    [r => { r.notes[0].request = 'replaced'; }, /changed in another tab/],
+    [r => { r.v = 99; }, /could not be read/],
+  ]) {
+    const db = storage();
+    const s = shell(db, edition, paragraph, {canShow: true});
+    await s.save('Original.');
+    s.open();
+    s.click(showFirst);
+    const {lease} = s.reveals[0];
+    assert.equal(await lease.verify(), true);
+    change(db.rows.get(NOTEBOOK));
+    assert.equal(await lease.verify(), false);
+    assert.equal(lease.close(), false);
+    assert.ok(s.dialog());
+    assert.match(s.text(), message);
+    assert.equal(s.findButton(showFirst), undefined);
+    assert.equal(db.writes, 1);
+  }
+});
+
+test('dismissing, changing view, and moving focus drop pending reference leases', async () => {
+  const db = storage();
+  const s = shell(db, edition, paragraph, {canShow: true});
+  await s.save('Original.');
+  for (const change of [() => s.outside(), () => s.click('Edit #1'), () => s.mode.focus()]) {
+    if (!s.dialog()) s.open();
+    s.click(showFirst);
+    const {lease} = s.reveals.at(-1);
+    const verifying = lease.verify();
+    change();
+    assert.equal(lease.signal.aborted, true);
+    assert.equal(await verifying, false);
+    assert.equal(lease.close(), false);
+    if (s.dialog()) s.outside();
+  }
+  assert.equal(db.writes, 1);
+});
+
+test('verifies ranges and preserves UTF-16 offsets, line spans and blank lines', async () => {
+  const db = storage();
+  const ranged = {node: 1, kind: 'selection', label: 'Selection in Paragraph 1', quote: '🌿',
+    context: 'See 🌿.', start: 4, end: 6, source: 'rendered'};
+  const s = shell(db, edition, ranged);
+  s.notes.add({...ranged, quote: 'wrong'}, s.add);
+  assert.match(s.text(), /This target changed/);
+  s.outside();
+  s.notes.add({...ranged, quote: 'x'.repeat(8193)}, s.add);
+  assert.match(s.text(), /This quote is too long/);
+  s.outside();
+  assert.equal(db.created, false);
+  await s.save('Confirm plant.');
+  assert.equal(db.rows.get(NOTEBOOK).notes[0].anchor.end, 6);
+  const lines = {node: 1, kind: 'lines', label: 'Logical lines 1–3', quote: 'hello\n\nworld', from: 1, through: 3};
+  const txt = shell(db, {...edition, page: 'notes.txt', edition: '2'}, lines);
+  await txt.save('Blank line is intentional.');
+  const a = db.rows.get(NOTEBOOK).notes[1].anchor;
+  assert.equal(a.quote, 'hello\n\nworld');
+  assert.equal(a.through, 3);
+  txt.open();
+  assert.match(await txt.copyReport(), /hello\n\nworld\n/);
+});
