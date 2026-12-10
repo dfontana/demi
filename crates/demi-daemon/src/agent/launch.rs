@@ -4,7 +4,7 @@ use super::{Actor, PI_EXITED_BEFORE_REPLY, Stdio};
 use crate::admission::{LaunchIntent, Prompt};
 use crate::journal::Journal;
 use crate::paths::{events_log, launch_json, stderr_log};
-use crate::registry::WorkspaceState;
+use crate::registry::{AgentRecord, WorkspaceState};
 use crate::util::{Result, ctx};
 use crate::{attach, guard, workspace};
 use demi_adapters::command::HarnessCommand;
@@ -24,7 +24,11 @@ use tokio::time::{Duration, timeout};
 /// send retains its last prompt for the caller's correlated receipt.
 pub(super) enum LaunchPrompts {
     All,
-    RetainLast { resume_notice: Option<String> },
+    /// Wake the writer for a result or request, not for held owner input.
+    Delivery,
+    RetainLast {
+        resume_notice: Option<String>,
+    },
 }
 
 impl LaunchPrompts {
@@ -117,9 +121,26 @@ impl Actor {
         if rec.lifecycle != Lifecycle::Starting {
             return Ok(());
         }
-        self.prepare_workspace().await?;
         let resume_notice = prompts.take_sender_prompt(&mut intent);
-        if let Err(error) = self.prepare_workspace_for_turn().await {
+        // Until this returns, no task or held prompt has been submitted. A
+        // refused launch and a failed workspace preflight have the same retry boundary.
+        let start = async {
+            self.prepare_workspace().await?;
+            self.prepare_workspace_for_turn().await?;
+            self.launch().await?;
+            // A promptless launch is idle. Also publish idle before the first slash
+            // preflight so refusal can't strand the row in Starting.
+            if intent
+                .prompt
+                .as_ref()
+                .is_none_or(|p| p.text.trim_start().starts_with('/'))
+            {
+                self.set_run_status(RunStatus::Idle)?;
+                self.d.publish_row(&self.id);
+            }
+            Ok::<_, String>(())
+        };
+        if let Err(error) = start.await {
             // The synchronous sender retries its own text. Keep only the
             // original interruption notice, which Failed won't regenerate.
             if let Some(text) = resume_notice {
@@ -130,19 +151,10 @@ impl Actor {
                 }]);
             }
             let _gate = self.d.admission.lock().unwrap();
-            self.d.hold_unstarted(&rec, intent, true)?;
+            self.d.hold_unstarted(&rec, intent, true).map_err(|hold| {
+                format!("{error}; could not preserve unsubmitted prompts: {hold}")
+            })?;
             return Err(error);
-        }
-        self.launch().await?;
-        // A promptless launch is idle. Also publish idle before the first slash
-        // preflight so refusal can't strand the row in Starting.
-        if intent
-            .prompt
-            .as_ref()
-            .is_none_or(|p| p.text.trim_start().starts_with('/'))
-        {
-            self.set_run_status(RunStatus::Idle)?;
-            self.d.publish_row(&self.id);
         }
         for prompt in intent.prompt.into_iter().chain(intent.followups) {
             self.send_running(prompt, Disposition::Sent, None, InputPolicy::Staged);
@@ -150,53 +162,22 @@ impl Actor {
         Ok(())
     }
 
-    pub(super) async fn relaunch_for_delivery(&mut self) -> Result<bool> {
-        let rec = self.record()?;
-        let repo = self.d.writer_repo(&rec).await?;
-        if !self.d.submit_for_delivery(&self.id, repo.as_deref())? {
-            return Ok(false);
-        }
-        self.launch_admitted(
-            LaunchIntent {
-                prompt: None,
-                followups: Vec::new(),
-            },
-            LaunchPrompts::All,
-        )
-        .await
-    }
-
-    pub(super) async fn relaunch(&mut self, prompt: Option<Prompt>) -> Result<bool> {
-        let rec = self.record()?;
-        let repo = self.d.writer_repo(&rec).await?;
-        let intent = LaunchIntent {
-            prompt,
-            followups: Vec::new(),
-        };
-        self.submit_launch(repo.as_deref(), intent, LaunchPrompts::All)
-            .await
-    }
-
-    /// Admission persists/merges the complete intent before prompt ownership
-    /// differs for an immediate send. Placement always comes from the same
-    /// durable dispatch decision, not the producer of this launch intent.
-    pub(super) async fn submit_launch(
+    /// A capacity-queued relaunch owns its complete intent. Only an explicit
+    /// Send or Resume claims earlier held input; an unattended wake does not.
+    pub(super) async fn relaunch(
         &mut self,
-        repo: Option<&std::path::Path>,
+        rec: &AgentRecord,
         mut intent: LaunchIntent,
         prompts: LaunchPrompts,
     ) -> Result<bool> {
-        if !self.d.submit(&self.id, repo, &mut intent)? {
+        let repo = self.d.writer_repo(rec).await?;
+        let take_held = !matches!(prompts, LaunchPrompts::Delivery);
+        if !self
+            .d
+            .submit(&self.id, repo.as_deref(), &mut intent, take_held)?
+        {
             return Ok(false);
         }
-        self.launch_admitted(intent, prompts).await
-    }
-
-    async fn launch_admitted(
-        &mut self,
-        intent: LaunchIntent,
-        prompts: LaunchPrompts,
-    ) -> Result<bool> {
         if let Err(error) = self.execute_launch(intent, prompts).await {
             self.fail(error.clone());
             return Err(error);

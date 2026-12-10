@@ -165,6 +165,37 @@ fn staged_batch(w: &World, seed: &str, held: &[String]) {
 }
 
 #[test]
+fn failed_queued_launch_keeps_accepted_input_for_explicit_resume() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    w.expect_case("worker", vec![start("occupy slot")]);
+    let holder = c.spawn(&w.path("work"), "occupy slot");
+    c.working(&holder);
+    let cwd = w.path("moved-before-admission");
+    fs::create_dir(&cwd).unwrap();
+    let worker = c.spawn_named(&cwd, "original task", "later");
+    assert_eq!(
+        c.ok("agents.send", json!({"id":worker,"text":"accepted note"})),
+        "queued"
+    );
+    fs::remove_dir(&cwd).unwrap();
+    c.ok("agents.stop", json!({"id":holder,"mode":"kill"}));
+    let row = c.until(&worker, "launch refused", |r| {
+        r["lifecycle"]["state"] == "failed"
+    });
+    assert_eq!(row["held"], 2, "no prompt reached Pi: {row}");
+
+    fs::create_dir(&cwd).unwrap();
+    staged_batch(&w, "original task", &["accepted note".into()]);
+    w.ok(&["agent", "resume", "later"]);
+    c.idle(&worker);
+    assert_eq!(c.user_texts(&worker), ["original task", "accepted note"]);
+    assert!(c.row(&worker).get("held").is_none());
+}
+
+#[test]
 fn send_after_cancelling_queued_isolated_dispatch_provisions_the_original_pin() {
     let mut w = World::new();
     w.limits(1, 1);

@@ -72,12 +72,16 @@ impl Actor {
                 return Err(AGENT_STOPPING.into());
             }
             if self.conn.is_none() {
-                if !matches!(self.record()?.lifecycle, Lifecycle::Parked { .. }) {
+                let rec = self.record()?;
+                if !matches!(rec.lifecycle, Lifecycle::Parked { .. }) {
                     return Err("parent is not running or parked".into());
                 }
                 // The delivery row remains pending while its parent's idle
                 // relaunch queues; do not store/replay a second prompt intent.
-                if !self.relaunch_for_delivery().await? {
+                if !self
+                    .relaunch(&rec, LaunchIntent::default(), LaunchPrompts::Delivery)
+                    .await?
+                {
                     return Err("parent relaunch queued for capacity".into());
                 }
             } else if self.compacting() || self.draining_compaction_queue() {
@@ -621,7 +625,6 @@ impl Actor {
                 if let Some(resume) = &resume {
                     prompt.text = format!("{resume}\n\n{}", prompt.text);
                 }
-                let repo = self.d.writer_repo(&rec).await?;
                 let intent = match task {
                     Some(task) => LaunchIntent {
                         prompt: Some(Prompt {
@@ -637,8 +640,8 @@ impl Actor {
                     },
                 };
                 if !self
-                    .submit_launch(
-                        repo.as_deref(),
+                    .relaunch(
+                        &rec,
                         intent,
                         LaunchPrompts::RetainLast {
                             resume_notice: resume,
@@ -781,12 +784,15 @@ impl Actor {
             // A cancelled, never-launched dispatch still has its original task.
             (self.launch == 0).then(|| rec.spec.task.clone()).flatten()
         });
-        self.relaunch(resume.map(|text| Prompt {
-            text,
-            mode: SendMode::Auto,
-            origin: Origin::Demi,
-        }))
-        .await?;
+        let intent = LaunchIntent {
+            prompt: resume.map(|text| Prompt {
+                text,
+                mode: SendMode::Auto,
+                origin: Origin::Demi,
+            }),
+            ..Default::default()
+        };
+        self.relaunch(&rec, intent, LaunchPrompts::All).await?;
         Ok(())
     }
 

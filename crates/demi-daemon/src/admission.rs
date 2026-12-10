@@ -22,7 +22,7 @@ pub struct Prompt {
     pub origin: Origin,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LaunchIntent {
     pub prompt: Option<Prompt>,
     /// Messages sent while the agent was queued, delivered in order after
@@ -206,25 +206,6 @@ impl Daemon {
     /// Messages held by an earlier queued stop join `intent` here (see
     /// [`LaunchIntent::merge_held`]); a queued intent keeps them durably.
     pub(crate) fn submit(
-        &self,
-        id: &AgentId,
-        repo: Option<&Path>,
-        intent: &mut LaunchIntent,
-    ) -> Result<bool> {
-        self.submit_intent(id, repo, intent, true)
-    }
-
-    /// A result/request can wake a parked writer, but it is not an explicit
-    /// Send or Resume for owner input left in the held list.
-    pub(crate) fn submit_for_delivery(&self, id: &AgentId, repo: Option<&Path>) -> Result<bool> {
-        let mut intent = LaunchIntent {
-            prompt: None,
-            followups: Vec::new(),
-        };
-        self.submit_intent(id, repo, &mut intent, false)
-    }
-
-    fn submit_intent(
         &self,
         id: &AgentId,
         repo: Option<&Path>,

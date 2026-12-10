@@ -2750,12 +2750,8 @@ mod tests {
                 .unwrap_err()
                 .contains("not been proved")
         );
-        let mut intent = LaunchIntent {
-            prompt: None,
-            followups: Vec::new(),
-        };
         assert!(
-            d.submit(&rec.id, None, &mut intent)
+            d.submit(&rec.id, None, &mut LaunchIntent::default(), true)
                 .unwrap_err()
                 .contains("not been proved")
         );
