@@ -188,6 +188,10 @@ fn failed_queued_launch_keeps_accepted_input_for_explicit_resume() {
     assert_eq!(row["held"], 2, "no prompt reached Pi: {row}");
 
     fs::create_dir(&cwd).unwrap();
+    w.restart();
+    let mut c = w.client();
+    assert_eq!(c.row(&worker)["held"], 2);
+    assert!(!w.agent_dir(&worker).join("launch.2.json").exists());
     staged_batch(&w, "original task", &["accepted note".into()]);
     w.ok(&["agent", "resume", "later"]);
     c.idle(&worker);
