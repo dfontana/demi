@@ -390,8 +390,8 @@ fn code_and_tool_text_keep_newlines_and_skip_block_and_diff_gutters() {
         }),
     }]);
     view.expanded.insert(1);
-    view.layout(14);
-    let rows = view.visible_copy_rows(100);
+    view.prepare(14);
+    let rows: Vec<_> = view.visible_copy_rows(100).cloned().collect();
     assert_eq!(all(&rows[1..]), "long line of output\n\nnext");
     assert!(
         rows[1..]

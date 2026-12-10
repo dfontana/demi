@@ -1,9 +1,9 @@
 //! Transcript layout with per-item line cache, expand/collapse state and row hit-testing.
-//! Because every rendered `Line` fits the width, screen row y maps to `rows[scroll + y]`.
+//! Prewrapped lines and placed item ranges map each screen row to the cached render.
 use crate::graphics::{Gfx, Kitty, Placement};
 use crate::model::{Item, ItemBody, ItemId, Level};
 use crate::project::{self, Activity, Groups, Projection, Scope, SourceIndex};
-use crate::selection::{CopyRow, Row};
+use crate::selection::{CopyRow, Row, selected_text_from};
 use crate::theme;
 use crate::wrap::{truncate, wrap_rows, wrap_rows_indent};
 use demi_protocol::chat::ChatBlockKey;
@@ -12,6 +12,7 @@ use demi_protocol::ids::AgentId;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,19 +25,22 @@ pub(crate) enum Hit {
 struct Placed {
     id: ItemId,
     start: usize,
-    heading: usize,
-    len: usize,
-    body_start: usize,
-    body_len: usize,
-    gutter: Option<std::ops::Range<usize>>,
-    indicator: Option<std::ops::Range<usize>>,
-    auto_body: bool,
+    separator: bool,
+    rendered: Arc<Rendered>,
     tool: bool,
     excerpt: bool,
     chat_selectable: bool,
 }
 
 impl Placed {
+    fn first_row(&self) -> usize {
+        self.start - usize::from(self.separator)
+    }
+
+    fn end(&self) -> usize {
+        self.start + self.rendered.lines.len()
+    }
+
     fn focusable(&self) -> bool {
         self.tool || self.excerpt || self.chat_selectable
     }
@@ -44,7 +48,7 @@ impl Placed {
     fn focus_row(&self) -> usize {
         self.start
             + if self.chat_selectable {
-                self.heading
+                self.rendered.heading
             } else {
                 0
             }
@@ -97,6 +101,21 @@ struct Rendered {
     images: Vec<Arc<Placement>>,
 }
 
+/// A complete laid-out message body. Its source rows exclude any UI heading
+/// and come from the same render as the physical rows used to paint it.
+pub struct VisibleBody<'a> {
+    pub rows: Range<usize>,
+    pub gutter: Option<&'a Range<usize>>,
+    source: &'a [Row],
+}
+
+impl VisibleBody<'_> {
+    /// Exact logical text of the copy provenance, not proof of paint or coverage.
+    pub fn source_text(&self) -> String {
+        selected_text_from(self.source, (0, 0), (self.source.len() - 1, usize::MAX))
+    }
+}
+
 #[derive(Default)]
 pub struct TranscriptView {
     pub items: Vec<Item>,
@@ -106,7 +125,7 @@ pub struct TranscriptView {
     /// Set when the terminal confirmed kitty graphics: images and complete
     /// Mermaid blocks draw as images. `None` keeps text placeholders.
     pub graphics: Option<Kitty>,
-    cache: HashMap<ItemId, Rendered>,
+    cache: HashMap<ItemId, Arc<Rendered>>,
     // Typed projection evidence stays beside stable transcript item IDs.
     project_activity: HashMap<ItemId, Activity>,
     project_sources: SourceIndex,
@@ -117,10 +136,11 @@ pub struct TranscriptView {
     chat_blocks: HashMap<ItemId, Option<bool>>,
     /// Presentation-only indexed excerpts appended after normalized items in Quiet.
     indexed_chat_blocks: Vec<Item>,
-    rows: Vec<Line<'static>>,
-    copy_rows: Vec<CopyRow>,
+    // Keep references to the last layout even if a model update invalidates
+    // cache keys before the next paint. Mouse handling uses the painted rows.
     placed: Vec<Placed>,
-    /// What `rows` was last built from; an unchanged view skips re-flattening.
+    highlighted_row: Option<usize>,
+    /// What the placements were last built from.
     stamp: Option<Stamp>,
 }
 
@@ -492,9 +512,13 @@ impl TranscriptView {
     pub fn chat_indicators(
         &self,
     ) -> impl Iterator<Item = (ItemId, usize, std::ops::Range<usize>)> + '_ {
-        self.placed
-            .iter()
-            .filter_map(|p| Some((p.id, p.start + p.heading, p.indicator.clone()?)))
+        self.placed.iter().filter_map(|p| {
+            Some((
+                p.id,
+                p.start + p.rendered.heading,
+                p.rendered.indicator.clone()?,
+            ))
+        })
     }
 
     /// Append indexed excerpts after normalized items in Quiet. They remain
@@ -511,8 +535,9 @@ impl TranscriptView {
         }
     }
 
-    /// Re-flatten (cheap: cached per item by revision/width/view state).
-    pub fn layout(&mut self, width: usize) -> &[Line<'static>] {
+    /// Prepare item renders and physical row geometry for a width. Call before
+    /// obtaining the viewport, and before clamping scroll to the new layout.
+    pub fn prepare(&mut self, width: usize) {
         let scope = self.general.as_ref();
         let quiet = scope.is_some_and(|s| !s.raw);
         let mut items: Vec<&Item> = self.items.iter().collect();
@@ -531,7 +556,7 @@ impl TranscriptView {
                     .zip(&items)
                     .all(|(&(id, rev), item)| id == item.id && rev == item.rev)
         }) {
-            return &self.rows;
+            return;
         }
         self.stamp = Some(Stamp {
             width,
@@ -540,13 +565,12 @@ impl TranscriptView {
             expanded: self.expanded.clone(),
             items: items.iter().map(|item| (item.id, item.rev)).collect(),
         });
-        self.rows.clear();
-        self.copy_rows.clear();
         self.placed.clear();
+        self.highlighted_row = None;
         let live_ids: HashSet<_> = items.iter().map(|item| item.id).collect();
         self.cache.retain(|id, _| live_ids.contains(id));
         if width == 0 {
-            return &self.rows;
+            return;
         }
         let groups = Groups::new(
             scope,
@@ -556,6 +580,7 @@ impl TranscriptView {
         );
         let mut previous = None;
         let mut after_prompt = false;
+        let mut end = 0;
         for item in items {
             let activity = self.project_activity.get(&item.id);
             let projection = groups.project(scope, item.id, activity);
@@ -588,16 +613,8 @@ impl TranscriptView {
             let changed = here != Class::Notice && previous.is_some_and(|before| before != here);
             let prompt = projection == Projection::Native
                 && matches!(item.body, ItemBody::User(_) | ItemBody::DirectorInput(_));
-            if changed
-                || after_prompt
-                || (prompt || here == Class::Project) && !self.rows.is_empty()
-            {
-                self.rows.push(Line::default());
-                self.copy_rows.push(CopyRow {
-                    newline: true,
-                    ..CopyRow::default()
-                });
-            }
+            let separator =
+                changed || after_prompt || (prompt || here == Class::Project) && end != 0;
             if here != Class::Notice {
                 previous = Some(here);
             }
@@ -667,7 +684,7 @@ impl TranscriptView {
                         )
                         && rendered.body.start < rendered.body.end;
                     entry
-                        .insert_entry(Rendered {
+                        .insert_entry(Arc::new(Rendered {
                             indicator: indicator_columns(&rendered, key.chat_seen),
                             heading: rendered.heading,
                             key,
@@ -676,37 +693,24 @@ impl TranscriptView {
                             gutter: rendered.gutter,
                             auto_body: proof,
                             images,
-                        })
+                        }))
                         .into_mut()
                 }
             };
-            let start = self.rows.len();
             let placed = Placed {
                 id: item.id,
-                start,
-                heading: entry.heading,
-                len: entry.lines.len(),
-                body_start: entry.body.start,
-                body_len: entry.body.end.saturating_sub(entry.body.start),
-                gutter: entry.gutter.clone(),
-                indicator: entry.indicator.clone(),
-                auto_body: entry.auto_body,
+                start: end + usize::from(separator),
+                separator,
+                rendered: Arc::clone(entry),
                 tool: here == Class::Block,
                 excerpt,
                 chat_selectable,
             };
-            self.rows
-                .extend(entry.lines.iter().map(|row| row.line.clone()));
-            // A focused selectable header is highlighted outside the line cache.
-            if self.focused == Some(item.id)
-                && placed.focusable()
-                && let Some(first) = self.rows.get_mut(placed.focus_row())
-            {
-                first.style = first.style.patch(theme::HIGHLIGHT);
+            end = placed.end();
+            if self.focused == Some(item.id) && placed.focusable() && placed.focus_row() < end {
+                self.highlighted_row = Some(placed.focus_row());
             }
             self.placed.push(placed);
-            self.copy_rows
-                .extend(entry.lines.iter().map(|row| row.copy.clone()));
         }
         if scope.is_some()
             && self
@@ -718,13 +722,23 @@ impl TranscriptView {
                 stamp.focused = None;
             }
         }
-        &self.rows
+    }
+
+    /// Snapshot the full laid-out transcript (including rows above the current scroll).
+    /// A screen should use [`Self::prepare`] and [`Self::visible`] instead.
+    pub fn snapshot_lines(&mut self, width: usize) -> Vec<Line<'static>> {
+        self.prepare(width);
+        self.lines(0, self.total_rows())
+    }
+
+    fn total_rows(&self) -> usize {
+        self.placed.last().map_or(0, Placed::end)
     }
 
     /// First item at or after the top of the viewport (including a possible
     /// separator immediately before it).
     pub fn scroll_anchor(&self) -> Option<ScrollAnchor> {
-        let item = self.placed.iter().find(|p| p.start + p.len > self.scroll)?;
+        let item = self.placed.iter().find(|p| p.end() > self.scroll)?;
         Some(ScrollAnchor(
             item.id,
             self.scroll as isize - item.start as isize,
@@ -733,9 +747,9 @@ impl TranscriptView {
 
     pub fn restore_anchor(&mut self, ScrollAnchor(id, offset): ScrollAnchor) {
         if let Some(item) = self.placed.iter().find(|p| p.id == id) {
-            self.scroll = item
-                .start
-                .saturating_add_signed(offset.min(item.len.saturating_sub(1) as isize));
+            self.scroll = item.start.saturating_add_signed(
+                offset.min(item.rendered.lines.len().saturating_sub(1) as isize),
+            );
         }
     }
 
@@ -753,9 +767,7 @@ impl TranscriptView {
 
     pub fn item_visible(&self, id: ItemId, height: usize) -> bool {
         self.placed.iter().any(|p| {
-            p.id == id
-                && p.start < self.scroll.saturating_add(height)
-                && p.start + p.len > self.scroll
+            p.id == id && p.start < self.scroll.saturating_add(height) && p.end() > self.scroll
         })
     }
 
@@ -770,62 +782,94 @@ impl TranscriptView {
         height: usize,
     ) -> impl Iterator<Item = (ItemId, std::ops::Range<usize>)> + '_ {
         let bottom = self.scroll.saturating_add(height);
-        self.placed.iter().filter_map(move |p| {
-            let end = p.start.saturating_add(p.len);
-            (p.len != 0 && p.start >= self.scroll && end <= bottom)
+        self.placements(self.scroll, bottom).filter_map(move |p| {
+            let end = p.end();
+            (p.start != end && p.start >= self.scroll && end <= bottom)
                 .then(|| (p.id, p.start - self.scroll..end - self.scroll))
         })
     }
 
     /// Complete, unfolded message bodies whose physical rows fit in the viewport.
-    /// Each tuple is `(item_id, viewport_row_range, gutter_columns)`: row indices
-    /// address the prewrapped physical `Line`s, while gutter columns identify a
-    /// projected rail that must also be visible for exact automatic-receipt proof.
-    /// Indexed excerpts and folded summaries are deliberately excluded.
+    /// Indexed excerpts and folded summaries are deliberately excluded. Caller
+    /// must separately establish paint/coverage, including any projected rail.
     pub fn fully_visible_bodies(
         &self,
         height: usize,
-    ) -> impl Iterator<
-        Item = (
-            ItemId,
-            std::ops::Range<usize>,
-            Option<std::ops::Range<usize>>,
-        ),
-    > + '_ {
+    ) -> impl Iterator<Item = (ItemId, VisibleBody<'_>)> + '_ {
         let bottom = self.scroll.saturating_add(height);
-        self.placed.iter().filter_map(move |p| {
-            let start = p.start.saturating_add(p.body_start);
-            let end = start.saturating_add(p.body_len);
-            (p.auto_body && p.body_len != 0 && start >= self.scroll && end <= bottom).then(|| {
+        self.placements(self.scroll, bottom).filter_map(move |p| {
+            let item = &p.rendered;
+            let start = p.start + item.body.start;
+            let end = p.start + item.body.end;
+            (item.auto_body && start >= self.scroll && end <= bottom).then(|| {
                 (
                     p.id,
-                    start - self.scroll..end - self.scroll,
-                    p.gutter.clone(),
+                    VisibleBody {
+                        rows: start - self.scroll..end - self.scroll,
+                        gutter: item.gutter.as_ref(),
+                        source: &item.lines[item.body.clone()],
+                    },
                 )
             })
         })
     }
 
-    pub fn visible(&self, height: usize) -> &[Line<'static>] {
-        let s = self.scroll.min(self.rows.len());
-        &self.rows[s..s.saturating_add(height).min(self.rows.len())]
+    fn placements(&self, top: usize, bottom: usize) -> impl Iterator<Item = &Placed> {
+        let first = self.placed.partition_point(|p| p.end() <= top);
+        self.placed[first..]
+            .iter()
+            .take_while(move |p| p.first_row() < bottom)
     }
 
-    /// Copy provenance for exactly the same visible rows as [`Self::visible`].
-    pub fn visible_copy_rows(&self, height: usize) -> &[CopyRow] {
-        let start = self.scroll.min(self.copy_rows.len());
-        &self.copy_rows[start..start.saturating_add(height).min(self.copy_rows.len())]
+    // One traversal for display and copy, including synthetic separator rows.
+    fn rows(&self, top: usize, height: usize) -> impl Iterator<Item = (usize, Option<&Row>)> + '_ {
+        let bottom = top.saturating_add(height);
+        self.placements(top, bottom).flat_map(move |p| {
+            let start = p.first_row().max(top);
+            (start..p.end().min(bottom)).map(|y| {
+                let row = y.checked_sub(p.start).map(|i| &p.rendered.lines[i]);
+                (y, row)
+            })
+        })
+    }
+
+    fn lines(&self, top: usize, height: usize) -> Vec<Line<'static>> {
+        let mut lines = Vec::with_capacity(height.min(self.total_rows().saturating_sub(top)));
+        lines.extend(self.rows(top, height).map(|(y, row)| {
+            let mut line = row.map_or_else(Line::default, |row| row.line.clone());
+            if Some(y) == self.highlighted_row {
+                line.style = line.style.patch(theme::HIGHLIGHT);
+            }
+            line
+        }));
+        lines
+    }
+
+    /// Prewrapped lines for painting the last prepared layout.
+    pub fn visible(&self, height: usize) -> Vec<Line<'static>> {
+        self.lines(self.scroll, height)
+    }
+
+    /// Borrowed copy provenance for exactly the same rows as [`Self::visible`].
+    pub fn visible_copy_rows(&self, height: usize) -> impl Iterator<Item = &CopyRow> {
+        static SEPARATOR: CopyRow = CopyRow {
+            text: String::new(),
+            cells: Vec::new(),
+            newline: true,
+            overlap: 0,
+            table: None,
+        };
+        self.rows(self.scroll, height)
+            .map(|(_, row)| row.map_or(&SEPARATOR, |row| &row.copy))
     }
 
     /// Images drawn by items that overlap the viewport (as last laid out):
     /// the host transmits these before the rows reach the terminal.
     pub fn visible_images(&self, height: usize) -> Vec<Arc<Placement>> {
         let (top, bottom) = (self.scroll, self.scroll.saturating_add(height));
-        self.placed
-            .iter()
-            .filter(|p| p.start < bottom && p.start + p.len > top)
-            .filter_map(|p| self.cache.get(&p.id))
-            .flat_map(|r| r.images.iter().cloned())
+        self.placements(top, bottom)
+            .filter(|p| p.start < bottom)
+            .flat_map(|p| p.rendered.images.iter().cloned())
             .collect()
     }
 
@@ -834,22 +878,21 @@ impl TranscriptView {
     pub fn image_ids(&self) -> HashSet<u32> {
         self.placed
             .iter()
-            .filter_map(|p| self.cache.get(&p.id))
-            .flat_map(|r| r.images.iter().map(|i| i.id))
+            .flat_map(|p| p.rendered.images.iter().map(|i| i.id))
             .collect()
     }
 
     pub fn max_scroll(&self, height: usize) -> usize {
-        self.rows.len().saturating_sub(height)
+        self.total_rows().saturating_sub(height)
     }
 
     /// Viewport row -> item. The separate wait result in All is a message
     /// hit, not the enclosing tool's expansion control.
     pub(crate) fn hit(&self, y: usize) -> Option<Hit> {
         let row = self.scroll.checked_add(y)?;
-        let i = self.placed.partition_point(|p| p.start + p.len <= row);
+        let i = self.placed.partition_point(|p| p.end() <= row);
         let p = self.placed.get(i).filter(|p| row >= p.start)?;
-        Some(if p.tool && (p.heading == 0 || row == p.start) {
+        Some(if p.tool && (p.rendered.heading == 0 || row == p.start) {
             Hit::Tool(p.id)
         } else {
             Hit::Item(p.id)
@@ -871,7 +914,8 @@ impl TranscriptView {
                 if !self.placed.iter().any(|p| {
                     p.id == id
                         && p.chat_selectable
-                        && (p.heading == 0 || self.chat_blocks.get(&id) == Some(&Some(true)))
+                        && (p.rendered.heading == 0
+                            || self.chat_blocks.get(&id) == Some(&Some(true)))
                 }) {
                     self.toggle(id);
                 }

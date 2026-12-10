@@ -1,5 +1,6 @@
 //! Logical text and grapheme/cell provenance carried alongside physical rows.
 //! Padding and image placeholders have no source cells; wrapping never invents text.
+use std::borrow::Borrow;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -110,12 +111,20 @@ impl CopyRow {
 /// Inclusive mouse endpoints (row, terminal cell), in either direction.
 /// Rows retain skipped wrap whitespace, but no generated hanging/block indentation.
 pub fn selected_text(rows: &[CopyRow], a: (usize, usize), b: (usize, usize)) -> String {
+    selected_text_from(rows, a, b)
+}
+
+pub(crate) fn selected_text_from(
+    rows: &[impl Borrow<CopyRow>],
+    a: (usize, usize),
+    b: (usize, usize),
+) -> String {
     let (a, b) = ordered(a, b);
     let mut out = String::new();
     let mut y = a.0;
     let end_row = rows.len().min(b.0.saturating_add(1));
     while y < end_row {
-        let row = &rows[y];
+        let row = rows[y].borrow();
         if let Some(table) = &row.table {
             let start = y;
             let (next, first, last) = table_run(rows, start, end_row, a, b);
@@ -152,16 +161,17 @@ fn ordered(a: (usize, usize), b: (usize, usize)) -> ((usize, usize), (usize, usi
 /// The end of the table's row run starting at `start`, and the endpoint
 /// columns that fall on its first and last rows.
 fn table_run(
-    rows: &[CopyRow],
+    rows: &[impl Borrow<CopyRow>],
     start: usize,
     end: usize,
     a: (usize, usize),
     b: (usize, usize),
 ) -> (usize, Option<usize>, Option<usize>) {
-    let table = rows[start].table.as_ref();
+    let table = rows[start].borrow().table.as_ref();
     let mut y = start;
     while y < end
         && rows[y]
+            .borrow()
             .table
             .as_ref()
             .zip(table)
@@ -180,17 +190,23 @@ fn source_extent(ranges: impl Iterator<Item = Range<usize>>) -> Option<Range<usi
     ranges.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
 }
 
-fn table_bounds(rows: &[CopyRow], a: Option<usize>, b: Option<usize>) -> Option<Range<usize>> {
+fn table_bounds(
+    rows: &[impl Borrow<CopyRow>],
+    a: Option<usize>,
+    b: Option<usize>,
+) -> Option<Range<usize>> {
     let Range { mut start, mut end } = source_extent(
         rows.iter()
-            .flat_map(|row| row.cells.iter().map(|cell| cell.bytes.clone())),
+            .flat_map(|row| row.borrow().cells.iter().map(|cell| cell.bytes.clone())),
     )?;
+    let first_row = rows[0].borrow();
+    let last_row = rows.last().unwrap().borrow();
     let first = a
-        .filter(|_| !rows[0].cells.is_empty())
-        .map(|x| rows[0].endpoint(x));
+        .filter(|_| !first_row.cells.is_empty())
+        .map(|x| first_row.endpoint(x));
     let last = b
-        .filter(|_| !rows.last().unwrap().cells.is_empty())
-        .map(|x| rows.last().unwrap().endpoint(x));
+        .filter(|_| !last_row.cells.is_empty())
+        .map(|x| last_row.endpoint(x));
     match (first, last) {
         (Some(a), Some(b)) => {
             start = a.start.min(b.start);
@@ -247,14 +263,14 @@ pub fn selected_cells(
 
 fn table_selection(
     table: &CopyTable,
-    rows: &[CopyRow],
+    rows: &[impl Borrow<CopyRow>],
     a: Option<usize>,
     b: Option<usize>,
 ) -> String {
     let Some(bounds) = table_bounds(rows, a, b) else {
         return String::new();
     };
-    let cells: Vec<_> = rows.iter().flat_map(|row| &row.cells).collect();
+    let cells: Vec<_> = rows.iter().flat_map(|row| &row.borrow().cells).collect();
     let mut out = String::new();
     let mut previous: Option<&TableCell> = None;
     for logical in &table.cells {
@@ -305,6 +321,12 @@ impl From<Line<'static>> for Row {
 #[cfg(test)]
 #[path = "../tests/unit/selection.rs"]
 mod tests;
+
+impl Borrow<CopyRow> for Row {
+    fn borrow(&self) -> &CopyRow {
+        &self.copy
+    }
+}
 
 impl Row {
     pub(crate) fn image(line: Line<'static>) -> Self {

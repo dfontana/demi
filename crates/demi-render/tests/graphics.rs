@@ -58,14 +58,14 @@ fn mermaid_renders_as_an_image_only_with_graphics_and_a_closed_fence() {
     let md = format!("Flow:\n\n```mermaid\n{FLOW}```\n\nafter");
 
     let mut off = view(vec![ItemBody::Assistant(md.clone())]);
-    let text = plain(off.layout(80));
+    let text = plain(&off.snapshot_lines(80));
     assert!(text.contains("Start"), "{text}");
     assert!(off.visible_images(100).is_empty());
-    assert!(!off.layout(80).iter().any(is_image_row));
+    assert!(!off.snapshot_lines(80).iter().any(is_image_row));
 
     let mut on = view(vec![ItemBody::Assistant(md)]);
     on.graphics = Some(KITTY);
-    let rows = on.layout(80).to_vec();
+    let rows = on.snapshot_lines(80);
     let image_rows: Vec<_> = rows.iter().filter(|l| is_image_row(l)).collect();
     assert!(!image_rows.is_empty());
     assert!(plain(&rows).starts_with("Flow:"));
@@ -95,7 +95,7 @@ fn mermaid_renders_as_an_image_only_with_graphics_and_a_closed_fence() {
     // A still-streaming block (no closing fence) stays ASCII until it closes.
     let mut open = view(vec![ItemBody::Assistant(format!("```mermaid\n{FLOW}"))]);
     open.graphics = Some(KITTY);
-    assert!(!open.layout(80).iter().any(is_image_row));
+    assert!(!open.snapshot_lines(80).iter().any(is_image_row));
     assert!(open.visible_images(100).is_empty());
 }
 
@@ -105,7 +105,7 @@ fn unrenderable_mermaid_falls_back_to_ascii_or_source_with_graphics_on() {
         "```mermaid\npie\n  title Unsupported\n```".into(),
     )]);
     v.graphics = Some(KITTY);
-    let text = plain(v.layout(100));
+    let text = plain(&v.snapshot_lines(100));
     assert!(text.contains("showing source"), "{text}");
     assert!(v.visible_images(100).is_empty());
 }
@@ -114,11 +114,11 @@ fn unrenderable_mermaid_falls_back_to_ascii_or_source_with_graphics_on() {
 fn images_show_a_label_without_graphics_and_placeholders_with_them() {
     let img = png(40, 20);
     let mut off = view(vec![ItemBody::Image(img.clone())]);
-    assert_eq!(plain(off.layout(80)), "[image: image/png 40×20]");
+    assert_eq!(plain(&off.snapshot_lines(80)), "[image: image/png 40×20]");
 
     let mut on = view(vec![ItemBody::Image(img.clone())]);
     on.graphics = Some(KITTY);
-    let rows = on.layout(80).to_vec();
+    let rows = on.snapshot_lines(80);
     // 40×20 px at 10×20 px cells: four columns, one row.
     assert_eq!(rows.len(), 1);
     assert!(is_image_row(&rows[0]));
@@ -138,12 +138,12 @@ fn images_show_a_label_without_graphics_and_placeholders_with_them() {
     };
     let mut t = view(vec![ItemBody::Tool(tool)]);
     t.graphics = Some(KITTY);
-    let collapsed = t.layout(80).to_vec();
+    let collapsed = t.snapshot_lines(80);
     assert_eq!(collapsed.len(), 1);
     assert!(plain(&collapsed).contains("  image/png 40×20"));
     assert!(t.visible_images(10).is_empty());
     t.toggle(0);
-    let expanded = t.layout(80).to_vec();
+    let expanded = t.snapshot_lines(80);
     assert!(expanded.iter().any(is_image_row));
     assert_eq!(t.visible_images(10).len(), 1);
 }
@@ -152,7 +152,7 @@ fn images_show_a_label_without_graphics_and_placeholders_with_them() {
 fn unreported_cell_size_uses_fallback_metrics() {
     let mut on = view(vec![ItemBody::Image(png(80, 32))]);
     on.graphics = Some(Kitty::default());
-    let rows = on.layout(80).to_vec();
+    let rows = on.snapshot_lines(80);
 
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(is_image_row));
@@ -170,14 +170,14 @@ fn placeholder_rows_clip_when_scrolled_and_leave_the_viewport() {
         ItemBody::Assistant("below\n\nmore\n\nend".into()),
     ]);
     v.graphics = Some(KITTY);
-    let total = v.layout(40).len();
+    let total = v.snapshot_lines(40).len();
     assert_eq!(total, 1 + 5 + 5);
     let id = v.visible_images(3)[0].id;
 
     // Scrolled so that rows 2..5 of the image are at the top: those rows,
     // with their own row numbers, are what the viewport draws.
     v.scroll = 3;
-    let visible = v.visible(3).to_vec();
+    let visible = v.visible(3);
     assert!(visible.iter().all(is_image_row));
     assert_eq!(
         visible.iter().map(cell_row).collect::<Vec<_>>(),
@@ -192,16 +192,16 @@ fn placeholder_rows_clip_when_scrolled_and_leave_the_viewport() {
     assert_eq!(v.image_ids(), [id].into());
 
     // A narrower pane re-fits the image under a new id; the old one is gone.
-    v.layout(6);
+    v.prepare(6);
     let ids = v.image_ids();
     assert_eq!(ids.len(), 1);
     assert!(!ids.contains(&id));
     // Same size again: the id is stable, so it is not re-sent.
-    v.layout(40);
+    v.prepare(40);
     assert_eq!(v.image_ids(), [id].into());
     // Graphics off: no image rows, no ids.
     v.graphics = None;
-    v.layout(40);
+    v.prepare(40);
     assert!(v.image_ids().is_empty());
 }
 
@@ -240,13 +240,13 @@ fn normalized_image_blocks_render_from_entries() {
     ];
     let mut v = TranscriptView::from_entries(&entries);
     v.toggle(2);
-    let text = plain(v.layout(80));
+    let text = plain(&v.snapshot_lines(80));
     assert_eq!(
         text,
         "look\n\n[image: image/png 1×1]\n\n  read ✓ shot.png  image/png 1×1\n    Read image file [image/png]\n    [image: image/png 1×1]"
     );
     v.graphics = Some(KITTY);
-    let rows = v.layout(80).to_vec();
+    let rows = v.snapshot_lines(80);
     assert_eq!(rows.iter().filter(|l| is_image_row(l)).count(), 2);
     assert_eq!(v.visible_images(10).len(), 2);
 }
@@ -312,11 +312,11 @@ fn general_graphics_keep_kitty_ids_beneath_narrow_project_rails() {
     v.general_scope(scope(false));
 
     for width in [1, 2, 3, 4, 9] {
-        let rows = v.layout(width).to_vec();
+        let rows = v.snapshot_lines(width);
         let placements = v.visible_images(rows.len());
         assert_eq!(placements.len(), 2);
         assert!(rows.iter().all(|r| r.width() <= width));
-        let copy = v.visible_copy_rows(rows.len());
+        let copy: Vec<_> = v.visible_copy_rows(rows.len()).collect();
         let child = v.item_start(2).unwrap();
         for (i, row) in rows.iter().enumerate().filter(|(_, r)| is_image_row(r)) {
             assert!(copy[i].cells.is_empty());
@@ -338,11 +338,11 @@ fn general_graphics_keep_kitty_ids_beneath_narrow_project_rails() {
         }
     }
     v.general_scope(scope(true));
-    let total = v.layout(9).len();
+    let total = v.snapshot_lines(9).len();
     // Source is now a collapsed raw header; the expanded tool image returns.
     assert_eq!(v.visible_images(total).len(), 2);
-    assert!(v.layout(9).iter().all(|r| r.width() <= 9));
+    assert!(v.snapshot_lines(9).iter().all(|r| r.width() <= 9));
     v.graphics = None;
-    assert!(!v.layout(9).iter().any(is_image_row));
+    assert!(!v.snapshot_lines(9).iter().any(is_image_row));
     assert!(v.image_ids().is_empty());
 }

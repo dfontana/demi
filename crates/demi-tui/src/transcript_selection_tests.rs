@@ -55,7 +55,7 @@ fn drag_copies_on_release_in_both_directions_and_toast_expires_at_two_seconds() 
         for reverse in [false, true] {
             let (mut app, clipboard) = text_fixture(&text);
             let initial = screen(&mut app, width, 20);
-            let rows = app.transcript.view.visible_copy_rows(100);
+            let rows: Vec<_> = app.transcript.view.visible_copy_rows(100).collect();
             let end = (
                 rows.len() - 1,
                 rows.last().unwrap().cells.last().unwrap().columns.start,

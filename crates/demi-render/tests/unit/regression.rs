@@ -29,7 +29,7 @@ fn fixture_widths_including_tiny_and_zero_are_physical_rows() {
                 if expanded {
                     v.expanded = v.items.iter().map(|i| i.id).collect();
                 }
-                physical(v.layout(width), width);
+                physical(&v.snapshot_lines(width), width);
                 if width == 0 {
                     assert!(v.visible(100).is_empty());
                     assert_eq!(v.hit(0), None);
@@ -136,16 +136,16 @@ fn words_are_not_broken_just_because_inline_styles_change() {
 #[test]
 fn terminal_buffer_rows_and_hit_map_agree_with_scroll() {
     let mut v = TranscriptView::new(fixtures::dense());
-    v.layout(100);
+    v.prepare(100);
     assert_eq!(v.hit(0), Some(Hit::Item(1)));
     assert_eq!(v.hit(1), None); // the row parting the prompt from the tools
     assert_eq!(v.hit(2), Some(Hit::Tool(2)));
     assert_eq!(v.hit(5), Some(Hit::Tool(5)));
     assert!(v.click(5));
-    v.layout(100);
+    v.prepare(100);
     assert_eq!(v.hit(6), Some(Hit::Tool(5))); // body hits its tool too
     v.scroll = 5;
-    let rows = v.visible(4).to_vec();
+    let rows = v.visible(4);
     let mut terminal = ratatui::Terminal::new(TestBackend::new(100, 4)).unwrap();
     terminal
         .draw(|f| f.render_widget(Paragraph::new(rows.clone()), f.area()))
@@ -158,7 +158,7 @@ fn terminal_buffer_rows_and_hit_map_agree_with_scroll() {
         assert_eq!(rendered.trim_end(), plain(&rows[y..y + 1]).trim_end());
     }
     v.toggle_focused();
-    v.layout(100);
+    v.prepare(100);
     assert!(!v.expanded.contains(&5));
     v.scroll = usize::MAX;
     assert!(v.visible(usize::MAX).is_empty());
@@ -177,18 +177,18 @@ fn unchanged_layout_is_reused_and_every_view_input_invalidates_it() {
         let mut f = TranscriptView::new(items);
         f.expanded = v.expanded.clone();
         f.focused = v.focused;
-        plain(f.layout(width))
+        plain(&f.snapshot_lines(width))
     }
     let mut v = TranscriptView::new(fixtures::dense());
-    let initial = plain(v.layout(100));
+    let initial = plain(&v.snapshot_lines(100));
     // A body edit without a revision bump is invisible to the cache by contract,
     // so an unchanged view proves layout() reused its rows.
     if let ItemBody::Tool(t) = &mut v.items[1].body {
         t.params = "unrevised".into();
     }
-    assert_eq!(plain(v.layout(100)), initial);
+    assert_eq!(plain(&v.snapshot_lines(100)), initial);
     v.items[1].rev += 1;
-    assert!(plain(v.layout(100)).contains("unrevised"));
+    assert!(plain(&v.snapshot_lines(100)).contains("unrevised"));
     let tool = v
         .items
         .iter()
@@ -206,7 +206,7 @@ fn unchanged_layout_is_reused_and_every_view_input_invalidates_it() {
         }
         for width in [100, 30] {
             assert_eq!(
-                plain(v.layout(width)),
+                plain(&v.snapshot_lines(width)),
                 fresh(&v, width),
                 "step {step} width {width}"
             );
@@ -217,16 +217,16 @@ fn unchanged_layout_is_reused_and_every_view_input_invalidates_it() {
 #[test]
 fn keyboard_focus_and_expand_work_after_reflow() {
     let mut v = TranscriptView::new(fixtures::dense());
-    v.layout(100);
+    v.prepare(100);
     v.focus_step(true, 5);
     assert_eq!(v.focused, Some(2));
     v.toggle_focused();
     assert!(v.expanded.contains(&2));
-    v.layout(12);
+    v.prepare(12);
     v.focus_step(true, 5);
     assert_eq!(v.focused, Some(3));
     v.toggle_focused();
-    v.layout(12);
+    v.prepare(12);
     assert!(v.expanded.contains(&3));
 }
 
@@ -502,12 +502,12 @@ fn focused_multiline_blocks_only_highlight_their_first_row() {
             };
             let mut unfocused = TranscriptView::new(vec![item()]);
             unfocused.expanded.insert(0);
-            let unfocused_rows = unfocused.layout(width).to_vec();
+            let unfocused_rows = unfocused.snapshot_lines(width);
 
             let mut focused = TranscriptView::new(vec![item()]);
             focused.expanded.insert(0);
             focused.focused = Some(0);
-            let focused_rows = focused.layout(width).to_vec();
+            let focused_rows = focused.snapshot_lines(width);
 
             assert!(
                 focused_rows.len() > 1,
@@ -576,7 +576,7 @@ fn tool_rows_are_subdued_with_a_readable_accented_title_and_semantic_status() {
         }),
     ]);
     let mut view = TranscriptView::new(items);
-    let rows = view.layout(100).to_vec();
+    let rows = view.snapshot_lines(100);
     assert!(
         rows[0]
             .spans
@@ -674,11 +674,11 @@ fn tool_rows_are_subdued_with_a_readable_accented_title_and_semantic_status() {
 #[test]
 fn a_blank_row_parts_prose_from_blocks_and_nothing_else() {
     let mut v = TranscriptView::new(fixtures::dense());
-    let rows = v.layout(100).to_vec();
+    let rows = v.snapshot_lines(100);
     let gaps: Vec<usize> = (0..rows.len()).filter(|&y| v.hit(y).is_none()).collect();
     assert_eq!(gaps, [1, 13], "{}", plain(&rows));
     let mut v = TranscriptView::new(fixtures::pi());
-    let rows = v.layout(80).to_vec();
+    let rows = v.snapshot_lines(80);
     let gaps: Vec<usize> = (0..rows.len()).filter(|&y| v.hit(y).is_none()).collect();
     assert_eq!(gaps, [1, 3, 5, 7, 9, 13], "{}", plain(&rows));
     assert!(gaps.iter().all(|&y| rows[y].width() == 0));
@@ -687,7 +687,7 @@ fn a_blank_row_parts_prose_from_blocks_and_nothing_else() {
 #[test]
 fn thinking_is_a_one_row_expandable_tool_style_row() {
     let mut v = TranscriptView::new(fixtures::pi());
-    let rows = plain(v.layout(60))
+    let rows = plain(&v.snapshot_lines(60))
         .lines()
         .map(str::to_owned)
         .collect::<Vec<_>>();
@@ -700,7 +700,7 @@ fn thinking_is_a_one_row_expandable_tool_style_row() {
     v.focus_step(true, 30);
     assert_eq!(v.focused, Some(2));
     v.toggle_focused();
-    let rows = plain(v.layout(60));
+    let rows = plain(&v.snapshot_lines(60));
     assert!(
         rows.contains("\n    The user mentions an off-by-one."),
         "{rows}"
@@ -814,7 +814,7 @@ fn rendered_rows_use_terminal_palette_colours_and_no_backgrounds() {
         let mut v = TranscriptView::new(make());
         v.expanded = v.items.iter().map(|i| i.id).collect();
         v.focused = Some(2);
-        for row in v.layout(100) {
+        for row in v.snapshot_lines(100) {
             for style in std::iter::once(row.style).chain(row.spans.iter().map(|s| s.style)) {
                 assert!(style.bg.is_none(), "background in {row:?}");
                 assert!(!matches!(style.fg, Some(Color::Rgb(..))), "RGB in {row:?}");

@@ -5,7 +5,6 @@ use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::agent::Role;
 use demi_protocol::ids::{AgentId, DeliveryId};
 use demi_protocol::project::{MAX_LEAD_REPLY_BATCH, SeeLeadRepliesParams};
-use demi_render::selection::selected_text;
 use ratatui::layout::Rect;
 
 use super::board::safe_inline;
@@ -323,16 +322,15 @@ impl App {
         let toast = self.message.preview();
         let view = &self.transcript.view;
         let height = usize::from(inner.height);
-        let copy_rows = view.visible_copy_rows(height);
         let entries = self.transcript.model.entries();
         let ids = view
             .fully_visible_bodies(height)
-            .filter_map(|(item, rows, gutter)| {
+            .filter_map(|(item, body)| {
                 let item_rect = Rect::new(
                     inner.x,
-                    inner.y + rows.start as u16,
+                    inner.y + body.rows.start as u16,
                     inner.width,
-                    rows.len() as u16,
+                    body.rows.len() as u16,
                 );
                 if toast.intersects(item_rect) {
                     return None;
@@ -363,16 +361,14 @@ impl App {
                 }
                 // Identity is typed; text comparison is only display proof.
                 // Provenance for copy alone may outlive a placeholder or clip.
-                let source_rows = copy_rows.get(rows.clone())?;
                 if content.text.chars().any(|ch| ch.is_control() && ch != '\n')
-                    || selected_text(source_rows, (0, 0), (rows.len() - 1, usize::MAX))
-                        != content.text
+                    || body.source_text() != content.text
                 {
                     return None;
                 }
                 let mut displayed = String::new();
-                for row in rows {
-                    if let Some(rail) = &gutter
+                for row in body.rows {
+                    if let Some(rail) = body.gutter
                         && (rail.end > usize::from(inner.width)
                             || frame.buffer_mut()
                                 [(inner.x + rail.start as u16, inner.y + row as u16)]
@@ -382,7 +378,7 @@ impl App {
                         return None;
                     }
                     for offset in 0..usize::from(inner.width) {
-                        if !gutter.as_ref().is_some_and(|rail| rail.contains(&offset)) {
+                        if !body.gutter.is_some_and(|rail| rail.contains(&offset)) {
                             displayed.push_str(
                                 frame.buffer_mut()[(inner.x + offset as u16, inner.y + row as u16)]
                                     .symbol(),

@@ -2325,7 +2325,7 @@ impl App {
             self.transcript.frame_images = self.transcript.view.visible_images(height);
             self.transcript.frame_live = Some(self.transcript.view.image_ids());
         }
-        let visible = self.transcript.view.visible(height).to_vec();
+        let visible = self.transcript.view.visible(height);
         frame.render_widget(Paragraph::new(Text::from(visible)), inner);
         if self
             .transcript_drag
@@ -2372,7 +2372,7 @@ impl App {
                 .then(|| view.scroll_anchor())
                 .flatten()
         });
-        view.layout(width);
+        view.prepare(width);
         let max_scroll = view.max_scroll(usize::from(inner.height));
         if was_at_bottom {
             view.scroll = max_scroll;
@@ -2728,7 +2728,7 @@ mod tests {
         let mut view = TranscriptView::from_entries(&entries);
         view.expanded.extend([1, 2, 3]);
         view.focused = Some(1);
-        view.layout(80);
+        view.prepare(80);
         view.scroll = view.item_start(1).unwrap() + 1;
         let previous_max = view.scroll + 1;
         assert_eq!(view.scroll_anchor().unwrap().parts(), (1, 1));

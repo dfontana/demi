@@ -250,11 +250,12 @@ impl App {
                         return;
                     }
                     let row = y.saturating_sub(self.hit_rects.transcript_inner.y) as usize;
-                    let rows = self
+                    let rows: Vec<_> = self
                         .transcript
                         .view
                         .visible_copy_rows(self.hit_rects.transcript_inner.height as usize)
-                        .to_vec();
+                        .cloned()
+                        .collect();
                     let column = usize::from(x - self.hit_rects.transcript_inner.x);
                     let selectable = rows.get(row).is_some_and(|r| r.contains(column));
                     let indicator = self.press_chat_indicator(at);
@@ -372,11 +373,10 @@ impl App {
             && drag.rect == self.hit_rects.transcript_inner
             && drag.scroll == self.transcript.view.scroll
             && drag.agent == self.selected
-            && drag.rows
-                == self
-                    .transcript
-                    .view
-                    .visible_copy_rows(self.hit_rects.transcript_inner.height as usize)
+            && drag.rows.iter().eq(self
+                .transcript
+                .view
+                .visible_copy_rows(self.hit_rects.transcript_inner.height as usize))
     }
 
     fn transcript_visible(&self, x: u16, y: u16) -> bool {

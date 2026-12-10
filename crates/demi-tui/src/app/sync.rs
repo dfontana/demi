@@ -680,7 +680,7 @@ impl App {
                 .view
                 .layout_width()
                 .unwrap_or(usize::from(self.hit_rects.transcript_inner.width));
-            self.transcript.view.layout(width);
+            self.transcript.view.prepare(width);
             let anchor = self.transcript.view.scroll_anchor();
             self.transcript.model.prepend(page.transcript.entries);
             self.transcript.older = page.before;
@@ -701,7 +701,7 @@ impl App {
                 self.transcript.reset_entries();
             }
             self.rebuild_chat_keys();
-            self.transcript.view.layout(width);
+            self.transcript.view.prepare(width);
             if let Some(anchor) = anchor {
                 let (id, offset) = anchor.parts();
                 self.transcript

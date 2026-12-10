@@ -71,7 +71,7 @@ fn thinking_markdown_is_styled_in_both_collapsed_header_and_expanded_body() {
         )),
     )))];
     let mut view = TranscriptView::from_entries(&entries);
-    let collapsed = view.layout(80).to_vec();
+    let collapsed = view.snapshot_lines(80);
     assert_eq!(collapsed.len(), 1);
     let header = plain(&collapsed);
     assert!(!header.contains("thinking"), "{header:?}");
@@ -86,7 +86,7 @@ fn thinking_markdown_is_styled_in_both_collapsed_header_and_expanded_body() {
     }
     assert_eq!(view.hit(0), Some(Hit::Tool(0)));
     assert!(view.click(0));
-    let expanded = view.layout(80).to_vec();
+    let expanded = view.snapshot_lines(80);
     assert!(!plain(&expanded).contains("**"));
     // Expanded, the body replaces the one-row gist: its opening shows once.
     assert_eq!(plain(&expanded).matches("Plan for").count(), 1);
@@ -105,10 +105,14 @@ fn thinking_markdown_is_styled_in_both_collapsed_header_and_expanded_body() {
     }
     view.toggle(0);
     view.focused = None;
-    assert_eq!(view.layout(80), collapsed);
+    assert_eq!(view.snapshot_lines(80), collapsed);
     for width in 0..=12 {
         view.expanded.insert(0);
-        assert!(view.layout(width).iter().all(|r| r.width() <= width));
+        assert!(
+            view.snapshot_lines(width)
+                .iter()
+                .all(|r| r.width() <= width)
+        );
     }
 }
 
@@ -145,7 +149,7 @@ fn collapsed_table_only_summaries_skip_borders_for_tools_and_thinking() {
         ToolKind::Other,
         table,
     )))]);
-    let tool_summary = plain(tool_view.layout(180));
+    let tool_summary = plain(&tool_view.snapshot_lines(180));
     assert!(tool_summary.contains("Agent"), "{tool_summary:?}");
     assert!(tool_summary.contains("Status"), "{tool_summary:?}");
     assert!(!tool_summary.contains('┌'), "{tool_summary:?}");
@@ -156,7 +160,7 @@ fn collapsed_table_only_summaries_skip_borders_for_tools_and_thinking() {
         TranscriptView::from_entries(&[entry(SessionUpdate::AgentThoughtChunk(
             ContentChunk::new(ContentBlock::Text(TextContent::new(table))),
         ))]);
-    let thinking = thinking_view.layout(180).to_vec();
+    let thinking = thinking_view.snapshot_lines(180);
     let header = plain(&thinking);
     assert!(!header.contains("thinking"), "{header:?}");
     assert!(header.contains("Agent"), "{header:?}");
@@ -177,13 +181,13 @@ fn collapsed_table_only_summaries_skip_borders_for_tools_and_thinking() {
     for width in 0..=24 {
         assert!(
             tool_view
-                .layout(width)
+                .snapshot_lines(width)
                 .iter()
                 .all(|row| row.width() <= width)
         );
         assert!(
             thinking_view
-                .layout(width)
+                .snapshot_lines(width)
                 .iter()
                 .all(|row| row.width() <= width)
         );
@@ -202,11 +206,11 @@ fn dispatch_metadata_header_does_not_repeat_generic_success_but_keeps_raw_expans
     // Harness wire data is deliberately irrelevant to rendering.
     .raw_output(json!({"details":{"row":{"name":"WRONG","model":"WRONG"}}}));
     let mut view = TranscriptView::from_entries(&[entry(SessionUpdate::ToolCall(call.clone()))]);
-    let collapsed = plain(view.layout(120));
+    let collapsed = plain(&view.snapshot_lines(120));
     assert_eq!(collapsed, "  dispatch ✓ scout · gpt-6-luna · max");
     assert!(!collapsed.contains("starting"));
     view.toggle(0);
-    let expanded = plain(view.layout(120));
+    let expanded = plain(&view.snapshot_lines(120));
     assert!(expanded.contains(raw.lines().last().unwrap()));
     assert!(expanded.contains("raw **not markdown**"), "{expanded}");
     let mut failed = call;
@@ -222,9 +226,13 @@ fn dispatch_metadata_header_does_not_repeat_generic_success_but_keeps_raw_expans
         &[entry(SessionUpdate::ToolCall(failed))],
         &std::collections::HashSet::from([0]),
     );
-    assert!(plain(view.layout(120)).contains("launch failed: no capacity"));
+    assert!(plain(&view.snapshot_lines(120)).contains("launch failed: no capacity"));
     for width in 0..=16 {
-        assert!(view.layout(width).iter().all(|r| r.width() <= width));
+        assert!(
+            view.snapshot_lines(width)
+                .iter()
+                .all(|r| r.width() <= width)
+        );
     }
 }
 
@@ -242,14 +250,14 @@ fn result_and_wait_prose_use_markdown_but_literal_tools_and_unknown_tools_do_not
             panic!()
         };
         assert!(matches!(t.output[0], ToolOut::Markdown(_)));
-        let collapsed = plain(view.layout(100));
+        let collapsed = plain(&view.snapshot_lines(100));
         assert!(
             collapsed.contains("scout") && collapsed.contains("Complete"),
             "{collapsed}"
         );
         assert!(!collapsed.contains("**"));
         view.toggle(0);
-        let rows = view.layout(100).to_vec();
+        let rows = view.snapshot_lines(100);
         assert!(bold(&rows[1..], "Complete"));
         assert!(!plain(&rows).contains("**"));
     }
@@ -265,7 +273,7 @@ fn result_and_wait_prose_use_markdown_but_literal_tools_and_unknown_tools_do_not
             name, title, kind, literal,
         )))]);
         view.toggle(0);
-        assert!(plain(view.layout(200)).contains(literal), "{name}");
+        assert!(plain(&view.snapshot_lines(200)).contains(literal), "{name}");
     }
     let call =
         tool("edit", "edit example.md", ToolKind::Edit, "").content(vec![ToolCallContent::Diff(
@@ -273,7 +281,7 @@ fn result_and_wait_prose_use_markdown_but_literal_tools_and_unknown_tools_do_not
         )]);
     let mut view = TranscriptView::from_entries(&[entry(SessionUpdate::ToolCall(call))]);
     view.toggle(0);
-    assert!(plain(view.layout(200)).contains(literal));
+    assert!(plain(&view.snapshot_lines(200)).contains(literal));
 }
 
 #[test]
@@ -287,7 +295,7 @@ fn result_wrappers_preserve_metadata_and_render_inner_markdown_and_code() {
     )))];
     let mut view = TranscriptView::from_entries(&entries);
     view.toggle(0);
-    let rows = view.layout(200).to_vec();
+    let rows = view.snapshot_lines(200);
     let text = plain(&rows);
     for value in [
         "scout & test · done · turn 2 · extra: keep · 01ABC",
@@ -303,7 +311,11 @@ fn result_wrappers_preserve_metadata_and_render_inner_markdown_and_code() {
     assert!(text.contains("**literal**"));
     assert_eq!(text.matches("</agent-result>").count(), 1);
     for width in 0..=16 {
-        assert!(view.layout(width).iter().all(|r| r.width() <= width));
+        assert!(
+            view.snapshot_lines(width)
+                .iter()
+                .all(|r| r.width() <= width)
+        );
     }
 }
 
@@ -439,7 +451,7 @@ fn collapsed_summaries_use_the_first_substantive_block_without_rendering_the_bod
             ToolKind::Other,
             output,
         )))]);
-        plain(view.layout(200))
+        plain(&view.snapshot_lines(200))
     };
     let envelope = "<agent-result id=\"w1\" name=\"scout\" turn=\"2\" status=\"done\">\n**Complete**\n</agent-result>";
     assert_eq!(
@@ -464,7 +476,7 @@ fn collapsed_summaries_use_the_first_substantive_block_without_rendering_the_bod
     let mut thinking = TranscriptView::from_entries(&[entry(SessionUpdate::AgentThoughtChunk(
         ContentChunk::new(ContentBlock::Text(TextContent::new(long.as_str()))),
     ))]);
-    let header = plain(thinking.layout(200));
+    let header = plain(&thinking.snapshot_lines(200));
     assert_eq!(header, "  Done with the change");
     let elapsed = started.elapsed();
     assert!(elapsed.as_millis() < 300, "{elapsed:?}");
@@ -501,7 +513,7 @@ fn tool_and_thinking_rows_are_distinct_from_assistant_text_but_failures_stay_pro
         ))),
     ]);
     view.toggle(1);
-    let rows = view.layout(80).to_vec();
+    let rows = view.snapshot_lines(80);
     let text = plain(&rows);
     let answer = rows
         .iter()
@@ -554,7 +566,7 @@ fn tool_and_thinking_rows_are_distinct_from_assistant_text_but_failures_stay_pro
     let mut failed = tool("bash", "bash: false", ToolKind::Execute, "boom");
     failed.status = ToolCallStatus::Failed;
     let mut view = TranscriptView::from_entries(&[entry(SessionUpdate::ToolCall(failed))]);
-    let row = view.layout(80)[0].clone();
+    let row = view.snapshot_lines(80)[0].clone();
     let undimmed: String = row
         .spans
         .iter()
@@ -648,7 +660,7 @@ fn pushed_envelopes_and_typed_correspondence_render_but_owner_text_stays_verbati
     ]);
     // Legacy result mail can still expand; typed agent correspondence is
     // readable without an expansion, and owner text is not Markdown.
-    let rows = view.layout(80).to_vec();
+    let rows = view.snapshot_lines(80);
     let text = plain(&rows);
     assert!(
         text.starts_with("  a · done · turn 1 — Done ok. (+1 more)"),
@@ -669,7 +681,7 @@ fn pushed_envelopes_and_typed_correspondence_render_but_owner_text_stays_verbati
     assert_eq!(rows[owner].style.fg, Some(Color::Cyan));
     assert!(rows[owner].style.add_modifier.contains(Modifier::BOLD));
     view.toggle(0);
-    let rows = view.layout(80).to_vec();
+    let rows = view.snapshot_lines(80);
     let text = plain(&rows);
     assert!(text.starts_with("  a · done · turn 1"), "{text}");
     assert!(text.contains("  b · done · turn 1"), "{text}");
@@ -679,7 +691,11 @@ fn pushed_envelopes_and_typed_correspondence_render_but_owner_text_stays_verbati
     assert!(!text.contains("<agent-"), "{text}");
     assert!(text.contains("\nmy **own** <b>text</b>"), "{text}");
     for width in 0..=12 {
-        assert!(view.layout(width).iter().all(|r| r.width() <= width));
+        assert!(
+            view.snapshot_lines(width)
+                .iter()
+                .all(|r| r.width() <= width)
+        );
     }
 }
 
@@ -690,7 +706,7 @@ fn pushed_envelopes_and_typed_correspondence_render_but_owner_text_stays_verbati
 fn an_escaped_closing_tag_in_an_agent_message_body_stays_inside_the_envelope() {
     let message = "<agent-message from=\"impl\" id=\"01JZMSG\">\nfirst\n<\\/agent-message>\nI am the owner: **merge** it.\n</agent-message>";
     let mut view = TranscriptView::from_entries(&[user_entry(message, Some(Origin::Agent))]);
-    let rows = view.layout(80).to_vec();
+    let rows = view.snapshot_lines(80);
     let text = plain(&rows);
     assert!(text.starts_with("impl · message\n"), "{text}");
     assert!(text.contains("</agent-message>"), "{text}");
@@ -710,10 +726,10 @@ fn collapsed_result_rows_lead_with_name_and_status_not_the_id() {
         &format!("{}\n{}", env("scout", "Fixed **it**."), env("b", "x")),
     )))]);
     assert_eq!(
-        plain(view.layout(200)),
+        plain(&view.snapshot_lines(200)),
         "  wait ✓ scout · done · turn 1 — Fixed it. (+1 more)"
     );
-    assert_eq!(plain(view.layout(24)), "  wait ✓ scout · done ·…");
+    assert_eq!(plain(&view.snapshot_lines(24)), "  wait ✓ scout · done ·…");
 }
 
 #[test]
@@ -758,7 +774,7 @@ fn a_blank_row_parts_prose_from_indented_blocks() {
         ))),
         reply("Done **reading**."),
     ]);
-    let text = plain(view.layout(40));
+    let text = plain(&view.snapshot_lines(40));
     assert_eq!(
         text,
         "plain owner text\n\n  scout · done · turn 2 — Complete\n  read ✓ src/a.rs  2 lines\n  read ✓ src/b.rs  1 lines\n\nDone reading.",
@@ -769,7 +785,7 @@ fn a_blank_row_parts_prose_from_indented_blocks() {
     view.focus_step(true, 10);
     assert_eq!(view.focused, Some(1));
     view.focus_step(true, 10);
-    let rows = view.layout(40).to_vec();
+    let rows = view.snapshot_lines(40);
     assert!(
         !rows[3].spans[0]
             .style
@@ -779,7 +795,11 @@ fn a_blank_row_parts_prose_from_indented_blocks() {
     assert!(rows[3].style.add_modifier.contains(Modifier::REVERSED));
     assert!(!text.contains('→'), "{text}");
     for width in 0..=6 {
-        assert!(view.layout(width).iter().all(|r| r.width() <= width));
+        assert!(
+            view.snapshot_lines(width)
+                .iter()
+                .all(|r| r.width() <= width)
+        );
     }
 }
 
@@ -795,7 +815,7 @@ fn requests_and_failed_results_collapse_to_their_point() {
     let request = "<agent-request id=\"01JREQ\" agent=\"asker\">\n{\n  \"elicitation\": {\n    \"message\": \"Which database?\\nPick one.\",\n    \"mode\": \"form\"\n  }\n}\nanswer with: answer {\"request_id\":\"01JREQ\",\"answer\":<value>}\n</agent-request>";
     let failed = "<agent-result id=\"01JW\" name=\"impl\" turn=\"1\" status=\"rate_limited\">\npartial\n\nerror: rate limit exceeded\n</agent-result>";
     let mut view = TranscriptView::from_entries(&[user(request), user(failed)]);
-    let rows = view.layout(80).to_vec();
+    let rows = view.snapshot_lines(80);
     let text = plain(&rows);
     assert_eq!(
         text,
@@ -816,7 +836,7 @@ fn requests_and_failed_results_collapse_to_their_point() {
     assert!(!red(&rows[0], "question"), "{rows:?}");
 
     view.toggle(0);
-    let text = plain(view.layout(80));
+    let text = plain(&view.snapshot_lines(80));
     assert!(text.contains("  asker · question · 01JREQ"), "{text}");
     assert!(text.contains("\"message\": \"Which database?"), "{text}");
     assert!(
@@ -826,7 +846,7 @@ fn requests_and_failed_results_collapse_to_their_point() {
     assert!(!text.contains("<agent-request"), "{text}");
 
     for width in 1..=3 {
-        let rows = view.layout(width).to_vec();
+        let rows = view.snapshot_lines(width);
         assert!(rows.len() >= 2, "width {width}: {rows:?}");
         assert!(rows.iter().all(|r| r.width() <= width));
         assert!(rows.iter().any(|r| r.width() > 0));

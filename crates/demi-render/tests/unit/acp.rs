@@ -98,7 +98,7 @@ fn recorded_pi_sessions_render_as_physical_rows_with_one_line_tools() {
         assert!(!entries.is_empty(), "{name}");
         let mut v = TranscriptView::from_entries(&entries);
         for width in [0usize, 1, 7, 20, 40, 80, 120] {
-            let rows = v.layout(width).to_vec();
+            let rows = v.snapshot_lines(width);
             for r in &rows {
                 assert!(r.width() <= width, "{name} at {width}: {r:?}");
             }
@@ -123,7 +123,7 @@ fn recorded_pi_sessions_match_golden_text() {
     let mut stale = Vec::new();
     for (name, entries) in transcripts() {
         let mut v = TranscriptView::from_entries(&entries);
-        let text = plain_lines(v.layout(80))
+        let text = plain_lines(&v.snapshot_lines(80))
             .iter()
             .map(|l| l.trim_end())
             .collect::<Vec<_>>()
