@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
@@ -135,10 +135,23 @@ impl Default for RpcTimeouts {
     }
 }
 
+struct DeadlineReader {
+    socket: UnixStream,
+    deadline: Option<Instant>,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Set the remaining budget for each refill, including when read_until
+        // retries an interrupted read. None clears an earlier RPC's timeout.
+        self.socket
+            .set_read_timeout(self.deadline.map(remaining).transpose()?)?;
+        self.socket.read(buf)
+    }
+}
+
 pub(crate) struct Client {
-    r: UnixStream,
-    w: UnixStream,
-    read_buf: Vec<u8>,
+    reader: BufReader<DeadlineReader>,
     next: u64,
     timeouts: RpcTimeouts,
     poisoned: bool,
@@ -180,21 +193,25 @@ impl Client {
     }
 
     fn open(paths: &Paths) -> std::io::Result<Client> {
-        Self::from_stream(UnixStream::connect(paths.socket())?, RpcTimeouts::default())
+        Ok(Self::from_stream(
+            UnixStream::connect(paths.socket())?,
+            RpcTimeouts::default(),
+        ))
     }
 
-    fn from_stream(stream: UnixStream, timeouts: RpcTimeouts) -> io::Result<Client> {
-        Ok(Client {
-            w: stream.try_clone()?,
-            r: stream,
-            read_buf: Vec::new(),
+    fn from_stream(stream: UnixStream, timeouts: RpcTimeouts) -> Self {
+        Self {
+            reader: BufReader::new(DeadlineReader {
+                socket: stream,
+                deadline: None,
+            }),
             next: 0,
             timeouts,
             poisoned: false,
             notes: VecDeque::new(),
             notification_settings: NotificationSettings::default(),
             capabilities: Vec::new(),
-        })
+        }
     }
 
     /// Connects to a running daemon without starting one or saying hello.
@@ -316,7 +333,7 @@ impl Client {
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut bytes = serde_json::to_vec(&req).map_err(ctx("encode request"))?;
         bytes.push(b'\n');
-        if let Err(error) = write_until(&mut self.w, &bytes, deadline) {
+        if let Err(error) = write_until(&mut self.reader.get_mut().socket, &bytes, deadline) {
             return Err(self
                 .transport_error("sending", method, send_timeout, error)
                 .into());
@@ -390,31 +407,23 @@ impl Client {
     }
 
     fn read_line_until(&mut self, deadline: Option<Instant>) -> io::Result<Option<String>> {
-        loop {
-            if let Some(end) = self.read_buf.iter().position(|byte| *byte == b'\n') {
-                let mut line: Vec<u8> = self.read_buf.drain(..=end).collect();
-                line.pop(); // LF framing; serde_json accepts a preceding CR as whitespace.
-                return String::from_utf8(line)
-                    .map(Some)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
-            }
-
-            let remaining = deadline.map(remaining).transpose()?;
-            self.r.set_read_timeout(remaining)?;
-            let mut chunk = [0_u8; 8192];
-            match self.r.read(&mut chunk) {
-                Ok(0) if self.read_buf.is_empty() => return Ok(None),
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "demid closed during a partial reply",
-                    ));
-                }
-                Ok(count) => self.read_buf.extend_from_slice(&chunk[..count]),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
+        // As before, only socket refills enforce the wait deadline. A whole
+        // buffered frame can be returned without a socket read.
+        self.reader.get_mut().deadline = deadline;
+        let mut line = Vec::new();
+        if self.reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(None);
         }
+        // An unterminated frame is partial EOF even if its bytes aren't UTF-8.
+        if line.pop() != Some(b'\n') {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "demid closed during a partial reply",
+            ));
+        }
+        String::from_utf8(line)
+            .map(Some)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     fn transport_error(
@@ -436,12 +445,12 @@ impl Client {
     }
 
     pub(crate) fn input_reporter(&self) -> Option<demi_tui::InputReporter> {
-        let mut writer = FeedInputWriter(self.w.try_clone().ok()?);
+        let mut writer = FeedInputWriter(self.reader.get_ref().socket.try_clone().ok()?);
         Some(Box::new(move |tick| writer.report(tick)))
     }
 
     pub(crate) fn panel_disconnect(&self) -> Option<Box<dyn FnOnce() + Send>> {
-        let socket = self.r.try_clone().ok()?;
+        let socket = self.reader.get_ref().socket.try_clone().ok()?;
         Some(Box::new(move || {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }))
@@ -449,8 +458,7 @@ impl Client {
 
     pub(crate) fn close(&mut self) {
         self.poisoned = true;
-        let _ = self.r.shutdown(Shutdown::Both);
-        let _ = self.w.shutdown(Shutdown::Both);
+        let _ = self.reader.get_ref().socket.shutdown(Shutdown::Both);
     }
 }
 
@@ -976,7 +984,7 @@ mod tests {
         });
 
         let mut client =
-            Client::from_stream(UnixStream::connect(paths.socket()).unwrap(), deadlines()).unwrap();
+            Client::from_stream(UnixStream::connect(paths.socket()).unwrap(), deadlines());
         let began = Instant::now();
         let error = client.hello(&paths).unwrap_err();
         let elapsed = began.elapsed();
@@ -1015,7 +1023,7 @@ mod tests {
                 .unwrap();
             daemon_stream.write_all(b"\n").unwrap();
         });
-        let mut client = Client::from_stream(client_stream, deadlines()).unwrap();
+        let mut client = Client::from_stream(client_stream, deadlines());
         let began = Instant::now();
         let result = client.attach_begin(&AgentId::from("agent"), false).unwrap();
         assert_eq!(result["leaseId"], "lease");
@@ -1038,11 +1046,130 @@ mod tests {
             long_replies: LONG_REPLIES,
         };
         assert_eq!(timeouts.reply("agents.list"), TEST_TIMEOUT);
-        let mut client = Client::from_stream(client_stream, timeouts).unwrap();
+        let mut client = Client::from_stream(client_stream, timeouts);
         let result = client.compact(AgentId::from("agent"), None).unwrap();
         assert_eq!(result.tokens_before, Some(9));
         assert!(!client.poisoned);
         daemon.join().unwrap();
+    }
+
+    #[test]
+    fn large_transcript_reply_fits_ordinary_deadline() {
+        use demi_protocol::acp::{ContentBlock, SessionUpdate};
+
+        let message = "Résultat\n".repeat(26_214);
+        let entries = (0..32)
+            .map(|index| {
+                json!({"at": index, "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": format!("m{index}"),
+                    "content": {"type": "text", "text": message}
+                }})
+            })
+            .collect::<Vec<_>>();
+        let mut reply = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "entries": entries, "before": null, "unavailableLaunches": []
+        }}))
+        .unwrap();
+        reply.push(b'\n');
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let fake = thread::spawn(move || {
+            let request: Value = serde_json::from_slice(&read_request(&mut peer).unwrap()).unwrap();
+            assert_eq!(request["method"], method::TRANSCRIPT_GET);
+            peer.write_all(&reply)
+        });
+        let mut client = Client::from_stream(
+            client_stream,
+            RpcTimeouts {
+                call: Duration::from_secs(5),
+                long_replies: LONG_REPLIES,
+            },
+        );
+        let page = client
+            .transcript(AgentId::from("agent"), None, None)
+            .unwrap();
+        fake.join().unwrap().unwrap();
+        assert_eq!(page.transcript.entries.len(), 32);
+        for entry in page.transcript.entries {
+            let SessionUpdate::AgentMessageChunk(chunk) = entry.update else {
+                panic!("expected an assistant message");
+            };
+            let ContentBlock::Text(text) = chunk.content else {
+                panic!("expected message text");
+            };
+            assert_eq!(text.text, message);
+        }
+    }
+
+    #[test]
+    fn one_read_can_supply_a_reply_and_subsequent_notifications() {
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let fake = thread::spawn(move || {
+            read_request(&mut peer).unwrap();
+            // Exercise notes queued before the reply and frames buffered behind it.
+            peer.write_all(b"{\"method\":\"first\"}\n{\"id\":1,\"result\":true}\n{\"id\":9}\n{\"method\":\"second\"}\r\n")
+                .unwrap();
+            // Once subscribed, idle time must not inherit the RPC deadline.
+            thread::sleep(TEST_TIMEOUT * 3);
+            peer.write_all(b"{\"method\":\"third\"}\n").unwrap();
+        });
+        let mut client = Client::from_stream(client_stream, deadlines());
+        assert_eq!(
+            client.call(method::EVENTS_SUBSCRIBE, json!({})).unwrap(),
+            true
+        );
+        for expected in ["first", "second", "third"] {
+            assert_eq!(client.notification().unwrap()["method"], expected);
+        }
+        fake.join().unwrap();
+    }
+
+    #[test]
+    fn eof_and_invalid_utf8_are_distinguished_by_lf() {
+        for (bytes, expected) in [
+            (b"".as_slice(), None),
+            (b"\xff".as_slice(), Some(io::ErrorKind::UnexpectedEof)),
+            (b"\xff\n".as_slice(), Some(io::ErrorKind::InvalidData)),
+        ] {
+            let (client_stream, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(bytes).unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            let mut client = Client::from_stream(client_stream, deadlines());
+            let outcome = client.read_line_until(None);
+            match expected {
+                None => assert!(outcome.unwrap().is_none()),
+                Some(kind) => assert_eq!(outcome.unwrap_err().kind(), kind),
+            }
+        }
+    }
+
+    #[test]
+    fn trickled_reply_still_expires_without_replay() {
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let fake = thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            read_request(&mut peer).unwrap();
+            for byte in b"{\"id\":1,\"result\":true}\n" {
+                if peer.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(TEST_TIMEOUT / 4);
+            }
+            // The request was sent exactly once, then the client closed.
+            assert!(read_request(&mut peer).is_none());
+        });
+        let mut client = Client::from_stream(client_stream, deadlines());
+        let error = client
+            .call(method::TRANSCRIPT_GET, json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("RPC timeout while awaiting transcript.get"),
+            "{error}"
+        );
+        assert!(error.contains("not retried"), "{error}");
+        assert!(client.poisoned);
+        fake.join().unwrap();
     }
 
     fn read_request(stream: &mut UnixStream) -> Option<Vec<u8>> {
@@ -1073,7 +1200,7 @@ mod tests {
                 .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}\n")
                 .unwrap();
         });
-        let mut client = Client::from_stream(client_stream, deadlines()).unwrap();
+        let mut client = Client::from_stream(client_stream, deadlines());
         let error = client.call("agents.stop", json!({})).unwrap_err();
         assert_eq!(error.code(), Some(-32000));
         assert_eq!(error.to_string(), "agent is stopping");
@@ -1102,8 +1229,7 @@ mod tests {
                 call: TEST_TIMEOUT,
                 long_replies: QUICK_ATTACH,
             },
-        )
-        .unwrap();
+        );
         let began = Instant::now();
         let error = client
             .attach_begin(&AgentId::from("agent"), false)
@@ -1121,7 +1247,7 @@ mod tests {
     #[test]
     fn stalled_large_write_times_out_and_does_not_retry() {
         let (client_stream, _peer) = UnixStream::pair().unwrap();
-        let mut client = Client::from_stream(client_stream, deadlines()).unwrap();
+        let mut client = Client::from_stream(client_stream, deadlines());
         let payload = "x".repeat(8 * 1024 * 1024);
         let began = Instant::now();
         let error = client
