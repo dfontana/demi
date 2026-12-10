@@ -567,7 +567,7 @@ impl Actor {
                 }
                 () = sleep_until(stop_due), if !self.d.closing() => self.stop_timeout().await,
                 _ = attach_tick.tick(), if !self.d.closing() && self.attach.lease.as_ref().is_some_and(Lease::active) => self.attach_poll().await,
-                _ = auto_park_tick.tick(), if !self.d.closing() => self.auto_park_check(&rx).await,
+                _ = auto_park_tick.tick(), if !self.d.closing() && self.conn.is_some() => self.auto_park_check(&rx).await,
             }
             if self.removed {
                 break;

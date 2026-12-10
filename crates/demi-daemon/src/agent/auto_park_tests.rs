@@ -8,7 +8,7 @@ use demi_protocol::delivery::{TurnStatus, WaitParams};
 
 struct World {
     base: ConnectedActor,
-    _tx: mpsc::UnboundedSender<Cmd>,
+    tx: mpsc::UnboundedSender<Cmd>,
     commands: mpsc::UnboundedReceiver<Cmd>,
 }
 
@@ -17,7 +17,7 @@ impl World {
         let (tx, commands) = mpsc::unbounded_channel();
         Self {
             base: ConnectedActor::new("parent"),
-            _tx: tx,
+            tx,
             commands,
         }
     }
@@ -154,7 +154,7 @@ async fn actor_requires_confirmed_idle_and_only_probes_when_receipts_allow_it() 
 
 #[tokio::test]
 async fn actor_fails_closed_when_parking_registry_checks_fail() {
-    for table in ["attach_leases", "deliveries"] {
+    for table in ["attach_leases", "requests", "deliveries"] {
         let mut w = World::new().await;
         // A corrupt/unavailable store must not turn an old baseline into a
         // park. The separate connection touches only this temporary registry.
@@ -174,10 +174,38 @@ async fn actor_fails_closed_when_parking_registry_checks_fail() {
 }
 
 #[tokio::test]
-async fn actor_receipts_requests_leases_and_queued_commands_reset_confirmed_idle() {
-    for blocker in ["input", "delivery", "request", "stored-lease"] {
+async fn actor_blockers_reset_confirmed_idle() {
+    for blocker in [
+        "no connection",
+        "not running",
+        "not idle",
+        "codec busy",
+        "codec request",
+        "input",
+        "delivery",
+        "request",
+        "active lease",
+        "stored lease",
+        "queued command",
+    ] {
         let mut w = World::new().await;
         match blocker {
+            "no connection" => w.actor.conn = None,
+            "not running" => w
+                .actor
+                .d
+                .reg
+                .set_lifecycle(&w.actor.id, &Lifecycle::Parked { auto: None })
+                .unwrap(),
+            "not idle" => w.actor.status = RunStatus::Thinking,
+            "codec busy" | "codec request" => {
+                w.actor.codec = Some(Box::new(FakeDriver {
+                    busy: blocker == "codec busy",
+                    open_requests: blocker == "codec request",
+                    encoded: w.encoded.clone(),
+                    ..FakeDriver::default()
+                }));
+            }
             "input" => w.actor.awaiting_input = true,
             "delivery" => {
                 w.actor
@@ -189,9 +217,21 @@ async fn actor_receipts_requests_leases_and_queued_commands_reset_confirmed_idle
                 let request = question("question", &w.actor.id, 1);
                 w.actor.d.reg.open_request(&request, 1).unwrap();
             }
-            "stored-lease" => {
+            "active lease" | "stored lease" => {
                 let lease = Lease::new(&w.actor.d.cfg, &w.actor.record().unwrap(), false);
-                w.actor.d.reg.save_lease(&w.actor.id, &lease).unwrap();
+                if blocker == "active lease" {
+                    w.actor.attach.lease = Some(lease);
+                } else {
+                    w.actor.d.reg.save_lease(&w.actor.id, &lease).unwrap();
+                }
+            }
+            "queued command" => {
+                assert!(
+                    w.tx.send(Cmd::Interrupt {
+                        reply: oneshot::channel().0
+                    })
+                    .is_ok()
+                );
             }
             _ => unreachable!(),
         }
@@ -200,4 +240,15 @@ async fn actor_receipts_requests_leases_and_queued_commands_reset_confirmed_idle
         w.assert_blocked();
         assert!(w.encoded.lock().unwrap().is_empty(), "{blocker}");
     }
+}
+
+#[tokio::test]
+async fn actor_does_not_auto_park_over_a_manual_stop() {
+    let mut w = World::new().await;
+    w.actor.stop(StopMode::Park, None, None).await;
+    w.elapsed();
+    w.check().await;
+    assert!(w.actor.idle_since.is_none());
+    let intent = w.actor.record().unwrap().stop_intent.unwrap();
+    assert!(intent.auto_park.is_none());
 }
