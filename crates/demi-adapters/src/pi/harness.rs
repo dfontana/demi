@@ -6,16 +6,12 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
-use demi_protocol::acp::{Notice, NoticeSeverity, SessionUpdate};
 use demi_protocol::agent::{ContextUsage, HarnessId, McpSel, Role, SessionRef, UsageSnapshot};
 use demi_protocol::control::{AgentCommand, CompactResult, ModelInfo, SessionStats};
-use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::{AgentId, Timestamp};
-use demi_protocol::meta::Origin;
 
-use super::{Decoded, PiCodec, RECORD_CAP_LABEL, commands, entry_tail, hydrate_entries, wire};
-use crate::command::HarnessCommand;
-use crate::driver::{ControlResponse, Driver, EncodedCommand, Harness, Idle, Launch, Output};
+use super::{PiCodec, commands, entry_tail, wire};
+use crate::driver::{ControlResponse, Driver, Harness, Launch, Output};
 use crate::tools::{DEMI_BRIDGE_TOOL_NAMES, DIRECTOR_CREATE_TOOL};
 
 /// Validate Pi's exact, case-sensitive launch thinking levels. Pure policy:
@@ -187,12 +183,8 @@ impl Harness for PiHarness {
     }
 
     fn driver(&self, agent: AgentId, launch: u32, cwd: PathBuf) -> Box<dyn Driver> {
-        Box::new(PiDriver {
-            codec: PiCodec::new(agent.clone(), launch, agent.0.clone(), cwd.clone()),
-            agent,
-            cwd,
-            hydrating: None,
-        })
+        let session_id = agent.0.clone();
+        Box::new(PiCodec::new(agent, launch, session_id, cwd))
     }
 
     fn builtin_commands(&self) -> Vec<AgentCommand> {
@@ -208,197 +200,6 @@ impl Harness for PiHarness {
             return None;
         };
         entry_tail(&std::fs::read(session_file).ok()?)
-    }
-}
-
-pub(crate) struct PiDriver {
-    codec: PiCodec,
-    agent: AgentId,
-    cwd: PathBuf,
-    /// The `since` of the logged `get_entries` awaiting its answer.
-    hydrating: Option<Option<String>>,
-}
-
-impl Driver for PiDriver {
-    fn encode(&mut self, cmd: &HarnessCommand) -> Result<EncodedCommand, String> {
-        self.codec
-            .encode_with_responses(cmd)
-            .map_err(|e| e.to_string())
-    }
-
-    fn decode(&mut self, line: &[u8], at: Timestamp) -> Vec<Output> {
-        let mut out = Vec::new();
-        for d in self.codec.decode(line, at) {
-            match d {
-                Decoded::Event(e) => out.push(Output::Event(e)),
-                Decoded::Settled(s) => out.push(Output::Settled(s)),
-                Decoded::TurnEnded => out.push(Output::TurnEnded),
-                // A queued prompt is accepted only once Pi consumes it.
-                Decoded::Consumed(id) => out.push(Output::Accepted { id, result: Ok(()) }),
-                Decoded::Cleared(id) => out.push(Output::Accepted {
-                    id,
-                    result: Err("removed from Pi's queue before it ran".into()),
-                }),
-                Decoded::QueueCleared(cleared) => {
-                    // Demi's own pushes go back to their pending deliveries,
-                    // not to the owner.
-                    let (mut owner, mut others) = (Vec::new(), Vec::new());
-                    for m in cleared {
-                        match m.origin {
-                            Some(Origin::Demi) => {}
-                            Some(Origin::Human) | None => owner.push(m.text),
-                            Some(Origin::Agent | Origin::Director | Origin::Harness) => {
-                                others.push(m)
-                            }
-                        }
-                    }
-                    out.push(Output::QueueCleared { owner, others });
-                }
-                Decoded::Response(r) if r.command == wire::PROMPT => {
-                    out.extend(control_response(&r));
-                    // `queued` is not consumption: an interrupt's clear_queue,
-                    // a kill or a forced attach can still drop it. Its receipt
-                    // is `Consumed` (or `Cleared`/exit as a refusal).
-                    let queued = r.success && r.data["disposition"] == "queued";
-                    if let Some(id) = r.id
-                        && !queued
-                    {
-                        out.push(Output::Accepted {
-                            id,
-                            result: if r.success {
-                                Ok(())
-                            } else {
-                                Err(r.error.unwrap_or_else(|| "prompt refused".into()))
-                            },
-                        });
-                    }
-                }
-                Decoded::Response(r) if r.command == wire::GET_STATE => {
-                    out.push(Output::Probed);
-                    out.extend(control_response(&r));
-                }
-                Decoded::Response(r) if r.command == wire::GET_ENTRIES => {
-                    let Some(since) = self.hydrating.take() else {
-                        continue;
-                    };
-                    out.push(Output::Hydrated(if r.success {
-                        hydrate_entries(
-                            self.agent.clone(),
-                            &self.cwd,
-                            &r.data,
-                            since.as_deref(),
-                            at,
-                        )
-                    } else {
-                        Err(r.error.unwrap_or_else(|| "get_entries refused".into()))
-                    }));
-                }
-                // Its texts arrived as `QueueCleared`.
-                Decoded::Response(r) if r.command == wire::CLEAR_QUEUE => {}
-                Decoded::Response(r) => {
-                    out.extend(control_response(&r));
-                }
-            }
-        }
-        out
-    }
-
-    fn decode_oversized(&mut self, head: &[u8], bytes: u64, at: Timestamp) -> Vec<Output> {
-        // A whole session can outgrow the cap: fail the hydration with its
-        // real reason, once, instead of the generic warning.
-        if self.hydrating.is_some() && contains(head, br#""command":"get_entries""#) {
-            self.hydrating = None;
-            let mut out: Vec<Output> = self
-                .codec
-                .expire(at)
-                .into_iter()
-                .map(Output::Event)
-                .collect();
-            let reason = format!(
-                "response {:.1} MB exceeds the {RECORD_CAP_LABEL} record cap",
-                bytes as f64 / 1e6
-            );
-            let notice = Notice::new(
-                NoticeSeverity::Warning,
-                "couldn't load Pi's session after attach",
-            )
-            .description(Some(format!(
-                "{reason}; the agent continues, see Pi's session file"
-            )));
-            out.push(Output::Event(AgentEvent::Update(SessionUpdate::Notice(
-                notice,
-            ))));
-            out.push(Output::Hydrated(Err(format!(
-                "couldn't load Pi's session after attach: {reason}"
-            ))));
-            return out;
-        }
-        self.codec
-            .decode_oversized(head, bytes, at)
-            .into_iter()
-            .filter_map(|d| match d {
-                Decoded::Event(e) => Some(Output::Event(e)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn decode_input(&mut self, line: &[u8], at: Timestamp) -> Vec<AgentEvent> {
-        if let Ok(r) = serde_json::from_slice::<serde_json::Value>(line)
-            && r["type"] == wire::GET_ENTRIES
-        {
-            self.hydrating = Some(r["since"].as_str().map(str::to_owned));
-        }
-        self.codec.decode_input(line, at)
-    }
-
-    fn expire(&mut self, now: Timestamp) -> Vec<AgentEvent> {
-        self.codec.expire(now)
-    }
-
-    fn next_deadline(&self) -> Option<Timestamp> {
-        self.codec.next_deadline()
-    }
-
-    fn history_gap(&mut self) {
-        self.codec.history_gap();
-    }
-
-    fn finish(&mut self) -> Vec<AgentEvent> {
-        self.codec.finish()
-    }
-
-    fn set_rate_limit_patterns(&mut self, patterns: &[String]) {
-        self.codec.set_rate_limit_patterns(patterns);
-    }
-
-    fn is_busy(&self) -> bool {
-        self.codec.is_busy()
-    }
-
-    fn is_compacting(&self) -> bool {
-        self.codec.is_compacting()
-    }
-
-    fn run_generation(&self) -> u64 {
-        self.codec.run_generation()
-    }
-
-    fn has_open_requests(&self) -> bool {
-        self.codec.open_dialogs().next().is_some()
-    }
-
-    /// Pi handles RPC commands concurrently: `get_state` can read idle during
-    /// prompt input or auth preflight. Idle is confirmed only by a sample
-    /// requested after every prompt's own receipt.
-    fn idle(&self) -> Idle {
-        if self.codec.idle_confirmed() && !self.codec.is_busy() {
-            Idle::Confirmed
-        } else if self.codec.awaiting_receipts() {
-            Idle::AwaitingReceipts
-        } else {
-            Idle::Unconfirmed
-        }
     }
 }
 
@@ -526,7 +327,7 @@ fn decode_session_stats(data: &Value) -> Result<SessionStats, String> {
         .map_err(|error| error.to_string())
 }
 
-fn control_response(response: &super::PiResponse) -> Option<Output> {
+pub(super) fn control_response(response: &super::PiResponse) -> Option<Output> {
     let request_id = response.id.clone()?;
     let result = if !response.success {
         Err(response
@@ -604,16 +405,15 @@ fn model_info(model: &Value) -> Option<ModelInfo> {
     })
 }
 
-fn contains(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::SendMode;
+    use crate::command::{HarnessCommand, SendMode};
+    use crate::driver::Idle;
+    use demi_protocol::acp::{Notice, NoticeSeverity, SessionUpdate};
     use demi_protocol::control::{CommandAction, CommandSource};
-    use demi_protocol::event::QueuedMessage;
+    use demi_protocol::event::{AgentEvent, QueuedMessage};
+    use demi_protocol::meta::Origin;
     use serde_json::json;
 
     fn harness(dir: &Path) -> PiHarness {
@@ -777,6 +577,26 @@ mod tests {
     }
 
     #[test]
+    fn hydration_replays_logged_anchor_and_id_after_a_malformed_line() {
+        let h = harness(Path::new("/nonexistent"));
+        let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
+        d.decode_input(
+            br#"{"type":"get_entries","id":"d41","since":"leaf"}"#,
+            Timestamp(1),
+        );
+        d.decode_input(br#"{"type":"get_entries","id":"d99""#, Timestamp(2));
+        assert_eq!(
+            d.encode(&HarnessCommand::GetState).unwrap().response_ids,
+            ["d42"]
+        );
+        let reply = br#"{"type":"response","command":"get_entries","id":"d41","success":true,"data":{"entries":[{"type":"message","id":"new","parentId":"leaf","message":{"role":"user","content":"attached"}}],"leafId":"new"}}"#;
+        assert!(matches!(
+            &d.decode(reply, Timestamp(3))[..],
+            [Output::Hydrated(Ok(entries))] if entries.len() == 1
+        ));
+    }
+
+    #[test]
     fn an_oversized_get_entries_answer_fails_the_hydration() {
         let h = harness(Path::new("/nonexistent"));
         let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
@@ -828,7 +648,8 @@ mod tests {
 
     #[test]
     fn interrupt_lines_keep_dialog_order_and_exclude_ui_response_ids() {
-        let mut codec = PiCodec::new(AgentId::from("a"), 1, "session", "/repo");
+        let h = harness(Path::new("/nonexistent"));
+        let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
         // Interrupt preserves Pi dialog key order and emits every line before
         // the clear-queue and abort RPCs. UI response ids are excluded.
         for native in ["q2", "q1"] {
@@ -839,11 +660,9 @@ mod tests {
                 "title": "Continue?"
             })
             .to_string();
-            codec.decode(request.as_bytes(), Timestamp(2));
+            d.decode(request.as_bytes(), Timestamp(2));
         }
-        let interrupted = codec
-            .encode_with_responses(&HarnessCommand::Interrupt)
-            .unwrap();
+        let interrupted = d.encode(&HarnessCommand::Interrupt).unwrap();
         assert_eq!(
             interrupted.lines,
             [
@@ -900,6 +719,38 @@ mod tests {
                 ..
             }, Output::Accepted { id, result: Ok(()) }] if id == "d1"
         ));
+    }
+
+    #[test]
+    fn prompt_refusal_preserves_response_id_and_both_error_paths() {
+        let h = harness(Path::new("/nonexistent"));
+        let mut d = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
+        for (error, control_error, receipt_error) in [
+            (Some("no model"), "no model", "no model"),
+            (None, "Pi refused prompt", "prompt refused"),
+        ] {
+            let mut reply =
+                json!({"type":"response","command":"prompt","id":"d41","success":false});
+            if let Some(error) = error {
+                reply["error"] = json!(error);
+            }
+            let notice = Notice::new(NoticeSeverity::Warning, "pi rejected prompt")
+                .description(error.map(str::to_owned));
+            assert_eq!(
+                d.decode(&serde_json::to_vec(&reply).unwrap(), Timestamp(2)),
+                [
+                    Output::Event(AgentEvent::Update(SessionUpdate::Notice(notice))),
+                    Output::Control {
+                        request_id: "d41".into(),
+                        result: Err(control_error.into()),
+                    },
+                    Output::Accepted {
+                        id: "d41".into(),
+                        result: Err(receipt_error.into()),
+                    },
+                ]
+            );
+        }
     }
 
     #[test]

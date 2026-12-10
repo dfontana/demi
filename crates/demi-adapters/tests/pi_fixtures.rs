@@ -71,6 +71,11 @@ fn fixtures_match_snapshots() {
                 _ => continue,
             };
             for d in decoded {
+                if let Decoded::Response(response) = &d {
+                    // Snapshots cover correlation; Pi's exact refusal text is
+                    // also part of the record even though not snapshotted.
+                    assert_eq!(response.error.as_deref(), rec["rec"]["error"].as_str());
+                }
                 if matches!(d, Decoded::Event(demi_protocol::event::AgentEvent::Raw(_))) {
                     raw += 1;
                 }

@@ -33,6 +33,7 @@ use crate::command::{HarnessCommand, SendMode};
 use crate::tools::{Class, classify_pi, describe_pi, pi_dispatch_result_title};
 use serde::Deserialize;
 
+mod driver;
 mod project_reply;
 mod project_result;
 mod project_wait;
@@ -46,7 +47,8 @@ pub(crate) const ANSWER: &str = "answer";
 /// Default case-insensitive substring patterns for Pi rate-limit errors.
 pub const DEFAULT_RATE_LIMIT_PATTERNS: &[&str] = &["429", "rate limit", "usage limit", "quota"];
 
-/// One decoded stdout record.
+/// Pi's decoded stdout records, retaining command envelopes for recorded
+/// fixture replay. The driver projects these into harness-neutral output.
 // Events are large ACP values but short-lived; boxing them buys nothing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
@@ -192,6 +194,8 @@ pub struct PiCodec {
     launch: u32,
     session_id: String,
     cwd: PathBuf,
+    /// The `since` of the logged `get_entries` awaiting its answer.
+    hydrating: Option<Option<String>>,
     /// Assistant message being streamed.
     message: Option<String>,
     messages: u64,
@@ -306,6 +310,7 @@ impl PiCodec {
             launch,
             session_id: session_id.into(),
             cwd: cwd.into(),
+            hydrating: None,
             message: None,
             messages: 0,
             history_incomplete: false,
@@ -359,24 +364,10 @@ impl PiCodec {
         })
     }
 
-    pub(crate) fn run_generation(&self) -> u64 {
-        self.run_generation
-    }
-
     /// Includes work written to stdin whose agent_start has not arrived yet.
     /// The driver must not close stdin for a waiting attach in this gap.
     pub fn is_busy(&self) -> bool {
         self.running || self.starting || !self.pending_prompts.is_empty()
-    }
-
-    pub(crate) fn is_compacting(&self) -> bool {
-        self.compacting
-    }
-
-    /// Prompts written whose correlated receipt has not arrived. A get_state
-    /// requested meanwhile cannot confirm idle.
-    pub(crate) fn awaiting_receipts(&self) -> bool {
-        !self.pending_prompts.is_empty()
     }
 
     /// An idle state sample requested after every outstanding prompt receipt.
@@ -544,6 +535,9 @@ impl PiCodec {
             self.fence_project_context();
             return events_only(out);
         };
+        if r["type"] == wire::GET_ENTRIES {
+            self.hydrating = Some(r["since"].as_str().map(str::to_owned));
+        }
         let had_project_prompt = self.project_prompt.is_some();
         if !project_result::read_only(&r["type"]) {
             // Any competing input, including an identical owner send or a
