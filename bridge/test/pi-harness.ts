@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { accessSync, constants, existsSync, readFileSync, realpathSync } from "node:fs";
 import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
-import { delimiter, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { pathToFileURL, fileURLToPath } from "node:url";
+import { fileURLToPath } from "node:url";
 import type { AgentSession, ExtensionAPI, ExtensionError, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, JsonObject, Model, Provider, TranscriptContext } from "@earendil-works/pi-ai";
 import type { WaitResult } from "../src/protocol.ts";
@@ -242,8 +241,6 @@ export async function createPiJourneyHarness(
   role: "director" | "worker" = "director",
   { setStatus, artifactStage = false }: { setStatus?: ExtensionUIContext["setStatus"]; artifactStage?: boolean } = {},
 ): Promise<PiJourneyHarness> {
-  const piRoot = findPiRoot();
-  assert.equal(JSON.parse(readFileSync(join(piRoot, "package.json"), "utf8")).version, PI_VERSION);
   const root = await mkdtemp(join(tmpdir(), "demi-pi-journey-"));
   const home = join(root, "home"), dataHome = join(root, "xdg-data"), agentDir = join(dataHome, "pi", "agent");
   const cwd = join(root, "work"), socketPath = join(root, "demi.sock");
@@ -274,8 +271,9 @@ export async function createPiJourneyHarness(
   try {
     await peer.start();
     const installedIndex = await installBridge(dataHome);
-    const sdk = await import(pathToFileURL(join(piRoot, "dist/index.js")).href) as typeof import("@earendil-works/pi-coding-agent");
-    const piAi = await import(pathToFileURL(join(piRoot, "node_modules/@earendil-works/pi-ai/dist/index.js")).href) as typeof import("@earendil-works/pi-ai");
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    assert.equal(sdk.VERSION, PI_VERSION, "unexpected Pi SDK version for the offline journeys");
+    const piAi = await import("@earendil-works/pi-ai");
     const script = new OfflineScript(), modelRuntime = await sdk.ModelRuntime.create({
       authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json"), allowModelNetwork: false, refreshOnCreate: false,
     });
@@ -337,21 +335,6 @@ async function installBridge(dataHome: string): Promise<string> {
   await mkdir(dirname(directory), { recursive: true, mode: 0o700 });
   await cp(fileURLToPath(new URL("../src/", import.meta.url)), directory, { recursive: true });
   return join(directory, "index.ts");
-}
-
-function findPiRoot(): string {
-  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
-    try {
-      accessSync(join(directory, "pi"), constants.X_OK);
-      let current = dirname(realpathSync(join(directory, "pi")));
-      while (current !== dirname(current)) {
-        const packageFile = join(current, "package.json");
-        if (existsSync(packageFile) && JSON.parse(readFileSync(packageFile, "utf8")).name === "@earendil-works/pi-coding-agent") return current;
-        current = dirname(current);
-      }
-    } catch { /* Try the next PATH entry. */ }
-  }
-  throw new Error(`Pi ${PI_VERSION} must be on PATH for the SDK journeys`);
 }
 
 function saveEnvironment(): Map<string, string | undefined> {

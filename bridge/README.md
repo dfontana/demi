@@ -31,4 +31,4 @@ node bridge/node_modules/typescript/bin/tsc -p bridge
 
 Use TypeScript 5.4 or newer, Node types for the supported Node version, and the Pi package and TypeBox version being checked. The compiler check emits nothing and is separate from the Node runtime tests. Missing dependencies are errors, not a skipped check.
 
-Run `node --experimental-strip-types --test bridge/test/pi.journeys.ts` with the provisioned packages and Pi 1.6.0 available. The SDK journeys use a scripted provider and disposable Unix peer: no credentials or live model calls. They exercise Pi's extension behavior, not the real daemon or terminal; Rust integration tests exercise those paths with scripted Pi/zmx peers.
+Run `node --experimental-strip-types --test bridge/test/pi.journeys.ts` with the Pi 1.6.0 SDK and its matching Pi AI package provisioned under `bridge/node_modules`. The journeys import those packages, not the `pi` executable on `PATH`. The SDK journeys use a scripted provider and disposable Unix peer: no credentials or live model calls. They exercise Pi's extension behavior, not the real daemon or terminal; Rust integration tests exercise those paths with scripted Pi/zmx peers.
