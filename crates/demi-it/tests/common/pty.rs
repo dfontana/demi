@@ -424,12 +424,8 @@ struct PeerState {
     mode: String,
     root: PathBuf,
     calls: Vec<String>,
-    sent: Vec<Value>,
-    responses: Vec<Value>,
-    interrupts: Vec<Value>,
-    begins: Vec<Value>,
-    ends: Vec<Value>,
-    controls: Vec<Value>,
+    // Recorded inside the scripted branch, before any gate or reply.
+    routed: Vec<(&'static str, Value)>,
     requests: Vec<Value>,
     entries: Vec<Value>,
     subscribers: Vec<UnixStream>,
@@ -438,7 +434,19 @@ struct PeerState {
     interrupt_released: bool,
     control_released: [bool; 2],
     interrupted: bool,
-    writes: Vec<Value>,
+    write_count: usize,
+}
+
+impl PeerState {
+    fn routed_params(&self, method: &str) -> impl Iterator<Item = &Value> {
+        self.routed
+            .iter()
+            .filter_map(move |(name, params)| (*name == method).then_some(params))
+    }
+
+    fn record(&mut self, method: &'static str, params: &Value) {
+        self.routed.push((method, params.clone()));
+    }
 }
 
 impl ScriptedPeer {
@@ -452,11 +460,6 @@ impl ScriptedPeer {
             .set_nonblocking(true)
             .expect("nonblocking listener");
         let mut entries = Vec::new();
-        if mode == "inbox" {
-            // The two queued requests belong to different agents so the UI
-            // must replace, not carry over, each draft when A closes.
-            entries = Vec::new();
-        }
         if mode.starts_with("graphics") {
             let image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
             entries = vec![
@@ -470,13 +473,10 @@ impl ScriptedPeer {
                 mode: mode.to_owned(),
                 root,
                 calls: Vec::new(),
-                sent: Vec::new(),
-                responses: Vec::new(),
-                interrupts: Vec::new(),
-                begins: Vec::new(),
-                ends: Vec::new(),
-                controls: Vec::new(),
+                routed: Vec::new(),
                 requests: match mode {
+                    // Different agents: replace the draft rather than carry it
+                    // over when request A closes.
                     "inbox" => vec![Self::text_request("A", "w1"), Self::text_request("B", "w2")],
                     "cancel" | "inbox-help" => vec![Self::text_request("B", "w2")],
                     _ => Vec::new(),
@@ -488,7 +488,7 @@ impl ScriptedPeer {
                 interrupt_released: false,
                 control_released: [false; 2],
                 interrupted: false,
-                writes: Vec::new(),
+                write_count: 0,
             }),
             changed: Condvar::new(),
             write_lock: Mutex::new(()),
@@ -534,32 +534,36 @@ impl ScriptedPeer {
         self.with_state(|state| state.calls.clone())
     }
 
+    fn params_for(&self, method: &str) -> Vec<Value> {
+        self.with_state(|state| state.routed_params(method).cloned().collect())
+    }
+
     pub fn sent(&self) -> Vec<Value> {
-        self.with_state(|state| state.sent.clone())
+        self.params_for("agents.send")
     }
 
     pub fn responses(&self) -> Vec<Value> {
-        self.with_state(|state| state.responses.clone())
+        self.params_for("requests.respond")
     }
 
     pub fn interrupts(&self) -> Vec<Value> {
-        self.with_state(|state| state.interrupts.clone())
+        self.params_for("agents.interrupt")
     }
 
     pub fn begins(&self) -> Vec<Value> {
-        self.with_state(|state| state.begins.clone())
+        self.params_for("attach.begin")
     }
 
     pub fn ends(&self) -> Vec<Value> {
-        self.with_state(|state| state.ends.clone())
+        self.params_for("attach.end")
     }
 
     pub fn controls(&self) -> Vec<Value> {
-        self.with_state(|state| state.controls.clone())
+        self.params_for("agents.control")
     }
 
     pub fn writes_len(&self) -> usize {
-        self.with_state(|state| state.writes.len())
+        self.with_state(|state| state.write_count)
     }
 
     pub fn add_entry(&self, entry: Value) {
@@ -709,7 +713,7 @@ fn send_json(shared: &PeerShared, stream: &UnixStream, mut value: Value) -> io::
     serde_json::to_writer(&mut writer, &value)?;
     writer.write_all(b"\n")?;
     writer.flush()?;
-    shared.state.lock().unwrap().writes.push(value);
+    shared.state.lock().unwrap().write_count += 1;
     Ok(())
 }
 
@@ -826,7 +830,7 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 }
             }
             "agents.send" => {
-                shared.state.lock().unwrap().sent.push(params.clone());
+                shared.state.lock().unwrap().record("agents.send", &params);
                 shared.changed.notify_all();
                 if matches!(mode.as_str(), "pending" | "spinner" | "feedback-recovery") {
                     wait_flag(&shared, |state| state.released);
@@ -841,8 +845,9 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
             "agents.control" if mode == "spinner" => {
                 let index = {
                     let mut state = shared.state.lock().unwrap();
-                    state.controls.push(params.clone());
-                    state.controls.len() - 1
+                    let index = state.routed_params("agents.control").count();
+                    state.record("agents.control", &params);
+                    index
                 };
                 shared.changed.notify_all();
                 wait_flag(&shared, |state| state.control_released[index]);
@@ -859,7 +864,7 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
             "agents.interrupt" => {
                 {
                     let mut state = shared.state.lock().unwrap();
-                    state.interrupts.push(params.clone());
+                    state.record("agents.interrupt", &params);
                     state.interrupted = true;
                 }
                 shared.changed.notify_all();
@@ -871,7 +876,7 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 json!({"cleared":[]})
             }
             "attach.begin" => {
-                shared.state.lock().unwrap().begins.push(params.clone());
+                shared.state.lock().unwrap().record("attach.begin", &params);
                 shared.changed.notify_all();
                 if mode == "attach" {
                     wait_flag(&shared, |state| state.interrupted);
@@ -889,11 +894,15 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 })
             }
             "attach.end" => {
-                shared.state.lock().unwrap().ends.push(params.clone());
+                shared.state.lock().unwrap().record("attach.end", &params);
                 json!({"leaseId":"L1","state":"attached","zmxSession":"demi-w1-L1","startedAt":1,"notice":"fake notice"})
             }
             "requests.respond" => {
-                shared.state.lock().unwrap().responses.push(params.clone());
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .record("requests.respond", &params);
                 let id = params["requestId"].as_str().unwrap_or_default().to_owned();
                 peer_close_request(&shared, &id);
                 json!({})
@@ -929,28 +938,6 @@ fn peer_rows(state: &PeerState) -> Value {
                 }))
                 .collect(),
         );
-    }
-    if state.mode == "narrow-tree" {
-        let cost = |percent: u64, value: f64| json!({"usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"costUsd":value,"at":1,"context":{"window":200000,"percent":percent}}});
-        let worker = |id: &str, name: &str, status: &str, open: u64, extra: Value| {
-            let mut row = json!({
-                "id":id,"name":name,"role":"worker","depth":1,"parentId":"w1","harness":"pi",
-                "cwd":state.root,"lifecycle":{"state":"running"},"status":status,"openRequests":open
-            });
-            if let Some(object) = extra.as_object() {
-                for (key, value) in object {
-                    row[key] = value.clone();
-                }
-            }
-            row
-        };
-        return json!([
-            {"id":"w1","name":"w1","role":"director","depth":0,"harness":"pi","cwd":state.root,"lifecycle":{"state":"running"},"status":"thinking","openRequests":0},
-            worker("a","refactor-the-authentication-middleware","tool",2,cost(34,1.25)),
-            worker("b","short","idle",0,cost(5,0.1)),
-            worker("c","investigate-the-flaky-integration-tests","thinking",1,json!({})),
-            worker("d","docs","idle",0,json!({}))
-        ]);
     }
     if state.mode == "mobile-wheel" {
         let root = [("w1".to_owned(), "director", None)];
