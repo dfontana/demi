@@ -300,15 +300,6 @@ struct Clearing {
     requeue: bool,
 }
 
-/// One frame and its bookkeeping, before transfer to the bounded stdio queue.
-struct InputLine {
-    line: String,
-    tag: Option<WriteTag>,
-    prompt: Option<String>,
-    request: Option<demi_protocol::ids::RequestId>,
-    barrier_after: Option<String>,
-}
-
 struct AnswerReceipt {
     request_id: demi_protocol::ids::RequestId,
     reply: oneshot::Sender<Result<()>>,
@@ -400,9 +391,6 @@ struct Actor {
     launch: u32,
     codec: Option<Box<dyn Driver>>,
     conn: Option<Stdio>,
-    /// Accepted input waiting for pipe capacity. Volatile; never replayed.
-    staged_input: VecDeque<InputLine>,
-    staged_waiting: Option<String>,
     /// Active suffix of durable held_prompts, owned by this live writer only.
     /// The earlier prefix (including after a restart) requires Send or Resume.
     compaction_queued: usize,
@@ -460,8 +448,6 @@ impl Actor {
             launch: 0,
             codec: None,
             conn: None,
-            staged_input: VecDeque::new(),
-            staged_waiting: None,
             compaction_queued: 0,
             transcript: Transcript::default(),
             cursor: None,

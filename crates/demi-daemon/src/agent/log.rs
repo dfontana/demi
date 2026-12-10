@@ -1,5 +1,6 @@
 use super::idle_park::resets_idle_baseline;
 use super::ring::Ring;
+use super::stdio::InputError;
 use crate::journal::{Dir, Record};
 use crate::paths::{exit_json, stderr_log};
 use crate::util::now;
@@ -121,7 +122,15 @@ impl Actor {
         let Some(conn) = self.conn.as_mut() else {
             return;
         };
-        for tag in conn.abort_input() {
+        let (pipe, staged) = conn.abort_input();
+        self.fail_write_receipts(pipe, error);
+        // These frames never entered the journal or the pipe. Don't confuse
+        // their definite refusal with a missing reply to an attempted write.
+        self.fail_write_receipts(staged, InputError::Closed.message());
+    }
+
+    pub(super) fn fail_write_receipts(&mut self, tags: Vec<WriteTag>, error: &str) {
+        for tag in tags {
             self.write_receipt(tag, Err(error.into()));
         }
     }

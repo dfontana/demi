@@ -2,6 +2,7 @@
 //! the journal's only writer, and reduces input before polling its write.
 
 use crate::journal::{Dir, Journal, MAX_RECORD, OVERSIZED_HEAD};
+use demi_protocol::ids::RequestId;
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
@@ -26,6 +27,15 @@ pub(super) enum WriteTag {
     Answer(String),
     Delivery(String),
     Control(String),
+}
+
+/// A frame and its bookkeeping before it enters the journal and pipe queue.
+pub(super) struct InputLine {
+    pub line: String,
+    pub tag: Option<WriteTag>,
+    pub prompt: Option<String>,
+    pub request: Option<RequestId>,
+    pub barrier_after: Option<String>,
 }
 
 struct Pending {
@@ -73,7 +83,9 @@ pub(super) struct Stdio {
     pub stderr_tail: VecDeque<u8>,
     stdin: Option<Writer>,
     closing_input: bool,
-    external_staged: bool,
+    /// Accepted frames waiting for pipe capacity. Volatile; never replayed.
+    staged: VecDeque<InputLine>,
+    staged_waiting: Option<String>,
     pending: VecDeque<Pending>,
     pending_bytes: usize,
 }
@@ -99,14 +111,17 @@ impl Stdio {
             stderr_tail: VecDeque::new(),
             stdin: Some(Box::pin(stdin)),
             closing_input: false,
-            external_staged: false,
+            staged: VecDeque::new(),
+            staged_waiting: None,
             pending: VecDeque::new(),
             pending_bytes: 0,
         }
     }
 
     pub fn validate_input(&self, lines: &[String]) -> std::result::Result<usize, InputError> {
-        self.check_writable(false)?;
+        if self.closing_input || self.stdin.is_none() {
+            return Err(InputError::Closed);
+        }
         let mut bytes = 0usize;
         for line in lines {
             if line.len() > MAX_RECORD || line.as_bytes().contains(&b'\n') {
@@ -122,15 +137,6 @@ impl Stdio {
         Ok(bytes)
     }
 
-    fn check_writable(&self, draining_staged: bool) -> std::result::Result<(), InputError> {
-        if self.stdin.is_none()
-            || (self.closing_input && !(draining_staged && self.external_staged))
-        {
-            return Err(InputError::Closed);
-        }
-        Ok(())
-    }
-
     fn check_capacity(&self, lines: usize, bytes: usize) -> std::result::Result<(), InputError> {
         if self.pending_bytes + bytes > INPUT_BYTES || self.pending.len() + lines > INPUT_LINES {
             return Err(InputError::Full);
@@ -142,28 +148,67 @@ impl Stdio {
         self.check_capacity(lines.len(), self.validate_input(lines)?)
     }
 
-    /// After admission validated the frame, only the live pipe budget matters.
-    pub fn check_staged_input(&self, line: &str) -> std::result::Result<(), InputError> {
-        self.check_writable(true)?;
-        self.check_capacity(1, line.len() + 1)
+    pub fn stage_input(
+        &mut self,
+        inputs: impl DoubleEndedIterator<Item = InputLine>,
+        completes_preflight: bool,
+    ) {
+        if completes_preflight && self.staged_waiting.take().is_some() {
+            // The slash prompt goes before the tail blocked by its preflight.
+            for input in inputs.rev() {
+                self.staged.push_front(input);
+            }
+            self.close_drained_input();
+        } else {
+            self.staged.extend(inputs);
+        }
     }
 
-    pub fn push(&mut self, mut body: Vec<u8>, tag: Option<WriteTag>) {
+    /// The actor transfers a previously validated frame synchronously, before
+    /// another close or write can observe the slot between the two queues.
+    pub fn pop_staged_input(&mut self) -> Option<InputLine> {
+        if self.staged_waiting.is_some() || self.stdin.is_none() {
+            return None;
+        }
+        self.check_capacity(1, self.staged.front()?.line.len() + 1)
+            .ok()?;
+        self.staged.pop_front()
+    }
+
+    pub fn push(
+        &mut self,
+        mut body: Vec<u8>,
+        tag: Option<WriteTag>,
+        barrier_after: Option<String>,
+    ) {
         body.push(b'\n');
         self.pending_bytes += body.len();
         self.pending.push_back(Pending {
             framed: io::Cursor::new(body),
             tag,
         });
+        if let Some(id) = barrier_after {
+            self.staged_waiting = Some(id);
+        }
     }
 
-    pub fn set_external_staged(&mut self, staged: bool) {
-        self.external_staged = staged;
-        self.close_drained_input();
+    pub fn release_staged_barrier_if_done(&mut self, pending: impl FnOnce(&str) -> bool) {
+        if self
+            .staged_waiting
+            .as_deref()
+            .is_some_and(|id| !pending(id))
+        {
+            self.staged_waiting = None;
+            self.close_drained_input();
+        }
+    }
+
+    pub fn has_staged_input(&self) -> bool {
+        !self.staged.is_empty() || self.staged_waiting.is_some()
     }
 
     pub fn input_pending(&self) -> bool {
-        !self.pending.is_empty() || self.external_staged
+        !self.pending.is_empty() || self.has_staged_input()
     }
 
     pub fn close_input(&mut self) {
@@ -177,11 +222,24 @@ impl Stdio {
         }
     }
 
-    pub fn abort_input(&mut self) -> Vec<WriteTag> {
+    pub fn discard_staged_input(&mut self) -> Vec<WriteTag> {
+        self.staged_waiting = None;
+        let tags = self
+            .staged
+            .drain(..)
+            .filter_map(|input| input.tag)
+            .collect();
+        self.close_drained_input();
+        tags
+    }
+
+    /// Keep tags from the pipe and the actor's not-yet-journaled FIFO separate:
+    /// a pipe frame may have been partly written, but a staged frame wasn't.
+    pub fn abort_input(&mut self) -> (Vec<WriteTag>, Vec<WriteTag>) {
         self.stdin = None;
-        self.external_staged = false;
         self.pending_bytes = 0;
-        self.pending.drain(..).filter_map(|p| p.tag).collect()
+        let pipe = self.pending.drain(..).filter_map(|p| p.tag).collect();
+        (pipe, self.discard_staged_input())
     }
 
     pub fn stop(&mut self) {
@@ -323,85 +381,113 @@ mod tests {
         (Stdio::new(journal, stdin, stdout, stderr), dir)
     }
 
+    fn stage_one(pipes: &mut Stdio, line: &str, tag: Option<WriteTag>) {
+        pipes.stage_input(
+            std::iter::once(InputLine {
+                line: line.into(),
+                tag,
+                prompt: None,
+                request: None,
+                barrier_after: None,
+            }),
+            false,
+        );
+    }
+
     #[tokio::test]
-    async fn external_staging_does_not_expand_pipe_line_or_byte_limits() {
+    async fn staging_does_not_expand_pipe_line_or_byte_limits() {
         let (mut lines, _lines_dir) = empty_stdio();
         for i in 0..INPUT_LINES {
             let line = format!("line-{i}");
             lines.check_input(std::slice::from_ref(&line)).unwrap();
-            lines.push(line.into_bytes(), None);
+            lines.push(line.into_bytes(), None, None);
         }
+        stage_one(&mut lines, "line beyond limit", None);
+        assert!(lines.pop_staged_input().is_none());
         assert_eq!(lines.pending.len(), INPUT_LINES);
-        lines.set_external_staged(true);
-        assert!(lines.input_pending());
-        assert_eq!(
-            lines.check_staged_input("line beyond limit"),
-            Err(InputError::Full)
-        );
+        assert!(lines.has_staged_input());
 
         let (mut bytes, _bytes_dir) = empty_stdio();
         let line = "x".repeat(INPUT_BYTES / 2 - 1);
         let batch = vec![line.clone(), line];
         bytes.check_input(&batch).unwrap();
         for line in batch {
-            bytes.push(line.into_bytes(), None);
+            bytes.push(line.into_bytes(), None, None);
         }
+        stage_one(&mut bytes, "x", None);
+        assert!(bytes.pop_staged_input().is_none());
         assert_eq!(bytes.pending_bytes, INPUT_BYTES);
-        bytes.set_external_staged(true);
-        assert_eq!(bytes.check_staged_input("x"), Err(InputError::Full));
+        assert!(bytes.has_staged_input());
     }
 
     #[tokio::test]
-    async fn closing_stdin_refuses_new_input_but_waits_for_accepted_staged_input() {
-        let (mut pipes, _dir) = empty_stdio();
-        let (input, mut receiver) = tokio::io::duplex(16);
-        pipes.stdin = Some(Box::pin(input));
-        pipes.drop_drains();
-        pipes.set_external_staged(true);
-        pipes.close_input();
+    async fn partial_write_resumes_or_aborts_without_losing_tag_ownership() {
+        for broken in [false, true] {
+            let (mut pipes, _dir) = empty_stdio();
+            let (input, mut receiver) = tokio::io::duplex(3);
+            pipes.stdin = Some(Box::pin(input));
+            pipes.drop_drains();
+            stage_one(&mut pipes, "abcde", Some(WriteTag::Answer("id".into())));
+            if broken {
+                stage_one(
+                    &mut pipes,
+                    "preflight",
+                    Some(WriteTag::Control("probe".into())),
+                );
+                stage_one(
+                    &mut pipes,
+                    "waiting on preflight",
+                    Some(WriteTag::Control("tail".into())),
+                );
+            }
+            pipes.close_input();
+            let batch = &["new input".to_owned()];
+            assert_eq!(pipes.validate_input(batch), Err(InputError::Closed));
+            assert_eq!(pipes.check_input(batch), Err(InputError::Closed));
+            let input = pipes.pop_staged_input().unwrap();
+            pipes.push(input.line.into_bytes(), input.tag, None);
+            if broken {
+                let probe = pipes.pop_staged_input().unwrap();
+                pipes.push(probe.line.into_bytes(), probe.tag, Some("probe".into()));
+                assert!(pipes.pop_staged_input().is_none());
+            }
 
-        let line = "accepted".to_owned();
-        let batch = std::slice::from_ref(&line);
-        assert_eq!(pipes.validate_input(batch), Err(InputError::Closed));
-        assert_eq!(pipes.check_input(batch), Err(InputError::Closed));
-        assert_eq!(pipes.check_staged_input(&line), Ok(()));
-        pipes.push(line.into_bytes(), None);
-        pipes.set_external_staged(false);
-
-        let mut bytes = Vec::new();
-        let (event, read) = tokio::time::timeout(Duration::from_secs(1), async {
-            tokio::join!(pipes.next(), receiver.read_to_end(&mut bytes))
-        })
-        .await
-        .unwrap();
-        assert!(matches!(event, PipeEvent::Write(Ok(()), None)));
-        assert_eq!(read.unwrap(), 9);
-        assert_eq!(bytes, b"accepted\n");
-    }
-
-    #[tokio::test]
-    async fn partial_write_resumes_without_releasing_bytes_or_repeating_the_prefix() {
-        let (mut pipes, _dir) = empty_stdio();
-        let (input, mut receiver) = tokio::io::duplex(3);
-        pipes.stdin = Some(Box::pin(input));
-        pipes.drop_drains();
-        pipes.push(b"abcde".to_vec(), Some(WriteTag::Answer("id".into())));
-        pipes.close_input();
-        tokio::select! {
-            biased;
-            _ = pipes.next() => panic!("the whole frame did not fit"),
-            () = std::future::ready(()) => {}
+            tokio::select! {
+                biased;
+                _ = pipes.next() => panic!("the whole frame did not fit"),
+                () = std::future::ready(()) => {}
+            }
+            assert_eq!(pipes.pending_bytes, if broken { 16 } else { 6 });
+            assert_eq!(pipes.pending[0].framed.position(), 3);
+            if broken {
+                drop(receiver);
+                assert!(matches!(pipes.next().await,
+                    PipeEvent::Write(Err(error), Some(WriteTag::Answer(id)))
+                    if error.kind() == io::ErrorKind::BrokenPipe && id == "id"
+                ));
+                assert_eq!(
+                    pipes.abort_input(),
+                    (
+                        vec![WriteTag::Control("probe".into())],
+                        vec![WriteTag::Control("tail".into())],
+                    )
+                );
+            } else {
+                let mut bytes = Vec::new();
+                let (event, n) = tokio::time::timeout(Duration::from_secs(1), async {
+                    tokio::join!(pipes.next(), receiver.read_to_end(&mut bytes))
+                })
+                .await
+                .unwrap();
+                assert_eq!(n.unwrap(), 6);
+                assert_eq!(bytes, b"abcde\n");
+                assert!(
+                    matches!(event, PipeEvent::Write(Ok(()), Some(WriteTag::Answer(id))) if id == "id")
+                );
+            }
+            assert!(!pipes.input_pending());
+            assert_eq!(pipes.pending_bytes, 0);
         }
-        assert_eq!(pipes.pending_bytes, 6);
-        assert_eq!(pipes.pending[0].framed.position(), 3);
-        let mut bytes = Vec::new();
-        let (event, n) = tokio::join!(pipes.next(), receiver.read_to_end(&mut bytes));
-        assert_eq!(n.unwrap(), 6);
-        assert_eq!(bytes, b"abcde\n");
-        assert!(
-            matches!(event, PipeEvent::Write(Ok(()), Some(WriteTag::Answer(id))) if id == "id")
-        );
-        assert_eq!(pipes.pending_bytes, 0);
     }
 
     #[tokio::test]

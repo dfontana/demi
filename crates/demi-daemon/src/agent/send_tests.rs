@@ -66,7 +66,7 @@ async fn direct_batch_capacity_refusal_does_not_journal_or_mark_the_prompt() {
     let mut world = ConnectedActor::new("direct-capacity");
     let conn = world.actor.conn.as_mut().unwrap();
     for _ in 0..super::stdio::INPUT_LINES - 1 {
-        conn.push(b"reserved slot".to_vec(), None);
+        conn.push(b"reserved slot".to_vec(), None, None);
     }
 
     // The first frame fits but the complete direct command doesn't.
@@ -95,32 +95,20 @@ async fn direct_batch_capacity_refusal_does_not_journal_or_mark_the_prompt() {
 }
 
 #[tokio::test]
-async fn invalid_staged_batch_refuses_even_its_valid_prefix() {
-    let mut world = ConnectedActor::new("staged-invalid");
-    let error = world
-        .actor
-        .queue_lines(
+async fn accepted_staged_prompt_is_not_journaled_until_pipe_enqueue() {
+    let mut world = ConnectedActor::new("staged-prompt");
+    // A bad suffix must not stage even its valid prefix.
+    assert_eq!(
+        world.actor.queue_lines(
             vec!["valid prefix".into(), "not one\nframe".into()],
             None,
             Some("prompt"),
             InputPolicy::Staged,
             None,
-        )
-        .unwrap_err();
-    assert_eq!(error, "invalid or oversized harness command");
-    world.actor.pump_staged_input();
-    assert!(!world.actor.conn.as_ref().unwrap().input_pending());
-    assert!(world.actor.pending_prompts.is_empty());
-    assert!(
-        crate::journal::read_log(&world.journal, 0)
-            .unwrap()
-            .is_empty()
+        ),
+        Err("invalid or oversized harness command".into())
     );
-}
-
-#[tokio::test]
-async fn accepted_staged_prompt_is_not_journaled_until_pipe_enqueue() {
-    let mut world = ConnectedActor::new("staged-prompt");
+    assert!(!world.actor.conn.as_ref().unwrap().input_pending());
     world.actor.send_running(
         Prompt {
             text: "accepted prompt".into(),

@@ -12,10 +12,9 @@ use demi_protocol::meta::{Origin, ProjectResultProvenance};
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 
-use super::stdio::InputError;
+use super::stdio::{InputError, InputLine, Stdio};
 use super::{
-    AGENT_NOT_RUNNING, AGENT_STOPPING, Actor, Clearing, DELIVERY_ACK_REFUSAL, InputLine, WriteTag,
-    answer,
+    AGENT_NOT_RUNNING, AGENT_STOPPING, Actor, Clearing, DELIVERY_ACK_REFUSAL, WriteTag, answer,
 };
 use demi_protocol::control::AgentCommand;
 
@@ -156,7 +155,7 @@ impl Actor {
     }
 
     fn has_staged_input(&self) -> bool {
-        !self.staged_input.is_empty() || self.staged_waiting.is_some()
+        self.conn.as_ref().is_some_and(Stdio::has_staged_input)
     }
 
     pub(super) fn queue_lines(
@@ -165,15 +164,14 @@ impl Actor {
         mut tag: Option<WriteTag>,
         prompt: Option<&str>,
         policy: InputPolicy,
-        mut barrier_after: Option<String>,
+        barrier_after: Option<String>,
     ) -> Result<()> {
         self.d.require_open()?;
         let conn = self.conn.as_ref().ok_or(AGENT_NOT_RUNNING)?;
-        let has_staged = self.has_staged_input();
+        let has_staged = conn.has_staged_input();
         let stage = policy == InputPolicy::Staged || (has_staged && prompt.is_some());
-        let front = self.staged_waiting.is_some()
-            && prompt.is_some()
-            && matches!(tag.as_ref(), Some(WriteTag::Control(_)));
+        let completes_preflight =
+            prompt.is_some() && matches!(tag.as_ref(), Some(WriteTag::Control(_)));
         if stage {
             // Accepted input can exceed the combined pipe budget, but every
             // line must fit before the batch becomes part of the actor FIFO.
@@ -204,6 +202,7 @@ impl Actor {
         // write receipt belongs to the last frame of the command.
         let count = lines.len();
         let mut prompt_id = prompt.map(str::to_owned);
+        let mut barrier_after = barrier_after.filter(|_| stage);
         let mut inputs = lines.into_iter().enumerate().map(|(i, line)| InputLine {
             line,
             tag: if i + 1 == count { tag.take() } else { None },
@@ -218,17 +217,10 @@ impl Actor {
         if !stage {
             return inputs.try_for_each(|input| self.transfer_input(input, InputPolicy::Direct));
         }
-        if front {
-            // The prompt produced by a slash preflight goes before the FIFO
-            // tail that was waiting on that preflight.
-            for input in inputs.rev() {
-                self.staged_input.push_front(input);
-            }
-            self.staged_waiting = None;
-        } else {
-            self.staged_input.extend(inputs);
-        }
-        self.sync_staged_input();
+        self.conn
+            .as_mut()
+            .unwrap()
+            .stage_input(inputs, completes_preflight);
         Ok(())
     }
 
@@ -267,12 +259,10 @@ impl Actor {
             {
                 Ok(record) => {
                     self.reduce_input(&record, request.as_ref());
-                    self.conn.as_mut().unwrap().push(record.body, tag);
-                    if policy == InputPolicy::Staged
-                        && let Some(id) = barrier_after
-                    {
-                        self.staged_waiting = Some(id);
-                    }
+                    self.conn
+                        .as_mut()
+                        .unwrap()
+                        .push(record.body, tag, barrier_after);
                     return Ok(());
                 }
                 Err(error) => (format!("append launch journal: {error}"), true),
@@ -285,11 +275,15 @@ impl Actor {
             if let Some(tag) = tag {
                 self.write_receipt(tag, Err(error.clone()));
             }
-            self.discard_staged_input(if fatal {
-                &error
-            } else {
-                "could not persist pending prompt"
-            });
+            let staged = self.conn.as_mut().unwrap().discard_staged_input();
+            self.fail_write_receipts(
+                staged,
+                if fatal {
+                    &error
+                } else {
+                    "could not persist pending prompt"
+                },
+            );
         }
         if fatal {
             self.fail_transport(error.clone());
@@ -298,62 +292,19 @@ impl Actor {
     }
 
     pub(super) fn release_staged_barrier_if_done(&mut self) {
-        if let Some(id) = self.staged_waiting.as_ref()
-            && !self.receipts.controls.contains_key(id)
-        {
-            self.staged_waiting = None;
-            self.sync_staged_input();
+        if let Some(conn) = self.conn.as_mut() {
+            conn.release_staged_barrier_if_done(|id| self.receipts.controls.contains_key(id));
         }
     }
 
     /// Pump the accepted actor FIFO into the bounded pipe. It runs on the
     /// ordinary actor turn, never by recursively consuming pipe events.
     pub(super) fn pump_staged_input(&mut self) {
-        if self.staged_waiting.is_some() {
-            return;
-        }
-        while let Some(input) = self.staged_input.front() {
-            let check = self
-                .conn
-                .as_ref()
-                .ok_or(InputError::Closed)
-                .and_then(|conn| conn.check_staged_input(&input.line));
-            match check {
-                Ok(()) => {}
-                Err(InputError::Full) => break,
-                Err(error) => {
-                    self.discard_staged_input(error.message());
-                    break;
-                }
-            }
-            let input = self.staged_input.pop_front().unwrap();
-            if self.transfer_input(input, InputPolicy::Staged).is_err()
-                || self.staged_waiting.is_some()
-            {
+        while let Some(input) = self.conn.as_mut().and_then(Stdio::pop_staged_input) {
+            if self.transfer_input(input, InputPolicy::Staged).is_err() {
                 break;
             }
         }
-        self.sync_staged_input();
-    }
-
-    fn sync_staged_input(&mut self) {
-        let staged = self.has_staged_input();
-        if let Some(conn) = self.conn.as_mut() {
-            conn.set_external_staged(staged);
-        }
-    }
-
-    fn discard_staged_input(&mut self, reason: &str) {
-        self.staged_waiting = None;
-        let tags: Vec<_> = self
-            .staged_input
-            .drain(..)
-            .filter_map(|input| input.tag)
-            .collect();
-        for tag in tags {
-            self.write_receipt(tag, Err(reason.into()));
-        }
-        self.sync_staged_input();
     }
 
     pub(super) fn prompt_received(&mut self, id: &str) {
