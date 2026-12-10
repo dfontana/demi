@@ -12,7 +12,8 @@ use ratatui::widgets::{Block, BorderType, Borders, Widget};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::editor::layout::{
-    CURSOR_COLUMNS, cursor_location, display_grapheme, grapheme_width, label_overlays, rows,
+    CURSOR_COLUMNS, count_rows, cursor_location, display_grapheme, grapheme_width, label_overlays,
+    rows,
 };
 use crate::editor::{Editor, Mode};
 use demi_render::theme;
@@ -27,13 +28,8 @@ pub(crate) fn content_width(width: u16) -> usize {
 
 /// Height the editor box wants at `width` (content rows + 2 borders), capped.
 pub(crate) fn desired_height(editor: &Editor, width: u16, max_rows: u16) -> u16 {
-    let row_count = rows(editor, content_width(width))
-        .len()
-        .min(u16::MAX as usize) as u16;
-    row_count
-        .min(max_rows.max(1))
-        .max(1)
-        .saturating_add(VERTICAL_BORDERS)
+    let row_count = count_rows(editor, content_width(width), usize::from(max_rows.max(1))) as u16;
+    row_count.max(1).saturating_add(VERTICAL_BORDERS)
 }
 
 /// Draw a bordered editor and return the primary terminal cursor cell.

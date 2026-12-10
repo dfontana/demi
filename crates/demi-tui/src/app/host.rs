@@ -166,7 +166,9 @@ pub trait Host {
         id: &AgentId,
         before: Option<TranscriptPosition>,
     ) -> Result<TranscriptPage, String>;
-    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> OperationResult<Disposition>;
+    /// Provide an independent transport factory without connecting. The UI
+    /// runs one-shot Send and Compact calls off the command worker.
+    fn receipt_transport(&self) -> impl ReceiptTransport;
     /// Returns the queued messages the interrupt cleared, so they are not lost.
     fn interrupt(&mut self, id: &AgentId) -> OperationResult<Vec<String>>;
     /// Returns the queued messages taken back; the running turn continues.
@@ -198,8 +200,6 @@ pub trait Host {
         Err("Native panel unavailable".into())
     }
     fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>, String>;
-    /// Build (do not run) a one-shot RPC on a separate connection.
-    fn compact_job(&mut self, id: AgentId, instructions: Option<String>) -> CompactionJob;
     fn configure(
         &mut self,
         id: &AgentId,
@@ -233,6 +233,11 @@ pub trait ActionJob: Send {
     fn finish(&mut self, result: Result<(), String>) -> OperationResult<ActionOutput>;
 }
 
-pub type CompactionJob = Box<dyn FnOnce() -> OperationResult<CompactResult> + Send>;
+/// Each call uses a fresh connection. No calls or retries on the command
+/// worker's connection, which remains available for browsing.
+pub trait ReceiptTransport: Send + Sync + 'static {
+    fn send(&self, id: AgentId, text: String, mode: SendMode) -> OperationResult<Disposition>;
+    fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult>;
+}
 
 pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>;

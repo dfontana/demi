@@ -293,8 +293,8 @@ fn transcript_drag_pty_child() {
     let worker = Worker::start(FakeHost {
         events,
         subscribe_gate: None,
-        send_gate: None,
-        send_error: false,
+        send_gate: Default::default(),
+        send_error: None,
     })
     .unwrap();
     let guard = TerminalGuard::enter().unwrap();

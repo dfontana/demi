@@ -1,5 +1,5 @@
 use super::support::{chars, key};
-use crate::editor::layout::{rows, wrap_line};
+use crate::editor::layout::rows;
 use crate::editor::view;
 use crate::editor::{Editor, Mode, Outcome};
 use crossterm::event::KeyCode;
@@ -64,15 +64,21 @@ fn trailing_terminator_does_not_add_a_visual_row() {
     assert_eq!(rows(&explicit_blank_line, 40).len(), 2);
     assert_eq!(rows(&explicit_blank_line, 40)[1].text, "");
 
+    let short_wrapped = Editor::new("alpha beta gamma delta epsilon zeta");
     assert_eq!(
-        wrap_line("alpha beta gamma delta epsilon zeta", 31),
-        [(0, 31), (31, 35)]
+        rows(&short_wrapped, 31)
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha beta gamma delta epsilon ", "zeta"]
     );
-    let combined = "e\u{301}x";
-    let ranges = wrap_line(combined, 1);
+    let combined = rows(&Editor::new("e\u{301}x"), 1);
     assert_eq!(
-        ranges,
-        [(0, "e\u{301}".len()), ("e\u{301}".len(), combined.len())]
+        combined
+            .iter()
+            .map(|row| (row.doc_start, row.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(0, "e\u{301}"), (2, "x")]
     );
 
     let wrapped = Editor::new("alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu");
@@ -95,6 +101,39 @@ fn trailing_terminator_does_not_add_a_visual_row() {
             .collect::<Vec<_>>(),
         ["alpha beta boundarywordxyz ", "omega theta iota kappa"]
     );
+}
+
+#[test]
+fn wrapped_spans_preserve_grapheme_and_crlf_offsets() {
+    let editor = Editor::new("\u{301}界\t👩‍👩‍👧‍👦 e\u{301}\r\n\r\nw  xyz\r\n");
+    assert_eq!(
+        rows(&editor, 5)
+            .iter()
+            .map(|row| (row.line, row.doc_start, row.visual_start, row.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (0, 0, 0, "\u{301}界\t"),
+            (0, 3, 4, "👩‍👩‍👧‍👦 e\u{301}"),
+            (1, 15, 0, ""),
+            (2, 17, 0, "w  "),
+            (2, 20, 3, "xyz"),
+            (3, 25, 0, ""),
+        ]
+    );
+    for (cap, height) in [(0, 3), (1, 3), (3, 5), (5, 7), (6, 8), (u16::MAX, 8)] {
+        assert_eq!(view::desired_height(&editor, 8, cap), height);
+    }
+
+    let narrow = Editor::new("界\t👩‍👩‍👧‍👦e\u{301}");
+    for width in [0, 1] {
+        assert_eq!(
+            rows(&narrow, width)
+                .iter()
+                .map(|row| (row.doc_start, row.visual_start, row.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, 0, "界"), (1, 2, "\t"), (2, 4, "👩‍👩‍👧‍👦"), (9, 6, "e\u{301}")]
+        );
+    }
 }
 
 #[test]

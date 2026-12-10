@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::{
-    Focus, LinkState, ModelPickerLoad, PendingAction, PickerKind, SendMode, Submission, Work,
+    Focus, LinkState, PendingAction, PendingPicker, PickerIntent, PickerKind, SendMode, Submission,
+    Work,
 };
 use crate::worker::Completion;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -264,9 +265,10 @@ fn pending_scoped_picker_is_not_duplicated_on_the_pane() {
         revision: Some(app.editor_revision),
         cycle: false,
     }));
-    app.popup.model_picker_load = Some(ModelPickerLoad {
+    app.popup.pending_picker = Some(PendingPicker {
         agent: "a".into(),
         revision: app.editor_revision,
+        intent: PickerIntent::Model,
     });
     let rows = render(&mut app, 40, 12);
     let popup = app.hit_rects.slash_popup.expect("picker owns wait label").0;
@@ -274,7 +276,7 @@ fn pending_scoped_picker_is_not_duplicated_on_the_pane() {
     assert!(rows[usize::from(popup.y + 1)].contains(label));
     assert_eq!(rows.iter().filter(|row| row.contains(label)).count(), 1);
 
-    app.popup.model_picker_load = None;
+    app.popup.pending_picker = None;
     app.selected = Some("b".into());
     let rows = render(&mut app, 40, 12);
     let label_row = rows.iter().position(|row| row.contains(label)).unwrap();

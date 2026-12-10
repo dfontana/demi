@@ -225,9 +225,7 @@ impl App {
             return;
         };
         self.transcript_drag = None;
-        self.popup.picker = None;
-        self.popup.picker_load = None;
-        self.take_model_picker_load();
+        self.dismiss_pickers();
         self.artifacts.scope = Some(scope);
         self.artifacts.refresh();
         self.focus = Focus::Artifacts;

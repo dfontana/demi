@@ -1,6 +1,8 @@
 //! Soft-wrap layout (port of Pi's `wordWrapLine`) and the `gw` label overlay.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -56,108 +58,110 @@ pub(crate) fn display_grapheme(
     (display, width)
 }
 
-fn display_width(text: &str) -> usize {
-    let mut column = 0usize;
-    for grapheme in text.graphemes(true) {
-        column = column.saturating_add(grapheme_width(grapheme, column));
-    }
-    column
+#[derive(Clone, Copy, Default)]
+struct LineOffset {
+    byte: usize,
+    chars: usize,
+    column: usize,
 }
 
-/// Split a logical line into rows of at most `max` display columns, breaking
-/// after whitespace when possible and hard-breaking overlong words. Returned
-/// ranges are byte offsets and always lie on grapheme boundaries. A single
-/// wide grapheme is kept intact even when it cannot fit in a one-column row.
-pub fn wrap_line(line: &str, max: usize) -> Vec<(usize, usize)> {
+/// Emit row spans in one grapheme traversal. At overflow, prefer the last
+/// whitespace break if the word in progress fits on the next row. Otherwise
+/// break at the current grapheme, keeping it intact even if wider than `max`.
+fn wrap_line(
+    line: &str,
+    max: usize,
+    mut emit: impl FnMut(LineOffset, usize) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let max = max.max(1);
-    if line.is_empty() || display_width(line) <= max {
-        return vec![(0, line.len())];
-    }
-
-    let graphemes: Vec<(usize, &str)> = line.grapheme_indices(true).collect();
-    let mut out = Vec::new();
-    let (mut start, mut row_width, mut display_col) = (0usize, 0usize, 0usize);
-    let mut opportunity: Option<(usize, usize)> = None; // next word byte, row width through whitespace
-
-    for (i, &(byte, grapheme)) in graphemes.iter().enumerate() {
-        let width = grapheme_width(grapheme, display_col);
-        if row_width.saturating_add(width) > max {
-            match opportunity {
-                Some((next_word, whitespace_width))
-                    if row_width
-                        .saturating_sub(whitespace_width)
-                        .saturating_add(width)
-                        <= max =>
-                {
-                    out.push((start, next_word));
-                    start = next_word;
-                    row_width -= whitespace_width;
-                }
-                _ if start < byte => {
-                    out.push((start, byte));
-                    start = byte;
-                    row_width = 0;
-                }
-                _ => {}
+    let mut start = LineOffset::default();
+    let mut at = start;
+    let mut opportunity = None;
+    let mut after_whitespace = false;
+    for grapheme in line.graphemes(true) {
+        let whitespace = grapheme.chars().all(char::is_whitespace);
+        if after_whitespace && !whitespace {
+            opportunity = Some(at);
+        }
+        let width = grapheme_width(grapheme, at.column);
+        if (at.column - start.column).saturating_add(width) > max {
+            let end = opportunity
+                .take()
+                .filter(|end| (at.column - end.column).saturating_add(width) <= max)
+                .unwrap_or(at);
+            if start.byte < end.byte {
+                emit(start, end.byte)?;
+                start = end;
             }
-            opportunity = None;
         }
+        at.byte += grapheme.len();
+        at.chars += grapheme.chars().count();
+        at.column = at.column.saturating_add(width);
+        after_whitespace = whitespace;
+    }
+    emit(start, line.len())
+}
 
-        row_width = row_width.saturating_add(width);
-        display_col = display_col.saturating_add(width);
-        let is_whitespace = grapheme.chars().all(char::is_whitespace);
-        if let Some(&(next_byte, next_grapheme)) = graphemes.get(i + 1)
-            && is_whitespace
-            && !next_grapheme.chars().all(char::is_whitespace)
-        {
-            opportunity = Some((next_byte, row_width));
+/// Traverse the buffer's visual rows, omitting only the synthetic final line
+/// after the private CRLF. The visitor can stop once it has enough rows.
+fn visit_rows(
+    ed: &Editor,
+    layout_width: usize,
+    mut visit: impl FnMut(usize, usize, usize, &str) -> ControlFlow<()>,
+) {
+    let rope = ed.rope();
+    let mut line_start = 0;
+    for (line, rope_line) in rope.lines().enumerate() {
+        if line + 1 == rope.len_lines() && rope_line.len_chars() == 0 {
+            break;
         }
+        let source = Cow::from(rope_line);
+        let content = source.strip_suffix('\n').unwrap_or(&source);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        let done = wrap_line(content, layout_width, |start, end| {
+            visit(
+                line,
+                line_start + start.chars,
+                start.column,
+                &content[start.byte..end],
+            )
+        });
+        if done.is_break() {
+            break;
+        }
+        line_start += rope_line.len_chars();
     }
-
-    if start < line.len() {
-        out.push((start, line.len()));
-    }
-    out
 }
 
 /// Visual rows for the whole buffer at `layout_width` columns.
-///
-/// The internal input document ends with a private CRLF. Rope exposes the
-/// empty logical line after it as a final row; it is not user content, so omit
-/// only that synthetic last line while keeping real empty lines in the input.
 pub fn rows(ed: &Editor, layout_width: usize) -> Vec<Row> {
-    let rope = ed.rope();
-    let line_count = rope.len_lines();
     let mut out = Vec::new();
-
-    for line_no in 0..line_count {
-        let rope_line = rope.line(line_no);
-        if line_no + 1 == line_count && rope_line.len_chars() == 0 {
-            continue;
-        }
-
-        let source = rope_line.to_string();
-        let content_end = source.strip_suffix('\n').map_or(source.len(), str::len);
-        let content_end = if content_end > 0 && source[..content_end].ends_with('\r') {
-            content_end - 1
-        } else {
-            content_end
-        };
-        let content = &source[..content_end];
-        let line_start = rope.line_to_char(line_no);
-
-        for (start, end) in wrap_line(content, layout_width) {
-            let prefix = &content[..start];
-            out.push(Row {
-                line: line_no,
-                doc_start: line_start + prefix.chars().count(),
-                visual_start: display_width(prefix),
-                text: content[start..end].to_owned(),
-            });
-        }
-    }
-
+    visit_rows(ed, layout_width, |line, doc_start, visual_start, text| {
+        out.push(Row {
+            line,
+            doc_start,
+            visual_start,
+            text: text.to_owned(),
+        });
+        ControlFlow::Continue(())
+    });
     out
+}
+
+/// Count only as many rows as sizing needs, without collecting row text.
+pub(crate) fn count_rows(ed: &Editor, layout_width: usize, limit: usize) -> usize {
+    let mut count = 0;
+    if limit > 0 {
+        visit_rows(ed, layout_width, |_, _, _, _| {
+            count += 1;
+            if count == limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+    }
+    count
 }
 
 /// Find the visible row and its display column for a document character

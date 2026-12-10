@@ -10,8 +10,8 @@ use demi_protocol::chat::{
     self, ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
 };
 use demi_protocol::control::{
-    AgentCommand, AgentControl, AgentControlParams, AgentControlResult, ConfigureResult,
-    ModelsResult,
+    AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CompactResult,
+    ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
     DirectorCreateParams, Disposition, Notification, RequestsListParams, RpcError, SendMode,
@@ -107,6 +107,21 @@ fn operation_error(error: CallError) -> OperationError {
             OperationError::Refused(error.into())
         }
         _ => OperationError::Unconfirmed(error.into()),
+    }
+}
+
+/// One-shot calls have no command-worker state or shared connection.
+struct TuiReceiptTransport(Paths);
+
+impl demi_tui::ReceiptTransport for TuiReceiptTransport {
+    fn send(&self, id: AgentId, text: String, mode: SendMode) -> OperationResult<Disposition> {
+        let mut client = Client::connect_tui(&self.0).map_err(OperationError::Refused)?;
+        client.send(id, text, mode).map_err(operation_error)
+    }
+
+    fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult> {
+        let mut client = Client::connect_tui(&self.0).map_err(OperationError::Refused)?;
+        client.compact(id, instructions).map_err(operation_error)
     }
 }
 
@@ -291,8 +306,8 @@ impl demi_tui::Host for TuiHost {
         self.rpc(|c| c.transcript(id.clone(), before, None))
     }
 
-    fn send(&mut self, id: &AgentId, text: String, mode: SendMode) -> OperationResult<Disposition> {
-        self.operation(|c| c.send(id.clone(), text, mode))
+    fn receipt_transport(&self) -> impl demi_tui::ReceiptTransport {
+        TuiReceiptTransport(self.paths.clone())
     }
 
     fn interrupt(&mut self, id: &AgentId) -> OperationResult<Vec<String>> {
@@ -410,18 +425,6 @@ impl demi_tui::Host for TuiHost {
     }
     fn panel(&mut self, call: PanelCall) -> Result<PanelReply> {
         self.rpc(|c| c.panel(&call))
-    }
-
-    fn compact_job(
-        &mut self,
-        id: AgentId,
-        instructions: Option<String>,
-    ) -> demi_tui::CompactionJob {
-        let paths = self.paths.clone();
-        Box::new(move || {
-            let mut client = Client::connect_tui(&paths).map_err(OperationError::Refused)?;
-            client.compact(id, instructions).map_err(operation_error)
-        })
     }
 
     fn configure(

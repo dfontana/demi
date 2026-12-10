@@ -1,10 +1,12 @@
-//! One transport owner, one in-flight operation and bounded mailboxes. The UI
-//! never joins these threads: an unresponsive host must not trap terminal
-//! cleanup. The push stream is read on its own thread, and a host action runs
-//! on its own thread, so a long wait (attach waiting for a turn to settle)
-//! never stalls pushed updates, hydration or interrupts.
+//! One in-flight command on the command transport and bounded mailboxes. The
+//! push stream, host actions, and input receipt waits have their own transports.
+//! The UI never joins these threads: an unresponsive host must not trap
+//! terminal cleanup.
 use std::collections::BTreeMap;
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{
+    Arc,
+    mpsc::{self, Receiver, Sender, SyncSender},
+};
 
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::artifact::ArtifactListResult;
@@ -22,7 +24,8 @@ use demi_protocol::project::SeeLeadRepliesParams;
 
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    OperationResult, PickerKind, RemoveChoice, Snapshot, Submission, Subscription,
+    OperationError, OperationResult, PickerKind, ReceiptTransport, RemoveChoice, Snapshot,
+    Submission, Subscription,
 };
 use crate::files::{self, Entry, Source};
 
@@ -207,12 +210,6 @@ pub(crate) enum Completion {
         disconnect: Option<Box<dyn FnOnce() + Send>>,
         result: Result<demi_protocol::panel::PanelReply, String>,
     },
-    CompactDispatched,
-    CompactNotDispatched {
-        id: AgentId,
-        revision: u64,
-        error: String,
-    },
     Compacted {
         id: AgentId,
         revision: u64,
@@ -252,6 +249,8 @@ pub(crate) enum ActionEvent {
 pub(crate) struct Worker {
     pub(crate) commands: SyncSender<Work>,
     pub(crate) replies: Receiver<Completion>,
+    finished: SyncSender<Completion>,
+    receipt_transport: Arc<dyn ReceiptTransport>,
 }
 
 /// Start a detached thread: terminal cleanup must never wait for a host.
@@ -271,6 +270,8 @@ impl Worker {
     pub(crate) fn start(mut host: impl Host + Send + 'static) -> Result<Self, String> {
         let (commands, rx) = mpsc::sync_channel(1);
         let (tx, replies) = mpsc::sync_channel(1);
+        let receipt_transport = Arc::new(host.receipt_transport());
+        let finished = tx.clone();
         spawn_named("demi-host", "host worker", move || {
             while let Ok(work) = rx.recv() {
                 let reply = match work {
@@ -324,11 +325,9 @@ impl Worker {
                             result,
                         }
                     }
-                    Work::Send(submission) => Completion::Sent {
-                        result: host.send(&submission.id, submission.text, submission.mode),
-                        id: submission.id,
-                        revision: submission.revision,
-                    },
+                    Work::Send(_) | Work::Compact { .. } => {
+                        unreachable!("receipt work does not enter the command mailbox")
+                    }
                     Work::Interrupt(id) => Completion::Interrupted {
                         result: host.interrupt(&id),
                         id,
@@ -388,30 +387,6 @@ impl Worker {
                         result: host.commands(&id),
                         id,
                     },
-                    Work::Compact {
-                        id,
-                        instructions,
-                        revision,
-                    } => {
-                        let job = host.compact_job(id.clone(), instructions);
-                        let finished = tx.clone();
-                        let target = id.clone();
-                        match spawn_named("demi-compact", "compaction worker", move || {
-                            let result = job();
-                            let _ = finished.send(Completion::Compacted {
-                                id: target,
-                                revision,
-                                result,
-                            });
-                        }) {
-                            Ok(()) => Completion::CompactDispatched,
-                            Err(error) => Completion::CompactNotDispatched {
-                                id,
-                                revision,
-                                error,
-                            },
-                        }
-                    }
                     Work::Configure {
                         id,
                         model,
@@ -458,7 +433,62 @@ impl Worker {
                 }
             }
         })?;
-        Ok(Self { commands, replies })
+        Ok(Self {
+            commands,
+            replies,
+            finished,
+            receipt_transport,
+        })
+    }
+
+    /// Dispatch once; only failure to spawn is reported synchronously. The UI
+    /// owns the admission slots, not an unbounded queue of receipt work.
+    pub(crate) fn spawn_receipt<T>(
+        &self,
+        call: impl FnOnce(&dyn ReceiptTransport) -> OperationResult<T> + Send + 'static,
+        reply: impl FnOnce(OperationResult<T>) -> Completion + Clone + Send + 'static,
+    ) -> Option<Completion> {
+        let complete = reply.clone();
+        let transport = Arc::clone(&self.receipt_transport);
+        let finished = self.finished.clone();
+        spawn_named("demi-receipt", "receipt worker", move || {
+            let _ = finished.send(complete(call(transport.as_ref())));
+        })
+        .err()
+        .map(|error| reply(Err(OperationError::Refused(error))))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn command_channels(
+        commands: SyncSender<Work>,
+        replies: Receiver<Completion>,
+    ) -> Self {
+        let (finished, _) = mpsc::sync_channel(1);
+        Self {
+            commands,
+            replies,
+            finished,
+            receipt_transport: Arc::new(NoReceiptTransport),
+        }
+    }
+}
+
+#[cfg(test)]
+struct NoReceiptTransport;
+
+#[cfg(test)]
+impl ReceiptTransport for NoReceiptTransport {
+    fn send(
+        &self,
+        _: AgentId,
+        _: String,
+        _: demi_protocol::daemon::SendMode,
+    ) -> OperationResult<demi_protocol::daemon::Disposition> {
+        panic!("unexpected send")
+    }
+
+    fn compact(&self, _: AgentId, _: Option<String>) -> OperationResult<CompactResult> {
+        panic!("unexpected compact")
     }
 }
 

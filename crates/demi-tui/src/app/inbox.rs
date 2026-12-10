@@ -1,7 +1,9 @@
 use super::board::safe_inline;
 use super::feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
 use super::message::Severity;
-use super::{App, ExternalEditorTarget, Focus, INBOX_PROMPT_HEIGHT_PERCENT, scroll_into_view};
+use super::{
+    App, ExternalEditorTarget, Focus, INBOX_PROMPT_HEIGHT_PERCENT, InputOwner, scroll_into_view,
+};
 use crate::editor::{self, Editor, Outcome};
 use crate::worker::{Work, Worker};
 use crossterm::event::KeyCode as CrosstermKeyCode;
@@ -583,7 +585,7 @@ impl App {
             prompt_area,
         );
         if form.is_text {
-            let active = !self.feedback_overlay_open();
+            let active = self.input_owner() == InputOwner::Pane;
             if let Some(cursor) =
                 editor::draw_inline(&mut self.inbox.editor, answer_area, frame.buffer_mut())
                 && active

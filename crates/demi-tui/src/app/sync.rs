@@ -4,8 +4,8 @@ use super::text::{session_summary, slash_parts};
 use super::tree::lifecycle_name;
 use super::{
     AgentDraft, App, AttachPhase, DirectorCreateDialog, Focus, Foreground, Hydration, Link,
-    NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerKind, RECONNECT, clipboard_unavailable,
-    disconnected_status,
+    NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerIntent, PickerKind, RECONNECT,
+    clipboard_unavailable, disconnected_status, model_query_from_draft,
 };
 use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
 use demi_protocol::agent::{Lifecycle, Role, RunStatus};
@@ -197,8 +197,8 @@ impl App {
         self.notice(Severity::Warning, text);
     }
 
-    // Command work has exactly one serialized mutation slot. Independently
-    // running foreground actions and panel work never finish this slot.
+    // The owner mutation slot also bounds Send to one outstanding receipt
+    // globally. Detached compaction is separately bounded per target.
     pub(super) fn finish_mutation(&mut self) {
         self.mutation_pending = false;
         self.dirty = true;
@@ -774,8 +774,8 @@ impl App {
                 );
                 return false;
             }
-            // The compaction connection and this worker are independent.
-            // Don't let an immediate Send overtake an unobserved /compact.
+            // Send and Compact use independent connections. Don't let an
+            // immediate Send overtake an unobserved /compact.
             Work::Send(submission)
                 if self
                     .compacting
@@ -844,7 +844,10 @@ impl App {
             return Some(foreground);
         }
         if let Ok(reply) = worker.replies.try_recv() {
-            if !matches!(reply, Completion::Compacted { .. }) {
+            if !matches!(
+                reply,
+                Completion::Sent { .. } | Completion::Compacted { .. }
+            ) {
                 self.busy = false;
             }
             self.dirty = true;
@@ -861,12 +864,13 @@ impl App {
         if self.busy {
             return None;
         }
+        let pending_command = self.pending.is_some();
         let work = if let Some(work) = self.pending.take() {
             Some(work)
-        } else if let Some(action) = self.action.as_mut().and_then(|a| a.request.take()) {
+        } else if !self.mutation_pending
+            && let Some(action) = self.action.as_mut().and_then(|a| a.request.take())
+        {
             Some(Work::Action(action))
-        } else if self.mutation_pending {
-            None
         } else if let Some(dialog) = self.director_create.as_mut()
             && std::mem::take(&mut dialog.repo_due)
             && let Some(generation) = dialog.repo_request
@@ -890,7 +894,9 @@ impl App {
             Some(Work::Presence(self.presence()))
         } else if std::mem::take(&mut self.link.lists_due) {
             Some(Work::Snapshot)
-        } else if let Some(work) = self.panel_work() {
+        } else if !self.mutation_pending
+            && let Some(work) = self.panel_work()
+        {
             Some(work)
         } else if self.commands_due
             && !self.panels.active()
@@ -915,16 +921,17 @@ impl App {
                 visit: self.chat.visit,
                 before: self.transcript.older,
             })
-        } else {
+        } else if !self.mutation_pending {
+            // This lane also writes presentation and read attention; don't
+            // stage those effects while a Send holds the mutation slot.
             self.project_work()
+        } else {
+            None
         };
         if let Some(work) = work {
+            let work = self.dispatch_receipt(worker, work)?;
             let snapshot = matches!(&work, Work::Snapshot);
             let action = matches!(&work, Work::Action(_));
-            let compact = match &work {
-                Work::Compact { id, revision, .. } => Some((id.clone(), *revision)),
-                _ => None,
-            };
             let older = match &work {
                 Work::Hydrate { before, .. } => *before,
                 _ => None,
@@ -933,16 +940,6 @@ impl App {
                 Ok(()) => {
                     self.busy = true;
                     self.dirty |= action;
-                    if let Some((id, revision)) = compact {
-                        self.finish_mutation();
-                        self.compacting.insert(
-                            id,
-                            CompactionWait {
-                                revision,
-                                observed_start: false,
-                            },
-                        );
-                    }
                     if older.is_some() {
                         self.transcript.older_fetch = older;
                         self.dirty = true;
@@ -952,7 +949,11 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    self.finish_mutation();
+                    // A browsing request can fail while a Send receipt is
+                    // outstanding. Only a failed queued mutation owns the slot.
+                    if pending_command {
+                        self.finish_mutation();
+                    }
                     let (TrySendError::Full(work) | TrySendError::Disconnected(work)) = error;
                     if matches!(work, Work::Action(_)) {
                         self.action = None;
@@ -1005,6 +1006,54 @@ impl App {
                     }
                 }
             }
+        }
+        None
+    }
+
+    /// Split receipt waits at dispatch, not after taking the command mailbox.
+    fn dispatch_receipt(&mut self, worker: &Worker, work: Work) -> Option<Work> {
+        let failed = match work {
+            Work::Send(submission) => {
+                let id = submission.id.clone();
+                let revision = submission.revision;
+                worker.spawn_receipt(
+                    move |transport| {
+                        transport.send(submission.id, submission.text, submission.mode)
+                    },
+                    move |result| Completion::Sent {
+                        id,
+                        revision,
+                        result,
+                    },
+                )
+            }
+            Work::Compact {
+                id,
+                instructions,
+                revision,
+            } => {
+                self.finish_mutation();
+                self.compacting.insert(
+                    id.clone(),
+                    CompactionWait {
+                        revision,
+                        observed_start: false,
+                    },
+                );
+                let target = id.clone();
+                worker.spawn_receipt(
+                    move |transport| transport.compact(target, instructions),
+                    move |result| Completion::Compacted {
+                        id,
+                        revision,
+                        result,
+                    },
+                )
+            }
+            work => return Some(work),
+        };
+        if let Some(reply) = failed {
+            self.complete(reply);
         }
         None
     }
@@ -1402,25 +1451,12 @@ impl App {
                     Ok(commands) => {
                         self.command_errors.remove(&id);
                         self.commands.insert(id.clone(), commands);
-                        if let Some(submission) = deferred {
-                            let selected_draft = self.selected.as_ref() == Some(&id)
-                                && self.editor_agent.as_ref() == Some(&id);
-                            // Unlike an ordinary submitted command, a native
-                            // panel opens a keyboard/pointer-owning surface.
-                            // A late catalog must not open it behind a Board
-                            // or replace another overlay. The cached command
-                            // can still be invoked with a fresh Enter.
-                            let opens_panel = slash_parts(&submission.text)
-                                .is_some_and(|(name, _)| self.is_native_panel(&id, name));
-                            let composer_visible = self.focus == Focus::Input
-                                && !self.feedback_overlay_open()
-                                && !self.panels.active();
-                            if selected_draft
-                                && self.editor_revision == submission.revision
-                                && (!opens_panel || composer_visible)
-                            {
-                                self.submit_input(submission);
-                            }
+                        if let Some(submission) = deferred
+                            && self.selected.as_ref() == Some(&id)
+                            && self.editor_agent.as_ref() == Some(&id)
+                            && self.editor_revision == submission.revision
+                        {
+                            self.submit_input(submission);
                         }
                     }
                     Err(error) => {
@@ -1438,18 +1474,6 @@ impl App {
                     }
                 }
                 self.dirty = true;
-            }
-            Completion::CompactDispatched => {}
-            Completion::CompactNotDispatched {
-                id,
-                revision,
-                error,
-            } => {
-                self.complete(Completion::Compacted {
-                    id,
-                    revision,
-                    result: Err(OperationError::Refused(error)),
-                });
             }
             Completion::Compacted {
                 id,
@@ -1724,47 +1748,30 @@ impl App {
             }
             return;
         }
-        let (query, picker_revision) = if kind == PickerKind::Model {
-            let Some(load) = self.take_model_picker_load() else {
-                return;
-            };
-            if load.agent != id || Some(load.revision) != revision {
-                return;
-            }
-            let Some(query) = self.model_query_for(&id) else {
-                return;
-            };
-            (query, self.editor_revision)
+        let Some(pending) = self.popup.pending_picker.take_if(|pending| {
+            pending.agent == id && pending.kind() == kind && Some(pending.revision) == revision
+        }) else {
+            // Esc or retargeting abandoned the UI intent, not the query.
+            return;
+        };
+        if !self.picker_draft_is_current(&pending) {
+            return;
+        }
+        if let PickerIntent::Submit(submission) = pending.intent {
+            self.submit_input(submission);
+            return;
+        }
+        if !self.can_show_picker() {
+            return;
+        }
+        let query = if kind == PickerKind::Model {
+            model_query_from_draft(&self.editor.text()).unwrap_or_default()
         } else {
-            let deferred = self.popup.submit_after_picker.take();
-            let Some(revision) = self
-                .popup
-                .picker_load
-                .take()
-                .filter(|rev| Some(*rev) == revision)
-            else {
-                // Esc or retargeting abandoned the UI intent, not the query.
-                return;
-            };
-            if let Some(submission) = deferred {
-                if submission.id == id
-                    && self.editor_agent.as_ref() == Some(&id)
-                    && self.editor_revision == submission.revision
-                {
-                    self.submit_input(submission);
-                }
-                return;
-            }
-            if matches!(self.focus, Focus::Board | Focus::Artifacts)
-                || revision != self.editor_revision
-            {
-                return;
-            }
-            (String::new(), revision)
+            String::new()
         };
         match result {
-            Ok(models) if self.selected.as_ref() == Some(&id) => {
-                let picker = Picker::new(id, kind, models, query, picker_revision);
+            Ok(models) => {
+                let picker = Picker::new(id, kind, models, query, self.editor_revision);
                 if picker.all_options.is_empty() {
                     self.notice(
                         Severity::Warning,
@@ -1776,11 +1783,9 @@ impl App {
                         },
                     );
                 } else {
-                    self.quit_confirmation = None;
                     self.popup.picker = Some(picker);
                 }
             }
-            Ok(_) => {}
             Err(error) => self.report(Err(error)),
         }
     }
@@ -1797,10 +1802,8 @@ impl App {
             self.root_selection.insert(root, previous.clone());
         }
         self.commands_due = self.selected.is_some();
-        self.popup.picker = None;
-        self.popup.picker_load = None;
-        self.popup.submit_after_picker = None;
-        self.take_model_picker_load();
+        // Retargeting ends this composer visit, even for an A → B → A round trip.
+        self.dismiss_pickers();
 
         let was_unbound = self.editor_agent.is_none();
         if let Some(previous) = self.editor_agent.take() {

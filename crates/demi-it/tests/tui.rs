@@ -810,6 +810,43 @@ fn bracketed_paste_never_sends_and_idle_ui_does_not_redraw() {
 }
 
 #[test]
+fn paste_stays_with_the_thinking_picker_then_the_selected_composer() {
+    let world = World::new();
+    let draft = format!("{}Ω", "wide界\tword ".repeat(2048));
+    world.scripted_role("director", json!({
+        "reusable": common::pi_telemetry(),
+        "steps": [
+            pi_reply(json!({"type":"get_available_models"}), json!({"models":[]})),
+            pi_reply(json!({"type":"get_available_thinking_levels"}), json!({"levels":["minimal","high"]})),
+            common::pi_text_exchange(&draft, "received exact long paste")
+        ]
+    }));
+    let mut terminal = TuiPty::spawn(&world, 22, 48, &[]);
+    wait_shown(&mut terminal, "to director");
+    terminal.send(b"i/thinking\r");
+    wait_shown(&mut terminal, "Choose thinking");
+    terminal.paste(b"NOT-FOR-COMPOSER");
+    terminal.key(pty::ESC);
+    wait_shown(&mut terminal, "Picker closed; draft retained");
+    assert!(
+        terminal.shown("/thinking") && !terminal.shown("NOT-FOR-COMPOSER"),
+        "{}",
+        terminal.screen()
+    );
+
+    // Replace the slash draft. This time the composer owns the paste: the end
+    // must paint at phone width, and Pi must receive the exact string on Enter.
+    terminal.send(&[pty::ESC, b"%di"].concat());
+    terminal.paste(draft.as_bytes());
+    wait_shown(&mut terminal, "Ω");
+    assert!(!terminal.shown("received exact long paste"));
+    terminal.send(b"\r");
+    wait_shown(&mut terminal, "received exact long paste");
+    terminal.quit();
+    assert_terminal_restored(&world, &terminal);
+}
+
+#[test]
 fn hung_daemon_still_allows_q_and_restores_raw_mode() {
     let (world, peer, mut terminal) = adversarial_world("hung", 28, 110);
     terminal.wait_for("hung hello request", Duration::from_secs(8), |_| {
@@ -2690,6 +2727,9 @@ fn tui_compact_keeps_parked_visits_deletion_and_owner_input_live() {
     );
     // Completion of the background operation must not consume a newer draft.
     tui.send(b"draft stays here");
+    // PTY write is not a paint barrier: exercise a newer draft that is
+    // already in the composer before releasing the correlated reply.
+    wait_shown(&mut tui, "draft stays here");
     finish.release();
     wait_shown(&mut tui, "second queued reply");
     assert!(tui.shown("draft stays here"));
@@ -3502,4 +3542,197 @@ fn tui_launches_named_peer_switches_transcripts_and_preserves_primary_without_pa
 
     terminal.quit();
     assert_terminal_restored(&world, &terminal);
+}
+
+#[test]
+fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
+    const TRANSCRIPT: &str = "worker ready for thinking control";
+    const KILL: &str = "Kill w1 now?";
+    const WAITING: &str = "Waiting for pending command.";
+
+    let world = World::new();
+    let levels = world.pi_gate("hold worker thinking choices");
+    let configure = world.pi_gate("hold worker set_thinking_level reply");
+    let mut high_state = state_case("fixture/wire").remove(0);
+    high_state["emit"][0]["reply"]["data"]["thinkingLevel"] = json!("high");
+    world.scripted(json!({
+        "reusable":telemetry_except(&["get_state"]),
+        "steps":[
+            state_case("fixture/wire").remove(0),
+            common::pi_text_exchange("start thinking worker", TRANSCRIPT),
+            pi_reply(json!({"type":"get_available_models"}), json!({"models":[
+                {"provider":"fixture","id":"wire"}
+            ]})),
+            {"expect":{"type":"get_available_thinking_levels"},"emit":[
+                {"wait":levels.path()},
+                {"reply":{"success":true,"data":{"levels":["minimal","high"]}}}
+            ]},
+            state_case("fixture/wire").remove(0),
+            {"expect":{"type":"set_thinking_level","level":"high"},"emit":[
+                {"wait":configure.path()},
+                {"reply":{"success":true,"data":{}}}
+            ]},
+            high_state
+        ]
+    }));
+    world.ok(&["agent", "dispatch", "start thinking worker"]);
+    let worker = world.idle("w1");
+    let worker_log = world
+        .agent_dir(worker["id"].as_str().unwrap())
+        .join("events.1.log");
+
+    let mut terminal = TuiPty::spawn(&world, 28, 120, &[]);
+    wait_shown(&mut terminal, "to director ·");
+    choose_project_chat(&mut terminal, "w1");
+    wait_shown(&mut terminal, TRANSCRIPT);
+    terminal.send(b"i/thinking");
+    wait_shown(&mut terminal, "Show or switch the thinking level");
+    terminal.send(b" ");
+    let loaded = levels.wait_for_peer();
+    terminal.send(b"high\r");
+    wait_shown(&mut terminal, "Will run if unchanged");
+
+    let click = |terminal: &mut TuiPty, text: &str| {
+        let (x, y) = terminal
+            .screen_rows()
+            .iter()
+            .enumerate()
+            .find_map(|(i, row)| {
+                row.find(text)
+                    .map(|at| (row[..at].chars().count() + 1, i + 1))
+            })
+            .unwrap_or_else(|| panic!("could not click {text:?}:\n{}", terminal.screen()));
+        terminal.key(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
+    };
+    click(&mut terminal, TRANSCRIPT);
+    terminal.send(b" ok");
+    wait_shown(&mut terminal, KILL);
+    loaded.release();
+    let configured = configure.wait_for_peer();
+
+    // This press must not consume the confirmation or be replayed when the
+    // preceding explicit configure completes.
+    terminal.key(b"y");
+    terminal.wait_for("busy Kill either stays disabled or is lost", WAIT, |t| {
+        !t.shown(KILL) || (t.shown(WAITING) && t.shown("Esc Cancel"))
+    });
+    assert!(
+        terminal.shown(KILL),
+        "busy y closed Kill:\n{}",
+        terminal.screen()
+    );
+    assert!(!terminal.shown("y Kill"), "{}", terminal.screen());
+    click(&mut terminal, WAITING);
+    assert!(terminal.shown(KILL) && terminal.shown("Esc Cancel"));
+    assert_eq!(world.row("w1")["lifecycle"]["state"], "running");
+
+    configured.release();
+    terminal.wait_for("a newly painted Kill action after configure", WAIT, |t| {
+        t.shown(KILL) && t.shown("y Kill") && !t.shown(WAITING)
+    });
+    let ready = world.row("w1");
+    assert_eq!(ready["thinking"], "high");
+    assert_eq!(
+        ready["lifecycle"]["state"], "running",
+        "busy input replayed: {ready}"
+    );
+    terminal.key(b"y");
+    wait_shown(&mut terminal, "Killed w1");
+    let stopped = world.row("w1");
+    assert_eq!(stopped["id"], worker["id"]);
+    assert_eq!(
+        stopped["lifecycle"],
+        json!({"state":"stopped","reason":"user"})
+    );
+    assert_eq!(world.row("director")["lifecycle"]["state"], "running");
+    let log = fs::read_to_string(worker_log).unwrap();
+    assert_eq!(
+        log.matches("\"type\":\"set_thinking_level\"").count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains("\"message\":\"/thinking high\""), "{log}");
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
+fn tui_hydrates_another_chat_while_send_waits_for_pi() {
+    let world = World::new();
+    let gate = world.pi_gate("hold Send in Pi preflight compaction");
+    let mut original = common::pi_text_exchange("original prompt", "original reply");
+    original["emit"].as_array_mut().unwrap().splice(
+        0..0,
+        [
+            json!({"record":{"type":"compaction_start","reason":"threshold"}}),
+            json!({"wait":gate.path()}),
+            json!({"record":{"type":"compaction_end","reason":"threshold","result":{"summary":"preflight summary"}}}),
+        ],
+    );
+    world.scripted_role(
+        "director",
+        json!({"reusable":telemetry_except(&[]),"steps":[original]}),
+    );
+    world.expect_prompt("create parked history", "unique parked history reply");
+    world.ok(&[
+        "agent",
+        "dispatch",
+        "--name",
+        "parked-story",
+        "create parked history",
+    ]);
+    world.idle("parked-story");
+    world.ok(&["agent", "stop", "parked-story"]);
+    world.until("parked-story", "parked", |r| {
+        r["lifecycle"]["state"] == "parked"
+    });
+
+    let mut tui = TuiPty::spawn(&world, 32, 116, &[]);
+    wait_shown(&mut tui, "to director ·");
+    let director = world.idle("director");
+    let log = world
+        .agent_dir(director["id"].as_str().unwrap())
+        .join("events.1.log");
+    let prompt_count = || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("\"type\":\"prompt\""))
+            .count()
+    };
+    tui.send(b"ioriginal prompt\r");
+    let release = gate.wait_for_peer();
+    wait_shown(&mut tui, "Sending to director");
+    tui.send(b" + new revision\r");
+    tui.wait_for("pending Send rejects another Enter", WAIT, |t| {
+        t.shown("Not sent again; still sending to director")
+            && t.shown("original prompt + new revision")
+    });
+    assert_eq!(prompt_count(), 1);
+    tui.send(b"\x1b[27u\x1b[27u");
+    choose_project_chat(&mut tui, "parked-story");
+    tui.wait_for(
+        "parked history hydrates before the Send receipt",
+        WAIT,
+        |t| t.shown("unique parked history reply") && t.shown("Sending to director"),
+    );
+    assert_eq!(world.row("director")["status"], "compacting");
+
+    release.release();
+    tui.wait_for("receipt settles without switching chats", WAIT, |t| {
+        t.shown("to parked-story ·") && !t.shown("Sending to director")
+    });
+    // The CLI-dispatched parked worker is unrooted. Use Directors to return
+    // to the original chat rather than looking for General in its Projects.
+    tui.send(b"\x1b[27u g");
+    tui.wait_for("director choice", WAIT, |t| {
+        t.shown("Directors") && t.shown("director ·")
+    });
+    tui.send(b"\r");
+    tui.wait_for("original chat preserves the newer draft", WAIT, |t| {
+        t.shown("to director ·")
+            && t.shown("original reply")
+            && t.shown("original prompt + new revision")
+    });
+    assert_eq!(prompt_count(), 1, "Demi must not repeat the Send");
+    quit_case(&world, &mut tui);
 }

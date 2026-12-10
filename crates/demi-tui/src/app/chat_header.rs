@@ -317,8 +317,7 @@ impl App {
         if !self.has_projects_control()
             || self.panels.active()
             || self.leader.is_some()
-            || self.popup.model_picker_load.is_some()
-            || self.popup.picker_load.is_some()
+            || self.popup.pending_picker.is_some()
             // The retained submission can open a native panel when Commands returns.
             || self.popup.deferred_slash.is_some()
         {

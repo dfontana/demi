@@ -1,6 +1,7 @@
 use super::message::Severity;
 use super::{
-    App, AtState, COPY_TOAST_DURATION, Focus, TranscriptDrag, WHEEL_ROWS, clipboard_unavailable,
+    App, AtState, COPY_TOAST_DURATION, Focus, InputOwner, TranscriptDrag, WHEEL_ROWS,
+    clipboard_unavailable,
 };
 use crossterm::event::{MouseButton::Left, MouseEventKind};
 use demi_render::selection::selected_text;
@@ -21,56 +22,57 @@ pub(super) fn wheel_delta(kind: MouseEventKind) -> Option<isize> {
 impl App {
     pub(super) fn paste(&mut self, text: &str) {
         self.cancel_older_step();
-        if self.panel_paste(text) {
-            return;
+        self.expire_leader(Instant::now());
+        let owner = self.input_owner();
+        if owner != InputOwner::Panel {
+            self.transcript_drag = None;
         }
-        self.transcript_drag = None;
-        if let Some(confirm) = &mut self.quit_confirmation {
-            confirm.pressed_accept = false;
-            return;
-        }
-        if self.message.is_open() {
-            return;
-        }
-        if let Some(dialog) = &mut self.director_create {
-            if !dialog.repo_focused {
-                let before = dialog.name.len();
-                dialog
-                    .name
-                    .extend(text.chars().filter(|ch| !ch.is_control()));
-                if dialog.name.len() != before {
-                    dialog.issue = None;
-                    self.dirty = true;
+        match owner {
+            InputOwner::Confirmation => {
+                if let Some(confirm) = &mut self.quit_confirmation {
+                    confirm.pressed_accept = false;
                 }
             }
-            return;
-        }
-        if self.remove_dialog_swallows_pointer(false) {
-            return;
-        }
-        self.sync_editor_agent();
-        if self.help || self.chat_header.is_open() {
-            return;
-        }
-        if self
-            .popup
-            .picker
-            .as_ref()
-            .is_some_and(|picker| picker.kind == super::PickerKind::Model)
-        {
-            self.paste_model_picker_query(text);
-            return;
-        }
-        self.expire_leader(Instant::now());
-        if self.leader.is_some() {
-            return;
-        }
-        if self.focus == Focus::Input {
-            self.editor.paste(text);
-            self.editor_revision += 1;
-        } else if self.focus == Focus::Inbox && self.inbox_editor_active() {
-            self.inbox.editor.paste(text);
-            self.inbox.revision += 1;
+            InputOwner::DirectorCreate => {
+                if let Some(dialog) = &mut self.director_create
+                    && !dialog.repo_focused
+                {
+                    let before = dialog.name.len();
+                    dialog
+                        .name
+                        .extend(text.chars().filter(|ch| !ch.is_control()));
+                    if dialog.name.len() != before {
+                        dialog.issue = None;
+                        self.dirty = true;
+                    }
+                }
+            }
+            InputOwner::Picker => {
+                self.sync_editor_agent();
+                self.paste_model_picker_query(text);
+            }
+            InputOwner::Panel => {
+                self.panel_paste(text);
+            }
+            InputOwner::Pane => {
+                self.sync_editor_agent();
+                match self.focus {
+                    Focus::Input => {
+                        self.editor.paste(text);
+                        self.editor_revision += 1;
+                    }
+                    Focus::Inbox if self.inbox_editor_active() => {
+                        self.inbox.editor.paste(text);
+                        self.inbox.revision += 1;
+                    }
+                    _ => {}
+                }
+            }
+            InputOwner::Message
+            | InputOwner::Remove
+            | InputOwner::ChatPicker
+            | InputOwner::Help
+            | InputOwner::Leader => {}
         }
     }
 
@@ -91,92 +93,102 @@ impl App {
         if !self.chat_controls_visible() {
             self.discard_indicator_drag();
         }
-        if self.panel_mouse(wheel, at) {
-            return;
-        }
-        if self.quit_confirmation.is_some() {
-            self.refresh_confirmation();
-            if let Some(confirm) = &mut self.quit_confirmation {
-                match kind {
-                    MouseEventKind::Down(Left) => {
-                        confirm.pressed_accept = confirm.accept.contains(at);
-                        if confirm.cancel.contains(at)
-                            || (!confirm.area.is_empty() && !confirm.area.contains(at))
-                        {
-                            self.cancel_confirmation();
-                        }
-                    }
-                    MouseEventKind::Up(Left) => {
-                        if std::mem::take(&mut confirm.pressed_accept)
-                            && confirm.accept.contains(at)
-                        {
-                            self.accept_confirmation();
-                        }
-                    }
-                    MouseEventKind::Drag(Left) if confirm.accept.contains(at) => {}
-                    _ => confirm.pressed_accept = false,
+        self.expire_leader(now);
+        // A modal also consumes gestures outside its painted hit areas.
+        match self.input_owner() {
+            InputOwner::Confirmation => self.confirmation_mouse(kind, at),
+            InputOwner::Message => {
+                self.message_mouse(kind, at, now);
+            }
+            InputOwner::DirectorCreate => {
+                self.transcript_drag = None;
+                if let Some(delta) = wheel.filter(|_| self.hit_rects.director_repos.contains(at))
+                    && let Some(dialog) = &mut self.director_create
+                    && dialog.repo_focused
+                    && let Some(Ok(repos)) = &dialog.repos
+                {
+                    dialog.repo_cursor = dialog
+                        .repo_cursor
+                        .saturating_add_signed(delta.signum())
+                        .min(repos.len().saturating_sub(1));
+                    self.dirty = true;
                 }
             }
-            self.dirty = true;
-            return;
-        }
-        if self.message.is_open() {
-            self.message_mouse(kind, at, now);
-            return;
-        }
-        // Modal overlays own the screen, including wheel reports outside
-        // their hit areas. Keep this in foreground-to-background order.
-        if let Some(dialog) = &mut self.director_create {
-            self.transcript_drag = None;
-            if let Some(delta) = wheel.filter(|_| self.hit_rects.director_repos.contains(at))
-                && dialog.repo_focused
-                && let Some(Ok(repos)) = &dialog.repos
-            {
-                dialog.repo_cursor = dialog
-                    .repo_cursor
-                    .saturating_add_signed(delta.signum())
-                    .min(repos.len().saturating_sub(1));
-                self.dirty = true;
+            InputOwner::Remove => {
+                self.transcript_drag = None;
+                if let Some(delta) = wheel.filter(|_| self.hit_rects.remove_result.contains(at)) {
+                    self.scroll_remove_result(delta as i16);
+                }
+                self.remove_dialog_swallows_pointer(matches!(kind, MouseEventKind::Down(Left)));
             }
-            return;
-        }
-        if let Some(delta) = wheel.filter(|_| self.hit_rects.remove_result.contains(at)) {
-            self.scroll_remove_result(delta as i16);
-        }
-        if self.remove_dialog_swallows_pointer(matches!(kind, MouseEventKind::Down(Left))) {
-            self.transcript_drag = None;
-            return;
-        }
-        if self.chat_header.is_open() {
-            self.chat_header_mouse(kind, at);
-            return;
-        }
-        if let Some(picker) = &mut self.popup.picker {
-            if let Some(delta) = wheel.filter(|_| self.hit_rects.picker.contains(at)) {
-                picker.index = picker
-                    .index
-                    .saturating_add_signed(delta.signum())
-                    .min(picker.options.len().saturating_sub(1));
-                self.dirty = true;
+            InputOwner::ChatPicker => {
+                self.chat_header_mouse(kind, at);
             }
-            return;
-        }
-        if self.help {
-            self.transcript_drag = None;
-            if let Some(delta) = wheel.filter(|_| self.hit_rects.help.contains(at)) {
-                self.help_scroll = self.help_scroll.saturating_add_signed(delta as i16);
-                self.dirty = true;
+            InputOwner::Picker => {
+                if let Some(delta) = wheel.filter(|_| self.hit_rects.picker.contains(at))
+                    && let Some(picker) = &mut self.popup.picker
+                {
+                    picker.index = picker
+                        .index
+                        .saturating_add_signed(delta.signum())
+                        .min(picker.options.len().saturating_sub(1));
+                    self.dirty = true;
+                }
             }
-            return;
-        }
-        self.expire_leader(now);
-        if let Some(leader) = &mut self.leader {
-            if let Some(delta) = wheel.filter(|_| self.hit_rects.leader.contains(at)) {
-                leader.scroll = leader.scroll.saturating_add_signed(delta as i16);
-                self.dirty = true;
+            InputOwner::Help => {
+                self.transcript_drag = None;
+                if let Some(delta) = wheel.filter(|_| self.hit_rects.help.contains(at)) {
+                    self.help_scroll = self.help_scroll.saturating_add_signed(delta as i16);
+                    self.dirty = true;
+                }
             }
-            return;
+            InputOwner::Leader => {
+                if let Some(delta) = wheel.filter(|_| self.hit_rects.leader.contains(at))
+                    && let Some(leader) = &mut self.leader
+                {
+                    leader.scroll = leader.scroll.saturating_add_signed(delta as i16);
+                    self.dirty = true;
+                }
+            }
+            InputOwner::Panel => {
+                self.panel_mouse(wheel, at);
+            }
+            InputOwner::Pane => self.pane_mouse(kind, at, wheel, now),
         }
+    }
+
+    fn confirmation_mouse(&mut self, kind: MouseEventKind, at: Position) {
+        self.refresh_confirmation();
+        if let Some(confirm) = &mut self.quit_confirmation {
+            match kind {
+                MouseEventKind::Down(Left) => {
+                    confirm.pressed_accept = confirm.accept.contains(at);
+                    if confirm.cancel.contains(at)
+                        || (!confirm.area.is_empty() && !confirm.area.contains(at))
+                    {
+                        self.cancel_confirmation();
+                    }
+                }
+                MouseEventKind::Up(Left) => {
+                    if std::mem::take(&mut confirm.pressed_accept) && confirm.accept.contains(at) {
+                        self.accept_confirmation();
+                    }
+                }
+                MouseEventKind::Drag(Left) if confirm.accept.contains(at) => {}
+                _ => confirm.pressed_accept = false,
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn pane_mouse(
+        &mut self,
+        kind: MouseEventKind,
+        at: Position,
+        wheel: Option<isize>,
+        now: Instant,
+    ) {
+        let Position { x, y } = at;
         if self.drag_mouse(kind, x, y, now) {
             return;
         }
@@ -194,11 +206,7 @@ impl App {
             if let Some(delta) = wheel.filter(|_| self.hit_rects.board_content.contains(at)) {
                 let height = self.hit_rects.board_content.height as isize;
                 let delta = delta.clamp(-height, height);
-                if self.board.is_detail() {
-                    self.board.scroll_detail(delta);
-                } else {
-                    self.board.scroll_list(delta);
-                }
+                self.board.scroll(delta);
                 self.dirty = true;
             }
             return;

@@ -20,8 +20,8 @@ mod text;
 mod tree;
 
 pub use host::{
-    ActionJob, ActionOutput, BoardRead, BoardReadResult, CompactionJob, ForegroundAction, Host,
-    HostAction, InputReporter, OperationError, OperationResult, ReviewNotes, Snapshot,
+    ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
+    InputReporter, OperationError, OperationResult, ReceiptTransport, ReviewNotes, Snapshot,
     Subscription,
 };
 pub(crate) use remove::RemoveChoice;
@@ -513,6 +513,20 @@ enum Focus {
     Artifacts,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputOwner {
+    Confirmation,
+    Message,
+    DirectorCreate,
+    Remove,
+    ChatPicker,
+    Picker,
+    Help,
+    Leader,
+    Panel,
+    Pane,
+}
+
 #[derive(Clone, Copy)]
 enum ExternalEditorTarget {
     Input,
@@ -783,10 +797,30 @@ impl TranscriptState {
     }
 }
 
-#[derive(Clone)]
-struct ModelPickerLoad {
+struct PendingPicker {
     agent: AgentId,
+    /// The revision of the request, not necessarily the live draft revision.
     revision: u64,
+    intent: PickerIntent,
+}
+
+enum PickerIntent {
+    /// Follow the live `/model` query while the composer still owns input.
+    Model,
+    /// Open choices only for the exact draft that requested them.
+    Thinking,
+    /// Enter during the thinking load: run the unchanged submission instead.
+    Submit(Submission),
+}
+
+impl PendingPicker {
+    fn kind(&self) -> PickerKind {
+        if matches!(self.intent, PickerIntent::Model) {
+            PickerKind::Model
+        } else {
+            PickerKind::Thinking
+        }
+    }
 }
 
 #[derive(Default)]
@@ -796,17 +830,11 @@ struct PopupState {
     /// built-in never reaches the model as prompt text.
     deferred_slash: Option<Submission>,
     picker: Option<Picker>,
-    /// A scope load stays eligible while its composer edits the `/model` query.
-    /// Leaving the composer or pressing Esc drops the intent, not the RPC.
-    model_picker_load: Option<ModelPickerLoad>,
+    pending_picker: Option<PendingPicker>,
     /// The highlighted row of the slash-command popup, and whether the
     /// owner chose it (↑/↓, wheel or click) rather than it being the default.
     slash_index: usize,
     slash_chosen: bool,
-    /// The draft revision of a picker load started by typing a space.
-    picker_load: Option<u64>,
-    /// A command submitted while that load was in flight; it runs instead.
-    submit_after_picker: Option<Submission>,
     /// `@` completion: the home `~/` means, the directory the TUI started in
     /// (the director's own cwd is empty, so it completes from here), listings
     /// by source (kept only while the popup is open), the last ranking, and
@@ -1119,6 +1147,36 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
 }
 
 impl App {
+    /// Foreground-to-background paint order. The panel is painted in the
+    /// underlying chat pane, but unlike slash/path completion it is modal.
+    fn input_owner(&self) -> InputOwner {
+        if self.quit_confirmation.is_some() {
+            InputOwner::Confirmation
+        } else if self.message_reader_visible() {
+            InputOwner::Message
+        } else if self.director_create.is_some() {
+            InputOwner::DirectorCreate
+        } else if self.remove.is_some() {
+            InputOwner::Remove
+        } else if self.chat_header.is_open() {
+            InputOwner::ChatPicker
+        } else if self.popup.picker.is_some() {
+            InputOwner::Picker
+        } else if self.help {
+            InputOwner::Help
+        } else if self.leader.is_some() {
+            InputOwner::Leader
+        } else if self.panels.active() {
+            InputOwner::Panel
+        } else {
+            InputOwner::Pane
+        }
+    }
+
+    fn message_reader_visible(&self) -> bool {
+        self.message.is_open() && !self.panels.active()
+    }
+
     fn yank(&mut self, text: String) {
         match self.clipboard.set_text(text) {
             Ok(()) => self.notice(message::Severity::Info, COPIED_STATUS),
@@ -1126,37 +1184,42 @@ impl App {
         }
     }
 
-    fn model_query_for(&self, agent: &AgentId) -> Option<String> {
-        if self.focus != Focus::Input
-            || self.selected.as_ref() != Some(agent)
-            || self.editor_agent.as_ref() != Some(agent)
-            || self.help
-            || self.remove.is_some()
-            || self.director_create.is_some()
-            || self.leader.is_some()
-            || self.popup.picker.is_some()
-            || self.action.is_some()
-            || self.quit_confirmation.is_some()
-        {
-            return None;
-        }
-        model_query_from_draft(&self.editor.text())
+    fn composer_owns_input(&self) -> bool {
+        self.focus == Focus::Input && self.input_owner() == InputOwner::Pane
     }
 
-    fn take_model_picker_load(&mut self) -> Option<ModelPickerLoad> {
-        let load = self.popup.model_picker_load.take();
-        self.dirty |= load.is_some();
-        load
+    fn can_show_picker(&self) -> bool {
+        self.composer_owns_input() && self.action.is_none()
     }
 
-    fn reconcile_model_picker_load(&mut self) {
-        if self
-            .popup
-            .model_picker_load
-            .as_ref()
-            .is_some_and(|load| self.model_query_for(&load.agent).is_none())
+    fn picker_draft_is_current(&self, pending: &PendingPicker) -> bool {
+        self.selected.as_ref() == Some(&pending.agent)
+            && self.editor_agent == self.selected
+            && match &pending.intent {
+                PickerIntent::Model => model_query_from_draft(&self.editor.text()).is_some(),
+                PickerIntent::Thinking => pending.revision == self.editor_revision,
+                PickerIntent::Submit(draft) => draft.revision == self.editor_revision,
+            }
+    }
+
+    fn dismiss_pickers(&mut self) {
+        self.popup.picker = None;
+        self.popup.pending_picker = None;
+    }
+
+    fn reconcile_pending_picker(&mut self) {
+        if let Some(pending) = &self.popup.pending_picker
+            && match pending.intent {
+                PickerIntent::Model => {
+                    !self.can_show_picker() || !self.picker_draft_is_current(pending)
+                }
+                PickerIntent::Thinking => !self.can_show_picker(),
+                PickerIntent::Submit(_) => false,
+            }
         {
-            self.take_model_picker_load();
+            // Drop the chooser intent, not its in-flight query.
+            self.popup.pending_picker = None;
+            self.dirty = true;
         }
     }
 
@@ -1487,7 +1550,7 @@ impl App {
                     self.send_presence_now(worker);
                     return Ok(());
                 }
-                self.reconcile_model_picker_load();
+                self.reconcile_pending_picker();
             }
         }
     }
@@ -1676,7 +1739,8 @@ impl App {
         }
         frame.render_widget(Paragraph::new(Line::from(lead)), footer);
         self.draw_notice(frame, notice_area);
-        if self.message.is_open() {
+        // The reader replaces the other overlays, except for confirmation.
+        if self.message_reader_visible() {
             self.discard_indicator_drag();
             self.discard_indicator_intent();
             self.draw_message(frame, body);
@@ -1746,16 +1810,26 @@ impl App {
                 }
                 ("q quit", text)
             }
-            ConfirmationKind::Kill { name, .. } => (
-                "y Kill",
-                vec![
+            ConfirmationKind::Kill { name, .. } => {
+                let mut text = vec![
                     format!("Kill {} now?", board::safe_inline(name)),
                     "Ends its process.".to_owned(),
-                ],
-            ),
+                ];
+                if self.mutation_pending {
+                    text.push("Waiting for pending command.".to_owned());
+                    ("", text) // No painted accept target until the slot is free.
+                } else {
+                    ("y Kill", text)
+                }
+            }
         };
         const CANCEL: &str = "Esc Cancel";
-        let buttons_width = (button.len() + 2 + CANCEL.len()) as u16;
+        let cancel_offset = if button.is_empty() {
+            0
+        } else {
+            button.len() as u16 + 2
+        };
+        let buttons_width = cancel_offset + CANCEL.len() as u16;
         let width = area.width.min(56);
         let wrap = |width: u16| {
             text.iter()
@@ -1807,7 +1881,7 @@ impl App {
             let y = inner.bottom() - 1;
             (
                 Rect::new(x, y, button.len() as u16, 1),
-                Rect::new(x + button.len() as u16 + 2, y, CANCEL.len() as u16, 1),
+                Rect::new(x + cancel_offset, y, CANCEL.len() as u16, 1),
             )
         } else {
             (Rect::default(), Rect::default())
@@ -2075,8 +2149,7 @@ impl App {
             frame.buffer_mut(),
             input_border(self.focus, &self.editor),
         );
-        let active =
-            self.focus == Focus::Input && !self.panels.active() && !self.feedback_overlay_open();
+        let active = self.composer_owns_input();
         let completion = if active {
             if let Some(cursor) = cursor {
                 frame.set_cursor_position(cursor);
@@ -2122,7 +2195,12 @@ impl App {
                 line,
             )
         } else if let Some(line) = scoped_picker {
-            let title = if self.popup.submit_after_picker.is_some() {
+            let title = if self
+                .popup
+                .pending_picker
+                .as_ref()
+                .is_some_and(|pending| matches!(pending.intent, PickerIntent::Submit(_)))
+            {
                 " Will run if unchanged · Esc cancels "
             } else {
                 " Picker · Esc cancels "
@@ -2320,8 +2398,7 @@ impl App {
         self.layout_chat_transcript(inner);
         self.hit_rects.transcript_inner = inner;
         let height = usize::from(inner.height);
-        if self.transcript.kitty.is_some() && !self.feedback_overlay_open() && !self.panels.active()
-        {
+        if self.transcript.kitty.is_some() && self.input_owner() == InputOwner::Pane {
             self.transcript.frame_images = self.transcript.view.visible_images(height);
             self.transcript.frame_live = Some(self.transcript.view.image_ids());
         }
@@ -2616,6 +2693,8 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
     (above, below)
 }
 
+#[cfg(test)]
+mod modal_tests;
 #[cfg(test)]
 #[path = "regressions.rs"]
 mod regressions;

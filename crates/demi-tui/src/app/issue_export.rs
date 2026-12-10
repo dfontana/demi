@@ -210,7 +210,7 @@ mod tests {
         let (commands, queued) = mpsc::sync_channel(1);
         assert!(commands.try_send(Work::Snapshot).is_ok());
         let (_reply_tx, replies) = mpsc::channel();
-        let worker = Worker { commands, replies };
+        let worker = Worker::command_channels(commands, replies);
         let (done, finished) = mpsc::channel();
         let export = thread::spawn(move || {
             let mut app = app_with_issues_and_drafts();

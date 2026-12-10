@@ -8,7 +8,7 @@ use demi_protocol::project::{MAX_LEAD_REPLY_BATCH, SeeLeadRepliesParams};
 use ratatui::layout::Rect;
 
 use super::board::safe_inline;
-use super::{App, Focus, Hydration, Link, message::Severity};
+use super::{App, Focus, Hydration, InputOwner, Link, message::Severity};
 use crate::worker::Work;
 
 pub(super) const PROJECT_HISTORY_GAP: &str = "History incomplete";
@@ -257,17 +257,8 @@ impl App {
             && self.link.state == Link::Up
             && self.chat_transcript_selected()
             && matches!(self.transcript.hydration, Hydration::Ready(_))
-            && !self.chat_header.is_open()
-            && !self.help
-            && self.leader.is_none()
-            && !self.panels.active()
-            && !self.message.is_open()
-            && self.remove.is_none()
-            && self.director_create.is_none()
-            && self.quit_confirmation.is_none()
-            && self.popup.picker.is_none()
-            && self.popup.picker_load.is_none()
-            && self.popup.model_picker_load.is_none()
+            && self.input_owner() == InputOwner::Pane
+            && self.popup.pending_picker.is_none()
             && self.popup.deferred_slash.is_none()
     }
 

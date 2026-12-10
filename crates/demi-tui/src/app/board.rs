@@ -25,10 +25,7 @@ pub(super) struct BoardState {
     error: Option<String>,
     list: Vec<RepoThreadSummary>,
     list_next: Option<String>,
-    list_selected: usize,
-    list_scroll: usize,
-    browse_list: bool,
-    list_selection_hidden: bool,
+    list_view: BoardViewport,
     detail: Option<ThreadDetail>,
 }
 
@@ -47,9 +44,17 @@ struct ThreadDetail {
     root: Option<BoardPost>,
     replies: Vec<BoardPost>,
     next: Option<String>,
+    viewport: BoardViewport,
+}
+
+/// Wheel browsing pans without choosing a different item. Enter first
+/// reveals a hidden highlight; a second Enter can open or paginate it.
+#[derive(Default)]
+struct BoardViewport {
     selected: usize,
     scroll: usize,
-    follow_selected: bool,
+    browsing: bool,
+    selection_hidden: bool,
 }
 
 impl BoardState {
@@ -130,9 +135,7 @@ impl BoardState {
         self.screen = Screen::Repos;
         self.repos.clear();
         self.detail = None;
-        self.list_selected = 0;
-        self.list_scroll = 0;
-        self.browse_list = false;
+        self.list_view = BoardViewport::default();
         self.start(BoardRead::Repos);
     }
 
@@ -140,9 +143,7 @@ impl BoardState {
         self.screen = Screen::Threads;
         self.list.clear();
         self.list_next = None;
-        self.list_selected = 0;
-        self.list_scroll = 0;
-        self.browse_list = false;
+        self.list_view = BoardViewport::default();
         self.detail = None;
         self.error = None;
         let request = self.threads_request(None);
@@ -151,10 +152,7 @@ impl BoardState {
 
     fn open_detail(&mut self, thread_id: ThreadId) {
         self.screen = Screen::Thread;
-        self.detail = Some(ThreadDetail {
-            follow_selected: true,
-            ..ThreadDetail::default()
-        });
+        self.detail = Some(ThreadDetail::default());
         let request = self.thread_request(thread_id, None);
         self.start(request);
     }
@@ -213,65 +211,50 @@ impl BoardState {
         }
     }
 
+    fn viewport(&mut self) -> &mut BoardViewport {
+        self.detail
+            .as_mut()
+            .map_or(&mut self.list_view, |detail| &mut detail.viewport)
+    }
+
     pub(super) fn move_selection(&mut self, delta: isize) {
-        self.browse_list = false;
-        match self.screen {
-            Screen::Repos => {
-                self.list_selected = self
-                    .list_selected
-                    .saturating_add_signed(delta)
-                    .min(self.repos.len().saturating_sub(1));
-            }
-            Screen::Threads => {
-                let count = self.list.len() + usize::from(self.list_next.is_some());
-                if count > 0 {
-                    self.list_selected = self
-                        .list_selected
-                        .saturating_add_signed(delta)
-                        .min(count - 1);
-                }
-            }
-            Screen::Thread => {
-                let Some(detail) = self.detail.as_mut() else {
-                    return;
-                };
-                let count = usize::from(detail.root.is_some())
-                    + detail.replies.len()
-                    + usize::from(detail.next.is_some());
-                if count > 0 {
-                    detail.selected = detail.selected.saturating_add_signed(delta).min(count - 1);
-                    detail.follow_selected = true;
-                }
-            }
-            Screen::Closed => {}
-        }
+        let count = match self.screen {
+            Screen::Repos => self.repos.len(),
+            Screen::Threads => self.list.len() + usize::from(self.list_next.is_some()),
+            Screen::Thread => self.detail.as_ref().map_or(0, ThreadDetail::item_count),
+            Screen::Closed => return,
+        };
+        let view = self.viewport();
+        view.browsing = false;
+        view.selected = view
+            .selected
+            .saturating_add_signed(delta)
+            .min(count.saturating_sub(1));
     }
 
     pub(super) fn open_selected(&mut self) {
         if self.loading || self.query_due {
             return;
         }
-        if matches!(self.screen, Screen::Repos | Screen::Threads)
-            && self.browse_list
-            && self.list_selection_hidden
-        {
-            self.browse_list = false;
+        let view = self.viewport();
+        if view.browsing && view.selection_hidden {
+            view.browsing = false;
             return;
         }
         match self.screen {
             Screen::Repos => {
-                if let Some(repo) = self.repos.get(self.list_selected) {
+                if let Some(repo) = self.repos.get(self.list_view.selected) {
                     self.repo = Some(repo.repo_id.clone());
                     self.parent_name = repo.repo_root.clone();
                     self.open_threads();
                 }
             }
             Screen::Threads => {
-                if self.list_selected == self.list.len() && self.list_next.is_some() {
+                if self.list_view.selected == self.list.len() && self.list_next.is_some() {
                     self.more();
                     return;
                 }
-                let Some(summary) = self.list.get(self.list_selected) else {
+                let Some(summary) = self.list.get(self.list_view.selected) else {
                     return;
                 };
                 self.open_detail(summary.thread_id.clone());
@@ -281,7 +264,7 @@ impl BoardState {
                     return;
                 };
                 let more_index = usize::from(detail.root.is_some()) + detail.replies.len();
-                if detail.next.is_some() && detail.selected == more_index {
+                if detail.next.is_some() && detail.viewport.selected == more_index {
                     self.more();
                 }
             }
@@ -298,7 +281,7 @@ impl BoardState {
                 let selected = self.list.len();
                 let request = self.threads_request(Some(after));
                 self.start(request);
-                self.list_selected = selected;
+                self.list_view.selected = selected;
             }
             Screen::Thread => {
                 let Some(detail) = self.detail.as_ref() else {
@@ -313,7 +296,7 @@ impl BoardState {
                 let request = self.thread_request(thread_id, Some(after));
                 self.start(request);
                 if let Some(detail) = self.detail.as_mut() {
-                    detail.selected = selected;
+                    detail.viewport.selected = selected;
                 }
             }
             Screen::Repos | Screen::Closed => {}
@@ -396,10 +379,11 @@ impl BoardState {
         }
         self.list_next = page.next;
         if self.list.is_empty() {
-            self.list_selected = 0;
+            self.list_view.selected = 0;
         } else {
-            self.list_selected = self
-                .list_selected
+            self.list_view.selected = self
+                .list_view
+                .selected
                 .min(self.list.len().saturating_sub(1) + usize::from(self.list_next.is_some()));
         }
     }
@@ -421,10 +405,10 @@ impl BoardState {
         detail.summary = Some(page.thread);
         detail.root = Some(page.root);
         detail.next = page.replies.next;
-        let count = usize::from(detail.root.is_some())
-            + detail.replies.len()
-            + usize::from(detail.next.is_some());
-        detail.selected = detail.selected.min(count.saturating_sub(1));
+        detail.viewport.selected = detail
+            .viewport
+            .selected
+            .min(detail.item_count().saturating_sub(1));
     }
 
     pub(super) fn title(&self) -> String {
@@ -448,20 +432,10 @@ impl BoardState {
         self.screen == Screen::Thread
     }
 
-    pub(super) fn scroll_detail(&mut self, delta: isize) {
-        if let Some(detail) = self.detail.as_mut() {
-            detail.scroll = detail.scroll.saturating_add_signed(delta);
-            detail.follow_selected = false;
-        }
-    }
-
-    pub(super) fn scroll_list(&mut self, delta: isize) {
-        self.browse_list = true;
-        self.list_scroll = self.list_scroll.saturating_add_signed(delta);
-    }
-
-    fn scroll_list_to(&mut self, scroll: usize) {
-        self.list_scroll = scroll;
+    pub(super) fn scroll(&mut self, delta: isize) {
+        let view = self.viewport();
+        view.browsing = true;
+        view.scroll = view.scroll.saturating_add_signed(delta);
     }
 
     fn has_thread_data(&self) -> bool {
@@ -477,11 +451,11 @@ impl BoardState {
             format!("Read failed: {}", safe_inline(error))
         }
     }
+}
 
-    fn scroll_detail_to(&mut self, scroll: usize) {
-        if let Some(detail) = self.detail.as_mut() {
-            detail.scroll = scroll;
-        }
+impl ThreadDetail {
+    fn item_count(&self) -> usize {
+        usize::from(self.root.is_some()) + self.replies.len() + usize::from(self.next.is_some())
     }
 }
 
@@ -544,7 +518,7 @@ impl App {
             } else {
                 for (index, repo) in self.board.repos.iter().enumerate() {
                     let mut line = Line::from(safe_inline(&repo.repo_root));
-                    if index == self.board.list_selected {
+                    if index == self.board.list_view.selected {
                         selected_line = lines.len();
                         line = line.style(super::theme::HIGHLIGHT);
                     }
@@ -573,7 +547,7 @@ impl App {
                 lines.push(Line::from(""));
                 for (i, post) in std::iter::once(root).chain(&detail.replies).enumerate() {
                     let label = if i == 0 { "Root" } else { "Reply" };
-                    let style = if detail.selected == i {
+                    let style = if detail.viewport.selected == i {
                         selected_line = lines.len();
                         super::theme::HIGHLIGHT
                     } else {
@@ -588,13 +562,13 @@ impl App {
                     push_more(
                         &mut lines,
                         &mut selected_line,
-                        detail.selected == 1 + detail.replies.len(),
+                        detail.viewport.selected == 1 + detail.replies.len(),
                     );
                 }
             }
         } else {
             for (index, thread) in self.board.list.iter().enumerate() {
-                if index == self.board.list_selected {
+                if index == self.board.list_view.selected {
                     selected_line = lines.len();
                 }
                 let topic = topic_label(thread.topic);
@@ -610,7 +584,7 @@ impl App {
                         super::theme::MUTED,
                     ),
                 ]);
-                lines.push(if index == self.board.list_selected {
+                lines.push(if index == self.board.list_view.selected {
                     line.style(super::theme::HIGHLIGHT)
                 } else {
                     line
@@ -620,7 +594,7 @@ impl App {
                 push_more(
                     &mut lines,
                     &mut selected_line,
-                    self.board.list_selected == self.board.list.len(),
+                    self.board.list_view.selected == self.board.list.len(),
                 );
             }
             if self.board.list.is_empty() && !self.board.loading && self.board.error.is_none() {
@@ -638,33 +612,18 @@ impl App {
         lines.push(Line::from(hints).style(super::theme::MUTED));
         let (lines, selected_line) =
             wrap_board_lines(lines, inner.width.max(1) as usize, selected_line);
-        let follow_selected = if self.board.is_detail() {
-            self.board
-                .detail
-                .as_ref()
-                .is_some_and(|detail| detail.follow_selected)
-        } else {
-            !self.board.browse_list
-        };
-        let mut scroll = if self.board.is_detail() {
-            self.board.detail.as_ref().map_or(0, |d| d.scroll)
-        } else {
-            self.board.list_scroll
-        };
-        if available > 0 && follow_selected {
-            scroll_into_view(&mut scroll, selected_line, available);
+        let view = self.board.viewport();
+        if available > 0 && !view.browsing {
+            scroll_into_view(&mut view.scroll, selected_line, available);
         }
-        scroll = scroll.min(lines.len().saturating_sub(inner.height as usize));
-        if self.board.is_detail() {
-            self.board.scroll_detail_to(scroll);
-        } else {
-            self.board.scroll_list_to(scroll);
-            self.board.list_selection_hidden =
-                !(scroll..scroll + usize::from(inner.height)).contains(&selected_line);
-        }
+        view.scroll = view
+            .scroll
+            .min(lines.len().saturating_sub(inner.height as usize));
+        view.selection_hidden =
+            !(view.scroll..view.scroll + usize::from(inner.height)).contains(&selected_line);
         let viewport = lines
             .into_iter()
-            .skip(scroll)
+            .skip(view.scroll)
             .take(inner.height as usize)
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(viewport), inner);
@@ -849,7 +808,7 @@ mod tests {
                 next: Some("cursor".into()),
             })),
         );
-        board.list_selected = 1;
+        board.list_view.selected = 1;
         board.open_selected();
         let (generation, request) = board.take_due().unwrap();
         assert!(
@@ -871,7 +830,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["t1", "t2"]
         );
-        board.list_selected = 0;
+        board.list_view.selected = 0;
         board.open_selected();
         let (_, request) = board.take_due().unwrap();
         assert!(matches!(request, BoardRead::Thread(_)));
@@ -908,33 +867,33 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(36, height)).unwrap();
             terminal.draw(|frame| app.draw(frame)).unwrap();
             app.mouse(MouseEventKind::ScrollDown, 1, 0);
-            assert_eq!(app.board.list_scroll, 0);
+            assert_eq!(app.board.list_view.scroll, 0);
             let list = app.hit_rects.board_content;
             assert!(
                 !list.is_empty(),
                 "link feedback must leave a scrollable row"
             );
             app.mouse(MouseEventKind::ScrollDown, list.x, list.y - 1);
-            assert_eq!(app.board.list_scroll, 0, "feedback is not a list hit");
+            assert_eq!(app.board.list_view.scroll, 0, "feedback is not a list hit");
             app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
             terminal.draw(|frame| app.draw(frame)).unwrap();
             assert_eq!(
-                app.board.list_scroll,
+                app.board.list_view.scroll,
                 super::super::WHEEL_ROWS.min(usize::from(list.height))
             );
-            assert_eq!(app.board.list_selected, 0);
+            assert_eq!(app.board.list_view.selected, 0);
             app.board.open_selected();
             assert!(
                 app.board.take_due().is_none(),
                 "first Enter reveals the hidden row"
             );
             terminal.draw(|frame| app.draw(frame)).unwrap();
-            assert_eq!(app.board.list_scroll, 0);
+            assert_eq!(app.board.list_view.scroll, 0);
         }
         let mut terminal = Terminal::new(TestBackend::new(36, 15)).unwrap();
         app.board.move_selection(1);
         terminal.draw(|frame| app.draw(frame)).unwrap();
-        assert!(app.board.list_scroll <= app.board.list_selected);
+        assert!(app.board.list_view.scroll <= app.board.list_view.selected);
     }
 
     #[test]
@@ -964,6 +923,9 @@ mod tests {
 
     #[test]
     fn detail_response_pins_root_and_keeps_reply_pages_separate() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
         let parent = AgentId::from("parent-a");
         let mut board = BoardState::default();
         board.open(parent.clone(), "Lead".into());
@@ -980,7 +942,7 @@ mod tests {
         let (generation, request) = board.take_due().unwrap();
         let page = BoardThreadPage {
             thread: sample_thread(&parent, "t1"),
-            root: post("root", "root body", "root-author"),
+            root: post("root", &"wrapped root content ".repeat(40), "root-author"),
             replies: BoardPage {
                 items: vec![post("reply", "reply body", "reply-author")],
                 next: Some("reply-next".into()),
@@ -994,12 +956,49 @@ mod tests {
         let detail = board.detail.as_ref().unwrap();
         assert_eq!(detail.root.as_ref().unwrap().post_id.0, "root");
         assert_eq!(detail.replies.len(), 1);
-        board.move_selection(1);
-        board.move_selection(1);
-        board.open_selected();
-        let (_, request) = board.take_due().unwrap();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = App {
+            board,
+            focus: super::super::Focus::Board,
+            ..Default::default()
+        };
+        app.key(key(KeyCode::Down)); // Reply
+        app.key(key(KeyCode::Down)); // More…
+        let mut terminal = Terminal::new(TestBackend::new(36, 9)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let content = app.hit_rects.board_content;
+        let more_painted = |t: &Terminal<TestBackend>| {
+            let buf = t.backend().buffer();
+            (content.y..content.bottom()).any(|y| {
+                buf[(content.x, y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::REVERSED)
+                    && (content.x..content.right())
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                        .starts_with("More…")
+            })
+        };
+        assert!(more_painted(&terminal));
+        for _ in 0..4 {
+            app.mouse(MouseEventKind::ScrollUp, content.x, content.y);
+        }
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(!more_painted(&terminal));
+        app.key(key(KeyCode::Enter));
+        assert!(
+            app.board.take_due().is_none(),
+            "first Enter must reveal the offscreen More row"
+        );
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(more_painted(&terminal));
+        app.key(key(KeyCode::Enter));
+        let (_, request) = app.board.take_due().unwrap();
         assert!(
             matches!(request, BoardRead::Thread(params) if params.after.as_deref() == Some("reply-next"))
         );
+        app.key(key(KeyCode::Esc));
+        assert!(app.board.screen == Screen::Threads && app.focus == super::super::Focus::Board);
+        assert_eq!(app.board.list_view.selected, 0);
     }
 }

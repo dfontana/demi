@@ -829,7 +829,7 @@ fn compaction_receipt_does_not_complete_another_wait_or_clear_new_drafts() {
     app.paste("new B draft");
     let (commands, rx) = mpsc::sync_channel(1);
     let (tx, replies) = mpsc::sync_channel(1);
-    let worker = Worker { commands, replies };
+    let worker = Worker::command_channels(commands, replies);
     app.busy = true;
     app.mutation_pending = true;
     let reply = demi_protocol::control::CompactResult {
@@ -2109,8 +2109,8 @@ fn named_peer_director_launch_uses_host_worker_and_focuses_the_created_root() {
     let worker = Worker::start(FakeHost {
         events,
         subscribe_gate: None,
-        send_gate: None,
-        send_error: false,
+        send_gate: Default::default(),
+        send_error: None,
     })
     .unwrap();
     app.pump(&worker);
@@ -2192,13 +2192,19 @@ fn leader_missing_selection_and_pending_actions_keep_their_errors() {
                 app.kill_armed(),
                 "confirmation still precedes pending refusal"
             );
-            screen(&mut app, 40, 12);
+            let rendered = screen(&mut app, 40, 12);
+            assert!(rendered.contains("Waiting for pending command."));
+            assert!(!rendered.contains("y Kill"));
             app.key(key('y'));
+            assert!(app.kill_armed());
+            app.key(code(CrosstermKeyCode::Esc));
+            assert!(!app.kill_armed());
+        } else {
+            assert_eq!(
+                app.notice_text(),
+                "Another action is in progress; try again"
+            );
         }
-        assert_eq!(
-            app.notice_text(),
-            "Another action is in progress; try again"
-        );
         assert!(
             matches!(app.pending, Some(Work::Interrupt(ref id)) if id == &AgentId::from("agent-b"))
         );
@@ -4585,11 +4591,38 @@ fn slash_loading_and_path_completion_preserve_unicode_whitespace() {
     );
 }
 
+type FakeReceiptGate = std::sync::Arc<std::sync::Mutex<Option<Receiver<()>>>>;
+
 struct FakeHost {
     events: Sender<&'static str>,
     subscribe_gate: Option<Receiver<()>>,
-    send_gate: Option<Receiver<()>>,
-    send_error: bool,
+    send_gate: FakeReceiptGate,
+    send_error: Option<OperationError>,
+}
+
+struct FakeReceiptTransport {
+    events: Sender<&'static str>,
+    send_gate: FakeReceiptGate,
+    send_error: Option<OperationError>,
+}
+
+impl ReceiptTransport for FakeReceiptTransport {
+    fn send(&self, _: AgentId, _: String, _: SendMode) -> OperationResult<Disposition> {
+        self.events.send("send").unwrap();
+        let gate = self.send_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.recv().unwrap();
+        }
+        self.send_error.clone().map_or(Ok(Disposition::Sent), Err)
+    }
+
+    fn compact(
+        &self,
+        _: AgentId,
+        _: Option<String>,
+    ) -> OperationResult<demi_protocol::control::CompactResult> {
+        Err("compaction is unavailable".into())
+    }
 }
 struct FakeSubscription(Option<Receiver<Notification>>);
 impl Subscription for FakeSubscription {
@@ -4665,17 +4698,11 @@ impl Host for FakeHost {
         self.events.send("transcript").unwrap();
         Ok(page(vec![], None, None))
     }
-    fn send(&mut self, _: &AgentId, _: String, _: SendMode) -> OperationResult<Disposition> {
-        self.events.send("send").unwrap();
-        if let Some(gate) = self.send_gate.take() {
-            gate.recv().unwrap();
-        }
-        if self.send_error {
-            Err(OperationError::Unconfirmed(
-                "ambiguous transport failure".into(),
-            ))
-        } else {
-            Ok(Disposition::Sent)
+    fn receipt_transport(&self) -> impl ReceiptTransport {
+        FakeReceiptTransport {
+            events: self.events.clone(),
+            send_gate: self.send_gate.clone(),
+            send_error: self.send_error.clone(),
         }
     }
     fn interrupt(&mut self, _: &AgentId) -> OperationResult<Vec<String>> {
@@ -4715,9 +4742,6 @@ impl Host for FakeHost {
     fn commands(&mut self, _: &AgentId) -> Result<Vec<AgentCommand>, String> {
         Err("command discovery is unavailable".into())
     }
-    fn compact_job(&mut self, _: AgentId, _: Option<String>) -> crate::CompactionJob {
-        Box::new(|| Err("compaction is unavailable".into()))
-    }
     fn configure(
         &mut self,
         _: &AgentId,
@@ -4741,7 +4765,7 @@ impl Host for FakeHost {
     fn action(&mut self, _: HostAction) -> Result<Box<dyn ActionJob>, String> {
         Ok(Box::new(FakeJob {
             events: self.events.clone(),
-            gate: self.send_gate.take(),
+            gate: self.send_gate.lock().unwrap().take(),
         }))
     }
 }
@@ -4789,8 +4813,8 @@ fn async_pending_send_survives_subscribe_in_flight_and_cannot_be_duplicated() {
     let worker = Worker::start(FakeHost {
         events,
         subscribe_gate: Some(subscribe_gate),
-        send_gate: Some(send_gate),
-        send_error: false,
+        send_gate: FakeReceiptGate::new(std::sync::Mutex::new(Some(send_gate))),
+        send_error: None,
     })
     .unwrap();
     let mut app = App::default();
@@ -4822,13 +4846,19 @@ fn async_pending_send_survives_subscribe_in_flight_and_cannot_be_duplicated() {
 
 #[test]
 fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
-    for error in [false, true] {
+    for error in [
+        None,
+        Some(OperationError::Refused("definite refusal".into())),
+        Some(OperationError::Unconfirmed(
+            "ambiguous transport failure".into(),
+        )),
+    ] {
         let (events, rx) = mpsc::channel();
         let worker = Worker::start(FakeHost {
             events,
             subscribe_gate: None,
-            send_gate: None,
-            send_error: error,
+            send_gate: Default::default(),
+            send_error: error.clone(),
         })
         .unwrap();
         let mut app = app();
@@ -4836,11 +4866,18 @@ fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
         app.paste("draft");
         app.key(code(CrosstermKeyCode::Enter));
         pump_until(&mut app, &worker, |a| !a.mutation_pending);
-        assert_eq!(app.editor.text(), if error { "draft" } else { "" });
+        assert_eq!(
+            app.editor.text(),
+            if error.is_some() { "draft" } else { "" }
+        );
         assert_eq!(
             app.issue_origins().next().cloned(),
-            error.then(|| message::RecoveryOrigin::Send("agent-a".into())),
+            matches!(error, Some(OperationError::Unconfirmed(_)))
+                .then(|| message::RecoveryOrigin::Send("agent-a".into())),
         );
+        if matches!(error, Some(OperationError::Refused(_))) {
+            assert!(app.notice_text().contains("refused: definite refusal"));
+        }
         for _ in 0..20 {
             app.pump(&worker);
             std::thread::sleep(Duration::from_millis(1));
@@ -4856,8 +4893,8 @@ fn waiting_attach_and_inbox_reply_have_independent_progress_and_recovery() {
     let worker = Worker::start(FakeHost {
         events: event_tx,
         subscribe_gate: None,
-        send_gate: Some(wait_for_turn),
-        send_error: false,
+        send_gate: FakeReceiptGate::new(std::sync::Mutex::new(Some(wait_for_turn))),
+        send_error: None,
     })
     .unwrap();
 
@@ -5104,8 +5141,8 @@ fn transcript_scroll_and_expansion_restore_when_returning_to_a_peer_agent() {
     let worker = Worker::start(FakeHost {
         events,
         subscribe_gate: None,
-        send_gate: None,
-        send_error: false,
+        send_gate: Default::default(),
+        send_error: None,
     })
     .unwrap();
     app.selected = Some("agent-b".into());
@@ -5206,8 +5243,8 @@ fn focus_change_resets_tail_follow_and_requests_one_hydration() {
     let worker = Worker::start(FakeHost {
         events,
         subscribe_gate: None,
-        send_gate: None,
-        send_error: false,
+        send_gate: Default::default(),
+        send_error: None,
     })
     .unwrap();
     let mut app = app();
@@ -5356,7 +5393,7 @@ fn comma_pager() -> (
         !app.older_history_pending(),
         "first comma selects the loaded reply"
     );
-    (app, Worker { commands, replies }, rx, tx)
+    (app, Worker::command_channels(commands, replies), rx, tx)
 }
 
 fn expect_comma_page(rx: &mpsc::Receiver<Work>, visit: u64, index: usize) {
@@ -6718,8 +6755,8 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     let worker = Worker::start(FakeHost {
         events,
         subscribe_gate: None,
-        send_gate: None,
-        send_error: false,
+        send_gate: Default::default(),
+        send_error: None,
     })
     .unwrap();
     let mut app = app();
@@ -7356,7 +7393,7 @@ fn delayed_model_picker_only_opens_for_its_original_composer() {
         else {
             panic!("space starts scoped model discovery");
         };
-        assert!(app.popup.model_picker_load.is_some());
+        assert!(app.popup.pending_picker.is_some());
         app.focus = focus;
         app.help = help;
         if replace_draft {
@@ -7366,7 +7403,7 @@ fn delayed_model_picker_only_opens_for_its_original_composer() {
         if intervening_event {
             // As in the event loop, leaving cancels the old intent even if
             // the same composer regains focus before its RPC completes.
-            app.reconcile_model_picker_load();
+            app.reconcile_pending_picker();
             app.focus = Focus::Input;
             app.notice(message::Severity::Info, "unrelated status");
         }
@@ -7379,7 +7416,7 @@ fn delayed_model_picker_only_opens_for_its_original_composer() {
             result: Ok(prefix_ranked_models()),
         });
         assert!(app.popup.picker.is_none());
-        assert!(app.popup.model_picker_load.is_none());
+        assert!(app.popup.pending_picker.is_none());
         assert_eq!(app.editor.text(), draft);
         assert_eq!(
             app.notice_text(),
@@ -7396,7 +7433,7 @@ fn delayed_model_picker_only_opens_for_its_original_composer() {
 fn help_owns_escape_even_when_model_discovery_is_pending() {
     let mut app = slash_app();
     type_text(&mut app, "/model ");
-    assert!(app.popup.model_picker_load.is_some());
+    assert!(app.popup.pending_picker.is_some());
     app.help = true;
     app.key(code(CrosstermKeyCode::Esc));
     assert!(!app.help, "Escape closes the active help overlay");
@@ -7470,7 +7507,7 @@ fn escape_cancels_an_in_flight_model_picker_without_losing_the_query() {
     app.key(key('s'));
     let draft = app.editor.text();
     app.key(code(CrosstermKeyCode::Esc));
-    assert!(app.popup.model_picker_load.is_none());
+    assert!(app.popup.pending_picker.is_none());
     assert_eq!(app.editor.text(), draft);
     app.complete(Completion::Models {
         id,
@@ -7807,7 +7844,12 @@ fn escape_abandons_thinking_picker_and_its_deferred_submission() {
         type_text(&mut app, args);
         if !args.is_empty() {
             app.key(code(CrosstermKeyCode::Enter));
-            assert!(app.popup.submit_after_picker.is_some());
+            assert!(
+                app.popup
+                    .pending_picker
+                    .as_ref()
+                    .is_some_and(|p| { matches!(p.intent, PickerIntent::Submit(_)) })
+            );
         }
         app.key(code(CrosstermKeyCode::Esc));
         app.complete(Completion::Models {
@@ -7818,7 +7860,7 @@ fn escape_abandons_thinking_picker_and_its_deferred_submission() {
             result: Ok(thinking_levels()),
         });
         assert!(app.pending.is_none());
-        assert!(app.popup.picker.is_none() && app.popup.submit_after_picker.is_none());
+        assert!(app.popup.picker.is_none() && app.popup.pending_picker.is_none());
         assert_eq!(app.editor.text(), format!("/thinking {args}"));
     }
 }

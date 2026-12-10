@@ -4,7 +4,7 @@
 mod tests;
 
 use super::message::{RecoveryOrigin, Severity};
-use super::{App, AttachPhase, Focus, Link, board::safe_inline};
+use super::{App, AttachPhase, Focus, InputOwner, Link, board::safe_inline};
 use demi_render::{theme, wrap};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -27,13 +27,15 @@ impl PaneFeedback {
             .then(|| app.inbox.requests.get(app.inbox.index))
             .flatten();
         let input = input_visible.then_some(app.selected.as_ref()).flatten();
-        let suggestions = input.filter(|_| {
-            app.focus == Focus::Input && !app.feedback_overlay_open() && !app.panels.active()
-        });
+        let pane_owns_input = app.input_owner() == InputOwner::Pane;
+        let suggestions = input.filter(|_| app.focus == Focus::Input && pane_owns_input);
+        let pending_picker = app
+            .popup
+            .pending_picker
+            .as_ref()
+            .filter(|pending| app.picker_draft_is_current(pending));
         let mut feedback = Self {
-            show_notice: app.notice_visible()
-                && !app.feedback_overlay_open()
-                && !app.panels.active(),
+            show_notice: app.notice_visible() && pane_owns_input,
             ..Self::default()
         };
         for progress in app.operation_progress() {
@@ -55,22 +57,10 @@ impl PaneFeedback {
                             .remove
                             .as_ref()
                             .is_some_and(|dialog| dialog.owns_pending(id)) => {}
-                ProgressOwner::Dialog(ProgressDialog::ModelPicker(id))
-                    if suggestions == Some(id)
-                        && app
-                            .popup
-                            .model_picker_load
-                            .as_ref()
-                            .is_some_and(|load| &load.agent == id) =>
-                {
-                    feedback.scoped_picker = Some(line);
-                }
-                ProgressOwner::Dialog(ProgressDialog::ThinkingPicker(id))
-                    if suggestions == Some(id)
-                        && (app.popup.picker_load == Some(app.editor_revision)
-                            || app.popup.submit_after_picker.as_ref().is_some_and(|draft| {
-                                &draft.id == id && draft.revision == app.editor_revision
-                            })) =>
+                ProgressOwner::Dialog(
+                    ProgressDialog::ModelPicker(id) | ProgressDialog::ThinkingPicker(id),
+                ) if suggestions == Some(id)
+                    && pending_picker.is_some_and(|pending| &pending.agent == id) =>
                 {
                     feedback.scoped_picker = Some(line);
                 }
@@ -80,8 +70,7 @@ impl PaneFeedback {
 
         // Ctrl+C targets the pane's agent, not the agent whose attach is
         // waiting. Don't advertise a shortcut blocked by an overlay or work.
-        if !app.feedback_overlay_open()
-            && !app.panels.active()
+        if pane_owns_input
             && !app.mutation_pending
             && app.action.as_ref().and_then(|action| action.attach_phase())
                 == Some(AttachPhase::Waiting)
@@ -162,17 +151,6 @@ impl PaneFeedback {
 }
 
 impl App {
-    pub(super) fn feedback_overlay_open(&self) -> bool {
-        self.help
-            || self.popup.picker.is_some()
-            || self.leader.is_some()
-            || self.chat_header.is_open()
-            || self.remove.is_some()
-            || self.director_create.is_some()
-            || self.quit_confirmation.is_some()
-            || self.message.is_open()
-    }
-
     fn link_feedback(&self) -> Option<Line<'static>> {
         let (text, style) = if !self.link.connected && self.link.problem.is_some() {
             ("Offline · reconnecting", theme::ATTENTION)

@@ -5,9 +5,9 @@ use super::text::{slash_parts, unquote_path};
 use super::tree::resume_all_order;
 use super::{
     App, AtState, AttachAtQuit, Confirmation, ConfirmationKind, DirectorCreateDialog,
-    ExternalEditorTarget, Focus, HISTORY, LEADER_TIMEOUT, Listing, NO_AGENT_SELECTED,
-    NO_THINKING_LEVELS, PAGE_ROWS, PickerKind, Submission, UNKNOWN_LEADER_KEY,
-    is_slash_command_prefix, model_query_from_draft, owner_queued,
+    ExternalEditorTarget, Focus, HISTORY, InputOwner, LEADER_TIMEOUT, Listing, NO_AGENT_SELECTED,
+    NO_THINKING_LEVELS, PAGE_ROWS, PendingPicker, PickerIntent, PickerKind, Submission,
+    UNKNOWN_LEADER_KEY, is_slash_command_prefix, model_query_from_draft, owner_queued,
 };
 use crate::editor::{Outcome, SubmitKind};
 use crate::files;
@@ -51,30 +51,52 @@ impl App {
         {
             self.cancel_chat_block_intent();
         }
-        if self.quit_confirmation.is_some() {
+        let owner = self.input_owner();
+        // Confirmation needs raw releases to distinguish a held q from two presses.
+        if owner == InputOwner::Confirmation {
             self.confirmation_key(key);
             return None;
         }
         let key = input_key(key)?;
-        if self.panel_key(key) {
-            return None;
+        if owner != InputOwner::Panel {
+            self.transcript_drag = None;
         }
-        self.transcript_drag = None;
-        if self.message.is_open() && self.message_key(key, worker) {
-            return None;
+        if !matches!(owner, InputOwner::Panel | InputOwner::Message) {
+            self.sync_editor_agent();
         }
-        self.sync_editor_agent();
-        if self.director_create.is_some() {
-            self.director_create_key(key);
-            return None;
+        match owner {
+            InputOwner::Panel => {
+                self.panel_key(key);
+            }
+            InputOwner::Message => {
+                self.message_key(key, worker);
+            }
+            InputOwner::DirectorCreate => self.director_create_key(key),
+            InputOwner::Remove => {
+                self.route_remove_dialog(key);
+            }
+            InputOwner::ChatPicker => {
+                self.route_chat_picker_key(key);
+            }
+            InputOwner::Picker => self.picker_key(key),
+            InputOwner::Help => self.help_key(key),
+            InputOwner::Leader | InputOwner::Pane => {
+                return self.pane_key(key, worker, now, owner == InputOwner::Leader);
+            }
+            InputOwner::Confirmation => unreachable!(),
         }
-        if self.route_remove_dialog(key) || self.route_chat_picker_key(key) {
-            return None;
-        }
-        if matches!(self.focus, Focus::Board | Focus::Artifacts) {
-            if self.help {
-                self.route_help_key(key);
-            } else if !self.route_global_shortcut(key) {
+        None
+    }
+
+    fn pane_key(
+        &mut self,
+        key: KeyEvent,
+        worker: Option<&Worker>,
+        now: Instant,
+        leader: bool,
+    ) -> Option<HostAction> {
+        if !leader && matches!(self.focus, Focus::Board | Focus::Artifacts) {
+            if !self.route_global_shortcut(key) {
                 match self.focus {
                     Focus::Board => self.board_key(key),
                     Focus::Artifacts => self.artifacts_key(key),
@@ -83,11 +105,8 @@ impl App {
             }
             return None;
         }
-        if self.picker_key(key) || self.route_help_key(key) {
-            return None;
-        }
         // Esc cancels the whole visible chord, not the editor underneath it.
-        if self.leader.is_some() && key.code == CrosstermKeyCode::Esc && is_shortcut_press(key) {
+        if leader && key.code == CrosstermKeyCode::Esc && is_shortcut_press(key) {
             self.clear_leader();
             return None;
         }
@@ -99,41 +118,9 @@ impl App {
             return None;
         }
 
-        // A pending menu owns the next key, including in the Inbox where
-        // keys such as `k` could otherwise change the request selection.
-        if let Some(leader) = &mut self.leader {
-            if !self.hit_rects.leader.is_empty() && key.modifiers.is_empty() {
-                let delta = match key.code {
-                    CrosstermKeyCode::Up => -1,
-                    CrosstermKeyCode::Down => 1,
-                    _ => 0,
-                };
-                if delta != 0 {
-                    leader.scroll = leader.scroll.saturating_add_signed(delta);
-                    self.dirty = true;
-                    return None;
-                }
-            }
-            let menu = leader.menu;
-            if !menu.accepts(key) {
-                return None;
-            }
-            match menu.action(key.code) {
-                Some(LeaderAction::Open(next)) => {
-                    self.open_leader(next, now);
-                    return None;
-                }
-                action => {
-                    self.clear_leader();
-                    if let Some(action) = action {
-                        return self.leader_action(action);
-                    }
-                    self.notice(Severity::Warning, UNKNOWN_LEADER_KEY);
-                    return None;
-                }
-            }
+        if leader {
+            return self.leader_key(key, now);
         }
-
         if self.route_global_shortcut(key) {
             return None;
         }
@@ -159,6 +146,37 @@ impl App {
         }
         if self.focus != focus {
             self.cancel_chat_intent();
+        }
+        None
+    }
+
+    fn leader_key(&mut self, key: KeyEvent, now: Instant) -> Option<HostAction> {
+        let leader = self.leader.as_mut()?;
+        if !self.hit_rects.leader.is_empty() && key.modifiers.is_empty() {
+            let delta = match key.code {
+                CrosstermKeyCode::Up => -1,
+                CrosstermKeyCode::Down => 1,
+                _ => 0,
+            };
+            if delta != 0 {
+                leader.scroll = leader.scroll.saturating_add_signed(delta);
+                self.dirty = true;
+                return None;
+            }
+        }
+        let menu = leader.menu;
+        if !menu.accepts(key) {
+            return None;
+        }
+        match menu.action(key.code) {
+            Some(LeaderAction::Open(next)) => self.open_leader(next, now),
+            action => {
+                self.clear_leader();
+                if let Some(action) = action {
+                    return self.leader_action(action);
+                }
+                self.notice(Severity::Warning, UNKNOWN_LEADER_KEY);
+            }
         }
         None
     }
@@ -283,10 +301,10 @@ impl App {
 
     pub(super) fn accept_confirmation(&mut self) {
         self.refresh_confirmation();
-        if let Some(confirm) = self
-            .quit_confirmation
-            .take_if(|confirm| !confirm.accept.is_empty())
-        {
+        if let Some(confirm) = self.quit_confirmation.take_if(|confirm| {
+            !confirm.accept.is_empty()
+                && !(self.mutation_pending && matches!(confirm.kind, ConfirmationKind::Kill { .. }))
+        }) {
             match confirm.kind {
                 ConfirmationKind::Quit(_) => self.quit = true,
                 ConfirmationKind::Kill { id, name, .. } => {
@@ -324,26 +342,24 @@ impl App {
             return false;
         };
         let revision = self.editor_revision;
-        let model_picker = self
+        let deferred_slash = self
             .popup
-            .model_picker_load
+            .deferred_slash
+            .take_if(|submission| &submission.id == agent && submission.revision == revision)
+            .is_some();
+        let pending = self
+            .popup
+            .pending_picker
             .as_ref()
-            .is_some_and(|load| &load.agent == agent && self.model_query_for(agent).is_some());
-        let matches = |submission: &mut Submission| {
-            &submission.id == agent && submission.revision == revision
-        };
-        let deferred_slash = self.popup.deferred_slash.take_if(matches).is_some();
-        let deferred_submit = self.popup.submit_after_picker.take_if(matches).is_some();
-        let thinking_picker = self.popup.picker_load == Some(revision) || deferred_submit;
-        if thinking_picker {
-            self.popup.picker_load = None;
-        }
-        if model_picker {
-            self.take_model_picker_load();
+            .filter(|pending| self.picker_draft_is_current(pending));
+        let deferred_submit = pending.is_some_and(|p| matches!(p.intent, PickerIntent::Submit(_)));
+        let has_pending = pending.is_some();
+        if has_pending {
+            self.popup.pending_picker = None;
         }
         if deferred_slash || deferred_submit {
             self.notice(Severity::Info, "Submission cancelled; draft retained");
-        } else if model_picker || thinking_picker {
+        } else if has_pending {
             self.notice(Severity::Info, "Picker closed; draft retained");
         } else {
             return false;
@@ -413,35 +429,29 @@ impl App {
         false
     }
 
-    fn route_help_key(&mut self, key: KeyEvent) -> bool {
-        if self.help {
-            match key.code {
-                CrosstermKeyCode::Esc
-                | CrosstermKeyCode::Enter
-                | CrosstermKeyCode::Char('?' | 'q') => {
-                    self.help = false;
-                    self.help_scroll = 0;
-                }
-                // The narrow overlay is one scrolling column.
-                CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
-                    self.help_scroll = self.help_scroll.saturating_add(1);
-                }
-                CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => {
-                    self.help_scroll = self.help_scroll.saturating_sub(1);
-                }
-                _ => {}
+    fn help_key(&mut self, key: KeyEvent) {
+        match key.code {
+            CrosstermKeyCode::Esc | CrosstermKeyCode::Enter | CrosstermKeyCode::Char('?' | 'q') => {
+                self.help = false;
+                self.help_scroll = 0;
             }
-            return true;
+            // The narrow overlay is one scrolling column.
+            CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
+                self.help_scroll = self.help_scroll.saturating_add(1);
+            }
+            CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => {
+                self.help_scroll = self.help_scroll.saturating_sub(1);
+            }
+            _ => {}
         }
-        false
     }
 
-    fn picker_key(&mut self, key: KeyEvent) -> bool {
+    fn picker_key(&mut self, key: KeyEvent) {
         if self.model_picker_query_key(key) {
-            return true;
+            return;
         }
         let Some(picker) = self.popup.picker.as_mut() else {
-            return false;
+            return;
         };
         let count = picker.options.len();
         let code = match (picker.kind, key.code) {
@@ -487,7 +497,6 @@ impl App {
             _ => {}
         }
         self.dirty = true;
-        true
     }
 
     fn model_picker_query_key(&mut self, key: KeyEvent) -> bool {
@@ -529,7 +538,12 @@ impl App {
     }
 
     pub(super) fn paste_model_picker_query(&mut self, text: &str) {
-        let Some(picker) = self.popup.picker.as_ref() else {
+        let Some(picker) = self
+            .popup
+            .picker
+            .as_ref()
+            .filter(|p| p.kind == PickerKind::Model)
+        else {
             return;
         };
         let mut query = picker.query.clone();
@@ -585,9 +599,7 @@ impl App {
             return;
         }
         self.director_create = Some(DirectorCreateDialog::default());
-        self.popup.picker = None;
-        self.popup.picker_load = None;
-        self.take_model_picker_load();
+        self.dismiss_pickers();
         self.dirty = true;
     }
 
@@ -771,9 +783,7 @@ impl App {
             (LeaderAction::RepoBoards, _) => {
                 self.transcript_drag = None;
                 self.board.open_repos();
-                self.popup.picker = None;
-                self.popup.picker_load = None;
-                self.take_model_picker_load();
+                self.dismiss_pickers();
                 self.focus = Focus::Board;
                 self.dirty = true;
                 None
@@ -816,12 +826,12 @@ impl App {
                 self.board.move_selection(1);
                 self.dirty = true;
             }
-            CrosstermKeyCode::PageUp => {
-                self.board.scroll_detail(-(PAGE_ROWS as isize));
+            CrosstermKeyCode::PageUp if self.board.is_detail() => {
+                self.board.scroll(-(PAGE_ROWS as isize));
                 self.dirty = true;
             }
-            CrosstermKeyCode::PageDown => {
-                self.board.scroll_detail(PAGE_ROWS as isize);
+            CrosstermKeyCode::PageDown if self.board.is_detail() => {
+                self.board.scroll(PAGE_ROWS as isize);
                 self.dirty = true;
             }
             CrosstermKeyCode::Enter => {
@@ -847,9 +857,7 @@ impl App {
         };
         self.transcript_drag = None;
         self.board.open(row.id.clone(), row.name.clone());
-        self.popup.picker = None;
-        self.popup.picker_load = None;
-        self.take_model_picker_load();
+        self.dismiss_pickers();
         self.focus = Focus::Board;
         self.dirty = true;
     }
@@ -1141,17 +1149,19 @@ impl App {
                     Submission::new(id, self.editor.text(), mode, self.editor_revision);
                 if submission.text.trim().is_empty() {
                     self.notice(Severity::Warning, "Message is empty");
-                } else if self.popup.model_picker_load.as_ref().is_some_and(|load| {
-                    load.agent == submission.id
-                        && model_query_from_draft(&submission.text).is_some()
-                        && self.mutation_pending
-                }) {
-                    // The current query will seed the pending picker. A key
-                    // pressed before choices are visible cannot select one.
-                } else if self.popup.picker_load.is_some() && self.mutation_pending {
-                    // Typed straight through `/thinking high`: run it once the
-                    // picker's load returns, rather than refusing it.
-                    self.popup.submit_after_picker = Some(submission);
+                } else if self.mutation_pending
+                    && let Some(pending) = &mut self.popup.pending_picker
+                    && pending.agent == submission.id
+                {
+                    match pending.intent {
+                        PickerIntent::Model
+                            if model_query_from_draft(&submission.text).is_some() =>
+                        {
+                            // Enter before choices are visible cannot select one.
+                        }
+                        PickerIntent::Model => self.submit_input(submission),
+                        _ => pending.intent = PickerIntent::Submit(submission),
+                    }
                 } else {
                     self.submit_input(submission);
                 }
@@ -1219,7 +1229,9 @@ impl App {
         if let Some((name, args)) = slash_parts(text)
             && self.is_native_panel(id, name)
         {
-            self.begin_panel(id.clone(), name, args);
+            if self.composer_owns_input() {
+                self.begin_panel(id.clone(), name, args);
+            }
             return;
         }
         if slash_parts(text).is_some() && !self.commands.contains_key(id) {
@@ -1284,32 +1296,29 @@ impl App {
                 );
             }
             CommandAction::Model | CommandAction::Thinking => {
-                let model = matches!(command.action, CommandAction::Model);
-                if model {
-                    let revision = submission.revision;
-                    let id = submission.id.clone();
-                    let work = Work::Models {
-                        id: submission.id,
-                        kind: PickerKind::Model,
-                        revision: Some(revision),
-                        cycle: false,
-                    };
-                    if self.queue(work) {
-                        self.popup.model_picker_load = Some(super::ModelPickerLoad {
-                            agent: id,
-                            revision,
-                        });
-                        self.dirty = true;
+                let model = command.action == CommandAction::Model;
+                if model || arguments.is_empty() {
+                    // An older Enter can still submit a command, but only the
+                    // current composer can start another UI-owning picker.
+                    if !self.can_show_picker() {
+                        return;
                     }
-                } else if arguments.is_empty() {
-                    let revision = submission.revision;
+                    let pending = PendingPicker {
+                        agent: submission.id,
+                        revision: submission.revision,
+                        intent: if model {
+                            PickerIntent::Model
+                        } else {
+                            PickerIntent::Thinking
+                        },
+                    };
                     if self.queue(Work::Models {
-                        id: submission.id,
-                        kind: PickerKind::Thinking,
-                        revision: Some(revision),
+                        id: pending.agent.clone(),
+                        kind: pending.kind(),
+                        revision: Some(pending.revision),
                         cycle: false,
                     }) {
-                        self.popup.picker_load = Some(revision);
+                        self.popup.pending_picker = Some(pending);
                     }
                 } else {
                     self.queue_lifecycle(
