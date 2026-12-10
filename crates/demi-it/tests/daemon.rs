@@ -214,6 +214,8 @@ fn limits_writers_use_canonical_repo_and_shared_readers_do_not_count() {
         &[
             "workspace",
             "add",
+            "-r",
+            "@-",
             "--name",
             "external",
             external.to_str().unwrap(),
