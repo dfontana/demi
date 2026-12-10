@@ -868,11 +868,38 @@ fn attached_lease_survives_daemon_restart_and_exit_while_daemon_is_down() {
     let lease = c.begin(&id, false);
     assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
 
-    w.restart();
+    // Recreate a split from older daemons: the lease was committed but
+    // the separate lifecycle write never reached SQLite.
+    w.stop_daemon();
+    sql(
+        &w,
+        &format!(r#"UPDATE agents SET lifecycle = '{{"state":"running"}}' WHERE id = '{id}'"#),
+    );
+    sql(&w, "CREATE TABLE repeated_attach_writes (wrote INTEGER)");
+    sql(
+        &w,
+        &format!(
+            "CREATE TRIGGER count_attach_rewrites AFTER UPDATE OF lifecycle ON agents
+             WHEN NEW.id = '{id}' AND OLD.lifecycle = NEW.lifecycle
+             BEGIN INSERT INTO repeated_attach_writes VALUES (1); END"
+        ),
+    );
+    w.start();
     let mut c = w.client();
+    // Explicit detach-status requests exercise the live-zmx poll without
+    // depending on timer ticks or comparing millisecond timestamps.
+    for _ in 0..2 {
+        let status = c.ok("attach.end", json!({"id":id,"leaseId":lease["leaseId"]}));
+        assert_eq!(status["state"], "attached");
+    }
     assert_eq!(c.begin(&id, false)["leaseId"], lease["leaseId"]);
     assert!(c.request("agents.resume", json!({"id":id})).is_err());
     assert_eq!(c.row(&id)["lifecycle"]["state"], "attached");
+    assert_eq!(
+        sql(&w, "SELECT COUNT(*) FROM repeated_attach_writes"),
+        json!([[0]]),
+        "live attached polls must not rewrite an unchanged lifecycle"
+    );
 
     append_session(&w, &id, &appended);
     w.kill_daemon();

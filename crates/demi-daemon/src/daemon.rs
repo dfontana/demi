@@ -1464,6 +1464,11 @@ impl Daemon {
             let mut handoff_failed = false;
             if let Some(mut lease) = self.reg.lease(id)? {
                 if lease.status.state == LeaseState::Attached {
+                    // Older daemons committed the lease before updating the row.
+                    // Repair that split once, before the actor watches the lease.
+                    if rec.lifecycle != Lifecycle::Attached {
+                        self.reg.set_lifecycle(id, &Lifecycle::Attached)?;
+                    }
                     // Only zmx owns this writer; the actor polls the lease.
                     self.handle(id)?;
                     continue;

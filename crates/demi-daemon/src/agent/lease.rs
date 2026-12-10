@@ -247,8 +247,8 @@ impl Actor {
                 }
                 // The RPC writer is gone with positive proof, so its saved tail is final.
                 l.since = self.d.cfg.harness.entry_tail(&rec.session_ref);
-                // Claim the attached phase before external creation. Reconcile checks
-                // this exact unique name if demid dies anywhere inside zmx create.
+                // Commit the attached lease and lifecycle before external creation.
+                // Reconcile watches this exact name if demid dies inside zmx create.
                 l.status.state = LeaseState::Attached;
                 self.attach.lease = Some(l.clone());
                 if let Err(e) = self.save_attach() {
@@ -258,7 +258,6 @@ impl Actor {
                     self.attach_failed(e);
                     return;
                 }
-                self.set_lifecycle(Lifecycle::Attached);
                 // The durable active lease protects the workspace from now on.
                 drop(workspace_guard);
                 if let Err(e) = attach::create(&self.d, &rec, &l, &places).await {
@@ -293,10 +292,7 @@ impl Actor {
             }
             LeaseState::Attached => {
                 match attach::exists(&self.d.cfg, &l.status.zmx_session).await {
-                    Ok(true) => {
-                        self.set_lifecycle(Lifecycle::Attached);
-                        return;
-                    }
+                    Ok(true) => return,
                     Err(e) => {
                         self.attach_notice(&l, e);
                         return;

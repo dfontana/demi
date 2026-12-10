@@ -1320,11 +1320,22 @@ impl Registry {
     }
 
     pub(crate) fn save_lease(&self, id: &AgentId, lease: &crate::attach::Lease) -> Result<()> {
-        self.exec(
-            "INSERT INTO attach_leases(lease_id, agent_id, payload) VALUES (?1, ?2, ?3)
-             ON CONFLICT(lease_id) DO UPDATE SET payload = excluded.payload",
-            params![lease.status.lease_id, id.0, to_json(lease)],
-        )
+        self.with_tx(|tx| {
+            tx.execute(
+                "INSERT INTO attach_leases(lease_id, agent_id, payload) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(lease_id) DO UPDATE SET payload = excluded.payload",
+                params![lease.status.lease_id, id.0, to_json(lease)],
+            )?;
+            // Commit ownership and its public lifecycle together before zmx create.
+            // A later notice on the same lease doesn't change the lifecycle.
+            if lease.status.state == demi_protocol::attach::LeaseState::Attached {
+                tx.execute(
+                    "UPDATE agents SET lifecycle = ?1, updated_at = ?2 WHERE id = ?3 AND lifecycle != ?1",
+                    params![to_json(&Lifecycle::Attached), now_epoch_ms(), id.0],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Record what the harness says it is using; returns whether it changed.
