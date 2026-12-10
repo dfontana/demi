@@ -410,20 +410,7 @@ impl Client {
         // As before, only socket refills enforce the wait deadline. A whole
         // buffered frame can be returned without a socket read.
         self.reader.get_mut().deadline = deadline;
-        let mut line = Vec::new();
-        if self.reader.read_until(b'\n', &mut line)? == 0 {
-            return Ok(None);
-        }
-        // An unterminated frame is partial EOF even if its bytes aren't UTF-8.
-        if line.pop() != Some(b'\n') {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "demid closed during a partial reply",
-            ));
-        }
-        String::from_utf8(line)
-            .map(Some)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        read_lf_frame(&mut self.reader)
     }
 
     fn transport_error(
@@ -459,6 +446,22 @@ impl Client {
     pub(crate) fn close(&mut self) {
         self.poisoned = true;
         let _ = self.reader.get_ref().socket.shutdown(Shutdown::Both);
+    }
+}
+
+fn read_lf_frame(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line)?;
+    match line.pop() {
+        None => Ok(None),
+        Some(b'\n') => String::from_utf8(line)
+            .map(Some)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        // An unterminated frame is partial EOF even if its bytes aren't UTF-8.
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "demid closed during a partial reply",
+        )),
     }
 }
 
@@ -512,24 +515,15 @@ fn probe_hello(mut stream: UnixStream) -> io::Result<DaemonProbe> {
     let request = json!({"jsonrpc": "2.0", "id": id, "method": method::HELLO, "params": hello});
     write_until(&mut stream, format!("{request}\n").as_bytes(), deadline)?;
 
-    let mut buf = [0_u8; 8192];
-    let mut used = 0;
-    while used < buf.len() {
-        stream.set_read_timeout(Some(remaining(deadline)?))?;
-        match stream.read(&mut buf[used..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Some(lf) = buf[used..used + n].iter().position(|&b| b == b'\n') {
-                    let reply: Value = serde_json::from_slice(&buf[..used + lf])?;
-                    return Ok(probe_reply(reply, id));
-                }
-                used += n;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(DaemonProbe::Unreachable)
+    let reader = DeadlineReader {
+        socket: stream,
+        deadline: Some(deadline),
+    };
+    // Limit the socket reads, not just the bytes consumed from the buffer.
+    let Some(line) = read_lf_frame(&mut BufReader::new(reader.take(8192)))? else {
+        return Ok(DaemonProbe::Unreachable);
+    };
+    Ok(probe_reply(serde_json::from_str(&line)?, id))
 }
 
 fn probe_reply(reply: Value, id: u64) -> DaemonProbe {
@@ -858,6 +852,42 @@ mod tests {
         RpcTimeouts {
             call: TEST_TIMEOUT,
             long_replies: SLOW_ATTACH,
+        }
+    }
+
+    #[test]
+    fn doctor_probe_requires_lf_within_its_byte_budget() {
+        let hello = json!({"jsonrpc": "2.0", "id": 1, "result": {
+            "daemonVersion": "test", "protocolVersion": PROTOCOL_VERSION
+        }})
+        .to_string();
+        for (frame_len, has_lf, reachable) in [
+            (8192, true, true),
+            (8193, true, false),
+            (hello.len(), false, false),
+        ] {
+            let mut frame = hello.as_bytes().to_vec();
+            frame.resize(frame_len - usize::from(has_lf), b' ');
+            if has_lf {
+                frame.push(b'\n');
+            }
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let fake = thread::spawn(move || {
+                read_request(&mut peer).unwrap();
+                let written = peer.write_all(&frame);
+                if frame_len <= 8192 {
+                    written.unwrap();
+                }
+            });
+            let result = probe_hello(socket).unwrap_or(DaemonProbe::Unreachable);
+            assert!(
+                matches!(
+                    (result, reachable),
+                    (DaemonProbe::Reachable, true) | (DaemonProbe::Unreachable, false)
+                ),
+                "{frame_len} bytes, LF: {has_lf}"
+            );
+            fake.join().unwrap();
         }
     }
 
