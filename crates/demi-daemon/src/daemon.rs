@@ -280,12 +280,7 @@ impl Daemon {
         // so it cannot remain as an orphaned failed project artifact.
         let never_created = ws.as_ref().is_some_and(|w| {
             matches!(w.state, WorkspaceState::Creating | WorkspaceState::Failed)
-                && std::fs::symlink_metadata(&w.path).is_err_and(|e| {
-                    matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    )
-                })
+                && crate::workspace::path_is_absent(&w.path)
         });
         if never_created && let Some(workspace) = ws.take() {
             self.reg.forget_workspace(&workspace.id)?;
@@ -294,35 +289,7 @@ impl Daemon {
         if forget && rec.workspace_id.is_some() && !never_created {
             let ws = ws.as_ref().ok_or("workspace metadata missing")?;
             let delete_dir = workspace == RemoveWorkspace::Forget;
-            if matches!(ws.state, WorkspaceState::Creating | WorkspaceState::Failed) {
-                // Reuse the repository serialization and user check from the
-                // ordinary forget path before touching an interrupted create.
-                let _repo_lock = self.repo_lock(&ws.repo_root).await;
-                let users = self.workspace_users(ws, Some(id), true)?;
-                if !users.is_empty() {
-                    return Err(format!(
-                        "workspace is still used by agent(s): {}",
-                        users.join(", ")
-                    ));
-                }
-                // A failed create is not owned merely because its path is
-                // under the managed root. Cleanup only if jj still proves the
-                // exact registered name, path, and store from the intent.
-                let plan = crate::workspace::Plan {
-                    repo: ws.repo_root.clone(),
-                    path: ws.path.clone(),
-                    name: ws.jj_name.clone(),
-                    base: ws.base.clone(),
-                };
-                let (jj, root) = (self.cfg.jj.clone(), self.cfg.paths.workspaces());
-                let result = tokio::task::spawn_blocking(move || {
-                    jj.forget_failed_create(&root, &plan, delete_dir)
-                })
-                .await
-                .map_err(ctx("failed workspace cleanup task"))?;
-                self.workspace_result(&ws.id, result)?;
-                self.reg.forget_workspace(&ws.id)?;
-            } else if let Some(warning) = self.forget_workspace(ws, delete_dir, Some(id)).await? {
+            if let Some(warning) = self.forget_workspace(ws, delete_dir, Some(id)).await? {
                 return Err(format!(
                     "workspace forgotten and its directory deleted, but {warning}; agent kept; retry the removal after fixing it"
                 ));
@@ -365,15 +332,14 @@ impl Daemon {
     ) -> Result<Option<String>> {
         // Serialize the user check and destruction with the final workspace
         // recheck before a launch or an attach can acquire writer authority.
-        let _repo_lock = self.repo_lock(&ws.repo_root).await;
-        let ws = &self
-            .reg
-            .workspace(&ws.id)?
-            .ok_or("workspace metadata missing")?;
-        let forgotten = ws.state == WorkspaceState::Forgotten;
-        if !(ws.state.is_active() || forgotten && delete_dir) {
-            return Err(format!("workspace is {}", ws.state));
-        }
+        let (ws, _repo_lock) = self.lock_recorded_workspace(ws).await?;
+        let ws = &ws;
+        let interrupted_create = match ws.state {
+            WorkspaceState::Creating | WorkspaceState::Failed if except.is_some() => true,
+            WorkspaceState::Active => false,
+            WorkspaceState::Forgotten if delete_dir => false,
+            state => return Err(format!("workspace is {state}")),
+        };
         let users = self.workspace_users(ws, except, except.is_some())?;
         if !users.is_empty() {
             return Err(format!(
@@ -381,7 +347,7 @@ impl Daemon {
                 users.join(", ")
             ));
         }
-        if forgotten {
+        if ws.state == WorkspaceState::Forgotten {
             // A kept or replaced workspace can reuse the old path, name and
             // store: none of that restores source authority. Never invoke jj
             // for a cache retry, or report a replacement as 'directory deleted'.
@@ -412,16 +378,12 @@ impl Daemon {
                 .map(|error| format!("cache directory not deleted: {error}"));
             return Ok(cache_warning);
         }
-        let plan = crate::workspace::Plan {
-            repo: ws.repo_root.clone(),
-            path: ws.path.clone(),
-            name: ws.jj_name.clone(),
-            base: ws.base.clone(),
-        };
+        let plan = crate::workspace::Plan::from(ws);
         // Only actor-serialized removal of the parked creator can use the
         // stale-delete recovery. A workspace-wide forget does not exclude all
         // dormant users, and failed-create/cache retry have separate paths.
-        let parked_creator = if delete_dir
+        let parked_creator = if !interrupted_create
+            && delete_dir
             && ws.owned
             && let Some(id) = except
             && ws.creator_id.as_ref() == Some(id)
@@ -435,7 +397,10 @@ impl Daemon {
         };
         let (jj, root, owned) = (self.cfg.jj.clone(), self.cfg.paths.workspaces(), ws.owned);
         let result = tokio::task::spawn_blocking(move || {
-            if let Some(cwd) = parked_creator {
+            if interrupted_create {
+                // No owned bit: only exact JJ registration can prove this leftover.
+                jj.forget_failed_create(&root, &plan, delete_dir)
+            } else if let Some(cwd) = parked_creator {
                 jj.delete_parked_workspace(&root, &plan, owned, &cwd)
             } else {
                 jj.forget(&root, &plan, owned, delete_dir)
@@ -448,7 +413,7 @@ impl Daemon {
         // delete, so a cache failure can't leave the workspace shown active.
         self.reg.forget_workspace(&ws.id)?;
         // Source ownership alone does not authorize cache deletion.
-        let cache_warning = if delete_dir {
+        let cache_warning = if delete_dir && !interrupted_create {
             crate::cache::forget(self, &ws.id).await.err().map(|e| {
                 let msg = format!("cache directory not deleted: {e}");
                 eprintln!("demid: workspace {}: {msg}", ws.id);
@@ -511,23 +476,11 @@ impl Daemon {
             }
             return Ok(None);
         };
-        let guard = self.repo_lock(&workspace.repo_root).await;
-        let current = self
-            .reg
-            .workspace(&workspace.id)?
-            .ok_or("workspace metadata missing")?;
+        let (current, guard) = self.lock_recorded_workspace(&workspace).await?;
         if !current.state.is_active() {
             return Err(format!("agent workspace is {}", current.state));
         }
-        let plan = crate::workspace::Plan {
-            repo: current.repo_root.clone(),
-            path: current.path.clone(),
-            name: current.jj_name.clone(),
-            base: current
-                .base_commit
-                .clone()
-                .unwrap_or_else(|| current.base.clone()),
-        };
+        let plan = crate::workspace::Plan::from(&current);
         crate::workspace::validate_owned_path(&self.cfg.paths.workspaces(), &plan, current.owned)
             .map_err(|e| format!("agent workspace path: {e}"))?;
         let (jj, cwd) = (self.cfg.jj.clone(), rec.cwd.clone());
@@ -541,21 +494,31 @@ impl Daemon {
         Ok(Some((current, guard)))
     }
 
-    /// Holds this repository's workspace lock (see `repo_locks`). `dir` is
-    /// any workspace of the repository: the key is the owning store's root,
-    /// shared by all of its workspaces.
-    pub async fn repo_lock(&self, dir: &Path) -> tokio::sync::OwnedMutexGuard<()> {
-        let (jj, d) = (self.cfg.jj.clone(), dir.to_owned());
-        let key = tokio::task::spawn_blocking(move || jj.canonical_repo_root(&d).ok())
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned()));
+    /// Reload the state under the same store gate used for the JJ operation.
+    /// Do not resolve the endpoint a second time after acquiring the gate.
+    async fn lock_recorded_workspace(
+        &self,
+        ws: &WorkspaceRecord,
+    ) -> Result<(WorkspaceRecord, tokio::sync::OwnedMutexGuard<()>)> {
+        let owner = ws.repo_key();
+        let guard = self.repo_lock(&owner).await;
+        let mut current = self
+            .reg
+            .workspace(&ws.id)?
+            .ok_or("workspace metadata missing")?;
+        if current.repo_root != ws.repo_root || current.source_root != ws.source_root {
+            return Err("recorded workspace placement changed".into());
+        }
+        current.repo_root = owner;
+        Ok((current, guard))
+    }
+
+    pub(crate) async fn repo_lock(&self, repo_root: &Path) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = self
             .repo_locks
             .lock()
             .unwrap()
-            .entry(key)
+            .entry(repo_root.to_owned())
             .or_default()
             .clone();
         lock.lock_owned().await
@@ -862,27 +825,6 @@ impl Daemon {
         .await
     }
 
-    /// Resolve the exact jj workspace root and owning store for a path. A
-    /// non-jj directory is `None`; malformed or inaccessible jj metadata is
-    /// an error rather than a different-cwd fallback.
-    async fn jj_location(&self, cwd: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
-        let (jj, cwd) = (self.cfg.jj.clone(), cwd.to_owned());
-        tokio::task::spawn_blocking(move || {
-            let cwd = std::fs::canonicalize(&cwd).map_err(ctx("canonical cwd"))?;
-            let root = match jj.repo_root(&cwd) {
-                Ok(root) => std::fs::canonicalize(root).map_err(ctx("canonical jj workspace"))?,
-                Err(crate::workspace::Error::NotJj(_)) => return Ok(None),
-                Err(error) => return Err(error.to_string()),
-            };
-            let store = jj
-                .canonical_repo_root(&root)
-                .map_err(|error| format!("jj store: {error}"))?;
-            Ok(Some((root, store)))
-        })
-        .await
-        .map_err(ctx("jj location task"))?
-    }
-
     /// Map a requested cwd into an explicitly selected or caller-owned
     /// workspace. The selected workspace is the authority; the cwd only
     /// chooses a corresponding subdirectory within the same store.
@@ -899,13 +841,7 @@ impl Daemon {
         );
         tokio::task::spawn_blocking(move || {
             let cwd = std::fs::canonicalize(&cwd).map_err(ctx("canonical cwd"))?;
-            let source_root = std::fs::canonicalize(jj.repo_root(&cwd).map_err(|e| e.to_string())?)
-                .map_err(ctx("canonical jj workspace"))?;
-            let source_store = jj
-                .canonical_repo_root(&source_root)
-                .map_err(|e| format!("jj store: {e}"))?;
-            let expected_store = std::fs::canonicalize(&expected_store)
-                .unwrap_or_else(|_| expected_store.clone());
+            let (source_root, source_store) = jj.location(&cwd).map_err(ctx("jj location"))?;
             if source_store != expected_store {
                 return Err(format!(
                     "cwd {} belongs to another repository; a worker in a managed workspace must explicitly isolate cross-repo work",
@@ -1047,10 +983,8 @@ impl Daemon {
                 ));
             }
             let plan = crate::workspace::Plan {
-                repo: ws.repo_root,
-                path: ws.path,
-                name: ws.jj_name,
-                base: ws.base,
+                repo: ws.repo_key(),
+                ..crate::workspace::Plan::from(&ws)
             };
             crate::workspace::validate_owned_path(&self.cfg.paths.workspaces(), &plan, ws.owned)
                 .map_err(|e| format!("source workspace path: {e}"))?;
@@ -1077,10 +1011,11 @@ impl Daemon {
         parent_workspace: Option<&WorkspaceRecord>,
         requested_base: Option<&str>,
     ) -> Result<(WorkspaceRecord, tokio::sync::OwnedMutexGuard<()>)> {
-        let (cwd_root, cwd_store) = self
-            .jj_location(&rec.spec.cwd)
-            .await?
-            .ok_or_else(|| format!("cwd {} is not in a jj repository", rec.spec.cwd.display()))?;
+        let (jj, cwd) = (self.cfg.jj.clone(), rec.spec.cwd.clone());
+        let (cwd_root, cwd_store) = tokio::task::spawn_blocking(move || jj.location(&cwd))
+            .await
+            .map_err(ctx("jj location task"))?
+            .map_err(ctx("jj location"))?;
         let project_lead_id = match parent_workspace {
             Some(parent) => parent.project_lead_id.clone().ok_or_else(|| {
                 format!(
@@ -1116,23 +1051,6 @@ impl Daemon {
         let source_root = parent_in_store.map_or(cwd_root, |parent| parent.path.clone());
         let repo_lock = self.repo_lock(&cwd_store).await;
         self.verify_creation_source(&source_root).await?;
-        let Some((verified_source_root, source_store)) = self.jj_location(&source_root).await?
-        else {
-            return Err(format!(
-                "source workspace {} is not in a jj repository",
-                source_root.display()
-            ));
-        };
-        if verified_source_root
-            != std::fs::canonicalize(&source_root).map_err(ctx("canonical source workspace"))?
-            || source_store != cwd_store
-        {
-            return Err(format!(
-                "source workspace {} no longer matches requested jj store {}",
-                source_root.display(),
-                cwd_store.display()
-            ));
-        }
         let base_request = requested_base.unwrap_or(if parent_in_store.is_some() {
             "@"
         } else {
@@ -1144,28 +1062,23 @@ impl Daemon {
             source_root.clone(),
             base_request.to_owned(),
         );
-        let base_commit = tokio::task::spawn_blocking(move || {
-            jj.pin_base(&source_for_pin, &base_for_pin)
-                .map_err(|e| format!("workspace base: {e}"))
+        let store = repo_root.clone();
+        let (base_commit, mut names) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let pin = jj
+                .pin_base(&source_for_pin, &store, &base_for_pin)
+                .map_err(|e| format!("workspace base: {e}"))?;
+            let names = jj
+                .workspace_names(&store)
+                .map_err(|e| format!("workspace names: {e}"))?;
+            Ok((pin, names))
         })
         .await
-        .map_err(ctx("workspace base task"))??;
-        let names_repo = repo_root.clone();
-        let jj = self.cfg.jj.clone();
-        let mut names = tokio::task::spawn_blocking(move || jj.workspace_names(&names_repo))
-            .await
-            .map_err(ctx("workspace name task"))?
-            .map_err(|e| format!("workspace names: {e}"))?;
+        .map_err(ctx("workspace planning task"))??;
+
         names.extend(self.reg.workspace_jj_names()?);
         let id = WorkspaceId(rec.id.0.to_ascii_lowercase());
         let jj_name = crate::workspace::jj_name(&rec.name, &rec.id.0, &names);
-        let plan = crate::workspace::plan(
-            &self.cfg.paths.workspaces(),
-            &repo_root,
-            &id.0,
-            jj_name,
-            Some(base_request),
-        );
+        let plan = crate::workspace::plan(&self.cfg.paths.workspaces(), &repo_root, &id.0, jj_name);
         crate::workspace::validate_create_path(&self.cfg.paths.workspaces(), &plan)
             .map_err(|e| format!("workspace path: {e}"))?;
         let workspace = WorkspaceRecord {
@@ -2755,15 +2668,20 @@ mod tests {
     async fn launch_rechecks_workspace_under_the_forget_lock() {
         let (_temp, d) = scratch_daemon();
         let mut rec = record(AgentId("RACING-LAUNCH".into()));
+        let owner = d.cfg.paths.data.join("owner");
+        let linked = d.cfg.paths.data.join("linked");
+        std::fs::create_dir_all(owner.join(".jj/repo")).unwrap();
+        std::fs::create_dir_all(linked.join(".jj")).unwrap();
+        std::fs::write(linked.join(".jj/repo"), "../../owner/.jj/repo").unwrap();
         let ws = crate::registry::WorkspaceRecord {
             id: WorkspaceId("racing-forget".into()),
-            repo_root: d.cfg.paths.data.clone(),
+            repo_root: linked, // older rows could name a linked source
             path: d.cfg.paths.workspaces().join("repo/racing-forget"),
             jj_name: "racing-forget".into(),
             base: "trunk()".into(),
             base_commit: None,
             colocated: None,
-            source_root: Some(d.cfg.paths.data.clone()),
+            source_root: None,
             creator_id: Some(rec.id.clone()),
             project_lead_id: Some(rec.id.clone()),
             owned: true,
@@ -2773,7 +2691,7 @@ mod tests {
         d.reg.insert_workspace(&ws).unwrap();
         rec.workspace_id = Some(ws.id.clone());
         rec.cwd = ws.path.clone();
-        let forget_lock = d.repo_lock(&ws.repo_root).await;
+        let forget_lock = d.repo_lock(&owner.canonicalize().unwrap()).await;
         let waiting = d.lock_launch_workspace(&rec);
         tokio::pin!(waiting);
         assert!(

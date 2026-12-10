@@ -47,6 +47,11 @@ impl Sandbox {
         }
     }
 
+    fn create(&self, plan: &workspace::Plan, source: &Path) -> workspace::Result<bool> {
+        self.jj
+            .create_from(plan, source, &self.jj.pin_base(source, &plan.repo, "main")?)
+    }
+
     fn sh(&self, dir: &Path, program: &str, args: &[&str]) -> String {
         let out = Command::new(program)
             .args(args)
@@ -74,7 +79,7 @@ impl Sandbox {
         fs::write(path.join("a.txt"), "one\ntwo\n").unwrap();
         self.sh(&path, "jj", &["commit", "-m", "base"]);
         self.sh(&path, "jj", &["bookmark", "create", "main", "-r", "@-"]);
-        path
+        path.canonicalize().unwrap()
     }
 }
 
@@ -84,22 +89,21 @@ fn a_rejected_base_does_not_snapshot_a_dirty_source() {
     let repo = sb.repo("dirty", true);
     let unsnapshotted = sb.jj.resolve(&repo, "@").unwrap();
     fs::write(repo.join("owner-edit"), "untouched by refused dispatch\n").unwrap();
-    assert!(sb.jj.pin_base(&repo, "no_such_base").is_err());
-    assert!(sb.jj.pin_base(&repo, "root()").is_err());
+    assert!(sb.jj.pin_base(&repo, &repo, "no_such_base").is_err());
+    assert!(sb.jj.pin_base(&repo, &repo, "root()").is_err());
     assert_eq!(sb.jj.resolve(&repo, "@").unwrap(), unsnapshotted);
-    assert_ne!(sb.jj.pin_base(&repo, "@").unwrap(), unsnapshotted);
+    assert_ne!(sb.jj.pin_base(&repo, &repo, "@").unwrap(), unsnapshotted);
 }
 
 #[test]
 fn verify_rejects_a_different_workspace_moved_to_the_same_store_path() {
     let sb = Sandbox::new();
     let repo = sb.repo("replaced", true);
-    let base = sb.jj.resolve(&repo, "main").unwrap();
-    let plan = |id: &str| workspace::plan(&sb.workspaces, &repo, id, id.into(), Some(&base));
+    let plan = |id: &str| workspace::plan(&sb.workspaces, &repo, id, id.into());
     let a = plan("demi-a");
     let b = plan("demi-b");
-    sb.jj.create_from(&a, &repo).unwrap();
-    sb.jj.create_from(&b, &repo).unwrap();
+    sb.create(&a, &repo).unwrap();
+    sb.create(&b, &repo).unwrap();
     fs::rename(&a.path, sb.root.join("moved-original")).unwrap();
     fs::rename(&b.path, &a.path).unwrap();
     assert!(sb.jj.verify_workspace(&a).is_err());
@@ -151,70 +155,46 @@ fn fixed_jj_arguments_cover_root_queries_and_workspace_creation() {
     let (jj, log) = recording_jj(&sb);
 
     assert_eq!(jj.repo_root(&nested).unwrap(), repo);
-    let plan = workspace::plan(&sb.workspaces, &repo, "w1", "demi-w1".into(), Some("main"));
-    jj.create_from(&plan, &plan.repo).unwrap();
+    let plan = workspace::plan(&sb.workspaces, &repo, "w1", "demi-w1".into());
+    let pin = sb.jj.pin_base(&repo, &repo, "main").unwrap();
+    jj.create_from(&plan, &plan.repo, &pin).unwrap();
 
     let calls = recorded_calls(&log);
-    assert_eq!(calls.len(), 9, "{calls:?}");
-    for root in [&calls[0], &calls[1], &calls[6]] {
-        assert_eq!(
-            root,
-            &[
-                "--no-pager",
-                "--color=never",
-                "--config",
-                "snapshot.auto-update-stale=false",
-                "root",
-                "--ignore-working-copy",
-            ]
-        );
-    }
-    for query in [&calls[2], &calls[3], &calls[5]] {
-        assert_eq!(
-            &query[..2],
-            ["--repository", repo.to_str().unwrap()],
-            "{query:?}"
-        );
-        assert_eq!(
-            &query[2..6],
-            [
-                "--no-pager",
-                "--color=never",
-                "--config",
-                "snapshot.auto-update-stale=false",
-            ]
-        );
-        assert!(
-            query.contains(&"--ignore-working-copy".to_owned()),
-            "{query:?}"
-        );
-    }
-    for workspace_query in [&calls[7], &calls[8]] {
-        assert_eq!(
-            &workspace_query[..2],
-            ["--repository", plan.path.to_str().unwrap()]
-        );
-        assert!(
-            workspace_query.contains(&"--ignore-working-copy".to_owned()),
-            "{workspace_query:?}"
-        );
-    }
-    assert!(calls[8].windows(2).any(|args| args == ["-r", "@-"]));
-    let create = &calls[4];
+    let creates: Vec<_> = calls
+        .iter()
+        .filter(|args| args.windows(2).any(|a| a == ["workspace", "add"]))
+        .collect();
+    assert_eq!(creates.len(), 1);
+    let create = creates[0];
     assert_eq!(&create[..2], ["--repository", repo.to_str().unwrap()]);
-    assert_eq!(
-        &create[2..6],
-        [
-            "--no-pager",
-            "--color=never",
-            "--config",
-            "snapshot.auto-update-stale=false",
-        ]
-    );
-    assert!(create.windows(2).any(|args| args == ["workspace", "add"]));
     assert!(
-        !create.contains(&"--ignore-working-copy".to_owned()),
-        "workspace add requires a working copy: {create:?}"
+        create
+            .windows(2)
+            .any(|a| a == ["-r", &format!("commit_id({pin})")])
+    );
+    for args in &calls {
+        assert!(
+            args.contains(&"--no-pager".to_owned()) && args.contains(&"--color=never".to_owned())
+        );
+        assert!(
+            args.windows(2)
+                .any(|a| a == ["--config", "snapshot.auto-update-stale=false"])
+        );
+        if !args.contains(&"root".to_owned()) {
+            assert_eq!(args[0], "--repository", "{args:?}");
+            assert!([repo.as_path(), plan.path.as_path()].contains(&Path::new(&args[1])));
+        }
+        assert_eq!(
+            args.contains(&"--ignore-working-copy".to_owned()),
+            args != create,
+            "{args:?}"
+        );
+    }
+    assert!(calls.iter().any(|args| args.contains(&"root".to_owned())));
+    assert!(
+        calls
+            .iter()
+            .any(|args| args.windows(2).any(|a| a == ["-r", "@-"]))
     );
 }
 
@@ -224,11 +204,12 @@ fn colocated_workspace_lifecycle() {
     let repo = sb.repo("proj", true);
     assert_eq!(sb.jj.repo_root(&repo.join(".")).unwrap(), repo);
 
-    let plan = workspace::plan(&sb.workspaces, &repo, "w1", "demi-w1".into(), Some("main"));
+    let plan = workspace::plan(&sb.workspaces, &repo, "w1", "demi-w1".into());
     assert!(!plan.path.exists(), "planning does no external work");
-    let created = sb.jj.create_from(&plan, &plan.repo).unwrap();
-    assert!(created.colocated);
-    assert_eq!(created.base_commit, sb.jj.resolve(&repo, "main").unwrap());
+    let pin = sb.jj.pin_base(&repo, &repo, "main").unwrap();
+    let colocated = sb.jj.create_from(&plan, &repo, &pin).unwrap();
+    assert!(colocated);
+    assert_eq!(pin, sb.jj.resolve(&plan.path, "@-").unwrap());
     assert!(
         plan.path.join(".git").exists(),
         "colocated workspace is a git worktree"
@@ -246,7 +227,7 @@ fn colocated_workspace_lifecycle() {
     // The agent edits; the diff sees it without anyone snapshotting first.
     fs::write(plan.path.join("a.txt"), "one\n2\nthree\n").unwrap();
     fs::write(plan.path.join("b.txt"), "new\n").unwrap();
-    let stat = sb.jj.diffstat(&plan.path, &created.base_commit).unwrap();
+    let stat = sb.jj.diffstat(&plan.path, &pin).unwrap();
     assert_eq!(
         stat,
         Diffstat {
@@ -255,12 +236,7 @@ fn colocated_workspace_lifecycle() {
             removed: 1
         }
     );
-    assert!(
-        sb.jj
-            .diff(&plan.path, &created.base_commit)
-            .unwrap()
-            .contains("+three")
-    );
+    assert!(sb.jj.diff(&plan.path, &pin).unwrap().contains("+three"));
 
     // The owner's checkout is untouched by Demi's queries.
     assert_eq!(
@@ -299,13 +275,14 @@ fn colocated_workspace_lifecycle() {
 fn explicit_base_creates_plain_jj_workspace_without_git_worktree() {
     let sb = Sandbox::new();
     let repo = sb.repo("plain", false);
-    let plan = workspace::plan(&sb.workspaces, &repo, "w2", "demi-w2".into(), Some("main"));
-    let created = sb.jj.create_from(&plan, &plan.repo).unwrap();
-    assert!(!created.colocated);
+    let plan = workspace::plan(&sb.workspaces, &repo, "w2", "demi-w2".into());
+    let pin = sb.jj.pin_base(&repo, &repo, "main").unwrap();
+    let colocated = sb.jj.create_from(&plan, &repo, &pin).unwrap();
+    assert!(!colocated);
     assert!(!plan.path.join(".git").exists());
-    assert_eq!(created.base_commit, sb.jj.resolve(&repo, "main").unwrap());
+    assert_eq!(pin, sb.jj.resolve(&plan.path, "@-").unwrap());
     assert_eq!(
-        sb.jj.diffstat(&plan.path, &created.base_commit).unwrap(),
+        sb.jj.diffstat(&plan.path, &pin).unwrap(),
         Diffstat {
             files: 0,
             added: 0,
@@ -323,14 +300,8 @@ fn explicit_base_creates_plain_jj_workspace_without_git_worktree() {
 fn workspace_verification_binds_name_path_and_store() {
     let sb = Sandbox::new();
     let repo = sb.repo("verify", false);
-    let original = workspace::plan(
-        &sb.workspaces,
-        &repo,
-        "original",
-        "demi-reused".into(),
-        Some("main"),
-    );
-    sb.jj.create_from(&original, &repo).unwrap();
+    let original = workspace::plan(&sb.workspaces, &repo, "original", "demi-reused".into());
+    sb.create(&original, &repo).unwrap();
     sb.jj.verify_workspace(&original).unwrap();
     let source_subdir = original.path.join("src");
     fs::create_dir(&source_subdir).unwrap();
@@ -352,14 +323,8 @@ fn workspace_verification_binds_name_path_and_store() {
     sb.jj
         .forget(&sb.workspaces, &original, true, false)
         .unwrap();
-    let replacement = workspace::plan(
-        &sb.workspaces,
-        &repo,
-        "replacement",
-        original.name.clone(),
-        Some("main"),
-    );
-    sb.jj.create_from(&replacement, &repo).unwrap();
+    let replacement = workspace::plan(&sb.workspaces, &repo, "replacement", original.name.clone());
+    sb.create(&replacement, &repo).unwrap();
     assert!(matches!(
         sb.jj.verify_workspace(&original),
         Err(Error::NameReused { name, root })
@@ -376,8 +341,9 @@ fn workspace_verification_binds_name_path_and_store() {
     ));
 
     let other_repo = sb.repo("other-store", false);
+    let pin = sb.jj.pin_base(&repo, &repo, "main").unwrap();
     assert!(matches!(
-        sb.jj.create_from(&replacement, &other_repo),
+        sb.jj.create_from(&replacement, &other_repo, &pin),
         Err(Error::WrongStore { .. })
     ));
 }
@@ -386,16 +352,14 @@ fn workspace_verification_binds_name_path_and_store() {
 fn root_commit_is_never_an_accepted_base() {
     let sb = Sandbox::new();
     let repo = sb.repo("root-base", true);
-    let plan = workspace::plan(
-        &sb.workspaces,
-        &repo,
-        "root",
-        "demi-root".into(),
-        Some("root()"),
-    );
-    assert!(
-        matches!(sb.jj.create_from(&plan, &plan.repo), Err(Error::BadBase(message)) if message.contains("root commit"))
-    );
+    let plan = workspace::plan(&sb.workspaces, &repo, "root", "demi-root".into());
+    let root = sb.jj.resolve(&repo, "root()").unwrap();
+    for invalid in [root.as_str(), "main", "@"] {
+        assert!(matches!(
+            sb.jj.create_from(&plan, &repo, invalid),
+            Err(Error::BadBase(_))
+        ));
+    }
     assert!(!plan.path.exists());
 }
 
@@ -403,20 +367,14 @@ fn root_commit_is_never_an_accepted_base() {
 fn nested_base_pins_parent_snapshot_without_advancing_its_lineage() {
     let sb = Sandbox::new();
     let repo = sb.repo("nested", true);
-    let parent = workspace::plan(
-        &sb.workspaces,
-        &repo,
-        "parent",
-        "demi-parent".into(),
-        Some("main"),
-    );
-    sb.jj.create_from(&parent, &parent.repo).unwrap();
+    let parent = workspace::plan(&sb.workspaces, &repo, "parent", "demi-parent".into());
+    sb.create(&parent, &parent.repo).unwrap();
     let parent_before = sb.jj.resolve(&parent.path, "@").unwrap();
     let parent_before_parent = sb.jj.resolve(&parent.path, "@-").unwrap();
     fs::write(parent.path.join("parent.txt"), "parent before child\n").unwrap();
     let owner_at = sb.jj.resolve(&repo, "@").unwrap();
 
-    let pinned = sb.jj.pin_base(&parent.path, "@").unwrap();
+    let pinned = sb.jj.pin_base(&parent.path, &repo, "@").unwrap();
     assert_eq!(sb.jj.resolve(&parent.path, "@").unwrap(), pinned);
     assert_ne!(
         pinned, parent_before,
@@ -440,14 +398,8 @@ fn nested_base_pins_parent_snapshot_without_advancing_its_lineage() {
     sb.jj.snapshot(&parent.path).unwrap();
     let parent_tip_after_queue = sb.jj.resolve(&parent.path, "@").unwrap();
     let parent_parent_after_queue = sb.jj.resolve(&parent.path, "@-").unwrap();
-    let child = workspace::plan(
-        &sb.workspaces,
-        &repo,
-        "child",
-        "demi-child".into(),
-        Some(&pinned),
-    );
-    let created = sb.jj.create_from(&child, &parent.path).unwrap();
+    let child = workspace::plan(&sb.workspaces, &repo, "child", "demi-child".into());
+    sb.jj.create_from(&child, &parent.path, &pinned).unwrap();
     assert_eq!(
         sb.jj.resolve(&parent.path, "@").unwrap(),
         parent_tip_after_queue,
@@ -458,7 +410,7 @@ fn nested_base_pins_parent_snapshot_without_advancing_its_lineage() {
         parent_parent_after_queue,
         "provisioning does not advance the parent's lineage"
     );
-    assert_eq!(created.base_commit, pinned);
+    assert_eq!(sb.jj.resolve(&child.path, "@-").unwrap(), pinned);
     assert_eq!(
         fs::read_to_string(child.path.join("parent.txt")).unwrap(),
         "parent before child\n"
@@ -482,28 +434,19 @@ fn refusals() {
     fs::create_dir(&not_repo).unwrap();
     assert!(matches!(sb.jj.repo_root(&not_repo), Err(Error::NotJj(_))));
 
-    let bad = workspace::plan(
-        &sb.workspaces,
-        &repo,
-        "w3",
-        "demi-w3".into(),
-        Some("nonexistent_bookmark"),
-    );
     assert!(matches!(
-        sb.jj.create_from(&bad, &bad.repo),
+        sb.jj.pin_base(&repo, &repo, "nonexistent_bookmark"),
         Err(Error::Jj { .. })
     ));
-    let many = workspace::plan(&sb.workspaces, &repo, "w4", "demi-w4".into(), Some("all()"));
     assert!(matches!(
-        sb.jj.create_from(&many, &many.repo),
+        sb.jj.pin_base(&repo, &repo, "all()"),
         Err(Error::BadBase(_))
     ));
-    assert!(!many.path.exists());
 
     // Never delete a directory Demi didn't create, or one outside the root,
     // and refuse before touching jj.
-    let plan = workspace::plan(&sb.workspaces, &repo, "w5", "demi-w5".into(), Some("main"));
-    sb.jj.create_from(&plan, &plan.repo).unwrap();
+    let plan = workspace::plan(&sb.workspaces, &repo, "w5", "demi-w5".into());
+    sb.create(&plan, &plan.repo).unwrap();
     assert!(matches!(
         sb.jj.forget(&sb.workspaces, &plan, false, true),
         Err(Error::NotOwned(_))
@@ -528,18 +471,15 @@ fn refusals() {
         path: sb.workspaces.join("elsewhere"),
         ..plan.clone()
     };
-    assert!(matches!(
-        sb.jj.create_from(&dup, &dup.repo),
-        Err(Error::Jj { .. })
-    ));
+    assert!(matches!(sb.create(&dup, &dup.repo), Err(Error::Jj { .. })));
 }
 
 #[test]
 fn neither_forget_path_can_unregister_a_stale_workspace() {
     let sb = Sandbox::new();
     let repo = sb.repo("proj", false);
-    let plan = workspace::plan(&sb.workspaces, &repo, "s1", "demi-s1".into(), Some("main"));
-    sb.jj.create_from(&plan, &plan.repo).unwrap();
+    let plan = workspace::plan(&sb.workspaces, &repo, "s1", "demi-s1".into());
+    sb.create(&plan, &plan.repo).unwrap();
     fs::write(plan.path.join("done.txt"), "agent\n").unwrap();
     sb.jj.snapshot(&plan.path).unwrap();
     sb.sh(
@@ -593,21 +533,15 @@ fn neither_forget_path_can_unregister_a_stale_workspace() {
 fn forget_refuses_a_name_reused_at_another_path() {
     let sb = Sandbox::new();
     let repo = sb.repo("reused", false);
-    let plan = workspace::plan(
-        &sb.workspaces,
-        &repo,
-        "old",
-        "demi-old".into(),
-        Some("main"),
-    );
-    sb.jj.create_from(&plan, &repo).unwrap();
+    let plan = workspace::plan(&sb.workspaces, &repo, "old", "demi-old".into());
+    sb.create(&plan, &repo).unwrap();
     sb.jj.forget(&sb.workspaces, &plan, true, false).unwrap();
     fs::remove_dir_all(&plan.path).unwrap();
     let other = workspace::Plan {
         path: sb.root.join("external"),
         ..plan.clone()
     };
-    sb.jj.create_from(&other, &repo).unwrap();
+    sb.create(&other, &repo).unwrap();
     fs::write(other.path.join("edit.txt"), "theirs\n").unwrap();
     for delete_dir in [false, true] {
         assert!(matches!(
@@ -620,11 +554,96 @@ fn forget_refuses_a_name_reused_at_another_path() {
 }
 
 #[test]
+fn workspace_root_preserves_trailing_whitespace() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("owner \t\n", false);
+    let nested = repo.join("nested");
+    fs::create_dir(&nested).unwrap();
+    assert_eq!(
+        sb.jj.repo_root(&nested).unwrap(),
+        repo.canonicalize().unwrap()
+    );
+}
+
+#[test]
+fn cleanup_rejects_a_pointer_to_an_alternate_store_under_the_same_owner() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("owner", false);
+    let plan = workspace::plan(&sb.workspaces, &repo, "w", "demi-w".into());
+    sb.create(&plan, &repo).unwrap();
+
+    // A different store can report the same name and root. Comparing just
+    // the stores' grandparent paths would mistake it for the original.
+    sb.sh(&repo, "cp", &["-R", ".jj/repo", ".jj/repo "]);
+    fs::write(
+        plan.path.join(".jj/repo"),
+        repo.join(".jj/repo ").to_str().unwrap(),
+    )
+    .unwrap();
+    let edit = plan.path.join("keep.txt");
+    fs::write(&edit, "do not remove\n").unwrap();
+    assert!(sb.jj.verify_workspace(&plan).is_err());
+    assert!(sb.jj.forget(&sb.workspaces, &plan, true, true).is_err());
+    assert!(sb.jj.workspace_names(&repo).unwrap().contains(&plan.name));
+    assert_eq!(fs::read_to_string(edit).unwrap(), "do not remove\n");
+}
+
+#[test]
+fn cleanup_reads_registration_once_and_preserves_dirty_edits() {
+    let sb = Sandbox::new();
+    let repo = sb.repo("owner", false);
+    // jj permits these path bytes: neither registration parsing nor root
+    // discovery may treat them as row or field delimiters.
+    let workspaces = sb.workspaces.join("tab\tand\nnewline");
+    let (jj, log) = recording_jj(&sb);
+    for (id, delete_dir) in [("keep", false), ("delete", true)] {
+        let plan = workspace::plan(&workspaces, &repo, id, format!("demi-{id}"));
+        jj.create_from(&plan, &repo, &jj.pin_base(&repo, &repo, "main").unwrap())
+            .unwrap();
+        let owner_at = jj.resolve(&repo, "@").unwrap();
+        fs::write(repo.join("unsaved-owner.txt"), "owner\n").unwrap();
+        let edit = format!("{id}.txt");
+        fs::write(plan.path.join(&edit), "agent edit\n").unwrap();
+        fs::write(&log, "").unwrap();
+        jj.forget(&workspaces, &plan, true, delete_dir).unwrap();
+
+        let registrations = recorded_calls(&log)
+            .into_iter()
+            .filter(|args| {
+                args.get(..2)
+                    .is_some_and(|pair| pair == ["--repository", repo.to_str().unwrap()])
+                    && args.windows(2).any(|args| args == ["workspace", "list"])
+            })
+            .count();
+        assert_eq!(registrations, 1);
+        assert_eq!(plan.path.exists(), !delete_dir);
+        assert!(!jj.workspace_names(&repo).unwrap().contains(&plan.name));
+        assert_eq!(jj.resolve(&repo, "@").unwrap(), owner_at);
+        let saved = sb.sh(
+            &repo,
+            "jj",
+            &[
+                "--ignore-working-copy",
+                "log",
+                "--no-graph",
+                "-r",
+                "all()",
+                "-T",
+                "commit_id",
+                "--",
+                &edit,
+            ],
+        );
+        assert!(!saved.is_empty(), "the snapshotted edit remains visible");
+    }
+}
+
+#[test]
 fn a_keep_dir_forget_hands_the_directory_to_the_owner() {
     let sb = Sandbox::new();
     let repo = sb.repo("leftover", false);
-    let plan = workspace::plan(&sb.workspaces, &repo, "w", "demi-w".into(), Some("main"));
-    sb.jj.create_from(&plan, &repo).unwrap();
+    let plan = workspace::plan(&sb.workspaces, &repo, "w", "demi-w".into());
+    sb.create(&plan, &repo).unwrap();
     sb.jj.forget(&sb.workspaces, &plan, true, false).unwrap();
     assert!(plan.path.exists(), "plain forget keeps the directory");
     // A symlink or a path escaping the root is never deleted.
@@ -666,14 +685,8 @@ fn a_keep_dir_forget_hands_the_directory_to_the_owner() {
 fn forgotten_workspace_delete_refuses_a_replaced_checkout() {
     let sb = Sandbox::new();
     let original_repo = sb.repo("replacement-original", false);
-    let original = workspace::plan(
-        &sb.workspaces,
-        &original_repo,
-        "w",
-        "demi-w".into(),
-        Some("main"),
-    );
-    sb.jj.create_from(&original, &original_repo).unwrap();
+    let original = workspace::plan(&sb.workspaces, &original_repo, "w", "demi-w".into());
+    sb.create(&original, &original_repo).unwrap();
     sb.jj
         .forget(&sb.workspaces, &original, true, false)
         .unwrap();
@@ -685,9 +698,8 @@ fn forgotten_workspace_delete_refuses_a_replaced_checkout() {
         repo: replacement_repo.clone(),
         path: original.path.clone(),
         name: "external-replacement".into(),
-        base: "main".into(),
     };
-    sb.jj.create_from(&replacement, &replacement_repo).unwrap();
+    sb.create(&replacement, &replacement_repo).unwrap();
     fs::write(replacement.path.join("precious.txt"), "not ours\n").unwrap();
 
     assert!(matches!(
@@ -705,14 +717,8 @@ fn forgotten_workspace_delete_refuses_a_replaced_checkout() {
 fn failed_create_cleanup_requires_an_exact_managed_jj_workspace() {
     let sb = Sandbox::new();
     let repo = sb.repo("failed-create", false);
-    let plan = workspace::plan(
-        &sb.workspaces,
-        &repo,
-        "failed",
-        "demi-failed".into(),
-        Some("main"),
-    );
-    sb.jj.create_from(&plan, &repo).unwrap();
+    let plan = workspace::plan(&sb.workspaces, &repo, "failed", "demi-failed".into());
+    sb.create(&plan, &repo).unwrap();
     let owner_at = sb.jj.resolve(&repo, "@").unwrap();
     fs::write(plan.path.join("saved.txt"), "snapshot before cleanup\n").unwrap();
 
@@ -752,11 +758,36 @@ fn deleting_a_workspace_whose_directory_vanished_leaves_the_owner_checkout_alone
     fs::create_dir(sb.root.join("real")).unwrap();
     std::os::unix::fs::symlink(sb.root.join("real"), sb.root.join("link")).unwrap();
     let root = sb.root.join("link/workspaces");
-    let plan = workspace::plan(&root, &repo, "w", "demi-w".into(), Some("main"));
-    sb.jj.create_from(&plan, &repo).unwrap();
+    let plan = workspace::plan(&root, &repo, "w", "demi-w".into());
+    sb.create(&plan, &repo).unwrap();
+    let linked = sb.root.join("alternate-endpoint");
+    sb.sh(
+        &repo,
+        "jj",
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "alternate",
+            "-r",
+            "main",
+            linked.to_str().unwrap(),
+        ],
+    );
     let owner_at = sb.jj.resolve(&repo, "@").unwrap();
     fs::write(repo.join("owner-unsaved.txt"), "owner work\n").unwrap();
     fs::remove_dir_all(plan.path.parent().unwrap()).unwrap();
+    // A modern plan pins the owner of the store, not just any checkout
+    // of it. Missing target files do not relax that registration proof.
+    let wrong = workspace::Plan {
+        repo: linked,
+        ..plan.clone()
+    };
+    assert!(matches!(
+        sb.jj.forget(&root, &wrong, true, true),
+        Err(Error::WrongStore { .. })
+    ));
+    assert!(sb.jj.workspace_names(&repo).unwrap().contains(&plan.name));
     sb.jj.forget(&root, &plan, true, true).unwrap();
     assert!(!sb.jj.workspace_names(&repo).unwrap().contains(&plan.name));
     assert_eq!(

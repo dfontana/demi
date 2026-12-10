@@ -2692,9 +2692,7 @@ mod tests {
                 })
                 .unwrap();
             if owned {
-                d.reg
-                    .set_workspace_created(&id, &"a".repeat(40), false)
-                    .unwrap();
+                d.reg.set_workspace_created(&id, false).unwrap();
             }
             for choice in [
                 RemoveWorkspace::Forget,

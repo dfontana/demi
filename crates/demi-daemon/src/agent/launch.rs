@@ -75,57 +75,27 @@ impl Actor {
                     .as_ref()
                     .ok_or("workspace plan has no persisted source root")?
                     .clone();
-                let base_commit = workspace
+                let pin = workspace
                     .base_commit
                     .as_ref()
                     .ok_or("workspace plan has no dispatch-time pinned base")?
                     .clone();
-                if base_commit.len() != 40
-                    || !base_commit
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                {
-                    return Err("workspace plan has an invalid pinned commit ID".into());
-                }
-                let plan = workspace::Plan {
-                    repo: workspace.repo_root.clone(),
-                    path: workspace.path.clone(),
-                    name: workspace.jj_name.clone(),
-                    // `base_commit` is resolved before this launch is ever
-                    // admitted. Never resolve the original revset here.
-                    base: base_commit.clone(),
-                };
+                let plan = workspace::Plan::from(&workspace);
+                let _repo_lock = self.d.repo_lock(&workspace.repo_root).await;
                 workspace::validate_create_path(&self.d.cfg.paths.workspaces(), &plan)
                     .map_err(|e| format!("workspace path: {e}"))?;
-                let _repo_lock = self.d.repo_lock(&workspace.repo_root).await;
                 self.d.verify_creation_source(&source).await?;
-                let (jj, plan_for_create, source_for_create) =
-                    (self.d.cfg.jj.clone(), plan.clone(), source.clone());
-                let created = tokio::task::spawn_blocking(move || {
-                    jj.create_from(&plan_for_create, &source_for_create)
-                })
-                .await
-                .map_err(ctx("workspace create task"))?
-                .map_err(|e| format!("workspace: {e}"));
-                match created {
-                    Ok(created) if created.base_commit == base_commit => self
-                        .d
-                        .reg
-                        .set_workspace_created(workspace_id, &base_commit, created.colocated)?,
-                    Ok(created) => {
-                        self.d
-                            .reg
-                            .set_workspace_state(workspace_id, WorkspaceState::Failed)?;
-                        return Err(format!(
-                            "workspace: created from {}, not pinned base {}",
-                            created.base_commit, base_commit
-                        ));
-                    }
+                let jj = self.d.cfg.jj.clone();
+                match tokio::task::spawn_blocking(move || jj.create_from(&plan, &source, &pin))
+                    .await
+                    .map_err(ctx("workspace create task"))?
+                {
+                    Ok(colocated) => self.d.reg.set_workspace_created(workspace_id, colocated)?,
                     Err(error) => {
                         self.d
                             .reg
                             .set_workspace_state(workspace_id, WorkspaceState::Failed)?;
-                        return Err(error);
+                        return Err(format!("workspace: {error}"));
                     }
                 }
             }

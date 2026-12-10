@@ -369,6 +369,30 @@ pub struct WorkspaceRecord {
     pub state: WorkspaceState,
 }
 
+impl WorkspaceRecord {
+    /// Placement rows pin the canonical owner. Pre-placement rows could record
+    /// a linked source instead. A missing legacy endpoint still needs a stable
+    /// cache-only gate; JJ operations separately require the exact store.
+    pub(crate) fn repo_key(&self) -> PathBuf {
+        if self.source_root.is_none() {
+            crate::workspace::Jj::owning_root(&self.repo_root)
+                .unwrap_or_else(|_| self.repo_root.clone())
+        } else {
+            self.repo_root.clone()
+        }
+    }
+}
+
+impl From<&WorkspaceRecord> for crate::workspace::Plan {
+    fn from(ws: &WorkspaceRecord) -> Self {
+        Self {
+            repo: ws.repo_root.clone(),
+            path: ws.path.clone(),
+            name: ws.jj_name.clone(),
+        }
+    }
+}
+
 pub struct Registry {
     conn: Mutex<Connection>,
     /// What each harness process last reported: shown in rows, never
@@ -1582,13 +1606,11 @@ impl Registry {
         self.with(|c| Self::insert_workspace_on(c, w))
     }
 
-    pub fn set_workspace_created(
-        &self,
-        id: &WorkspaceId,
-        base_commit: &str,
-        colocated: bool,
-    ) -> Result<()> {
-        self.exec("UPDATE workspaces SET state = ?1, owned = 1, base_commit = ?2, colocated = ?3 WHERE id = ?4", params![WorkspaceState::Active, base_commit, colocated, id.0])
+    pub fn set_workspace_created(&self, id: &WorkspaceId, colocated: bool) -> Result<()> {
+        self.exec(
+            "UPDATE workspaces SET state = ?1, owned = 1, colocated = ?2 WHERE id = ?3",
+            params![WorkspaceState::Active, colocated, id.0],
+        )
     }
 
     pub fn set_workspace_state(&self, id: &WorkspaceId, state: WorkspaceState) -> Result<()> {
@@ -2191,6 +2213,7 @@ mod tests {
         let path = dir.path().join("demi.db");
         let reg = Registry::open(&path).unwrap();
         let mut ws = workspace_record();
+        ws.base_commit = Some("a".repeat(40)); // pinned before admission, never reset by creation
         let mut agent = record("A1", "legacy");
         agent.workspace_id = Some(ws.id.clone());
         reg.insert_agent(&agent).unwrap();
@@ -2204,11 +2227,9 @@ mod tests {
         ws.state = WorkspaceState::Failed;
         assert_eq!(reg.workspace(&ws.id).unwrap(), Some(ws.clone()));
 
-        reg.set_workspace_created(&ws.id, "fixed-base", true)
-            .unwrap();
+        reg.set_workspace_created(&ws.id, true).unwrap();
         ws.state = WorkspaceState::Active;
         ws.owned = true;
-        ws.base_commit = Some("fixed-base".into());
         ws.colocated = Some(true);
         assert_eq!(reg.workspace(&ws.id).unwrap(), Some(ws.clone()));
         assert_eq!(

@@ -6,6 +6,7 @@ pub(crate) mod fs;
 mod witness;
 
 use std::ffi::OsStr;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -121,64 +122,34 @@ fn ensure_scope(
             base_path.display()
         ));
     }
-    let base = fs::open_dir_path(&base_path, current.is_none(), None)?;
-    fs::verify_cache_base(&base, "Demi cache root")?;
-    let base_identity = fs::identity(&base)?;
     let source = fs::open_dir_path(&source_root, false, None)?;
     let source_identity = fs::identity(&source)?;
     fs::verify_directory(&source, source_identity, "cache source root")?;
 
-    let scope_path = base_path
-        .join(SCOPES_DIR)
-        .join(NAMESPACE_VERSION)
-        .join(kind_dir(kind))
-        .join(leaf);
-    let root = if let Some(record) = &current {
-        validate_record(record)?;
+    let (mut record, root) = if let Some(record) = current {
         if record.kind != kind
-            || record.base_path != base_path
-            || record.base_identity != base_identity
             || record.source_root != source_root
             || record.source_identity != source_identity
-            || record.path != scope_path
             || record.leaf_name != leaf
         {
             return Err(format!(
                 "cache scope {scope_id} source or path identity changed; refusing reuse"
             ));
         }
-        open_scope_root(
-            &base,
-            kind,
-            base_identity.device,
-            false,
-            Some(record.root_identity),
-        )?
+        let root = open_record_parent(&record)
+            .map_err(|error| format!("cache scope {scope_id} refusing reuse: {error}"))?;
+        (record, root)
     } else {
-        open_scope_root(&base, kind, base_identity.device, true, None)?
-    };
-    let root_identity = fs::identity(&root)?;
-    let root_path = base_path
-        .join(SCOPES_DIR)
-        .join(NAMESPACE_VERSION)
-        .join(kind_dir(kind));
-
-    let mut record = if let Some(record) = current {
-        if record.root_path != root_path || record.root_identity != root_identity {
-            return Err(format!(
-                "cache scope {scope_id} namespace identity changed; refusing reuse"
-            ));
-        }
-        record
-    } else {
+        let (root, base_identity) = open_scope_parent(&base_path, kind, None)?;
+        let root_path = scope_root_path(&base_path, kind);
         let record = CacheScopeRecord {
             scope_id: scope_id.to_owned(),
             kind,
             base_path,
             base_identity,
+            path: root_path.join(leaf),
             root_path,
-            root_identity,
-            path: scope_path,
+            root_identity: fs::identity(&root)?,
             leaf_name: leaf.to_owned(),
             source_root,
             source_identity,
@@ -188,9 +159,10 @@ fn ensure_scope(
             pending_intent: None,
         };
         d.reg.begin_cache_scope(&record)?;
-        record
+        (record, root)
     };
 
+    let device = record.base_identity.device;
     let present = fs::entry_identity(&root, OsStr::new(leaf))?;
     let create = match record.state {
         CacheScopeState::PendingDelete => {
@@ -213,7 +185,7 @@ fn ensure_scope(
         CacheScopeState::Ready => false,
     };
     if create {
-        let (fd, identity) = fs::create_leaf(&root, OsStr::new(leaf), base_identity.device)?;
+        let (fd, identity) = fs::create_leaf(&root, OsStr::new(leaf), device)?;
         let token = crate::util::ulid();
         witness::create(&fd, &token)?;
         d.reg
@@ -222,20 +194,11 @@ fn ensure_scope(
         record.generation = Some(token);
         record.state = CacheScopeState::Ready;
     }
-    let leaf_identity = record
-        .leaf_identity
-        .ok_or_else(|| format!("cache scope {scope_id} has no leaf identity"))?;
-    let leaf_fd = fs::open_leaf(
-        &root,
-        OsStr::new(leaf),
-        base_identity.device,
-        leaf_identity,
-        "cache scope",
-    )?;
-    witness::verify(&leaf_fd, scope_generation(&record)?)?;
-    let scratch =
-        fs::open_private_child(&leaf_fd, OsStr::new("scratch"), base_identity.device, true)?;
-    let temp = fs::open_private_child(&leaf_fd, OsStr::new("tmp"), base_identity.device, true)?;
+    // Reopen by name even after creation so a detached descriptor cannot
+    // authorize returning a substituted path to the launch.
+    let leaf_fd = open_owned_leaf(&record, &root, leaf_identity(&record)?)?;
+    let scratch = fs::open_private_child(&leaf_fd, OsStr::new("scratch"), device, true)?;
+    let temp = fs::open_private_child(&leaf_fd, OsStr::new("tmp"), device, true)?;
     let leaf_id = fs::identity(&leaf_fd)?;
     let scratch_id = fs::identity(&scratch)?;
     let temp_id = fs::identity(&temp)?;
@@ -247,24 +210,44 @@ fn ensure_scope(
     Ok(record.path)
 }
 
-fn open_scope_root(
-    base: &impl std::os::fd::AsFd,
+/// Open the cache base and kind namespace. Only a new scope can provision
+/// missing directories; a registered scope must match both recorded identities.
+fn open_scope_parent(
+    base_path: &Path,
     kind: CacheKind,
-    device: u64,
-    create: bool,
-    expected: Option<fs::Identity>,
-) -> Result<std::os::fd::OwnedFd> {
-    let scopes = fs::open_private_child(base, OsStr::new(SCOPES_DIR), device, create)?;
+    record: Option<&CacheScopeRecord>,
+) -> Result<(OwnedFd, fs::Identity)> {
+    let create = record.is_none();
+    let base = fs::open_dir_path(base_path, create, None)?;
+    fs::verify_cache_base(&base, "Demi cache root")?;
+    let base_identity = fs::identity(&base)?;
+    if let Some(record) = record
+        && base_identity != record.base_identity
+    {
+        return Err(format!(
+            "cache root identity changed for {}",
+            record.scope_id
+        ));
+    }
+    let device = base_identity.device;
+    let scopes = fs::open_private_child(&base, OsStr::new(SCOPES_DIR), device, create)?;
     let version = fs::open_private_child(&scopes, OsStr::new(NAMESPACE_VERSION), device, create)?;
     let root = fs::open_private_child(&version, OsStr::new(kind_dir(kind)), device, create)?;
-    let actual = fs::identity(&root)?;
-    if expected.is_some_and(|expected| actual != expected) {
+    if let Some(record) = record
+        && fs::identity(&root)? != record.root_identity
+    {
         return Err(format!(
             "cache namespace {} identity changed; refusing access",
             kind_dir(kind)
         ));
     }
-    Ok(root)
+    Ok((root, base_identity))
+}
+
+fn scope_root_path(base: &Path, kind: CacheKind) -> PathBuf {
+    base.join(SCOPES_DIR)
+        .join(NAMESPACE_VERSION)
+        .join(kind_dir(kind))
 }
 
 fn workspace_scope_id(workspace: &WorkspaceId) -> String {
@@ -289,12 +272,7 @@ fn validate_record(record: &CacheScopeRecord) -> Result<()> {
         || !record.root_path.is_absolute()
         || !record.path.is_absolute()
         || !record.source_root.is_absolute()
-        || record.root_path
-            != record
-                .base_path
-                .join(SCOPES_DIR)
-                .join(NAMESPACE_VERSION)
-                .join(kind_dir(record.kind))
+        || record.root_path != scope_root_path(&record.base_path, record.kind)
         || record.path != record.root_path.join(&record.leaf_name)
     {
         return Err(format!(
@@ -399,50 +377,46 @@ fn reject_cache_source_overlap(base: &Path, source: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_record_parent(record: &CacheScopeRecord) -> Result<std::os::fd::OwnedFd> {
+fn open_record_parent(record: &CacheScopeRecord) -> Result<OwnedFd> {
     validate_record(record)?;
-    let base = fs::open_dir_path(&record.base_path, false, None)?;
-    fs::verify_cache_base(&base, "Demi cache root")?;
-    if fs::identity(&base)? != record.base_identity {
-        return Err(format!(
-            "cache root identity changed for {}",
-            record.scope_id
-        ));
-    }
-    let root = open_scope_root(
-        &base,
-        record.kind,
+    open_scope_parent(&record.base_path, record.kind, Some(record)).map(|(root, _)| root)
+}
+
+fn leaf_identity(record: &CacheScopeRecord) -> Result<fs::Identity> {
+    record
+        .leaf_identity
+        .ok_or_else(|| format!("cache scope {} has no leaf identity", record.scope_id))
+}
+
+fn open_owned_leaf(
+    record: &CacheScopeRecord,
+    parent: &OwnedFd,
+    identity: fs::Identity,
+) -> Result<OwnedFd> {
+    let leaf = fs::open_leaf(
+        parent,
+        OsStr::new(&record.leaf_name),
         record.base_identity.device,
-        false,
-        Some(record.root_identity),
+        identity,
+        "cache scope",
     )?;
-    if fs::identity(&root)? != record.root_identity {
-        return Err(format!(
-            "cache namespace identity changed for {}",
-            record.scope_id
-        ));
-    }
-    Ok(root)
+    witness::verify(&leaf, scope_generation(record)?)?;
+    Ok(leaf)
 }
 
 fn inspect_record(record: &CacheScopeRecord) -> Result<Option<u64>> {
-    let name = OsStr::new(&record.leaf_name);
-    let identity = match record.state {
-        CacheScopeState::Creating => {
-            let parent = open_record_parent(record)?;
-            return match fs::entry_identity(&parent, name)? {
-                None => Ok(None),
-                Some(_) => {
-                    Err("cache creation has an unproved leaf; refusing adoption or deletion".into())
-                }
-            };
-        }
-        CacheScopeState::Ready | CacheScopeState::PendingDelete => record
-            .leaf_identity
-            .ok_or_else(|| format!("cache scope {} has no leaf identity", record.scope_id))?,
-    };
     let parent = open_record_parent(record)?;
-    let Some((actual, is_dir)) = fs::entry_identity(&parent, name)? else {
+    let entry = fs::entry_identity(&parent, OsStr::new(&record.leaf_name))?;
+    if record.state == CacheScopeState::Creating {
+        return match entry {
+            None => Ok(None),
+            Some(_) => {
+                Err("cache creation has an unproved leaf; refusing adoption or deletion".into())
+            }
+        };
+    }
+    let identity = leaf_identity(record)?;
+    let Some((actual, is_dir)) = entry else {
         return Ok(None);
     };
     if actual != identity || !is_dir {
@@ -451,10 +425,8 @@ fn inspect_record(record: &CacheScopeRecord) -> Result<Option<u64>> {
             record.scope_id
         ));
     }
-    let device = record.base_identity.device;
-    let leaf = fs::open_leaf(&parent, name, device, identity, "cache scope")?;
-    witness::verify(&leaf, scope_generation(record)?)?;
-    fs::allocated_bytes(leaf, device).map(Some)
+    let leaf = open_owned_leaf(record, &parent, identity)?;
+    fs::allocated_bytes(leaf, record.base_identity.device).map(Some)
 }
 
 fn entry_for_record(record: &CacheScopeRecord) -> CacheEntry {
@@ -506,7 +478,7 @@ pub(crate) async fn prune(d: &Daemon, scope_id: &str, apply: bool) -> Result<Cac
             .reg
             .workspace(&workspace_id)?
             .ok_or_else(|| format!("workspace metadata missing for cache scope {scope_id}"))?;
-        Some(d.repo_lock(&workspace.repo_root).await)
+        Some(d.repo_lock(&workspace.repo_key()).await)
     } else {
         None
     };
@@ -533,18 +505,6 @@ pub(crate) async fn prune(d: &Daemon, scope_id: &str, apply: bool) -> Result<Cac
             entry.blockers.join("; ")
         ));
     }
-    if record.state == CacheScopeState::Creating {
-        let scope_for_fs = record.clone();
-        tokio::task::spawn_blocking(move || prove_creation_leaf_absent(&scope_for_fs))
-            .await
-            .map_err(crate::util::ctx("cache creation proof task"))??;
-        d.reg.abandon_cache_scope_creation(scope_id)?;
-        entry.pending = false;
-        return Ok(CachePruneResult {
-            entry,
-            removed: true,
-        });
-    }
     let intent = match record.pending_intent {
         Some(CacheDeleteIntent::WorkspaceForget) => {
             let workspace_id = workspace_id_for_scope(&record)?;
@@ -561,35 +521,12 @@ pub(crate) async fn prune(d: &Daemon, scope_id: &str, apply: bool) -> Result<Cac
         }
         _ => CacheDeleteIntent::ExplicitPrune,
     };
-    let pending = d.reg.begin_cache_scope_delete(scope_id, intent)?;
-    let pending_for_fs = pending.clone();
-    tokio::task::spawn_blocking(move || delete_record_path(&pending_for_fs))
-        .await
-        .map_err(crate::util::ctx("cache prune task"))??;
-    d.reg.finish_cache_scope_delete(scope_id, intent)?;
+    remove_scope(d, record, intent, "cache prune task").await?;
     entry.pending = false;
     Ok(CachePruneResult {
         entry,
         removed: true,
     })
-}
-
-fn prove_creation_leaf_absent(record: &CacheScopeRecord) -> Result<()> {
-    validate_record(record)?;
-    if record.state != CacheScopeState::Creating || record.leaf_identity.is_some() {
-        return Err(format!(
-            "cache scope {} is not an unproved creation",
-            record.scope_id
-        ));
-    }
-    let parent = open_record_parent(record)?;
-    if fs::entry_identity(&parent, OsStr::new(&record.leaf_name))?.is_some() {
-        return Err(format!(
-            "cache scope {} has an unproved leaf; refusing deletion",
-            record.scope_id
-        ));
-    }
-    Ok(())
 }
 
 fn add_inventory_blockers(
@@ -665,9 +602,6 @@ fn workspace_id_for_scope(record: &CacheScopeRecord) -> Result<WorkspaceId> {
 /// No registry scope means no disposable cache to delete.
 pub(crate) async fn forget(d: &Daemon, workspace_id: &WorkspaceId) -> Result<()> {
     let scope_id = workspace_scope_id(workspace_id);
-    if d.reg.cache_scope(&scope_id)?.is_none() {
-        return Ok(());
-    }
     let _cache_guard = d.cache_gate.lock().await;
     let Some(record) = d.reg.cache_scope(&scope_id)? else {
         return Ok(());
@@ -697,22 +631,13 @@ pub(crate) async fn forget(d: &Daemon, workspace_id: &WorkspaceId) -> Result<()>
             "workspace {workspace_id} has not been verified forgotten and removed; cache retained"
         ));
     }
-    if record.state == CacheScopeState::Creating {
-        let pending = record.clone();
-        tokio::task::spawn_blocking(move || prove_creation_leaf_absent(&pending))
-            .await
-            .map_err(crate::util::ctx("cache creation proof task"))??;
-        return d.reg.abandon_cache_scope_creation(&scope_id);
-    }
-    let pending = d
-        .reg
-        .begin_cache_scope_delete(&scope_id, CacheDeleteIntent::WorkspaceForget)?;
-    let pending_for_fs = pending.clone();
-    tokio::task::spawn_blocking(move || delete_record_path(&pending_for_fs))
-        .await
-        .map_err(crate::util::ctx("workspace cache delete task"))??;
-    d.reg
-        .finish_cache_scope_delete(&scope_id, CacheDeleteIntent::WorkspaceForget)
+    remove_scope(
+        d,
+        record,
+        CacheDeleteIntent::WorkspaceForget,
+        "workspace cache delete task",
+    )
+    .await
 }
 
 /// Retry a previously persisted workspace-forget cache deletion. This does
@@ -743,11 +668,13 @@ pub(crate) async fn retry_forget(d: &Daemon, workspace_id: &WorkspaceId) -> Resu
             configured_root.display()
         ));
     }
-    tokio::task::spawn_blocking(move || delete_record_path(&record))
-        .await
-        .map_err(crate::util::ctx("workspace cache retry task"))??;
-    d.reg
-        .finish_cache_scope_delete(&scope_id, CacheDeleteIntent::WorkspaceForget)
+    remove_scope(
+        d,
+        record,
+        CacheDeleteIntent::WorkspaceForget,
+        "workspace cache retry task",
+    )
+    .await
 }
 
 fn source_path_is_absent(path: &Path) -> Result<bool> {
@@ -768,15 +695,46 @@ fn source_path_is_absent(path: &Path) -> Result<bool> {
     }
 }
 
-fn delete_record_path(record: &CacheScopeRecord) -> Result<()> {
-    validate_record(record)?;
-    if record.state != CacheScopeState::PendingDelete || record.pending_intent.is_none() {
-        return Err(format!(
-            "cache scope {} has no pending delete intent",
-            record.scope_id
-        ));
+/// Callers have already applied their own policy under the cache gate.
+/// Persist a delete intent unless the row already has that exact intent.
+/// A creation has no deletion authority and may only be retired if absent.
+async fn remove_scope(
+    d: &Daemon,
+    record: CacheScopeRecord,
+    intent: CacheDeleteIntent,
+    delete_task: &'static str,
+) -> Result<()> {
+    let scope_id = record.scope_id.clone();
+    let creating = record.state == CacheScopeState::Creating;
+    let task = if creating {
+        "cache creation proof task"
+    } else {
+        d.reg.begin_cache_scope_delete(&record, intent)?;
+        delete_task
+    };
+    tokio::task::spawn_blocking(move || remove_record_path(&record))
+        .await
+        .map_err(crate::util::ctx(task))??;
+    if creating {
+        d.reg.abandon_cache_scope_creation(&scope_id)
+    } else {
+        d.reg.finish_cache_scope_delete(&scope_id, intent)
     }
+}
+
+/// The caller has persisted the exact delete intent for a proved scope.
+/// That transition doesn't change the filesystem identities in its snapshot.
+fn remove_record_path(record: &CacheScopeRecord) -> Result<()> {
     let parent = open_record_parent(record)?;
+    if record.state == CacheScopeState::Creating {
+        if fs::entry_identity(&parent, OsStr::new(&record.leaf_name))?.is_some() {
+            return Err(format!(
+                "cache scope {} has an unproved leaf; refusing deletion",
+                record.scope_id
+            ));
+        }
+        return Ok(());
+    }
     let leaf = record.leaf_identity.ok_or_else(|| {
         format!(
             "cache scope {} has no recorded leaf identity",
@@ -835,5 +793,110 @@ mod tests {
         assert!(
             validate_scope_name(CacheKind::Workspace, "workspace:../target", "../target").is_err()
         );
+    }
+
+    fn creating_scope(dir: &Path) -> (CacheScopeRecord, OwnedFd) {
+        let dir = dir.canonicalize().unwrap();
+        let base_path = dir.join("cache");
+        let kind = CacheKind::Workspace;
+        let (root, base_identity) = open_scope_parent(&base_path, kind, None).unwrap();
+        let root_path = scope_root_path(&base_path, kind);
+        let record = CacheScopeRecord {
+            scope_id: "workspace:test".into(),
+            kind,
+            base_path,
+            base_identity,
+            path: root_path.join("test"),
+            root_path,
+            root_identity: fs::identity(&root).unwrap(),
+            leaf_name: "test".into(),
+            source_root: dir.join("source"),
+            source_identity: fs::Identity {
+                device: 1,
+                inode: 1,
+            },
+            leaf_identity: None,
+            generation: None,
+            state: CacheScopeState::Creating,
+            pending_intent: None,
+        };
+        (record, root)
+    }
+
+    #[test]
+    fn retire_creation_requires_an_absent_leaf_under_the_pinned_namespace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (record, root) = creating_scope(tmp.path());
+        assert_eq!(inspect_record(&record).unwrap(), None);
+        remove_record_path(&record).unwrap();
+
+        fs::create_leaf(&root, OsStr::new("test"), record.base_identity.device).unwrap();
+        assert!(
+            inspect_record(&record)
+                .unwrap_err()
+                .contains("unproved leaf")
+        );
+        assert!(
+            remove_record_path(&record)
+                .unwrap_err()
+                .contains("unproved leaf")
+        );
+        assert!(record.path.is_dir());
+
+        // An absent leaf under a replacement namespace proves nothing.
+        std::fs::rename(
+            &record.root_path,
+            record.root_path.with_extension("original"),
+        )
+        .unwrap();
+        open_scope_parent(&record.base_path, record.kind, None).unwrap();
+        assert!(!record.path.exists());
+        for error in [
+            inspect_record(&record).unwrap_err(),
+            remove_record_path(&record).unwrap_err(),
+        ] {
+            assert!(
+                error.contains("namespace workspace identity changed"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_delete_retry_and_retirement_require_the_same_intent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reg = crate::registry::Registry::open(&tmp.path().join("registry.db")).unwrap();
+        let (record, root) = creating_scope(tmp.path());
+        let id = &record.scope_id;
+        reg.begin_cache_scope(&record).unwrap();
+        let (fd, identity) =
+            fs::create_leaf(&root, OsStr::new("test"), record.base_identity.device).unwrap();
+        let token = crate::util::ulid();
+        witness::create(&fd, &token).unwrap();
+        reg.finish_cache_scope_creation(id, identity, &token)
+            .unwrap();
+
+        let prune = CacheDeleteIntent::ExplicitPrune;
+        let forget = CacheDeleteIntent::WorkspaceForget;
+        let ready = reg.cache_scope(id).unwrap().unwrap();
+        reg.begin_cache_scope_delete(&ready, prune).unwrap();
+        // Even a previously valid Ready snapshot cannot now overwrite it.
+        assert!(reg.begin_cache_scope_delete(&ready, forget).is_err());
+        let pending = reg.cache_scope(id).unwrap().unwrap();
+        assert_eq!(pending.state, CacheScopeState::PendingDelete);
+        assert_eq!(pending.pending_intent, Some(prune));
+        assert!(
+            reg.begin_cache_scope_delete(&pending, forget)
+                .unwrap_err()
+                .contains("different pending delete intent")
+        );
+        assert!(reg.finish_cache_scope_delete(id, forget).is_err());
+        assert!(record.path.is_dir());
+
+        reg.begin_cache_scope_delete(&pending, prune).unwrap();
+        remove_record_path(&pending).unwrap();
+        reg.finish_cache_scope_delete(id, prune).unwrap();
+        assert!(!record.path.exists());
+        assert!(reg.cache_scope(id).unwrap().is_none());
     }
 }

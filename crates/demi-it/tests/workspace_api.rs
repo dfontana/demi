@@ -375,6 +375,79 @@ fn root_base_is_refused_before_dispatch_and_nested_children_pin_parent_without_a
 }
 
 #[test]
+fn owner_can_resume_diff_and_remove_a_legacy_workspace_forked_from_a_linked_checkout() {
+    let world = World::new();
+    let repo = world.repo("legacy-store");
+    let linked = world.path("work/linked");
+    world.jj(
+        &repo,
+        &[
+            "workspace",
+            "add",
+            "--name",
+            "linked",
+            "-r",
+            "main",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let id = dispatch_isolated(&world, &linked, "legacy");
+    let row = world.row("legacy");
+    let ws = row["workspaceId"].as_str().unwrap();
+    let path = PathBuf::from(row["cwd"].as_str().unwrap());
+    world.ok(&["agent", "stop", "legacy"]);
+    // Before dispatch-time placement was persisted, repo_root could be the
+    // linked source checkout rather than the shared store owner.
+    sql(
+        &world,
+        &format!(
+            "UPDATE workspaces SET repo_root = '{}' WHERE id = '{ws}'",
+            linked.display()
+        ),
+    );
+    sql(
+        &world,
+        &format!("DELETE FROM workspace_placement WHERE workspace_id = '{ws}'"),
+    );
+    world.ok(&["agent", "resume", "legacy"]);
+    world.idle("legacy");
+    fs::write(path.join("legacy-edit"), "preserve me\n").unwrap();
+    assert!(
+        rpc(&world, "workspaces.diff", json!({"id":id}))
+            .as_str()
+            .unwrap()
+            .contains("+preserve me")
+    );
+    world.ok(&["agent", "stop", "legacy"]);
+    world.ok(&["agent", "remove", "legacy"]);
+    assert!(!path.exists());
+    assert!(world.jj(&repo, &["workspace", "list"]).contains("linked"));
+    assert!(linked.join("seed.txt").exists());
+}
+
+#[test]
+fn a_bookmark_named_after_the_pinned_hash_cannot_redirect_creation_or_diff() {
+    let world = World::new();
+    let repo = world.repo("hash-bookmark");
+    let pin = world.commit_id(&repo, "main");
+    fs::write(repo.join("other.txt"), "not in main\n").unwrap();
+    world.jj(&repo, &["commit", "-m", "other"]);
+    world.jj(&repo, &["bookmark", "create", &pin, "-r", "@-"]);
+    assert_ne!(world.commit_id(&repo, &pin), pin, "bare hash is shadowed");
+
+    world.dispatch_isolated(&repo, "main", "pinned", "check exact base");
+    let row = world.until("pinned", "finish dispatch", |row| {
+        row["status"] == "idle" || row["lifecycle"]["state"] == "failed"
+    });
+    assert_eq!(row["lifecycle"]["state"], "running", "{row}");
+    assert_eq!(world.commit_id(&repo, "demi-pinned@-"), pin);
+    let path = PathBuf::from(world.row("pinned")["cwd"].as_str().unwrap());
+    assert!(!path.join("other.txt").exists());
+    let diff = rpc(&world, "workspaces.diff", json!({"id": row["id"]}));
+    assert_eq!(diff, "", "diff must use the same exact pin");
+}
+
+#[test]
 fn isolated_dispatch_uses_parent_snapshot_only_through_bound_same_repo_lineage() {
     let world = World::new();
     let repo = world.repo("nested-identity");

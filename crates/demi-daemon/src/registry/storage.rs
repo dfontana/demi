@@ -69,8 +69,8 @@ impl Registry {
     }
 
     /// Record an exact creation intent before making the scope directory.
-    /// Existing ownership metadata is returned, never overwritten by a path
-    /// derived from a new source or a colliding scope id.
+    /// Existing ownership metadata is never overwritten by a path derived
+    /// from a new source or a colliding scope id.
     pub(crate) fn begin_cache_scope(&self, scope: &CacheScopeRecord) -> Result<()> {
         self.with_tx(|tx| {
             let found: bool = tx.query_row(
@@ -164,50 +164,36 @@ impl Registry {
         )
     }
 
-    /// Persist an exact delete intent before touching the filesystem. Retries
-    /// may resume only the same operation; a pending prune cannot silently be
-    /// converted into workspace destruction or vice versa.
+    /// The caller holds the cache gate and has validated this record. Persist
+    /// an exact delete intent before touching the filesystem, or resume only a
+    /// matching intent that is already durable.
     pub(crate) fn begin_cache_scope_delete(
         &self,
-        scope_id: &str,
+        scope: &CacheScopeRecord,
         intent: CacheDeleteIntent,
-    ) -> Result<CacheScopeRecord> {
-        self.with_tx(|tx| {
-            let existing = cache_scope_on(tx, scope_id)
-                .optional()?
-                .ok_or_else(|| TxError::Refused(format!("unknown cache scope {scope_id}")))?;
-            match existing.state {
-                CacheScopeState::Ready => {
-                    if existing.leaf_identity.is_none() {
-                        return Err(TxError::Refused(format!(
-                            "cache scope {scope_id} has no recorded leaf identity"
-                        )));
-                    }
-                    tx.execute(
-                        "UPDATE cache_scopes SET state = ?1, pending_intent = ?2
-                         WHERE scope_id = ?3 AND state = ?4 AND pending_intent IS NULL",
-                        params![
-                            CacheScopeState::PendingDelete,
-                            intent,
-                            scope_id,
-                            CacheScopeState::Ready
-                        ],
-                    )?;
-                }
-                CacheScopeState::PendingDelete if existing.pending_intent == Some(intent) => {}
-                CacheScopeState::PendingDelete => {
-                    return Err(TxError::Refused(format!(
-                        "cache scope {scope_id} has a different pending delete intent"
-                    )));
-                }
-                CacheScopeState::Creating => {
-                    return Err(TxError::Refused(format!(
-                        "cache scope {scope_id} has an incomplete creation intent"
-                    )));
-                }
-            }
-            cache_scope_on(tx, scope_id).map_err(TxError::from)
-        })
+    ) -> Result<()> {
+        let scope_id = &scope.scope_id;
+        match scope.state {
+            CacheScopeState::Ready => self.cache_write_one(
+                "UPDATE cache_scopes SET state = ?1, pending_intent = ?2
+                 WHERE scope_id = ?3 AND state = ?4 AND pending_intent IS NULL",
+                params![
+                    CacheScopeState::PendingDelete,
+                    intent,
+                    scope_id,
+                    CacheScopeState::Ready,
+                ],
+                scope_id,
+                "could not record its delete intent",
+            ),
+            CacheScopeState::PendingDelete if scope.pending_intent == Some(intent) => Ok(()),
+            CacheScopeState::PendingDelete => Err(format!(
+                "cache scope {scope_id} has a different pending delete intent"
+            )),
+            CacheScopeState::Creating => Err(format!(
+                "cache scope {scope_id} has an incomplete creation intent"
+            )),
+        }
     }
 
     pub(crate) fn finish_cache_scope_delete(
