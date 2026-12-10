@@ -95,6 +95,12 @@ impl Kind {
     }
 }
 
+/// The non-entry review allowlist is independent of passive-only kinds.
+pub(super) fn review_media_mime(path: &str) -> Option<&'static str> {
+    let kind = Kind::from_path(path)?;
+    matches!(kind, Kind::Css | Kind::Png | Kind::Jpeg | Kind::Webp).then(|| kind.mime())
+}
+
 pub(crate) fn prepare(entry: &str, files: Vec<(String, Vec<u8>)>) -> Result<Prepared> {
     ensure!(files.len() <= MAX_FILES, "artifact contains too many files");
     let mut members = HashMap::new();

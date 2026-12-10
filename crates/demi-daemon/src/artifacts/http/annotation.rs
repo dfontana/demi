@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::super::preview::review_media_mime;
 use super::super::store::{ReviewResource, ReviewView, valid_path};
 use super::{
     DENY_POLICY, Response, Viewer, escape_html, html, not_found, payload_policy, response,
@@ -189,14 +190,9 @@ pub(super) fn resource(
             res
         }
         ReviewResource::Asset(asset) => {
-            // No document MIME or sandbox relaxation even if storage hands
-            // back an unexpected row at a valid, versioned path.
-            let mime = match asset.mime.as_str() {
-                "text/css; charset=utf-8" => "text/css; charset=utf-8",
-                "image/png" => "image/png",
-                "image/jpeg" => "image/jpeg",
-                "image/webp" => "image/webp",
-                _ => return not_found(head),
+            // Independently require the exact media MIME for this path.
+            let Some(mime) = review_media_mime(path).filter(|mime| asset.mime == *mime) else {
+                return not_found(head);
             };
             response(
                 StatusCode::OK,

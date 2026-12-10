@@ -21,7 +21,7 @@ use nix::sys::stat::{FileStat, Mode, SFlag, fchmod, fstat, fstatat};
 use nix::unistd::{UnlinkatFlags, geteuid, unlinkat};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
-use super::preview::Prepared;
+use super::preview::{Prepared, review_media_mime};
 use crate::cache::fs::{self as scoped_fs, Identity};
 
 pub(crate) const MAX_FILES: usize = 128;
@@ -330,29 +330,33 @@ impl Store {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         // A legacy writer can insert an item without an edition after open.
-        let prior: Option<(String, Option<String>, Option<i64>)> = tx
+        let prior = tx
             .query_row(
                 "SELECT i.id, i.byte_count, r.notebook, r.edition FROM items i
                  LEFT JOIN review_editions r ON r.id = i.id WHERE i.creator = ?1 AND i.key = ?2",
                 params![&creator.0, key],
                 |r| {
-                    let id = r.get::<_, String>(0)?;
-                    // Do not silently replace a row with unreadable accounting.
-                    r.get::<_, i64>(1)?;
-                    Ok((id, r.get(2)?, r.get(3)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ))
                 },
             )
             .optional()?;
-        // Check the new bundle against all *other* publications, whether
-        // this key is being created or replaced.
         let (count, used): (i64, i64) = tx.query_row(
-            "SELECT count(*), coalesce(sum(byte_count), 0) FROM items
-             WHERE (creator, key) <> (?1, ?2)",
-            params![&creator.0, key],
+            "SELECT count(*), coalesce(sum(byte_count), 0) FROM items",
+            [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        ensure!(count < MAX_ITEMS, "artifact count quota exceeded");
-        let remaining = MAX_LIVE_BYTES - used;
+        let created = prior.is_none();
+        let replaced = prior.as_ref().map_or(0, |(_, bytes, _, _)| *bytes);
+        ensure!(
+            count + i64::from(created) <= MAX_ITEMS,
+            "artifact count quota exceeded"
+        );
+        let remaining = MAX_LIVE_BYTES - (used - replaced);
         ensure!(
             byte_count as i64 <= remaining,
             "artifact byte quota exceeded"
@@ -374,9 +378,8 @@ impl Store {
             byte_count = total;
             true
         });
-        let created = prior.is_none();
         let (id, notebook) = match prior {
-            Some((id, notebook, edition)) => {
+            Some((id, _, notebook, edition)) => {
                 // Report exhaustion before the trigger hits the integer CHECK.
                 ensure!(edition != Some(i64::MAX), "artifact edition exhausted");
                 (id, notebook.map_or_else(random_notebook, Ok)?)
@@ -686,17 +689,6 @@ fn query_asset(
         },
     )
     .optional()
-}
-
-fn review_media_mime(path: &str) -> Option<&'static str> {
-    let (_, extension) = path.rsplit_once('.')?;
-    match extension.to_ascii_lowercase().as_str() {
-        "css" => Some("text/css; charset=utf-8"),
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        _ => None,
-    }
 }
 
 fn initialize_review_editions(db: &Connection) -> Result<()> {
