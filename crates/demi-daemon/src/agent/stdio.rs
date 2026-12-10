@@ -105,10 +105,10 @@ impl Stdio {
         }
     }
 
-    fn validate_lines(lines: &[impl AsRef<str>]) -> std::result::Result<usize, InputError> {
+    pub fn validate_input(&self, lines: &[String]) -> std::result::Result<usize, InputError> {
+        self.check_writable(false)?;
         let mut bytes = 0usize;
         for line in lines {
-            let line = line.as_ref();
             if line.len() > MAX_RECORD || line.as_bytes().contains(&b'\n') {
                 return Err(InputError::Invalid);
             }
@@ -122,35 +122,30 @@ impl Stdio {
         Ok(bytes)
     }
 
-    pub fn validate_input(&self, lines: &[String]) -> std::result::Result<(), InputError> {
-        if self.closing_input || self.stdin.is_none() {
+    fn check_writable(&self, draining_staged: bool) -> std::result::Result<(), InputError> {
+        if self.stdin.is_none()
+            || (self.closing_input && !(draining_staged && self.external_staged))
+        {
             return Err(InputError::Closed);
         }
-        Self::validate_lines(lines).map(|_| ())
+        Ok(())
+    }
+
+    fn check_capacity(&self, lines: usize, bytes: usize) -> std::result::Result<(), InputError> {
+        if self.pending_bytes + bytes > INPUT_BYTES || self.pending.len() + lines > INPUT_LINES {
+            return Err(InputError::Full);
+        }
+        Ok(())
     }
 
     pub fn check_input(&self, lines: &[String]) -> std::result::Result<(), InputError> {
-        if self.closing_input || self.stdin.is_none() {
-            return Err(InputError::Closed);
-        }
-        let bytes = Self::validate_lines(lines)?;
-        if self.pending_bytes + bytes > INPUT_BYTES
-            || self.pending.len() + lines.len() > INPUT_LINES
-        {
-            return Err(InputError::Full);
-        }
-        Ok(())
+        self.check_capacity(lines.len(), self.validate_input(lines)?)
     }
 
+    /// After admission validated the frame, only the live pipe budget matters.
     pub fn check_staged_input(&self, line: &str) -> std::result::Result<(), InputError> {
-        if self.stdin.is_none() || (self.closing_input && !self.external_staged) {
-            return Err(InputError::Closed);
-        }
-        let bytes = Self::validate_lines(&[line])?;
-        if self.pending_bytes + bytes > INPUT_BYTES || self.pending.len() + 1 > INPUT_LINES {
-            return Err(InputError::Full);
-        }
-        Ok(())
+        self.check_writable(true)?;
+        self.check_capacity(1, line.len() + 1)
     }
 
     pub fn push(&mut self, mut body: Vec<u8>, tag: Option<WriteTag>) {
@@ -164,9 +159,7 @@ impl Stdio {
 
     pub fn set_external_staged(&mut self, staged: bool) {
         self.external_staged = staged;
-        if self.closing_input && !staged && self.pending.is_empty() {
-            self.stdin = None;
-        }
+        self.close_drained_input();
     }
 
     pub fn input_pending(&self) -> bool {
@@ -175,7 +168,11 @@ impl Stdio {
 
     pub fn close_input(&mut self) {
         self.closing_input = true;
-        if self.pending.is_empty() && !self.external_staged {
+        self.close_drained_input();
+    }
+
+    fn close_drained_input(&mut self) {
+        if self.closing_input && !self.input_pending() {
             self.stdin = None;
         }
     }
@@ -228,7 +225,8 @@ impl Stdio {
             }, if self.stdin.is_some() && !self.pending.is_empty() => {
                 let sent = self.pending.pop_front().unwrap();
                 self.pending_bytes -= sent.framed.get_ref().len();
-                if written.is_err() || (self.closing_input && !self.input_pending()) { self.stdin = None; }
+                if written.is_err() { self.stdin = None; }
+                self.close_drained_input();
                 PipeEvent::Write(written, sent.tag)
             }
             () = super::sleep_until(self.drain_deadline) => {
@@ -351,6 +349,34 @@ mod tests {
         assert_eq!(bytes.pending_bytes, INPUT_BYTES);
         bytes.set_external_staged(true);
         assert_eq!(bytes.check_staged_input("x"), Err(InputError::Full));
+    }
+
+    #[tokio::test]
+    async fn closing_stdin_refuses_new_input_but_waits_for_accepted_staged_input() {
+        let (mut pipes, _dir) = empty_stdio();
+        let (input, mut receiver) = tokio::io::duplex(16);
+        pipes.stdin = Some(Box::pin(input));
+        pipes.drop_drains();
+        pipes.set_external_staged(true);
+        pipes.close_input();
+
+        let line = "accepted".to_owned();
+        let batch = std::slice::from_ref(&line);
+        assert_eq!(pipes.validate_input(batch), Err(InputError::Closed));
+        assert_eq!(pipes.check_input(batch), Err(InputError::Closed));
+        assert_eq!(pipes.check_staged_input(&line), Ok(()));
+        pipes.push(line.into_bytes(), None);
+        pipes.set_external_staged(false);
+
+        let mut bytes = Vec::new();
+        let (event, read) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(pipes.next(), receiver.read_to_end(&mut bytes))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(event, PipeEvent::Write(Ok(()), None)));
+        assert_eq!(read.unwrap(), 9);
+        assert_eq!(bytes, b"accepted\n");
     }
 
     #[tokio::test]

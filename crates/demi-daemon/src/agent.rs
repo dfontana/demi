@@ -300,9 +300,8 @@ struct Clearing {
     requeue: bool,
 }
 
-/// Accepted admission/held input waiting to enter the bounded stdio queue.
-/// It is volatile actor state and is never replayed after daemon restart.
-struct StagedInput {
+/// One frame and its bookkeeping, before transfer to the bounded stdio queue.
+struct InputLine {
     line: String,
     tag: Option<WriteTag>,
     prompt: Option<String>,
@@ -401,7 +400,8 @@ struct Actor {
     launch: u32,
     codec: Option<Box<dyn Driver>>,
     conn: Option<Stdio>,
-    staged_input: VecDeque<StagedInput>,
+    /// Accepted input waiting for pipe capacity. Volatile; never replayed.
+    staged_input: VecDeque<InputLine>,
     staged_waiting: Option<String>,
     /// Active suffix of durable held_prompts, owned by this live writer only.
     /// The earlier prefix (including after a restart) requires Send or Resume.
