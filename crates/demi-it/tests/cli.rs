@@ -884,6 +884,7 @@ fn cli_crash_history_resume_park_remove_journey() {
 #[test]
 fn killed_harness_keeps_its_stderr_in_ls_and_stop_reports_interrupted() {
     let mut world = World::sandbox();
+    world.config("[limits]\nmax_running = 1\n");
     let diagnostic = "Error: provider exploded";
     world.extra_env.push((
         "DEMI_PI_COMMAND".into(),
@@ -907,7 +908,25 @@ fn killed_harness_keeps_its_stderr_in_ls_and_stop_reports_interrupted() {
         )),
         "{listing}"
     );
-    assert_eq!(world.ok(&["agent", "stop", "w1"]), "w1: interrupted\n");
+    // The other worker's legal name equals w1's full ID. It holds the
+    // only slot so w1's resume must queue, even though this worker runs.
+    let target = world.row("w1");
+    let id = target["id"].as_str().unwrap();
+    let busy = "hold the slot under the colliding name";
+    world.expect_case("worker", vec![held_prompt(busy)]);
+    world.ok(&["agent", "dispatch", "--name", id, busy]);
+    let other = world.until(id, "hold the only slot", |row| row["status"] == "thinking");
+    assert_ne!(other["id"], target["id"]);
+
+    let stopped = world.ok(&["agent", "stop", "w1"]);
+    assert_eq!(world.row("w1")["lifecycle"]["state"], "interrupted");
+    let resumed = world.ok(&["agent", "resume", "w1"]);
+    assert_eq!(world.row("w1")["lifecycle"]["state"], "queued");
+    assert_eq!(world.row(id)["lifecycle"]["state"], "running");
+    assert_eq!(
+        (stopped.as_str(), resumed.as_str()),
+        ("w1: interrupted\n", "w1: queued\n")
+    );
 }
 
 #[test]

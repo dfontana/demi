@@ -208,13 +208,13 @@ fn resume_all_reports_failures_like_named_resumes() {
         vec![
             listing(rows.clone()),
             ("agents.resume", json!({"id":"AAA"}), Ok(json!({}))),
-            (
-                "agents.resolve",
-                json!({"agent":"AAA"}),
-                Err("refresh failed"),
-            ),
+            ("agents.get", json!({"id":"AAA"}), Err("refresh failed")),
             ("agents.resume", json!({"id":"BBB"}), Ok(json!({}))),
-            resolved("BBB", row("two", "BBB", "interrupted")),
+            (
+                "agents.get",
+                json!({"id":"BBB"}),
+                Ok(json!({"row":row("two", "BBB", "interrupted"), "requests":[]})),
+            ),
         ],
         false,
     );

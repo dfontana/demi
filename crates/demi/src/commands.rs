@@ -446,8 +446,7 @@ fn interrupt(c: &mut Client, a: &AgentRow) -> Result<()> {
 fn stop(c: &mut Client, a: &AgentRow, kill: bool) -> Result<()> {
     let mode = if kill { StopMode::Kill } else { StopMode::Park };
     c.stop(a.id.clone(), mode)?;
-    // Keep the CLI's listing-based post-action lookup (the TUI uses get).
-    let now = resolve(c, &a.id.0)?;
+    let now = c.agent(&a.id)?.row;
     outln!("{}: {}", a.name, lifecycle(&now.lifecycle));
     Ok(())
 }
@@ -476,11 +475,7 @@ fn resume(c: &mut Client, agents: Vec<String>, all: bool) -> Result<()> {
 
 fn resume_one(c: &mut Client, a: &AgentRow, repair: bool) -> Result<()> {
     c.resume(&a.id, repair)?;
-    resumed_line(c, a)
-}
-
-fn resumed_line(c: &mut Client, a: &AgentRow) -> Result<()> {
-    let now = resolve(c, &a.id.0)?;
+    let now = c.agent(&a.id)?.row;
     outln!(
         "{}: {}",
         a.name,
