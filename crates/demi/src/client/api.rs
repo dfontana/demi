@@ -6,9 +6,6 @@ use demi_protocol::artifact::{
     ArtifactListParams, ArtifactListResult, ArtifactRemoveParams, ArtifactRemoveResult,
 };
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams, AttachStatus};
-use demi_protocol::board::{
-    BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
-};
 use demi_protocol::cache::{CacheListResult, CachePruneParams, CachePruneResult};
 use demi_protocol::control::{
     AgentCommand, AgentControlParams, AgentControlResult, CompactParams, CompactResult,
@@ -25,6 +22,7 @@ use demi_protocol::history::{
 };
 use demi_protocol::ids::RequestId;
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
+use demi_tui::{BoardRead, BoardReadResult};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{AgentId, CallError, CallResult, Client, Value};
@@ -278,18 +276,36 @@ impl Client {
         )
     }
 
-    pub(crate) fn boards_threads(
-        &mut self,
-        params: BoardThreadsParams,
-    ) -> CallResult<BoardPage<BoardThreadSummary>> {
-        self.request(method::BOARDS_THREADS, &params, "decode board threads")
-    }
-
-    pub(crate) fn boards_thread(
-        &mut self,
-        params: BoardThreadParams,
-    ) -> CallResult<BoardThreadPage> {
-        self.request(method::BOARDS_THREAD, &params, "decode board thread")
+    pub(crate) fn board_read(&mut self, request: BoardRead) -> CallResult<BoardReadResult> {
+        match request {
+            BoardRead::Threads(params) => self
+                .request(method::BOARDS_THREADS, &params, "decode board threads")
+                .map(BoardReadResult::Threads),
+            BoardRead::Thread(params) => self
+                .request(method::BOARDS_THREAD, &params, "decode board thread")
+                .map(|page| BoardReadResult::Thread(Box::new(page))),
+            BoardRead::Repos => self
+                .request(
+                    method::BOARDS_REPOS,
+                    &Empty::default(),
+                    "decode repository boards",
+                )
+                .map(BoardReadResult::Repos),
+            BoardRead::RepoThreads(params) => self
+                .request(
+                    method::BOARDS_REPO_THREADS,
+                    &params,
+                    "decode repository threads",
+                )
+                .map(BoardReadResult::RepoThreads),
+            BoardRead::RepoThread(params) => self
+                .request(
+                    method::BOARDS_REPO_THREAD,
+                    &params,
+                    "decode repository thread",
+                )
+                .map(|page| BoardReadResult::RepoThread(Box::new(page))),
+        }
     }
 
     pub(crate) fn cache_list(&mut self) -> CallResult<CacheListResult> {

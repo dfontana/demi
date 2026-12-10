@@ -22,7 +22,7 @@ use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
 use demi_protocol::project::{self, NewLeadRepliesParams, SeeLeadRepliesParams};
-use demi_tui::{OperationError, OperationResult};
+use demi_tui::{BoardRead, BoardReadResult, OperationError, OperationResult};
 
 use crate::client::{CallError, CallResult};
 use crate::{Client, attach, review::ReviewSlot};
@@ -206,48 +206,20 @@ impl demi_tui::Host for TuiHost {
         })
     }
 
-    fn board_read(&mut self, request: demi_tui::BoardRead) -> Result<demi_tui::BoardReadResult> {
+    fn board_read(&mut self, request: BoardRead) -> Result<BoardReadResult> {
         self.rpc(|client| {
-            use demi_protocol::daemon::{Empty, method};
-            use demi_tui::{BoardRead, BoardReadResult};
             let capability = match &request {
                 BoardRead::Threads(_) | BoardRead::Thread(_) => "boards.v1",
-                _ => "boards.repo.v1",
+                BoardRead::Repos | BoardRead::RepoThreads(_) | BoardRead::RepoThread(_) => {
+                    "boards.repo.v1"
+                }
             };
             if !client.has_capability(capability) {
                 return Err(CallError::message(format!(
                     "Boards unavailable (daemon does not advertise {capability})"
                 )));
             }
-            match request {
-                demi_tui::BoardRead::Threads(params) => client
-                    .boards_threads(params)
-                    .map(demi_tui::BoardReadResult::Threads),
-                demi_tui::BoardRead::Thread(params) => client
-                    .boards_thread(params)
-                    .map(|page| BoardReadResult::Thread(Box::new(page))),
-                BoardRead::Repos => client
-                    .request(
-                        method::BOARDS_REPOS,
-                        &Empty::default(),
-                        "decode repository boards",
-                    )
-                    .map(BoardReadResult::Repos),
-                BoardRead::RepoThreads(params) => client
-                    .request(
-                        method::BOARDS_REPO_THREADS,
-                        &params,
-                        "decode repository threads",
-                    )
-                    .map(BoardReadResult::RepoThreads),
-                BoardRead::RepoThread(params) => client
-                    .request(
-                        method::BOARDS_REPO_THREAD,
-                        &params,
-                        "decode repository thread",
-                    )
-                    .map(|page| BoardReadResult::RepoThread(Box::new(page))),
-            }
+            client.board_read(request)
         })
     }
 

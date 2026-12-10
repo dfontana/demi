@@ -3,10 +3,10 @@ use crate::{Client, commands::resolve};
 use clap::{ArgGroup, Args};
 use demi_daemon::util::Result;
 use demi_protocol::board::{
-    BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadsParams, RepoBoard, RepoBoardId,
-    RepoThreadParams, RepoThreadSummary, RepoThreadsParams, ThreadId,
+    BoardThreadParams, BoardThreadsParams, RepoBoardId, RepoThreadParams, RepoThreadsParams,
+    ThreadId,
 };
-use demi_protocol::daemon::{Empty, method};
+use demi_tui::{BoardRead, BoardReadResult};
 use serde::Serialize;
 
 #[derive(Args)]
@@ -41,66 +41,44 @@ pub(super) fn read(c: &mut Client, args: ReadBoard) -> Result<()> {
         limit,
     } = args;
     let thread_id = thread_id.map(ThreadId);
-    if repo {
-        return read_repo(c, selector.map(RepoBoardId), thread_id, after, limit);
-    }
-
-    let selector = selector.ok_or("select an agent board or use --repo")?;
-    let parent_id = resolve(c, &selector)?.id;
-    if let Some(thread_id) = thread_id {
-        print_json(&c.boards_thread(BoardThreadParams {
-            parent_id,
-            thread_id,
-            after,
-            limit,
-        })?)
-    } else {
-        print_json(&c.boards_threads(BoardThreadsParams {
-            parent_id,
-            after,
-            limit,
-        })?)
-    }
-}
-
-fn read_repo(
-    c: &mut Client,
-    repo_id: Option<RepoBoardId>,
-    thread_id: Option<ThreadId>,
-    after: Option<String>,
-    limit: Option<u32>,
-) -> Result<()> {
-    let Some(repo_id) = repo_id else {
-        let boards: Vec<RepoBoard> = c.request(
-            method::BOARDS_REPOS,
-            &Empty::default(),
-            "decode repository boards",
-        )?;
-        return print_json(&boards);
-    };
-    if let Some(thread_id) = thread_id {
-        let page: BoardThreadPage<RepoThreadSummary> = c.request(
-            method::BOARDS_REPO_THREAD,
-            &RepoThreadParams {
+    let request = if repo {
+        match (selector.map(RepoBoardId), thread_id) {
+            (None, _) => BoardRead::Repos,
+            (Some(repo_id), None) => BoardRead::RepoThreads(RepoThreadsParams {
+                repo_id,
+                after,
+                limit,
+            }),
+            (Some(repo_id), Some(thread_id)) => BoardRead::RepoThread(RepoThreadParams {
                 repo_id,
                 thread_id,
                 after,
                 limit,
-            },
-            "decode repository thread",
-        )?;
-        print_json(&page)
+            }),
+        }
     } else {
-        let page: BoardPage<RepoThreadSummary> = c.request(
-            method::BOARDS_REPO_THREADS,
-            &RepoThreadsParams {
-                repo_id,
+        let selector = selector.ok_or("select an agent board or use --repo")?;
+        let parent_id = resolve(c, &selector)?.id;
+        match thread_id {
+            None => BoardRead::Threads(BoardThreadsParams {
+                parent_id,
                 after,
                 limit,
-            },
-            "decode repository threads",
-        )?;
-        print_json(&page)
+            }),
+            Some(thread_id) => BoardRead::Thread(BoardThreadParams {
+                parent_id,
+                thread_id,
+                after,
+                limit,
+            }),
+        }
+    };
+    match c.board_read(request)? {
+        BoardReadResult::Threads(page) => print_json(&page),
+        BoardReadResult::Thread(page) => print_json(&page),
+        BoardReadResult::Repos(boards) => print_json(&boards),
+        BoardReadResult::RepoThreads(page) => print_json(&page),
+        BoardReadResult::RepoThread(page) => print_json(&page),
     }
 }
 
