@@ -29,10 +29,9 @@ anyhow = "=1.0.104"
 base64.workspace = true
 sha2.workspace = true
 getrandom = "=0.4.3"
-axum = { version = "=0.8.9", default-features = false, features = ["tokio", "http1"] }
-tower-http = { version = "=0.6.11", default-features = false, features = ["set-header"] }
+http-body-util = "=0.1.5"
 hyper = { version = "=1.13.0", default-features = false, features = ["http1", "server"] }
-hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "service"] }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
 pulldown-cmark = { workspace = true, features = ["html"] }
 merman.workspace = true
 html5ever = "=0.40.1"

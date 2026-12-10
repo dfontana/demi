@@ -170,8 +170,8 @@ impl Store {
         )?;
         // Older daemons always assign `entry` when replacing an item, even
         // for identical content. Invalidate any existing review before the
-        // assets change. A current publish installs its new projection and
-        // already-computed edition in the same transaction, not a second bump.
+        // assets change. Current publishers use the same bump and install
+        // their new projection in that transaction.
         tx.execute_batch(
             "CREATE TRIGGER IF NOT EXISTS invalidate_review_on_replace
              AFTER UPDATE OF entry ON items BEGIN
@@ -329,33 +329,30 @@ impl Store {
         // The lead serializes the live-creator check and commit with registry removal.
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let prior = tx
+        // A legacy writer can insert an item without an edition after open.
+        let prior: Option<(String, Option<String>, Option<i64>)> = tx
             .query_row(
                 "SELECT i.id, i.byte_count, r.notebook, r.edition FROM items i
                  LEFT JOIN review_editions r ON r.id = i.id WHERE i.creator = ?1 AND i.key = ?2",
                 params![&creator.0, key],
                 |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                    ))
+                    let id = r.get::<_, String>(0)?;
+                    // Do not silently replace a row with unreadable accounting.
+                    r.get::<_, i64>(1)?;
+                    Ok((id, r.get(2)?, r.get(3)?))
                 },
             )
             .optional()?;
+        // Check the new bundle against all *other* publications, whether
+        // this key is being created or replaced.
         let (count, used): (i64, i64) = tx.query_row(
-            "SELECT count(*), coalesce(sum(byte_count), 0) FROM items",
-            [],
+            "SELECT count(*), coalesce(sum(byte_count), 0) FROM items
+             WHERE (creator, key) <> (?1, ?2)",
+            params![&creator.0, key],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let created = prior.is_none();
-        let replaced = prior.as_ref().map_or(0, |(_, bytes, _, _)| *bytes);
-        ensure!(
-            count + i64::from(created) <= MAX_ITEMS,
-            "artifact count quota exceeded"
-        );
-        let remaining = MAX_LIVE_BYTES - (used - replaced);
+        ensure!(count < MAX_ITEMS, "artifact count quota exceeded");
+        let remaining = MAX_LIVE_BYTES - used;
         ensure!(
             byte_count as i64 <= remaining,
             "artifact byte quota exceeded"
@@ -377,15 +374,14 @@ impl Store {
             byte_count = total;
             true
         });
-        let (id, notebook, edition) = match prior {
-            Some((id, _, notebook, edition)) => (
-                id,
-                notebook,
-                edition
-                    .checked_add(1)
-                    .context("artifact edition exhausted")?,
-            ),
-            None => (random_id()?, random_notebook()?, 1),
+        let created = prior.is_none();
+        let (id, notebook) = match prior {
+            Some((id, notebook, edition)) => {
+                // Report exhaustion before the trigger hits the integer CHECK.
+                ensure!(edition != Some(i64::MAX), "artifact edition exhausted");
+                (id, notebook.map_or_else(random_notebook, Ok)?)
+            }
+            None => (random_id()?, random_notebook()?),
         };
         let updated_at_ms = crate::util::now().0;
         tx.execute(
@@ -405,13 +401,11 @@ impl Store {
         )?;
         tx.execute(
             "INSERT INTO review_editions (id, notebook, edition, html, node_index)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET edition = excluded.edition,
-                 html = excluded.html, node_index = excluded.node_index",
+             VALUES (?1, ?2, 1, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET html = excluded.html, node_index = excluded.node_index",
             params![
                 &id,
                 &notebook,
-                edition,
                 projection.as_ref().map(|r| r.html.as_str()),
                 projection.as_ref().map(|r| r.index.as_str())
             ],
@@ -470,15 +464,7 @@ impl Store {
         if !valid_id(id) || !valid_path(path) {
             return Ok(None);
         }
-        let query = if head {
-            "SELECT mime, length(bytes), NULL FROM assets WHERE id = ?1 AND path = ?2"
-        } else {
-            "SELECT mime, length(bytes), bytes FROM assets WHERE id = ?1 AND path = ?2"
-        };
-        Ok(self
-            .db()?
-            .query_row(query, params![id, path], |r| asset_from_row(r, head))
-            .optional()?)
+        Ok(query_asset(&*self.db()?, id, path, head, None)?)
     }
 
     pub(crate) fn review(
@@ -489,9 +475,8 @@ impl Store {
         if !valid_id(id) {
             return Ok(None);
         }
-        let mut db = self.db()?;
-        let tx = db.transaction()?;
-        let review = tx
+        let review = self
+            .db()?
             .query_row(
                 "SELECT i.creator, i.key, i.title, i.id, i.entry, i.updated_at_ms,
                         r.notebook, r.edition, r.node_index
@@ -575,17 +560,7 @@ impl Store {
         let Some(expected_mime) = review_media_mime(path) else {
             return Ok(None);
         };
-        let query = if head {
-            "SELECT mime, length(bytes), NULL FROM assets WHERE id = ?1 AND path = ?2 AND mime = ?3"
-        } else {
-            "SELECT mime, length(bytes), bytes FROM assets WHERE id = ?1 AND path = ?2 AND mime = ?3"
-        };
-        Ok(tx
-            .query_row(query, params![id, path, expected_mime], |row| {
-                asset_from_row(row, head)
-            })
-            .optional()?
-            .map(ReviewResource::Asset))
+        Ok(query_asset(&tx, id, path, head, Some(expected_mime))?.map(ReviewResource::Asset))
     }
 
     pub(crate) fn remove(&self, creator: &AgentId, key: &str) -> Result<bool> {
@@ -689,12 +664,28 @@ fn item_from_row(row: &Row<'_>) -> rusqlite::Result<Item> {
     })
 }
 
-fn asset_from_row(row: &Row<'_>, head: bool) -> rusqlite::Result<ReadAsset> {
-    Ok(ReadAsset {
-        mime: row.get(0)?,
-        len: row.get::<_, u32>(1)? as usize,
-        bytes: if head { Vec::new() } else { row.get(2)? },
-    })
+fn query_asset(
+    db: &Connection,
+    id: &str,
+    path: &str,
+    head: bool,
+    mime: Option<&str>,
+) -> rusqlite::Result<Option<ReadAsset>> {
+    // HEAD selects the BLOB length without reading its contents, and the
+    // review rendition can require an exact MIME before loading any bytes.
+    db.query_row(
+        "SELECT mime, length(bytes), CASE WHEN NOT ?3 THEN bytes END
+         FROM assets WHERE id = ?1 AND path = ?2 AND (?4 IS NULL OR mime = ?4)",
+        params![id, path, head, mime],
+        |row| {
+            Ok(ReadAsset {
+                mime: row.get(0)?,
+                len: row.get::<_, u32>(1)? as usize,
+                bytes: if head { Vec::new() } else { row.get(2)? },
+            })
+        },
+    )
+    .optional()
 }
 
 fn review_media_mime(path: &str) -> Option<&'static str> {
@@ -1409,6 +1400,52 @@ mod tests {
     }
 
     #[test]
+    fn adopts_a_publication_inserted_by_a_legacy_writer_after_open() {
+        let (_tmp, root, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let id = random_id().unwrap();
+        let mut legacy = Connection::open(root.join(DB_NAME)).unwrap();
+        let tx = legacy.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO items (id, creator, key, title, entry, updated_at_ms, byte_count)
+             VALUES (?1, ?2, 'report', 'Old', 'legacy.html', 1, 3)",
+            params![id, creator.0],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO assets (id, path, mime, bytes)
+             VALUES (?1, 'legacy.html', 'text/html; charset=utf-8', ?2)",
+            params![id, b"old"],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        // The passive link already works, without guessing a review rendition.
+        assert!(store.review(&id, |_| true).unwrap().is_none());
+        assert_eq!(
+            store
+                .asset(&id, "legacy.html", false)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"old"
+        );
+        let (item, created) = store
+            .publish(&creator, "report", "Updated", review_bundle(b"new styles"))
+            .unwrap();
+        assert!(!created);
+        assert_eq!(item.id, id);
+        assert!(store.asset(&id, "legacy.html", false).unwrap().is_none());
+        let view = store.review(&id, |_| true).unwrap().unwrap();
+        assert_eq!(view.edition, 1);
+        assert!(valid_notebook(&view.notebook));
+        assert!(matches!(
+            store.review_resource(&id, 1, &item.entry, false, |_| true).unwrap(),
+            Some(ReviewResource::Document { html, .. }) if html == "<p>review entry</p>"
+        ));
+    }
+
+    #[test]
     fn insertion_failure_rolls_back_metadata_and_files() {
         let (_tmp, _root, store) = fixture();
         let creator = AgentId::from(OWNER);
@@ -1665,7 +1702,7 @@ mod tests {
                 params![MAX_LIVE_BYTES, &item.id],
             )
             .unwrap();
-        assert!(
+        assert_eq!(
             store
                 .publish(
                     &creator,
@@ -1673,7 +1710,9 @@ mod tests {
                     "Other",
                     prepared("index.html", &[("index.html", b"new")])
                 )
-                .is_err()
+                .unwrap_err()
+                .to_string(),
+            "artifact byte quota exceeded"
         );
         let (replacement, created) = store
             .publish(
@@ -1685,6 +1724,95 @@ mod tests {
             .unwrap();
         assert!(!created);
         assert_eq!(replacement.id, item.id);
+    }
+
+    #[test]
+    fn replacement_at_count_quota_keeps_diagnostic_precedence() {
+        let (_tmp, _, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let bundle = || prepared("index.html", &[("index.html", b"new")]);
+        let (item, _) = store
+            .publish(&creator, "report", "Report", bundle())
+            .unwrap();
+        store.db().unwrap().execute(
+            "WITH RECURSIVE slots(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM slots WHERE n < ?1)
+             INSERT INTO items (id, creator, key, title, entry, updated_at_ms, byte_count)
+             SELECT printf('%032d', n), ?2, printf('stub-%d', n), 'Stub', 'index.html', 1, 0 FROM slots",
+            params![MAX_ITEMS - 1, &creator.0],
+        ).unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE items SET byte_count = ?1 WHERE id = ?2",
+                params![MAX_LIVE_BYTES, item.id],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .publish(&creator, "other", "Other", bundle())
+                .unwrap_err()
+                .to_string(),
+            "artifact count quota exceeded"
+        );
+        let (replacement, created) = store
+            .publish(&creator, "report", "Updated", bundle())
+            .unwrap();
+        assert!(!created);
+        assert_eq!(replacement.id, item.id);
+    }
+
+    #[test]
+    fn exhausted_edition_keeps_the_live_publication_and_diagnostic() {
+        let (_tmp, _, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let (item, _) = store
+            .publish(&creator, "report", "Before", review_bundle(b"before"))
+            .unwrap();
+        store
+            .db()
+            .unwrap()
+            .execute(
+                "UPDATE review_editions SET edition = ?1 WHERE id = ?2",
+                params![i64::MAX - 1, item.id],
+            )
+            .unwrap();
+        store
+            .publish(&creator, "report", "Last", review_bundle(b"last"))
+            .unwrap();
+        assert_eq!(
+            store
+                .publish(&creator, "report", "Exhausted", review_bundle(b"exhausted"))
+                .unwrap_err()
+                .to_string(),
+            "artifact edition exhausted"
+        );
+        let view = store.review(&item.id, |_| true).unwrap().unwrap();
+        assert_eq!(view.item.title, "Last");
+        assert_eq!(view.edition, i64::MAX);
+        assert!(matches!(
+            store.review_resource(&item.id, i64::MAX, "pages/theme.CSS", false, |_| true).unwrap(),
+            Some(ReviewResource::Asset(asset)) if asset.bytes == b"last"
+        ));
+    }
+
+    #[test]
+    fn replacement_rejects_unreadable_prior_rows() {
+        let creator = AgentId::from(OWNER);
+        for (corrupt, column) in [
+            ("UPDATE items SET byte_count = x'00'", "byte_count"),
+            ("UPDATE review_editions SET notebook = x'00'", "notebook"),
+        ] {
+            let (_tmp, _, store) = fixture();
+            let publish = || store.publish(&creator, "report", "Report", review_bundle(b"styles"));
+            publish().unwrap();
+            store.db().unwrap().execute_batch(corrupt).unwrap();
+            assert!(matches!(
+                publish().unwrap_err().downcast::<rusqlite::Error>().unwrap(),
+                rusqlite::Error::InvalidColumnType(_, name, rusqlite::types::Type::Blob)
+                    if name == column
+            ));
+        }
     }
 
     #[test]

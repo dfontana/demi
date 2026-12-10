@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { readFileSync } = require("node:fs");
 const { runInNewContext } = require("node:vm");
-const src = readFileSync(`${__dirname}/frame.js`, "utf8");
+const src = readFileSync(`${__dirname}/policy.js`, "utf8") + readFileSync(`${__dirname}/frame.js`, "utf8");
 const identity = { v: 1, page: `N_${"a".repeat(32)}:entry`, edition: "7" };
 const origin = "http://review.test";
 const generation = "0".repeat(32);
@@ -141,6 +141,7 @@ function fixture(options = {}) {
   }
   const port = emitter({ postMessage: reply => replies.push(JSON.parse(JSON.stringify(reply))), close() { this.closed = true; } });
   runInNewContext(src, { document, window, URL, Node: { TEXT_NODE: 3 }, NodeFilter: { SHOW_ALL: 0xffffffff },
+    ...(options.noSegmenter ? { Intl: {} } : {}),
     performance: { now: () => now },
     setTimeout(fn, ms) { timeouts.set(++timer, { fn, ms }); return timer; },
     setInterval(fn) { intervals.set(++timer, fn); return timer; },
@@ -507,6 +508,21 @@ test("whole reveal cannot use a generic descendant hit or a frame that lost focu
   f.command("show", 3, { node: 2 });
   assert.equal(f.replies.at(-1).visible, false);
   assert.equal(f.figure.shown, undefined, "do not even scroll if focus has moved out of the frame");
+});
+
+test("without grapheme support whole targets still work but ranges fail closed", () => {
+  const f = fixture({ noSegmenter: true });
+  f.bind();
+  f.tap();
+  f.tap();
+  assert.equal(f.replies.at(-1).type, "pick");
+  f.select(0, 3);
+  f.command("selectionNow", 1);
+  assert.deepEqual(f.replies.at(-1), { ...identity, type: "selectionResult", generation,
+    seq: 3, node: null, start: null, end: null, request: 1 });
+  f.command("show", 2, { node: 1, start: 0, end: 3 });
+  assert.equal(f.port.closed, true);
+  assert.equal(f.highlight(), undefined);
 });
 
 test("logical span shows inclusive lines, including blank and offscreen lines, without painting a decoy", () => {

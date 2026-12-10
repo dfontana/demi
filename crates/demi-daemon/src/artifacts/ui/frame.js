@@ -2,12 +2,8 @@
 // It has no note/storage/clipboard APIs and never transmits DOM text or URLs.
 (() => {
   "use strict";
-  const V = 1;
-  const MAX_NODES = 1024;
-  const MAX_SEQ = 0xffffffff;
-  const MAX_RANGE = 1024;
-  const MAX_LINES = 32;
-  const MAX_TEXT = 8192;
+  const { V, MAX_NODES, MAX_SEQ, MAX_RANGE, MAX_TEXT, envelope, canSelect, channelPage, channelEdition,
+    hasShape, validEnvelope, textTarget, selectionQuote, logicalLines } = DemiReviewPolicy;
   const REFERENCE = "demi-reference";
   const STYLE_TIMEOUT = 7000;
   const HOVER_MS = 100;
@@ -18,8 +14,7 @@
   if (!current || parentWindow === window) return;
   const { page, edition, origin } = current.dataset;
   try {
-    if (typeof page !== "string" || !/^N_[A-Za-z0-9_-]{32}:entry$/.test(page)
-      || typeof edition !== "string" || !/^[1-9][0-9]{0,18}$/.test(edition)
+    if (!channelPage(page) || !channelEdition(edition)
       || new URL(origin).origin !== origin || !/^https?:\/\//.test(origin)) return;
   } catch {
     return;
@@ -31,9 +26,8 @@
     ["cell", ["th", "td"]], ["section", ["article", "section"]],
     ["figure", ["img", "figure"]], ["line", ["span"]],
   ]);
-  const segmenter = typeof Intl.Segmenter === "function"
-    ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
   const nodes = new Map();
+  const nodeAt = id => nodes.get(id);
   const ids = new WeakMap();
   let markSheet;
   let generation;
@@ -60,11 +54,6 @@
   let keyboardInvoker = null;
   let active = false;
   let stopped = false;
-
-  function hasShape(object, ...keys) {
-    return object !== null && typeof object === "object" && !Array.isArray(object)
-      && Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key));
-  }
 
   function manifest() {
     // The only handle is the trusted current script's immediately preceding template.
@@ -352,7 +341,7 @@
     const native = window.getSelection();
     // Conservative: one canonical text run only. Browsers may select across
     // decorations, hidden runs, or differently ordered inline fragments.
-    if (!segmenter || !native || native.isCollapsed || native.rangeCount !== 1
+    if (!canSelect || !native || native.isCollapsed || native.rangeCount !== 1
       || native.anchorNode !== native.focusNode || native.anchorNode?.nodeType !== Node.TEXT_NODE) return null;
     const range = native.getRangeAt(0);
     if (range.startContainer !== native.anchorNode || range.endContainer !== native.anchorNode) return null;
@@ -374,18 +363,6 @@
       consumed += node.data.length;
     }
     return consumed === item.text.length ? run : null;
-  }
-
-  function textTarget(item) {
-    return item && item.kind !== "figure" && item.kind !== "section";
-  }
-
-  function validOffsets(item, start, end) {
-    if (!textTarget(item) || !segmenter || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end
-      || end > item.text.length || end - start > MAX_RANGE || !item.text.slice(start, end).trim()) return false;
-    const parts = segmenter.segment(item.text);
-    return parts.containing(start)?.index === start
-      && (end === item.text.length || parts.containing(end)?.index === end);
   }
 
   function textRunOf(item, text) {
@@ -413,7 +390,7 @@
     if (!run) return null;
     const start = run.before + range.startOffset;
     const end = run.before + range.endOffset;
-    return validOffsets(item, start, end) && witnessedRange(item, range) ? { node: item.id, start, end } : null;
+    return selectionQuote(item, start, end) && witnessedRange(item, range) ? { node: item.id, start, end } : null;
   }
 
   function exactRange(item, start, end) {
@@ -447,19 +424,6 @@
       scroll(el, { left, top, right: left + el.clientWidth, bottom: top + el.clientHeight }, x, y);
     }
     scroll(window, viewport());
-  }
-
-  function logicalLines(node, through) {
-    if (!Number.isInteger(through) || through < node || through - node >= MAX_LINES) return null;
-    let length = through - node;
-    const lines = [];
-    for (let id = node; id <= through; id++) {
-      const item = nodes.get(id);
-      if (item?.kind !== "line" || item.line !== id || item.text.includes("\n")) return null;
-      length += item.text.length;
-      lines.push(item);
-    }
-    return length <= MAX_TEXT ? lines : null;
   }
 
   function showReference(item, { start, end }, lines) {
@@ -718,11 +682,8 @@
   }
 
   function onPort(event) {
-    const data = event.data;
-    const envelope = ["type", "v", "page", "edition", "generation", "seq"];
-    if (!active || event.ports.length || data === null || typeof data !== "object" || data.v !== V
-      || data.page !== page || data.edition !== edition || data.generation !== generation
-      || data.seq > MAX_SEQ || data.seq !== received + 1) return stop();
+    if (!active || !validEnvelope(event, page, edition, generation, received)) return stop();
+    const { data } = event;
     received = data.seq;
     if (data.type === "saved") {
       if (!hasShape(data, ...envelope, "nodes") || !Array.isArray(data.nodes) || data.nodes.length > MAX_NODES
@@ -760,9 +721,9 @@
     if (data.type !== "show") return stop();
     let lines;
     if (hasShape(data, ...envelope, "node", "start", "end")) {
-      if (!validOffsets(item, data.start, data.end)) return stop();
+      if (!selectionQuote(item, data.start, data.end)) return stop();
     } else if (hasShape(data, ...envelope, "node", "through")) {
-      lines = logicalLines(item.id, data.through);
+      lines = logicalLines(nodeAt, item.id, data.through);
       if (!lines) return stop();
     } else if (!hasShape(data, ...envelope, "node")) return stop();
     const visible = showReference(item, data, lines);

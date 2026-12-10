@@ -2,7 +2,8 @@ const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { readFileSync } = require("node:fs");
 const { runInNewContext } = require("node:vm");
-const src = readFileSync(`${__dirname}/channel.js`, "utf8");
+const { nodeAt } = require("./policy.js");
+const src = readFileSync(`${__dirname}/policy.js`, "utf8") + readFileSync(`${__dirname}/channel.js`, "utf8");
 const origin = "http://review.test";
 const page = `N_${"a".repeat(32)}:entry`;
 const edition = "7";
@@ -16,12 +17,14 @@ function receiver(props = {}) {
   }, props);
 }
 
-function setup(overrides = {}) {
+function setup({ nodes = [{ id: 1, kind: "paragraph", text: "a 🐈‍⬛ x" },
+  { id: 2, kind: "figure", text: "caption" }], ...overrides } = {}) {
   const events = [];
   const commands = [];
   const boot = [];
   const timers = new Map();
   let sequence = 0;
+  let now = 10;
   let port;
   const window = receiver({ location: { origin } });
   const child = { postMessage: (...args) => boot.push(args) };
@@ -50,13 +53,13 @@ function setup(overrides = {}) {
         this.port2 = {};
       }
     },
-    performance: { now: () => 10 },
+    performance: { now: () => now },
     setTimeout(fn, ms) { timers.set(++sequence, { fn, ms }); return sequence; },
     clearTimeout: id => timers.delete(id),
   });
   const handle = window.DemiReviewChannel.mount({
     host, url: "/v/sample-bearer/7/entry.html", page, edition,
-    nodes: [{ id: 1, kind: "paragraph", text: "a 🐈‍⬛ x" }, { id: 2, kind: "figure", text: "caption" }],
+    nodeAt: id => nodeAt(nodes, id),
     onState: value => events.push(["state", value]),
     onPick: value => events.push(["pick", value]), onSelection: value => events.push(["selection", value]),
     onShow: value => events.push(["shown", value]), ...overrides,
@@ -76,6 +79,7 @@ function setup(overrides = {}) {
   }
   return { handle, events, commands, boot, ready, frame, bind, message, timers, document,
     focusFrame(focused = true) { document.activeElement = frame; documentFocused = focused; },
+    setNow(value) { now = value; },
     get port() { return port; } };
 }
 
@@ -231,6 +235,7 @@ test("rejects forged envelopes, extraneous fields, duplicate sequences, and spli
   for (const [type, seq, fields, event] of [
     ["pick", 2, { node: 1, generation: "f".repeat(32) }], ["pick", 2, { node: 1, edition: "8" }],
     ["pick", 2, { node: 1, page: `N_${"b".repeat(32)}:entry` }], ["pick", 1, { node: 1 }],
+    ["pick", "2", { node: 1 }], ["pick", { toString: null, valueOf: null }, { node: 1 }],
     ["pick", 2, { node: 9 }], ["pick", 2, { node: "1" }], ["pick", 2, { node: 1, notes: "never" }],
     ["pick", 2, { node: 1 }, { ports: [{}] }], ["openEditor", 2, { node: 1 }], ["candidate", 2, { node: 1 }], ["saved", 2, { nodes: [1] }],
     ["selection", 2, { node: 1, start: 2, end: 3 }], ["selection", 2, { node: 2, start: 0, end: 1 }],
@@ -244,6 +249,31 @@ test("rejects forged envelopes, extraneous fields, duplicate sequences, and spli
     assert.equal(s.handle.mark(1), false);
     assert.deepEqual(s.events, [["state", "ready"], ["selection", null], ["state", "unavailable"]]);
   }
+});
+
+test("the indexed selection cap applies to commands and untrusted proposals", () => {
+  const s = setup({ nodes: [{ id: 1, kind: "paragraph", text: "x".repeat(1025) }] });
+  s.bind();
+  assert.equal(s.handle.show(1, { start: 0, end: 1025 }), false);
+  assert.equal(s.handle.show(1, { start: 0, end: 1024 }), true);
+  s.message("selection", 2, { node: 1, start: 0, end: 1024 });
+  assert.deepEqual(plain(s.events.at(-1)), ["selection", { node: 1, start: 0, end: 1024 }]);
+  s.message("selection", 3, { node: 1, start: 0, end: 1025 });
+  assert.deepEqual(s.events.at(-1), ["state", "unavailable"]);
+  assert.equal(s.port.closed, true);
+});
+
+test("valid envelopes still consume the shell's finite receive budget", () => {
+  const s = setup();
+  s.bind(); // Bound consumes the first slot.
+  for (let seq = 2; seq <= 96; seq++) s.message("pick", seq, { node: 1 });
+  assert.deepEqual(s.events.at(-1), ["pick", 1]);
+  s.setNow(1000);
+  for (let seq = 97; seq <= 192; seq++) s.message("pick", seq, { node: 1 });
+  assert.deepEqual(s.events.at(-1), ["pick", 1]);
+  s.message("pick", 193, { node: 1 });
+  assert.deepEqual(s.events.at(-1), ["state", "unavailable"]);
+  assert.equal(s.port.closed, true);
 });
 
 test("disconnect reports whether the exact removed iframe had document focus", () => {

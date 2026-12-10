@@ -4,6 +4,7 @@ const { readFileSync } = require('node:fs');
 const { runInNewContext } = require('node:vm');
 const { setImmediate: nextTurn } = require('node:timers/promises');
 const { parseMetadata, wholeTarget, selectionTarget, linesTarget, resolveTarget, savedNodes } = require('./shell.js');
+const src = readFileSync(`${__dirname}/policy.js`, 'utf8') + readFileSync(`${__dirname}/shell.js`, 'utf8');
 
 const NOTEBOOK = 'N_' + 'm'.repeat(32);
 const TOKEN = 'x'.repeat(32);
@@ -15,7 +16,9 @@ function parsed(meta) { return parseMetadata(JSON.stringify(meta)); }
 
 test('shell accepts generated page metadata only within identity, ordering and size bounds', () => {
   const meta = metadata([node(1, '<script>literal text</script>'), node(2, 'nested', { parent: 1 })]);
-  assert.deepEqual(parsed(meta), meta);
+  const index = parsed(meta);
+  assert.deepEqual(index, meta);
+  assert.ok(Object.isFrozen(index) && Object.isFrozen(index.nodes) && index.nodes.every(Object.isFrozen));
   assert.equal(parseMetadata('{'), null);
   for (const changes of [{ edition: '01' }, { edition: '9223372036854775808' }, { edition: '1.0' },
     { edition: 1 }, { notebook: TOKEN }, { page: '../guide.html' }, { page: '//guide.html' },
@@ -61,6 +64,17 @@ test('notebook resolution compares exact prepared identity, quote, offsets, and 
 });
 
 const line = (id, text) => node(id, text, { tag: 'span', kind: 'line', line: id });
+
+test('stored anchor resolution preserves the larger quote bound without allowing a rendered proposal', () => {
+  const text = 'x'.repeat(1025);
+  const meta = parsed(metadata([node(1, text)]));
+  const stored = { node: 1, kind: 'selection', label: 'Selection in Paragraph 1', quote: text,
+    context: text, start: 0, end: text.length };
+  assert.equal(selectionTarget(meta, 1, 0, text.length), null);
+  assert.deepEqual(resolveTarget(meta, stored), stored);
+  assert.deepEqual(savedNodes(meta, [anchored(meta, stored)]), [1]);
+  assert.equal(resolveTarget(meta, { ...stored, quote: text.slice(1) }), null);
+});
 
 test('inclusive logical line spans include blank lines without inventing quotations', () => {
   const meta = parsed(metadata([line(1, 'one'), line(2, ''), line(3, '<pending>')], { page: 'text.txt' }));
@@ -187,7 +201,7 @@ function harness(meta, { pathname = `/r/${TOKEN}/`, failMount = false, captureUn
         dismiss() { dismissals++; }, hideReferences() { referencesHidden++; } };
     } },
   };
-  runInNewContext(readFileSync(`${__dirname}/shell.js`, 'utf8'), { document, window });
+  runInNewContext(src, { document, window });
   return { root, controls, read, sessions, captures, marks, saves, shows, adds, notebook, listeners: windowListeners,
     mode: controls.firstElementChild?.firstElementChild, comments: controls.children[1],
     selection: root.children[1], status: controls.children.at(-1),
@@ -210,6 +224,9 @@ test('read preview stays mounted until Comment mode binds and is restored after 
   assert.equal(app.dismissals(), 1);
   const first = app.sessions.at(-1);
   assert.equal(first.page, `${NOTEBOOK}:entry`);
+  assert.equal(first.nodeAt(1).text, 'first');
+  assert.equal(first.nodeAt('1'), undefined);
+  assert.equal(first.nodeAt(3), undefined);
   assert.equal(first.url, `/v/${TOKEN}/${meta.edition}/${meta.page}`);
   assert.equal(first.host.hidden, true);
   first.onPick(1);

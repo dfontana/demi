@@ -1,15 +1,12 @@
 (() => {
   'use strict';
 
-  const MAX_NODES = 1024;
-  const MAX_TEXT = 8192;
-  const MAX_LINES = 32;
+  const { MAX_NODES, MAX_TEXT, nodeAt, selectionQuote, logicalLines } =
+    typeof module === 'object' && module.exports ? require('./policy.js') : DemiReviewPolicy;
   const NAMES = Object.freeze({
     heading: 'Heading', paragraph: 'Paragraph', 'list-item': 'List item', quote: 'Quotation',
     code: 'Code block', cell: 'Cell', section: 'Section', figure: 'Figure', line: 'Line',
   });
-  const segmenter = typeof Intl.Segmenter === 'function'
-    ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
   const int = Number.isSafeInteger;
   const bounded = (s, limit) => typeof s === 'string' && s.length <= limit;
 
@@ -37,51 +34,36 @@
           !(node.heading == null || bounded(node.heading, MAX_TEXT)) ||
           !(node.digest == null || (bounded(node.digest, 128) && /^[a-f0-9]+$/.test(node.digest)))) return null;
       if (node.kind === 'line' ? node.line !== nextLine++ || node.text.includes('\n') : node.line != null) return null;
+      Object.freeze(node);
     }
     if (nextLine > 1 && nextLine !== meta.nodes.length + 1) return null;
-    return meta;
+    Object.freeze(meta.nodes);
+    return Object.freeze(meta);
   }
 
-  const lookup = (meta, id) => int(id) && id >= 1 ? meta.nodes[id - 1] : undefined;
   const nodeName = (node) => `${NAMES[node.kind]} ${node.line ?? node.ordinal}`;
   const label = (node) => node.heading
     ? `${node.heading.length <= 160 ? node.heading : 'Long heading'} › ${nodeName(node)}` : nodeName(node);
 
-  function excerpt(text, start, end) {
-    if (!segmenter || !int(start) || !int(end) || start < 0 || end <= start || end > text.length) return null;
-    const cuts = segmenter.segment(text);
-    const quote = text.slice(start, end);
-    return cuts.containing(start)?.index === start &&
-      (end === text.length || cuts.containing(end)?.index === end) && quote.trim() ? quote : null;
-  }
-
   function wholeTarget(meta, id) {
-    const node = lookup(meta, id);
+    const node = nodeAt(meta.nodes, id);
     if (!node) return null;
     return { node: id, kind: node.kind, label: label(node), quote: node.text,
       ...(node.digest ? { digest: node.digest } : {}) };
   }
 
-  function selectionTarget(meta, id, start, end) {
-    const node = lookup(meta, id);
-    if (!node || node.kind === 'figure' || node.kind === 'section') return null;
-    const quote = excerpt(node.text, start, end);
+  function selectionTarget(meta, id, start, end, maxLength) {
+    const node = nodeAt(meta.nodes, id);
+    const quote = selectionQuote(node, start, end, maxLength);
     if (quote === null) return null;
     return { node: id, kind: 'selection', label: `Selection in ${label(node)}`,
       quote, context: node.text, start, end };
   }
 
   function linesTarget(meta, from, through) {
-    if (!int(from) || !int(through) || from < 1 || through < from ||
-        through - from >= MAX_LINES || through > meta.nodes.length) return null;
-    const lines = [];
-    for (let n = from; n <= through; n++) {
-      const node = lookup(meta, n);
-      if (node?.kind !== 'line' || node.line !== n) return null;
-      lines.push(node.text);
-    }
-    const quote = lines.join('\n');
-    if (quote.length > MAX_TEXT) return null;
+    const lines = logicalLines(id => nodeAt(meta.nodes, id), from, through);
+    if (!lines) return null;
+    const quote = lines.map(line => line.text).join('\n');
     return { node: from, kind: 'lines', label: from === through ? `Logical line ${from}` :
       `Logical lines ${from}–${through}`, quote, from, through };
   }
@@ -89,8 +71,10 @@
   function resolveTarget(meta, target) {
     if (!target || (target.page != null && target.page !== meta.page) ||
         (target.edition != null && target.edition !== meta.edition)) return null;
+    // The stored-anchor check retains the notebook's larger quote bound.
+    // A rendered proposal or show command still has the channel's range cap.
     const expected = target.kind === 'lines' ? linesTarget(meta, target.from, target.through) :
-      target.kind === 'selection' ? selectionTarget(meta, target.node, target.start, target.end) :
+      target.kind === 'selection' ? selectionTarget(meta, target.node, target.start, target.end, MAX_TEXT) :
         wholeTarget(meta, target.node);
     return expected && ['node', 'kind', 'label', 'quote', 'context', 'start', 'end', 'from', 'through', 'digest']
       .every((key) => key === 'context'
@@ -286,7 +270,7 @@
       const ready = () => isCurrent() && session.ready && !session.provisional;
       session.channel = viewer.mount({
         host, url: `/v/${bearer}/${meta.edition}/${meta.page}`,
-        page: `${meta.notebook}:entry`, edition: meta.edition, nodes: meta.nodes,
+        page: `${meta.notebook}:entry`, edition: meta.edition, nodeAt: id => nodeAt(meta.nodes, id),
         onState(state, hadFrameFocus) {
           if (!isCurrent()) return;
           if (state !== 'ready') {
@@ -355,12 +339,11 @@
         session.capture = null;
         // A candidate snapshot alone never supplies an anchor. Compare the
         // fresh reply to the exact selection the trusted action requested.
-        const target = range && selectionTarget(meta, range.node, range.start, range.end);
-        if (session.proposal !== proposal || !target || target.node !== proposal.node ||
-            target.start !== proposal.start || target.end !== proposal.end) return unavailable();
+        if (session.proposal !== proposal || !range || range.node !== proposal.node ||
+            range.start !== proposal.start || range.end !== proposal.end) return unavailable();
         setProposal(session, null);
         status.textContent = '';
-        notebook.add({ ...target, source: 'rendered' }, session.host.firstElementChild ?? mode);
+        notebook.add({ ...proposal, source: 'rendered' }, session.host.firstElementChild ?? mode);
       }) && current === session) {
         session.capture = null;
         unavailable();

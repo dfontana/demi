@@ -1,16 +1,14 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use axum::Router;
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request};
 use demi_protocol::ids::AgentId;
-use hyper::service::Service;
-use hyper_util::service::TowerToHyperService;
+use http_body_util::BodyExt;
+use hyper::{HeaderMap, Method, Request};
 
 use super::*;
 use crate::artifacts::Endpoint;
-use crate::artifacts::http::{DENY_POLICY, READS, router};
+use crate::artifacts::http::{DENY_POLICY, READS, read_request};
 use crate::artifacts::preview::{Prepared, prepare};
 use crate::artifacts::store::{Item, Store};
 use tokio::sync::Semaphore;
@@ -24,7 +22,7 @@ const RASTER: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
 struct Fixture {
     _temp: tempfile::TempDir,
     store: Store,
-    app: Router,
+    viewer: Arc<Viewer>,
     creator: AgentId,
     live: Arc<AtomicBool>,
 }
@@ -37,7 +35,7 @@ impl Fixture {
         let live = Arc::new(AtomicBool::new(true));
         let flag = live.clone();
         let expected = creator.clone();
-        let app = router(Viewer {
+        let viewer = Arc::new(Viewer {
             endpoint: Endpoint {
                 bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 80),
                 authority: "workbox.home:80".to_owned(),
@@ -49,7 +47,7 @@ impl Fixture {
         Self {
             _temp: temp,
             store,
-            app,
+            viewer,
             creator,
             live,
         }
@@ -87,21 +85,19 @@ impl Fixture {
             .method(method)
             .uri(path)
             .header(header::HOST, host)
-            .body(Body::empty())
+            .body(())
             .unwrap();
-        // In-process HTTP router; no listener, sockets, host environment or network.
-        let result = TowerToHyperService::new(self.app.clone())
-            .call(request)
+        // Exercise the same handler as the HTTP/1 listener without a socket.
+        let (parts, body) = read_request(self.viewer.clone(), request.into_parts().0)
             .await
-            .unwrap();
-        let (parts, body) = result.into_parts();
+            .into_parts();
         assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(parts.headers[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(parts.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         Reply {
             status: parts.status,
             headers: parts.headers,
-            body: to_bytes(body, 3 * 1024 * 1024).await.unwrap().to_vec(),
+            body: body.collect().await.unwrap().to_bytes().to_vec(),
         }
     }
 
@@ -329,6 +325,78 @@ async fn unified_shell_starts_passive_and_only_embeds_its_exact_opaque_rendition
         assert_eq!(post.status, StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(post.headers[header::ALLOW], "GET, HEAD");
         assert_eq!(post.csp(), DENY_POLICY);
+    }
+}
+
+#[tokio::test]
+async fn method_fallback_checks_path_shape_without_disclosing_lookup_results() {
+    let fixture = Fixture::new();
+    let item = fixture.publish(Fixture::prepared("draft"));
+    let id = &item.id;
+    let missing = "0".repeat(32);
+    let candidates = [
+        "/i/wrong/".into(),
+        "/i//".into(),
+        "/r/short/".into(),
+        "/r//".into(),
+        format!("/a/{missing}/"),
+        format!("/b/{missing}/{ENTRY}"),
+        format!("/b/{id}//{ENTRY}"),
+        format!("/b//{ENTRY}"),
+        format!("/v/{id}/0/{ENTRY}"),
+        format!("/v/{id}/01/{ENTRY}"),
+        format!("/v/{id}/2/{ENTRY}"),
+        format!("/v/{id}//{ENTRY}"),
+        format!("/v//1/{ENTRY}"),
+    ];
+    let misses = [
+        "/".into(),
+        "/r/short".into(),
+        format!("/r/{id}//"),
+        format!("/b/{id}/"),
+        format!("/v/{id}/1/"),
+        format!("/v/{id}/1"),
+        "*".into(),
+    ];
+    let policy_misses = [
+        format!("/a/{id}/?"),
+        format!("/v/{id}/1/%70ages/entry.html"),
+        format!("{ORIGIN}/r/{id}/"),
+    ];
+    for (paths, method_fallback, allow) in [
+        (
+            &candidates[..],
+            StatusCode::METHOD_NOT_ALLOWED,
+            Some("GET, HEAD"),
+        ),
+        (&misses[..], StatusCode::NOT_FOUND, None),
+        (&policy_misses[..], StatusCode::NOT_FOUND, Some("GET,HEAD")),
+    ] {
+        for path in paths {
+            let get = fixture.get(path).await;
+            assert_eq!(get.status, StatusCode::NOT_FOUND, "GET {path}");
+            assert_eq!(get.text(), "Not found.\n");
+            assert_eq!(get.csp(), DENY_POLICY);
+            assert!(!get.headers.contains_key(header::LOCATION));
+            assert!(!get.headers.contains_key(header::ALLOW));
+            fixture.check_head(path, &get).await;
+            for method in [Method::POST, Method::OPTIONS] {
+                let reply = fixture.request(method.clone(), path, "workbox.home").await;
+                assert_eq!(reply.status, method_fallback, "{method} {path}");
+                assert!(!reply.headers.contains_key(header::LOCATION));
+                let mut expected = get.headers.clone();
+                if let Some(allow) = allow {
+                    expected.insert(header::ALLOW, HeaderValue::from_static(allow));
+                }
+                if method_fallback == StatusCode::METHOD_NOT_ALLOWED {
+                    assert_eq!(reply.text(), "Method not allowed.\n");
+                    expected.insert(header::CONTENT_LENGTH, HeaderValue::from(reply.body.len()));
+                } else {
+                    assert_eq!(reply.body, get.body);
+                }
+                assert_eq!(reply.headers, expected, "{method} {path}");
+            }
+        }
     }
 }
 

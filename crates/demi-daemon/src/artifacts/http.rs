@@ -1,25 +1,23 @@
 //! The artifact read plane. No filesystem routes or coordination RPCs.
 
+use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::Body;
-use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use axum::middleware::{Next, from_fn_with_state};
-use axum::response::Response;
-use axum::routing::get;
 use demi_protocol::ids::{AgentId, Timestamp};
+use http_body_util::Full;
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{self, HeaderValue};
+use hyper::http::request::Parts;
 use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{HeaderMap, Method, Request, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{sleep, timeout};
-use tower_http::set_header::SetResponseHeaderLayer;
 
 use super::Endpoint;
 use super::store::{Item, Store, valid_path};
@@ -38,6 +36,7 @@ const DENY_POLICY: &str =
     "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 type CreatorCheck = dyn Fn(&AgentId) -> bool + Send + Sync;
+type Response = hyper::Response<Full<Bytes>>;
 
 struct Viewer {
     endpoint: Endpoint,
@@ -56,7 +55,7 @@ pub(super) async fn serve(
     if listener.local_addr().ok() != Some(endpoint.bind.into()) {
         return;
     }
-    let app = router(Viewer {
+    let viewer = Arc::new(Viewer {
         endpoint,
         store,
         creator_exists: Box::new(creator_exists),
@@ -82,7 +81,12 @@ pub(super) async fn serve(
             next = listener.accept(), if active.len() < CONNECTIONS => {
                 match next {
                     Ok((stream, _)) => {
-                        let service = TowerToHyperService::new(app.clone());
+                        let viewer = viewer.clone();
+                        let service = service_fn(move |request: Request<Incoming>| {
+                            let viewer = viewer.clone();
+                            let (parts, _) = request.into_parts();
+                            async move { Ok::<_, Infallible>(read_request(viewer, parts).await) }
+                        });
                         let builder = builder.clone();
                         active.spawn(async move {
                             // The whole connection, including a slow reader, has one deadline.
@@ -102,39 +106,6 @@ pub(super) async fn serve(
     })
     .await;
     active.shutdown().await;
-}
-
-fn router(viewer: Viewer) -> Router {
-    let viewer = Arc::new(viewer);
-    Router::new()
-        .route("/i/{key}/", get(read_catalog))
-        .route("/r/{id}/", get(read_review))
-        .route("/b/{id}/{*path}", get(read_asset))
-        .route("/a/{id}/", get(redirect_review))
-        .route("/v/{id}/{edition}/{*path}", get(annotation::read_resource))
-        .fallback(async |method: Method| not_found(method == Method::HEAD))
-        .method_not_allowed_fallback(method_not_allowed)
-        // Applies to routes and fallback before any handler extracts Path.
-        .layer(from_fn_with_state(viewer.clone(), request_policy))
-        .layer(fixed_header(header::CACHE_CONTROL, "no-store"))
-        .layer(fixed_header(header::REFERRER_POLICY, "no-referrer"))
-        .layer(fixed_header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"))
-        .with_state(viewer)
-}
-
-fn fixed_header(
-    name: header::HeaderName,
-    value: &'static str,
-) -> SetResponseHeaderLayer<HeaderValue> {
-    SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value))
-}
-
-enum Lookup {
-    Catalog,
-    Review(String),
-    ReviewAlias(String),
-    Asset(String, String),
-    Rendition(String, i64, String),
 }
 
 fn valid_id(s: &str) -> bool {
@@ -168,89 +139,109 @@ fn request_headers_valid(headers: &HeaderMap, authority: &str) -> bool {
     lengths.next().is_none_or(|h| h.as_bytes() == b"0") && lengths.next().is_none()
 }
 
-async fn request_policy(
-    State(viewer): State<Arc<Viewer>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let uri = request.uri();
-    if !request_headers_valid(request.headers(), &viewer.endpoint.authority)
-        || uri.scheme().is_some()
-        || uri.authority().is_some()
-        || uri.query().is_some()
-        || !uri.path().starts_with('/')
-        // The raw path uses a small ASCII alphabet, so Path extraction
-        // cannot introduce aliases by decoding percent escapes.
-        || !uri.path().bytes().all(|b| {
+async fn read_request(viewer: Arc<Viewer>, request: Parts) -> Response {
+    let head = request.method == Method::HEAD;
+    let uri = &request.uri;
+    let path = uri.path();
+    let method = &request.method;
+    let allowed = request_headers_valid(&request.headers, &viewer.endpoint.authority)
+        && uri.scheme().is_none()
+        && uri.authority().is_none()
+        && uri.query().is_none()
+        // Match the origin-form path as-is, without decoding or normalizing.
+        && path.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_')
+        });
+    if !allowed && (head || method == Method::GET) {
+        return not_found(head);
+    }
+    let Some((route, id, tail)) = path
+        .strip_prefix('/')
+        .and_then(|p| p.split_once('/'))
+        .and_then(|(route, rest)| {
+            let (id, tail) = rest.split_once('/')?;
+            Some((route, id, tail))
         })
-    {
-        return not_found(request.method() == Method::HEAD);
+    else {
+        return not_found(head);
+    };
+    // Shape selects the endpoint. Missing/wrong capabilities, editions and
+    // resources do not affect the method fallback for a matching shape.
+    match (route, tail) {
+        ("i", "") => {
+            let load = (id == viewer.store.catalog_key()).then_some(read_catalog);
+            read(viewer, method, allowed, load).await
+        }
+        ("r", "") => {
+            let load = valid_id(id).then(|| {
+                let id = id.to_owned();
+                move |viewer: &Viewer, head| annotation::shell(viewer, &id, head)
+            });
+            read(viewer, method, allowed, load).await
+        }
+        ("a", "") => {
+            let load = valid_id(id).then(|| {
+                let id = id.to_owned();
+                move |viewer: &Viewer, head| redirect_review(viewer, &id, head)
+            });
+            read(viewer, method, allowed, load).await
+        }
+        ("b", path) if !path.is_empty() => {
+            let load = (valid_id(id) && valid_path(path)).then(|| {
+                let (id, path) = (id.to_owned(), path.to_owned());
+                move |viewer: &Viewer, head| read_asset(viewer, &id, &path, head)
+            });
+            read(viewer, method, allowed, load).await
+        }
+        ("v", tail) => {
+            let Some((edition, path)) = tail.split_once('/').filter(|(_, path)| !path.is_empty())
+            else {
+                return not_found(head);
+            };
+            let load = annotation::parse_edition(edition)
+                .filter(|_| valid_id(id) && valid_path(path))
+                .map(|edition| {
+                    let (id, path) = (id.to_owned(), path.to_owned());
+                    move |viewer: &Viewer, head| {
+                        annotation::resource(viewer, &id, edition, &path, head)
+                    }
+                });
+            read(viewer, method, allowed, load).await
+        }
+        _ => not_found(head),
     }
-    next.run(request).await
 }
 
-async fn method_not_allowed() -> Response {
-    let mut response = message(
-        StatusCode::METHOD_NOT_ALLOWED,
-        "Method not allowed.\n",
-        false,
-    );
-    response
-        .headers_mut()
-        .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-    response
-}
-
-async fn read_catalog(
-    State(viewer): State<Arc<Viewer>>,
-    method: Method,
-    Path(key): Path<String>,
+async fn read(
+    viewer: Arc<Viewer>,
+    method: &Method,
+    allowed: bool,
+    load: Option<impl FnOnce(&Viewer, bool) -> Response + Send + 'static>,
 ) -> Response {
     let head = method == Method::HEAD;
-    if key != viewer.store.catalog_key() {
-        return not_found(head);
+    if method != Method::GET && !head {
+        // The old method fallback added an automatic header even when
+        // request policy returned a 404 before reaching the fallback.
+        let (mut reply, allow) = if allowed {
+            (
+                message(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "Method not allowed.\n",
+                    false,
+                ),
+                "GET, HEAD",
+            )
+        } else {
+            (not_found(false), "GET,HEAD")
+        };
+        reply
+            .headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static(allow));
+        return reply;
     }
-    lookup(viewer, Lookup::Catalog, head).await
-}
-
-async fn read_review(
-    State(viewer): State<Arc<Viewer>>,
-    method: Method,
-    Path(id): Path<String>,
-) -> Response {
-    let head = method == Method::HEAD;
-    if !valid_id(&id) {
+    let Some(load) = load else {
         return not_found(head);
-    }
-    lookup(viewer, Lookup::Review(id), head).await
-}
-
-async fn redirect_review(
-    State(viewer): State<Arc<Viewer>>,
-    method: Method,
-    Path(id): Path<String>,
-) -> Response {
-    let head = method == Method::HEAD;
-    if !valid_id(&id) {
-        return not_found(head);
-    }
-    lookup(viewer, Lookup::ReviewAlias(id), head).await
-}
-
-async fn read_asset(
-    State(viewer): State<Arc<Viewer>>,
-    method: Method,
-    Path((id, path)): Path<(String, String)>,
-) -> Response {
-    let head = method == Method::HEAD;
-    if !valid_id(&id) || !valid_path(&path) {
-        return not_found(head);
-    }
-    lookup(viewer, Lookup::Asset(id, path), head).await
-}
-
-async fn lookup(viewer: Arc<Viewer>, lookup: Lookup, head: bool) -> Response {
+    };
     // Only accepted connections can wait here, and their overall deadline
     // covers the wait. Keep the permit in the blocking closure even if the
     // socket times out, so disconnects cannot enqueue unbounded SQLite work.
@@ -259,58 +250,55 @@ async fn lookup(viewer: Arc<Viewer>, lookup: Lookup, head: bool) -> Response {
     };
     spawn_blocking(move || {
         let _permit = permit;
-        load(&viewer, lookup, head)
+        load(&viewer, head)
     })
     .await
     .unwrap_or_else(|_| unavailable(head))
 }
 
-fn load(viewer: &Viewer, lookup: Lookup, head: bool) -> Response {
-    match lookup {
-        Lookup::Catalog => match viewer.store.list(None) {
-            Ok(mut items) => {
-                items.retain(|item| valid_id(&item.id) && (viewer.creator_exists)(&item.creator));
-                html(catalog(&items), head, catalog_policy())
-            }
-            Err(_) => unavailable(head),
-        },
-        Lookup::Review(id) => annotation::shell(viewer, &id, head),
-        Lookup::ReviewAlias(id) => match viewer.store.item(&id) {
-            Ok(Some(item)) if valid_path(&item.entry) && (viewer.creator_exists)(&item.creator) => {
-                let mut res = message(StatusCode::TEMPORARY_REDIRECT, "", head);
-                res.headers_mut().insert(
-                    header::LOCATION,
-                    HeaderValue::try_from(format!("/r/{id}/")).expect("validated capability"),
-                );
-                res
-            }
-            Ok(_) => not_found(head),
-            Err(_) => unavailable(head),
-        },
-        Lookup::Asset(id, path) => {
-            let item = match viewer.store.item(&id) {
-                Ok(Some(item)) if (viewer.creator_exists)(&item.creator) => item,
-                Ok(_) => return not_found(head),
-                Err(_) => return unavailable(head),
+fn read_catalog(viewer: &Viewer, head: bool) -> Response {
+    match viewer.store.list(None) {
+        Ok(mut items) => {
+            items.retain(|item| valid_id(&item.id) && (viewer.creator_exists)(&item.creator));
+            html(catalog(&items), head, catalog_policy())
+        }
+        Err(_) => unavailable(head),
+    }
+}
+
+fn redirect_review(viewer: &Viewer, id: &str, head: bool) -> Response {
+    match viewer.store.item(id) {
+        Ok(Some(item)) if valid_path(&item.entry) && (viewer.creator_exists)(&item.creator) => {
+            let mut res = message(StatusCode::TEMPORARY_REDIRECT, "", head);
+            res.headers_mut().insert(
+                header::LOCATION,
+                HeaderValue::try_from(format!("/r/{id}/")).expect("validated capability"),
+            );
+            res
+        }
+        Ok(_) => not_found(head),
+        Err(_) => unavailable(head),
+    }
+}
+
+fn read_asset(viewer: &Viewer, id: &str, path: &str, head: bool) -> Response {
+    let item = match viewer.store.item(id) {
+        Ok(Some(item)) if (viewer.creator_exists)(&item.creator) => item,
+        Ok(_) => return not_found(head),
+        Err(_) => return unavailable(head),
+    };
+    match viewer.store.asset(id, path, head) {
+        Ok(Some(asset)) if (viewer.creator_exists)(&item.creator) => {
+            // Store only writes MIME values from the preview layer. A
+            // malformed row cannot inject a header into HTTP chrome.
+            let Ok(mime) = HeaderValue::try_from(asset.mime) else {
+                return unavailable(head);
             };
-            match viewer.store.asset(&id, &path, head) {
-                Ok(Some(asset)) if (viewer.creator_exists)(&item.creator) => {
-                    // Store only writes MIME values from the preview layer. A
-                    // malformed row cannot inject a header into HTTP chrome.
-                    let Ok(mime) = HeaderValue::try_from(asset.mime) else {
-                        return unavailable(head);
-                    };
-                    let policy =
-                        payload_policy(&viewer.endpoint.url(""), &viewer.bundle_prefix(&id));
-                    response(StatusCode::OK, mime, policy, asset.len, asset.bytes, head)
-                }
-                Ok(_) => not_found(head),
-                Err(_) => unavailable(head),
-            }
+            let policy = payload_policy(&viewer.endpoint.url(""), &viewer.bundle_prefix(id));
+            response(StatusCode::OK, mime, policy, asset.len, asset.bytes, head)
         }
-        Lookup::Rendition(id, edition, path) => {
-            annotation::resource(viewer, &id, edition, &path, head)
-        }
+        Ok(_) => not_found(head),
+        Err(_) => unavailable(head),
     }
 }
 
@@ -362,16 +350,25 @@ fn response(
     bytes: Vec<u8>,
     head: bool,
 ) -> Response {
-    let mut response = Response::new(if head {
-        Body::empty()
+    let mut response = Response::new(Full::new(if head {
+        Bytes::new()
     } else {
-        Body::from(bytes)
-    });
+        Bytes::from(bytes)
+    }));
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, mime);
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     response
 }
 
@@ -604,9 +601,37 @@ mod tests {
         }
         let post =
             format!("POST {asset} HTTP/1.1\r\nHost: {authority}\r\nContent-Length: 0\r\n\r\n");
-        let (headers, _) = request(port, &post).await;
+        let (headers, page) = request(port, &post).await;
         assert!(headers.starts_with("HTTP/1.1 405"));
         assert!(headers.contains("allow: GET, HEAD"));
+        assert_eq!(page, "Method not allowed.\n");
+        for extra in [
+            format!("Host: {authority}\r\n"),
+            "Content-Length: 00\r\n".into(),
+            "Transfer-Encoding: chunked\r\n".into(),
+            "Expect: 100-continue\r\n".into(),
+            "Upgrade: websocket\r\n".into(),
+            "Connection: keep-alive, Upgrade\r\n".into(),
+        ] {
+            // A route candidate receives a generic 404 rather than a 405
+            // when request policy rejects it. It never produces a redirect.
+            let request_text = format!("POST {alias} HTTP/1.1\r\nHost: {authority}\r\n{extra}\r\n");
+            let (headers, page) = request(port, &request_text).await;
+            assert!(headers.starts_with("HTTP/1.1 404"), "{extra:?}: {headers}");
+            for expected in [
+                "content-type: text/plain; charset=utf-8",
+                "content-length: 11",
+                "cache-control: no-store",
+                "referrer-policy: no-referrer",
+                "x-content-type-options: nosniff",
+            ] {
+                assert!(headers.lines().any(|line| line == expected), "{headers}");
+            }
+            assert!(headers.lines().any(|line| line == "allow: GET,HEAD"));
+            assert!(!headers.contains("location:"));
+            assert!(!headers.contains(&item.id));
+            assert_eq!(page, "Not found.\n");
+        }
         let wrong_host = format!(
             "GET {asset} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Forwarded-Host: {authority}\r\n\r\n"
         );

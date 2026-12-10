@@ -2,29 +2,35 @@
 //! for comment mode. Neither route changes the policy of bundle members.
 
 use std::fmt::Write as _;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
-use axum::extract::{Path, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
-use axum::response::Response;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use hyper::StatusCode;
+use hyper::header::{self, HeaderValue};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::super::store::{ReviewResource, ReviewView, valid_path};
 use super::{
-    DENY_POLICY, Lookup, Viewer, escape_html, html, lookup, not_found, payload_policy, response,
-    unavailable, valid_id,
+    DENY_POLICY, Response, Viewer, escape_html, html, not_found, payload_policy, response,
+    unavailable,
 };
 
 const SHELL_SCRIPTS: [&str; 3] = [
     include_str!("../ui/notebook.js"),
-    include_str!("../ui/channel.js"),
+    concat!(
+        include_str!("../ui/policy.js"),
+        include_str!("../ui/channel.js")
+    ),
     include_str!("../ui/shell.js"),
 ];
 const SHELL_STYLE: &str = include_str!("../ui/shell.css");
-const FRAME_SCRIPT: &str = include_str!("../ui/frame.js");
+// Keep a single script immediately after the manifest for the frame's bootstrap.
+const FRAME_SCRIPT: &str = concat!(
+    include_str!("../ui/policy.js"),
+    include_str!("../ui/frame.js")
+);
 static SHELL_HASHES: LazyLock<String> = LazyLock::new(|| SHELL_SCRIPTS.map(hash_source).join(" "));
 static STYLE_HASH: LazyLock<String> = LazyLock::new(|| hash_source(SHELL_STYLE));
 static FRAME_HASH: LazyLock<String> = LazyLock::new(|| hash_source(FRAME_SCRIPT));
@@ -33,22 +39,7 @@ fn hash_source(source: &str) -> String {
     format!("'sha256-{}'", STANDARD.encode(Sha256::digest(source)))
 }
 
-pub(super) async fn read_resource(
-    State(viewer): State<Arc<Viewer>>,
-    method: Method,
-    Path((id, edition, path)): Path<(String, String, String)>,
-) -> Response {
-    let head = method == Method::HEAD;
-    if !valid_id(&id) || !valid_path(&path) {
-        return not_found(head);
-    }
-    let Some(edition) = parse_edition(&edition) else {
-        return not_found(head);
-    };
-    lookup(viewer, Lookup::Rendition(id, edition, path), head).await
-}
-
-fn parse_edition(edition: &str) -> Option<i64> {
+pub(super) fn parse_edition(edition: &str) -> Option<i64> {
     // No signs, zero, leading zeroes or aliases of the canonical decimal path.
     if edition.is_empty()
         || edition.len() > 19

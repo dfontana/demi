@@ -1,25 +1,14 @@
 // Trusted review shell: this port can only propose indexed targets or report a show result.
 (() => {
   "use strict";
-  const V = 1;
+  const { V, MAX_NODES, MAX_SEQ, envelope, channelPage, channelEdition, hasShape,
+    validEnvelope, selectionQuote, logicalLines } = DemiReviewPolicy;
   const READY_TIMEOUT = 10000;
   const SHOW_TIMEOUT = 3000;
-  const MAX_NODES = 1024;
-  const MAX_RANGE = 1024;
-  const MAX_LINES = 32;
-  const MAX_TEXT = 8192;
-  const MAX_SEQ = 0xffffffff;
 
-  function hasShape(object, ...keys) {
-    return object !== null && typeof object === "object" && !Array.isArray(object)
-      && Object.keys(object).length === keys.length && keys.every(key => Object.hasOwn(object, key));
-  }
-
-  function mount({ host, url, page, edition, nodes, onState, onPick, onSelection, onShow }) {
+  // The trusted shell supplies a lookup into its validated, immutable index.
+  function mount({ host, url, page, edition, nodeAt, onState, onPick, onSelection, onShow }) {
     const frame = document.createElement("iframe");
-    const index = new Map();
-    const segmenter = typeof Intl.Segmenter === "function"
-      ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
     let state = "waiting";
     let loaded = false;
     let announced = false;
@@ -55,36 +44,9 @@
       disconnect("unavailable");
     }
 
-    function bound(data) {
-      return data.v === V && data.page === page && data.edition === edition && data.generation === generation;
-    }
-
-    function validSelection(node, start, end) {
-      const rec = index.get(node);
-      if (!rec || rec.kind === "figure" || rec.kind === "section" || !segmenter || !Number.isInteger(start)
-        || !Number.isInteger(end) || start < 0 || start >= end || end > rec.text.length
-        || end - start > MAX_RANGE || !rec.text.slice(start, end).trim()) return false;
-      const parts = segmenter.segment(rec.text);
-      return parts.containing(start)?.index === start
-        && (end === rec.text.length || parts.containing(end)?.index === end);
-    }
-
-    function validLines(node, through) {
-      if (!Number.isInteger(through) || through < node || through - node >= MAX_LINES) return false;
-      let length = through - node; // Joined canonical lines include one LF per boundary.
-      for (let id = node; id <= through; id++) {
-        const rec = index.get(id);
-        if (rec?.kind !== "line" || rec.line !== id || rec.text.includes("\n")) return false;
-        length += rec.text.length;
-      }
-      return length <= MAX_TEXT;
-    }
-
     function onPort(event) {
-      const data = event.data;
-      const envelope = ["type", "v", "page", "edition", "generation", "seq"];
-      if (event.ports.length || data === null || typeof data !== "object"
-        || !bound(data) || data.seq > MAX_SEQ || data.seq !== received + 1) return fail();
+      if (!validEnvelope(event, page, edition, generation, received)) return fail();
+      const { data } = event;
       received = data.seq;
       const now = performance.now();
       if (now - messageWindow >= 1000) {
@@ -101,7 +63,7 @@
       if (state !== "ready") return;
       switch (data.type) {
         case "pick":
-          if (hasShape(data, ...envelope, "node") && index.has(data.node)) return onPick(data.node);
+          if (hasShape(data, ...envelope, "node") && nodeAt(data.node)) return onPick(data.node);
           break;
         case "selection":
         case "selectionResult": {
@@ -110,7 +72,7 @@
           if (reply) fields.push("request");
           if (!hasShape(data, ...fields) || (reply && (pending?.type !== "selectionNow" || pending.request !== data.request))) break;
           const { node, start, end } = data;
-          if (!(node === null && start === null && end === null) && !validSelection(node, start, end)) break;
+          if (!(node === null && start === null && end === null) && !selectionQuote(nodeAt(node), start, end)) break;
           const range = node === null ? null : { node, start, end };
           if (!reply) return onSelection(range);
           const { callback, timeout } = pending;
@@ -188,24 +150,25 @@
 
     const handle = Object.freeze({
       show(node, detail) {
-        if (!index.has(node)) return false;
+        const item = nodeAt(node);
+        if (!item) return false;
         if (detail === undefined) return command("show", { node });
         if (hasShape(detail, "start", "end")) {
           const { start, end } = detail;
-          return validSelection(node, start, end) && command("show", { node, start, end });
+          return Boolean(selectionQuote(item, start, end)) && command("show", { node, start, end });
         }
         if (hasShape(detail, "through")) {
           const { through } = detail;
-          return validLines(node, through) && command("show", { node, through });
+          return Boolean(logicalLines(nodeAt, node, through)) && command("show", { node, through });
         }
         return false;
       },
-      mark: node => index.has(node) && command("mark", { node }),
+      mark: node => Boolean(nodeAt(node)) && command("mark", { node }),
       saved(ids) {
         if (!Array.isArray(ids) || ids.length > MAX_NODES) return false;
         const unique = new Set();
         for (const id of ids) {
-          if (!index.has(id)) return false;
+          if (!nodeAt(id)) return false;
           unique.add(id);
         }
         return command("saved", { nodes: [...unique] });
@@ -218,13 +181,7 @@
       const destination = new URL(url, window.location.origin);
       if (destination.origin !== window.location.origin || !destination.pathname.startsWith("/v/")
         || destination.search || destination.hash || destination.username || destination.password
-        || typeof page !== "string" || !/^N_[A-Za-z0-9_-]{32}:entry$/.test(page)
-        || typeof edition !== "string" || !/^[1-9][0-9]{0,18}$/.test(edition)
-        || !Array.isArray(nodes) || nodes.length > MAX_NODES) throw new Error();
-      for (const [i, rec] of nodes.entries()) {
-        if (!rec || rec.id !== i + 1 || typeof rec.text !== "string" || rec.text.length > MAX_TEXT) throw new Error();
-        index.set(rec.id, { kind: rec.kind, text: rec.text, line: rec.line });
-      }
+        || !channelPage(page) || !channelEdition(edition) || typeof nodeAt !== "function") throw new Error();
       frame.title = "Rendered artifact entry";
       frame.setAttribute("sandbox", "allow-scripts");
       frame.setAttribute("allow", "clipboard-read 'none'; clipboard-write 'none'; fullscreen 'none'");
