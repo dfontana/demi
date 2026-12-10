@@ -4209,29 +4209,34 @@ fn a_send_relaunch_of_a_stopped_never_launched_agent_keeps_its_task() {
     );
     assert!(c.row(&q)["held"].is_null(), "{}", c.row(&q));
     c.ok("agents.stop", json!({"id": holder, "mode": "kill"}));
-    c.idle(&q);
-    let texts: Vec<String> = c
-        .messages(&q)
-        .into_iter()
-        .filter(|(kind, _)| kind == "user_message_chunk")
-        .map(|(_, text)| text)
-        .collect();
-    assert_eq!(
-        texts,
+    // Each scripted exchange settles separately. Wait for the final answer
+    // before sampling idle, then verify every user message exactly once.
+    let check_batch = |c: &mut Client, id: &str, last_answer: &str, expected: [&str; 3]| {
+        assert!(
+            wait(|| c
+                .messages(id)
+                .iter()
+                .any(|(kind, text)| kind == "agent_message_chunk" && text == last_answer)),
+            "missing final answer: {last_answer}"
+        );
+        c.idle(id);
+        assert_eq!(c.user_texts(id), expected);
+    };
+    check_batch(
+        &mut c,
+        &q,
+        "new text handled",
         ["the original task", "held note", "new text"],
-        "{texts:?}"
     );
     // A free slot: the send relaunches at once, in the same order.
     assert_eq!(
         c.ok("agents.send", json!({"id": q2, "text": "now"})),
         "relaunched"
     );
-    c.idle(&q2);
-    let texts: Vec<String> = c
-        .messages(&q2)
-        .into_iter()
-        .filter(|(kind, _)| kind == "user_message_chunk")
-        .map(|(_, text)| text)
-        .collect();
-    assert_eq!(texts, ["second task", "held two", "now"], "{texts:?}");
+    check_batch(
+        &mut c,
+        &q2,
+        "now handled",
+        ["second task", "held two", "now"],
+    );
 }
