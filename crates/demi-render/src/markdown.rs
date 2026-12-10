@@ -119,16 +119,6 @@ fn segments<'a>(src: &'a str, parser: Parser<'a>) -> Vec<Seg<'a>> {
     segs
 }
 
-fn owned(l: Line<'_>) -> Line<'static> {
-    Line::from(
-        l.spans
-            .into_iter()
-            .map(|s| Span::styled(s.content.into_owned(), s.style))
-            .collect::<Vec<_>>(),
-    )
-    .style(l.style)
-}
-
 pub(crate) fn code_rows(body: &str, lang: &str, width: usize) -> Vec<Row> {
     // Code is hard-wrapped (no hanging indent) so copied text keeps its own indentation.
     highlight(body, lang)

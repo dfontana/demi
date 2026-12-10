@@ -214,14 +214,16 @@ fn body(u: &SessionUpdate) -> ItemBody {
 pub(crate) fn project_activity(entry: &TranscriptEntry) -> Option<Activity> {
     match &entry.update {
         SessionUpdate::UserMessageChunk(c) => {
-            let key = ChatBlockKey::from_transcript(
-                ChatBlockKind::User,
-                c.message_id.as_ref()?.to_string(),
-            )?;
-            let meta = DemiMeta::read(c.meta.as_ref());
-            let project = meta.project_result.filter(|_| {
-                meta.origin == Some(Origin::Demi)
-                    && matches!(&c.content, ContentBlock::Text(t) if !t.text.trim().is_empty())
+            let key = c
+                .message_id
+                .as_ref()
+                .and_then(|id| ChatBlockKey::from_transcript(ChatBlockKind::User, id.to_string()));
+            let project = key.as_ref().and_then(|_| {
+                let meta = DemiMeta::read(c.meta.as_ref());
+                meta.project_result.filter(|_| {
+                    meta.origin == Some(Origin::Demi)
+                        && matches!(&c.content, ContentBlock::Text(t) if !t.text.trim().is_empty())
+                })
             });
             Some(Activity::Source { key, project })
         }
@@ -238,14 +240,10 @@ pub(crate) fn project_activity(entry: &TranscriptEntry) -> Option<Activity> {
             Some(reply.map_or(Activity::Agent, Activity::Reply))
         }
         SessionUpdate::ToolCall(t) => {
-            let key = ChatBlockKey::from_transcript(
-                ChatBlockKind::ChildTool,
-                t.tool_call_id.to_string(),
-            )?;
-            Some(Activity::Source {
-                key,
-                project: verified_wait_project(t),
-            })
+            let key =
+                ChatBlockKey::from_transcript(ChatBlockKind::ChildTool, t.tool_call_id.to_string());
+            let project = key.as_ref().and_then(|_| verified_wait_project(t));
+            Some(Activity::Source { key, project })
         }
         _ => None,
     }

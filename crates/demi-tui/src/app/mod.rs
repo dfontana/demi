@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 
 use crate::editor::{self, Editor};
 use crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
+use demi_protocol::acp::SessionUpdate;
 use demi_protocol::agent::{AgentRow, Role};
 use demi_protocol::chat::{ChatBlockKey, ChatBlockKind};
 use demi_protocol::control::{AgentCommand, ModelsResult};
@@ -58,7 +59,7 @@ use demi_protocol::history::TranscriptPosition;
 use demi_protocol::ids::{AgentId, Cursor, RequestId, Timestamp};
 use demi_protocol::interaction::InteractionRequest;
 use demi_protocol::meta::Origin;
-use demi_protocol::transcript::Transcript;
+use demi_protocol::transcript::{Key as SourceKey, Transcript, key as source_key};
 use demi_render::graphics::Placement;
 use demi_render::selection::{CopyRow, selected_cells};
 use demi_render::theme;
@@ -329,49 +330,49 @@ struct DirectorCreateDialog {
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
+enum NativeSource {
+    Keyed(SourceKey),
+    // The reducer merges these into ToolCall, but navigation distinguishes
+    // both variants if a hydrated page actually contains both.
+    ToolUpdate(SourceKey),
+    // Unkeyed rows use their full serialized payload, not just their text,
+    // kind or a digest. Only those rows take the serialization path.
+    Payload(Arc<str>),
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct TranscriptItemKey {
     at: Timestamp,
-    kind: String,
-    identity: String,
+    source: NativeSource,
     occurrence: usize,
 }
 
-fn transcript_item_keys(entries: &[TranscriptEntry]) -> Vec<TranscriptItemKey> {
-    let mut occurrences = HashMap::<(Timestamp, String, String), usize>::new();
-    entries
-        .iter()
-        .map(|entry| {
-            let value = serde_json::to_value(&entry.update).unwrap_or_default();
-            let kind = value
-                .get("sessionUpdate")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned();
-            let id_field = match kind.as_str() {
-                "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" => {
-                    Some("messageId")
-                }
-                "tool_call" | "tool_call_update" => Some("toolCallId"),
-                "compaction_update" => Some("compactionId"),
-                _ => None,
-            };
-            let identity = id_field
-                .and_then(|field| value.get(field))
-                .and_then(serde_json::Value::as_str)
-                .map(|id| format!("id:{id}"))
-                .unwrap_or_else(|| format!("payload:{value}"));
-            let base = (entry.at, kind.clone(), identity.clone());
-            let occurrence = occurrences.entry(base).or_default();
-            let key = TranscriptItemKey {
-                at: entry.at,
-                kind,
-                identity,
-                occurrence: *occurrence,
-            };
-            *occurrence += 1;
-            key
-        })
-        .collect()
+fn transcript_item_keys(
+    entries: &[TranscriptEntry],
+) -> impl Iterator<Item = TranscriptItemKey> + '_ {
+    let mut occurrences = HashMap::<(Timestamp, NativeSource), usize>::new();
+    entries.iter().map(move |entry| {
+        let source = match source_key(&entry.update) {
+            Some(key) if matches!(&entry.update, SessionUpdate::ToolCallUpdate(_)) => {
+                NativeSource::ToolUpdate(key)
+            }
+            Some(key) => NativeSource::Keyed(key),
+            None => NativeSource::Payload(
+                serde_json::to_value(&entry.update)
+                    .unwrap_or_default()
+                    .to_string()
+                    .into(),
+            ),
+        };
+        let occurrence = occurrences.entry((entry.at, source.clone())).or_default();
+        let key = TranscriptItemKey {
+            at: entry.at,
+            source,
+            occurrence: *occurrence,
+        };
+        *occurrence += 1;
+        key
+    })
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -396,22 +397,37 @@ impl TranscriptContext {
         blocks: &HashMap<u64, ChatBlockKey>,
         previous_max: usize,
     ) -> Self {
-        let keys = transcript_item_keys(entries);
+        let anchor = view.scroll_anchor().map(|anchor| anchor.parts());
+        // Occurrence numbers only depend on earlier rows. Don't scan the tail
+        // or touch native rows at all if every saved position is a chat block.
+        let prefix_len = view
+            .expanded
+            .iter()
+            .copied()
+            .chain(view.focused)
+            .chain(anchor.map(|(id, _)| id))
+            .filter(|id| !blocks.contains_key(id))
+            .filter_map(|id| usize::try_from(id).ok())
+            .filter(|&i| i < entries.len())
+            .max()
+            .map_or(0, |i| i + 1);
+        let keys: Vec<_> = transcript_item_keys(&entries[..prefix_len]).collect();
         let key = |id| {
             blocks
                 .get(&id)
                 .cloned()
                 .map(ViewportKey::Block)
-                .or_else(|| keys.get(id as usize).cloned().map(ViewportKey::Native))
+                .or_else(|| {
+                    keys.get(usize::try_from(id).ok()?)
+                        .cloned()
+                        .map(ViewportKey::Native)
+                })
         };
         Self {
             expanded: view.expanded.iter().copied().filter_map(key).collect(),
             focused: view.focused.and_then(key),
             scroll: view.scroll,
-            anchor: view.scroll_anchor().and_then(|anchor| {
-                let (id, offset) = anchor.parts();
-                Some((key(id)?, offset))
-            }),
+            anchor: anchor.and_then(|(id, offset)| Some((key(id)?, offset))),
             follow_bottom: view.scroll >= previous_max,
         }
     }
@@ -427,8 +443,14 @@ impl TranscriptContext {
         entries: &[TranscriptEntry],
         blocks: &HashMap<u64, ChatBlockKey>,
     ) -> (bool, Option<demi_render::view::ScrollAnchor>) {
-        let indices: HashMap<_, _> = transcript_item_keys(entries)
-            .into_iter()
+        let needs_native = self
+            .expanded
+            .iter()
+            .chain(&self.focused)
+            .chain(self.anchor.iter().map(|(key, _)| key))
+            .any(|key| matches!(key, ViewportKey::Native(_)));
+        let native = if needs_native { entries } else { &[] };
+        let indices: HashMap<_, _> = transcript_item_keys(native)
             .enumerate()
             .map(|(index, key)| (ViewportKey::Native(key), index as u64))
             .chain(
@@ -722,6 +744,9 @@ struct TranscriptState {
     /// The focused agent's entries (the protocol reducer over the page
     /// fetched plus pushed events); `transcript` renders them.
     model: Transcript,
+    /// Row positions touched by the reducer in this feed batch.
+    changed_entries: HashSet<usize>,
+    /// Even a non-row update invalidates pending paint/receipt intents.
     model_changed: bool,
     hydration: Hydration,
     hydrate_due: bool,
@@ -743,6 +768,19 @@ struct TranscriptState {
     images: Images,
     frame_images: Vec<Arc<Placement>>,
     frame_live: Option<HashSet<u32>>,
+}
+
+impl TranscriptState {
+    fn reset_entries(&mut self) {
+        self.view.reset_entries(self.model.entries());
+        self.changed_entries.clear();
+    }
+
+    fn sync_entries(&mut self) {
+        self.view
+            .sync_entries(self.model.entries(), &self.changed_entries);
+        self.changed_entries.clear();
+    }
 }
 
 #[derive(Clone)]
@@ -1380,7 +1418,7 @@ impl App {
                     .map_err(|e| format!("ring bell: {e}"))?;
             }
             if std::mem::take(&mut self.transcript.model_changed) {
-                self.transcript.view.sync(self.transcript.model.entries());
+                self.transcript.sync_entries();
                 self.rebuild_chat_keys();
                 self.dirty = true;
             }
@@ -2595,6 +2633,128 @@ mod tests {
             "nativeId":"native-1", "body": body
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn native_navigation_distinguishes_kinds_timestamps_and_exact_opaque_payloads() {
+        let entry = |at, update| TranscriptEntry {
+            at: Timestamp(at),
+            update: serde_json::from_value(update).unwrap(),
+        };
+        let keyed = |kind| {
+            entry(
+                1,
+                json!({"sessionUpdate": kind, "messageId":"shared", "content":{
+                    "type":"text", "text":"body"
+                }}),
+            )
+        };
+        let opaque = |metadata| {
+            entry(
+                1,
+                json!({"sessionUpdate":"agent_message_chunk", "content":{
+                "type":"text", "text":"body"
+            }, "_meta":{"test": metadata}}),
+            )
+        };
+        let user = keyed("user_message_chunk");
+        let mut at_two = user.clone();
+        at_two.at = Timestamp(2);
+        let entries = [
+            user.clone(),
+            keyed("agent_message_chunk"),
+            keyed("agent_thought_chunk"),
+            entry(
+                1,
+                json!({"sessionUpdate":"tool_call", "toolCallId":"shared", "title":"body"}),
+            ),
+            entry(
+                1,
+                json!({"sessionUpdate":"tool_call_update", "toolCallId":"shared"}),
+            ),
+            entry(
+                1,
+                json!({"sessionUpdate":"compaction_update", "compactionId":"shared", "status":"completed"}),
+            ),
+            opaque(1),
+            opaque(2),
+            at_two,
+            opaque(1),
+            user,
+        ];
+        let keys: HashSet<_> = transcript_item_keys(&entries).collect();
+        assert_eq!(keys.len(), entries.len());
+        assert_eq!(
+            transcript_item_keys(&entries)
+                .map(|key| key.occurrence)
+                .collect::<Vec<_>>(),
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1],
+        );
+    }
+
+    #[test]
+    fn transcript_context_restores_a_changed_duplicate_and_keeps_block_keys_separate() {
+        use demi_protocol::acp::{
+            Content, ContentBlock, ContentChunk, Notice, NoticeSeverity, TextContent, ToolCall,
+            ToolCallContent,
+        };
+
+        let tool = |body| TranscriptEntry {
+            at: Timestamp(1),
+            update: SessionUpdate::ToolCall(ToolCall::new("shared", "tool").content(vec![
+                ToolCallContent::Content(Content::new(ContentBlock::Text(TextContent::new(body)))),
+            ])),
+        };
+        let thought = |body| TranscriptEntry {
+            at: Timestamp(1),
+            update: SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                TextContent::new(body),
+            ))),
+        };
+        let notice = |at, title| TranscriptEntry {
+            at: Timestamp(at),
+            update: SessionUpdate::Notice(Notice::new(NoticeSeverity::Info, title)),
+        };
+        let block = ChatBlockKey {
+            kind: ChatBlockKind::Settlement,
+            id: "settlement".into(),
+        };
+        let entries = [
+            tool("first"),
+            tool("first line\nsecond line"),
+            thought("old"),
+            notice(2, "excerpt"),
+        ];
+        let mut view = TranscriptView::from_entries(&entries);
+        view.expanded.extend([1, 2, 3]);
+        view.focused = Some(1);
+        view.layout(80);
+        view.scroll = view.item_start(1).unwrap() + 1;
+        let previous_max = view.scroll + 1;
+        assert_eq!(view.scroll_anchor().unwrap().parts(), (1, 1));
+        let saved = TranscriptContext::capture(
+            &view,
+            &entries,
+            &HashMap::from([(3, block.clone())]),
+            previous_max,
+        );
+        assert!(
+            !saved.waits_for_index(),
+            "an expanded settlement alone doesn't defer restore"
+        );
+
+        let refreshed = [
+            notice(0, "older"),
+            entries[0].clone(),
+            tool("changed\noutput"),
+            thought("new"),
+            notice(3, "updated excerpt"),
+        ];
+        let (follow, anchor) = saved.restore(&mut view, &refreshed, &HashMap::from([(4, block)]));
+        assert!(!follow);
+        assert_eq!(anchor.unwrap().parts(), (2, 1));
+        assert_eq!(view.focused, Some(2));
+        assert_eq!(view.expanded, HashSet::from([2, 4]));
     }
 
     #[test]

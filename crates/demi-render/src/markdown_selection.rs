@@ -10,14 +10,12 @@ use ratatui::text::Line;
 use tui_markdown::{Options, StyleSheet};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::{DemiStyle, owned};
+use super::DemiStyle;
 use crate::selection::{CopyCell, CopyRow, CopyTable, Row, TableCell};
-use crate::wrap::{wrap_rows, wrap_rows_soft};
+use crate::wrap::{printable, wrap_rows, wrap_rows_soft};
 
-fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n'))
-        .collect()
+fn printable_len(text: &str) -> usize {
+    printable(text).map(char::len_utf8).sum()
 }
 
 /// In the pinned renderer, text events become owned spans, whereas a parser
@@ -38,7 +36,7 @@ fn soft_breaks(line: &Line<'_>) -> Vec<usize> {
         {
             breaks.push(offset);
         }
-        offset += clean(&span.content).len();
+        offset += printable_len(&span.content);
     }
     breaks
 }
@@ -66,7 +64,7 @@ fn cell_parts(line: &Line<'_>) -> Vec<CellPart> {
         .collect();
     let offsets: Vec<_> = std::iter::once(0)
         .chain(line.spans.iter().scan(0, |n, s| {
-            *n += clean(&s.content).len();
+            *n += printable_len(&s.content);
             Some(*n)
         }))
         .collect();
@@ -78,7 +76,7 @@ fn cell_parts(line: &Line<'_>) -> Vec<CellPart> {
                 start: offsets[start],
                 text: line.spans[start..end]
                     .iter()
-                    .map(|s| clean(&s.content))
+                    .flat_map(|s| printable(&s.content))
                     .collect(),
             })
         })
@@ -228,7 +226,7 @@ impl TableMap {
         ranges
     }
 
-    fn wrap(&self, line: Line<'static>, width: usize, ranges: &[SourceRange]) -> Vec<Row> {
+    fn wrap(&self, line: Line<'_>, width: usize, ranges: &[SourceRange]) -> Vec<Row> {
         let mut offset = 0usize;
         wrap_rows(line, width)
             .into_iter()
@@ -267,7 +265,8 @@ impl TableMap {
 
 pub(super) fn rows(document: &str, width: usize, options: &Options<DemiStyle>) -> Vec<Row> {
     let rendered = tui_markdown::from_str_with_options(document, options);
-    // Only tables need a second, natural-width layout to recover logical cells.
+    // Wrapped table cells elide boundary whitespace. Only a natural-width
+    // render retains it along with the renderer's inline text semantics.
     let tables = if rendered.lines.iter().any(|line| border(line, '┌')) {
         logical_tables(
             &tui_markdown::from_str_with_options(document, &Options::new(DemiStyle)).lines,
@@ -289,13 +288,13 @@ pub(super) fn rows(document: &str, width: usize, options: &Options<DemiStyle>) -
         if let Some(map) = &mut table {
             let bottom = border(&line, '└');
             let ranges = map.ranges(&line);
-            out.extend(map.wrap(owned(line), width, &ranges));
+            out.extend(map.wrap(line, width, &ranges));
             if bottom {
                 table = None;
             }
         } else {
             let breaks = soft_breaks(&line);
-            out.extend(wrap_rows_soft(owned(line), width, None, &breaks));
+            out.extend(wrap_rows_soft(line, width, None, &breaks));
         }
     }
     out

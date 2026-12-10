@@ -186,20 +186,14 @@ impl App {
         params: SeeLeadRepliesParams,
         result: Result<(), String>,
     ) {
-        let book = &mut self.project_attention;
-        book.rendered = None;
-        book.due_roots.insert(params.root_id);
+        self.clear_passive_receipt();
+        self.project_attention.due_roots.insert(params.root_id);
         if result.is_ok() {
             if self.transcript.agent.as_ref() == Some(&params.lead_id) {
-                for id in params.ids {
-                    if let Some(entry) = self.chat.replies.get_mut(&id) {
-                        entry.seen = true;
-                    }
-                }
-                self.refresh_chat();
+                self.confirm_passive_receipts(params.ids);
             }
         } else if let Err(error) = result {
-            book.auto_blocked.extend(params.ids);
+            self.project_attention.auto_blocked.extend(params.ids);
             self.notice(
                 Severity::Warning,
                 format!(
@@ -238,21 +232,11 @@ impl App {
 
     /// A marker press suppresses passive receipts, but does not change the painted layout.
     pub(super) fn suppress_layout_receipts(&mut self) {
-        self.project_attention.rendered = None;
+        self.clear_passive_receipt();
         if let Some(id) = &self.transcript.agent {
-            let through = if self.chat.ready {
-                self.chat
-                    .replies
-                    .values()
-                    .map(|entry| entry.reply.result.turn)
-                    .max()
-                    .unwrap_or(0)
-            } else {
-                u32::MAX
-            };
             self.project_attention
                 .layout_only_through
-                .insert(id.clone(), through);
+                .insert(id.clone(), self.latest_chat_reply_turn());
         }
     }
 
@@ -314,8 +298,12 @@ impl App {
         self.discard_indicator_intent();
     }
 
-    pub(super) fn clear_project_paint(&mut self) {
+    pub(super) fn clear_passive_receipt(&mut self) {
         self.project_attention.rendered = None;
+    }
+
+    pub(super) fn clear_project_paint(&mut self) {
+        self.clear_passive_receipt();
         self.invalidate_chat_paint();
     }
 

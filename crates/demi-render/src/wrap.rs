@@ -3,6 +3,7 @@
 use crate::selection::{CopyRow, Row};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -19,47 +20,54 @@ fn hang(text: &str) -> usize {
     }
 }
 
+pub(crate) fn printable(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\t' | '\n'))
+}
+
 // Flatten before grapheme segmentation: a styled span boundary need not be a grapheme boundary.
-fn source_units(line: &Line<'_>) -> Vec<(String, Style)> {
+fn flatten(line: &Line<'_>) -> (String, Vec<(usize, Style)>) {
     let mut text = String::new();
-    let mut styles = Vec::new();
-    for sp in &line.spans {
-        let start = text.len();
-        for c in sp.content.chars() {
-            match c {
-                '\t' => text.push('\t'),
-                '\n' => text.push('\n'),
-                c if c.is_control() => {}
-                c => text.push(c),
-            }
-        }
-        styles.push((start, text.len(), sp.style));
-    }
+    let styles = line
+        .spans
+        .iter()
+        .map(|span| {
+            text.extend(printable(&span.content));
+            (text.len(), span.style)
+        })
+        .collect();
+    (text, styles)
+}
+
+// Display grapheme, style, and the corresponding source bytes (usually borrowed).
+type Glyph<'a> = (&'a str, Style, Cow<'a, str>);
+
+fn glyphs<'a>(text: &'a str, styles: &[(usize, Style)], soft_breaks: &[usize]) -> Vec<Glyph<'a>> {
+    let mut out = Vec::new();
     let mut i = 0;
-    text.grapheme_indices(true)
-        .map(|(offset, g)| {
-            while i + 1 < styles.len() && offset >= styles[i].1 {
-                i += 1;
-            }
-            (g.to_owned(), styles[i].2)
-        })
-        .collect()
+    for (offset, g) in text.grapheme_indices(true) {
+        while offset >= styles[i].0 {
+            i += 1;
+        }
+        let style = styles[i].1;
+        if g == "\t" {
+            // A tab displays as four spaces but remains one source character.
+            out.push((" ", style, Cow::Borrowed("\t")));
+            out.extend(std::iter::repeat_n((" ", style, Cow::Borrowed("")), 3));
+        } else {
+            let source = match g.strip_prefix(' ') {
+                Some(rest) if soft_breaks.binary_search(&offset).is_ok() => {
+                    Cow::Owned(format!("\n{rest}"))
+                }
+                _ => Cow::Borrowed(g),
+            };
+            out.push((g, style, source));
+        }
+    }
+    out
 }
 
-fn units(line: &Line<'_>) -> Vec<(String, Style)> {
-    source_units(line)
-        .into_iter()
-        .flat_map(|(g, style)| {
-            if g == "\t" {
-                vec![(" ".to_owned(), style); 4]
-            } else {
-                vec![(g, style)]
-            }
-        })
-        .collect()
-}
-
-pub(crate) fn wrap_rows(line: Line<'static>, width: usize) -> Vec<Row> {
+pub(crate) fn wrap_rows(line: Line<'_>, width: usize) -> Vec<Row> {
     wrap_rows_indent(line, width, None)
 }
 
@@ -88,17 +96,13 @@ pub fn wrap_line_indent(
         .collect()
 }
 
-pub(crate) fn wrap_rows_indent(
-    line: Line<'static>,
-    width: usize,
-    indent: Option<usize>,
-) -> Vec<Row> {
+pub(crate) fn wrap_rows_indent(line: Line<'_>, width: usize, indent: Option<usize>) -> Vec<Row> {
     wrap_rows_soft(line, width, indent, &[])
 }
 
 /// Markdown's parser soft breaks display as spaces but retain source newlines.
 pub(crate) fn wrap_rows_soft(
-    line: Line<'static>,
+    line: Line<'_>,
     width: usize,
     indent: Option<usize>,
     soft_breaks: &[usize],
@@ -106,9 +110,11 @@ pub(crate) fn wrap_rows_soft(
     if width == 0 {
         return Vec::new();
     }
-    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     let indent = indent
-        .unwrap_or_else(|| hang(&text))
+        .unwrap_or_else(|| {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            hang(&text)
+        })
         .min(width / 2)
         .min(width.saturating_sub(2));
     let mut out = Vec::new();
@@ -123,29 +129,8 @@ pub(crate) fn wrap_rows_soft(
             copy: std::mem::take(copy),
         });
     };
-    // A tab displays as four spaces but remains one source character.
-    let mut offset = 0;
-    let glyphs: Vec<_> = source_units(&line)
-        .into_iter()
-        .flat_map(|(g, style)| {
-            let source = if soft_breaks.binary_search(&offset).is_ok() && g.starts_with(' ') {
-                format!("\n{}", &g[1..])
-            } else {
-                g.clone()
-            };
-            offset += g.len();
-            if g == "\t" {
-                vec![
-                    (" ".to_owned(), style, "\t".to_owned()),
-                    (" ".to_owned(), style, String::new()),
-                    (" ".to_owned(), style, String::new()),
-                    (" ".to_owned(), style, String::new()),
-                ]
-            } else {
-                vec![(g, style, source)]
-            }
-        })
-        .collect();
+    let (text, styles) = flatten(&line);
+    let glyphs = glyphs(&text, &styles, soft_breaks);
     let mut i = 0;
     while i < glyphs.len() {
         if glyphs[i].0 == "\n" {
@@ -175,8 +160,8 @@ pub(crate) fn wrap_rows_soft(
                 continue;
             }
         }
-        for (g, style, source) in &glyphs[i..end] {
-            let g = if g.width() > width { "�" } else { g.as_str() };
+        for &(g, style, ref source) in &glyphs[i..end] {
+            let g = if g.width() > width { "�" } else { g };
             if w + g.width() > width {
                 flush(&mut out, &mut cur, &mut copy, false);
                 w = 0;
@@ -191,7 +176,7 @@ pub(crate) fn wrap_rows_soft(
                 }
                 continuation = false;
             }
-            cur.push(Span::styled(g.to_owned(), *style));
+            cur.push(Span::styled(g.to_owned(), style));
             copy.push(source, w, g.width());
             w += g.width();
         }
@@ -212,18 +197,19 @@ pub fn truncate(line: Line<'static>, width: usize) -> Line<'static> {
     if width == 0 {
         return Line::default();
     }
-    let glyphs = units(&line);
-    let total: usize = glyphs.iter().map(|(g, _)| g.width()).sum();
-    let clipped = total > width || glyphs.iter().any(|(g, _)| g == "\n");
+    let (text, styles) = flatten(&line);
+    let glyphs = glyphs(&text, &styles, &[]);
+    let total: usize = glyphs.iter().map(|(g, ..)| g.width()).sum();
+    let clipped = total > width || glyphs.iter().any(|&(g, ..)| g == "\n");
     let limit = width.saturating_sub(usize::from(clipped));
     let mut used = 0;
     let mut spans = Vec::new();
-    for (g, style) in glyphs {
+    for (g, style, _) in glyphs {
         if g == "\n" || used + g.width() > limit {
             break;
         }
         used += g.width();
-        spans.push(Span::styled(g, style));
+        spans.push(Span::styled(g.to_owned(), style));
     }
     if clipped {
         spans.push(Span::raw(crate::theme::ELLIPSIS));

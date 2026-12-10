@@ -72,7 +72,7 @@ fn rich_app(selected: &str) -> App {
 
 fn with_entries(app: &mut App, entries: Vec<TranscriptEntry>) {
     app.transcript.model = Transcript::from_entries(entries);
-    app.transcript.view.sync(app.transcript.model.entries());
+    app.transcript.reset_entries();
     app.rebuild_chat_keys();
 }
 
@@ -182,17 +182,10 @@ fn chat_baseline(
 fn load_unseen(app: &mut App, replies: Vec<LeadReply>) {
     app.project_new_loaded("root".into(), Ok(vec!["lead".into()]));
     let request = chat_request(app);
-    chat_baseline(app, request, replies, false);
+    chat_baseline(app, request, replies.clone(), false);
     if let Some(Work::ChatState(request)) = app.project_work() {
         // Confirm fallback keys requested by the first response independently.
-        // The bounded latest records stay cached while exact key subsets load.
-        let reply_cache = app
-            .chat
-            .replies
-            .values()
-            .map(|entry| entry.reply.clone())
-            .collect();
-        chat_baseline(app, request, reply_cache, false);
+        chat_baseline(app, request, replies, false);
     }
 }
 
@@ -338,6 +331,10 @@ fn matching_nontruncated_reply_clears_only_with_a_painted_live_tail() {
         draw(&mut app, 80, 24).contains("Complete answer"),
         "passive receipt never folds"
     );
+    assert!(
+        app.project_attention.rendered.is_none(),
+        "the ack is visible before the reread"
+    );
     app.project_new_loaded("root".into(), Ok(vec![]));
     assert!(!app.lead_has_new(&"root".into(), &"lead".into()));
 }
@@ -401,6 +398,137 @@ fn recent_page_alone_is_not_unique_source_evidence() {
     assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
     select_latest(&mut app);
     assert!(explicit(&mut app).lead_receipt.is_none());
+}
+
+#[test]
+fn a_failed_read_and_an_earlier_visit_do_not_confirm_the_current_message() {
+    let mut app = rich_app("lead");
+    with_entries(&mut app, vec![entry("message", "Complete answer")]);
+    let previous = chat_request(&mut app);
+    app.reset_chat();
+    app.rebuild_chat_keys();
+    let current = chat_request(&mut app);
+    app.chat_state_loaded(current, Err("read failed".into()));
+    chat_baseline(
+        &mut app,
+        previous,
+        vec![reply(
+            1,
+            "settlement",
+            Some("message"),
+            "Complete answer",
+            false,
+        )],
+        false,
+    );
+    draw(&mut app, 80, 24);
+    assert!(app.project_attention.rendered.is_none());
+    select_latest(&mut app);
+    key(&mut app, KeyCode::Enter);
+    assert_no_chat_write(&mut app);
+}
+
+#[test]
+fn a_mixed_query_cannot_turn_a_settlement_match_into_a_unique_assistant_match() {
+    let mut app = rich_app("lead");
+    with_entries(&mut app, vec![entry("message", "Complete answer")]);
+    let mut request = chat_request(&mut app);
+    request.params.keys.push(demi_protocol::chat::ChatBlockKey {
+        kind: ChatBlockKind::Settlement,
+        id: "settlement".into(),
+    });
+    chat_baseline(
+        &mut app,
+        request,
+        vec![reply(
+            1,
+            "settlement",
+            Some("message"),
+            "Complete answer",
+            false,
+        )],
+        false,
+    );
+    draw(&mut app, 80, 24);
+    assert!(app.project_attention.rendered.is_none());
+    select_latest(&mut app);
+    assert!(explicit(&mut app).lead_receipt.is_none());
+}
+
+#[test]
+fn recent_snapshot_can_update_seen_or_disprove_an_unrequested_exact_link() {
+    let exact = reply(1, "settlement", Some("message"), "Complete answer", false);
+    let reuse = reply(2, "reuse", Some("message"), "Other answer", false);
+    for (recent, expected_receipt) in [(exact.clone(), Some("settlement".into())), (reuse, None)] {
+        let mut app = rich_app("lead");
+        let mut entries = (0..demi_protocol::chat::MAX_CHAT_KEYS)
+            .map(|n| entry(&format!("earlier-{n:02}"), "Previous answer"))
+            .collect::<Vec<_>>();
+        entries.push(entry("message", "Complete answer"));
+        with_entries(&mut app, entries);
+        for _ in 0..2 {
+            let request = chat_request(&mut app);
+            chat_baseline(&mut app, request, vec![exact.clone()], false);
+        }
+        app.refresh_chat();
+        let request = chat_request(&mut app);
+        assert!(!request.params.keys.iter().any(|key| key.id == "message"));
+        draw(&mut app, 80, 24);
+        assert!(app.project_attention.rendered.is_some());
+        app.chat_state_loaded(
+            request,
+            Ok(ChatState {
+                all_activity: false,
+                read: vec![],
+                unread: vec![],
+                lead: Some(ChatLeadState {
+                    root_id: "root".into(),
+                    replies: vec![],
+                    recent: vec![LeadReplyHistoryItem {
+                        reply: recent,
+                        seen: true,
+                    }],
+                }),
+            }),
+        );
+        draw(&mut app, 80, 24);
+        assert!(app.project_attention.rendered.is_none());
+        select_latest(&mut app);
+        assert_eq!(explicit(&mut app).lead_receipt, expected_receipt);
+    }
+}
+
+#[test]
+fn chat_read_revokes_old_tail_paint_when_unique_source_link_disappears() {
+    let mut app = rich_app("lead");
+    with_entries(&mut app, vec![entry("message", "Complete answer")]);
+    let exact = reply(1, "settlement", Some("message"), "Complete answer", false);
+    load_unseen(&mut app, vec![exact.clone()]);
+    app.refresh_chat();
+    let request = chat_request(&mut app);
+    draw(&mut app, 80, 24);
+    assert!(app.project_attention.rendered.is_some());
+    app.chat_state_loaded(
+        request,
+        Ok(ChatState {
+            all_activity: false,
+            read: vec![],
+            unread: vec![],
+            lead: Some(ChatLeadState {
+                root_id: "root".into(),
+                // The read lost its uniqueness proof although the old result
+                // still appears on the bounded page and the paint hasn't changed.
+                replies: vec![],
+                recent: vec![LeadReplyHistoryItem {
+                    reply: exact,
+                    seen: false,
+                }],
+            }),
+        }),
+    );
+    assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
+    draw(&mut app, 80, 24);
+    assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
 }
 
 #[test]

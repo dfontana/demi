@@ -22,7 +22,7 @@ CREATE INDEX IF NOT EXISTS lead_replies_unseen ON lead_replies(root_id, lead_id,
 ";
 
 /// Determine the live lane by relation, never by name, workspace or depth alone.
-fn live_root(c: &Connection, lead: &AgentId) -> rusqlite::Result<Option<AgentId>> {
+pub(super) fn live_root(c: &Connection, lead: &AgentId) -> rusqlite::Result<Option<AgentId>> {
     c.query_row(
         "SELECT root.id FROM agents child JOIN agents root ON child.parent_id = root.id
          WHERE child.id = ?1 AND child.role = ?2 AND root.role = ?3 AND root.parent_id IS NULL",
@@ -41,6 +41,54 @@ fn require_lane(
         return Err("project lead lane is unavailable".into());
     }
     Ok(())
+}
+
+const REPLY_ROWS: &str = "SELECT v.delivery_id, d.payload, v.seen
+    FROM lead_replies v JOIN deliveries d ON v.delivery_id=d.id
+    WHERE v.root_id=?1 AND v.lead_id=?2";
+
+fn decode_reply(r: &rusqlite::Row<'_>) -> rusqlite::Result<LeadReplyHistoryItem> {
+    Ok(LeadReplyHistoryItem {
+        reply: LeadReply {
+            id: DeliveryId(r.get(0)?),
+            result: from_json(&r.get::<_, String>(1)?)?,
+        },
+        seen: r.get(2)?,
+    })
+}
+
+pub(super) fn exact_reply(
+    c: &Connection,
+    root: &AgentId,
+    lead: &AgentId,
+    delivery: &DeliveryId,
+) -> rusqlite::Result<Option<LeadReplyHistoryItem>> {
+    c.query_row(
+        &format!("{REPLY_ROWS} AND v.delivery_id=?3"),
+        params![root.0, lead.0, delivery.0],
+        decode_reply,
+    )
+    .optional()
+}
+
+pub(super) fn bounded_replies(
+    c: &Connection,
+    root: &AgentId,
+    lead: &AgentId,
+    before_turn: i64,
+    limit: usize,
+    unseen: bool,
+) -> rusqlite::Result<Vec<LeadReplyHistoryItem>> {
+    // Keep a literal predicate so SQLite can use the partial unseen index.
+    let unseen_filter = if unseen { " AND v.seen=0" } else { "" };
+    let mut q = c.prepare(&format!(
+        "{REPLY_ROWS}{unseen_filter} AND v.turn<?3 ORDER BY v.turn DESC LIMIT ?4"
+    ))?;
+    q.query_map(
+        params![root.0, lead.0, before_turn, limit as i64],
+        decode_reply,
+    )?
+    .collect()
 }
 
 /// Called only for a newly inserted, nonempty successful reply in the settlement
@@ -88,56 +136,18 @@ impl Registry {
     }
 
     pub(crate) fn lead_replies(&self, p: LeadRepliesParams) -> Result<LeadReplyPage> {
-        self.with_tx(|tx| {
-            require_lane(tx, &p.root_id, &p.lead_id)?;
-            let boundary = match p.before {
-                None => i64::MAX,
-                Some(id) => tx
-                    .query_row(
-                        "SELECT turn FROM lead_replies
-                         WHERE root_id=?1 AND lead_id=?2 AND delivery_id=?3",
-                        params![p.root_id.0, p.lead_id.0, id.0],
-                        |r| r.get::<_, i64>(0),
-                    )
-                    .optional()?
-                    .ok_or("lead reply cursor is unavailable in this lane")?,
-            };
-            let mut q = tx.prepare(
-                "SELECT v.delivery_id, d.payload
-                 FROM lead_replies v JOIN deliveries d ON v.delivery_id=d.id
-                 WHERE v.root_id=?1 AND v.lead_id=?2 AND v.seen=0 AND v.turn<?3
-                 ORDER BY v.turn DESC LIMIT ?4",
-            )?;
-            let mut replies = q
-                .query_map(
-                    params![
-                        p.root_id.0,
-                        p.lead_id.0,
-                        boundary,
-                        MAX_LEAD_REPLY_BATCH as i64 + 1
-                    ],
-                    |r| {
-                        Ok(LeadReply {
-                            id: DeliveryId(r.get(0)?),
-                            result: from_json(&r.get::<_, String>(1)?)?,
-                        })
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let older_before = if replies.len() > MAX_LEAD_REPLY_BATCH {
-                replies.truncate(MAX_LEAD_REPLY_BATCH);
-                replies.last().map(|r| r.id.clone())
-            } else {
-                None
-            };
-            Ok(LeadReplyPage {
-                replies,
-                older_before,
-            })
+        let page = self.lead_reply_page(p, true)?;
+        Ok(LeadReplyPage {
+            replies: page.replies.into_iter().map(|item| item.reply).collect(),
+            older_before: page.older_before,
         })
     }
 
     pub(crate) fn lead_reply_history(&self, p: LeadRepliesParams) -> Result<LeadReplyHistoryPage> {
+        self.lead_reply_page(p, false)
+    }
+
+    fn lead_reply_page(&self, p: LeadRepliesParams, unseen: bool) -> Result<LeadReplyHistoryPage> {
         self.with_tx(|tx| {
             require_lane(tx, &p.root_id, &p.lead_id)?;
             let boundary = match p.before {
@@ -152,31 +162,14 @@ impl Registry {
                     .optional()?
                     .ok_or("lead reply cursor is unavailable in this lane")?,
             };
-            let mut q = tx.prepare(
-                "SELECT v.delivery_id, d.payload, v.seen
-                 FROM lead_replies v JOIN deliveries d ON v.delivery_id=d.id
-                 WHERE v.root_id=?1 AND v.lead_id=?2 AND v.turn<?3
-                 ORDER BY v.turn DESC LIMIT ?4",
+            let mut replies = bounded_replies(
+                tx,
+                &p.root_id,
+                &p.lead_id,
+                boundary,
+                MAX_LEAD_REPLY_BATCH + 1,
+                unseen,
             )?;
-            let mut replies = q
-                .query_map(
-                    params![
-                        p.root_id.0,
-                        p.lead_id.0,
-                        boundary,
-                        MAX_LEAD_REPLY_BATCH as i64 + 1
-                    ],
-                    |r| {
-                        Ok(LeadReplyHistoryItem {
-                            reply: LeadReply {
-                                id: DeliveryId(r.get(0)?),
-                                result: from_json(&r.get::<_, String>(1)?)?,
-                            },
-                            seen: r.get(2)?,
-                        })
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
             let older_before = if replies.len() > MAX_LEAD_REPLY_BATCH {
                 replies.truncate(MAX_LEAD_REPLY_BATCH);
                 replies.last().map(|r| r.reply.id.clone())

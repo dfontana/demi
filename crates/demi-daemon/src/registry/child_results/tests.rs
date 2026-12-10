@@ -1,5 +1,6 @@
 use super::*;
 use crate::daemon::test_support::{director_record, record as worker, temp_registry};
+use crate::registry::AgentRecord;
 use demi_adapters::driver::Settlement;
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::ids::Timestamp;
@@ -85,6 +86,13 @@ fn only_a_new_canonical_child_settlement_on_a_frozen_two_edge_lane_qualifies() {
     // No source ID is a legacy/uncorrelated result, not evidence to backfill.
     settle(&reg, &nested, 2, "legacy", None);
     let legacy = pending_id(&reg, &nested, 2);
+    assert!(
+        !reg.exact_live_child_result(&lead.id, &nested.id, &legacy)
+            .unwrap()
+    );
+
+    // A duplicate settlement carrying a source now cannot upgrade that delivery.
+    settle(&reg, &nested, 2, "later input", Some("assistant-2"));
     assert!(
         !reg.exact_live_child_result(&lead.id, &nested.id, &legacy)
             .unwrap()

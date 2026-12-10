@@ -70,8 +70,12 @@ pub enum ItemBody {
     },
     /// Markdown.
     Assistant(String),
-    /// A selected reply in an alternate, presentation-only transcript view.
-    Reply(Reply),
+    /// Literal fallback text from the project settlement index, not a live reply.
+    IndexedExcerpt {
+        label: String,
+        reason: String,
+        text: String,
+    },
     /// An image in a user or agent message.
     Image(Image),
     /// Collapsed to one tool-style row; expands like a tool.
@@ -85,19 +89,6 @@ pub enum ItemBody {
         text: String,
     },
 }
-#[derive(PartialEq, Eq)]
-pub struct Reply {
-    pub label: String,
-    pub read: bool,
-    pub body: ReplyBody,
-}
-
-#[derive(PartialEq, Eq)]
-pub enum ReplyBody {
-    Markdown(String),
-    Indexed { label: String, text: String },
-}
-
 #[derive(PartialEq, Eq)]
 pub struct Item {
     pub id: ItemId,

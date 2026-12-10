@@ -562,7 +562,7 @@ fn reply_matches_exact_earlier_live_source_or_stays_neutral_without_history() {
     // Revising only the source also invalidates the unchanged cached reply.
     let mut replaced = entries.to_vec();
     replaced[1] = msg(true, "u1", "Legacy now", DemiMeta::default());
-    v.sync(&replaced);
+    v.sync_entries(&replaced, &HashSet::from([1]));
     v.layout(60);
     assert_ne!(rail(&v, 1), Some(Color::Rgb(86, 148, 159)));
     assert_eq!(rail(&v, 2), Some(Color::Indexed(248)));
@@ -580,7 +580,7 @@ fn reply_matches_exact_earlier_live_source_or_stays_neutral_without_history() {
             ..Default::default()
         },
     );
-    v.sync(&replaced);
+    v.sync_entries(&replaced, &HashSet::from([1]));
     v.layout(60);
     assert_eq!(rail(&v, 2), Some(Color::Indexed(248)));
     assert!(!v.rows[extent(&v, 2).start].to_string().contains(" · re "));
@@ -595,8 +595,10 @@ fn duplicate_sources_leave_one_native_reply_and_no_false_group() {
         reply("reply", "same", "One director reply"),
         source("same", "Other matching body"),
     ];
-    let mut v = TranscriptView::from_entries(&entries);
+    let mut v = TranscriptView::from_entries(&entries[..2]);
     general(&mut v, "Demi", "Atlas", false);
+    assert!(plain(v.layout(60)).join("\n").contains("Demi · re Atlas"));
+    v.sync_entries(&entries, &HashSet::new());
     let text = plain(v.layout(60)).join("\n");
     assert_eq!(text.matches("One director reply").count(), 1);
     assert_eq!(text.matches("First matching body").count(), 1);
@@ -662,7 +664,7 @@ fn cached_image_placements_survive_reflatten_and_clear_at_zero_width() {
 }
 
 #[test]
-fn sync_replacement_and_shrink_cannot_reuse_old_lines_or_hits() {
+fn resetting_the_snapshot_cannot_reuse_old_lines_or_hits() {
     let entry = |text: &str| TranscriptEntry {
         at: Timestamp(1),
         update: SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
@@ -671,13 +673,19 @@ fn sync_replacement_and_shrink_cannot_reuse_old_lines_or_hits() {
     };
     let mut v = TranscriptView::from_entries(&[entry("old"), entry("tail")]);
     assert_eq!(plain(v.layout(40)), ["old", "tail"]);
-    v.sync(&[entry("replacement"), entry("tail")]);
+    let replacement = [entry("replacement"), entry("tail")];
+    v.sync_entries(&replacement, &HashSet::from([0, 1]));
     assert_eq!(plain(v.layout(40)), ["replacement", "tail"]);
-    v.sync(&[entry("short")]);
+    assert_eq!(v.items[0].rev, 1);
+    assert_eq!(
+        v.items[1].rev, 0,
+        "equivalent projected content stays cached"
+    );
+    v.reset_entries(&[entry("short")]);
     assert_eq!(plain(v.layout(40)), ["short"]);
     assert_eq!(v.hit(0), Some(Hit::Item(0)));
     assert_eq!(v.hit(1), None);
-    v.sync(&[]);
+    v.reset_entries(&[]);
     assert!(v.layout(40).is_empty());
     assert_eq!(v.hit(0), None);
 }
@@ -1097,14 +1105,11 @@ fn indexed_reply_fallbacks_append_in_quiet_keep_ids_and_never_prove_body_visibil
     let fallback = |text: &str| Item {
         id: fallback_id,
         rev: 0,
-        body: ItemBody::Reply(Reply {
+        body: ItemBody::IndexedExcerpt {
             label: "Atlas · turn 7".into(),
-            read: false,
-            body: ReplyBody::Indexed {
-                label: "Rich reply unavailable · indexed excerpt".into(),
-                text: text.into(),
-            },
-        }),
+            reason: "Rich reply unavailable · indexed excerpt".into(),
+            text: text.into(),
+        },
     };
     let mut v = TranscriptView::from_entries(std::slice::from_ref(&first));
     let excerpt = "exact fallback line one\nexact fallback line two";
@@ -1167,8 +1172,8 @@ fn indexed_reply_fallbacks_append_in_quiet_keep_ids_and_never_prove_body_visibil
     let visible = plain(v.visible(body_len)).join("\n");
     assert!(visible.contains("first paragraph") && visible.contains("second paragraph"));
 
-    // The candidate list is independent from positional `sync()` entries.
-    v.sync(&[first, later]);
+    // The candidate list is independent from positional entries.
+    v.sync_entries(&[first, later], &HashSet::new());
     assert_eq!(
         v.items.iter().map(|item| item.id).collect::<Vec<_>>(),
         [0, 1]

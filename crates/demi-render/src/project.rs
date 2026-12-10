@@ -42,16 +42,28 @@ impl Scope {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) enum Activity {
     /// Keep unverified candidates too: a matching loaded ID is not absent
     /// history, and a sibling with the same typed ID makes folding ambiguous.
     Source {
-        key: ChatBlockKey,
+        // User and tool entries without a valid key are still source candidates,
+        // so they cannot be selected as ordinary assistant chat blocks.
+        key: Option<ChatBlockKey>,
         project: Option<ProjectResultProvenance>,
     },
     Reply(ProjectReplyContext),
     /// An actual agent-authored transcript message without a proven reply edge.
     Agent,
+}
+
+impl Activity {
+    pub fn source_key(&self) -> Option<&ChatBlockKey> {
+        match self {
+            Self::Source { key, .. } => key.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// The projection is in the per-item cache key. A rename, mode/scope change,
@@ -83,7 +95,7 @@ impl SourceIndex {
         let mut index = Self::default();
         let mut first = HashMap::new();
         for (&id, activity) in activities {
-            let Activity::Source { key, .. } = activity else {
+            let Some(key) = activity.source_key() else {
                 continue;
             };
             index
@@ -105,7 +117,7 @@ impl SourceIndex {
         activity: Option<&'a Activity>,
     ) -> Option<(&'a ChatBlockKey, &'a ProjectResultProvenance)> {
         let Some(Activity::Source {
-            key,
+            key: Some(key),
             project: Some(project),
         }) = activity
         else {

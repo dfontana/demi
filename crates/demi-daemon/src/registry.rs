@@ -589,9 +589,8 @@ impl Registry {
                 while !text.is_char_boundary(end) { end -= 1; }
                 text.truncate(end);
             }
-            let source_message_id = s.source_message_id.clone();
             let result = AgentResult {
-                source_message_id: source_message_id.clone(),
+                source_message_id: s.source_message_id,
                 id: a.id.clone(), name: a.name.clone(), turn, status: s.status,
                 text, truncated, error: s.error, usage: s.usage, session: Some(a.session_ref.clone()), owner_prompt, settled_at: at,
             };
@@ -599,13 +598,7 @@ impl Registry {
             let inserted = tx.execute("INSERT OR IGNORE INTO deliveries(id, worker_id, parent_id, turn, launch_n, settle_seq, payload, full_text, state) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![delivery, a.id.0, a.parent_id.as_ref().map(|p| &p.0), turn, launch, seq as i64, to_json(&result), s.text, DeliveryState::Pending])?;
             if inserted == 1 {
-                child_results::record(
-                    &tx,
-                    a,
-                    turn,
-                    &delivery,
-                    source_message_id.as_deref(),
-                )?;
+                child_results::record(&tx, a.parent_id.as_ref(), &delivery, &result)?;
                 if result.status == TurnStatus::Done && !s.text.trim().is_empty() {
                     lead_replies::record(&tx, &a.id, turn, &delivery)?;
                 }

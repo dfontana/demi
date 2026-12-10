@@ -26,8 +26,10 @@ pub fn verified_wait_project(tool: &ToolCall) -> Option<ProjectResultProvenance>
     DemiMeta::read(tool.meta.as_ref()).project_result
 }
 
+/// Coalescing identity, not proof of a unique row or of receipt eligibility.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Key {
+#[non_exhaustive]
+pub enum Key {
     User(String),
     Agent(String),
     Thought(String),
@@ -46,9 +48,9 @@ impl Transcript {
         &self.entries
     }
 
-    /// Applies one live update. Updates with no transcript meaning (usage,
-    /// commands, session info) are ignored.
-    pub fn apply(&mut self, at: Timestamp, update: &SessionUpdate) {
+    /// Applies one live update and reports the position it touched, if any.
+    /// An in-place tool patch may report a position even if its fields were equal.
+    pub fn apply(&mut self, at: Timestamp, update: &SessionUpdate) -> Option<usize> {
         let key = key(update);
         let existing = key.as_ref().and_then(|k| self.index.get(k)).copied();
         match update {
@@ -56,44 +58,53 @@ impl Transcript {
             | SessionUpdate::AgentMessageChunk(_)
             | SessionUpdate::AgentThoughtChunk(_) => self.chunk(at, update, key, existing),
             SessionUpdate::ToolCall(_) | SessionUpdate::CompactionUpdate(_) => match existing {
-                Some(i) => self.entries[i].update = update.clone(),
-                None => self.push(key, at, update.clone()),
+                Some(i) if &self.entries[i].update == update => None,
+                Some(i) => {
+                    self.entries[i].update = update.clone();
+                    Some(i)
+                }
+                None => Some(self.push(key, at, update.clone())),
             },
             SessionUpdate::ToolCallUpdate(u) => {
                 match existing {
                     Some(i) => {
-                        if let SessionUpdate::ToolCall(t) = &mut self.entries[i].update {
-                            t.update(u.fields.clone());
-                            // A witness belongs to this return, not to every
-                            // subsequent output on the same tool call ID.
-                            // A sliced/orphan update cannot supply it either.
-                            if t.name.as_deref() == Some("wait")
-                                && (u.fields.status.is_some() || u.fields.content.is_some())
-                            {
-                                let mut meta = DemiMeta::read(t.meta.as_ref());
-                                let project = (u.fields.status == Some(ToolCallStatus::Completed)
-                                    && u.fields.content.is_some())
-                                .then(|| DemiMeta::read(u.meta.as_ref()).project_result)
-                                .flatten();
-                                if project != meta.project_result {
-                                    meta.project_result = project;
-                                    meta.write(&mut t.meta);
-                                }
+                        let SessionUpdate::ToolCall(t) = &mut self.entries[i].update else {
+                            return None;
+                        };
+                        if u.fields == Default::default() {
+                            return None;
+                        }
+                        t.update(u.fields.clone());
+                        // A witness belongs to this return, not to every
+                        // subsequent output on the same tool call ID.
+                        // A sliced/orphan update cannot supply it either.
+                        if t.name.as_deref() == Some("wait")
+                            && (u.fields.status.is_some() || u.fields.content.is_some())
+                        {
+                            let mut meta = DemiMeta::read(t.meta.as_ref());
+                            let project = (u.fields.status == Some(ToolCallStatus::Completed)
+                                && u.fields.content.is_some())
+                            .then(|| DemiMeta::read(u.meta.as_ref()).project_result)
+                            .flatten();
+                            if project != meta.project_result {
+                                meta.project_result = project;
+                                meta.write(&mut t.meta);
                             }
                         }
+                        Some(i)
                     }
                     // An update for a call we never saw starts one.
                     None => {
                         let mut t = ToolCall::new(u.tool_call_id.clone(), "");
                         t.update(u.fields.clone());
-                        self.push(key, at, SessionUpdate::ToolCall(t));
+                        Some(self.push(key, at, SessionUpdate::ToolCall(t)))
                     }
                 }
             }
             SessionUpdate::Plan(_) | SessionUpdate::Notice(_) => {
-                self.push(None, at, update.clone())
+                Some(self.push(None, at, update.clone()))
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -111,10 +122,11 @@ impl Transcript {
 
     /// Puts an earlier page's entries before these. A page boundary never
     /// splits a message or tool call, so the pages are joined as they are.
-    pub fn prepend(&mut self, older: &[TranscriptEntry]) {
-        let mut entries = older.to_vec();
-        entries.append(&mut self.entries);
-        *self = Transcript::from_entries(entries);
+    pub fn prepend(&mut self, mut older: Vec<TranscriptEntry>) {
+        if !older.is_empty() {
+            older.append(&mut self.entries);
+            *self = Transcript::from_entries(older);
+        }
     }
 
     fn reindex(&mut self) {
@@ -126,11 +138,13 @@ impl Transcript {
         }
     }
 
-    fn push(&mut self, key: Option<Key>, at: Timestamp, update: SessionUpdate) {
+    fn push(&mut self, key: Option<Key>, at: Timestamp, update: SessionUpdate) -> usize {
+        let i = self.entries.len();
         if let Some(k) = key {
-            self.index.insert(k, self.entries.len());
+            self.index.insert(k, i);
         }
         self.entries.push(TranscriptEntry { at, update });
+        i
     }
 
     /// Appends text chunks to the entry with the same message id; anything
@@ -141,7 +155,7 @@ impl Transcript {
         update: &SessionUpdate,
         key: Option<Key>,
         existing: Option<usize>,
-    ) {
+    ) -> Option<usize> {
         // A settled reply can be attributed only after its text has already
         // streamed. Its zero-text metadata patch must never create a row.
         if let SessionUpdate::AgentMessageChunk(patch) = update
@@ -156,25 +170,31 @@ impl Transcript {
                 if meta.project_reply_to.is_none() {
                     meta.project_reply_to = Some(context);
                     meta.write(&mut chunk.meta);
+                    return Some(i);
                 }
             }
-            return;
+            return None;
         }
         let Some(i) = existing else {
-            return self.push(key, at, update.clone());
+            return Some(self.push(key, at, update.clone()));
         };
         let (Some(new), Some(old)) = (chunk_text(update), chunk_mut(&mut self.entries[i].update))
         else {
-            return self.push(None, at, update.clone());
+            return Some(self.push(None, at, update.clone()));
         };
         match old {
-            ContentBlock::Text(t) => t.text.push_str(&new),
-            _ => self.push(None, at, update.clone()),
+            ContentBlock::Text(_) if new.is_empty() => None,
+            ContentBlock::Text(t) => {
+                t.text.push_str(new);
+                Some(i)
+            }
+            _ => Some(self.push(None, at, update.clone())),
         }
     }
 }
 
-fn key(u: &SessionUpdate) -> Option<Key> {
+/// The key used by the transcript reducer; hydrated pages may repeat it.
+pub fn key(u: &SessionUpdate) -> Option<Key> {
     Some(match u {
         SessionUpdate::UserMessageChunk(c) => Key::User(c.message_id.as_ref()?.to_string()),
         SessionUpdate::AgentMessageChunk(c) => Key::Agent(c.message_id.as_ref()?.to_string()),
@@ -186,12 +206,12 @@ fn key(u: &SessionUpdate) -> Option<Key> {
     })
 }
 
-fn chunk_text(u: &SessionUpdate) -> Option<String> {
+fn chunk_text(u: &SessionUpdate) -> Option<&str> {
     match u {
         SessionUpdate::UserMessageChunk(c)
         | SessionUpdate::AgentMessageChunk(c)
         | SessionUpdate::AgentThoughtChunk(c) => match &c.content {
-            ContentBlock::Text(t) => Some(t.text.clone()),
+            ContentBlock::Text(t) => Some(&t.text),
             _ => None,
         },
         _ => None,
@@ -272,15 +292,17 @@ mod tests {
             .insert("other-key".to_owned(), serde_json::json!(42));
 
         let mut t = Transcript::default();
-        t.apply(Timestamp(1), &patch("sliced"));
+        assert_eq!(t.apply(Timestamp(1), &patch("sliced")), None);
         assert!(t.entries().is_empty());
         t.apply(Timestamp(2), &chunk("first", "Unrelated reply"));
         t.apply(Timestamp(3), &chunk("empty", ""));
         t.apply(Timestamp(4), &SessionUpdate::AgentMessageChunk(existing));
         let prior = t.entries().to_vec();
-        t.apply(Timestamp(5), &patch("empty"));
-        t.apply(Timestamp(6), &patch("unknown"));
-        t.apply(Timestamp(7), &patch("actual"));
+        assert_eq!(t.apply(Timestamp(5), &patch("empty")), None);
+        assert_eq!(t.apply(Timestamp(6), &patch("unknown")), None);
+        assert_eq!(t.apply(Timestamp(7), &patch("actual")), Some(2));
+        assert_eq!(t.apply(Timestamp(8), &patch("actual")), None);
+        assert_eq!(t.apply(Timestamp(9), &chunk("actual", "")), None);
         assert_eq!(&t.entries()[..2], &prior[..2]);
         assert_eq!(t.entries().len(), 3);
         assert_eq!(t.entries()[2].at, Timestamp(4));
@@ -422,8 +444,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let mut t = Transcript::from_entries(page(&[("m1", "first"), ("m2", "x")]));
-        t.prepend(&page(&[("m1", "older"), ("m2", "reply")]));
-        t.apply(Timestamp(2), &chunk("m1", "+"));
+        t.prepend(page(&[("m1", "older"), ("m2", "reply")]));
+        assert_eq!(t.apply(Timestamp(2), &chunk("m1", "+")), Some(2));
         t.apply(
             Timestamp(3),
             &SessionUpdate::ToolCall(ToolCall::new("t1", "bash ls")),
@@ -469,17 +491,17 @@ mod tests {
             })
             .collect();
         let mut live = Transcript::default();
-        for update in &initial {
-            live.apply(Timestamp(1), update);
+        for (i, update) in initial.iter().enumerate() {
+            assert_eq!(live.apply(Timestamp(1), update), Some(i));
         }
         let mut paged = Transcript::from_entries(page.clone());
         // A repeated earlier page stays unchanged; only its last occurrence
         // is eligible for later chunks, tool patches and compactions.
         let mut prepended = Transcript::from_entries(page.clone());
-        prepended.prepend(&page);
-        for t in [&mut live, &mut paged, &mut prepended] {
-            for update in &updates {
-                t.apply(Timestamp(2), update);
+        prepended.prepend(page.clone());
+        for (t, offset) in [(&mut live, 0), (&mut paged, 0), (&mut prepended, 5)] {
+            for (i, update) in updates.iter().enumerate() {
+                assert_eq!(t.apply(Timestamp(2), update), Some(i + offset));
             }
         }
         assert_eq!(live.entries(), paged.entries());
@@ -492,7 +514,7 @@ mod tests {
             .take(3)
             .zip(["user+", "agent+", "thought+"])
         {
-            assert_eq!(chunk_text(&entry.update).as_deref(), Some(expected));
+            assert_eq!(chunk_text(&entry.update), Some(expected));
             assert_eq!(entry.at, Timestamp(1));
         }
         let SessionUpdate::ToolCall(tool) = &live.entries()[3].update else {

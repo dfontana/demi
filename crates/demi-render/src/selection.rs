@@ -176,14 +176,15 @@ fn table_run(
     )
 }
 
+fn source_extent(ranges: impl Iterator<Item = Range<usize>>) -> Option<Range<usize>> {
+    ranges.reduce(|a, b| a.start.min(b.start)..a.end.max(b.end))
+}
+
 fn table_bounds(rows: &[CopyRow], a: Option<usize>, b: Option<usize>) -> Option<Range<usize>> {
-    let cells: Vec<_> = rows.iter().flat_map(|row| &row.cells).collect();
-    let mut start = cells.iter().map(|cell| cell.bytes.start).min()?;
-    let mut end = cells
-        .iter()
-        .map(|cell| cell.bytes.end)
-        .max()
-        .unwrap_or(start);
+    let Range { mut start, mut end } = source_extent(
+        rows.iter()
+            .flat_map(|row| row.cells.iter().map(|cell| cell.bytes.clone())),
+    )?;
     let first = a
         .filter(|_| !rows[0].cells.is_empty())
         .map(|x| rows[0].endpoint(x));
@@ -257,18 +258,13 @@ fn table_selection(
     let mut out = String::new();
     let mut previous: Option<&TableCell> = None;
     for logical in &table.cells {
-        let ranges: Vec<_> = cells
-            .iter()
-            .filter_map(|cell| {
-                let from = cell.bytes.start.max(bounds.start).max(logical.bytes.start);
-                let to = cell.bytes.end.min(bounds.end).min(logical.bytes.end);
-                (from < to).then_some(from..to)
-            })
-            .collect();
-        let Some(from) = ranges.iter().map(|r| r.start).min() else {
+        let Some(range) = source_extent(cells.iter().filter_map(|cell| {
+            let from = cell.bytes.start.max(bounds.start).max(logical.bytes.start);
+            let to = cell.bytes.end.min(bounds.end).min(logical.bytes.end);
+            (from < to).then_some(from..to)
+        })) else {
             continue;
         };
-        let to = ranges.iter().map(|r| r.end).max().unwrap_or(from);
         if let Some(before) = previous {
             if logical.row == before.row {
                 out.push_str(&"\t".repeat(logical.column.saturating_sub(before.column)));
@@ -276,7 +272,7 @@ fn table_selection(
                 out.push_str(&"\n".repeat(logical.row.saturating_sub(before.row)));
             }
         }
-        out.push_str(&table.text[from..to]);
+        out.push_str(&table.text[range]);
         previous = Some(logical);
     }
     out

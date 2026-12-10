@@ -242,6 +242,57 @@ fn receipt_only_automatic_reads_do_not_fold_and_legacy_batch_still_works() {
 }
 
 #[test]
+fn assistant_unread_before_settlement_blocks_automatic_receipt_and_resolves_alias() {
+    let (_dir, reg) = temp_registry();
+    let director = root(&reg, "director");
+    let lead = child(&reg, &director, "lead");
+    let key = assistant("assistant-message");
+    assert!(
+        reg.set_chat_block_seen(&SetChatBlockSeenParams {
+            id: lead.id.clone(),
+            key: key.clone(),
+            seen: false,
+            lead_receipt: None,
+        })
+        .unwrap()
+    );
+    settle(&reg, &lead, 1, Some(&key.id));
+    let delivery = reg.pending_deliveries().unwrap()[0].id.clone();
+    let alias = settlement(&delivery);
+    assert!(
+        !reg.see_lead_replies(&SeeLeadRepliesParams {
+            root_id: director.id.clone(),
+            lead_id: lead.id.clone(),
+            ids: vec![delivery.clone()],
+        })
+        .unwrap()
+    );
+    let before = state(
+        &reg,
+        &lead.id,
+        vec![alias.clone(), key.clone(), alias.clone()],
+    );
+    assert_eq!(before.unread, [alias.clone(), key.clone()]);
+    let before = before.lead.unwrap();
+    assert_eq!(before.replies.len(), 1);
+    assert_eq!(before.replies[0].reply.id, delivery);
+    assert!(!before.replies[0].seen);
+
+    assert!(
+        reg.set_chat_block_seen(&SetChatBlockSeenParams {
+            id: lead.id.clone(),
+            key: alias.clone(),
+            seen: true,
+            lead_receipt: Some(delivery),
+        })
+        .unwrap()
+    );
+    let after = state(&reg, &lead.id, vec![key.clone(), alias.clone()]);
+    assert_eq!(after.read, [key, alias]);
+    assert!(after.lead.unwrap().replies[0].seen);
+}
+
+#[test]
 fn invalid_explicit_receipt_rolls_back_the_chat_block_change() {
     let (_dir, reg) = temp_registry();
     let director = root(&reg, "director");
@@ -263,15 +314,34 @@ fn invalid_explicit_receipt_rolls_back_the_chat_block_change() {
         .id
         .clone();
 
-    assert!(
-        reg.set_chat_block_seen(&SetChatBlockSeenParams {
-            id: lead.id.clone(),
-            key: assistant("assistant-message"),
-            seen: true,
-            lead_receipt: Some(foreign_delivery),
-        })
-        .is_err()
-    );
+    for (key, id, error) in [
+        (
+            assistant("assistant-message"),
+            foreign_delivery,
+            "lead receipt is unavailable in the selected agent's live lane",
+        ),
+        (
+            assistant("other-message"),
+            own_delivery.clone(),
+            "lead receipt does not match the chat block key",
+        ),
+        (
+            settlement(&DeliveryId("other-delivery".into())),
+            own_delivery.clone(),
+            "lead receipt does not match the chat block key",
+        ),
+    ] {
+        assert_eq!(
+            reg.set_chat_block_seen(&SetChatBlockSeenParams {
+                id: lead.id.clone(),
+                key,
+                seen: true,
+                lead_receipt: Some(id),
+            })
+            .unwrap_err(),
+            error,
+        );
+    }
     let after = state(
         &reg,
         &lead.id,

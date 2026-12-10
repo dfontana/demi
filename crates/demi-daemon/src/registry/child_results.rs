@@ -10,7 +10,7 @@ use demi_protocol::delivery::{AgentResult, TurnStatus};
 use demi_protocol::ids::{AgentId, DeliveryId};
 use rusqlite::OptionalExtension;
 
-use super::{AgentRecord, Connection, Registry, Result, from_json, params, to_json};
+use super::{Connection, Registry, Result, from_json, params, to_json};
 
 pub(super) const DDL: &str = "
 CREATE TABLE IF NOT EXISTS child_results(
@@ -59,48 +59,27 @@ fn live_root_for_edge(
     .optional()
 }
 
-/// Record the canonical settlement only when both the stored result and the
-/// current transactional agent rows prove its source and nested edge. The
-/// in-memory `AgentRecord` is identity only; its parent snapshot is not used.
+fn source(result: &AgentResult) -> Option<&str> {
+    result.source_message_id.as_deref().filter(|id| {
+        !id.trim().is_empty()
+            && result.status == TurnStatus::Done
+            && result.error.is_none()
+            && !result.text.trim().is_empty()
+    })
+}
+
+/// These are the delivery fields just inserted in the same transaction. The
+/// destination may be stale: verify the live edge before freezing anything.
 pub(super) fn record(
     c: &Connection,
-    child: &AgentRecord,
-    turn: u32,
+    destination: Option<&AgentId>,
     delivery: &str,
-    source_message_id: Option<&str>,
+    result: &AgentResult,
 ) -> rusqlite::Result<()> {
-    let Some(source_message_id) = source_message_id.filter(|id| !id.trim().is_empty()) else {
+    let (Some(parent), Some(source_message_id)) = (destination, source(result)) else {
         return Ok(());
     };
-
-    let stored = c
-        .query_row(
-            "SELECT parent_id, payload FROM deliveries WHERE id=?1 AND worker_id=?2 AND turn=?3",
-            params![delivery, child.id.0, turn],
-            |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    from_json::<AgentResult>(&row.get::<_, String>(1)?)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((Some(parent_id), result)) = stored else {
-        return Ok(());
-    };
-    if result.id != child.id
-        || result.turn != turn
-        || result.status != TurnStatus::Done
-        || result.error.is_some()
-        || result.text.trim().is_empty()
-        || result.source_message_id.as_deref() != Some(source_message_id)
-    {
-        return Ok(());
-    }
-
-    // Resolve the actual root from the transactional rows, never from the
-    // possibly stale parent pointer on the actor's AgentRecord snapshot.
-    let Some(root_id) = live_root_for_edge(c, &AgentId(parent_id.clone()), &child.id)? else {
+    let Some(root_id) = live_root_for_edge(c, parent, &result.id)? else {
         return Ok(());
     };
 
@@ -110,9 +89,9 @@ pub(super) fn record(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             root_id.0,
-            parent_id,
-            child.id.0,
-            turn,
+            parent.0,
+            result.id.0,
+            result.turn,
             delivery,
             source_message_id
         ],
@@ -141,54 +120,29 @@ impl Registry {
         delivery: &DeliveryId,
     ) -> Result<bool> {
         self.with_tx(|tx| {
-            let Some((root_id, source_message_id, turn)): Option<(String, String, i64)> = tx
+            // Indexed miss first: a legacy delivery is not evidence and does
+            // not need an ancestry walk. Decode only after confirming the edge.
+            let Some((root, source_id, turn, payload)): Option<(String, String, i64, String)> = tx
                 .query_row(
-                    "WITH RECURSIVE ancestors(id,parent_id,role,steps) AS (
-                       SELECT id,parent_id,role,0 FROM agents WHERE id=?1 AND role=?2
-                       UNION ALL
-                       SELECT ancestor.id,ancestor.parent_id,ancestor.role,ancestors.steps+1
-                       FROM agents ancestor JOIN ancestors ON ancestor.id=ancestors.parent_id
-                       WHERE ancestors.role=?2 AND ancestors.steps<?3
-                     )
-                     SELECT frozen.root_id, frozen.source_message_id, frozen.turn
+                    "SELECT frozen.root_id, frozen.source_message_id, frozen.turn, d.payload
                      FROM child_results frozen
-                     JOIN agents parent ON parent.id=frozen.parent_id AND parent.role=?2
-                     JOIN agents child ON child.id=frozen.child_id AND child.role=?2
-                       AND child.parent_id=parent.id
-                     JOIN ancestors root ON root.id=frozen.root_id
-                       AND root.role=?4 AND root.parent_id IS NULL
-                     JOIN deliveries d ON d.id=frozen.delivery_id
+                     JOIN deliveries d ON d.id=frozen.delivery_id AND d.turn=frozen.turn
                        AND d.worker_id=frozen.child_id AND d.parent_id=frozen.parent_id
-                       AND d.turn=frozen.turn
-                     WHERE frozen.parent_id=?5 AND frozen.child_id=?6
-                       AND frozen.delivery_id=?7",
-                    params![
-                        parent.0,
-                        to_json(&Role::Worker),
-                        MAX_ANCESTRY_EDGES,
-                        to_json(&Role::Director),
-                        parent.0,
-                        child.0,
-                        delivery.0
-                    ],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                     WHERE frozen.parent_id=?1 AND frozen.child_id=?2 AND frozen.delivery_id=?3",
+                    params![parent.0, child.0, delivery.0],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()?
             else {
                 return Ok(false);
             };
-            let result: AgentResult = tx.query_row(
-                "SELECT payload FROM deliveries WHERE id=?1",
-                [&delivery.0],
-                |row| from_json(&row.get::<_, String>(0)?),
-            )?;
+            if root.is_empty() || live_root_for_edge(tx, parent, child)? != Some(AgentId(root)) {
+                return Ok(false);
+            }
+            let result: AgentResult = from_json(&payload)?;
             Ok(result.id == *child
-                && result.turn == turn as u32
-                && result.status == TurnStatus::Done
-                && result.error.is_none()
-                && !result.text.trim().is_empty()
-                && result.source_message_id.as_deref() == Some(source_message_id.as_str())
-                && !root_id.is_empty())
+                && i64::from(result.turn) == turn
+                && source(&result) == Some(source_id.as_str()))
         })
     }
 }

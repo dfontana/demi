@@ -1,7 +1,7 @@
 //! Transcript layout with per-item line cache, expand/collapse state and row hit-testing.
 //! Because every rendered `Line` fits the width, screen row y maps to `rows[scroll + y]`.
 use crate::graphics::{Gfx, Kitty, Placement};
-use crate::model::{Item, ItemBody, ItemId, Level, Reply, ReplyBody};
+use crate::model::{Item, ItemBody, ItemId, Level};
 use crate::project::{self, Activity, Groups, Projection, Scope, SourceIndex};
 use crate::selection::{CopyRow, Row};
 use crate::theme;
@@ -32,11 +32,15 @@ struct Placed {
     indicator: Option<std::ops::Range<usize>>,
     auto_body: bool,
     tool: bool,
-    reply: bool,
+    excerpt: bool,
     chat_selectable: bool,
 }
 
 impl Placed {
+    fn focusable(&self) -> bool {
+        self.tool || self.excerpt || self.chat_selectable
+    }
+
     fn focus_row(&self) -> usize {
         self.start
             + if self.chat_selectable {
@@ -71,7 +75,6 @@ struct Key {
     rev: u64,
     width: usize,
     expanded: bool,
-    folded: bool,
     chat_seen: Option<Option<bool>>,
     graphics: Option<Kitty>,
     projection: Projection,
@@ -88,7 +91,7 @@ struct Rendered {
     gutter: Option<std::ops::Range<usize>>,
     /// Exact columns of the fully painted marker on the message heading row.
     indicator: Option<std::ops::Range<usize>>,
-    /// Indexed `Reply` fallbacks and folded summaries are not proof of a full body.
+    /// Indexed excerpts and folded summaries are not proof of a full body.
     auto_body: bool,
     /// Images the lines draw (kitty placeholders).
     images: Vec<Arc<Placement>>,
@@ -114,8 +117,6 @@ pub struct TranscriptView {
     chat_blocks: HashMap<ItemId, Option<bool>>,
     /// Presentation-only indexed excerpts appended after normalized items in Quiet.
     indexed_chat_blocks: Vec<Item>,
-    /// The entries the items were last built from (see [`Self::sync`]).
-    entries: Vec<TranscriptEntry>,
     rows: Vec<Line<'static>>,
     copy_rows: Vec<CopyRow>,
     placed: Vec<Placed>,
@@ -180,7 +181,7 @@ fn chat_heading(label: &str, seen: bool, width: usize) -> Row {
 fn native_chat_speaker(item: &Item) -> &str {
     match &item.body {
         ItemBody::Assistant(_) => "Assistant",
-        ItemBody::Reply(reply) => &reply.label,
+        ItemBody::IndexedExcerpt { label, .. } => label,
         ItemBody::Tool(tool) if !tool.name.trim().is_empty() => &tool.name,
         ItemBody::Image(_) => "Image",
         ItemBody::Thinking { .. } => "Thinking",
@@ -225,34 +226,25 @@ fn render_item(
     gfx: Option<&mut Gfx<'_>>,
 ) -> project::RenderedRows {
     let seen = chat_state.map(|state| state.unwrap_or(false));
-    if let Some(seen) = seen
-        && !matches!(item.body, ItemBody::Reply(_))
-    {
-        let heading = chat_heading(native_chat_speaker(item), seen, width);
-        if chat_state == Some(Some(true)) {
-            return project::RenderedRows {
-                rows: vec![heading],
-                body: 1..1,
-                heading: 0,
-                gutter: None,
-            };
-        }
-        let mut rendered = render_native_body(item, width, expanded, None, gfx);
-        rendered.rows.insert(0, heading);
-        rendered.body.start += 1;
-        rendered.body.end += 1;
-        return rendered;
+    let heading = if let ItemBody::IndexedExcerpt { label, .. } = &item.body {
+        let (marker, style) = project::receipt_marker(seen.unwrap_or(false));
+        let mut heading = Line::styled(format!("{marker} · {label} "), style);
+        heading.spans.push(Span::styled(
+            "━".repeat(width.saturating_sub(heading.width())),
+            style,
+        ));
+        Some(Row::image(truncate(heading, width)))
+    } else {
+        seen.map(|seen| chat_heading(native_chat_speaker(item), seen, width))
+    };
+    if chat_state == Some(Some(true)) {
+        return project::RenderedRows {
+            rows: heading.into_iter().collect(),
+            body: 1..1,
+            heading: 0,
+            gutter: None,
+        };
     }
-    render_native_body(item, width, expanded, chat_state, gfx)
-}
-
-fn render_native_body(
-    item: &Item,
-    width: usize,
-    expanded: bool,
-    chat_state: Option<Option<bool>>,
-    gfx: Option<&mut Gfx<'_>>,
-) -> project::RenderedRows {
     // Blocks render narrower, then shift right (only once there's room to).
     let block = class(&item.body) == Class::Block;
     let indent = if block && width > BLOCK_INDENT + 1 {
@@ -261,9 +253,7 @@ fn render_native_body(
         0
     };
     let inner = width - indent;
-    let folded = chat_state == Some(Some(true));
-    let seen = chat_state.map(|state| state.unwrap_or(false));
-    let (rows, body_start) = match &item.body {
+    let (mut rows, mut body_start) = match &item.body {
         // Legacy pushed results and requests have display headings only.
         ItemBody::Mail(text) => {
             let lines = indented(crate::tool::mail_lines(text, inner, expanded, gfx), indent);
@@ -304,9 +294,13 @@ fn render_native_body(
             (lines, start)
         }
         ItemBody::Assistant(md) => (crate::markdown::markdown_rows(md, width, gfx), 0),
-        ItemBody::Reply(reply) => {
-            let lines = reply_rows(reply, width, folded, seen.unwrap_or(reply.read), gfx);
-            (lines, 1)
+        ItemBody::IndexedExcerpt { reason, text, .. } => {
+            let mut rows = wrap_rows(Line::styled(reason.clone(), theme::ATTENTION), width);
+            rows.extend(
+                text.split('\n')
+                    .flat_map(|s| wrap_rows(Line::raw(s.to_owned()), width)),
+            );
+            (rows, 0)
         }
         ItemBody::Image(img) => (crate::graphics::lines(img, width, gfx), 0),
         ItemBody::Thinking { text } => {
@@ -341,6 +335,10 @@ fn render_native_body(
             )
         }
     };
+    if let Some(heading) = heading {
+        rows.insert(0, heading);
+        body_start += 1;
+    }
     let end = rows.len();
     project::RenderedRows {
         rows,
@@ -348,39 +346,6 @@ fn render_native_body(
         heading: 0,
         gutter: None,
     }
-}
-
-fn reply_rows(
-    reply: &Reply,
-    width: usize,
-    folded: bool,
-    seen: bool,
-    gfx: Option<&mut Gfx<'_>>,
-) -> Vec<Row> {
-    let (marker, style) = project::receipt_marker(seen);
-    let mut heading = Line::styled(format!("{marker} · {} ", reply.label), style);
-    heading.spans.push(Span::styled(
-        "━".repeat(width.saturating_sub(heading.width())),
-        style,
-    ));
-    let mut rows = vec![Row::image(truncate(heading, width))];
-    if folded {
-        return rows;
-    }
-    match &reply.body {
-        ReplyBody::Markdown(md) => rows.extend(crate::markdown::markdown_rows(md, width, gfx)),
-        ReplyBody::Indexed { label, text } => {
-            rows.extend(wrap_rows(
-                Line::styled(label.clone(), theme::ATTENTION),
-                width,
-            ));
-            rows.extend(
-                text.split('\n')
-                    .flat_map(|s| wrap_rows(Line::raw(s.to_owned()), width)),
-            );
-        }
-    }
-    rows
 }
 
 impl TranscriptView {
@@ -394,46 +359,58 @@ impl TranscriptView {
     /// A view of normalized transcript entries.
     pub fn from_entries(entries: &[TranscriptEntry]) -> Self {
         let mut v = Self::default();
-        v.sync(entries);
+        v.sync_entries(entries, &HashSet::new());
         v
     }
 
-    /// Brings the items up to date with the agent's entries: new entries
-    /// become items, changed ones (a tool call that finished, a message that
-    /// grew) get a new revision, so only they are re-rendered.
-    pub fn sync(&mut self, entries: &[TranscriptEntry]) {
-        let mut changed = false;
-        if entries.len() < self.entries.len() {
-            // A different transcript (e.g. re-hydrated): start over. Item ids
-            // and revisions restart too, so cached lines are no longer valid.
-            self.entries.clear();
-            self.items.clear();
-            self.cache.clear();
-            self.project_activity.clear();
-            self.stamp = None;
-            changed = true;
-        }
-        for (i, e) in entries.iter().enumerate() {
-            match self.entries.get(i) {
-                Some(old) if old == e => continue,
-                Some(_) => {
-                    let rev = self.items[i].rev + 1;
-                    self.items[i] = crate::acp::item(i as ItemId, rev, e);
-                    self.entries[i] = e.clone();
-                }
-                None => {
-                    self.items.push(crate::acp::item(i as ItemId, 0, e));
-                    self.entries.push(e.clone());
+    /// Replace the positional projection after hydration or prepending history.
+    /// Item IDs and revisions restart; the caller owns focus and anchor migration.
+    pub fn reset_entries(&mut self, entries: &[TranscriptEntry]) {
+        self.items.clear();
+        self.cache.clear();
+        self.project_activity.clear();
+        self.project_sources = SourceIndex::default();
+        self.stamp = None;
+        self.sync_entries(entries, &HashSet::new());
+    }
+
+    /// Project in-place changes and appends from the canonical transcript.
+    /// `changed` holds positions touched since the last sync. New rows are
+    /// detected by length; use [`Self::reset_entries`] when positions change.
+    pub fn sync_entries(&mut self, entries: &[TranscriptEntry], changed: &HashSet<usize>) {
+        let len = self.items.len();
+        debug_assert!(len <= entries.len());
+        let mut index_changed = false;
+        for i in changed
+            .iter()
+            .copied()
+            .filter(|&i| i < len)
+            .chain(len..entries.len())
+        {
+            let entry = &entries[i];
+            let rev = self.items.get(i).map_or(0, |item| item.rev + 1);
+            let item = crate::acp::item(i as ItemId, rev, entry);
+            let next = crate::acp::project_activity(entry);
+            let prior = self.project_activity.get(&item.id);
+            let activity_changed = prior != next.as_ref();
+            if activity_changed {
+                index_changed |= prior.and_then(Activity::source_key)
+                    != next.as_ref().and_then(Activity::source_key);
+                if let Some(activity) = next {
+                    self.project_activity.insert(item.id, activity);
+                } else {
+                    self.project_activity.remove(&item.id);
                 }
             }
-            changed = true;
-            if let Some(activity) = crate::acp::project_activity(e) {
-                self.project_activity.insert(i as ItemId, activity);
+            if let Some(prior) = self.items.get_mut(i) {
+                if activity_changed || prior.body != item.body {
+                    *prior = item;
+                }
             } else {
-                self.project_activity.remove(&(i as ItemId));
+                self.items.push(item);
             }
         }
-        if changed {
+        if index_changed {
             self.project_sources = SourceIndex::new(&self.project_activity);
         }
     }
@@ -469,6 +446,11 @@ impl TranscriptView {
         }
     }
 
+    /// Live child labels used by the installed chat scope.
+    pub fn chat_child_labels(&self) -> Option<&HashMap<AgentId, String>> {
+        self.general.as_ref().map(|scope| &scope.leads)
+    }
+
     /// Supply durable user-seen state for chat blocks. Both `HashMap<ItemId, bool>`
     /// and `HashMap<ItemId, Option<bool>>` are accepted: `true` means seen/folded,
     /// `false` means deliberately unread/open, and `None` means untouched while
@@ -489,22 +471,19 @@ impl TranscriptView {
 
     /// Whether `id` has an explicit durable chat block state entry.
     pub fn chat_block_is_selectable(&self, id: ItemId) -> bool {
-        if !self.chat_blocks.contains_key(&id) {
-            return false;
-        }
-        let requires_child_source = self.entries.get(id as usize).is_some_and(|entry| {
-            matches!(
-                entry.update,
-                demi_protocol::acp::SessionUpdate::UserMessageChunk(_)
-                    | demi_protocol::acp::SessionUpdate::ToolCall(_)
-            )
-        });
-        !requires_child_source
+        self.chat_state(id, self.project_activity.get(&id))
+            .is_some()
+    }
+
+    fn chat_state(&self, id: ItemId, activity: Option<&Activity>) -> Option<Option<bool>> {
+        let &seen = self.chat_blocks.get(&id)?;
+        (!matches!(activity, Some(Activity::Source { .. }))
             || self.general.as_ref().is_some_and(|scope| {
                 self.project_sources
-                    .source(&scope.root, id, self.project_activity.get(&id))
+                    .source(&scope.root, id, activity)
                     .is_some()
-            })
+            }))
+        .then_some(seen)
     }
 
     /// Marker hit geometry from the most recent layout: absolute transcript
@@ -518,8 +497,8 @@ impl TranscriptView {
             .filter_map(|p| Some((p.id, p.start + p.heading, p.indicator.clone()?)))
     }
 
-    /// Append exact indexed fallback replies after normalized items in Quiet.
-    /// They remain separate from [`Self::items`] so `sync` keeps positional IDs intact.
+    /// Append indexed excerpts after normalized items in Quiet. They remain
+    /// separate from [`Self::items`] so entry positions stay intact.
     pub fn set_indexed_chat_blocks(&mut self, blocks: Vec<Item>) {
         // A durable-state refresh can supply the same excerpts again. Keep
         // the painted layout valid so it can still authorize an exact click.
@@ -580,11 +559,9 @@ impl TranscriptView {
         for item in items {
             let activity = self.project_activity.get(&item.id);
             let projection = groups.project(scope, item.id, activity);
-            let chat_state = self
-                .chat_block_is_selectable(item.id)
-                .then(|| self.chat_blocks[&item.id]);
+            let chat_state = self.chat_state(item.id, activity);
             let chat_selectable = chat_state.is_some();
-            let folded = chat_state == Some(Some(true));
+            let excerpt = matches!(item.body, ItemBody::IndexedExcerpt { .. });
             let raw_wait = matches!(projection, Projection::Source { raw: true, .. })
                 && matches!(item.body, ItemBody::Tool(_));
             let expanded = match chat_state {
@@ -629,11 +606,10 @@ impl TranscriptView {
                 rev: item.rev,
                 width,
                 expanded: here == Class::Block && expanded,
-                folded,
                 chat_seen: chat_state,
                 graphics: self.graphics,
                 projection,
-                direct_excerpt: scope.is_some() && matches!(item.body, ItemBody::Reply(_)),
+                direct_excerpt: scope.is_some() && excerpt,
             };
             // Vacant entries render once, even if the result has no lines.
             let entry = self.cache.entry(item.id);
@@ -683,8 +659,8 @@ impl TranscriptView {
                             gfx.as_mut(),
                         ),
                     };
-                    let proof = !key.folded
-                        && !matches!(item.body, ItemBody::Reply(_))
+                    let proof = key.chat_seen != Some(Some(true))
+                        && !excerpt
                         && !matches!(
                             &key.projection,
                             Projection::Source { raw: true, .. } if !key.expanded
@@ -716,32 +692,26 @@ impl TranscriptView {
                 indicator: entry.indicator.clone(),
                 auto_body: entry.auto_body,
                 tool: here == Class::Block,
-                reply: matches!(item.body, ItemBody::Reply(_)),
+                excerpt,
                 chat_selectable,
             };
-            let focus_row = placed.focus_row();
-            self.placed.push(placed);
             self.rows
                 .extend(entry.lines.iter().map(|row| row.line.clone()));
             // A focused selectable header is highlighted outside the line cache.
             if self.focused == Some(item.id)
-                && (here == Class::Block
-                    || matches!(item.body, ItemBody::Reply(_))
-                    || chat_selectable)
-                && let Some(first) = self.rows.get_mut(focus_row)
+                && placed.focusable()
+                && let Some(first) = self.rows.get_mut(placed.focus_row())
             {
                 first.style = first.style.patch(theme::HIGHLIGHT);
             }
+            self.placed.push(placed);
             self.copy_rows
                 .extend(entry.lines.iter().map(|row| row.copy.clone()));
         }
         if scope.is_some()
-            && self.focused.is_some_and(|id| {
-                !self
-                    .placed
-                    .iter()
-                    .any(|p| p.id == id && (p.tool || p.reply || p.chat_selectable))
-            })
+            && self
+                .focused
+                .is_some_and(|id| !self.placed.iter().any(|p| p.id == id && p.focusable()))
         {
             self.focused = None;
             if let Some(stamp) = &mut self.stamp {
@@ -811,7 +781,7 @@ impl TranscriptView {
     /// Each tuple is `(item_id, viewport_row_range, gutter_columns)`: row indices
     /// address the prewrapped physical `Line`s, while gutter columns identify a
     /// projected rail that must also be visible for exact automatic-receipt proof.
-    /// Indexed `ItemBody::Reply` fallbacks and folded summaries are deliberately excluded.
+    /// Indexed excerpts and folded summaries are deliberately excluded.
     pub fn fully_visible_bodies(
         &self,
         height: usize,
@@ -911,7 +881,7 @@ impl TranscriptView {
                 if self
                     .placed
                     .iter()
-                    .any(|p| p.id == id && (p.reply || p.chat_selectable)) =>
+                    .any(|p| p.id == id && (p.excerpt || p.chat_selectable)) =>
             {
                 self.focused = Some(id);
                 true
@@ -920,18 +890,14 @@ impl TranscriptView {
         }
     }
 
-    /// Move focus between tools, replies and mapped chat blocks. Returns
+    /// Move focus between tools, excerpts and mapped chat blocks. Returns
     /// whether a different item was selected, not just revealed.
     pub fn focus_step(&mut self, forward: bool, height: usize) -> bool {
         if height == 0 {
             return false;
         }
         let previous = self.focused;
-        let tools: Vec<&Placed> = self
-            .placed
-            .iter()
-            .filter(|p| p.tool || p.reply || p.chat_selectable)
-            .collect();
+        let tools: Vec<&Placed> = self.placed.iter().filter(|p| p.focusable()).collect();
         let cur = self
             .focused
             .and_then(|f| tools.iter().position(|p| p.id == f));
@@ -956,7 +922,7 @@ impl TranscriptView {
         let Some(item) = self
             .placed
             .iter()
-            .rfind(|p| p.id < count as ItemId && (p.tool || p.reply || p.chat_selectable))
+            .rfind(|p| p.id < count as ItemId && p.focusable())
         else {
             return false;
         };

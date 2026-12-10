@@ -218,7 +218,10 @@ fn dispatch_metadata_header_does_not_repeat_generic_success_but_keeps_raw_expans
         "launch failed: no capacity",
     )
     .content;
-    view.sync(&[entry(SessionUpdate::ToolCall(failed))]);
+    view.sync_entries(
+        &[entry(SessionUpdate::ToolCall(failed))],
+        &std::collections::HashSet::from([0]),
+    );
     assert!(plain(view.layout(120)).contains("launch failed: no capacity"));
     for width in 0..=16 {
         assert!(view.layout(width).iter().all(|r| r.width() <= width));

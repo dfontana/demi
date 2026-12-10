@@ -5041,6 +5041,35 @@ fn texts(app: &App) -> Vec<String> {
 }
 
 #[test]
+fn transcript_feed_projects_non_tail_updates_and_appends_in_one_batch() {
+    let mut app = app();
+    app.transcript.agent = Some("agent-a".into());
+    app.hydrated(
+        None,
+        page(
+            vec![
+                say("agent-a", 1, "m1", "First"),
+                say("agent-a", 2, "m2", "Second"),
+            ],
+            Some(cursor(2)),
+            None,
+        ),
+    );
+    assert!(screen(&mut app, 80, 16).contains("First"));
+    app.event(say("agent-a", 3, "m3", "Third"));
+    app.event(say("agent-a", 4, "m1", " changed"));
+    app.event(say("agent-a", 5, "m1", " twice"));
+    app.event(say("agent-a", 6, "m3", " streamed"));
+    app.transcript.sync_entries();
+    app.rebuild_chat_keys();
+    let drawn = screen(&mut app, 80, 16);
+    for text in ["First changed twice", "Second", "Third streamed"] {
+        assert!(drawn.contains(text), "{text} missing from {drawn}");
+    }
+    assert!(app.transcript.changed_entries.is_empty());
+}
+
+#[test]
 fn transcript_scroll_and_expansion_restore_when_returning_to_a_peer_agent() {
     let mut app = app();
     app.focus = Focus::Transcript;
@@ -5058,7 +5087,7 @@ fn transcript_scroll_and_expansion_restore_when_returning_to_a_peer_agent() {
     app.transcript.agent = Some("agent-a".into());
     app.transcript.hydration = Hydration::Ready(initial.transcript.cursor);
     app.transcript.model = Transcript::from_entries(initial.transcript.entries);
-    app.transcript.view.sync(app.transcript.model.entries());
+    app.transcript.reset_entries();
     app.rebuild_chat_keys();
     // Focus is an exact normalized block; the stable ID survives prepending.
     app.transcript.view.focused = Some(0);
@@ -5129,7 +5158,6 @@ fn newest_page_replacement_resets_renderer_state_and_returns_to_the_tail() {
         )
     }));
     app.hydrated(None, page(initial, Some(cursor(101)), None));
-    app.transcript.view.sync(app.transcript.model.entries());
     app.transcript.view.expanded.insert(0);
     app.transcript.view.focused = Some(0);
     let _ = screen(&mut app, 100, 25);
@@ -5155,7 +5183,6 @@ fn newest_page_replacement_resets_renderer_state_and_returns_to_the_tail() {
         )
     }));
     app.hydrated(None, page(replacement, Some(cursor(101)), None));
-    app.transcript.view.sync(app.transcript.model.entries());
     assert!(app.transcript.view.expanded.is_empty());
     assert_eq!(app.transcript.view.focused, None);
     let _ = screen(&mut app, 100, 25);
@@ -5270,7 +5297,6 @@ fn scrolling_above_the_page_prepends_older_history_in_place() {
             Some(older),
         ),
     );
-    app.transcript.view.sync(app.transcript.model.entries());
     app.transcript.view.expanded.insert(0);
     app.focus = Focus::Transcript;
     screen(&mut app, 100, 30);

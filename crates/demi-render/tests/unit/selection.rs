@@ -101,6 +101,30 @@ fn unicode_endpoints_snap_to_graphemes_even_across_style_spans() {
 }
 
 #[test]
+fn wrap_and_truncate_share_styled_glyphs_without_copying_display_expansions() {
+    use ratatui::style::{Color, Style};
+
+    let first = Style::new().fg(Color::Blue);
+    let last = Style::new().fg(Color::Green);
+    let line = Line::from(vec![
+        Span::styled("\x1b", last),
+        Span::styled("e", first),
+        Span::raw("\u{301}\t"),
+        Span::styled("\r", first),
+        Span::styled("界\nZ", last),
+    ]);
+    let rows = wrap_rows_indent(line.clone(), 8, Some(0));
+    let mut expected = vec![Span::styled("e\u{301}", first)];
+    expected.extend(std::iter::repeat_n(Span::raw(" "), 4));
+    expected.push(Span::styled("界", last));
+    assert_eq!(rows[0].line.spans, expected);
+    assert_eq!(all(&copies(rows)), "e\u{301}\t界\nZ");
+
+    expected.push(Span::raw(crate::theme::ELLIPSIS));
+    assert_eq!(crate::wrap::truncate(line, 8).spans, expected);
+}
+
+#[test]
 fn markdown_copy_preserves_parser_newlines_without_changing_display_wraps() {
     for width in [12, 20, 80] {
         let rows = crate::markdown::markdown_rows(
@@ -143,6 +167,21 @@ fn review_soft_break_copy_does_not_change_markdown_delimiter_flanking_or_entitie
     assert_eq!(all(&copies(rows)), "\u{e000} before\nnext");
     let rows = crate::markdown::markdown_rows("first\n\u{301}second", 80, None);
     assert_eq!(all(&copies(rows)), "first\n\u{301}second");
+}
+
+#[test]
+fn identical_wrapped_tables_can_copy_distinct_source_whitespace() {
+    let render = |gap| crate::markdown::document(&format!("| H |\n|---|\n| ABCD{gap}B |"), 8, None);
+    let single = render(" ");
+    let triple = render("   ");
+    assert!(
+        single
+            .iter()
+            .map(|r| &r.line)
+            .eq(triple.iter().map(|r| &r.line))
+    );
+    assert_eq!(all(&copies(single)), "H\nABCD B");
+    assert_eq!(all(&copies(triple)), "H\nABCD   B");
 }
 
 #[test]

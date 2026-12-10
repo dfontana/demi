@@ -174,7 +174,9 @@ fn replay(path: &Path, driver: Box<dyn Driver>, n: u32, last_seq: u64) -> Result
                     reduced.transcript.apply(e.at, &e.update);
                 }
             }
-            Step::Event(AgentEvent::Update(u)) => reduced.transcript.apply(at, &u),
+            Step::Event(AgentEvent::Update(u)) => {
+                reduced.transcript.apply(at, &u);
+            }
             Step::Event(_) => {}
         }
         reduced.cursor = Some(cursor);

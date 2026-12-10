@@ -377,6 +377,7 @@ impl App {
         self.transcript.view.graphics = self.transcript.kitty;
         self.transcript.agent = None;
         self.transcript.model = Transcript::default();
+        self.transcript.changed_entries.clear();
         self.transcript.model_changed = false;
         self.transcript.hydration = Hydration::Loading(Vec::new());
         self.transcript.hydrate_due = false;
@@ -622,7 +623,9 @@ impl App {
                 {
                     self.rearm_project_tail();
                 }
-                self.transcript.model.apply(e.at, &u);
+                self.transcript
+                    .changed_entries
+                    .extend(self.transcript.model.apply(e.at, &u));
                 self.transcript.model_changed = true;
                 self.invalidate_project_hits();
             }
@@ -679,7 +682,7 @@ impl App {
                 .unwrap_or(usize::from(self.hit_rects.transcript_inner.width));
             self.transcript.view.layout(width);
             let anchor = self.transcript.view.scroll_anchor();
-            self.transcript.model.prepend(&page.transcript.entries);
+            self.transcript.model.prepend(page.transcript.entries);
             self.transcript.older = page.before;
             let shifted = |i: u64| if i < 1 << 63 { i + added as u64 } else { i };
             self.transcript.view.expanded = self
@@ -691,7 +694,12 @@ impl App {
                 .map(shifted)
                 .collect();
             self.transcript.view.focused = self.transcript.view.focused.map(shifted);
-            self.transcript.view.sync(self.transcript.model.entries());
+            if added == 0 {
+                self.transcript.sync_entries();
+            } else {
+                // Positional item IDs have shifted; discard the old projection.
+                self.transcript.reset_entries();
+            }
             self.rebuild_chat_keys();
             self.transcript.view.layout(width);
             if let Some(anchor) = anchor {
@@ -727,7 +735,7 @@ impl App {
         self.transcript.view.graphics = self.transcript.kitty;
         self.transcript.restore_follow_bottom = None;
         self.transcript.model = Transcript::from_entries(page.transcript.entries);
-        self.transcript.view.sync(self.transcript.model.entries());
+        self.transcript.reset_entries();
         self.transcript.older = page.before;
         self.transcript.history_gap = unavailable.is_some();
         self.transcript.hydration = Hydration::Ready(page.transcript.cursor);
