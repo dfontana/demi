@@ -461,6 +461,93 @@ fn ntfy_peer_roots_keep_attention_and_dedupe_independent() {
 }
 
 #[tokio::test]
+async fn ntfy_early_live_tree_work_is_not_consumed_by_the_idle_baseline() {
+    use demi_protocol::interaction::CloseOutcome;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (program, log) = fake_curl(temp.path(), "");
+    let mut d = configured(temp.path());
+    Arc::get_mut(&mut d).unwrap().push = Arc::new(PushService::testing(program));
+    let root = director(&d);
+    let quiet_peer = director_named(&d, "Quiet peer");
+    settle(&d.reg, &root, 1, TurnStatus::Done, "previous result");
+    settle(&d.reg, &quiet_peer, 1, TurnStatus::Done, "historical idle");
+    let child = |name: &str| {
+        let mut child = record(name.into());
+        child.parent_id = Some(root.id.clone());
+        child.spec.parent_id = child.parent_id.clone();
+        child.lifecycle = Lifecycle::Running;
+        d.reg.insert_agent(&child).unwrap();
+        child
+    };
+    let worker = child("live-worker");
+    let slow = child("restoring-worker");
+    let handle = d.handle(&slow.id).unwrap();
+    assert!(!handle.notification_restored());
+
+    // A restored descendant can start live work before the root takes its
+    // baseline. It goes quiet again without changing the root's result turn.
+    d.reg.set_status(&worker.id, RunStatus::Thinking).unwrap();
+    d.push.run_started(&d, &worker.id, 1);
+    d.reg.set_status(&worker.id, RunStatus::Idle).unwrap();
+    let old = question("historical-question", &root.id, 1);
+    let fresh = question("live-question", &root.id, 1);
+    d.reg.open_request(&old, 1).unwrap();
+    d.push.live_boundary(&d, &root.id);
+    d.reg.open_request(&fresh, 1).unwrap();
+    d.push.check(&d, Instant::now());
+    assert!(
+        d.push.tasks.lock().unwrap().is_empty(),
+        "before service start"
+    );
+    d.push.start(&d);
+    assert!(d.push.tasks.lock().unwrap().is_empty(), "start is silent");
+
+    // Root attention does not wait for a descendant's restoration. Once the
+    // questions close, that restoration is still required for tree idle.
+    let now = Instant::now();
+    d.push.check(&d, now);
+    assert_eq!(d.push.tasks.lock().unwrap().len(), 1);
+    for request in [&old, &fresh] {
+        d.reg
+            .close_request(&request.id, CloseOutcome::Answered)
+            .unwrap();
+    }
+    d.push.check(&d, now + IDLE_SETTLE);
+    d.push.check(&d, now + IDLE_SETTLE * 2);
+    assert_eq!(d.push.tasks.lock().unwrap().len(), 1, "only root attention");
+    let tasks = std::mem::take(&mut *d.push.tasks.lock().unwrap());
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let rows = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(rows.lines().count(), 1);
+    assert!(rows.contains("Title: Director needs input"));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !handle.notification_restored() || handle.notification_busy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("descendant actor finished restoring");
+    assert_eq!(d.reg.result(&root.id, false).unwrap().unwrap().turn, 1);
+    let now = Instant::now();
+    for step in 0..5 {
+        d.push.check(&d, now + IDLE_SETTLE * step);
+    }
+    let tasks = std::mem::take(&mut *d.push.tasks.lock().unwrap());
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let rows = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(rows.lines().count(), 2, "one question and one idle: {rows}");
+    assert_eq!(rows.matches("Title: Director settled").count(), 1);
+    assert!(rows.contains(&format!("{}: {}", root.name, Alert::Idle.text())));
+    d.push.shutdown().await;
+}
+
+#[tokio::test]
 async fn ntfy_inflight_actor_telemetry_blocks_idle_without_changing_public_status() {
     let temp = tempfile::tempdir().unwrap();
     let d = configured(temp.path());

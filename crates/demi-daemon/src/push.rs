@@ -299,44 +299,20 @@ struct Snapshot {
     tree_restored: bool,
 }
 
-/// How far the service has come. Only the order matters: a root record can
-/// go live (and take the root baseline) before `start`, and nothing sends
-/// before `start`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    /// Not started, nothing baselined.
+/// Per-root restoration is independent of whether the service can send yet.
+#[derive(Default)]
+enum Baseline {
     #[default]
-    NotStarted,
-    /// Not started, but a live root record already took the root baseline.
-    RootBaselinedEarly,
-    /// Started; the root baseline waits until the root's actor is restored.
-    Started,
-    /// The root's attention (questions, errors) is baselined; aggregate idle
-    /// waits until every actor is restored.
-    RootBaselined,
-    /// Both baselines are taken; every transition may alert.
-    IdleBaselined,
-}
-
-impl Phase {
-    fn started(self) -> bool {
-        matches!(
-            self,
-            Self::Started | Self::RootBaselined | Self::IdleBaselined
-        )
-    }
-
-    fn root_baselined(self) -> bool {
-        matches!(
-            self,
-            Self::RootBaselinedEarly | Self::RootBaselined | Self::IdleBaselined
-        )
-    }
+    AwaitingRoot,
+    /// Root attention is baselined; only this historical idle key can be
+    /// consumed when the rest of the tree finishes restoring.
+    AwaitingTree(IdleKey),
+    Ready,
 }
 
 #[derive(Default)]
 struct State {
-    phase: Phase,
+    baseline: Baseline,
     run_generation: u64,
     latched_error: Option<(Alert, RunKey)>,
     completed_run: Option<(u32, RunKey)>,
@@ -344,7 +320,6 @@ struct State {
     questions_sent: HashSet<String>,
     errors_sent: HashSet<ErrorKey>,
     idle_sent: Option<IdleKey>,
-    historical_idle: Option<IdleKey>,
     idle_since: Option<(IdleKey, Instant)>,
 }
 
@@ -396,10 +371,10 @@ impl State {
         }
     }
 
-    fn baseline(&mut self, snapshot: Option<&Snapshot>) {
-        let Some(snapshot) = snapshot else {
+    fn baseline_root(&mut self, snapshot: &Snapshot) {
+        if !matches!(self.baseline, Baseline::AwaitingRoot) {
             return;
-        };
+        }
         self.questions_sent
             .extend(snapshot.questions.iter().cloned());
         if let Some((_, key)) = self.error(snapshot) {
@@ -413,21 +388,23 @@ impl State {
             turn: snapshot.turn,
             work: 0,
         };
-        self.historical_idle = Some(historical.clone());
         if !snapshot.meaningful_busy {
-            self.idle_sent = Some(historical);
+            self.idle_sent = Some(historical.clone());
         }
+        self.baseline = Baseline::AwaitingTree(historical);
     }
 
-    fn finish_idle_baseline(&mut self, snapshot: Option<&Snapshot>) {
-        let Some(snapshot) = snapshot else {
-            return;
-        };
-        let key = self.idle_key(snapshot);
-        if self.historical_idle.as_ref() == Some(&key) {
-            // Only aggregate idle waits for every actor. If fresh work/result
-            // arrived meanwhile, its different ticket must not be consumed.
-            self.idle_sent = (!snapshot.meaningful_busy).then_some(key);
+    fn baseline_idle(&mut self, snapshot: &Snapshot) {
+        if snapshot.tree_restored
+            && let Baseline::AwaitingTree(historical) = &self.baseline
+        {
+            let key = self.idle_key(snapshot);
+            // If fresh work/result arrived meanwhile, its different ticket
+            // must not be consumed by restoration.
+            if historical == &key {
+                self.idle_sent = (!snapshot.meaningful_busy).then_some(key);
+            }
+            self.baseline = Baseline::Ready;
         }
     }
 
@@ -553,60 +530,38 @@ impl PushService {
             .filter(|agent| agent.is_root_director())
             .map(|agent| agent.id.clone())
             .collect();
-        {
-            let mut state = self.state.lock().unwrap();
-            state.started = true;
-            for root in &roots {
-                let root_state = state.roots.entry(root.clone()).or_default();
-                root_state.phase = match root_state.phase {
-                    Phase::NotStarted => Phase::Started,
-                    Phase::RootBaselinedEarly => Phase::RootBaselined,
-                    phase => phase,
-                };
-            }
-        }
+        self.state.lock().unwrap().started = true;
         for root in roots {
-            self.baseline_when_restored(daemon, &root);
+            let mut state = self.state.lock().unwrap();
+            self.baselined_snapshot(daemon, &root, &mut state);
         }
     }
 
-    fn baseline_when_restored(&self, daemon: &Daemon, director: &AgentId) -> bool {
+    /// Use the same registry snapshot to advance baselines and, for a check,
+    /// evaluate transitions under the lock that protects the root's run keys.
+    fn baselined_snapshot<'a>(
+        &self,
+        daemon: &Daemon,
+        director: &AgentId,
+        service: &'a mut ServiceState,
+    ) -> Option<(&'a mut State, Snapshot)> {
+        if !service.started || service.stopping {
+            return None;
+        }
+        let root = service.roots.entry(director.clone()).or_default();
+        if !matches!(root.baseline, Baseline::Ready)
+            && !daemon.notification_actor_restored(director)
         {
-            let mut state = self.state.lock().unwrap();
-            if !state.started || state.stopping {
-                return false;
-            }
-            let root_state = state.roots.entry(director.clone()).or_default();
-            if root_state.phase == Phase::IdleBaselined {
-                return true;
-            }
-            if root_state.phase == Phase::NotStarted {
-                root_state.phase = Phase::Started;
-            }
-            if !root_state.phase.started() && !root_state.phase.root_baselined() {
-                return false;
-            }
+            return None;
         }
-        let Ok(Some(snapshot)) = self.condition(daemon, director) else {
-            return false;
+        let Ok(Some(mut snapshot)) = self.condition(daemon, director) else {
+            root.idle_since = None;
+            return None;
         };
-        if !daemon.notification_actor_restored(director) {
-            return false;
-        }
-        let mut state = self.state.lock().unwrap();
-        if state.stopping {
-            return false;
-        }
-        let root_state = state.roots.entry(director.clone()).or_default();
-        if root_state.phase == Phase::Started {
-            root_state.baseline(Some(&snapshot));
-            root_state.phase = Phase::RootBaselined;
-        }
-        if root_state.phase == Phase::RootBaselined && snapshot.tree_restored {
-            root_state.finish_idle_baseline(Some(&snapshot));
-            root_state.phase = Phase::IdleBaselined;
-        }
-        true
+        root.baseline_root(&snapshot);
+        root.baseline_idle(&snapshot);
+        snapshot.idle &= snapshot.tree_restored;
+        Some((root, snapshot))
     }
 
     /// Before applying a root record past its own replay cursor, consume only
@@ -623,7 +578,7 @@ impl PushService {
                 || state
                     .roots
                     .get(agent)
-                    .is_some_and(|root| root.phase.root_baselined())
+                    .is_some_and(|root| !matches!(root.baseline, Baseline::AwaitingRoot))
             {
                 return;
             }
@@ -638,27 +593,16 @@ impl PushService {
             }
             return;
         }
-        let Ok(snapshot) = self.condition(daemon, agent) else {
-            return;
-        };
-        let Some(snapshot) = snapshot else {
-            return;
-        };
         let mut state = self.state.lock().unwrap();
         if state.stopping {
             return;
         }
-        let started = state.started;
-        let root_state = state.roots.entry(agent.clone()).or_default();
-        if root_state.phase.root_baselined() {
-            return;
+        let root = state.roots.entry(agent.clone()).or_default();
+        if matches!(root.baseline, Baseline::AwaitingRoot)
+            && let Ok(Some(snapshot)) = self.condition(daemon, agent)
+        {
+            root.baseline_root(&snapshot);
         }
-        root_state.baseline(Some(&snapshot));
-        root_state.phase = if started {
-            Phase::RootBaselined
-        } else {
-            Phase::RootBaselinedEarly
-        };
     }
 
     pub fn run_started(&self, daemon: &Daemon, agent: &AgentId, generation: u64) {
@@ -735,10 +679,15 @@ impl PushService {
         let Ok(Some(record)) = daemon.reg.agent(agent) else {
             return;
         };
+        let is_root = record.is_root_director();
+        if !working && !is_root {
+            // A descendant contributes work, never a separate phone error.
+            return;
+        }
         let Ok(Some(director)) = Self::root_director(daemon, &record) else {
             return;
         };
-        let launch = if error.is_some() {
+        let launch = if is_root && error.is_some() {
             daemon
                 .reg
                 .latest_launch(agent)
@@ -757,7 +706,7 @@ impl PushService {
             root_state.work = root_state.work.wrapping_add(1);
             root_state.idle_since = None;
         }
-        if record.id != director.id {
+        if !is_root {
             return;
         }
         // Work status includes manual compaction, not just an agent run.
@@ -884,11 +833,7 @@ impl PushService {
         let Ok(Some(director)) = Self::root_director(daemon, &record) else {
             return;
         };
-        if record.is_root_director() {
-            self.check_inner(daemon, &director.id, now, true);
-        } else {
-            self.check_idle(daemon, &director.id, now);
-        }
+        self.check_inner(daemon, &director.id, now, record.is_root_director());
     }
 
     /// Called after reconciliation for a silent baseline, on director attention
@@ -911,10 +856,6 @@ impl PushService {
         }
     }
 
-    fn check_idle(self: &std::sync::Arc<Self>, daemon: &Daemon, director: &AgentId, now: Instant) {
-        self.check_inner(daemon, director, now, false);
-    }
-
     fn check_inner(
         self: &std::sync::Arc<Self>,
         daemon: &Daemon,
@@ -925,29 +866,16 @@ impl PushService {
         let Some(config) = daemon.cfg.ntfy.clone() else {
             return;
         };
-        if self.stopping() || !self.baseline_when_restored(daemon, director) {
-            return;
-        }
         let (snapshot, alerts) = {
-            // Keep this root's run identity and registry snapshot in one
-            // decision; another director cannot re-key its errors or idle.
             let mut service = self.state.lock().unwrap();
-            if service.stopping {
-                return;
-            }
-            let root_state = service.roots.entry(director.clone()).or_default();
-            let Ok(Some(mut snapshot)) = self.condition(daemon, director) else {
-                root_state.idle_since = None;
+            let Some((root, snapshot)) = self.baselined_snapshot(daemon, director, &mut service)
+            else {
                 return;
             };
-            snapshot.idle &= root_state.phase == Phase::IdleBaselined && snapshot.tree_restored;
             let alerts = if attention {
-                root_state.evaluate(&snapshot, now)
+                root.evaluate(&snapshot, now)
             } else {
-                root_state
-                    .evaluate_idle(&snapshot, now)
-                    .into_iter()
-                    .collect()
+                root.evaluate_idle(&snapshot, now).into_iter().collect()
             };
             (snapshot, alerts)
         };
