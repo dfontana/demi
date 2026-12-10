@@ -149,11 +149,10 @@ export class JourneyPeer {
         return;
       case "boards.repos": this.reply(socket, request, [{ repoId: "repo:1", repoRoot: "/repo" }]); return;
       case "boards.repoThreads": this.reply(socket, request, { items: [], next: null }); return;
-      case "boards.repoPost": this.reply(socket, request, { threadId: "T1", postId: "P2" }); return;
       case "boards.thread": this.reply(socket, request, unsafeThread()); return;
-      case "boards.post":
+      case "boards.repoPost": case "boards.post":
         if (this.dropBoardPost) { this.dropBoardPost = false; socket.destroy(); }
-        else this.reply(socket, request, { parentId: params.parentId, threadId: "T1", postId: "P2" });
+        else this.reply(socket, request, { parentId: params.parentId, repoId: params.repoId, threadId: "T1", postId: "P2" });
         return;
       default:
         this.unexpected.push(rpcMethod); this.replyError(socket, request, -32601, `unsupported journey RPC: ${rpcMethod}`);

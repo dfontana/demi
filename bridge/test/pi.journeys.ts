@@ -104,7 +104,7 @@ test("Pi 1.6 SDK loads the installed v8 bridge and exercises real tool mappings"
       h.script.text(`${name} finished`);
       await h.session.prompt(`Use ${name}.`, NO_EXPANSION);
     };
-    const result = (name: string) => ended.find((event) => event.name === name)?.result as {
+    const result = (name: string) => ended.filter((event) => event.name === name).at(-1)?.result as {
       content?: { text?: string }[]; details?: Record<string, unknown>;
     } | undefined;
 
@@ -163,18 +163,6 @@ test("Pi 1.6 SDK loads the installed v8 bridge and exercises real tool mappings"
     assert.ok(boardText.includes("reviewer\\u202e\\u009b\\u2028"), "board output escapes bidi and control characters");
     assert.doesNotMatch(boardText, /<\/agent-result>|[\u202e\u009b\u2028]/);
 
-    const beforeReconnect = h.peer.bridgeHellos.length;
-    h.peer.dropNextBoardPost();
-    await call("board_post", {
-      parent_id: "pi-journey-director", client_key: "retry-key-1",
-      draft: { kind: "reply", thread_id: "thread-1", body: "Check status" },
-    });
-    const uncertain = result("board_post")?.content?.[0]?.text ?? "";
-    assert.match(uncertain, /may or may not have committed/);
-    assert.match(uncertain, /retry-key-1/);
-    assert.equal(h.peer.calls.filter((item) => item.method === "boards.post").length, 1, "uncertain post was not replayed");
-    await waitFor(() => h.peer.bridgeHellos.length > beforeReconnect, "bridge did not reconnect after uncertain post");
-
     await call("board_read", { action: "repos" });
     await call("board_read", { action: "threads", repo_id: "repo:1" });
     await call("board_post", { repo_id: "repo:1", client_key: "first-note", draft: { kind: "root", topic: "contract", title: "API", body: "see tests" } });
@@ -183,6 +171,20 @@ test("Pi 1.6 SDK loads the installed v8 bridge and exercises real tool mappings"
       { method: "boards.repoThreads", params: { repoId: "repo:1" } },
       { method: "boards.repoPost", params: { repoId: "repo:1", clientKey: "first-note", draft: { kind: "root", topic: "contract", title: "API", body: "see tests", mentionIds: [] } } },
     ]);
+
+    for (const [target, rpc] of [[{ parent_id: "pi-journey-director" }, "boards.post"], [{ repo_id: "repo:1" }, "boards.repoPost"]] as const) {
+      const beforeReconnect = h.peer.bridgeHellos.length;
+      const beforePosts = h.peer.calls.filter((item) => item.method === rpc).length;
+      h.peer.dropNextBoardPost();
+      await call("board_post", { ...target, draft: { kind: "reply", thread_id: "thread-1", body: "Check status" } });
+      const posts = h.peer.calls.filter((item) => item.method === rpc);
+      const uncertain = result("board_post")?.content?.[0]?.text ?? "";
+      assert.match(uncertain, /may or may not have committed/);
+      const key = posts.at(-1)?.params.clientKey;
+      assert.ok(typeof key === "string" && key.length > 0 && uncertain.includes(key), "surface the generated retry key");
+      await waitFor(() => h.peer.bridgeHellos.length > beforeReconnect, "bridge did not reconnect after uncertain post");
+      assert.equal(h.peer.calls.filter((item) => item.method === rpc).length, beforePosts + 1, "uncertain post was not replayed");
+    }
 
     await call("wait", { timeout_ms: 0 });
     assert.equal(h.peer.waits.length, 1);

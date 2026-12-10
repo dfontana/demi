@@ -10,7 +10,10 @@ import { describe, isRecord } from "./util.ts";
 const DEFAULT_RECONNECT_INITIAL_MS = 250;
 const DEFAULT_RECONNECT_MAX_MS = 10_000;
 type RpcRecord = Record<string, unknown>;
-type Reply = (record: RpcRecord) => void;
+interface Reply {
+  receive: (record: RpcRecord) => void;
+  lost?: (reason?: string) => void;
+}
 
 export class LfJsonCodec {
   private input = "";
@@ -82,7 +85,7 @@ export class BridgeRpcError extends Error {
   }
 }
 
-/** The connection failed before a request was written; it is safe to retry. */
+/** The request was not written, or this operation tolerates a lost reply. */
 export class BridgeDisconnectedError extends Error {
   constructor(message = "Demi daemon connection closed before the reply arrived") {
     super(message);
@@ -114,15 +117,13 @@ export class BridgeDeadlineError extends Error {
   }
 }
 
-interface PendingCall {
+interface PendingCall extends CallOptions {
   method: Method;
   params: object;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
-  written: boolean;
-  id?: number; connection?: RpcConnection;
-  signal?: AbortSignal;
-  deadline?: number;
+  /** Only present once socket.write has accepted the request. */
+  forgetReply?: () => void;
   onAbort?: () => void;
   deadlineTimer?: ReturnType<typeof setTimeout>;
 }
@@ -132,7 +133,6 @@ interface RpcConnectionOptions {
   hello: Hello;
   source: "daemon" | "wait";
   log: (message: string) => void;
-  connected?: () => void;
   ready: () => void;
   refused: (error: Error) => void;
   notification?: (record: RpcRecord) => void;
@@ -146,72 +146,74 @@ class RpcConnection {
   private readonly codec = new LfJsonCodec();
   private readonly replies = new Map<number, Reply>();
   private nextId = 0;
-  private ready = false;
+  private handshaken = false;
+
+  get ready(): boolean { return this.handshaken && this.socket.writable; }
 
   constructor(options: RpcConnectionOptions) {
     this.options = options;
     this.socket = createConnection({ path: options.socketPath });
     this.socket.setEncoding("utf8");
     this.socket.on("connect", () => {
-      options.connected?.();
-      if (this.request(method.HELLO, options.hello, (reply) => this.handshake(reply)) === undefined) this.socket.destroy();
+      try { this.request(method.HELLO, options.hello, { receive: (reply) => this.handshake(reply) }); }
+      catch { this.close(); }
     });
     this.socket.on("data", (chunk: string) => this.receive(chunk));
     this.socket.on("error", (error) => options.log(`${options.source} socket error: ${error.message}`));
     this.socket.on("close", () => {
-      this.ready = false;
-      this.replies.clear();
+      this.close();
       options.closed();
     });
   }
 
-  request<M extends Method>(rpcMethod: M, params: MethodParams<M>, reply: Reply, written?: () => void,
-    failed?: (error: Error) => void, beforeWrite?: () => Error | undefined): number | undefined {
+  request<M extends Method>(rpcMethod: M, params: MethodParams<M>, reply: Reply, beforeWrite?: () => Error | undefined): () => void {
     const id = ++this.nextId;
-    let line: string;
-    try { line = encodeCall(id, rpcMethod, params); }
-    catch (error) {
-      failed?.(asError(error));
-      return undefined;
-    }
+    const line = encodeCall(id, rpcMethod, params);
     const blocked = beforeWrite?.();
-    if (blocked) { failed?.(blocked); return undefined; }
-    this.replies.set(id, reply);
+    if (blocked) throw blocked;
+    const writeError = () => new BridgeDisconnectedError(`could not write ${this.options.source === "daemon" ? `daemon call ${rpcMethod}` : rpcMethod}`);
+    if (!this.socket.writable) throw writeError();
     try {
       this.socket.write(line, (error) => {
         if (error) {
+          this.close();
           this.options.log(`socket write failed: ${error.message}`);
-          this.socket.destroy();
         }
       });
-      written?.();
-      return id;
     } catch (error) {
-      this.replies.delete(id);
+      this.close();
       this.options.log(`socket write failed: ${describe(error)}`);
-      return undefined;
+      throw writeError();
     }
+    // A normal return, even false (backpressure), has handed the frame to Node.
+    this.replies.set(id, reply);
+    return () => { this.replies.delete(id); };
   }
 
-  forget(id: number): void { this.replies.delete(id); }
-  close(): void { this.socket.destroy(); }
+  close(reason?: string): void {
+    this.socket.destroy();
+    const replies = [...this.replies.values()];
+    this.replies.clear();
+    for (const reply of replies) reply.lost?.(reason);
+  }
 
   private handshake(reply: RpcRecord): void {
     if (isRecord(reply.error)) {
       const error = createBridgeRpcError(reply.error);
       this.options.refused(error);
-      this.socket.destroy();
+      this.close();
     } else if (!("result" in reply)) {
       this.options.log("hello returned no result");
-      this.socket.destroy();
+      this.close();
     } else {
-      this.ready = true;
+      this.handshaken = true;
       this.options.ready();
     }
   }
 
   private receive(chunk: string): void {
     for (const frame of this.codec.push(chunk)) {
+      if (this.socket.destroyed) return;
       if (frame.error) {
         // A corrupt frame could be the only reply to a committed mutation.
         this.options.log(`closing connection after invalid ${this.options.source} JSON: ${describe(frame.error)}`);
@@ -224,7 +226,7 @@ class RpcConnection {
         const reply = this.replies.get(record.id);
         if (reply) {
           this.replies.delete(record.id);
-          reply(record);
+          reply.receive(record);
         }
       } else if (this.ready && typeof record.method === "string" && !("id" in record)) {
         this.options.notification?.(record);
@@ -237,15 +239,12 @@ class RpcConnection {
 class JsonRpcBridgeClient implements BridgeClient {
   private connection: RpcConnection | undefined;
   private active = false;
-  private ready = false;
-  private nextEpoch = 0;
-  private socketEpoch = 0;
+  private epoch = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private retryMs: number;
-  private readonly waiting: PendingCall[] = [];
-  private readonly inFlight = new Set<PendingCall>();
+  private readonly waiting = new Set<PendingCall>();
   private readonly listeners = new Set<NotificationHandler>();
-  private readonly waitSockets = new Set<(reason?: Error) => void>();
+  private readonly waitSockets = new Set<() => void>();
   private readonly options: BridgeClientOptions;
 
   private get initialRetryMs(): number { return this.options.reconnectInitialMs ?? DEFAULT_RECONNECT_INITIAL_MS; }
@@ -260,24 +259,21 @@ class JsonRpcBridgeClient implements BridgeClient {
 
   stop(): void {
     this.active = false;
-    this.ready = false;
-    this.socketEpoch = 0;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
-    for (const call of [...this.waiting]) this.finish(call, new BridgeDisconnectedError("Demi bridge connection stopped before the request was written"));
-    for (const call of [...this.inFlight]) this.finish(call, this.failure(call, "the bridge session shut down before its reply arrived"));
+    for (const call of this.waiting) this.finish(call, new BridgeDisconnectedError("Demi bridge connection stopped before the request was written"));
     const connection = this.connection;
     this.connection = undefined;
-    connection?.close();
-    for (const close of [...this.waitSockets]) close(new Error("Demi bridge connection stopped"));
+    connection?.close("the bridge session shut down before its reply arrived");
+    for (const close of this.waitSockets) close();
   }
 
   call<M extends Method>(rpcMethod: M, ...[params = {}]: CallParams<M>): Promise<MethodResult<M>> { return this.enqueue(rpcMethod, params as MethodParams<M>); }
   callWith<M extends Method>(rpcMethod: M, params: MethodParams<M>, options: CallOptions = {}): Promise<MethodResult<M>> { return this.enqueue(rpcMethod, params, options); }
   callInEpoch<M extends Method>(epoch: number, rpcMethod: M, ...[params = {}]: CallParams<M>): Promise<MethodResult<M>> {
-    return this.isCurrentEpoch(epoch) ? this.enqueue(rpcMethod, params as MethodParams<M>, {}, epoch) : Promise.reject(new BridgeStaleEpochError());
+    return this.enqueue(rpcMethod, params as MethodParams<M>, {}, epoch);
   }
-  isCurrentEpoch(epoch: number): boolean { return this.active && this.ready && this.connection !== undefined && this.socketEpoch === epoch; }
+  isCurrentEpoch(epoch: number): boolean { return this.connection?.ready === true && this.epoch === epoch; }
 
   wait(params: WaitParams, signal?: AbortSignal, deadline?: number): Promise<WaitResult> {
     if (!this.active) return Promise.reject(new Error("Demi bridge connection stopped"));
@@ -287,24 +283,23 @@ class JsonRpcBridgeClient implements BridgeClient {
     return new Promise<WaitResult>((resolve, reject) => {
       let connection: RpcConnection | undefined;
       let requestWritten = false;
-      let settled = false;
       let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
       const finish = (error?: Error, value?: WaitResult) => {
-        if (settled) return;
-        settled = true;
+        if (!this.waitSockets.delete(close)) return;
         signal?.removeEventListener("abort", onAbort);
         if (deadlineTimer) clearTimeout(deadlineTimer);
-        this.waitSockets.delete(close);
         connection?.close();
         if (error) reject(error); else resolve(value!);
       };
-      const close = (reason?: Error) => finish(reason ?? new Error("Demi bridge connection stopped"));
+      const close = () => finish(new Error("Demi bridge connection stopped"));
       const onAbort = () => finish(abortError(signal!));
-      const onDeadline = () => finish(requestWritten ? new BridgeUncertainError(method.AGENTS_WAIT, "the wait response deadline elapsed")
-        : new BridgeDeadlineError("wait transport deadline elapsed before agents.wait was written"));
+      const waitDeadlineError = () => new BridgeDeadlineError("wait transport deadline elapsed before agents.wait was written");
+      const beforeWrite = () => signal?.aborted ? abortError(signal)
+        : deadline !== undefined && deadline <= Date.now() ? waitDeadlineError() : undefined;
+      const onDeadline = () => finish(requestWritten ? new BridgeUncertainError(method.AGENTS_WAIT, "the wait response deadline elapsed") : waitDeadlineError());
       const response = (record: RpcRecord) => isRecord(record.error) ? finish(createBridgeRpcError(record.error))
         : "result" in record ? finish(undefined, record.result as WaitResult)
-        : finish(requestWritten ? new BridgeUncertainError(method.AGENTS_WAIT, "the wait reply returned no result") : new BridgeDisconnectedError("agents.wait returned no result"));
+        : finish(new BridgeUncertainError(method.AGENTS_WAIT, "the wait reply returned no result"));
       this.waitSockets.add(close);
       signal?.addEventListener("abort", onAbort, { once: true });
       if (deadline !== undefined) deadlineTimer = setTimeout(onDeadline, Math.max(0, deadline - Date.now()));
@@ -316,12 +311,12 @@ class JsonRpcBridgeClient implements BridgeClient {
           log: (message) => this.log(message),
           refused: finish,
           ready: () => {
-            if (signal?.aborted) return finish(abortError(signal));
-            if (deadline !== undefined && deadline <= Date.now()) return finish(new BridgeDeadlineError("wait transport deadline elapsed before agents.wait was written"));
-            const id = connection!.request(method.AGENTS_WAIT, params, response, () => { requestWritten = true; }, finish,
-              () => signal?.aborted ? abortError(signal) : deadline !== undefined && deadline <= Date.now()
-                ? new BridgeDeadlineError("wait transport deadline elapsed before agents.wait was written") : undefined);
-            if (id === undefined && !settled) finish(new BridgeDisconnectedError("could not write agents.wait"));
+            const blocked = beforeWrite();
+            if (blocked) return finish(blocked);
+            try {
+              connection!.request(method.AGENTS_WAIT, params, { receive: response }, beforeWrite);
+              requestWritten = true;
+            } catch (error) { finish(asError(error)); }
           },
           closed: () => finish(requestWritten && params.timeoutMs === 0 ? new BridgeUncertainError(method.AGENTS_WAIT) : new BridgeDisconnectedError()),
         });
@@ -336,41 +331,35 @@ class JsonRpcBridgeClient implements BridgeClient {
 
   private enqueue<M extends Method>(rpcMethod: M, params: MethodParams<M>, options: CallOptions = {}, epoch?: number): Promise<MethodResult<M>> {
     return new Promise((resolve, reject) => {
-      if (!this.active) return reject(new Error("Demi bridge connection stopped"));
-      if (options.signal?.aborted) return reject(abortError(options.signal));
-      if (options.deadline !== undefined && options.deadline <= Date.now()) return reject(new BridgeDeadlineError());
       if (epoch !== undefined && !this.isCurrentEpoch(epoch)) return reject(new BridgeStaleEpochError());
+      if (!this.active) return reject(new Error("Demi bridge connection stopped"));
+      const blocked = callBlocker(options);
+      if (blocked) return reject(blocked);
 
       const call: PendingCall = { method: rpcMethod, params: params as object, resolve: (value) => resolve(value as MethodResult<M>), reject,
-        written: false, signal: options.signal, deadline: options.deadline };
+        signal: options.signal, deadline: options.deadline };
       if (options.signal) {
         call.onAbort = () => this.cancel(call, abortError(options.signal!));
         options.signal.addEventListener("abort", call.onAbort, { once: true });
       }
       if (options.deadline !== undefined) call.deadlineTimer = setTimeout(() => this.cancel(call, new BridgeDeadlineError()), Math.max(0, options.deadline - Date.now()));
 
-      if (epoch !== undefined) {
-        if (!this.connection || !this.isCurrentEpoch(epoch)) this.finish(call, new BridgeStaleEpochError());
-        else this.writeCall(this.connection, call);
-      } else {
-        this.waiting.push(call);
+      if (epoch !== undefined) this.writeCall(this.connection!, call, epoch);
+      else {
+        this.waiting.add(call);
         this.flush();
       }
     });
   }
 
   private cancel(call: PendingCall, reason: Error): void {
-    if (this.waiting.includes(call)) this.finish(call, reason);
-    else if (this.inFlight.has(call)) this.finish(call, this.failure(call, reason.message));
+    this.finish(call, call.forgetReply ? this.writtenFailure(call.method, reason.message) : reason);
   }
 
   private finish(call: PendingCall, error?: Error, value?: unknown): void {
-    const index = this.waiting.indexOf(call);
-    if (index !== -1) this.waiting.splice(index, 1);
-    this.inFlight.delete(call);
-    if (call.id !== undefined) call.connection?.forget(call.id);
-    call.id = undefined;
-    call.connection = undefined;
+    this.waiting.delete(call);
+    call.forgetReply?.();
+    call.forgetReply = undefined;
     if (call.deadlineTimer) clearTimeout(call.deadlineTimer);
     if (call.signal && call.onAbort) call.signal.removeEventListener("abort", call.onAbort);
     if (error) call.reject(error); else call.resolve(value);
@@ -381,25 +370,25 @@ class JsonRpcBridgeClient implements BridgeClient {
     try {
       let connection!: RpcConnection;
       const panelLaunch = this.options.panelLaunch?.();
+      if (!this.active || this.connection) return;
+      const epoch = ++this.epoch;
       connection = new RpcConnection({
         socketPath: this.options.socketPath,
         hello: { client: "bridge", protocolVersion: PROTOCOL_VERSION, agentId: this.options.agentId,
           panelLaunch: validPanelLaunch(panelLaunch) ? panelLaunch : undefined },
         source: "daemon",
         log: (message) => this.log(message),
-        connected: () => { if (this.connection === connection) this.socketEpoch = ++this.nextEpoch; },
         ready: () => {
-          if (this.connection !== connection || !this.active) return;
-          this.ready = true;
+          if (this.connection !== connection) return;
           this.retryMs = this.initialRetryMs;
           this.flush();
         },
         refused: (error) => {
           if (this.connection !== connection) return;
+          for (const call of this.waiting) this.finish(call, error);
           this.log(`hello refused: ${error.message}`);
-          for (const call of [...this.waiting]) this.finish(call, error);
         },
-        notification: (record) => this.notify(connection, record),
+        notification: (record) => this.notify(connection, epoch, record),
         closed: () => this.disconnected(connection),
       });
       this.connection = connection;
@@ -409,13 +398,13 @@ class JsonRpcBridgeClient implements BridgeClient {
     }
   }
 
-  private notify(connection: RpcConnection, record: RpcRecord): void {
-    if (this.connection !== connection || !this.ready) return;
+  private notify(connection: RpcConnection, epoch: number, record: RpcRecord): void {
     const push = decodeNotification(record);
     if (!push) return;
     for (const listener of [...this.listeners]) {
+      if (this.connection !== connection || !connection.ready) return;
       try {
-        const result = listener(push, this.socketEpoch);
+        const result = listener(push, epoch);
         if (result && typeof result.then === "function") void result.catch((error: unknown) => this.log(`notification handler failed: ${describe(error)}`));
       } catch (error) { this.log(`notification handler failed: ${describe(error)}`); }
     }
@@ -423,46 +412,39 @@ class JsonRpcBridgeClient implements BridgeClient {
 
   private flush(): void {
     const connection = this.connection;
-    if (!this.ready || !connection || !this.active) return;
-    while (this.waiting.length) {
-      const call = this.waiting.shift()!;
-      if (call.signal?.aborted) this.finish(call, abortError(call.signal));
-      else if (call.deadline !== undefined && call.deadline <= Date.now()) this.finish(call, new BridgeDeadlineError());
-      else this.writeCall(connection, call);
-      if (this.connection !== connection || !this.ready) return;
+    if (!connection) return;
+    for (const call of this.waiting) {
+      if (!connection.ready || this.connection !== connection) return;
+      this.waiting.delete(call);
+      this.writeCall(connection, call);
     }
   }
 
-  private writeCall(connection: RpcConnection, call: PendingCall): void {
-    this.inFlight.add(call);
-    const id = connection.request(call.method, call.params as MethodParams<typeof call.method>,
-      (record) => isRecord(record.error) ? this.finish(call, createBridgeRpcError(record.error))
-        : "result" in record ? this.finish(call, undefined, record.result) : this.finish(call, this.failure(call, `Demi call ${call.method} returned no result`)),
-      () => { call.written = true; },
-      (error) => this.finish(call, error),
-      () => call.signal?.aborted ? abortError(call.signal)
-        : call.deadline !== undefined && call.deadline <= Date.now() ? new BridgeDeadlineError() : undefined,
-    );
-    if (id !== undefined) { call.id = id; call.connection = connection; }
-    if (id === undefined && this.inFlight.has(call)) {
-      this.finish(call, new BridgeDisconnectedError(`could not write daemon call ${call.method}`));
-      connection.close();
-    }
+  private writeCall(connection: RpcConnection, call: PendingCall, epoch?: number): void {
+    const blocked = callBlocker(call);
+    if (blocked) return this.finish(call, blocked);
+    try {
+      call.forgetReply = connection.request(call.method, call.params as MethodParams<typeof call.method>, {
+        receive: (record) => isRecord(record.error) ? this.finish(call, createBridgeRpcError(record.error))
+          : "result" in record ? this.finish(call, undefined, record.result)
+          : this.finish(call, this.writtenFailure(call.method, `Demi call ${call.method} returned no result`)),
+        lost: (reason) => this.finish(call, this.writtenFailure(call.method, reason)),
+      }, () => {
+        if (epoch !== undefined && !this.isCurrentEpoch(epoch)) return new BridgeStaleEpochError();
+        if (this.connection !== connection) return new BridgeDisconnectedError("the bridge session shut down before its reply arrived");
+        return callBlocker(call);
+      });
+    } catch (error) { this.finish(call, asError(error)); }
   }
 
   private disconnected(connection: RpcConnection): void {
     if (this.connection !== connection) return;
     this.connection = undefined;
-    this.ready = false;
-    this.socketEpoch = 0;
-    for (const call of [...this.inFlight]) this.finish(call, this.failure(call));
-    if (this.active) this.reconnect();
+    this.reconnect();
   }
 
-  private failure(call: PendingCall, reason?: string): Error {
-    return call.written && isMutation(call.method)
-      ? new BridgeUncertainError(call.method, reason ?? "the connection closed before its reply arrived")
-      : new BridgeDisconnectedError(reason);
+  private writtenFailure(rpcMethod: Method, reason?: string): Error {
+    return READ_ONLY_METHODS.has(rpcMethod) ? new BridgeDisconnectedError(reason) : new BridgeUncertainError(rpcMethod, reason);
   }
 
   private reconnect(): void {
@@ -479,11 +461,20 @@ class JsonRpcBridgeClient implements BridgeClient {
   }
 }
 
-const MUTATING_METHODS = new Set<string>(["agents.spawn", "agents.send", "agents.wait", "agents.stop", "agents.remove", "requests.respond", "bridge.ack", "boards.post", "artifacts.publish"]);
-function isMutation(rpcMethod: Method): boolean { return MUTATING_METHODS.has(rpcMethod); }
+// Default to uncertainty after a write: a new method must not silently be
+// treated as safe to retry. The separate wait transport has its own policy.
+const READ_ONLY_METHODS = new Set<Method>([
+  method.HELLO, method.AGENTS_LIST, method.AGENTS_GET, method.AGENTS_RESOLVE, method.AGENTS_RESULT, method.REQUESTS_LIST,
+  method.BOARDS_THREADS, method.BOARDS_THREAD, method.BOARDS_REPOS, method.BOARDS_REPO_THREADS, method.BOARDS_REPO_THREAD,
+  method.ARTIFACTS_LIST,
+]);
 function createBridgeRpcError(error: RpcRecord): BridgeRpcError { return new BridgeRpcError(String(error.message ?? "daemon RPC failed"), typeof error.code === "number" ? error.code : 0); }
 export function createBridgeClient(options: BridgeClientOptions): BridgeClient { return new JsonRpcBridgeClient(options); }
 function asError(error: unknown): Error { return error instanceof Error ? error : new Error(String(error)); }
+function callBlocker({ signal, deadline }: CallOptions): Error | undefined {
+  if (signal?.aborted) return abortError(signal);
+  if (deadline !== undefined && deadline <= Date.now()) return new BridgeDeadlineError();
+}
 function abortError(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
   if (reason instanceof Error) return reason;

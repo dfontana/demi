@@ -145,6 +145,31 @@ test("stale acknowledgements are not queued and a stopped session stays closed",
   });
 });
 
+test("stop during notification delivery does not offer the old push to later listeners", async () => {
+  await withPeer((peer, socket, request) => {
+    if (request.method === "hello") {
+      peer.reply(socket, request, {});
+      peer.push(socket, "lagged");
+    } else assert.fail(`unexpected ${request.method}`);
+  }, async (peer) => {
+    const client = createBridgeClient({ socketPath: peer.socketPath, agentId: "a" });
+    let observedEpoch: number | undefined;
+    const laterEpochs: number[] = [];
+    client.onNotification((_push, epoch) => {
+      if (!client.isCurrentEpoch(epoch)) return;
+      observedEpoch = epoch;
+      client.stop();
+    });
+    client.onNotification((_push, epoch) => { laterEpochs.push(epoch); });
+    client.start();
+    try {
+      await until(() => observedEpoch !== undefined, "first listener did not receive a live push");
+      assert.deepEqual(laterEpochs, [], "a stopped connection cannot deliver more notifications");
+      assert.equal(client.isCurrentEpoch(observedEpoch!), false);
+    } finally { client.stop(); }
+  });
+});
+
 test("expired queued mutation is dropped and hello refusal stays a definite RPC error", async () => {
   let firstHello: { socket: Socket; request: Request } | undefined;
   await withPeer((peer, socket, request) => {
@@ -229,6 +254,62 @@ test("a lost publication reply is uncertain and not replayed after reconnect", a
   });
 });
 
+for (const rpcMethod of ["boards.repoPost", "director.create", "agents.get"] as const) {
+  test(`disconnect after ${rpcMethod} distinguishes uncertain writes from a lost read`, async () => {
+    await withPeer((peer, socket, request) => {
+      if (request.method === "hello") peer.reply(socket, request, {});
+      else if (request.method === rpcMethod) peer.destroy(socket);
+      else if (request.method === "agents.list") peer.reply(socket, request, []);
+      else assert.fail(`unexpected ${request.method}`);
+    }, async (peer) => {
+      const client = createBridgeClient({ socketPath: peer.socketPath, agentId: "a", reconnectInitialMs: 2 });
+      client.start();
+      try {
+        const params = {
+          "boards.repoPost": { repoId: "repo", clientKey: "keep-this-key", draft: { kind: "root" as const, topic: "contract" as const, title: "Note", body: "text" } },
+          "director.create": { name: "new-thread" },
+          "agents.get": { id: "a" },
+        }[rpcMethod];
+        await assert.rejects(client.call(rpcMethod, params), rpcMethod === "agents.get" ? BridgeDisconnectedError
+          : (error: unknown) => error instanceof BridgeUncertainError && error.method === rpcMethod);
+        assert.deepEqual(await client.call("agents.list"), []);
+        assert.deepEqual(peer.requests.map(({ request }) => request.method), ["hello", rpcMethod, "hello", "agents.list"]);
+        assert.deepEqual(peer.requests[1]?.request.params, params);
+      } finally { client.stop(); }
+    });
+  });
+}
+
+test("canceling a written mutation forgets its reply without closing the session", async () => {
+  let written: { socket: Socket; request: Request } | undefined;
+  await withPeer((peer, socket, request) => {
+    if (request.method === "hello") peer.reply(socket, request, {});
+    else if (request.method === "agents.send") written = { socket, request };
+    else if (request.method === "agents.list") {
+      // A late reply to the canceled call must not be mistaken for this one.
+      peer.reply(socket, written!.request, { ignored: true });
+      peer.reply(socket, request, []);
+    } else assert.fail(`unexpected ${request.method}`);
+  }, async (peer) => {
+    const client = createBridgeClient({ socketPath: peer.socketPath, agentId: "a" });
+    const abort = new AbortController();
+    client.start();
+    try {
+      // Exercise acceptance even when the write exceeds Node's high-water mark.
+      const pending = client.callWith("agents.send", { id: "a", text: "x".repeat(512 * 1024) }, { signal: abort.signal });
+      await until(() => written !== undefined, "mutation was not written");
+      abort.abort(new Error("user canceled"));
+      await assert.rejects(pending, (error: unknown) => {
+        assert.ok(error instanceof BridgeUncertainError);
+        assert.match(error.message, /user canceled/);
+        return true;
+      });
+      assert.deepEqual(await client.call("agents.list"), []);
+      assert.ok(peer.requests.every(({ socket }) => socket === written!.socket));
+    } finally { client.stop(); }
+  });
+});
+
 test("wait uses isolated CLI sockets, retries a disconnect, and never repeats a zero poll", async () => {
   const hellos: string[] = [];
   const waitSockets: Socket[] = [];
@@ -245,7 +326,7 @@ test("wait uses isolated CLI sockets, retries a disconnect, and never repeats a 
       waitSockets.push(socket);
       if (waits === 1 || waits === 3) peer.destroy(socket);
       else if (waits === 2) peer.reply(socket, request, { deliveries: [], renderedResults: "" });
-      else socket.write(`${JSON.stringify({ id: request.id })}\n`);
+      else if (waits === 4) socket.write(`${JSON.stringify({ id: request.id })}\n`);
     } else if (request.method === "agents.list") peer.reply(socket, request, []);
     else assert.fail(`unexpected ${request.method}`);
   }, async (peer) => {
@@ -261,6 +342,10 @@ test("wait uses isolated CLI sockets, retries a disconnect, and never repeats a 
       await assert.rejects(client.wait({ timeoutMs: 0 }, undefined, Date.now() + 2_000), BridgeUncertainError);
       assert.equal(waits, 4, "a malformed written wait reply is uncertain");
       assert.deepEqual(hellos, ["bridge", "cli", "cli", "cli", "cli"]);
+      const pending = client.wait({ timeoutMs: 2_000 });
+      await until(() => waits === 5, "last wait was not written");
+      client.stop();
+      await assert.rejects(pending, /Demi bridge connection stopped/);
     } finally { client.stop(); }
   });
 });
