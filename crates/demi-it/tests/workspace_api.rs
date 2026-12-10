@@ -1172,6 +1172,133 @@ fn concurrent_same_slug_dispatches_from_two_workspaces_of_one_repo_get_distinct_
 }
 
 #[test]
+fn parked_stale_delete_preserves_tracked_and_new_edits_in_jj() {
+    let world = World::new();
+    let repo = world.repo("stale-delete");
+    fs::write(repo.join("tracked.txt"), "original tracked contents\n").unwrap();
+    world.jj(&repo, &["squash"]);
+    let id = dispatch_isolated(&world, &repo, "worker");
+    let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
+    let change = world.change_id(&workspace, "@");
+    world.ok(&["agent", "stop", "worker"]);
+    world.until("worker", "park", |row| {
+        row["lifecycle"]["state"] == "parked"
+    });
+    rewrite_workspace_parent(&world, &repo, &workspace, "new parent\n");
+    fs::write(workspace.join("tracked.txt"), "late tracked edit\n").unwrap();
+    fs::write(workspace.join("late.txt"), "late new file\n").unwrap();
+    let owner_at = world.commit_id(&repo, "@");
+    fs::write(repo.join("owner.txt"), "unsnapshotted owner edit\n").unwrap();
+
+    let refusal = world
+        .client()
+        .request(
+            "agents.remove",
+            json!({"id":id, "workspace":"forget_keep_dir"}),
+        )
+        .unwrap_err();
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("update-stale"),
+        "{refusal}"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("tracked.txt")).unwrap(),
+        "late tracked edit\n"
+    );
+    assert!(
+        world
+            .ok(&["agent", "remove", "worker"])
+            .contains("worker: removed")
+    );
+
+    assert!(!workspace.exists());
+    assert!(!world.ok(&["agent", "ls"]).contains("worker"));
+    assert!(
+        !world
+            .jj(&repo, &["--ignore-working-copy", "workspace", "list"])
+            .contains("demi-worker")
+    );
+    assert_eq!(world.commit_id(&repo, "@"), owner_at);
+    assert_eq!(
+        fs::read_to_string(repo.join("owner.txt")).unwrap(),
+        "unsnapshotted owner edit\n"
+    );
+
+    // Both edits are visible in the separate commit created by native
+    // recovery. Forget can abandon the empty other side, so the surviving
+    // commit need not still be divergent.
+    let saved = world.commit_id(&repo, &format!("change_id({change}) & files(late.txt)"));
+    assert_eq!(saved.len(), 40, "{saved}");
+    for (path, bytes) in [
+        ("tracked.txt", "late tracked edit\n"),
+        ("late.txt", "late new file\n"),
+    ] {
+        assert_eq!(
+            world.jj(
+                &repo,
+                &["--ignore-working-copy", "file", "show", "-r", &saved, path]
+            ),
+            bytes
+        );
+    }
+}
+
+#[test]
+fn native_stale_delete_failure_leaves_the_parked_agent_and_workspace_registered() {
+    let world = World::new();
+    let repo = world.repo("stale-delete-failure");
+    let id = dispatch_isolated(&world, &repo, "worker");
+    let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
+    world.ok(&["agent", "stop", "worker"]);
+    world.until("worker", "park", |row| {
+        row["lifecycle"]["state"] == "parked"
+    });
+    rewrite_workspace_parent(&world, &repo, &workspace, "new parent\n");
+    fs::write(workspace.join("late.txt"), "unsaved edit\n").unwrap();
+    // The first snapshot detects staleness before rewriting anything. Native
+    // recovery reaches this invalid revset when snapshotting late edits at
+    // the old operation.
+    world.jj(
+        &repo,
+        &[
+            "config",
+            "set",
+            "--repo",
+            "revset-aliases.'immutable_heads()'",
+            "missing-immutable-head",
+        ],
+    );
+
+    let refused = world.demi(&["agent", "remove", "worker"]);
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        error.contains("workspace update-stale failed") && error.contains("missing-immutable-head"),
+        "{error}"
+    );
+    assert_eq!(world.row("worker")["id"], id);
+    assert_eq!(world.row("worker")["lifecycle"]["state"], "parked");
+    world.jj(
+        &repo,
+        &[
+            "config",
+            "unset",
+            "--repo",
+            "revset-aliases.'immutable_heads()'",
+        ],
+    );
+    assert_eq!(world.commit_id(&repo, "demi-worker@").len(), 40);
+    assert_eq!(
+        fs::read_to_string(workspace.join("late.txt")).unwrap(),
+        "unsaved edit\n"
+    );
+    assert!(!world.agent_dir(&id).join("events.2.log").exists());
+}
+
+#[test]
 fn stale_remove_preserves_the_workspace_until_the_owner_reconciles_it() {
     let world = World::new();
     let repo = world.repo("gone");

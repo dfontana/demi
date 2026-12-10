@@ -2,9 +2,10 @@
 //!
 //! Demi disables automatic stale recovery except for the snapshot before
 //! starting work in a verified, solely used managed workspace. Queries use
-//! `--ignore-working-copy`; diffs and forget can snapshot the managed checkout
-//! but do not recover it. Pinning a literal `@` and provisioning via
+//! `--ignore-working-copy`. Pinning a literal `@` and provisioning via
 //! `jj workspace add` can snapshot the source checkout without recovering it.
+//! Explicit deletion for a verified parked creator may run `workspace
+//! update-stale` before forgetting. Other cleanup never recovers a checkout.
 //! Demi deletes a directory only if it created it under the workspaces root.
 
 use std::ffi::OsStr;
@@ -615,6 +616,30 @@ impl Jj {
         owned: bool,
         delete_dir: bool,
     ) -> Result<()> {
+        self.forget_impl(workspaces_root, plan, owned, delete_dir, None)
+    }
+
+    /// The caller has fenced the parked creator and excluded every other
+    /// workspace user. Explicit Delete may ask jj to recover a stale working
+    /// copy, keeping any edits jj snapshots even if they land outside `@`.
+    pub(crate) fn delete_parked_workspace(
+        &self,
+        workspaces_root: &Path,
+        plan: &Plan,
+        owned: bool,
+        creator_cwd: &Path,
+    ) -> Result<()> {
+        self.forget_impl(workspaces_root, plan, owned, true, Some(creator_cwd))
+    }
+
+    fn forget_impl(
+        &self,
+        workspaces_root: &Path,
+        plan: &Plan,
+        owned: bool,
+        delete_dir: bool,
+        parked_creator_cwd: Option<&Path>,
+    ) -> Result<()> {
         if delete_dir {
             validate_owned_path(workspaces_root, plan, owned)?;
         }
@@ -632,6 +657,7 @@ impl Jj {
             plan,
             !path_is_absent(&plan.path),
             delete_dir.then_some(workspaces_root),
+            parked_creator_cwd,
         )
     }
 
@@ -653,7 +679,7 @@ impl Jj {
         }
         // Exact registration and local workspace identity are required even
         // though a failed provisioning attempt never set the owned bit.
-        self.forget_registered(plan, true, delete_dir.then_some(workspaces_root))
+        self.forget_registered(plan, true, delete_dir.then_some(workspaces_root), None)
     }
 
     fn forget_registered(
@@ -661,10 +687,35 @@ impl Jj {
         plan: &Plan,
         snapshot: bool,
         delete_under: Option<&Path>,
+        parked_creator_cwd: Option<&Path>,
     ) -> Result<()> {
         if snapshot {
             self.verify_workspace(plan)?;
-            self.snapshot(&plan.path)?;
+            if let Err(error) = self.snapshot(&plan.path) {
+                let (Some(root), Some(cwd), true) =
+                    (delete_under, parked_creator_cwd, error.is_stale())
+                else {
+                    return Err(error);
+                };
+                let verify = || {
+                    validate_owned_path(root, plan, true)?;
+                    if !self.registered_at_plan(plan)? {
+                        return Err(Error::NotRegistered {
+                            name: plan.name.clone(),
+                            path: plan.path.clone(),
+                        });
+                    }
+                    self.verify_workspace(plan)?;
+                    self.verify_workspace_cwd(cwd, plan)
+                };
+                verify()?;
+                // Use native recovery, not an ignore-working-copy snapshot.
+                // JJ may save unsnapshotted edits in a divergent commit; we
+                // neither resolve nor abandon it when forgetting the workspace.
+                self.run(&plan.path, &[], ["workspace", "update-stale"])?;
+                verify()?;
+                self.snapshot(&plan.path)?;
+            }
         }
         self.query(&plan.repo, ["workspace", "forget", plan.name.as_str()])?;
         if let Some(root) = delete_under {

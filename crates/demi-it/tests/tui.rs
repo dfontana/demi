@@ -2901,8 +2901,8 @@ fn board_parent_view_is_read_only_at_wide_and_narrow_widths() {
     }
 }
 
-/// `space o d` removes stopped workers with each workspace choice and refuses
-/// a running one, over plain keys only (SSH clients drop many modified keys).
+/// `space o d` offers all three workspace choices, including Delete for a
+/// clean stale parked creator, and refuses a running worker.
 #[test]
 fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_one() {
     let world = World::new();
@@ -2927,14 +2927,40 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     for name in names {
         world.idle(name);
     }
-    for name in &names[1..] {
+    for name in &names[1..3] {
         world.ok(&["agent", "stop", "--kill", name]);
         world.until(name, "stopped", |row| {
             row["lifecycle"]["state"] == "stopped"
         });
     }
+    world.ok(&["agent", "stop", "a4-delete"]);
+    world.until("a4-delete", "parked", |row| {
+        row["lifecycle"]["state"] == "parked"
+    });
     let dir = |name: &str| PathBuf::from(world.row(name)["cwd"].as_str().unwrap());
     let (keep, forget, delete) = (dir("a2-keep"), dir("a3-forget"), dir("a4-delete"));
+    // Rewrite only the parked Delete candidate from the owner checkout.
+    // Its old on-disk contents must differ from the repo's latest @ for it.
+    fs::write(repo.join("a.txt"), "rewritten contents\n").unwrap();
+    world.jj(&repo, &["rebase", "-r", "demi-a4-delete@", "-d", "@"]);
+    assert_eq!(
+        fs::read_to_string(delete.join("a.txt")).unwrap(),
+        "base contents\n"
+    );
+    assert_eq!(
+        world.jj(
+            &repo,
+            &[
+                "--ignore-working-copy",
+                "file",
+                "show",
+                "-r",
+                "demi-a4-delete@",
+                "a.txt"
+            ]
+        ),
+        "rewritten contents\n"
+    );
     let inventory = world.client().ok("cache.list", json!({}));
     let delete_root = world.row("a4-delete")["cwd"].clone();
     let delete_cache = PathBuf::from(
@@ -2989,7 +3015,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     });
     choose_project_chat(&mut terminal, "a4-delete");
     terminal.send(b" od");
-    wait_shown(&mut terminal, "Delete a4-delete (stopped)?");
+    wait_shown(&mut terminal, "Delete a4-delete (parked)?");
     terminal.key(b"D");
     for text in ["Deleted a4-delete.", "directory and cache deleted"] {
         wait_shown(&mut terminal, text);

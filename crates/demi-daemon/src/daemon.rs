@@ -349,9 +349,10 @@ impl Daemon {
     /// Refuses while another agent uses the workspace. Removing one agent
     /// (`except`) also refuses while a parked or ended agent uses it, since
     /// that agent could still be resumed there; a workspace-wide forget is
-    /// the owner's explicit choice to strand them. `Jj::forget` snapshots
-    /// first and deletes only a Demi-owned directory under the workspaces
-    /// root during the verified forget. A forgotten row never authorizes a
+    /// the owner's explicit choice to strand them. Snapshot before forget;
+    /// deleting for a parked creator may first require native stale recovery.
+    /// Delete only a verified Demi-owned directory under the workspaces root.
+    /// A forgotten row never authorizes a
     /// second source operation. Combined removal can retry its recorded cache
     /// intent if the former source path remains absent. Deleting the directory also deletes
     /// the independently verified disposable cache, if one exists; without
@@ -417,11 +418,31 @@ impl Daemon {
             name: ws.jj_name.clone(),
             base: ws.base.clone(),
         };
+        // Only actor-serialized removal of the parked creator can use the
+        // stale-delete recovery. A workspace-wide forget does not exclude all
+        // dormant users, and failed-create/cache retry have separate paths.
+        let parked_creator = if delete_dir
+            && ws.owned
+            && let Some(id) = except
+            && ws.creator_id.as_ref() == Some(id)
+        {
+            let creator = self.reg.require_agent(id)?;
+            (matches!(creator.lifecycle, Lifecycle::Parked { .. })
+                && creator.workspace_id.as_ref() == Some(&ws.id))
+            .then_some(creator.cwd)
+        } else {
+            None
+        };
         let (jj, root, owned) = (self.cfg.jj.clone(), self.cfg.paths.workspaces(), ws.owned);
-        let result =
-            tokio::task::spawn_blocking(move || jj.forget(&root, &plan, owned, delete_dir))
-                .await
-                .map_err(ctx("jj forget task"))?;
+        let result = tokio::task::spawn_blocking(move || {
+            if let Some(cwd) = parked_creator {
+                jj.delete_parked_workspace(&root, &plan, owned, &cwd)
+            } else {
+                jj.forget(&root, &plan, owned, delete_dir)
+            }
+        })
+        .await
+        .map_err(ctx("jj forget task"))?;
         self.workspace_result(&ws.id, result)?;
         // jj has forgotten it: record that before the best-effort cache
         // delete, so a cache failure can't leave the workspace shown active.
