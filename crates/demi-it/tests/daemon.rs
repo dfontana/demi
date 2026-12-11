@@ -573,6 +573,20 @@ impl Client {
         })
     }
 
+    /// A staged tail can show Idle between turns. Witness the final turn's
+    /// reply first (its agent_start already made it busy), then wait for Idle
+    /// from its settlement before snapshotting the transcript.
+    fn idle_after_reply(&mut self, id: &str, reply: &str) {
+        assert!(
+            wait(|| self
+                .messages(id)
+                .iter()
+                .any(|(kind, text)| { kind == "agent_message_chunk" && text == reply })),
+            "{id} did not reach final reply {reply:?}"
+        );
+        self.idle(id);
+    }
+
     fn user_texts(&mut self, id: &str) -> Vec<String> {
         self.messages(id)
             .into_iter()
@@ -1631,7 +1645,7 @@ fn queued_pi_messages_keep_caller_origins_in_history_across_daemon_restart() {
     );
     c.ok("agents.stop", json!({"id":worker,"mode":"kill"}));
     gate.release();
-    c.idle(&target);
+    c.idle_after_reply(&target, "worker follow-up handled");
     let transcript = c.transcript(&target);
     let users = transcript["entries"]
         .as_array()
@@ -4020,7 +4034,7 @@ fn messages_held_by_a_queued_agent_survive_its_stop_and_arrive_after_resume() {
         text_case(&w, input, output);
     }
     let launched = c.spawn(&w.path("work"), "launched task");
-    c.idle(&launched);
+    c.idle_after_reply(&launched, "launched task handled");
     c.ok("agents.stop", json!({"id": launched, "mode": "park"}));
     c.until(&launched, "parked", |r| r["lifecycle"]["state"] == "parked");
     let holder_task = busy(&w, "capacity holder for queued restart");
@@ -4054,7 +4068,7 @@ fn messages_held_by_a_queued_agent_survive_its_stop_and_arrive_after_resume() {
         "queued"
     );
     c.ok("agents.stop", json!({"id": holder, "mode": "kill"}));
-    c.idle(&q1);
+    c.idle_after_reply(&q1, "q1 follow-up handled");
     let q1_texts: Vec<String> = c
         .messages(&q1)
         .into_iter()
@@ -4062,7 +4076,7 @@ fn messages_held_by_a_queued_agent_survive_its_stop_and_arrive_after_resume() {
         .map(|(_, text)| text)
         .collect();
     assert_eq!(q1_texts, ["q1 task", "held for q1"], "{q1_texts:?}");
-    c.idle(&launched);
+    c.idle_after_reply(&launched, "second queued message handled");
     let launched_texts: Vec<String> = c
         .messages(&launched)
         .into_iter()
