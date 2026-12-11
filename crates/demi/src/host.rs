@@ -16,8 +16,8 @@ use demi_protocol::control::{
 use demi_protocol::daemon::{
     DirectorCreateParams, Disposition, EligibleParams, Empty, IdParams, InterruptResult,
     Notification, RequestsListParams, ResumeParams, RpcError, SendMode, SpawnResult, StopMode,
-    SubscribeParams, TREE_ELIGIBILITY_CAPABILITY, TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams,
-    method,
+    SubscribeParams, TREE_ELIGIBILITY_CAPABILITY, TREE_PARK_CAPABILITY,
+    TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams, UnparkResult, method,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -130,7 +130,11 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
 
     fn tree_target(&self, operation: TreeOperation, id: AgentId) -> OperationResult<TreeReceipt> {
         let mut client = Client::connect_tui(&self.0).map_err(OperationError::Refused)?;
-        if !client.has_capability(TREE_ELIGIBILITY_CAPABILITY) {
+        let capability = match operation {
+            TreeOperation::Park | TreeOperation::Unpark => TREE_PARK_CAPABILITY,
+            _ => TREE_ELIGIBILITY_CAPABILITY,
+        };
+        if !client.has_capability(capability) {
             return Err("Tree operations unavailable on this daemon".into());
         }
         fn guarded<T>(target: T) -> EligibleParams<T> {
@@ -164,6 +168,23 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
                     "decode compact result",
                 )
                 .map(|_| TreeReceipt::Applied),
+            TreeOperation::Park => client
+                .request::<_, Empty>(
+                    method::AGENTS_PARK_IDLE,
+                    &IdParams { id },
+                    "decode idle park",
+                )
+                .map(|_| TreeReceipt::Applied),
+            TreeOperation::Unpark => client
+                .request::<_, UnparkResult>(
+                    method::AGENTS_UNPARK,
+                    &IdParams { id },
+                    "decode unpark",
+                )
+                .map(|result| match result {
+                    UnparkResult::Started => TreeReceipt::Applied,
+                    UnparkResult::Queued => TreeReceipt::Queued,
+                }),
         };
         match reply {
             Err(error) if error.code() == Some(RpcError::NOT_ELIGIBLE) => {

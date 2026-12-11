@@ -3723,6 +3723,235 @@ fn tui_tree_never_calls_unguarded_mutations_on_an_older_daemon() {
 }
 
 #[test]
+fn tui_tree_park_and_unpark_have_no_fallback_to_earlier_tree_or_single_agent_calls() {
+    let (_world, peer, mut terminal) = adversarial_world("tree-before-park", 24, 128);
+    terminal.send(b" tP");
+    wait_shown(
+        &mut terminal,
+        "Park tree at w1: 0 of 3 parked, 1 skipped, 2 refused",
+    );
+    terminal.send(b" tp");
+    wait_shown(
+        &mut terminal,
+        "Unpark tree at w1: 0 of 3 started, 2 skipped, 1 refused",
+    );
+    for method in [
+        "agents.parkIdle",
+        "agents.unpark",
+        "agents.stop",
+        "agents.resume",
+    ] {
+        assert_eq!(peer.call_count(method), 0, "unexpected fallback: {method}");
+    }
+    terminal.quit();
+}
+
+#[test]
+fn tui_tree_parks_and_unparks_only_settled_scoped_workers_without_releasing_held_text() {
+    use demi_protocol::daemon::RpcError;
+
+    let mut world = World::new();
+    let limits = |n| format!("[limits]\nmax_running = {n}\nwriters_per_repo = {n}\n");
+    world.config(limits(1));
+    world.expect_case(
+        "worker",
+        vec![json!({
+            "expect":{"type":"prompt","message":"keep working","streamingBehavior":"steer"},
+            "emit":[{"reply":{"success":true,"data":{"disposition":"started"}}},
+                    {"record":{"type":"agent_start"}}]
+        })],
+    );
+    world.expect_case("worker", vec![json!({"expect":{"type":"compact"},"emit":[
+        {"record":{"type":"compaction_start","reason":"manual"}},
+        {"record":{"type":"compaction_end","reason":"manual","result":{"summary":"compacted after wake"},"willRetry":false}},
+        {"reply":{"success":true,"data":{"tokensBefore":12}}}
+    ]})]);
+    let original = world.pi_gate("settle Deep's original task after registering its result route");
+    let mut exchange = common::pi_text_exchange("original Deep task", "original Deep reply");
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(2, json!({"wait":original.path()}));
+    world.expect_case("worker", vec![exchange]);
+    for text in ["keep this held", "deliberate send after wake"] {
+        world.expect_case(
+            "worker",
+            vec![pi_reply(
+                json!({"type":"prompt","message":text,"streamingBehavior":"steer"}),
+                json!({"disposition":"handled"}),
+            )],
+        );
+    }
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let director = common::ensure_director(&mut owner);
+    let peer = owner.id("director.create", json!({"name":"zz-Peer"}));
+    owner.idle(&peer);
+    let spawn = |parent: &str, name: &str| {
+        world.agent_client(parent).id(
+            "agents.spawn",
+            json!({"role":"worker", "cwd":world.path("work"), "name":name}),
+        )
+    };
+    let lead = spawn(&director, "Lead");
+    owner.idle(&lead);
+    let branch = spawn(&lead, "Branch");
+    owner.idle(&branch);
+    let deep = world.agent_client(&branch).id(
+        "agents.spawn",
+        json!({"role":"worker", "cwd":world.path("work"), "name":"Deep", "task":"original Deep task"}),
+    );
+    let result = format!(
+        "<agent-result id=\"{deep}\" name=\"Deep\" turn=\"1\" status=\"done\">\noriginal Deep reply\n</agent-result>"
+    );
+    world.expect_case(
+        "worker",
+        vec![pi_reply(
+            json!({"type":"prompt","message":result,"streamingBehavior":"followUp"}),
+            json!({"disposition":"handled"}),
+        )],
+    );
+    original.release();
+    owner.idle(&deep);
+    let active = spawn(&lead, "Active");
+    owner.idle(&active);
+    let outside = spawn(&peer, "Outside");
+    owner.idle(&outside);
+    let journal = |id: &str, launch| world.agent_dir(id).join(format!("events.{launch}.log"));
+    let log = |id: &str, launch| fs::read_to_string(journal(id, launch)).unwrap_or_default();
+    let await_probe =
+        |id: &str, launch| common::until(|| log(id, launch).contains("\"command\":\"get_state\""));
+    for id in [&lead, &branch, &deep] {
+        await_probe(id, 1);
+    }
+
+    owner.ok("agents.send", json!({"id":active,"text":"keep working"}));
+    owner.until(&active, "mid-turn", |row| row["status"] == "thinking");
+    // A stale or forged TUI request cannot disable the actor guard or change
+    // it into a Kill, even when the row looked eligible on another client.
+    let error = owner
+        .request(
+            "agents.parkIdle",
+            json!({"id":active,"mode":"kill","requireEligible":false}),
+        )
+        .unwrap_err();
+    assert_eq!(error["code"], RpcError::NOT_ELIGIBLE);
+    let mut agent = world.agent_client(&lead);
+    for (method, id) in [("agents.parkIdle", &branch), ("agents.unpark", &branch)] {
+        let error = agent.request(method, json!({"id":id})).unwrap_err();
+        assert!(error["message"].as_str().unwrap().contains("owner-only"));
+    }
+
+    assert!(log(&deep, 1).contains("\"message\":\"original Deep task\""));
+    // The result itself is not suppressed by Tree. Wait for Branch's idle
+    // witness after its normal delivery rather than relying on an old probe.
+    common::until(|| {
+        let branch_log = log(&branch, 1);
+        branch_log
+            .find("original Deep reply")
+            .is_some_and(|result_at| {
+                branch_log
+                    .rfind("\"command\":\"get_state\"")
+                    .is_some_and(|probe_at| probe_at > result_at)
+            })
+    });
+    // Seed held input through the ordinary stop+send+queue path, not SQL.
+    owner.ok("agents.stop", json!({"id":deep,"mode":"park"}));
+    assert_eq!(
+        owner.ok("agents.send", json!({"id":deep,"text":"keep this held"})),
+        "queued"
+    );
+    owner.ok("agents.stop", json!({"id":deep,"mode":"park"}));
+    assert_eq!(owner.row(&deep)["held"], 1);
+
+    let mut terminal = TuiPty::spawn(&world, 30, 140, &[]);
+    wait_shown(&mut terminal, "to director ·");
+    terminal.send(b"iroot draft\x1b[27u\x1b[27u t");
+    terminal.wait_for("case-sensitive labels", WAIT, |t| {
+        t.shown("P Park tree") && t.shown("p Unpark tree")
+    });
+    terminal.send(b"\x1b[112;2u"); // Enhanced keyboard protocol Shift+p (base key + modifier).
+    wait_shown(
+        &mut terminal,
+        "Park tree at director: 2 of 5 parked, 3 skipped",
+    );
+    terminal.key(b"m"); // The summary banner may truncate individual skip reasons.
+    wait_shown(&mut terminal, "directors never park");
+    terminal.key(pty::ESC);
+    for id in [&lead, &branch, &deep] {
+        assert_eq!(owner.row(id)["lifecycle"]["state"], "parked");
+        world.assert_script_exit(id, 1);
+    }
+    assert_eq!(owner.row(&active)["status"], "thinking");
+    assert_eq!(owner.row(&director)["lifecycle"]["state"], "running");
+    assert!(!log(&active, 1).contains("\"type\":\"abort\""));
+    assert!(terminal.shown("root draft"));
+    assert_eq!(owner.row(&outside)["lifecycle"]["state"], "running");
+    // The other director's parked worker must also be excluded from p.
+    owner.ok("agents.stop", json!({"id":outside,"mode":"park"}));
+
+    terminal.send(b" tp");
+    wait_shown(
+        &mut terminal,
+        "Unpark tree at director: 0 of 5 started, 2 skipped, 3 queued for capacity",
+    );
+    for id in [&lead, &branch, &deep] {
+        assert_eq!(owner.row(id)["lifecycle"]["state"], "queued");
+        assert!(!journal(id, 2).exists());
+    }
+    assert_eq!(owner.row(&deep)["held"], 1);
+    world.config(limits(4));
+    for id in [&lead, &branch, &deep] {
+        owner.idle(id);
+        await_probe(id, 2);
+        assert!(!log(id, 2).contains("\"type\":\"prompt\""));
+    }
+
+    terminal.send(b" w");
+    wait_shown(&mut terminal, "▸ Lead");
+    assert!(!terminal.shown("Deep"));
+    terminal.send(b"j\r");
+    wait_shown(&mut terminal, "to Lead ·");
+    terminal.send(b"iLead draft\x1b[27u\x1b[27u tP"); // Literal uppercase terminal byte.
+    wait_shown(&mut terminal, "Park tree at Lead: 3 of 4 parked, 1 skipped");
+    terminal.send(b" tp");
+    wait_shown(
+        &mut terminal,
+        "Unpark tree at Lead: 3 of 4 started, 1 skipped",
+    );
+    terminal.send(b" tc");
+    wait_shown(
+        &mut terminal,
+        "Compact tree at Lead: 3 of 4 confirmed, 1 skipped",
+    );
+    assert!(terminal.shown("Lead draft"));
+    for id in [&lead, &branch, &deep] {
+        assert!(log(id, 3).contains("compacted after wake"));
+        assert!(!log(id, 3).contains("\"type\":\"prompt\""));
+    }
+    assert_eq!(owner.row(&outside)["lifecycle"]["state"], "parked");
+    assert!(!journal(&outside, 2).exists());
+    for id in [&active, &director, &peer] {
+        assert_eq!(owner.row(id)["lifecycle"]["state"], "running");
+        assert!(!journal(id, 2).exists(), "unrelated launch for {id}");
+    }
+
+    assert_eq!(owner.row(&deep)["held"], 1);
+    owner.ok(
+        "agents.send",
+        json!({"id":deep,"text":"deliberate send after wake"}),
+    );
+    let wire = log(&deep, 3);
+    let held = wire.find("\"message\":\"keep this held\"").unwrap();
+    let sent = wire
+        .find("\"message\":\"deliberate send after wake\"")
+        .unwrap();
+    assert!(held < sent, "the explicit Send submits held text first");
+    assert_eq!(owner.row(&deep)["held"].as_u64().unwrap_or(0), 0);
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
 fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
     let mut world = World::new();
     let compact = world.pi_gate("both live idle compacts reached Pi");

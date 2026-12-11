@@ -68,6 +68,122 @@ impl std::ops::DerefMut for World {
     }
 }
 
+#[tokio::test]
+async fn tree_park_rechecks_idle_evidence_and_never_aborts_active_work() {
+    let mut w = World::new().await;
+    for (idle, status) in [
+        (Idle::Confirmed, RunStatus::Thinking),
+        (Idle::Unconfirmed, RunStatus::Idle),
+        (Idle::AwaitingReceipts, RunStatus::Idle),
+    ] {
+        w.idle(idle);
+        w.actor.status = status;
+        let (skip, skipped) = oneshot::channel();
+        w.actor
+            .command(Cmd::IfEligible {
+                command: Box::new(Cmd::Stop {
+                    mode: StopMode::Park,
+                    reply: oneshot::channel().0,
+                }),
+                skip,
+            })
+            .await;
+        assert!(skipped.await.is_ok(), "{idle:?} {status:?}");
+        w.assert_not_stopping();
+        assert!(w.encoded.lock().unwrap().is_empty());
+    }
+    w.idle(Idle::Confirmed);
+    let (reply, receipt) = oneshot::channel();
+    let (skip, skipped) = oneshot::channel();
+    w.actor
+        .command(Cmd::IfEligible {
+            command: Box::new(Cmd::Stop {
+                mode: StopMode::Park,
+                reply,
+            }),
+            skip,
+        })
+        .await;
+    assert!(skipped.await.is_err());
+    assert!(w.encoded.lock().unwrap().is_empty(), "no interrupt/dequeue");
+    assert_eq!(w.read_stdin().await, "");
+    assert!(w.actor.stopping.as_ref().unwrap().tree_park_reply.is_some());
+    let (reply, kill) = oneshot::channel();
+    w.actor
+        .command(Cmd::Stop {
+            mode: StopMode::Kill,
+            reply,
+        })
+        .await;
+
+    // Simulate the reaped guard after the owner's separate Kill supersedes
+    // the Park. Reap confirms Kill but is not a Parked transition receipt.
+    let dir = w.actor.d.cfg.paths.agent_dir(&w.actor.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = crate::writer::acquire(&dir).unwrap();
+    crate::writer::arm(&lock, &dir, "headless-1").unwrap();
+    crate::writer::resolve(&lock, &dir, "headless-1", crate::writer::Proof::Reaped).unwrap();
+    drop(lock);
+    w.actor.conn.as_mut().unwrap().drop_drains();
+    use std::os::unix::process::ExitStatusExt;
+    w.actor
+        .pipe_event(PipeEvent::Reaped(Ok(std::process::ExitStatus::from_raw(0))))
+        .await;
+    assert_eq!(kill.await.unwrap(), Ok(()));
+    assert!(
+        receipt
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("did not settle as parked")
+    );
+    assert_eq!(
+        w.actor.record().unwrap().lifecycle,
+        Lifecycle::Stopped(demi_protocol::agent::StopReason::User)
+    );
+}
+
+#[tokio::test]
+async fn tree_unpark_declines_a_parked_session_with_pending_external_delivery() {
+    let mut w = World::new().await;
+    w.actor.conn = None;
+    w.actor.rpc_live.store(false, Ordering::Relaxed);
+    let id = w.actor.id.clone();
+    w.actor
+        .d
+        .reg
+        .set_lifecycle(&id, &Lifecycle::Parked { auto: None })
+        .unwrap();
+    let mut child = record(AgentId("child".into()));
+    child.parent_id = Some(id.clone());
+    w.actor.d.reg.insert_agent(&child).unwrap();
+    settle(
+        &w.actor.d.reg,
+        &child,
+        1,
+        TurnStatus::Done,
+        "pending result",
+    );
+
+    let (skip, skipped) = oneshot::channel();
+    w.actor
+        .command(Cmd::IfEligible {
+            command: Box::new(Cmd::Unpark {
+                reply: oneshot::channel().0,
+            }),
+            skip,
+        })
+        .await;
+    assert!(skipped.await.unwrap().contains("pending external delivery"));
+    assert!(w.actor.d.reg.has_pending_delivery(&id).unwrap());
+    assert!(w.actor.d.reg.queue().unwrap().is_empty());
+    assert_eq!(
+        w.actor.record().unwrap().lifecycle,
+        Lifecycle::Parked { auto: None }
+    );
+    assert_eq!(w.actor.d.reg.latest_launch(&id).unwrap().unwrap().n, 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn scheduled_auto_park_uses_a_fresh_minute_after_actor_restart() {
     fn daemon_at(path: &std::path::Path) -> Arc<Daemon> {
@@ -360,7 +476,7 @@ async fn actor_blockers_reset_confirmed_idle() {
 #[tokio::test]
 async fn actor_does_not_auto_park_over_a_manual_stop() {
     let mut w = World::new().await;
-    w.actor.stop(StopMode::Park, None, None).await;
+    w.actor.stop(StopMode::Park, None, None, false).await;
     w.elapsed();
     w.check().await;
     assert!(w.actor.idle_since.is_none());

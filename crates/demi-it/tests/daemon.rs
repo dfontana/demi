@@ -117,6 +117,40 @@ fn limits_no_queue_refuses_without_a_row_and_queued_stop_cancels_intent() {
 }
 
 #[test]
+fn guarded_unpark_cannot_consume_a_parked_first_dispatchs_original_task() {
+    let mut w = World::new();
+    w.limits(1, 1);
+    w.start();
+    let mut c = w.client();
+    let blocker = busy(&w, "occupy the only slot");
+    let blocker = c.spawn(&w.path("work"), &blocker);
+    c.working(&blocker);
+    let task = text_case(&w, "original task", "the original task ran");
+    let target = c.spawn(&w.path("work"), &task);
+    assert_eq!(c.row(&target)["lifecycle"]["state"], "queued");
+    c.ok("agents.stop", json!({"id":target,"mode":"park"}));
+    let error = c
+        .request("agents.unpark", json!({"id":target}))
+        .unwrap_err();
+    assert_eq!(error["code"], demi_protocol::daemon::RpcError::NOT_ELIGIBLE);
+    assert!(error["message"].as_str().unwrap().contains("original task"));
+    assert_eq!(c.row(&target)["lifecycle"]["state"], "parked");
+    assert!(!w.agent_dir(&target).join("launch.1.json").exists());
+
+    c.ok("agents.stop", json!({"id":blocker,"mode":"kill"}));
+    let error = c
+        .request("agents.unpark", json!({"id":blocker}))
+        .unwrap_err();
+    assert_eq!(error["code"], demi_protocol::daemon::RpcError::NOT_ELIGIBLE);
+    assert!(!w.agent_dir(&blocker).join("launch.2.json").exists());
+    // An explicit Resume still finds the original task in spec.task.
+    c.ok("agents.resume", json!({"id":target}));
+    c.idle_after_reply(&target, "the original task ran");
+    assert_eq!(c.user_texts(&target), [task]);
+    assert!(!w.agent_dir(&target).join("launch.2.json").exists());
+}
+
+#[test]
 fn limits_send_relaunch_queues_its_prompt_durably_and_exit_releases_capacity() {
     let mut w = World::new();
     w.limits(1, 1);

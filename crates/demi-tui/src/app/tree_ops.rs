@@ -17,6 +17,8 @@ impl TreeOperation {
             Self::Resume => "Resume tree",
             Self::Interrupt => "Interrupt tree",
             Self::Compact => "Compact tree",
+            Self::Park => "Park tree",
+            Self::Unpark => "Unpark tree",
         }
     }
 
@@ -25,6 +27,8 @@ impl TreeOperation {
             Self::Resume => "resume",
             Self::Interrupt => "interrupt",
             Self::Compact => "compact",
+            Self::Park => "park",
+            Self::Unpark => "unpark",
         }
     }
 
@@ -33,6 +37,8 @@ impl TreeOperation {
             Self::Resume => "interrupted or rate-limited agents",
             Self::Interrupt => "live active agents (excluding compaction)",
             Self::Compact => "live idle agents",
+            Self::Park => "live idle workers",
+            Self::Unpark => "parked workers",
         }
     }
 }
@@ -79,6 +85,7 @@ pub(super) struct TreeRun {
     label: String,
     size: usize,
     receipts: usize,
+    queued: usize,
     skipped: usize,
     refused: usize,
     unconfirmed: usize,
@@ -113,7 +120,12 @@ impl App {
         let size = rows.len();
         let targets = match operation {
             TreeOperation::Resume => resume_order(rows).map(named_target).collect(),
-            TreeOperation::Interrupt | TreeOperation::Compact => rows
+            TreeOperation::Unpark => rows
+                .into_iter()
+                .filter(|row| matches!(row.lifecycle, Lifecycle::Parked { .. }))
+                .map(named_target)
+                .collect(),
+            TreeOperation::Interrupt | TreeOperation::Compact | TreeOperation::Park => rows
                 .into_iter()
                 .filter(|row| {
                     row.lifecycle == Lifecycle::Running
@@ -123,7 +135,7 @@ impl App {
                             TreeOperation::Interrupt => {
                                 row.status.eligible_for_tree_interrupt() || row.open_requests > 0
                             }
-                            TreeOperation::Compact => {
+                            TreeOperation::Compact | TreeOperation::Park => {
                                 row.status == RunStatus::Idle && row.open_requests == 0
                             }
                             _ => unreachable!(),
@@ -200,6 +212,7 @@ impl App {
             label: job.label(),
             size: job.size,
             receipts: 0,
+            queued: 0,
             skipped: job.size - job.targets.len(),
             refused: 0,
             unconfirmed: 0,
@@ -241,6 +254,7 @@ impl App {
         let mut held_tail = None;
         match result {
             Ok(TreeReceipt::Applied) => run.receipts += 1,
+            Ok(TreeReceipt::Queued) => run.queued += 1,
             Ok(TreeReceipt::InterruptRequested(receipt)) => {
                 run.receipts += 1;
                 run.returned += receipt.cleared.len();
@@ -293,15 +307,19 @@ impl App {
             }
         }
         if finished && let Some(run) = self.tree_run.take() {
-            let outcome = if run.operation == TreeOperation::Interrupt {
-                "requested"
-            } else {
-                "confirmed"
+            let outcome = match run.operation {
+                TreeOperation::Interrupt => "requested",
+                TreeOperation::Unpark => "started",
+                TreeOperation::Park => "parked",
+                _ => "confirmed",
             };
             let mut summary = format!(
                 "{}: {} of {} {outcome}, {} skipped",
                 run.label, run.receipts, run.size, run.skipped
             );
+            if run.queued != 0 {
+                summary.push_str(&format!(", {} queued for capacity", run.queued));
+            }
             if run.refused + run.unconfirmed != 0 {
                 summary.push_str(&format!(
                     ", {} refused, {} not confirmed; see Issue details",
@@ -324,7 +342,7 @@ impl App {
                 summary.push_str(&format!("; skips at apply: {}", run.changed.join("; ")));
             }
             let severity = match (
-                run.receipts,
+                run.receipts + run.queued,
                 run.refused + run.unconfirmed + run.held_queue_warnings,
             ) {
                 (_, 0) => Severity::Info,

@@ -19,7 +19,8 @@ use demi_protocol::control::{
 use demi_protocol::daemon::{
     AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, EligibleParams, Empty,
     Hello, IdParams, Notification, RequestsListParams, ResolveParams, RespondParams, ResumeParams,
-    RpcError, RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams, TuiPresence,
+    RpcError, RpcRequest, RpcResponse, SendParams, StopMode, StopParams, SubscribeParams,
+    TuiPresence,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
 use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams, WaitResult};
@@ -769,6 +770,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
     if is_owner_client(Some(h.client), h.agent_id.as_ref()) {
         capabilities.push(chat::CAPABILITY.into());
         capabilities.push(demi_protocol::daemon::TREE_ELIGIBILITY_CAPABILITY.into());
+        capabilities.push(demi_protocol::daemon::TREE_PARK_CAPABILITY.into());
     }
     if h.client == ClientKind::Tui
         && h.agent_id.is_none()
@@ -1520,6 +1522,21 @@ async fn call(
             let mode = p.mode;
             ask(d, &p.id, |reply| Cmd::Stop { mode, reply }).await?;
             ok(json!({}))
+        }
+        rpc_method::AGENTS_PARK_IDLE => {
+            let p: IdParams = params(p)?;
+            require_tree_owner(true, caller_kind, caller_id.as_ref())?;
+            ask_eligible(d, &p.id, true, |reply| Cmd::Stop {
+                mode: StopMode::Park,
+                reply,
+            })
+            .await?;
+            ok(json!({}))
+        }
+        rpc_method::AGENTS_UNPARK => {
+            let p: IdParams = params(p)?;
+            require_tree_owner(true, caller_kind, caller_id.as_ref())?;
+            ok(ask_eligible(d, &p.id, true, |reply| Cmd::Unpark { reply }).await?)
         }
         rpc_method::AGENTS_REMOVE => {
             let p: RemoveParams = params(p)?;

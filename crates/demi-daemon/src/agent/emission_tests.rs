@@ -74,6 +74,7 @@ async fn post_record_diffstat_and_park_keep_their_distinct_readiness_policy() {
     a.stopping = Some(Stopping {
         mode: StopMode::Park,
         replies: vec![],
+        tree_park_reply: None,
         deadline: Instant::now(),
         escalated: false,
         terminal_lifecycle: None,
@@ -310,7 +311,7 @@ async fn eof_does_not_complete_a_stop_or_substitute_for_guard_proof() {
         let lock = writer::acquire(&dir).unwrap();
         writer::arm(&lock, &dir, "headless-1").unwrap();
         let (reply, mut rx) = oneshot::channel();
-        a.stop(StopMode::Kill, None, Some(reply)).await;
+        a.stop(StopMode::Kill, None, Some(reply), false).await;
         drain_empty_pipes(&mut a).await;
         assert!(a.conn.is_some());
         assert!(a.record().unwrap().stop_intent.is_some());

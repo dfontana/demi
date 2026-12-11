@@ -90,6 +90,8 @@ pub const TUI_SETTLED_INPUT_CAPABILITY: &str = "tui.settled-input.v1";
 /// The owner client may require the actor's narrower Tree eligibility checks.
 /// Check support before sending: older daemons tolerate unknown fields.
 pub const TREE_ELIGIBILITY_CAPABILITY: &str = "agents.tree-eligibility.v1";
+/// Owner-only idle Park and promptless Unpark, separate from guarded r/x/c.
+pub const TREE_PARK_CAPABILITY: &str = "agents.tree-park.v1";
 
 /// Desktop focus/visibility telemetry for the connected TUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -374,6 +376,14 @@ pub struct TranscriptResult {
     /// The last event folded into `entries`; subscribe `since` it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<Cursor>,
+}
+
+/// The outcome of a promptless owner wake; startup does not attest future liveness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UnparkResult {
+    Started,
+    Queued,
 }
 
 /// What a `send` did.

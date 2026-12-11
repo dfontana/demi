@@ -603,7 +603,7 @@ impl Actor {
         // Whichever happens first under admission—the completed launch or
         // daemon shutdown—owns the terminal classification. Do not hold the
         // gate while waiting on I/O or while draining the admission queue.
-        let finished = {
+        let (stopping, reaped, parked) = {
             let _gate = d.admission.lock().unwrap();
             if d.closing() {
                 return;
@@ -613,12 +613,22 @@ impl Actor {
         d.publish_row(&self.id);
         d.drain_queue();
         self.release_history();
-        for r in finished.0.into_iter().flat_map(|s| s.replies) {
-            let _ = r.send(if finished.1 {
+        if let Some(stopping) = stopping {
+            let receipt = if reaped {
                 Ok(())
             } else {
                 Err("writer stopped without proof of harness reap".into())
-            });
+            };
+            for reply in stopping.replies {
+                let _ = reply.send(receipt.clone());
+            }
+            if let Some(reply) = stopping.tree_park_reply {
+                let _ = reply.send(if reaped && !parked {
+                    Err("writer stopped but Park did not settle as parked".into())
+                } else {
+                    receipt
+                });
+            }
         }
         self.snapshot_diffstat().await;
     }
@@ -626,7 +636,7 @@ impl Actor {
     fn classify_reaped_guard(
         &mut self,
         status: Option<std::process::ExitStatus>,
-    ) -> (Option<super::Stopping>, bool) {
+    ) -> (Option<super::Stopping>, bool, bool) {
         let dir = self.d.cfg.paths.agent_dir(&self.id);
         let generation = format!("headless-{}", self.launch);
         let proved =
@@ -679,11 +689,17 @@ impl Actor {
                 .set_last_status_before_interrupt(&self.id, Some(before));
         }
         self.pending_prompts.clear();
-        match self.d.reg.set_lifecycle(&self.id, &lifecycle) {
-            Ok(()) if confirmed => self.persist_stop(None),
-            Ok(()) => {}
-            Err(error) => eprintln!("demid: {}: {error}", self.id),
-        }
-        (stopping, confirmed)
+        let parked = match self.d.reg.set_lifecycle(&self.id, &lifecycle) {
+            Ok(()) if confirmed => {
+                self.persist_stop(None);
+                matches!(lifecycle, Lifecycle::Parked { .. })
+            }
+            Ok(()) => false,
+            Err(error) => {
+                eprintln!("demid: {}: {error}", self.id);
+                false
+            }
+        };
+        (stopping, confirmed, parked)
     }
 }

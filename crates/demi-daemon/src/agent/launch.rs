@@ -9,9 +9,9 @@ use crate::util::{Result, ctx};
 use crate::{attach, guard, workspace};
 use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::Driver;
-use demi_protocol::agent::{Lifecycle, RunStatus, WorkspaceReq};
+use demi_protocol::agent::{Lifecycle, Role, RunStatus, WorkspaceReq};
 use demi_protocol::attach::LeaseState;
-use demi_protocol::daemon::Disposition;
+use demi_protocol::daemon::{Disposition, UnparkResult};
 use demi_protocol::ids::Cursor;
 use demi_protocol::transcript::Transcript;
 use serde_json::json;
@@ -24,8 +24,9 @@ use tokio::time::{Duration, timeout};
 /// send retains its last prompt for the caller's correlated receipt.
 pub(super) enum LaunchPrompts {
     All,
-    /// Wake the writer for a result or request, not for held owner input.
-    Delivery,
+    /// Wake without taking held owner input. Used by external delivery
+    /// and explicit Tree Unpark; neither is a Send or Resume.
+    PreserveHeld,
     RetainLast {
         resume_notice: Option<String>,
     },
@@ -171,7 +172,7 @@ impl Actor {
         prompts: LaunchPrompts,
     ) -> Result<bool> {
         let repo = self.d.writer_repo(rec).await?;
-        let take_held = !matches!(prompts, LaunchPrompts::Delivery);
+        let take_held = !matches!(prompts, LaunchPrompts::PreserveHeld);
         if !self
             .d
             .submit(&self.id, repo.as_deref(), &mut intent, take_held)?
@@ -183,6 +184,56 @@ impl Actor {
             return Err(error);
         }
         Ok(true)
+    }
+
+    pub(super) fn tree_unpark_ineligibility(&self, rec: &AgentRecord) -> Option<&'static str> {
+        if !matches!(rec.lifecycle, Lifecycle::Parked { .. })
+            || rec.role != Role::Worker
+            || self.conn.is_some()
+            || self.rpc_live.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Some("agent is not parked without a live writer");
+        }
+        // A native Park can cancel a first dispatch while it waits for
+        // admission. Send/Resume still owe spec.task at launch zero. Never
+        // advance that generation with an empty launch intent.
+        if self.launch == 0 {
+            return Some(if rec.spec.task.is_some() {
+                "agent has not launched its original task; use Send or Resume"
+            } else {
+                "agent has not launched a session; use Send or Resume"
+            });
+        }
+        if !matches!(self.d.reg.lease(&self.id), Ok(lease) if lease.as_ref().is_none_or(|lease| !lease.active()))
+            || !matches!(self.d.writer_busy(&self.id), Ok(false))
+        {
+            return Some("session writer or attach lease has not been proved clear");
+        }
+        if crate::panel::fenced(&self.d, &self.id).unwrap_or(true) {
+            return Some("panel job in progress or outcome unknown");
+        }
+        if !matches!(self.d.reg.open_requests(Some(&self.id)), Ok(requests) if requests.is_empty())
+            || !matches!(self.d.reg.has_pending_delivery(&self.id), Ok(false))
+        {
+            return Some(
+                "agent has open requests or pending external delivery, or they could not be checked",
+            );
+        }
+        None
+    }
+
+    pub(super) async fn unpark(&mut self) -> Result<UnparkResult> {
+        let rec = self.record()?;
+        let admitted = self
+            .relaunch(&rec, LaunchIntent::default(), LaunchPrompts::PreserveHeld)
+            .await?;
+        Ok(if admitted {
+            UnparkResult::Started
+        } else {
+            // Admission keeps the empty intent separate from held text. A
+            // later explicit Send may add work to it just like any queue item.
+            UnparkResult::Queued
+        })
     }
 
     fn launch_driver(&self, launch: u32, cwd: PathBuf) -> Box<dyn Driver> {

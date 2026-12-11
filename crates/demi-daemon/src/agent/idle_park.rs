@@ -144,13 +144,13 @@ impl Actor {
                 idle_minutes: self.d.cfg.idle_park_minutes,
                 at: now(),
             };
-            self.stop(StopMode::Park, Some(info), None).await;
+            self.stop(StopMode::Park, Some(info), None, false).await;
         }
     }
 
     /// Check local blockers before touching the registry, then require the
     /// stored lease, requests and deliveries to be clear before any idle probe.
-    fn auto_park_idle(&self) -> Option<Idle> {
+    pub(super) fn auto_park_idle(&self) -> Option<Idle> {
         let conn = self.conn.as_ref()?;
         let codec = self.codec.as_ref()?;
         if self.status != RunStatus::Idle

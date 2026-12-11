@@ -32,14 +32,14 @@ use crate::admission::{LaunchIntent, Prompt};
 use crate::attach::Lease;
 use crate::history::Live;
 use demi_adapters::command::HarnessCommand;
-use demi_adapters::driver::Driver;
-use demi_protocol::agent::{AutoPark, Lifecycle, RunStatus};
+use demi_adapters::driver::{Driver, Idle};
+use demi_protocol::agent::{AutoPark, Lifecycle, Role, RunStatus};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    Disposition, IdParams, InterruptResult, Notification, SendMode, StopMode,
+    Disposition, IdParams, InterruptResult, Notification, SendMode, StopMode, UnparkResult,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, Timestamp};
@@ -102,8 +102,8 @@ pub enum Cmd {
         query: Box<crate::panel::Query>,
     },
     Admitted(LaunchIntent),
-    /// Only the three existing owner Tree mutations may be wrapped. A skip
-    /// is sent before any effect; admitted work uses the original receipt.
+    /// Only owner Tree mutations may be wrapped. A skip is sent before any
+    /// effect; admitted work uses the mutation's receipt.
     IfEligible {
         command: Box<Cmd>,
         skip: oneshot::Sender<&'static str>,
@@ -149,6 +149,10 @@ pub enum Cmd {
     Stop {
         mode: StopMode,
         reply: oneshot::Sender<Result<()>>,
+    },
+    /// Promptless wake, only after the Tree guard has admitted it.
+    Unpark {
+        reply: oneshot::Sender<Result<UnparkResult>>,
     },
     /// Retire an idle director before replacing its session.
     RetireDirector {
@@ -225,6 +229,7 @@ impl Cmd {
             | Self::Respond { reply, .. }
             | Self::Stop { reply, .. }
             | Self::Resume { reply, .. } => reply_error(reply, error),
+            Self::Unpark { reply } => reply_error(reply, error),
             Self::Compact { reply, .. } => reply_error(reply, error),
             Self::Configure { reply, .. } => reply_error(reply, error),
             Self::Models { reply } => reply_error(reply, error),
@@ -318,6 +323,8 @@ struct AnswerReceipt {
 struct Stopping {
     mode: StopMode,
     replies: Vec<oneshot::Sender<Result<()>>>,
+    /// Tree Park acknowledges the persisted Parked transition, not just reap.
+    tree_park_reply: Option<oneshot::Sender<Result<()>>>,
     deadline: Instant,
     /// stdin closed (park) or SIGTERM sent (kill).
     escalated: bool,
@@ -684,7 +691,14 @@ impl Actor {
     fn tree_ineligibility(&self, command: &Cmd) -> Option<&'static str> {
         if !matches!(
             command,
-            Cmd::Resume { repair: false, .. } | Cmd::Interrupt { .. } | Cmd::Compact { .. }
+            Cmd::Resume { repair: false, .. }
+                | Cmd::Interrupt { .. }
+                | Cmd::Compact { .. }
+                | Cmd::Stop {
+                    mode: StopMode::Park,
+                    ..
+                }
+                | Cmd::Unpark { .. }
         ) {
             return Some("not a guarded Tree operation");
         }
@@ -705,6 +719,9 @@ impl Actor {
         if matches!(command, Cmd::Resume { .. }) {
             return (self.conn.is_some() || !record.lifecycle.eligible_for_bulk_resume())
                 .then_some("agent is no longer interrupted or rate-limited with no live writer");
+        }
+        if matches!(command, Cmd::Unpark { .. }) {
+            return self.tree_unpark_ineligibility(&record);
         }
         if record.lifecycle != Lifecycle::Running
             || self.conn.is_none()
@@ -732,6 +749,26 @@ impl Actor {
                 || self.compaction_queued != 0
                 || !self.ready_for_new_turn())
             .then_some("agent is not live and idle with input barriers clear"),
+            Cmd::Stop {
+                mode: StopMode::Park,
+                ..
+            } => {
+                if record.role != Role::Worker {
+                    Some("directors never park")
+                } else if crate::panel::fenced(&self.d, &self.id).unwrap_or(true) {
+                    Some("panel job in progress or outcome unknown")
+                } else if !self.pending_prompts.is_empty() {
+                    Some("agent has pending input")
+                } else {
+                    match self.auto_park_idle() {
+                        Some(Idle::Confirmed) => None,
+                        Some(_) => Some("harness has not confirmed idle; wait for it to settle"),
+                        None => {
+                            Some("agent is not settled idle with input and delivery barriers clear")
+                        }
+                    }
+                }
+            }
             _ => unreachable!(),
         }
     }
@@ -787,6 +824,9 @@ impl Actor {
                         && crate::panel::repairable(&self.d, &self.id, self.launch) =>
                 {
                     c
+                }
+                Cmd::Unpark { reply } => {
+                    return reply_error(reply, "panel job in progress or outcome unknown");
                 }
                 Cmd::Deliver { reply, .. }
                 | Cmd::RetireDirector { reply }
@@ -895,7 +935,15 @@ impl Actor {
                     }
                 }
             }
-            Cmd::Stop { mode, reply } => self.stop(mode, None, Some(reply)).await,
+            Cmd::Stop { mode, reply } => self.stop(mode, None, Some(reply), guarded).await,
+            Cmd::Unpark { reply } => {
+                let result = if guarded {
+                    self.unpark().await
+                } else {
+                    Err("unpark requires Tree eligibility".into())
+                };
+                let _ = reply.send(result);
+            }
             Cmd::RetireDirector { reply } => self.retire_director(reply).await,
             Cmd::Resume { repair, reply } => {
                 let _ = reply.send(self.resume(repair).await);

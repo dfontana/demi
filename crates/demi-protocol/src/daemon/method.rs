@@ -70,6 +70,8 @@ methods! {
     AGENTS_INTERRUPT: "agents.interrupt", IdParams => InterruptResult;
     AGENTS_DEQUEUE: "agents.dequeue", IdParams => InterruptResult;
     AGENTS_STOP: "agents.stop", StopParams => Empty;
+    AGENTS_PARK_IDLE: "agents.parkIdle", IdParams => Empty;
+    AGENTS_UNPARK: "agents.unpark", IdParams => UnparkResult;
     AGENTS_REMOVE: "agents.remove", RemoveParams => RemoveResult;
     AGENTS_RESUME: "agents.resume", ResumeParams => Empty;
     WORKSPACES_DIFF: "workspaces.diff", IdParams => String;

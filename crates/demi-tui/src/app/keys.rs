@@ -167,7 +167,7 @@ impl App {
         if !menu.accepts(key) {
             return None;
         }
-        match menu.action(key.code) {
+        match menu.action(key) {
             Some(LeaderAction::Open(next)) => self.open_leader(next, now),
             action => {
                 self.clear_leader();

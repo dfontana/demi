@@ -796,6 +796,8 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                     ]
                 } else if mode == "compact-input" {
                     vec![demi_protocol::daemon::TUI_SETTLED_INPUT_CAPABILITY]
+                } else if mode == "tree-before-park" {
+                    vec![demi_protocol::daemon::TREE_ELIGIBILITY_CAPABILITY]
                 } else {
                     Vec::new()
                 };
@@ -979,13 +981,15 @@ fn peer_rows(state: &PeerState) -> Value {
                 .collect(),
         );
     }
-    if state.mode == "narrow" {
+    if matches!(state.mode.as_str(), "narrow" | "tree-before-park") {
         return Value::Array(
             [("w1", "director", 0, Value::Null), ("w2", "worker", 1, json!("w1")), ("w3", "worker", 2, json!("w2")), ("solo", "worker", 0, Value::Null)]
                 .into_iter()
                 .map(|(id, role, depth, parent)| json!({
                     "id":id,"name":id,"role":role,"depth":depth,"parentId":parent,
-                    "harness":"pi","cwd":state.root,"lifecycle":{"state":"running"},"status":"idle","openRequests":0
+                    "harness":"pi","cwd":state.root,
+                    "lifecycle":{"state":if id == "w3" && state.mode == "tree-before-park" { "parked" } else { "running" }},
+                    "status":"idle","openRequests":0
                 }))
                 .collect(),
         );

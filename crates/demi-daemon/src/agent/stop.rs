@@ -8,7 +8,7 @@ use tokio::time::Instant;
 impl Actor {
     pub(super) async fn retire_director(&mut self, reply: oneshot::Sender<Result<()>>) {
         match self.director_retirement() {
-            Ok(true) => self.stop(StopMode::Kill, None, Some(reply)).await,
+            Ok(true) => self.stop(StopMode::Kill, None, Some(reply), false).await,
             result => {
                 let _ = reply.send(result.map(|_| ()));
             }
@@ -65,6 +65,7 @@ impl Actor {
         mode: StopMode,
         auto_park: Option<AutoPark>,
         reply: Option<oneshot::Sender<Result<()>>>,
+        guarded_park: bool,
     ) {
         if mode == StopMode::Park {
             if crate::panel::fenced(&self.d, &self.id).unwrap_or(true) {
@@ -148,9 +149,15 @@ impl Actor {
         } else {
             self.persist_stop(Some(mode));
         }
+        let (replies, tree_park_reply) = if guarded_park {
+            (Vec::new(), reply)
+        } else {
+            (reply.into_iter().collect(), None)
+        };
         let mut s = Stopping {
             mode,
-            replies: reply.into_iter().collect(),
+            replies,
+            tree_park_reply,
             deadline: Instant::now() + PARK_GRACE,
             escalated: false,
             terminal_lifecycle: auto_park.map(|auto| Lifecycle::Parked { auto: Some(auto) }),
@@ -213,6 +220,7 @@ impl Actor {
         self.stopping = Some(Stopping {
             mode: StopMode::Park,
             replies: Vec::new(),
+            tree_park_reply: None,
             deadline: Instant::now() + PARK_GRACE,
             escalated: false,
             terminal_lifecycle: Some(terminal_lifecycle),

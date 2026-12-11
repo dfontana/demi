@@ -470,7 +470,10 @@ impl Worker {
     ) -> Vec<(AgentId, OperationResult<TreeReceipt>)> {
         let lanes = match operation {
             TreeOperation::Resume => 1,
-            TreeOperation::Interrupt | TreeOperation::Compact => 8,
+            TreeOperation::Interrupt
+            | TreeOperation::Compact
+            | TreeOperation::Park
+            | TreeOperation::Unpark => 8,
         };
         let count = lanes.min(ids.len());
         let targets = Arc::new(Mutex::new(VecDeque::from(ids)));

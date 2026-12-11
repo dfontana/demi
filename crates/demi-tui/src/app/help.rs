@@ -103,6 +103,8 @@ impl LeaderMenu {
                 "Interrupt tree",
             ),
             Binding::new('c', Action::Tree(TreeOperation::Compact), "Compact tree"),
+            Binding::new('P', Action::Tree(TreeOperation::Park), "Park tree"),
+            Binding::new('p', Action::Tree(TreeOperation::Unpark), "Unpark tree"),
         ];
         match self {
             Self::Root => ROOT,
@@ -119,13 +121,25 @@ impl LeaderMenu {
             && (key.modifiers.is_empty()
                 || (self == Self::Root
                     && key.modifiers == KeyModifiers::SHIFT
-                    && matches!(key.code, KeyCode::Char('A'..='Z'))))
+                    && matches!(key.code, KeyCode::Char('A'..='Z')))
+                || (self == Self::Tree
+                    && key.modifiers == KeyModifiers::SHIFT
+                    && matches!(key.code, KeyCode::Char('p' | 'P'))))
     }
 
-    pub(super) fn action(self, key: KeyCode) -> Option<LeaderAction> {
+    pub(super) fn action(self, key: KeyEvent) -> Option<LeaderAction> {
+        // A CSI-u Shift+p may report the base key, unlike literal P.
+        let code = if self == Self::Tree
+            && key.code == KeyCode::Char('p')
+            && key.modifiers == KeyModifiers::SHIFT
+        {
+            KeyCode::Char('P')
+        } else {
+            key.code
+        };
         self.bindings()
             .iter()
-            .find(|binding| key == KeyCode::Char(binding.key))
+            .find(|binding| code == KeyCode::Char(binding.key))
             .map(|binding| binding.action)
     }
 }

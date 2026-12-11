@@ -82,7 +82,7 @@ impl Actor {
                 // The delivery row remains pending while its parent's idle
                 // relaunch queues; do not store/replay a second prompt intent.
                 if !self
-                    .relaunch(&rec, LaunchIntent::default(), LaunchPrompts::Delivery)
+                    .relaunch(&rec, LaunchIntent::default(), LaunchPrompts::PreserveHeld)
                     .await?
                 {
                     return Err("parent relaunch queued for capacity".into());

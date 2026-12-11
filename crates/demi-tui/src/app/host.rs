@@ -238,10 +238,13 @@ pub enum TreeOperation {
     Resume,
     Interrupt,
     Compact,
+    Park,
+    Unpark,
 }
 
 pub enum TreeReceipt {
     Applied,
+    Queued,
     InterruptRequested(demi_protocol::daemon::InterruptResult),
     Skipped(String),
 }
