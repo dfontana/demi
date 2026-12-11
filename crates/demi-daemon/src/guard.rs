@@ -592,23 +592,28 @@ mod tests {
         assert!(writer::acquire(path).is_ok());
     }
 
+    fn run_isolated_fixture(test: &str) {
+        let output = StdCommand::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact"])
+            .arg(format!("guard::tests::{test}"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "guard fixture {test}:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     #[test]
     fn guard_exec_failure_leaves_no_new_may_start_fence() {
         // Isolate the immediate reacquire from other tests that spawn. Their
         // forked children can share the flock's open file description until
         // exec, even though the lock descriptor is CLOEXEC. A Tokio spawn
         // error can also occur after exec, so do not explicitly unlock there.
-        let output = StdCommand::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "guard::tests::exec_failure_fixture"])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "exec failure fixture:\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        run_isolated_fixture("exec_failure_fixture");
     }
 
     #[tokio::test]
@@ -806,6 +811,14 @@ mod tests {
 
     #[test]
     fn writing_to_closed_lifeline_returns_broken_pipe() {
+        // A sibling fork can keep the FIFO reader open until exec, despite
+        // CLOEXEC. Observe EPIPE immediately with no other tests spawning.
+        run_isolated_fixture("closed_lifeline_fixture");
+    }
+
+    #[test]
+    #[ignore = "isolated subprocess for closed guard lifeline test"]
+    fn closed_lifeline_fixture() {
         let dir = tempfile::tempdir().unwrap();
         let (reader, mut writer) = control_pipe(dir.path()).unwrap();
         assert!(dir.path().read_dir().unwrap().next().is_none());
