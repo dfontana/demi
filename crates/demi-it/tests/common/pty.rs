@@ -566,6 +566,9 @@ impl ScriptedPeer {
     }
 
     pub fn writes_len(&self) -> usize {
+        // The TUI can render a frame before send_json bumps the count. Wait
+        // for any in-flight write to be counted before taking a sample.
+        let _write = self.shared.write_lock.lock().unwrap();
         self.with_state(|state| state.write_count)
     }
 
@@ -779,7 +782,19 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 json!({})
             }
             "hello" => {
-                json!({"daemonVersion":"fixture","protocolVersion":params["protocolVersion"]})
+                let capabilities = if mode == "spinner" {
+                    vec![
+                        demi_protocol::chat::CAPABILITY,
+                        demi_protocol::project::CAPABILITY,
+                    ]
+                } else {
+                    Vec::new()
+                };
+                json!({
+                    "daemonVersion":"fixture",
+                    "protocolVersion":params["protocolVersion"],
+                    "capabilities":capabilities
+                })
             }
             "director.ensure" => json!({"id":"w1","name":"w1"}),
             "agents.list" => peer_rows(&shared.state.lock().unwrap()),
@@ -822,6 +837,14 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
             "boards.threads" if mode == "feedback-panel-late" => {
                 json!({"items": [], "next": null})
             }
+            "chat.state" if mode == "spinner" => {
+                let state = shared.state.lock().unwrap();
+                // Alternate the painted presentation at startup, after Send
+                // and after Interrupt so the PTY can await every refresh.
+                let all = !state.released || state.interrupt_released;
+                json!({"allActivity":all,"read":[],"unread":[],"lead":null})
+            }
+            "project.newLeadReplies" if mode == "spinner" => json!(["lead"]),
             "agents.commands" => {
                 if mode == "spinner" {
                     json!([{"name":"name","source":"builtin","action":"name"}])

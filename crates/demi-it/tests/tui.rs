@@ -1037,6 +1037,11 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     terminal.wait_for("command catalog", Duration::from_secs(8), |_| {
         peer.call_count("agents.commands") > 0
     });
+    // Both startup reads must be applied before the Send: the project badge
+    // and the saved All presentation each come from a different reply.
+    terminal.wait_for("startup project and chat state applied", WAIT, |t| {
+        t.shown("New · General") && t.shown("All ·")
+    });
     terminal.key(b"ioriginal\r");
     terminal.wait_for("send received", Duration::from_secs(8), |_| {
         peer.sent().len() == 1
@@ -1052,8 +1057,10 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
         |t| spinner_count(&t.footer(), 0) && t.footer().ends_with("MCP ready: 2 servers"),
     );
     peer.release();
-    terminal.wait_for("turn remains active", Duration::from_secs(8), |t| {
-        spinner_count(&t.footer(), 0) && !t.shown("Sending to w1")
+    // The thinking row queued a chat-state read behind the pending Send.
+    // Gone progress alone does not mean the peer has finished that read.
+    terminal.wait_for("turn remains active after the chat refresh", WAIT, |t| {
+        spinner_count(&t.footer(), 0) && !t.shown("Sending to w1") && t.shown("Quiet ·")
     });
     assert!(!terminal.footer().contains("Message accepted"));
     animates(&mut terminal, &peer, 0, "");
@@ -1065,6 +1072,7 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     assert_eq!(peer.interrupts()[0]["id"], "w1");
     animates(&mut terminal, &peer, 0, "Interrupting w1");
     peer.release_interrupt();
+    wait_shown(&mut terminal, "All ·");
     stopped(&mut terminal, "Interrupt confirmed for w1");
     assert!(terminal.shown("original edited while waiting"));
     peer.push_row(json!({"id":"w2","name":"w2","role":"director","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
@@ -2472,7 +2480,10 @@ fn unavailable_model_picker_leaves_readable_issue_details() {
                 .iter()
                 .any(|row| row["role"] == "director" && row["status"] == "idle")
     });
-    terminal.send(b"i/model ");
+    terminal.send(b"i/model");
+    // Space opens the picker only after the TUI has applied the command catalog.
+    wait_shown(&mut terminal, "Show or switch the model");
+    terminal.send(b" ");
     wait_shown(&mut terminal, "Issue: model picker for director");
     assert!(terminal.shown("/model "));
     terminal.send(b"\x1b[27u l");

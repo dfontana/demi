@@ -592,8 +592,28 @@ mod tests {
         assert!(writer::acquire(path).is_ok());
     }
 
+    #[test]
+    fn guard_exec_failure_leaves_no_new_may_start_fence() {
+        // Isolate the immediate reacquire from other tests that spawn. Their
+        // forked children can share the flock's open file description until
+        // exec, even though the lock descriptor is CLOEXEC. A Tokio spawn
+        // error can also occur after exec, so do not explicitly unlock there.
+        let output = StdCommand::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "guard::tests::exec_failure_fixture"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "exec failure fixture:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     #[tokio::test]
-    async fn guard_exec_failure_leaves_no_new_may_start_fence() {
+    #[ignore = "isolated subprocess for guard exec-failure test"]
+    async fn exec_failure_fixture() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let error = spawn_waiting(Command::new("/bin/sh"), path, "headless-1", |_| {
@@ -603,7 +623,7 @@ mod tests {
         .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert_eq!(writer::active_generation(path).unwrap(), None);
-        assert!(writer::acquire(path).is_ok());
+        writer::acquire(path).expect("reacquire after failed guard exec");
     }
 
     #[tokio::test]
