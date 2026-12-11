@@ -327,10 +327,8 @@ impl Actor {
                                 }));
                             }
                             if let Some(r) = clearing.reply {
-                                let result = self.take_compaction_queue().map(|remaining| {
-                                    texts.extend(remaining);
-                                    texts
-                                });
+                                let result =
+                                    self.cleared_queue_receipt(texts, clearing.require_receipt);
                                 cleared.push((r, result));
                             }
                         }

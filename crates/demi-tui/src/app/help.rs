@@ -7,13 +7,14 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
-use super::LEADER_POPUP_WIDTH;
+use super::{LEADER_POPUP_WIDTH, TreeOperation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeaderMenu {
     Root,
     Operations,
     Boards,
+    Tree,
 }
 
 #[derive(Clone, Copy)]
@@ -36,7 +37,7 @@ pub(super) enum LeaderAction {
     Kill,
     Delete,
     Resume,
-    ResumeAll,
+    Tree(TreeOperation),
     Board,
     RepoBoards,
     Issues,
@@ -61,6 +62,7 @@ impl LeaderMenu {
             Self::Root => " Leader ",
             Self::Operations => " Space o · Operations ",
             Self::Boards => " Space b · Boards ",
+            Self::Tree => " Space t · Tree ",
         }
     }
 
@@ -73,12 +75,12 @@ impl LeaderMenu {
         const ROOT: &[Binding] = &[
             Binding::new('o', Action::Open(LeaderMenu::Operations), "Operations"),
             Binding::new('b', Action::Open(LeaderMenu::Boards), "Boards"),
+            Binding::new('t', Action::Open(LeaderMenu::Tree), "Tree"),
             Binding::new('a', Action::Artifacts, "Artifacts"),
             Binding::new('e', Action::Review, "external review"),
             Binding::new('n', Action::NewDirector, "new root"),
             Binding::new('i', Action::Inbox, "inbox"),
             Binding::new('r', Action::Resume, "resume"),
-            Binding::new('R', Action::ResumeAll, "resume all"),
             Binding::new('l', Action::Issues, "Issue details"),
             Binding::new('g', Action::Directors, "Directors"),
             Binding::new('w', Action::Projects, "Projects"),
@@ -93,15 +95,25 @@ impl LeaderMenu {
             Binding::new('a', Action::Board, "Agent boards"),
             Binding::new('r', Action::RepoBoards, "Repo boards"),
         ];
+        const TREE: &[Binding] = &[
+            Binding::new('r', Action::Tree(TreeOperation::Resume), "Resume tree"),
+            Binding::new(
+                'x',
+                Action::Tree(TreeOperation::Interrupt),
+                "Interrupt tree",
+            ),
+            Binding::new('c', Action::Tree(TreeOperation::Compact), "Compact tree"),
+        ];
         match self {
             Self::Root => ROOT,
             Self::Operations => OPERATIONS,
             Self::Boards => BOARDS,
+            Self::Tree => TREE,
         }
     }
 
     pub(super) fn accepts(self, key: KeyEvent) -> bool {
-        // Terminals may report literal uppercase (notably `R`) with Shift.
+        // Report a retired or unknown uppercase root binding as unknown.
         // No lowercase binding can match a shifted event.
         key.kind == KeyEventKind::Press
             && (key.modifiers.is_empty()

@@ -22,7 +22,8 @@ use std::sync::mpsc::{TryRecvError, TrySendError};
 use std::time::Instant;
 
 pub(super) struct CompactionWait {
-    pub revision: u64,
+    /// Only a single /compact consumes a composer revision.
+    pub revision: Option<u64>,
     pub observed_start: bool,
 }
 
@@ -53,10 +54,21 @@ impl App {
     /// changes another operation's progress.
     pub(super) fn operation_progress(&self) -> Vec<Progress> {
         let mut progress: Vec<_> = self.mutation_progress.iter().cloned().collect();
-        progress.extend(self.compacting.keys().map(|id| Progress {
-            owner: ProgressOwner::Pane,
-            text: format!("Compacting {}…", self.agent_name(id)),
-        }));
+        progress.extend(
+            self.compacting
+                .iter()
+                .filter(|(_, wait)| wait.revision.is_some())
+                .map(|(id, _)| Progress {
+                    owner: ProgressOwner::Pane,
+                    text: format!("Compacting {}…", self.agent_name(id)),
+                }),
+        );
+        if let Some(text) = self.tree_progress() {
+            progress.push(Progress {
+                owner: ProgressOwner::Pane,
+                text,
+            });
+        }
         if let Some(action) = &self.action {
             let name = self.agent_name(&action.agent);
             let text = match action.attach_phase() {
@@ -99,6 +111,7 @@ impl App {
                 format!("Deleting {}…", name(id)),
             ),
             Work::Interrupt(id) => (ProgressOwner::Pane, format!("Interrupting {}…", name(id))),
+            Work::Tree(job) => (ProgressOwner::Pane, job.label()),
             Work::Dequeue(id) => (
                 ProgressOwner::Pane,
                 format!("Taking back queued messages for {}…", name(id)),
@@ -765,6 +778,23 @@ impl App {
                 .any(|row| &row.id == id && row.status == RunStatus::Compacting)
         };
         match &work {
+            // A cleared queue receipt can restore the submitted text before a
+            // concurrent Send's receipt consumes its draft. Serialize only
+            // same-agent input and queue operations for Tree interrupt.
+            Work::Send(submission) if self.tree_interrupt_pending(&submission.id) => {
+                self.notice(
+                    Severity::Info,
+                    "Wait for this agent's interrupt receipt, then send; draft kept",
+                );
+                return false;
+            }
+            Work::Interrupt(id) | Work::Dequeue(id) if self.tree_interrupt_pending(id) => {
+                self.notice(
+                    Severity::Info,
+                    "This agent's interrupt receipt is still pending",
+                );
+                return false;
+            }
             Work::Compact { id, .. }
                 if self.compacting.contains_key(id) || observed_compacting(id) =>
             {
@@ -846,7 +876,7 @@ impl App {
         if let Ok(reply) = worker.replies.try_recv() {
             if !matches!(
                 reply,
-                Completion::Sent { .. } | Completion::Compacted { .. }
+                Completion::Sent { .. } | Completion::Compacted { .. } | Completion::TreeTarget(..)
             ) {
                 self.busy = false;
             }
@@ -1036,7 +1066,7 @@ impl App {
                 self.compacting.insert(
                     id.clone(),
                     CompactionWait {
-                        revision,
+                        revision: Some(revision),
                         observed_start: false,
                     },
                 );
@@ -1049,6 +1079,10 @@ impl App {
                         result,
                     },
                 )
+            }
+            Work::Tree(job) => {
+                self.dispatch_tree(worker, job);
+                return None;
             }
             work => return Some(work),
         };
@@ -1449,6 +1483,7 @@ impl App {
             }
             Completion::Removed { id, choice, result } => self.removed(&id, choice, result),
             Completion::Resumed(results) => self.on_resumed(results),
+            Completion::TreeTarget(id, result) => self.tree_target_done(id, result),
             Completion::Panel {
                 generation,
                 disconnect,
@@ -1492,7 +1527,7 @@ impl App {
                 revision,
                 result,
             } => {
-                if self.compacting.get(&id).map(|wait| wait.revision) != Some(revision) {
+                if self.compacting.get(&id).and_then(|wait| wait.revision) != Some(revision) {
                     return;
                 }
                 self.compacting.remove(&id);
@@ -1881,7 +1916,7 @@ impl App {
     }
 
     /// Appends an interrupt's cleared texts to the originating agent's draft.
-    fn restore_queue(&mut self, id: &AgentId, cleared: Vec<String>) -> usize {
+    pub(super) fn restore_queue(&mut self, id: &AgentId, cleared: Vec<String>) -> usize {
         if cleared.is_empty() {
             return 0;
         }

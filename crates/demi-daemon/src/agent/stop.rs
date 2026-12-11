@@ -163,7 +163,7 @@ impl Actor {
                     || !matches!(self.status, RunStatus::Idle | RunStatus::Starting);
                 let dialogs = self.codec.as_ref().is_some_and(|c| c.has_open_requests());
                 if busy || dialogs {
-                    let _ = self.interrupt(None).await;
+                    let _ = self.interrupt(None, false).await;
                 } else {
                     self.close_stdin().await;
                     s.escalated = true;

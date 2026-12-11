@@ -233,11 +233,27 @@ pub trait ActionJob: Send {
     fn finish(&mut self, result: Result<(), String>) -> OperationResult<ActionOutput>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeOperation {
+    Resume,
+    Interrupt,
+    Compact,
+}
+
+pub enum TreeReceipt {
+    Applied,
+    InterruptRequested(demi_protocol::daemon::InterruptResult),
+    Skipped(String),
+}
+
 /// Each call uses a fresh connection. No calls or retries on the command
 /// worker's connection, which remains available for browsing.
 pub trait ReceiptTransport: Send + Sync + 'static {
     fn send(&self, id: AgentId, text: String, mode: SendMode) -> OperationResult<Disposition>;
     fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult>;
+    fn tree_target(&self, _: TreeOperation, _: AgentId) -> OperationResult<TreeReceipt> {
+        Err("Tree operations unavailable".into())
+    }
 }
 
 pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>;

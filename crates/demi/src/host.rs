@@ -10,19 +10,23 @@ use demi_protocol::chat::{
     self, ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
 };
 use demi_protocol::control::{
-    AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CompactResult,
-    ConfigureResult, ModelsResult,
+    AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CompactParams,
+    CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    DirectorCreateParams, Disposition, Notification, RequestsListParams, RpcError, SendMode,
-    SpawnResult, StopMode, SubscribeParams, TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams,
+    DirectorCreateParams, Disposition, EligibleParams, Empty, IdParams, InterruptResult,
+    Notification, RequestsListParams, ResumeParams, RpcError, SendMode, SpawnResult, StopMode,
+    SubscribeParams, TREE_ELIGIBILITY_CAPABILITY, TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams,
+    method,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
 use demi_protocol::project::{self, NewLeadRepliesParams, SeeLeadRepliesParams};
-use demi_tui::{BoardRead, BoardReadResult, OperationError, OperationResult};
+use demi_tui::{
+    BoardRead, BoardReadResult, OperationError, OperationResult, TreeOperation, TreeReceipt,
+};
 
 use crate::client::{CallError, CallResult};
 use crate::{Client, attach, review::ReviewSlot};
@@ -122,6 +126,51 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
     fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult> {
         let mut client = Client::connect_tui(&self.0).map_err(OperationError::Refused)?;
         client.compact(id, instructions).map_err(operation_error)
+    }
+
+    fn tree_target(&self, operation: TreeOperation, id: AgentId) -> OperationResult<TreeReceipt> {
+        let mut client = Client::connect_tui(&self.0).map_err(OperationError::Refused)?;
+        if !client.has_capability(TREE_ELIGIBILITY_CAPABILITY) {
+            return Err("Tree operations unavailable on this daemon".into());
+        }
+        fn guarded<T>(target: T) -> EligibleParams<T> {
+            EligibleParams {
+                target,
+                require_eligible: true,
+            }
+        }
+        let reply = match operation {
+            TreeOperation::Resume => client
+                .request::<_, Empty>(
+                    method::AGENTS_RESUME,
+                    &guarded(ResumeParams { id, repair: false }),
+                    "decode resume",
+                )
+                .map(|_| TreeReceipt::Applied),
+            TreeOperation::Interrupt => client
+                .request::<_, InterruptResult>(
+                    method::AGENTS_INTERRUPT,
+                    &guarded(IdParams { id }),
+                    "decode interrupt",
+                )
+                .map(TreeReceipt::InterruptRequested),
+            TreeOperation::Compact => client
+                .request::<_, CompactResult>(
+                    method::AGENTS_COMPACT,
+                    &guarded(CompactParams {
+                        id,
+                        instructions: None,
+                    }),
+                    "decode compact result",
+                )
+                .map(|_| TreeReceipt::Applied),
+        };
+        match reply {
+            Err(error) if error.code() == Some(RpcError::NOT_ELIGIBLE) => {
+                Ok(TreeReceipt::Skipped(error.into()))
+            }
+            result => result.map_err(operation_error),
+        }
     }
 }
 

@@ -213,14 +213,15 @@ pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 /// Interrupted and rate-limit-stopped agents in Resume-all order (DESIGN §4):
 /// directors first, then workers by most recent activity.
 pub fn resume_all_order(rows: &[AgentRow]) -> Vec<AgentId> {
-    let mut rows: Vec<&AgentRow> = rows
-        .iter()
-        .filter(|r| {
-            matches!(
-                r.lifecycle,
-                Lifecycle::Interrupted { .. } | Lifecycle::Stopped(StopReason::RateLimited { .. })
-            )
-        })
+    resume_order(rows).map(|row| row.id.clone()).collect()
+}
+
+pub(super) fn resume_order<'a>(
+    rows: impl IntoIterator<Item = &'a AgentRow>,
+) -> impl Iterator<Item = &'a AgentRow> {
+    let mut rows: Vec<_> = rows
+        .into_iter()
+        .filter(|r| r.lifecycle.eligible_for_bulk_resume())
         .collect();
     rows.sort_by_key(|r| {
         (
@@ -228,7 +229,7 @@ pub fn resume_all_order(rows: &[AgentRow]) -> Vec<AgentId> {
             std::cmp::Reverse(r.last_activity.as_ref().map(|a| a.at)),
         )
     });
-    rows.into_iter().map(|r| r.id.clone()).collect()
+    rows.into_iter()
 }
 
 pub(super) fn lifecycle_name(lifecycle: &Lifecycle) -> String {

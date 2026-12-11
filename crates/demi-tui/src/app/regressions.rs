@@ -801,7 +801,7 @@ fn compaction_receipt_does_not_complete_another_wait_or_clear_new_drafts() {
     app.compacting.insert(
         a.clone(),
         sync::CompactionWait {
-            revision,
+            revision: Some(revision),
             observed_start: false,
         },
     );
@@ -822,7 +822,7 @@ fn compaction_receipt_does_not_complete_another_wait_or_clear_new_drafts() {
     app.compacting.insert(
         b.clone(),
         sync::CompactionWait {
-            revision: app.editor_revision,
+            revision: Some(app.editor_revision),
             observed_start: false,
         },
     );
@@ -2021,7 +2021,7 @@ fn nested_leader_actions_route_in_every_pane_and_keep_the_selected_target() {
 }
 
 #[test]
-fn pending_leader_ignores_nonpress_and_modified_keys_but_shift_r_still_resumes_all() {
+fn pending_leader_ignores_nonpress_and_modified_keys_and_retires_shift_r() {
     let mut app = app();
     for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
         app.key(KeyEvent { kind, ..key(' ') });
@@ -2082,10 +2082,8 @@ fn pending_leader_ignores_nonpress_and_modified_keys_but_shift_r_still_resumes_a
         KeyModifiers::SHIFT,
     ));
     assert!(app.leader.is_none());
-    assert!(
-        matches!(app.pending, Some(Work::Resume { ref ids, repair: false })
-        if ids == &[AgentId::from("agent-b")])
-    );
+    assert!(app.pending.is_none());
+    assert_eq!(app.notice_text(), "Unknown leader key");
 }
 
 #[test]
@@ -2176,15 +2174,21 @@ fn leader_missing_selection_and_pending_actions_keep_their_errors() {
         (LeaderMenu::Operations, key('p')),
         (LeaderMenu::Root, key('r')),
         (LeaderMenu::Operations, key('k')),
-        (LeaderMenu::Root, key('R')),
+        (LeaderMenu::Tree, key('r')),
     ] {
         let mut app = app();
-        app.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
+        app.agents[0].lifecycle = Lifecycle::Interrupted { reason: None };
         app.pending = Some(Work::Interrupt("agent-b".into()));
         app.mutation_pending = true;
         app.key(key(' '));
-        if menu == LeaderMenu::Operations {
-            app.key(key('o'));
+        match menu {
+            LeaderMenu::Operations => {
+                app.key(key('o'));
+            }
+            LeaderMenu::Tree => {
+                app.key(key('t'));
+            }
+            _ => {}
         }
         app.key(event);
         if event == key('k') {
@@ -2236,22 +2240,128 @@ fn leader_missing_selection_and_pending_actions_keep_their_errors() {
 }
 
 #[test]
-fn leader_inbox_and_resume_all_do_not_require_a_selection() {
+fn leader_tree_without_a_valid_selection_fails_closed() {
+    let mut ui = app();
+    ui.selected = None;
+    ui.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
+    type_text(&mut ui, " i");
+    assert_eq!(ui.focus, Focus::Inbox);
+    for action in ['r', 'x', 'c'] {
+        type_text(&mut ui, " t");
+        ui.key(key(action));
+        assert_eq!(ui.notice_text(), "No agent selected");
+        assert!(ui.leader.is_none() && ui.pending.is_none() && ui.quit_confirmation.is_none());
+    }
+    ui.selected = Some("missing".into());
+    type_text(&mut ui, " tr");
+    assert_eq!(ui.notice_text(), "No agent selected");
+    assert!(ui.pending.is_none());
+}
+
+#[test]
+fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
     let mut app = app();
-    app.selected = None;
-    app.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
-    app.key(key(' '));
-    app.key(key('i'));
-    assert_eq!(app.focus, Focus::Inbox);
-    assert!(app.pending.is_none());
-    app.key(key(' '));
-    app.key(key('R'));
-    assert!(app.leader.is_none());
+    app.link.state = Link::Up; // Keep the injected registry rows during the receipt waits.
+    let mut root = tree_agent("agent-a", "selected lead", None);
+    root.status = RunStatus::Tool;
+    let mut child = tree_agent("child", "working child", Some("agent-a"));
+    child.workspace_id = Some("other-workspace".into());
+    child.status = RunStatus::Thinking;
+    let mut grandchild = tree_agent("grandchild", "waiting grandchild", Some("child"));
+    grandchild.open_requests = 1;
+    grandchild.status = RunStatus::WaitingInput;
+    let mut peer = tree_agent("agent-b", "peer", None);
+    peer.role = Role::Director;
+    peer.workspace_id = child.workspace_id.clone();
+    peer.status = RunStatus::Tool;
+    let mut compacting = tree_agent("compact", "compacting", Some("child"));
+    compacting.status = RunStatus::Compacting;
+    app.agents = vec![root, child, grandchild, peer, compacting];
+
+    type_text(&mut app, " tx");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none(), "unpainted confirmation ran");
+    let narrow = screen(&mut app, 22, 6);
+    assert!(!narrow.contains("Enter Interrupt"));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none(), "clipped confirmation ran");
+    let painted = screen(&mut app, 78, 18);
+    for line in [
+        "Interrupt tree at selected lead?",
+        "3 of 4 agents",
+        "Enter Interrupt",
+    ] {
+        assert!(painted.contains(line), "{painted}");
+    }
+    app.selected = Some("agent-b".into());
+    app.key(code(CrosstermKeyCode::Enter));
     assert!(
-        matches!(app.pending, Some(Work::Resume { ref ids, repair: false })
-        if ids == &[AgentId::from("agent-b")])
+        app.quit_confirmation.is_none() && app.pending.is_none(),
+        "selection drift retargeted the operation"
     );
-    assert_eq!(app.operation_progress()[0].text, "Resuming agent-b…");
+
+    app.selected = Some("agent-a".into());
+    type_text(&mut app, " tx");
+    screen(&mut app, 78, 18);
+    let mut late = tree_agent("late", "new child", Some("agent-a"));
+    late.status = RunStatus::Tool;
+    app.agents.push(late);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(matches!(&app.pending, Some(Work::Tree(job))
+        if job.operation == TreeOperation::Interrupt && job.size == 4
+            && job.targets.iter().map(|(id, _)| id.0.as_str()).eq(["agent-a", "child", "grandchild"])));
+
+    let (events, _rx) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events,
+        subscribe_gate: None,
+        send_gate: Default::default(),
+        send_error: None,
+    })
+    .unwrap();
+    app.editor.set_text("lead draft");
+    app.selected = Some("agent-b".into());
+    app.sync_editor_agent();
+    app.editor.set_text("unrelated draft");
+    app.pump(&worker);
+    assert!(app.tree_interrupt_pending(&"child".into()));
+    let work = |target: &str| {
+        Work::Send(Submission::new(
+            target.into(),
+            "next input".into(),
+            SendMode::Auto,
+            0,
+        ))
+    };
+    assert!(
+        !app.queue(work("child")),
+        "same-agent Send must not race a returned draft"
+    );
+    assert!(
+        app.queue(work("agent-b")),
+        "another chat's Send is available"
+    );
+    // The acceptance above only probes the queue; don't dispatch this Send.
+    app.pending.take();
+    app.finish_mutation();
+    pump_until(&mut app, &worker, |a| {
+        !a.mutation_pending && a.tree_run.is_none()
+    });
+    assert_eq!(app.editor.text(), "unrelated draft");
+    assert!(
+        app.notice_text()
+            .contains("1 of 4 requested, 2 skipped, 0 refused, 1 not confirmed")
+    );
+    assert!(
+        app.notice_text()
+            .contains("queued message(s) returned to their drafts")
+    );
+    app.selected = Some("child".into());
+    app.sync_editor_agent();
+    assert_eq!(app.editor.text(), "child's queued text");
+    app.selected = Some("agent-a".into());
+    app.sync_editor_agent();
+    assert_eq!(app.editor.text(), "lead draft");
 }
 
 #[test]
@@ -4656,6 +4766,24 @@ impl ReceiptTransport for FakeReceiptTransport {
     ) -> OperationResult<demi_protocol::control::CompactResult> {
         Err("compaction is unavailable".into())
     }
+
+    fn tree_target(&self, operation: TreeOperation, id: AgentId) -> OperationResult<TreeReceipt> {
+        match operation {
+            TreeOperation::Resume if id.0 == "agent-b" => Err("the agent is running".into()),
+            TreeOperation::Resume => Ok(TreeReceipt::Applied),
+            TreeOperation::Interrupt if id.0 == "child" => Ok(TreeReceipt::InterruptRequested(
+                demi_protocol::daemon::InterruptResult {
+                    cleared: vec!["child's queued text".into()],
+                    held_queue_warning: None,
+                },
+            )),
+            TreeOperation::Interrupt if id.0 == "grandchild" => Err(OperationError::Unconfirmed(
+                "transport closed after write".into(),
+            )),
+            TreeOperation::Interrupt => Ok(TreeReceipt::Skipped("now idle".into())),
+            _ => Err("unexpected test operation".into()),
+        }
+    }
 }
 struct FakeSubscription(Option<Receiver<Notification>>);
 impl Subscription for FakeSubscription {
@@ -6805,7 +6933,7 @@ fn stop_completion_distinguishes_transitions_from_noops_and_refusals() {
 }
 
 #[test]
-fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
+fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     let (events, rx) = mpsc::channel();
     let worker = Worker::start(FakeHost {
         events,
@@ -6815,6 +6943,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     })
     .unwrap();
     let mut app = app();
+    app.link.state = Link::Up; // Keep the injected registry rows during the receipt waits.
 
     app.agents[0].lifecycle = Lifecycle::Stopped(demi_protocol::agent::StopReason::User);
     app.key(key(' '));
@@ -6854,34 +6983,36 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_all() {
     stopped.lifecycle = Lifecycle::Stopped(StopReason::User);
     let mut parked = interrupted("agent-f", 11);
     parked.lifecycle = Lifecycle::Parked { auto: None };
-    app.agents = vec![
-        interrupted("agent-a", 1),
-        interrupted("agent-b", 5),
-        limited,
-        director,
-        stopped.clone(),
-        parked.clone(),
-        row("agent-g"),
-    ];
-    app.key(key(' '));
-    app.key(key('R'));
-    assert!(app.operation_progress()[0].text.starts_with("Resuming 4"));
-    assert!(
-        matches!(&app.pending, Some(Work::Resume { ids, repair: false })
-        if ids.iter().map(|id| id.0.as_str()).eq(["agent-d", "agent-b", "agent-c", "agent-a"]))
-    );
-    pump_until(&mut app, &worker, |a| !a.mutation_pending);
+    let mut a = interrupted("agent-a", 1);
+    a.parent_id = Some(director.id.clone());
+    let mut b = interrupted("agent-b", 5);
+    b.parent_id = Some(a.id.clone());
+    limited.parent_id = Some(a.id.clone());
+    stopped.parent_id = Some(director.id.clone());
+    parked.parent_id = Some(director.id.clone());
+    let peer = interrupted("other-root", 12);
+    app.selected = Some(director.id.clone());
+    app.agents = vec![a, b, limited, director, stopped, parked, peer];
+    type_text(&mut app, " tr");
+    assert!(matches!(&app.pending, Some(Work::Tree(job))
+        if job.operation == TreeOperation::Resume && job.size == 6 && job.targets.iter().map(|(id, _)| id.0.as_str()).eq(["agent-d", "agent-b", "agent-c", "agent-a"])));
+    pump_until(&mut app, &worker, |a| {
+        !a.mutation_pending && a.tree_run.is_none()
+    });
     assert_eq!(
         app.notice_text(),
-        "Resumed 3 of 4 agents; refused: agent-b: the agent is running"
+        "Resume tree at agent-d: 3 of 6 confirmed, 2 skipped, 1 refused, 0 not confirmed; see Issue details"
     );
 
-    app.agents = vec![row("agent-a"), stopped, parked];
-    app.key(key(' '));
-    app.key(key('R'));
+    app.selected = Some("agent-e".into());
+    type_text(&mut app, " tr");
     assert_eq!(
         app.notice_text(),
-        "No interrupted or rate-limited agents to resume"
+        "Resume tree at agent-e: no interrupted or rate-limited agents (1 skipped)",
+        "rows: {:?}; link up: {}; host calls: {:?}",
+        app.agents.iter().map(|a| &a.id).collect::<Vec<_>>(),
+        app.link.state == Link::Up,
+        rx.try_iter().collect::<Vec<_>>(),
     );
     assert!(app.pending.is_none());
 }

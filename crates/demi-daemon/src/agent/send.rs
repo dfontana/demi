@@ -7,7 +7,7 @@ use crate::util::Result;
 use demi_adapters::command::HarnessCommand;
 use demi_protocol::agent::{Lifecycle, RunStatus, StopReason};
 use demi_protocol::control::{CommandAction, CommandSource};
-use demi_protocol::daemon::{Disposition, SendMode};
+use demi_protocol::daemon::{Disposition, InterruptResult, SendMode};
 use demi_protocol::meta::{Origin, ProjectResultProvenance};
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
@@ -26,13 +26,14 @@ pub(super) enum InputPolicy {
 }
 
 impl Actor {
-    /// Cancel dialogs, clear the queue and abort; `reply` gets the cleared
-    /// texts once the harness reports them (or none if it exits first).
+    /// Cancel dialogs, clear the queue and abort. The reply is Pi's cleared
+    /// texts, not the abort's outcome. Tree requires an actual queue receipt.
     pub(super) async fn interrupt(
         &mut self,
-        reply: Option<oneshot::Sender<Result<Vec<String>>>>,
+        reply: Option<oneshot::Sender<Result<InterruptResult>>>,
+        require_receipt: bool,
     ) -> Result<()> {
-        self.clear_queue(HarnessCommand::Interrupt, false, reply)
+        self.clear_queue(HarnessCommand::Interrupt, false, reply, require_receipt)
             .await
     }
 
@@ -42,13 +43,16 @@ impl Actor {
         &mut self,
         command: HarnessCommand,
         requeue: bool,
-        reply: Option<oneshot::Sender<Result<Vec<String>>>>,
+        reply: Option<oneshot::Sender<Result<InterruptResult>>>,
+        require_receipt: bool,
     ) -> Result<()> {
         match self.write_cmd(command).await {
             Ok(()) => {
-                self.receipts
-                    .clearing
-                    .push_back(Clearing { reply, requeue });
+                self.receipts.clearing.push_back(Clearing {
+                    reply,
+                    requeue,
+                    require_receipt,
+                });
                 Ok(())
             }
             Err(e) => {
@@ -395,18 +399,21 @@ impl Actor {
         self.d.reg.set_live_compaction_queue(&self.id, active);
     }
 
-    pub(super) async fn dequeue(&mut self, reply: oneshot::Sender<Result<Vec<String>>>) {
+    pub(super) async fn dequeue(&mut self, reply: oneshot::Sender<Result<InterruptResult>>) {
         if self.compaction_queued != 0 {
             // Don't clear Pi's queue here: returning its foreign messages
             // would require submitting prompts while Pi may still be compacting.
-            let _ = reply.send(self.take_compaction_queue());
+            let _ = reply.send(self.take_compaction_queue().map(|cleared| InterruptResult {
+                cleared,
+                held_queue_warning: None,
+            }));
         } else if self.compacting() {
             let _ = reply.send(Err(
                 "Pi is still compacting; wait before editing its native queue".into(),
             ));
         } else {
             let _ = self
-                .clear_queue(HarnessCommand::Dequeue, true, Some(reply))
+                .clear_queue(HarnessCommand::Dequeue, true, Some(reply), false)
                 .await;
         }
     }
@@ -461,6 +468,30 @@ impl Actor {
         self.update_compaction_queue_preview(&held);
         self.d.publish_row(&self.id);
         Ok(texts)
+    }
+
+    pub(super) fn cleared_queue_receipt(
+        &mut self,
+        mut texts: Vec<String>,
+        require_receipt: bool,
+    ) -> Result<InterruptResult> {
+        let held_queue_warning = match self.take_compaction_queue() {
+            Ok(tail) => {
+                texts.extend(tail);
+                None
+            }
+            Err(error) if require_receipt => {
+                // The native queue is already cleared; return its text even
+                // if the durable tail must remain held for an explicit send.
+                self.hold_compaction_queue(&error);
+                Some(error)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(InterruptResult {
+            cleared: texts,
+            held_queue_warning,
+        })
     }
 
     pub(super) async fn pump_compaction_queue(&mut self) {

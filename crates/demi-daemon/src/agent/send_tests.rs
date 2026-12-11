@@ -62,6 +62,118 @@ async fn reserved_panel_send_refused_before_live_preflight_and_after_staged_cata
 }
 
 #[tokio::test]
+async fn tree_actor_rechecks_live_eligibility_before_encoding_or_resetting_idle() {
+    let mut w = ConnectedActor::new("tree-drift");
+    let idle_since = Instant::now();
+    w.actor.idle_since = Some(idle_since);
+
+    // The selected active turn may have settled while confirmation was open.
+    let (reply, receipt) = oneshot::channel();
+    let (skip, skipped) = oneshot::channel();
+    w.actor
+        .command(Cmd::IfEligible {
+            command: Box::new(Cmd::Interrupt { reply }),
+            skip,
+        })
+        .await;
+    assert!(skipped.await.unwrap().contains("no active turn"));
+    assert!(receipt.await.is_err());
+    assert_eq!(w.actor.idle_since, Some(idle_since));
+
+    // A new input may start before an idle snapshot reaches the actor.
+    w.actor.status = RunStatus::Thinking;
+    let (reply, receipt) = oneshot::channel();
+    let (skip, skipped) = oneshot::channel();
+    w.actor
+        .command(Cmd::IfEligible {
+            command: Box::new(Cmd::Compact {
+                instructions: None,
+                reply,
+            }),
+            skip,
+        })
+        .await;
+    assert!(skipped.await.unwrap().contains("not live and idle"));
+    assert!(receipt.await.is_err());
+
+    // A registered compact command owns its receipt before a native start
+    // event appears; don't let a stale active snapshot abort it.
+    let (compact, _receipt) = oneshot::channel();
+    w.actor
+        .receipts
+        .controls
+        .insert("compact".into(), PendingControl::Compact(compact));
+    let (reply, receipt) = oneshot::channel();
+    let (skip, skipped) = oneshot::channel();
+    w.actor
+        .command(Cmd::IfEligible {
+            command: Box::new(Cmd::Interrupt { reply }),
+            skip,
+        })
+        .await;
+    assert!(skipped.await.unwrap().contains("compacting"));
+    assert!(receipt.await.is_err());
+    assert!(w.encoded.lock().unwrap().is_empty());
+    assert!(crate::journal::read_log(&w.journal, 0).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tree_interrupt_returns_held_tail_but_never_invents_a_queue_receipt() {
+    let mut w = ConnectedActor::new("tree-interrupt-tail");
+    w.actor.status = RunStatus::Thinking;
+    let held = [Prompt {
+        text: "unsent tail".into(),
+        mode: SendMode::Auto,
+        origin: Origin::Human,
+    }];
+    w.actor.d.reg.set_held_prompts(&w.actor.id, &held).unwrap();
+    w.actor.compaction_queued = 1;
+    let (reply, receipt) = oneshot::channel();
+    let (skip, skipped) = oneshot::channel();
+    w.actor
+        .command(Cmd::IfEligible {
+            command: Box::new(Cmd::Interrupt { reply }),
+            skip,
+        })
+        .await;
+    assert!(skipped.await.is_err());
+    assert!(matches!(
+        w.encoded.lock().unwrap().as_slice(),
+        [HarnessCommand::Interrupt]
+    ));
+    // Lose the writer before any native queue receipt (guarded path only).
+    w.actor.receipts.release_on_exit();
+    assert!(
+        receipt
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("before the interrupt's native queue receipt")
+    );
+    assert_eq!(w.actor.d.reg.held_prompts(&w.actor.id).unwrap().len(), 1);
+
+    let returned = w
+        .actor
+        .cleared_queue_receipt(vec!["native queued".into()], true)
+        .unwrap();
+    assert_eq!(returned.cleared, ["native queued", "unsent tail"]);
+    assert_eq!(returned.held_queue_warning, None);
+    assert!(w.actor.d.reg.held_prompts(&w.actor.id).unwrap().is_empty());
+
+    w.actor.d.reg.set_held_prompts(&w.actor.id, &held).unwrap();
+    // A tail that can't be taken stays held; don't discard native text.
+    w.actor.compaction_queued = 2;
+    let partial = w
+        .actor
+        .cleared_queue_receipt(vec!["native queued".into()], true)
+        .unwrap();
+    assert_eq!(partial.cleared, ["native queued"]);
+    assert!(partial.held_queue_warning.is_some());
+    assert_eq!(w.actor.compaction_queued, 0);
+    assert_eq!(w.actor.d.reg.held_prompts(&w.actor.id).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn direct_batch_capacity_refusal_does_not_journal_or_mark_the_prompt() {
     let mut world = ConnectedActor::new("direct-capacity");
     let conn = world.actor.conn.as_mut().unwrap();

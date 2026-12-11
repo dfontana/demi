@@ -2,7 +2,6 @@ use super::help::{LeaderAction, LeaderMenu, LeaderState};
 use super::host::HostAction;
 use super::message::Severity;
 use super::text::{slash_parts, unquote_path};
-use super::tree::resume_all_order;
 use super::{
     App, AtState, AttachAtQuit, Confirmation, ConfirmationKind, DirectorCreateDialog,
     ExternalEditorTarget, Focus, HISTORY, InputOwner, LEADER_TIMEOUT, Listing, NO_AGENT_SELECTED,
@@ -259,6 +258,18 @@ impl App {
                     self.dirty = true;
                 }
             }
+            ConfirmationKind::InterruptTree(job) => {
+                if !self.link.connected
+                    || self.selected.as_ref() != Some(&job.root)
+                    || !self
+                        .agents
+                        .iter()
+                        .any(|row| row.id == job.root && row.name == job.name)
+                {
+                    self.quit_confirmation = None;
+                    self.dirty = true;
+                }
+            }
         }
     }
 
@@ -289,7 +300,8 @@ impl App {
             (ConfirmationKind::Quit(_), CrosstermKeyCode::Char('q'), kind) => {
                 confirm.press_q(Instant::now(), kind == KeyEventKind::Repeat) && visible
             }
-            (ConfirmationKind::Kill { .. }, CrosstermKeyCode::Char('y'), KeyEventKind::Press) => {
+            (ConfirmationKind::Kill { .. }, CrosstermKeyCode::Char('y'), KeyEventKind::Press)
+            | (ConfirmationKind::InterruptTree(_), CrosstermKeyCode::Enter, KeyEventKind::Press) => {
                 visible
             }
             _ => false,
@@ -303,7 +315,7 @@ impl App {
         self.refresh_confirmation();
         if let Some(confirm) = self.quit_confirmation.take_if(|confirm| {
             !confirm.accept.is_empty()
-                && !(self.mutation_pending && matches!(confirm.kind, ConfirmationKind::Kill { .. }))
+                && (!self.mutation_pending || matches!(confirm.kind, ConfirmationKind::Quit(_)))
         }) {
             match confirm.kind {
                 ConfirmationKind::Quit(_) => self.quit = true,
@@ -311,6 +323,7 @@ impl App {
                     let work = self.stop_work(id, StopMode::Kill);
                     self.queue_lifecycle(work, format!("Killing {name}…"));
                 }
+                ConfirmationKind::InterruptTree(job) => self.queue_tree(job),
             }
             self.dirty = true;
         }
@@ -800,8 +813,8 @@ impl App {
                 }
                 None
             }
-            (LeaderAction::ResumeAll, _) => {
-                self.resume_all();
+            (LeaderAction::Tree(operation), _) => {
+                self.invoke_tree(operation);
                 None
             }
             (LeaderAction::Open(_), _) => unreachable!("submenu handled before action dispatch"),
@@ -877,20 +890,6 @@ impl App {
             .find(|a| a.id == id)
             .map(|a| a.lifecycle.clone());
         Work::Stop { id, mode, before }
-    }
-
-    /// Resume interrupted and rate-limit-stopped agents on the owner's request.
-    fn resume_all(&mut self) {
-        let ids = resume_all_order(&self.agents);
-        if ids.is_empty() {
-            self.notice(
-                Severity::Info,
-                "No interrupted or rate-limited agents to resume",
-            );
-            return;
-        }
-        let status = format!("Resuming {} agent(s)…", ids.len());
-        self.queue_lifecycle(Work::Resume { ids, repair: false }, status);
     }
 
     fn transcript_key(&mut self, key: KeyEvent) {

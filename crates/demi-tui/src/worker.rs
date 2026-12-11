@@ -2,9 +2,9 @@
 //! push stream, host actions, and input receipt waits have their own transports.
 //! The UI never joins these threads: an unresponsive host must not trap
 //! terminal cleanup.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     mpsc::{self, Receiver, Sender, SyncSender},
 };
 
@@ -25,7 +25,7 @@ use demi_protocol::project::SeeLeadRepliesParams;
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
     OperationError, OperationResult, PickerKind, ReceiptTransport, RemoveChoice, Snapshot,
-    Submission, Subscription,
+    Submission, Subscription, TreeJob, TreeOperation, TreeReceipt,
 };
 use crate::files::{self, Entry, Source};
 
@@ -63,6 +63,7 @@ pub(crate) enum Work {
     },
     Send(Submission),
     Interrupt(AgentId),
+    Tree(TreeJob),
     /// Take the agent's queued messages back without interrupting it.
     Dequeue(AgentId),
     /// `before`: the lifecycle the UI showed, to tell a no-op stop apart.
@@ -195,6 +196,7 @@ pub(crate) enum Completion {
         result: OperationResult<Lifecycle>,
     },
     Resumed(Vec<(AgentId, OperationResult<()>)>),
+    TreeTarget(AgentId, OperationResult<TreeReceipt>),
     Removed {
         id: AgentId,
         choice: RemoveChoice,
@@ -325,7 +327,7 @@ impl Worker {
                             result,
                         }
                     }
-                    Work::Send(_) | Work::Compact { .. } => {
+                    Work::Send(_) | Work::Compact { .. } | Work::Tree(_) => {
                         unreachable!("receipt work does not enter the command mailbox")
                     }
                     Work::Interrupt(id) => Completion::Interrupted {
@@ -456,6 +458,53 @@ impl Worker {
         })
         .err()
         .map(|error| reply(Err(OperationError::Refused(error))))
+    }
+
+    /// Resume keeps the CLI's admission order. Interrupt and Compact use
+    /// bounded parallel receipt lanes outside the command worker. Live idle
+    /// sessions are not bounded by max_running, so don't spawn a thread per ID.
+    pub(crate) fn spawn_tree(
+        &self,
+        operation: TreeOperation,
+        ids: Vec<AgentId>,
+    ) -> Vec<(AgentId, OperationResult<TreeReceipt>)> {
+        let lanes = match operation {
+            TreeOperation::Resume => 1,
+            TreeOperation::Interrupt | TreeOperation::Compact => 8,
+        };
+        let count = lanes.min(ids.len());
+        let targets = Arc::new(Mutex::new(VecDeque::from(ids)));
+        let mut started = false;
+        let mut error = String::new();
+        for _ in 0..count {
+            let transport = Arc::clone(&self.receipt_transport);
+            let finished = self.finished.clone();
+            let targets = Arc::clone(&targets);
+            match spawn_named("demi-tree", "Tree receipt worker", move || {
+                loop {
+                    let Some(id) = targets.lock().unwrap().pop_front() else {
+                        break;
+                    };
+                    let result = transport.tree_target(operation, id.clone());
+                    if finished.send(Completion::TreeTarget(id, result)).is_err() {
+                        break;
+                    }
+                }
+            }) {
+                Ok(()) => started = true,
+                Err(failure) => error = failure,
+            }
+        }
+        if started {
+            Vec::new()
+        } else {
+            targets
+                .lock()
+                .unwrap()
+                .drain(..)
+                .map(|id| (id, Err(error.clone().into())))
+                .collect()
+        }
     }
 
     #[cfg(test)]

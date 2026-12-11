@@ -18,14 +18,16 @@ mod review;
 mod sync;
 mod text;
 mod tree;
+mod tree_ops;
 
 pub use host::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
     InputReporter, OperationError, OperationResult, ReceiptTransport, ReviewNotes, Snapshot,
-    Subscription,
+    Subscription, TreeOperation, TreeReceipt,
 };
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
+pub(crate) use tree_ops::TreeJob;
 
 use artifacts::Artifacts;
 use board::BoardState;
@@ -933,6 +935,7 @@ enum ConfirmationKind {
         name: String,
         lifecycle: demi_protocol::agent::Lifecycle,
     },
+    InterruptTree(tree_ops::TreeJob),
 }
 
 struct Confirmation {
@@ -1024,6 +1027,7 @@ struct App {
     mutation_pending: bool,
     mutation_progress: Option<sync::Progress>,
     compacting: std::collections::BTreeMap<AgentId, sync::CompactionWait>,
+    tree_run: Option<tree_ops::TreeRun>,
     spinner_frame: usize,
     spinner_next_tick: Option<Instant>,
     mail_pulse_frame: bool,
@@ -1037,7 +1041,7 @@ struct App {
     message: message::Feedback,
     history: HashMap<AgentId, Vec<String>>,
     history_pos: Option<(AgentId, usize)>,
-    // Quit and kill share this modal; only the chosen operation can be accepted.
+    // Only the chosen, visibly rendered operation can be accepted.
     quit_confirmation: Option<Confirmation>,
     quit: bool,
     redraw_after_external: bool,
@@ -1102,6 +1106,7 @@ impl Default for App {
             mutation_pending: false,
             mutation_progress: None,
             compacting: Default::default(),
+            tree_run: None,
             spinner_frame: 0,
             spinner_next_tick: None,
             mail_pulse_frame: false,
@@ -1823,6 +1828,23 @@ impl App {
                     ("", text) // No painted accept target until the slot is free.
                 } else {
                     ("y Kill", text)
+                }
+            }
+            ConfirmationKind::InterruptTree(job) => {
+                let mut text = vec![
+                    format!("{}?", job.label()),
+                    format!(
+                        "{} of {} agents: selection + descendants.",
+                        job.targets.len(),
+                        job.size
+                    ),
+                    "Aborts active work; does not stop agents.".to_owned(),
+                ];
+                if self.mutation_pending {
+                    text.push("Waiting for pending command.".to_owned());
+                    ("", text)
+                } else {
+                    ("Enter Interrupt", text)
                 }
             }
         };

@@ -87,6 +87,9 @@ impl Default for NotificationSettings {
 
 /// Opt-in hello capability requesting input ticks in the owner TUI's presence.
 pub const TUI_SETTLED_INPUT_CAPABILITY: &str = "tui.settled-input.v1";
+/// The owner client may require the actor's narrower Tree eligibility checks.
+/// Check support before sending: older daemons tolerate unknown fields.
+pub const TREE_ELIGIBILITY_CAPABILITY: &str = "agents.tree-eligibility.v1";
 
 /// Desktop focus/visibility telemetry for the connected TUI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -159,6 +162,8 @@ impl RpcError {
     pub const ATTACH_SESSION_LOCKED: i64 = 5;
     /// The zmx session still exists, so release cannot proceed.
     pub const ATTACH_ZMX_SESSION_LIVE: i64 = 6;
+    /// The actor declined a guarded Tree operation before taking any action.
+    pub const NOT_ELIGIBLE: i64 = 7;
 
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         RpcError {
@@ -248,6 +253,16 @@ pub struct ResumeParams {
     /// Opt-in from a targeted owner CLI/TUI action, never resume-all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repair: bool,
+}
+
+/// Owner-only opt-in on the existing resume, interrupt and compact RPCs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EligibleParams<T> {
+    #[serde(flatten)]
+    pub target: T,
+    #[serde(default)]
+    pub require_eligible: bool,
 }
 
 /// `agents.resolve`: an agent by exact name, else by a unique id prefix
@@ -340,12 +355,16 @@ pub struct SpawnResult {
     pub name: String,
 }
 
-/// `agents.interrupt`: the queued messages the interrupt cancelled, in the
-/// order they would have run. Clients give them back to the owner.
+/// `agents.interrupt`: the cleared queue in run order, not an abort outcome.
+/// Clients give the text back to the owner.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct InterruptResult {
     pub cleared: Vec<String>,
+    /// Tree interruption can return the native texts even when it could not
+    /// also take the held compaction tail back from the registry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_queue_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

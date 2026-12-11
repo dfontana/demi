@@ -101,6 +101,13 @@ pub enum Lifecycle {
 }
 
 impl Lifecycle {
+    pub const fn eligible_for_bulk_resume(&self) -> bool {
+        matches!(
+            self,
+            Self::Interrupted { .. } | Self::Stopped(StopReason::RateLimited { .. })
+        )
+    }
+
     /// The stable `state` tag used on the wire, without payload details.
     /// For example, every stop reason has the label `stopped`.
     pub const fn as_str(&self) -> &'static str {
@@ -171,6 +178,15 @@ impl RunStatus {
             | Self::Retrying => true,
             Self::Starting | Self::Idle | Self::RateLimited | Self::Error => false,
         }
+    }
+
+    /// Candidates for Tree interrupt. Compaction isn't an ordinary turn:
+    /// leave its native receipt and owner queue to the compaction path.
+    pub const fn eligible_for_tree_interrupt(&self) -> bool {
+        matches!(
+            self,
+            Self::Thinking | Self::Tool | Self::WaitingInput | Self::Retrying
+        )
     }
 
     /// Starting or mid-turn for capacity admission and director retirement.

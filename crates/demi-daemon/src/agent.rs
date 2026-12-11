@@ -38,7 +38,9 @@ use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
-use demi_protocol::daemon::{Disposition, IdParams, Notification, SendMode, StopMode};
+use demi_protocol::daemon::{
+    Disposition, IdParams, InterruptResult, Notification, SendMode, StopMode,
+};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, Timestamp};
 use demi_protocol::interaction::InteractionResponse;
@@ -100,6 +102,12 @@ pub enum Cmd {
         query: Box<crate::panel::Query>,
     },
     Admitted(LaunchIntent),
+    /// Only the three existing owner Tree mutations may be wrapped. A skip
+    /// is sent before any effect; admitted work uses the original receipt.
+    IfEligible {
+        command: Box<Cmd>,
+        skip: oneshot::Sender<&'static str>,
+    },
     /// Result push: completes only at a correlated harness receipt.
     Deliver {
         text: String,
@@ -122,11 +130,11 @@ pub enum Cmd {
     },
     /// Replies with the texts cleared from the harness's queue.
     Interrupt {
-        reply: oneshot::Sender<Result<Vec<String>>>,
+        reply: oneshot::Sender<Result<InterruptResult>>,
     },
     /// Replies with the texts cleared from the harness's queue; the turn runs on.
     Dequeue {
-        reply: oneshot::Sender<Result<Vec<String>>>,
+        reply: oneshot::Sender<Result<InterruptResult>>,
     },
     /// The owner's escape hatch for a stuck lease.
     AttachRelease {
@@ -221,6 +229,7 @@ impl Cmd {
             Self::Configure { reply, .. } => reply_error(reply, error),
             Self::Models { reply } => reply_error(reply, error),
             Self::Control { reply, .. } => reply_error(reply, error),
+            Self::IfEligible { .. } => unreachable!("unwrapped before lease gate"),
         }
         None
     }
@@ -296,8 +305,9 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
 /// A queue clear in flight: its caller, and whether other agents' messages
 /// go back into the queue (dequeue) or to the caller (interrupt).
 struct Clearing {
-    reply: Option<oneshot::Sender<Result<Vec<String>>>>,
+    reply: Option<oneshot::Sender<Result<InterruptResult>>>,
     requeue: bool,
+    require_receipt: bool,
 }
 
 struct AnswerReceipt {
@@ -361,8 +371,13 @@ impl Receipts {
     fn release_on_exit(&mut self) {
         self.delivery.clear();
         self.fail_answers("agent exited before answer receipt");
-        for r in self.clearing.drain(..).filter_map(|c| c.reply) {
-            let _ = r.send(Ok(Vec::new()));
+        for c in self.clearing.drain(..) {
+            let result = if c.require_receipt {
+                Err("agent exited before the interrupt's native queue receipt".into())
+            } else {
+                Ok(InterruptResult::default())
+            };
+            answer(c.reply, result);
         }
     }
 }
@@ -666,7 +681,72 @@ impl Actor {
 
     // ---- commands -------------------------------------------------------
 
+    fn tree_ineligibility(&self, command: &Cmd) -> Option<&'static str> {
+        if !matches!(
+            command,
+            Cmd::Resume { repair: false, .. } | Cmd::Interrupt { .. } | Cmd::Compact { .. }
+        ) {
+            return Some("not a guarded Tree operation");
+        }
+        if self.d.closing()
+            || self.stopping.is_some()
+            || self.attach.awaiting_hydrate
+            || self
+                .attach
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.active())
+        {
+            return Some("agent is stopping or changing writers");
+        }
+        let Ok(record) = self.record() else {
+            return Some("agent is no longer registered");
+        };
+        if matches!(command, Cmd::Resume { .. }) {
+            return (self.conn.is_some() || !record.lifecycle.eligible_for_bulk_resume())
+                .then_some("agent is no longer interrupted or rate-limited with no live writer");
+        }
+        if record.lifecycle != Lifecycle::Running
+            || self.conn.is_none()
+            || !self.rpc_live.load(Ordering::Relaxed)
+        {
+            return Some("agent has no live headless writer");
+        }
+        if self.compacting() {
+            return Some("agent is compacting");
+        }
+        match command {
+            Cmd::Interrupt { .. } => {
+                let native_wait = self
+                    .codec
+                    .as_ref()
+                    .is_some_and(|codec| codec.has_open_requests());
+                let active = self.status.eligible_for_tree_interrupt()
+                    && (self.status != RunStatus::WaitingInput
+                        || native_wait
+                        || self.codec.as_ref().is_some_and(|codec| codec.is_busy()));
+                // An extension dialog can open without a model turn.
+                (!active && !native_wait).then_some("agent has no active turn or native input")
+            }
+            Cmd::Compact { .. } => (self.status != RunStatus::Idle
+                || self.compaction_queued != 0
+                || !self.ready_for_new_turn())
+            .then_some("agent is not live and idle with input barriers clear"),
+            _ => unreachable!(),
+        }
+    }
+
     async fn command(&mut self, c: Cmd) {
+        let (c, guarded) = match c {
+            Cmd::IfEligible { command, skip } => {
+                if let Some(reason) = self.tree_ineligibility(&command) {
+                    let _ = skip.send(reason);
+                    return;
+                }
+                (*command, true)
+            }
+            c => (c, false),
+        };
         if let Cmd::Admitted(intent) = c {
             if let Err(e) = self
                 .execute_launch(intent, launch::LaunchPrompts::All)
@@ -745,7 +825,7 @@ impl Actor {
                 let panel_available = !fenced && !self.attach.awaiting_hydrate;
                 crate::panel::dispatch(&self.d, target, *query, self.launch, live, panel_available);
             }
-            Cmd::Admitted(_) => unreachable!(),
+            Cmd::Admitted(_) | Cmd::IfEligible { .. } => unreachable!(),
             Cmd::Deliver {
                 text,
                 provenance,
@@ -774,7 +854,7 @@ impl Actor {
                 reply,
             } => self.send(Prompt { text, mode, origin }, reply).await,
             Cmd::Interrupt { reply } => {
-                if let Err(e) = self.interrupt(Some(reply)).await {
+                if let Err(e) = self.interrupt(Some(reply), guarded).await {
                     eprintln!("demid: {}: interrupt: {e}", self.id);
                 }
             }

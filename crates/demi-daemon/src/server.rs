@@ -17,8 +17,8 @@ use demi_protocol::control::{
     ModelScopeQuery, ModelScopeReply,
 };
 use demi_protocol::daemon::{
-    AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, Empty, Hello,
-    IdParams, InterruptResult, Notification, RequestsListParams, ResolveParams, RespondParams,
+    AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, EligibleParams, Empty,
+    Hello, IdParams, Notification, RequestsListParams, ResolveParams, RespondParams, ResumeParams,
     RpcError, RpcRequest, RpcResponse, SendParams, StopParams, SubscribeParams, TuiPresence,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
@@ -705,6 +705,40 @@ async fn ask<T, E: Refusal>(
         .map_err(Refusal::into_rpc)
 }
 
+/// Keep definite pre-effect skips separate from errors (including a lost
+/// actor reply after a write). Never infer a skip from a transport error.
+async fn ask_eligible<T>(
+    d: &Arc<Daemon>,
+    id: &AgentId,
+    require_eligible: bool,
+    make: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Cmd,
+) -> Result<T, RpcError> {
+    if !require_eligible {
+        return ask(d, id, make).await;
+    }
+    let (skip, skipped) = oneshot::channel();
+    let receipt = ask(d, id, |reply| Cmd::IfEligible {
+        command: Box::new(make(reply)),
+        skip,
+    });
+    let (receipt, skipped) = tokio::join!(receipt, skipped);
+    match skipped {
+        Ok(reason) => Err(RpcError::new(RpcError::NOT_ELIGIBLE, reason)),
+        Err(_) => receipt,
+    }
+}
+
+fn require_tree_owner(
+    guarded: bool,
+    kind: Option<ClientKind>,
+    caller: Option<&AgentId>,
+) -> Result<(), RpcError> {
+    if guarded && !is_owner_client(kind, caller) {
+        return Err(refused("Tree operations are owner-only"));
+    }
+    Ok(())
+}
+
 fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcError> {
     let h: Hello = params(p)?;
     if h.protocol_version != PROTOCOL_VERSION {
@@ -734,6 +768,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
     ];
     if is_owner_client(Some(h.client), h.agent_id.as_ref()) {
         capabilities.push(chat::CAPABILITY.into());
+        capabilities.push(demi_protocol::daemon::TREE_ELIGIBILITY_CAPABILITY.into());
     }
     if h.client == ClientKind::Tui
         && h.agent_id.is_none()
@@ -1410,13 +1445,19 @@ async fn call(
             ok(ask(d, &p.id, |reply| Cmd::Commands { reply }).await?)
         }
         rpc_method::AGENTS_COMPACT => {
-            let p: CompactParams = params(p)?;
+            let EligibleParams {
+                target: p,
+                require_eligible,
+            }: EligibleParams<CompactParams> = params(p)?;
+            require_tree_owner(require_eligible, caller_kind, caller_id.as_ref())?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "compact")?;
-            ok(ask(d, &p.id, |reply| Cmd::Compact {
-                instructions: p.instructions,
-                reply,
-            })
-            .await?)
+            ok(
+                ask_eligible(d, &p.id, require_eligible, |reply| Cmd::Compact {
+                    instructions: p.instructions,
+                    reply,
+                })
+                .await?,
+            )
         }
         rpc_method::AGENTS_CONFIGURE => {
             let p: ConfigureParams = params(p)?;
@@ -1458,18 +1499,20 @@ async fn call(
             .await?)
         }
         rpc_method::AGENTS_INTERRUPT => {
-            let p: IdParams = params(p)?;
+            let EligibleParams {
+                target: p,
+                require_eligible,
+            }: EligibleParams<IdParams> = params(p)?;
+            require_tree_owner(require_eligible, caller_kind, caller_id.as_ref())?;
             authorize_target(d, caller_id.as_ref(), &p.id, "interrupt", false)?;
-            let cleared = ask(d, &p.id, |reply| Cmd::Interrupt { reply }).await?;
-            ok(InterruptResult { cleared })
+            ok(ask_eligible(d, &p.id, require_eligible, |reply| Cmd::Interrupt { reply }).await?)
         }
         rpc_method::AGENTS_DEQUEUE => {
             let p: IdParams = params(p)?;
             if caller_id.is_some() {
                 return Err(refused("only the owner can dequeue queued messages"));
             }
-            let cleared = ask(d, &p.id, |reply| Cmd::Dequeue { reply }).await?;
-            ok(InterruptResult { cleared })
+            ok(ask(d, &p.id, |reply| Cmd::Dequeue { reply }).await?)
         }
         rpc_method::AGENTS_STOP => {
             let p: StopParams = params(p)?;
@@ -1490,10 +1533,19 @@ async fn call(
             .await?)
         }
         rpc_method::AGENTS_RESUME => {
-            let p: demi_protocol::daemon::ResumeParams = params(p)?;
+            let EligibleParams {
+                target: p,
+                require_eligible,
+            }: EligibleParams<ResumeParams> = params(p)?;
+            require_tree_owner(require_eligible, caller_kind, caller_id.as_ref())?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "resume")?;
-            let repair = p.repair && is_owner_client(caller_kind, caller_id.as_ref());
-            ask(d, &p.id, |reply| Cmd::Resume { repair, reply }).await?;
+            let repair =
+                !require_eligible && p.repair && is_owner_client(caller_kind, caller_id.as_ref());
+            ask_eligible(d, &p.id, require_eligible, |reply| Cmd::Resume {
+                repair,
+                reply,
+            })
+            .await?;
             ok(json!({}))
         }
         rpc_method::WORKSPACES_DIFF => {

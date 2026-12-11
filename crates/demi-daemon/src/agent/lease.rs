@@ -67,7 +67,7 @@ impl Actor {
         self.checking_idle = false;
         if force
             && self.conn.is_some()
-            && let Err(e) = self.interrupt(None).await
+            && let Err(e) = self.interrupt(None, false).await
         {
             self.attach_failed(e);
         }
