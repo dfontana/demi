@@ -286,8 +286,8 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     assert_eq!(calls[0]["argv"][2], "attach");
     assert_eq!(calls[0]["argv"][0], "prefix with spaces");
     assert_eq!(calls[0]["argv"][1], "$(not-a-shell-expansion)");
-    assert_eq!(calls[0]["cwd"], json!(cwd));
-    assert_eq!(calls[0]["zmxDir"], json!(world.path("rt/zmx")));
+    assert_eq!(calls[0]["cwd"], json!(cwd.canonicalize().unwrap()));
+    assert_eq!(calls[0]["zmxDir"], json!(world.runtime().join("zmx")));
     assert_eq!(calls[0]["hadZmxSession"], false);
     assert_eq!(calls[0]["inherited"], "keep-this-env");
 
@@ -651,7 +651,6 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
         .env("DEMI_RUNTIME_DIR", &runtime)
         .env("CARRY", "inherited-value")
         .env("ZMX_SESSION", "must-be-unset")
-        .current_dir(&cwd)
         .output()
         .unwrap();
     assert!(!output.status.success(), "foreground process exits 7");
@@ -662,7 +661,7 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("lease retained"));
     let executed: Value = serde_json::from_slice(&fs::read(result_file).unwrap()).unwrap();
-    assert_eq!(executed["cwd"], json!(cwd));
+    assert_eq!(executed["cwd"], json!(cwd.canonicalize().unwrap()));
     assert_eq!(executed["configured"], "from-attach-result");
     assert_eq!(executed["inherited"], "inherited-value");
     assert_eq!(executed["zmxDir"], "configured-zmx");
@@ -741,7 +740,7 @@ fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
     world.idle_polled("w1");
     assert!(world.host_calls().is_empty());
     assert_eq!(
-        fs::read_dir(world.path("rt/zmx"))
+        fs::read_dir(world.runtime().join("zmx"))
             .map(|d| d.count())
             .unwrap_or(0),
         0

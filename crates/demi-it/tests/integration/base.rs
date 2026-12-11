@@ -107,7 +107,14 @@ fn worker_children_share_by_default_and_isolated_ones_pin_without_advancing_pare
     let joined = owner.idle(&joined_id);
     assert_eq!(joined["parentId"], parent_id);
     assert_eq!(joined["workspaceId"], parent["workspaceId"]);
-    assert_eq!(joined["cwd"], parent["cwd"]);
+    assert_eq!(
+        Path::new(joined["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        Path::new(parent["cwd"].as_str().unwrap())
+            .canonicalize()
+            .unwrap()
+    );
     assert_eq!(jj_revision(&w, &parent_path, "@"), parent_snapshot);
 
     // Isolated without a base does not take the parent's dispatch-specific

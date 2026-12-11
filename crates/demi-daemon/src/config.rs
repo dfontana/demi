@@ -1349,6 +1349,7 @@ mod tests {
         crate::util::private_dirs(&cache).unwrap();
         crate::util::private_dirs(&cache.join("tmp")).unwrap();
         crate::util::private_dirs(&cache.join("repo-tmp")).unwrap();
+        let canonical_cache = cache.canonicalize().unwrap();
         let places = Places {
             cache: Some(cache.clone()),
             workspace: Some(dir.path().join("ws")),
@@ -1357,20 +1358,20 @@ mod tests {
         let resolved = env.resolve(&places).unwrap();
         assert_eq!(
             resolved[env::CARGO_TARGET_DIR],
-            format!("{}/repo-target", cache.display())
+            format!("{}/repo-target", canonical_cache.display())
         );
         assert_eq!(
             resolved[env::CARGO_BUILD_TARGET_DIR],
-            format!("{}/repo-target", cache.display())
+            format!("{}/repo-target", canonical_cache.display())
         );
         assert_eq!(
             resolved[env::CARGO_BUILD_BUILD_DIR],
-            format!("{}/repo-target", cache.display())
+            format!("{}/repo-target", canonical_cache.display())
         );
         for name in TEMP_ALIASES {
             assert_eq!(
                 resolved[*name],
-                cache.join("repo-tmp").display().to_string()
+                canonical_cache.join("repo-tmp").display().to_string()
             );
         }
         assert_eq!(resolved["REPO_ONLY"], repo.display().to_string());
@@ -1402,11 +1403,11 @@ mod tests {
         );
         assert_eq!(
             resolved[env::CARGO_TARGET_DIR],
-            format!("{}/target", cache.display())
+            format!("{}/target", canonical_cache.display())
         );
         assert_eq!(
             resolved[env::CARGO_BUILD_BUILD_DIR],
-            format!("{}/target", cache.display())
+            format!("{}/target", canonical_cache.display())
         );
         let resolved = env.resolve(&Places::default()).unwrap();
         assert_eq!(
@@ -1437,6 +1438,7 @@ mod tests {
         crate::util::private_dirs(&cache).unwrap();
         crate::util::private_dirs(&cache.join("tmp")).unwrap();
         crate::util::private_dirs(&cache.join("custom-tmp")).unwrap();
+        let canonical_cache = cache.canonicalize().unwrap();
 
         std::fs::write(
             &config,
@@ -1453,7 +1455,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             resolved[env::CARGO_TARGET_DIR],
-            cache.join("target").display().to_string()
+            canonical_cache.join("target").display().to_string()
         );
         assert_eq!(
             resolved[env::CARGO_BUILD_TARGET_DIR],
@@ -1461,12 +1463,12 @@ mod tests {
         );
         assert_eq!(
             resolved[env::CARGO_BUILD_BUILD_DIR],
-            cache.join("separate-build").display().to_string()
+            canonical_cache.join("separate-build").display().to_string()
         );
         for name in TEMP_ALIASES {
             assert_eq!(
                 resolved[*name],
-                cache.join("custom-tmp").display().to_string()
+                canonical_cache.join("custom-tmp").display().to_string()
             );
         }
 
@@ -1510,7 +1512,10 @@ mod tests {
             })
             .unwrap();
         for name in TEMP_ALIASES {
-            assert_eq!(scoped[*name], cache.join("tmp").display().to_string());
+            assert_eq!(
+                scoped[*name],
+                canonical_cache.join("tmp").display().to_string()
+            );
         }
 
         std::fs::write(

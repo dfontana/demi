@@ -9,6 +9,10 @@ use serde_json::{Value, json};
 mod common;
 use common::{BIN, WAIT, World, pi_pid, sql, wait_for_child_exit};
 
+fn canonical_path(path: impl AsRef<Path>) -> PathBuf {
+    fs::canonicalize(path).unwrap()
+}
+
 impl World {
     fn new() -> Self {
         Self::sandbox()
@@ -289,11 +293,20 @@ fn root_base_is_refused_before_dispatch_and_nested_children_pin_parent_without_a
     assert_eq!(deeper_row["depth"], 3);
     assert!(nested_row["workspaceId"].is_string(), "{nested_row}");
     assert_eq!(deeper_row["workspaceId"], nested_row["workspaceId"]);
-    assert_eq!(deeper_row["cwd"], nested_row["cwd"]);
+    assert_eq!(
+        canonical_path(deeper_row["cwd"].as_str().unwrap()),
+        canonical_path(nested_row["cwd"].as_str().unwrap())
+    );
     // Parked, it no longer holds one of the three writer slots below.
     world.ok(&["agent", "stop", "--kill", "deeper"]);
-    assert!(child_path.starts_with(world.path("home/data/demi/workspaces")));
-    assert_eq!(child_path.parent(), parent_path.parent());
+    assert!(
+        canonical_path(&child_path)
+            .starts_with(canonical_path(world.path("home/data/demi/workspaces")))
+    );
+    assert_eq!(
+        canonical_path(child_path.parent().unwrap()),
+        canonical_path(parent_path.parent().unwrap())
+    );
     assert_eq!(
         fs::read_to_string(child_path.join("parent.txt")).unwrap(),
         "before nested dispatch\n"
@@ -449,7 +462,15 @@ fn a_bookmark_named_after_the_pinned_hash_cannot_redirect_creation_or_diff() {
 
 #[test]
 fn isolated_dispatch_uses_parent_snapshot_only_through_bound_same_repo_lineage() {
-    let world = World::new();
+    let mut world = World::new();
+    let data_root = world.path("home/data");
+    fs::create_dir(&data_root).unwrap();
+    let data_alias = world.path("home/data-alias");
+    std::os::unix::fs::symlink(&data_root, &data_alias).unwrap();
+    world.extra_env.push((
+        "XDG_DATA_HOME".into(),
+        data_alias.to_string_lossy().into_owned(),
+    ));
     let repo = world.repo("nested-identity");
     world.jj(
         &repo,
@@ -464,7 +485,24 @@ fn isolated_dispatch_uses_parent_snapshot_only_through_bound_same_repo_lineage()
     let main = world.commit_id(&repo, "main");
     assert_ne!(main, world.commit_id(&repo, "root()"));
     let parent_id = dispatch_isolated(&world, &repo, "parent");
-    let parent_path = PathBuf::from(world.row("parent")["cwd"].as_str().unwrap());
+    let parent = world.row("parent");
+    let parent_path = PathBuf::from(parent["cwd"].as_str().unwrap());
+    let workspace_id = parent["workspaceId"].as_str().unwrap();
+    let stored_path = PathBuf::from(
+        sql(
+            &world,
+            &format!("SELECT path FROM workspaces WHERE id = '{workspace_id}'"),
+        )[0][0]
+            .as_str()
+            .unwrap(),
+    );
+    let canonical_stored_path = canonical_path(&stored_path);
+    assert!(stored_path.starts_with(data_alias.join("demi/workspaces")));
+    assert_ne!(
+        stored_path, canonical_stored_path,
+        "symlink alias must differ"
+    );
+    assert!(canonical_stored_path.starts_with(canonical_path(data_root).join("demi/workspaces")));
     fs::write(parent_path.join("parent.txt"), "parent edit\n").unwrap();
     let parent_change = world.change_id(&repo, "demi-parent@");
     let owner_change = world.change_id(&repo, "@");
@@ -514,6 +552,33 @@ fn isolated_dispatch_uses_parent_snapshot_only_through_bound_same_repo_lineage()
         assert_eq!(world.change_id(&repo, "demi-parent@"), parent_change);
         assert_eq!(world.change_id(&repo, "@"), owner_change);
     }
+
+    // A canonical cwd that reaches a managed workspace through a replacement
+    // symlink is not enough to authorize using the recorded workspace.
+    let moved_path = stored_path.with_file_name("renamed-source-workspace");
+    fs::rename(&stored_path, &moved_path).unwrap();
+    std::os::unix::fs::symlink(&moved_path, &stored_path).unwrap();
+    let before = world.rows().len();
+    let output = world
+        .cmd(BIN)
+        .current_dir(canonical_path(&moved_path))
+        .args([
+            "agent",
+            "dispatch",
+            "--isolated",
+            "--name",
+            "symlinked-source",
+            "must refuse",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "source symlink was accepted");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("source workspace path") && stderr.contains("not a Demi-created workspace"),
+        "wrong refusal for replaced source workspace: {stderr}"
+    );
+    assert_eq!(world.rows().len(), before, "refusal persisted a new agent");
 }
 
 #[test]
@@ -1185,7 +1250,11 @@ fn concurrent_dispatches_with_colliding_names_get_distinct_workspaces() {
             Path::new(dir),
             &["workspace", "root", "--ignore-working-copy"],
         );
-        assert_eq!(root.trim(), dir.as_str(), "{n}");
+        assert_eq!(
+            canonical_path(root.trim()),
+            canonical_path(Path::new(dir)),
+            "{n}"
+        );
         let at = world.commit_id(Path::new(dir), "@");
         assert_eq!(at, world.commit_id(&repo, &format!("{n}@")), "{n}");
     }
@@ -1473,8 +1542,11 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
         0o755
     );
     let cache = PathBuf::from(agent_env(&world, "w", "DEMI_CACHE_DIR"));
-    assert!(cache.is_dir() && !cache.starts_with(&workspace));
-    assert_eq!(cache, caches.join("scopes/v1/workspace").join(&ws_id));
+    assert!(cache.is_dir() && !cache.starts_with(canonical_path(&workspace)));
+    assert_eq!(
+        cache,
+        canonical_path(caches.join("scopes/v1/workspace").join(&ws_id))
+    );
     for (key, leaf) in [
         ("CARGO_BUILD_TARGET_DIR", "target"),
         ("CARGO_BUILD_BUILD_DIR", "target"),
@@ -1553,10 +1625,10 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
     world.idle("shared");
     let shared = agent_env(&world, "shared", "DEMI_CACHE_DIR");
     assert!(
-        Path::new(&shared).starts_with(caches.join("scopes/v1/checkout")),
+        canonical_path(&shared).starts_with(canonical_path(caches.join("scopes/v1/checkout"))),
         "{shared}"
     );
-    assert_ne!(Path::new(&shared), cache);
+    assert_ne!(canonical_path(&shared), cache);
     assert_eq!(agent_env(&world, "shared", "WS_DIR"), "<unset>");
     assert_eq!(
         agent_env(&world, "shared", "CARGO_TARGET_DIR"),
@@ -2070,7 +2142,10 @@ fn a_worker_child_shares_parent_workspace_only_for_valid_mapped_paths() {
     };
     let sub = child("sub", &workspace.join("sub/dir"));
     assert_eq!(sub["workspaceId"], ws_id.as_str());
-    assert_eq!(sub["cwd"], workspace.join("sub/dir").display().to_string());
+    assert_eq!(
+        canonical_path(sub["cwd"].as_str().unwrap()),
+        canonical_path(workspace.join("sub/dir"))
+    );
 
     // A worker cannot fall back to a different repository's ordinary
     // checkout. Its cross-repo dispatch must explicitly request isolation.
@@ -2123,7 +2198,10 @@ fn a_worker_child_shares_parent_workspace_only_for_valid_mapped_paths() {
         row["lifecycle"]["state"] == "running" && row["status"] == "thinking"
     });
     assert!(elsewhere["workspaceId"].is_string(), "{elsewhere}");
-    assert_ne!(elsewhere["cwd"], other.display().to_string());
+    assert_ne!(
+        canonical_path(elsewhere["cwd"].as_str().unwrap()),
+        canonical_path(&other)
+    );
     assert_eq!(
         sql(
             &world,
@@ -2139,13 +2217,16 @@ fn a_worker_child_shares_parent_workspace_only_for_valid_mapped_paths() {
     // shares the parent's workspace, never the owner's working copy.
     let main = child("main", &repo);
     assert_eq!(main["workspaceId"], ws_id.as_str(), "{main}");
-    assert_eq!(main["cwd"], workspace.display().to_string());
+    assert_eq!(
+        canonical_path(main["cwd"].as_str().unwrap()),
+        canonical_path(&workspace)
+    );
     fs::create_dir_all(repo.join("sub/dir")).unwrap();
     let mainsub = child("mainsub", &repo.join("sub/dir"));
     assert_eq!(mainsub["workspaceId"], ws_id.as_str(), "{mainsub}");
     assert_eq!(
-        mainsub["cwd"],
-        workspace.join("sub/dir").display().to_string()
+        canonical_path(mainsub["cwd"].as_str().unwrap()),
+        canonical_path(workspace.join("sub/dir"))
     );
     // Cwd alone does not grant a fallback to the workspace root when its
     // mapped subdirectory is missing. This must refuse before a launch.
@@ -2175,7 +2256,10 @@ fn a_worker_child_shares_parent_workspace_only_for_valid_mapped_paths() {
     );
     // A non-canonical cwd is stored normalized.
     let dotted = child("dotted", &workspace.join("sub/dir/../.."));
-    assert_eq!(dotted["cwd"], workspace.display().to_string());
+    assert_eq!(
+        canonical_path(dotted["cwd"].as_str().unwrap()),
+        canonical_path(&workspace)
+    );
 }
 
 /// A `[launch.env]` template skipped for want of a place is unset, never
@@ -2270,13 +2354,20 @@ fn director_can_reap_a_previously_registered_direct_lead_only_through_combined_r
     let lead_id = spawn_isolated(&mut director, "lead", &repo);
     let lead = world.row("lead");
     let path = PathBuf::from(lead["cwd"].as_str().unwrap());
+    let canonical_lead_path = canonical_path(&path);
     let inventory = rpc(&world, "cache.list", json!({}));
     let cache = PathBuf::from(
         inventory["entries"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|entry| entry["sourceRoot"] == lead["cwd"])
+            .find(|entry| {
+                entry["sourceRoot"]
+                    .as_str()
+                    .and_then(|source| fs::canonicalize(source).ok())
+                    .as_ref()
+                    == Some(&canonical_lead_path)
+            })
             .unwrap()["path"]
             .as_str()
             .unwrap(),

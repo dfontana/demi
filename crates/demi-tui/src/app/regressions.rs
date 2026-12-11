@@ -4887,6 +4887,28 @@ fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
 }
 
 #[test]
+fn attach_setup_failure_is_an_issue_not_an_uncertain_handoff() {
+    let mut app = app();
+    let target = AgentId::from("agent-a");
+    app.start_action(HostAction::Attach(target.clone()));
+    app.complete(Completion::Action(Err(
+        "could not open attach connection".into()
+    )));
+    assert!(app.action.is_none());
+    assert_eq!(
+        app.issue_categories().next(),
+        Some((&message::RecoveryOrigin::Attach(target), false)),
+    );
+    app.open_issues();
+    let shown = screen(&mut app, 90, 24);
+    assert!(
+        shown.contains("could not open attach connection"),
+        "{shown}"
+    );
+    assert!(!shown.contains("handback not confirmed"), "{shown}");
+}
+
+#[test]
 fn waiting_attach_and_inbox_reply_have_independent_progress_and_recovery() {
     let (event_tx, events) = mpsc::channel();
     let (release_attach, wait_for_turn) = mpsc::channel();
@@ -7563,6 +7585,38 @@ fn model_picker_rows_payloads_and_switching_progress_have_distinct_labels() {
 }
 
 #[test]
+fn configure_refusal_remains_readable_after_notice_expires() {
+    let mut app = slash_app();
+    let id = AgentId::from("agent-a");
+    let revision = open_picker(&mut app, "model", picker_models());
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(matches!(app.pending.take(), Some(Work::Configure { .. })));
+    app.paste("new draft");
+    app.complete(Completion::Configured {
+        id,
+        revision: Some(revision),
+        result: Err(OperationError::Refused(format!(
+            "{}\nmodel failure tail",
+            "provider detail ".repeat(30),
+        ))),
+    });
+    app.expire_message(std::time::Instant::now() + std::time::Duration::from_secs(20));
+    assert_eq!(app.notice_text(), "");
+    assert_eq!(app.editor.text(), "new draft");
+    app.open_issues();
+    let top = screen(&mut app, 48, 16);
+    assert!(top.contains("Issue: configure agent-a"), "{top}");
+    assert!(!top.contains("Check: configure") && !top.contains("model failure tail"));
+    for _ in 0..8 {
+        app.key(code(CrosstermKeyCode::PageDown));
+        screen(&mut app, 48, 16);
+    }
+    let bottom = screen(&mut app, 48, 16);
+    assert!(bottom.contains("model failure tail"), "{bottom}");
+    assert!(app.pending.is_none() && !app.mutation_pending);
+}
+
+#[test]
 fn picker_selection_defaults_to_first_option_for_missing_or_unknown_current() {
     for name in ["model", "thinking"] {
         for current in [None, Some("not-listed")] {
@@ -7648,7 +7702,11 @@ fn picker_refuses_its_empty_list_even_when_the_other_kind_has_options() {
         assert!(app.popup.picker.is_none());
         assert!(app.pending.is_none());
         assert!(!app.mutation_pending);
-        assert_eq!(app.notice_text(), status);
+        assert!(
+            app.notice_text().starts_with(status),
+            "{}",
+            app.notice_text()
+        );
         assert_eq!(app.editor.text(), format!("/{name} "));
     }
 }

@@ -1113,12 +1113,16 @@ impl App {
                         detail,
                         command_failed,
                     }) => {
-                        let severity = if command_failed {
-                            Severity::Error
+                        if command_failed {
+                            self.operation_issue(
+                                RecoveryOrigin::Attach(id),
+                                Severity::Error,
+                                format!("Attach command for {name} failed; handback confirmed"),
+                                detail,
+                            );
                         } else {
-                            Severity::Info
-                        };
-                        self.notice(severity, format!("Attach to {name}: {detail}"));
+                            self.notice(Severity::Info, format!("Attach to {name}: {detail}"));
+                        }
                     }
                     Ok(ActionOutput::Attach {
                         state,
@@ -1155,9 +1159,17 @@ impl App {
                     Err(OperationError::Unconfirmed(error)) if attach => {
                         self.attach_recovery(id, Severity::Error, "handback not confirmed", error);
                     }
+                    Err(OperationError::Refused(error)) if attach => self.operation_issue(
+                        RecoveryOrigin::Attach(id),
+                        Severity::Error,
+                        format!("Attach to {name} failed"),
+                        error,
+                    ),
                     Err(OperationError::Refused(error) | OperationError::Unconfirmed(error)) => {
-                        let verb = if attach { "Attach to" } else { "Review for" };
-                        self.notice(Severity::Error, format!("{verb} {name} failed: {error}"));
+                        self.notice(
+                            Severity::Error,
+                            format!("Review for {name} failed: {error}"),
+                        );
                     }
                 }
                 self.dirty = true;
@@ -1530,6 +1542,12 @@ impl App {
                             format!("Configured {name}: {model}{thinking}"),
                         );
                     }
+                    Err(OperationError::Refused(error)) => self.operation_issue(
+                        RecoveryOrigin::Mutation("configure", id),
+                        Severity::Error,
+                        format!("Configure {name} refused"),
+                        error,
+                    ),
                     Err(error) => self.mutation_error(
                         "configure",
                         id,
@@ -1564,12 +1582,17 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    let label = if self.action.take().is_some_and(|a| a.attach) {
-                        "Attach"
+                    if let Some(pending) = self.action.take().filter(|a| a.attach) {
+                        let name = self.agent_name(&pending.agent);
+                        self.operation_issue(
+                            RecoveryOrigin::Attach(pending.agent),
+                            Severity::Error,
+                            format!("Attach to {name} failed"),
+                            error,
+                        );
                     } else {
-                        "Review"
-                    };
-                    self.notice(Severity::Error, format!("{label} failed: {error}"));
+                        self.notice(Severity::Error, format!("Review failed: {error}"));
+                    }
                 }
             },
         }
@@ -1773,18 +1796,27 @@ impl App {
             Ok(models) => {
                 let picker = Picker::new(id, kind, models, query, self.editor_revision);
                 if picker.all_options.is_empty() {
-                    self.notice(
-                        Severity::Warning,
-                        match kind {
-                            PickerKind::Model => {
-                                "No Pi scoped models; configure enabledModels in Pi"
-                            }
-                            PickerKind::Thinking => NO_THINKING_LEVELS,
-                        },
-                    );
+                    match kind {
+                        PickerKind::Model => self.operation_issue(
+                            RecoveryOrigin::ModelScope(picker.agent),
+                            Severity::Warning,
+                            "No Pi scoped models; configure enabledModels in Pi",
+                            "Set enabledModels in Pi settings, then relaunch this agent so Pi resolves its model scope again.",
+                        ),
+                        PickerKind::Thinking => self.notice(Severity::Warning, NO_THINKING_LEVELS),
+                    }
                 } else {
                     self.popup.picker = Some(picker);
                 }
+            }
+            Err(error) if kind == PickerKind::Model => {
+                let name = self.agent_name(&id);
+                self.operation_issue(
+                    RecoveryOrigin::ModelScope(id),
+                    Severity::Error,
+                    format!("Model picker unavailable for {name}"),
+                    error,
+                );
             }
             Err(error) => self.report(Err(error)),
         }

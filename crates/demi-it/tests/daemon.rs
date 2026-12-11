@@ -877,7 +877,13 @@ fn concurrent_director_ensure_creates_one_idle_shared_session() {
     assert_eq!(row["parentId"], Value::Null);
     assert_eq!(row["workspaceId"], Value::Null);
     let director_dir = world.path("home/data/demi/director");
-    assert_eq!(row["cwd"], director_dir.to_string_lossy().as_ref());
+    assert_eq!(
+        row["cwd"],
+        fs::canonicalize(&director_dir)
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
     assert_eq!(
         fs::metadata(&director_dir).unwrap().permissions().mode() & 0o777,
         0o700

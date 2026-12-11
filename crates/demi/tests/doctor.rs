@@ -1,9 +1,9 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -235,31 +235,34 @@ fn malformed_commands_and_config_are_findings_without_values() {
     row(&report, "curl (ntfy):", "not checked (PATH unset)");
 }
 
-fn respond(listener: UnixListener, payload: Value) {
-    listener.set_nonblocking(true).unwrap();
+fn read_hello(listener: &UnixListener) -> io::Result<(BufReader<UnixStream>, Value)> {
+    listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_secs(3);
-    let (mut stream, _) = loop {
+    let (stream, _) = loop {
         match listener.accept() {
             Ok(pair) => break pair,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err(e) => panic!("accept: {e}"),
+            Err(e) => return Err(e),
         }
     };
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_millis(1800)))?;
+    let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    assert!(reader.read_line(&mut line).unwrap() > 0);
-    let request: Value = serde_json::from_str(&line).unwrap();
+    reader.read_line(&mut line)?;
+    let request: Value = serde_json::from_str(&line)?;
     assert_eq!(request["method"], method::HELLO);
     assert_eq!(request["params"]["client"], "cli");
     assert_eq!(request["params"]["protocolVersion"], PROTOCOL_VERSION);
     assert!(request["params"]["agentId"].is_null());
     assert!(request["params"]["desktopEnvironment"].is_null());
+    Ok((reader, request))
+}
+
+fn respond(listener: UnixListener, payload: Value) {
+    let (mut reader, request) = read_hello(&listener).expect("doctor hello");
     let mut response = payload;
     response
         .as_object_mut()
@@ -271,9 +274,9 @@ fn respond(listener: UnixListener, payload: Value) {
         .unwrap()
         .entry("id")
         .or_insert_with(|| request["id"].clone());
-    writeln!(stream, "{response}").unwrap();
+    writeln!(reader.get_mut(), "{response}").unwrap();
     // No status, list, presence, shutdown or other RPCs, even after hello succeeds.
-    assert_eq!(reader.read_line(&mut line).unwrap(), 0);
+    assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
 }
 
 #[test]
@@ -327,16 +330,27 @@ fn sends_only_anonymous_hello_and_reports_compatible_and_incompatible_daemons() 
 fn stale_or_unresponsive_local_socket_is_unreachable() {
     let world = World::new();
     let listener = world.listen();
-    let started = Instant::now();
-    let report = stdout(
-        world
-            .cmd()
-            .env("DEMI_RPC_TIMEOUT_MS", "2000")
-            .output()
-            .unwrap(),
+    let mut child = world
+        .cmd()
+        .env("DEMI_RPC_TIMEOUT_MS", "5000")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The silent peer must see EOF within its read timeout (1.8s); the probe
+    // uses its own deadline, not the 5s RPC override or a subprocess startup budget.
+    let result =
+        read_hello(&listener).and_then(|(mut reader, _)| reader.read_line(&mut String::new()));
+    if !matches!(result, Ok(0)) {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(matches!(result, Ok(0)), "expected probe EOF: {result:?}");
+    row(
+        &stdout(output),
+        "Daemon:",
+        "unreachable (no valid hello reply)",
     );
-    assert!(started.elapsed() < Duration::from_millis(1800), "{report}");
-    row(&report, "Daemon:", "unreachable (no valid hello reply)");
     drop(listener);
     let report = stdout(world.cmd().output().unwrap());
     row(&report, "Daemon:", "unreachable (no valid hello reply)");

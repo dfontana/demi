@@ -970,11 +970,13 @@ impl Daemon {
     /// pin or workspace add can snapshot it. A managed path with no matching
     /// registration is not an external source fallback.
     pub(crate) async fn verify_creation_source(&self, source: &Path) -> Result<()> {
-        if let Some(ws) = self
-            .reg
-            .workspaces()?
-            .into_iter()
-            .find(|w| w.path == source)
+        // A jj location is canonical, while a workspace record retains the
+        // configured path spelling. Match either, but validate ownership and
+        // jj identity using the original recorded path.
+        if let Some(ws) =
+            self.reg.workspaces()?.into_iter().find(|w| {
+                w.path == source || w.path.canonicalize().is_ok_and(|path| path == source)
+            })
         {
             if !ws.state.is_active() || !ws.owned {
                 return Err(format!(

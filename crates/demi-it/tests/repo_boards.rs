@@ -199,7 +199,7 @@ fn explicit_creation_associations_are_owner_only_atomic_and_durable() {
     let choices = owner.ok("director.repos", json!({}));
     let choices = choices.as_array().unwrap();
     assert_eq!(choices.len(), 2, "linked checkouts deduplicate");
-    assert_eq!(choices[0]["repoRoot"], json!(first));
+    assert_eq!(choices[0]["repoRoot"], json!(first.canonicalize().unwrap()));
     assert_eq!(choices[0]["workspacePath"], owner.row(&lead)["cwd"]);
     let keys: Vec<_> = choices
         .iter()

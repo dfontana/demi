@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 mod common;
 use common::{Client, World, sql, wait};
 
+fn canonical_path(path: impl AsRef<Path>) -> PathBuf {
+    fs::canonicalize(path).unwrap()
+}
+
 fn expect_held_task(world: &World, input: &str) {
     world.expect_case(
         "worker",
@@ -118,7 +122,10 @@ fn explicit_shared_and_isolated_are_distinct_and_bad_source_or_base_never_falls_
     ]);
     let shared = world.idle("shared-owner");
     assert!(shared["workspaceId"].is_null(), "{shared}");
-    assert_eq!(shared["cwd"], repo.display().to_string());
+    assert_eq!(
+        canonical_path(shared["cwd"].as_str().unwrap()),
+        canonical_path(&repo)
+    );
 
     world.ok(&[
         "agent",
@@ -137,8 +144,11 @@ fn explicit_shared_and_isolated_are_distinct_and_bad_source_or_base_never_falls_
         .as_str()
         .expect("isolated workspace");
     let isolated_path = PathBuf::from(isolated["cwd"].as_str().unwrap());
-    assert_ne!(isolated_path, repo);
-    assert!(isolated_path.starts_with(world.path("home/data/demi/workspaces")));
+    assert_ne!(canonical_path(&isolated_path), canonical_path(&repo));
+    assert!(
+        canonical_path(&isolated_path)
+            .starts_with(canonical_path(world.path("home/data/demi/workspaces")))
+    );
     assert_eq!(
         sql(
             &world,
@@ -167,7 +177,10 @@ fn explicit_shared_and_isolated_are_distinct_and_bad_source_or_base_never_falls_
     let external = owner.until(&external_id, "isolated external placement", |row| {
         row["lifecycle"]["state"] == "running" && row["status"] == "thinking"
     });
-    assert_ne!(external["cwd"], json!(other));
+    assert_ne!(
+        canonical_path(external["cwd"].as_str().unwrap()),
+        canonical_path(&other)
+    );
     assert!(external["workspaceId"].is_string(), "{external}");
     assert_eq!(
         sql(
@@ -256,7 +269,10 @@ fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace() {
         row["status"] == "thinking"
     });
     assert_eq!(ui["workspaceId"], lead_workspace_id);
-    assert_eq!(ui["cwd"], lead_path.display().to_string());
+    assert_eq!(
+        canonical_path(ui["cwd"].as_str().unwrap()),
+        canonical_path(&lead_path)
+    );
 
     let mut lead_client = world.agent_client(&lead_id);
     let api_id = lead_client.id(
@@ -272,7 +288,7 @@ fn siblings_coordinate_fold_and_clean_in_the_original_leads_workspace() {
     let api_path = PathBuf::from(api["cwd"].as_str().unwrap());
     let api_workspace_id = api["workspaceId"].as_str().expect("API workspace");
     assert_ne!(api_workspace_id, lead_workspace_id);
-    assert_ne!(api_path, lead_path);
+    assert_ne!(canonical_path(&api_path), canonical_path(&lead_path));
     assert_eq!(
         sql(
             &world,

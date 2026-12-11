@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -22,6 +23,7 @@ use demi_protocol::env;
 use demi_protocol::ids::AgentId;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -142,10 +144,24 @@ struct DeadlineReader {
 
 impl Read for DeadlineReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // Set the remaining budget for each refill, including when read_until
-        // retries an interrupted read. None clears an earlier RPC's timeout.
-        self.socket
-            .set_read_timeout(self.deadline.map(remaining).transpose()?)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // A peer can send the final frame and close before this refill. Some
+        // Unix sockets then reject SO_RCVTIMEO even though bytes remain readable.
+        // Poll instead, leaving reads without a deadline (the event feed) blocking.
+        if let Some(deadline) = self.deadline {
+            let mut fds = [PollFd::new(self.socket.as_fd(), PollFlags::POLLIN)];
+            loop {
+                let millis = remaining(deadline)?.as_nanos().div_ceil(1_000_000);
+                let timeout = PollTimeout::try_from(millis).unwrap_or(PollTimeout::MAX);
+                if poll(&mut fds, timeout)? != 0 {
+                    break;
+                }
+            }
+            // No other reader can consume the readiness; hangup/error must also
+            // reach read(), which returns any queued bytes before EOF.
+        }
         self.socket.read(buf)
     }
 }
@@ -467,10 +483,9 @@ fn read_lf_frame(reader: &mut impl BufRead) -> io::Result<Option<String>> {
 
 /// Don't let a full accept queue block the doctor before RPC timeouts apply.
 fn connect_probe(path: &std::path::Path) -> io::Result<UnixStream> {
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::os::fd::AsRawFd;
 
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
-    use nix::poll::{PollFd, PollFlags, poll};
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, UnixAddr, connect, socket};
 
     let addr = UnixAddr::new(path)?;
@@ -826,6 +841,15 @@ fn startup_exit_error(
 }
 
 #[cfg(test)]
+pub(crate) fn socket_test_dir() -> tempfile::TempDir {
+    // Scoped TMPDIR paths can be longer than sockaddr_un permits.
+    tempfile::Builder::new()
+        .prefix("demi-client-")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
@@ -916,7 +940,7 @@ mod tests {
 
     #[test]
     fn connect_existing_does_not_start_a_missing_daemon() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = socket_test_dir();
         let paths = paths(&tmp);
         let error = match Client::connect_existing(&paths) {
             Ok(_) => panic!("unexpected daemon connection"),
@@ -928,7 +952,7 @@ mod tests {
 
     #[test]
     fn connect_existing_says_cli_hello() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = socket_test_dir();
         let paths = paths(&tmp);
         fs::create_dir_all(&paths.runtime).unwrap();
         let listener = UnixListener::bind(paths.socket()).unwrap();
@@ -962,7 +986,7 @@ mod tests {
 
     #[test]
     fn hello_uses_the_version_error_code_instead_of_message_text() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = socket_test_dir();
         let paths = paths(&tmp);
         fs::create_dir_all(&paths.runtime).unwrap();
         let listener = UnixListener::bind(paths.socket()).unwrap();
@@ -989,7 +1013,7 @@ mod tests {
 
     #[test]
     fn no_hello_reply_times_out_and_closes_the_partial_connection() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = socket_test_dir();
         let paths = paths(&tmp);
         fs::create_dir_all(&paths.runtime).unwrap();
         let listener = UnixListener::bind(paths.socket()).unwrap();
@@ -1155,6 +1179,20 @@ mod tests {
     }
 
     #[test]
+    fn deadline_reader_drains_a_closed_peer_before_eof() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(b"last frame\n").unwrap();
+        drop(peer);
+        let mut client = Client::from_stream(socket, deadlines());
+        let deadline = Some(Instant::now() + Duration::from_secs(2));
+        assert_eq!(
+            client.read_line_until(deadline).unwrap(),
+            Some("last frame".to_owned())
+        );
+        assert_eq!(client.read_line_until(deadline).unwrap(), None);
+    }
+
+    #[test]
     fn eof_and_invalid_utf8_are_distinguished_by_lf() {
         for (bytes, expected) in [
             (b"".as_slice(), None),
@@ -1300,7 +1338,7 @@ mod tests {
 
     #[test]
     fn held_start_lock_times_out_with_temporary_paths() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = socket_test_dir();
         let paths = paths(&tmp);
         fs::create_dir_all(&paths.runtime).unwrap();
         let lock_path = paths.runtime.join("start.lock");
@@ -1332,7 +1370,7 @@ mod tests {
 
     #[test]
     fn held_start_lock_still_connects_to_a_running_daemon() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = socket_test_dir();
         let paths = paths(&tmp);
         fs::create_dir_all(&paths.runtime).unwrap();
         let listener = UnixListener::bind(paths.socket()).unwrap();
@@ -1375,7 +1413,7 @@ mod tests {
 
     #[test]
     fn timed_out_startup_kills_and_reaps_its_child() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = socket_test_dir();
         let paths = paths(&tmp);
         fs::create_dir_all(&paths.runtime).unwrap();
         let mut child = Command::new("sh")
@@ -1405,7 +1443,7 @@ mod tests {
 
     #[test]
     fn reachable_daemon_is_not_killed_during_startup_cleanup() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = socket_test_dir();
         let paths = paths(&tmp);
         fs::create_dir_all(&paths.runtime).unwrap();
         let listener = UnixListener::bind(paths.socket()).unwrap();

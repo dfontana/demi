@@ -2144,6 +2144,8 @@ fn global_director_journey(director_name: &str) {
         new["cwd"],
         world
             .path("home/data/demi/director")
+            .canonicalize()
+            .unwrap()
             .to_string_lossy()
             .as_ref()
     );
@@ -2402,7 +2404,7 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
     let peer = world.idle("z-Peer");
     let mut peer_client = world.agent_client(peer["id"].as_str().unwrap());
     let boards = peer_client.ok("boards.repos", json!({}));
-    assert_eq!(boards[0]["repoRoot"], json!(repo));
+    assert_eq!(boards[0]["repoRoot"], json!(repo.canonicalize().unwrap()));
     tui.send(b"iPeer request\r");
     wait_shown(&mut tui, "Peer reply");
     tui.send(b"Peer draft");
@@ -2457,6 +2459,31 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
         !t.shown("Quit Demi TUI?") && descendant_restored(t)
     });
     quit_case(&world, &mut tui);
+}
+
+#[test]
+fn unavailable_model_picker_leaves_readable_issue_details() {
+    let world = World::new();
+    let mut terminal = TuiPty::spawn(&world, 24, 120, &[]);
+    terminal.wait_for("director idle", WAIT, |t| {
+        t.shown("to director ·")
+            && world
+                .rows()
+                .iter()
+                .any(|row| row["role"] == "director" && row["status"] == "idle")
+    });
+    terminal.send(b"i/model ");
+    wait_shown(&mut terminal, "Issue: model picker for director");
+    assert!(terminal.shown("/model "));
+    terminal.send(b"\x1b[27u l");
+    terminal.wait_for("full model scope failure in Issue details", WAIT, |t| {
+        t.shown("Issue details") && t.shown("requires a live scoped-model bridge")
+    });
+    terminal.send(b"d");
+    wait_shown(&mut terminal, "Reminder dismissed");
+    terminal.send(pty::ESC);
+    wait_shown(&mut terminal, "/model ");
+    quit_case(&world, &mut terminal);
 }
 
 #[test]
@@ -3206,7 +3233,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
         "rewritten contents\n"
     );
     let inventory = world.client().ok("cache.list", json!({}));
-    let delete_root = world.row("a4-delete")["cwd"].clone();
+    let delete_root = json!(delete.canonicalize().unwrap());
     let delete_cache = PathBuf::from(
         inventory["entries"]
             .as_array()
@@ -3314,11 +3341,12 @@ fn tui_separates_board_scopes_and_assigns_multiple_repositories_at_creation() {
         );
         owner.idle(&child);
         let repos = director.ok("boards.repos", json!({}));
+        let repo_root = json!(cwd.canonicalize().unwrap());
         let repo = repos
             .as_array()
             .unwrap()
             .iter()
-            .find(|repo| repo["repoRoot"] == json!(cwd))
+            .find(|repo| repo["repoRoot"] == repo_root)
             .unwrap();
         let receipt = director.ok("boards.repoPost", json!({"repoId":repo["repoId"], "clientKey":"root-note",
             "draft":{"kind":"root","topic":"contract","title":title,"body":"Repository root note"}}));
@@ -3551,8 +3579,14 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
     const WAITING: &str = "Waiting for pending command.";
 
     let world = World::new();
+    let idle_probe = world.pi_gate("post-turn worker idle probe");
     let levels = world.pi_gate("hold worker thinking choices");
     let configure = world.pi_gate("hold worker set_thinking_level reply");
+    let mut idle_state = state_case("fixture/wire").remove(0);
+    idle_state["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"wait":idle_probe.path()}));
     let mut high_state = state_case("fixture/wire").remove(0);
     high_state["emit"][0]["reply"]["data"]["thinkingLevel"] = json!("high");
     world.scripted(json!({
@@ -3560,6 +3594,7 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
         "steps":[
             state_case("fixture/wire").remove(0),
             common::pi_text_exchange("start thinking worker", TRANSCRIPT),
+            idle_state,
             pi_reply(json!({"type":"get_available_models"}), json!({"models":[
                 {"provider":"fixture","id":"wire"}
             ]})),
@@ -3585,6 +3620,9 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
     wait_shown(&mut terminal, "to director ·");
     choose_project_chat(&mut terminal, "w1");
     wait_shown(&mut terminal, TRANSCRIPT);
+    // The turn invalidates the launch's idle sample. Let the periodic probe
+    // reach the worker before asking for models so these reads cannot race.
+    idle_probe.release();
     terminal.send(b"i/thinking");
     wait_shown(&mut terminal, "Show or switch the thinking level");
     terminal.send(b" ");

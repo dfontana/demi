@@ -260,7 +260,11 @@ fn director_dispatched_workers_use_the_configured_default_workspace() {
     let child = director.id("agents.spawn", json!({"role":"worker","cwd":repo}));
     let row = c.idle(&child);
     assert!(row["workspaceId"].is_string(), "{row}");
-    assert_ne!(row["cwd"], json!(repo), "child runs in its own workspace");
+    assert_ne!(
+        std::fs::canonicalize(row["cwd"].as_str().unwrap()).unwrap(),
+        repo.canonicalize().unwrap(),
+        "child runs in its own workspace"
+    );
     let spec: Value = serde_json::from_str(
         sql(&w, &format!("SELECT spec FROM agents WHERE id='{child}'"))[0][0]
             .as_str()

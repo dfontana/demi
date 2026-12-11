@@ -168,7 +168,10 @@ fn first_command_dispatch_send_show_and_cli_autostart_use_one_daemon() {
     let out = world.ok(&["agent", "dispatch", "hello", "there"]);
     assert!(out.starts_with("w1  "), "{out}");
     world.idle("w1");
-    assert_eq!(world.row("w1")["cwd"], json!(world.path("work")));
+    assert_eq!(
+        world.row("w1")["cwd"],
+        json!(world.path("work").canonicalize().unwrap())
+    );
 
     assert_eq!(world.ok(&["message", "send", "w1", "again"]), "w1: sent\n");
     world.idle("w1");
@@ -526,6 +529,9 @@ fn dequeue_via_owner_rpc_preserves_a_pending_confirmation() {
 #[test]
 fn model_cli_control_uses_current_pi_rpc_shapes() {
     let world = World::sandbox();
+    let initial_idle = world.pi_gate("post-turn idle probe before listing models");
+    let fake2_idle = world.pi_gate("post-turn idle probe before switching back");
+    let final_idle = world.pi_gate("post-turn idle probe before teardown");
     let mut telemetry = common::pi_telemetry();
     telemetry.as_array_mut().unwrap().retain(|exchange| {
         exchange["expect"]["type"] != "get_state"
@@ -551,6 +557,14 @@ fn model_cli_control_uses_current_pi_rpc_shapes() {
             json!({"success":true,"data":{"model":{"provider":"fake","id":model},"thinkingLevel":thinking,"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}}),
         )
     };
+    let gated_idle = |model, gate: &common::PiGate| {
+        let mut probe = state(model, "minimal");
+        probe["emit"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"wait":gate.path()}));
+        probe
+    };
     let session_stats = |window| {
         rpc_reply(
             json!({"type":"get_session_stats"}),
@@ -561,6 +575,7 @@ fn model_cli_control_uses_current_pi_rpc_shapes() {
         state("fake-1", "minimal"),
         common::pi_text_exchange("open controls", "ready"),
         session_stats(100_000),
+        gated_idle("fake-1", &initial_idle),
         models(),
         levels(),
         state("fake-1", "minimal"),
@@ -571,16 +586,36 @@ fn model_cli_control_uses_current_pi_rpc_shapes() {
         state("fake-2", "minimal"),
         common::pi_text_exchange("after fake/fake-2", "ok: after fake/fake-2"),
         session_stats(200_000),
+        gated_idle("fake-2", &fake2_idle),
         rpc_reply(
             json!({"type":"set_model","provider":"fake","modelId":"fake-1"}),
             json!({"success":true,"data":{"provider":"fake","id":"fake-1"}}),
         ),
         state("fake-1", "minimal"),
         common::pi_text_exchange("after fake/fake-1", "ok: after fake/fake-1"),
-        session_stats(100_000)
+        session_stats(100_000),
+        gated_idle("fake-1", &final_idle)
     ]}));
     world.ok(&["agent", "dispatch", "open controls"]);
-    world.idle("w1");
+    let worker = world.idle("w1");
+    let log = world
+        .agent_dir(worker["id"].as_str().unwrap())
+        .join("events.1.log");
+    let state_replies = || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .matches("\"command\":\"get_state\"")
+            .count()
+    };
+    let observe_idle = |probe: common::PiGate| {
+        let release = probe.wait_for_peer();
+        let previous = state_replies();
+        release.release();
+        assert!(wait(|| state_replies() > previous), "idle probe reply");
+    };
+    // Each turn invalidates the previous idle sample. Observe the periodic
+    // probe's reply before issuing ordered model controls or ending the test.
+    observe_idle(initial_idle);
 
     let listed = world.ok(&["data", "models", "w1"]);
     assert!(listed.contains("w1: current model fake/fake-1"), "{listed}");
@@ -600,6 +635,7 @@ fn model_cli_control_uses_current_pi_rpc_shapes() {
             .ok(&["data", "transcript", "w1"])
             .contains("ok: after fake/fake-2")
     );
+    observe_idle(fake2_idle);
 
     let changed = world.ok(&["data", "models", "w1", "fake/fake-1"]);
     assert!(changed.contains("w1: model fake/fake-1"), "{changed}");
@@ -615,6 +651,7 @@ fn model_cli_control_uses_current_pi_rpc_shapes() {
             .ok(&["data", "transcript", "w1"])
             .contains("ok: after fake/fake-1")
     );
+    observe_idle(final_idle);
 }
 
 #[test]
@@ -659,21 +696,41 @@ fn daemon_restart_interrupts_clean_launch_until_explicit_resume_all() {
 
 #[test]
 fn daemon_sigterm_drains_the_guard_before_releasing_writer_authority() {
-    let world = World::sandbox();
+    let mut world = World::sandbox();
+    world.start_daemon(&[]);
     world.expect_prompt("before SIGTERM", "completed before SIGTERM");
     world.ok(&["agent", "dispatch", "before SIGTERM"]);
     let row = world.idle("w1");
     let id = row["id"].as_str().unwrap();
     let pi = pi_pid(&world, id, 1);
-    let daemon = world.daemon_pid().expect("autostarted daemon pid");
+    let daemon = i32::try_from(world.daemon.as_ref().unwrap().id()).unwrap();
     kill(Pid::from_raw(daemon), Signal::SIGTERM).unwrap();
-    assert!(wait(|| !world.runtime().join("demid.sock").exists()));
+    assert!(
+        wait(|| !world.runtime().join("demid.sock").exists()),
+        "daemon socket remained after SIGTERM"
+    );
     assert_eq!(
         fs::read_to_string(world.agent_dir(id).join("writer.headless-1.proof")).unwrap(),
         "headless-1 reaped\n",
         "socket disappeared before the generation was reaped"
     );
     wait_for_child_exit(pi);
+    // The socket can be gone while the old daemon still owns demid.lock.
+    // Wait for the child itself before the next command auto-starts a daemon.
+    let child = world.daemon.as_mut().unwrap();
+    let mut status = None;
+    assert!(
+        wait(|| {
+            status = child.try_wait().unwrap();
+            status.is_some()
+        }),
+        "daemon did not exit after SIGTERM"
+    );
+    let status = status.unwrap();
+    assert!(
+        status.success(),
+        "daemon exited with {status} after SIGTERM"
+    );
     assert_eq!(world.row("w1")["lifecycle"]["state"], "interrupted");
     assert!(
         world

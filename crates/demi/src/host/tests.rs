@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::socket_test_dir;
 use demi_protocol::PROTOCOL_VERSION;
 use demi_tui::Host;
 use serde_json::{Value, json};
@@ -25,7 +26,7 @@ fn pre_dispatch_rejection_is_known_but_generic_daemon_refusal_is_not() {
 
 #[test]
 fn fresh_tui_keeps_remembered_panel_unavailable_instead_of_running_stock_compact() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = socket_test_dir();
     let paths = Paths {
         runtime: tmp.path().join("rt"),
         state: tmp.path().join("state"),
@@ -90,7 +91,7 @@ fn fresh_tui_keeps_remembered_panel_unavailable_instead_of_running_stock_compact
 
 #[test]
 fn board_reads_require_the_advertised_capability_and_use_the_selected_parent_scope() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = socket_test_dir();
     let paths = Paths {
         runtime: tmp.path().join("rt"),
         state: tmp.path().join("state"),
@@ -156,7 +157,7 @@ fn board_reads_require_the_advertised_capability_and_use_the_selected_parent_sco
 
 #[test]
 fn old_daemon_boards_capability_is_not_an_empty_board() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = socket_test_dir();
     let paths = Paths {
         runtime: tmp.path().join("rt"),
         state: tmp.path().join("state"),
@@ -203,7 +204,7 @@ fn old_daemon_boards_capability_is_not_an_empty_board() {
 
 #[test]
 fn typed_host_reconnects_and_restores_presence_without_replaying_a_refusal() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = socket_test_dir();
     let paths = Paths {
         runtime: tmp.path().join("rt"),
         state: tmp.path().join("state"),

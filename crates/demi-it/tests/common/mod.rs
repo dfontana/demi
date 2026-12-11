@@ -84,7 +84,13 @@ pub struct World {
 
 impl World {
     pub fn sandbox() -> Self {
-        let tmp = tempfile::tempdir().unwrap();
+        // Some fixtures (including fake daemon and zmx peers) bind sockets
+        // under the sandbox. Mirror Demi's short runtime root rather than
+        // depending on TMPDIR fitting in sockaddr_un.
+        let tmp = tempfile::Builder::new()
+            .prefix("demi-it-")
+            .tempdir_in("/tmp")
+            .unwrap();
         for dir in ["home", "work"] {
             fs::create_dir(tmp.path().join(dir)).unwrap();
         }

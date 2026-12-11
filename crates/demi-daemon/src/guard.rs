@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::libc;
 use nix::sys::signal::{self, SigAction, SigHandler, SigSet, SigmaskHow, Signal};
 use nix::sys::stat::Mode;
@@ -22,8 +21,6 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::retry_on_intr;
 use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 use rustix::stdio::{dup2_stderr, dup2_stdin, dup2_stdout};
-use tokio::io::AsyncReadExt;
-use tokio::net::unix::pipe::Receiver;
 use tokio::process::{Child, Command};
 
 use crate::writer::{self, Proof};
@@ -55,22 +52,27 @@ impl Lifeline {
     }
 }
 
-pub struct Readiness(Receiver);
+pub struct Readiness(File);
 
 impl Readiness {
     /// Successful guard exec is not readiness. Only Pi's successful exec is.
     pub async fn wait(mut self) -> io::Result<()> {
         let mut packet = [0; 5];
-        self.0.read_exact(&mut packet).await.map_err(|error| {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                io::Error::new(
-                    error.kind(),
-                    "guard closed readiness before Pi exec was confirmed",
-                )
-            } else {
-                error
+        let mut remaining = &mut packet[..];
+        while !remaining.is_empty() {
+            match self.0.read(remaining) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "guard closed readiness before Pi exec was confirmed",
+                    ));
+                }
+                Ok(n) => remaining = &mut remaining[n..],
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => tokio::time::sleep(STEP).await,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
-        })?;
+        }
         match packet[0] {
             EXEC_OK => Ok(()),
             EXEC_ERR => {
@@ -112,7 +114,7 @@ fn spawn_waiting(
     let lock = writer::acquire(&agent_dir)?;
     let (life_read, life_write) = control_pipe(&agent_dir)?;
     let (ready_read, ready_write) = control_pipe(&agent_dir)?;
-    let ready = Readiness(Receiver::from_file(ready_read)?);
+    let ready = Readiness(ready_read);
     let fds = [
         lock.as_raw_fd(),
         life_read.as_raw_fd(),
@@ -199,10 +201,9 @@ fn control_pipe(dir: &Path) -> io::Result<(File, File)> {
     let unlink = fs::remove_file(path);
     let (reader, writer) = ends?;
     unlink?;
-    for end in [&reader, &writer] {
-        let flags = OFlag::from_bits_truncate(fcntl(end, FcntlArg::F_GETFL)?);
-        fcntl(end, FcntlArg::F_SETFL(flags - OFlag::O_NONBLOCK))?;
-    }
+    // FIFO writer close is not reliably reported as a readiness event
+    // across Unix. Keep the ends nonblocking so a periodic read can tell
+    // EOF from WouldBlock, even if no readiness notification arrives.
     Ok((reader, writer))
 }
 
@@ -311,7 +312,7 @@ pub unsafe fn entry(args: impl IntoIterator<Item = OsString>) -> io::Result<Exit
     let resolve = |proof| writer::resolve(&lock, &agent_dir, &generation, proof);
 
     let mut go = [0];
-    if let Err(error) = life.read_exact(&mut go) {
+    if let Err(error) = read_go(&mut life, &mut go) {
         // Demid may have died before arming us, or arm may have returned
         // an error after the durable pointer rename. Only the latter (or
         // a death after successful arm) needs an exact-generation proof.
@@ -371,12 +372,15 @@ pub unsafe fn entry(args: impl IntoIterator<Item = OsString>) -> io::Result<Exit
             let _ = send(&mut ready, &packet);
             drop(ready);
             let pid = Pid::from_child(&child);
-            if stdio.is_ok() {
-                supervise(pid, &life)?;
+            let cleanup = if stdio.is_ok() {
+                supervise(pid, &mut life)?
             } else {
-                stop(pid)?;
-            }
+                stop(pid)?
+            };
             let status = child.wait()?;
+            if cleanup == GroupCleanup::CheckGoneAfterReap {
+                verify_group_gone(pid)?;
+            }
             resolve(Proof::Reaped)?;
             stdio?;
             Ok(status)
@@ -410,33 +414,90 @@ fn group_signal(pid: Pid, signal: Signal) -> io::Result<()> {
     }
 }
 
-fn supervise(pid: Pid, life: &File) -> io::Result<()> {
+fn read_go(life: &mut File, go: &mut [u8; 1]) -> io::Result<()> {
+    loop {
+        match life.read_exact(go) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => wait_for_control(life)?,
+            result => return result,
+        }
+    }
+}
+
+fn wait_for_control(life: &File) -> io::Result<()> {
     let timeout = Timespec::try_from(STEP).expect("guard poll interval fits timespec");
     let mut fds = [PollFd::new(life, PollFlags::IN)];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn supervise(pid: Pid, life: &mut File) -> io::Result<GroupCleanup> {
     loop {
         if observe_exit(pid, false)? {
-            return group_signal(pid, Signal::SIGKILL);
+            return finish_group(pid);
         }
-        match poll(&mut fds, Some(&timeout)) {
-            Ok(0) | Err(rustix::io::Errno::INTR) => {}
+        match life.read(&mut [0]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if wait_for_control(life).is_err() {
+                    return stop(pid);
+                }
+            }
             // EOF, unexpected data, or a broken lifeline.
             _ => return stop(pid),
         }
     }
 }
 
-fn stop(pid: Pid) -> io::Result<()> {
+fn stop(pid: Pid) -> io::Result<GroupCleanup> {
     if !observe_with_grace(pid, EOF_GRACE)? {
-        group_signal(pid, Signal::SIGTERM)?;
+        signal_until_exit(pid, Signal::SIGTERM)?;
         if !observe_with_grace(pid, TERM_GRACE)? {
-            group_signal(pid, Signal::SIGKILL)?;
+            signal_until_exit(pid, Signal::SIGKILL)?;
             observe_exit(pid, true)?;
         }
     }
-    // Even on natural exit during either grace period, clean up descendants
-    // while the unreaped leader still pins the PID/PGID. Do not signal again
-    // after wait() releases that identity.
-    group_signal(pid, Signal::SIGKILL)
+    finish_group(pid)
+}
+
+fn signal_until_exit(pid: Pid, signal: Signal) -> io::Result<()> {
+    match group_signal(pid, signal) {
+        // Exit can race the signal. Still require finish_group to succeed.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && observe_exit(pid, false)? => {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum GroupCleanup {
+    Done,
+    CheckGoneAfterReap,
+}
+
+fn finish_group(pid: Pid) -> io::Result<GroupCleanup> {
+    // The exited, unreaped leader pins the PID/PGID. Never send a signal
+    // after wait() releases that identity. Some kernels return EPERM for
+    // a zombie-only group; EPERM alone is not evidence of cleanup.
+    match group_signal(pid, Signal::SIGKILL) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Ok(GroupCleanup::CheckGoneAfterReap)
+        }
+        result => result.map(|()| GroupCleanup::Done),
+    }
+}
+
+fn verify_group_gone(pid: Pid) -> io::Result<()> {
+    // The actual child has been reaped. Only probe, without delivering a
+    // signal: a live, inaccessible, or reused group must retain the fence.
+    match signal::killpg(nix::unistd::Pid::from_raw(pid.as_raw_pid()), None) {
+        Err(Errno::ESRCH) => Ok(()),
+        _ => Err(io::Error::other(
+            "writer group absence could not be confirmed",
+        )),
+    }
 }
 
 fn observe_with_grace(pid: Pid, grace: Duration) -> io::Result<bool> {
@@ -462,7 +523,7 @@ fn observe_exit(pid: Pid, block: bool) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     use tokio::time::timeout;
 
     const TEST_DEADLINE: Duration = Duration::from_secs(5);
@@ -613,6 +674,47 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(
+            writer::proof(path, "headless-1").unwrap(),
+            Some(Proof::Reaped)
+        );
+        assert!(writer::acquire(path).is_ok());
+    }
+
+    #[test]
+    fn group_probe_does_not_accept_a_live_group() {
+        let mut child = StdCommand::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let result = verify_group_gone(Pid::from_child(&child));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn stdin_eof_reaps_a_writer_without_live_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "IFS= read -r line; exit 42"]);
+        let GuardedProcess {
+            mut child,
+            lifeline: _life,
+            ready,
+        } = start_fixture(cmd, path);
+        timeout(TEST_DEADLINE, ready.wait()).await.unwrap().unwrap();
+        drop(child.stdin.take().unwrap());
+        assert_eq!(
+            timeout(TEST_DEADLINE, child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .code(),
+            Some(42)
+        );
         assert_eq!(
             writer::proof(path, "headless-1").unwrap(),
             Some(Proof::Reaped)

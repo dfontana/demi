@@ -3,7 +3,11 @@
 mod css;
 mod html;
 
-use std::{collections::HashMap, fmt::Write, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use merman::resources::{InputResourceLimitId, InputResourcePolicy};
@@ -21,6 +25,10 @@ const WEBP: &str = "image/webp";
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_RASTERS: usize = 8;
 const MAX_RASTER_BYTES: usize = 512 * 1024;
+// Cold platform font discovery may exceed the per-diagram deadline; share two
+// seconds of excess elapsed-time allowance across the bundle.
+const RASTER_DEADLINE: Duration = Duration::from_secs(1);
+const RASTER_COLD_START_SLACK: Duration = Duration::from_secs(2);
 
 pub(crate) struct Prepared {
     pub(crate) entry: String,
@@ -130,6 +138,7 @@ pub(crate) fn prepare(entry: &str, files: Vec<(String, Vec<u8>)>) -> Result<Prep
         remaining: MAX_RASTERS,
         ordinal: 0,
         folded,
+        cold_start_slack: RASTER_COLD_START_SLACK,
     };
     let mut total_bytes = 0;
     for (path, bytes) in files {
@@ -274,6 +283,7 @@ struct Rasters {
     remaining: usize,
     ordinal: usize,
     folded: std::collections::HashSet<String>,
+    cold_start_slack: Duration,
 }
 
 impl Rasters {
@@ -319,13 +329,16 @@ impl Rasters {
             .ok()?
             .with_limit(InputResourceLimitId::MaxModelNestingDepth, 12)
             .ok()?;
-        let control = OperationControl::new().with_deadline(Duration::from_secs(1));
-        let RenderOutput::Png(Some(output)) = Renderer::new()
-            .render(
-                RenderRequest::png(source, control, request).with_resource_policy(resource_policy),
-            )
-            .ok()?
-        else {
+        let started = Instant::now();
+        let control = OperationControl::new()
+            .with_deadline(RASTER_DEADLINE.saturating_add(self.cold_start_slack));
+        let rendered = Renderer::new().render(
+            RenderRequest::png(source, control, request).with_resource_policy(resource_policy),
+        );
+        self.cold_start_slack = self
+            .cold_start_slack
+            .saturating_sub(started.elapsed().saturating_sub(RASTER_DEADLINE));
+        let RenderOutput::Png(Some(output)) = rendered.ok()? else {
             return None;
         };
         (output.bytes.len() <= MAX_RASTER_BYTES).then_some(Asset {

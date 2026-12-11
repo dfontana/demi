@@ -625,6 +625,7 @@ mod tests {
         crate::util::private_dirs(&cache).unwrap();
         crate::util::private_dirs(&cache.join("scratch")).unwrap();
         crate::util::private_dirs(&cache.join("tmp")).unwrap();
+        let canonical_cache = cache.canonicalize().unwrap();
         let mut rec = record("A1".into());
         for (name, value) in [
             (env::CACHE_DIR, "/wrong/cache"),
@@ -651,7 +652,7 @@ mod tests {
         );
         assert_eq!(
             resolved[env::CARGO_TARGET_DIR],
-            cache.join("target").display().to_string()
+            canonical_cache.join("target").display().to_string()
         );
         assert_eq!(
             resolved[env::CARGO_BUILD_TARGET_DIR],
@@ -662,7 +663,10 @@ mod tests {
             resolved[env::CARGO_TARGET_DIR]
         );
         for name in [env::TMPDIR, env::TMP, env::TEMP] {
-            assert_eq!(resolved[name], cache.join("tmp").display().to_string());
+            assert_eq!(
+                resolved[name],
+                canonical_cache.join("tmp").display().to_string()
+            );
         }
         assert!(!resolved.contains_key(env::ARTIFACT_STAGE));
         assert_eq!(unset(&d.cfg, &places, &resolved), [env::ARTIFACT_STAGE]);

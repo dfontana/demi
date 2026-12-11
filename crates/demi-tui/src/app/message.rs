@@ -52,27 +52,31 @@ pub(super) enum RecoveryOrigin {
     Answer(AgentId, RequestId),
     Panel(AgentId),
     Attach(AgentId),
+    ModelScope(AgentId),
     Mutation(&'static str, AgentId),
     DirectorCreate(String),
 }
 
 impl RecoveryOrigin {
-    fn reminder(&self, app: &App) -> String {
+    fn reminder(&self, app: &App, needs_check: bool) -> String {
         let target = |id| safe_inline(&app.agent_name(id));
         let action = match self {
             Self::Send(id) => format!("send to {}", target(id)),
             Self::Answer(id, _) => format!("answer {}’s request", target(id)),
             Self::Panel(id) => format!("panel on {}", target(id)),
             Self::Attach(id) => format!("attach to {}", target(id)),
+            Self::ModelScope(id) => format!("model picker for {}", target(id)),
             Self::Mutation(verb, id) => format!("{} {}", safe_inline(verb), target(id)),
             Self::DirectorCreate(name) => format!("create director {}", safe_inline(name)),
         };
-        format!("Check: {action}")
+        let label = if needs_check { "Check" } else { "Issue" };
+        format!("{label}: {action}")
     }
 }
 
 struct Recovery {
     origin: RecoveryOrigin,
+    needs_check: bool,
     reminder: String,
     summary: String,
     detail: String,
@@ -205,14 +209,42 @@ impl App {
         summary: impl Into<String>,
         detail: impl Into<String>,
     ) {
-        let reminder = origin.reminder(self);
-        let summary = summary.into();
-        self.notice(severity, summary.clone());
+        self.record_issue(origin, true, severity, summary.into(), detail.into());
+    }
+
+    /// Keep a diagnostic available after the banner expires, without
+    /// suggesting that a failed lookup or definite refusal changed state.
+    pub(super) fn operation_issue(
+        &mut self,
+        origin: RecoveryOrigin,
+        severity: Severity,
+        summary: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        self.record_issue(origin, false, severity, summary.into(), detail.into());
+    }
+
+    fn record_issue(
+        &mut self,
+        origin: RecoveryOrigin,
+        needs_check: bool,
+        severity: Severity,
+        summary: String,
+        detail: String,
+    ) {
+        let reminder = origin.reminder(self, needs_check);
+        let banner = if needs_check || detail.is_empty() {
+            summary.clone()
+        } else {
+            format!("{summary}: {detail}")
+        };
+        self.notice(severity, banner);
         self.message.issues.push(Recovery {
             origin,
+            needs_check,
             reminder,
             summary: format!("{}{}", severity.prefix(), message_text(&summary)),
-            detail: message_text(&detail.into()),
+            detail: message_text(&detail),
         });
     }
 
@@ -225,8 +257,16 @@ impl App {
             .map(|issue| (&issue.origin, issue.reminder.clone()))
     }
 
+    pub(super) fn issue_categories(&self) -> impl Iterator<Item = (&RecoveryOrigin, bool)> + '_ {
+        self.message
+            .issues
+            .iter()
+            .map(|issue| (&issue.origin, issue.needs_check))
+    }
+
+    #[cfg(test)]
     pub(super) fn issue_origins(&self) -> impl Iterator<Item = &RecoveryOrigin> + '_ {
-        self.message.issues.iter().map(|issue| &issue.origin)
+        self.issue_categories().map(|(origin, _)| origin)
     }
 
     pub(super) fn notice_visible(&self) -> bool {
@@ -468,7 +508,7 @@ fn issue_text(issues: &[Recovery], index: usize, note: Option<&str>) -> String {
         _ => String::new(),
     };
     format!(
-        "{note}{}{request}\n{}\n\nIssue {}/{} · ←/→ select · ↑/↓ scroll\nd: dismiss reminder · e: diagnostic summary · Esc: close\n\n{}",
+        "{note}{}{request}\n{}\n\nIssue {}/{} · ←/→ select · ↑/↓ scroll\n\n{}",
         issue.reminder,
         issue.summary,
         index + 1,

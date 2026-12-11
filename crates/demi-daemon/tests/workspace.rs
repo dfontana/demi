@@ -325,10 +325,11 @@ fn workspace_verification_binds_name_path_and_store() {
         .unwrap();
     let replacement = workspace::plan(&sb.workspaces, &repo, "replacement", original.name.clone());
     sb.create(&replacement, &repo).unwrap();
+    let replacement_root = replacement.path.canonicalize().unwrap();
     assert!(matches!(
         sb.jj.verify_workspace(&original),
         Err(Error::NameReused { name, root })
-            if name == original.name && root == replacement.path
+            if name == original.name && root == replacement_root
     ));
 
     sb.jj

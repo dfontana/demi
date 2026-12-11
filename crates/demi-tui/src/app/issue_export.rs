@@ -17,7 +17,7 @@ impl App {
             return Err("Finish the pending attach or review before opening an editor.".into());
         }
         let summary =
-            issue_summary(self.issue_origins()).ok_or("No unresolved issues to export.")?;
+            issue_summary(self.issue_categories()).ok_or("No unresolved issues to export.")?;
         let mut editor = editor_command(read_editor())?;
 
         // NamedTempFile creates a private file on Unix. Prepare it before
@@ -71,13 +71,13 @@ fn editor_command(setting: Result<String, VarError>) -> Result<Command, String> 
     Ok(command)
 }
 
-fn issue_summary<'a>(origins: impl Iterator<Item = &'a RecoveryOrigin>) -> Option<String> {
+fn issue_summary<'a>(origins: impl Iterator<Item = (&'a RecoveryOrigin, bool)>) -> Option<String> {
     let mut origins = origins.enumerate().peekable();
     origins.peek()?;
     let mut summary = String::from("Demi unresolved issues\n");
-    for (index, origin) in origins {
-        // Keep this exhaustive and discard all payloads, including the
-        // static label carried by Mutation. Only the local ordinal is dynamic.
+    for (index, (origin, needs_check)) in origins {
+        // Discard all payloads, including the static label carried by
+        // Mutation. Only the local ordinal is dynamic.
         let (outcome, instruction) = match origin {
             RecoveryOrigin::Send(_) => (
                 "send not confirmed",
@@ -91,10 +91,21 @@ fn issue_summary<'a>(origins: impl Iterator<Item = &'a RecoveryOrigin>) -> Optio
                 "panel action not confirmed",
                 "Reopen the original panel to inspect the result. Do not repeat the action.",
             ),
+            RecoveryOrigin::Attach(_) if !needs_check => (
+                "attach client failed",
+                "Read the attach failure in Issue details.",
+            ),
             RecoveryOrigin::Attach(_) => (
                 "attach requires inspection",
                 "Inspect the original agent and attach state. Do not assume the writer lease was returned.",
             ),
+            RecoveryOrigin::ModelScope(_) => (
+                "model scope unavailable",
+                "Read the model picker failure in Issue details.",
+            ),
+            RecoveryOrigin::Mutation(..) if !needs_check => {
+                ("operation refused", "Read the refusal in Issue details.")
+            }
             RecoveryOrigin::Mutation(..) => (
                 "operation not confirmed",
                 "Check the original agent's state before repeating the operation.",
@@ -163,7 +174,7 @@ mod tests {
     fn check_preserved(app: &App) {
         assert!(app.visible);
         assert!(app.message.is_open());
-        assert_eq!(issue_summary(app.issue_origins()).unwrap(), EXPECTED);
+        assert_eq!(issue_summary(app.issue_categories()).unwrap(), EXPECTED);
         assert_eq!(app.editor.text(), "private chat draft");
         assert_eq!(app.editor_revision, 11);
         assert_eq!(app.inbox.editor.text(), "private inbox answer");

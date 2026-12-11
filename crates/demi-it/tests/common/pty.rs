@@ -501,6 +501,9 @@ impl ScriptedPeer {
             while !server_shared.stopping.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        // Accepted sockets can inherit the listener's nonblocking
+                        // flag. The scripted handler waits for each full frame.
+                        stream.set_nonblocking(false).expect("blocking peer stream");
                         if let Ok(clone) = stream.try_clone() {
                             server_shared.connections.lock().unwrap().push(clone);
                         }
