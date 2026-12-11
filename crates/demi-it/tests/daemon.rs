@@ -3506,10 +3506,15 @@ fn oversized_records_end_the_turn_and_replay_bounded() {
 #[test]
 fn rows_show_the_harness_reported_model_and_thinking_when_none_was_chosen() {
     let mut w = World::new();
+    let idle_probe = w.pi_gate("post-turn idle probe before changing thinking");
     let mut reusable = common::pi_telemetry();
     let mut reusable = reusable.as_array_mut().unwrap().clone();
     let initial_state = reusable.remove(0);
-    let reusable = reusable;
+    let mut idle_state = initial_state.clone();
+    idle_state["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"wait":idle_probe.path()}));
     let high_state = json!({
         "expect":{"type":"get_state"},
         "emit":[{"reply":{"success":true,"data":{
@@ -3520,6 +3525,7 @@ fn rows_show_the_harness_reported_model_and_thinking_when_none_was_chosen() {
     w.scripted_role("worker", json!({"reusable":reusable,"steps":[
         initial_state,
         common::pi_text_exchange("no model chosen", "task done"),
+        idle_state,
         {"expect":{"type":"set_thinking_level","level":"high"},"emit":[{"reply":{"success":true,"data":{}}}]},
         high_state
     ]}));
@@ -3531,6 +3537,15 @@ fn rows_show_the_harness_reported_model_and_thinking_when_none_was_chosen() {
         let row = c.until(id, "reported model", |row| row["model"] == "fixture/wire");
         assert_eq!(row["thinking"], "minimal", "{row}");
     }
+    // The turn invalidates the launch's idle sample. Observe the periodic
+    // probe's reply before issuing the next ordered control request.
+    let log = w.agent_dir(&worker).join("events.1.log");
+    idle_probe.release();
+    assert!(
+        wait(|| fs::read_to_string(&log)
+            .is_ok_and(|events| events.matches("\"command\":\"get_state\"").count() >= 2)),
+        "post-turn idle probe reply was not journaled"
+    );
     c.ok(
         "agents.configure",
         json!({"id": worker, "thinking": "high"}),
