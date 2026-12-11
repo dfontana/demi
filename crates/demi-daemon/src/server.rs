@@ -41,7 +41,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::agent::{AttachReleaseError, Cmd};
+use crate::agent::{AttachBeginError, AttachReleaseError, Cmd};
 use crate::board_rpc;
 use crate::daemon::Daemon;
 use crate::registry::{AgentRecord, DeliveryState, RequestState, WorkspaceRecord};
@@ -675,6 +675,15 @@ trait Refusal {
 impl Refusal for String {
     fn into_rpc(self) -> RpcError {
         refused(self)
+    }
+}
+
+impl Refusal for AttachBeginError {
+    fn into_rpc(self) -> RpcError {
+        match self {
+            Self::NotAdmitted(reason) => RpcError::new(RpcError::ATTACH_NOT_ADMITTED, reason),
+            Self::Unconfirmed(reason) => refused(reason),
+        }
     }
 }
 

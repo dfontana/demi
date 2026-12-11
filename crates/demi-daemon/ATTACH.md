@@ -4,6 +4,8 @@ Pi cannot share a session writer between RPC and its interactive UI. Demi pauses
 
 ## Owner recovery
 
+A previously launched, parked worker can attach directly to its saved session when writer proof, workspace and capacity checks pass. This starts interactive Pi, not a headless Resume turn. A dispatch parked before its first launch must still be admitted normally: its workspace may not be ready and its original task hasn't run. If capacity is full, wait for a slot and retry attach.
+
 Default attach waits for a settled turn; answer an outstanding question in the inbox to let that turn finish. From the CLI, Ctrl+C cancels a still-cancellable wait; in the TUI it interrupts the selected agent. To cancel a pending wait explicitly, use `demi repair attach --release <agent>` before RPC stdin closes. Quitting or disconnecting a waiting TUI doesn't cancel its request. `demi repair attach --force <agent>` aborts the turn and discards queued input.
 
 If a lease remains after an apparent exit, inspect the refusal and the daemon log. `demi repair attach --release <agent>` can also end a stranded lease: it refuses a listed zmx session and requires positive writer proof even if the zmx probe fails. It does not start Pi. If proof is missing, a free lock or absent PID is not enough; don't remove lock or proof files. See [upgrade and rollback](../../docs/OPERATIONS.md#upgrade-an-existing-runtime) before replacing binaries.

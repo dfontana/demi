@@ -330,6 +330,180 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
 }
 
 #[test]
+fn parked_worker_attaches_directly_from_operations_and_exact_cli() {
+    let world = World::new();
+    let cwd = world.path("work/agent-cwd");
+    world.expect_prompt("original task", "original result");
+    world.ok(&[
+        "agent",
+        "dispatch",
+        "--cwd",
+        cwd.to_str().unwrap(),
+        "original task",
+    ]);
+    world.idle_polled("w1");
+    let id = world.row("w1")["id"].as_str().unwrap().to_owned();
+    world.check_script_exit("w1");
+    assert_eq!(world.row("w1")["lifecycle"]["state"], "parked");
+
+    // After parking, any task replay, Resume prompt or other headless command
+    // apart from return hydration is unexpected on the strict peer.
+    world.scripted(json!({"reusable":common::pi_telemetry(), "cases":[[{
+        "expect":{"type":"get_entries"},
+        "emit":[{"reply":{"success":true,"data":{"entries":[],"leafId":null}}}]
+    }]]}));
+    let mut client = world.client();
+    fn session(args: &[String]) -> &str {
+        &args
+            .windows(2)
+            .find(|pair| pair[0] == "--session")
+            .expect("Pi needs the exact session path")[1]
+    }
+    let original_session = session(&world.pi_argv()[0]).to_owned();
+    let worker_launches = || {
+        // The first TUI also starts the primary director in its own session.
+        world
+            .pi_argv()
+            .into_iter()
+            .filter(|args| session(args) == original_session)
+            .collect::<Vec<_>>()
+    };
+    let mut check_lease = |interactive: usize, host_call: usize| {
+        wait_for_file(&world.path(&format!("home/attached-{id}")));
+        let launches = worker_launches();
+        assert_eq!(launches.len(), interactive + 1, "no intermediate RPC wake");
+        assert!(!launches[interactive].iter().any(|arg| arg == "--mode"));
+        let lease = client.ok("attach.status", json!({"id":id}));
+        assert_eq!(lease["state"], "attached");
+        assert!(lease["leaseId"].is_string());
+        assert_eq!(world.row("w1")["lifecycle"]["state"], "attached");
+        let calls = world.host_calls();
+        assert_eq!(calls[host_call]["argv"][3], lease["zmxSession"]);
+        assert_eq!(calls[host_call]["cwd"], json!(cwd.canonicalize().unwrap()));
+        assert_eq!(calls[host_call]["hadZmxSession"], false);
+        lease["leaseId"].clone()
+    };
+
+    world.tui_attach(1);
+    let tui_lease = check_lease(1, 0);
+    let finish = world.path(&format!("home/finish-{id}"));
+    fs::write(&finish, "").unwrap();
+    world.idle_polled("w1");
+    world.ok(&["agent", "stop", "w1"]);
+    world.assert_script_exit(&id, 2);
+    assert_eq!(world.row("w1")["lifecycle"]["state"], "parked");
+    // Arm a new fixture generation, rather than observing the old writer's
+    // marker when the CLI attaches to this newly parked session.
+    fs::remove_file(finish).unwrap();
+    fs::remove_file(world.path(&format!("home/attached-{id}"))).unwrap();
+
+    let cli = world.ok(&["repair", "attach", "--id", &id]);
+    assert!(cli.contains("lease retained"), "{cli}");
+    let cli_lease = check_lease(3, 1);
+    assert_ne!(tui_lease, cli_lease);
+    fs::write(world.path("home/quit-pi"), "").unwrap();
+    let returned = world.ok(&["repair", "attach", "--id", &id]);
+    assert!(
+        returned.contains("lease returned to Demi") || returned.contains("back under Demi"),
+        "{returned}"
+    );
+    world.idle_polled("w1");
+    assert!(wait(
+        || client.ok("attach.status", json!({"id":id}))["state"] == "completed"
+    ));
+    world.ok(&["agent", "stop", "w1"]);
+    world.assert_script_exit(&id, 3);
+    let launches = worker_launches();
+    assert_eq!(launches.len(), 5);
+    for index in [0, 2, 4] {
+        assert_eq!(&launches[index][..2], ["--mode", "rpc"]);
+    }
+}
+
+#[test]
+fn attach_refuses_a_never_launched_parked_worker_without_touching_its_inputs() {
+    let world = World::new();
+    world.config("[limits]\nmax_running = 1\n");
+    let gate = world.pi_gate("hold initial capacity");
+    world.expect_case(
+        "worker",
+        vec![gated_exchange("hold slot", "done", gate.path())],
+    );
+    world.ok(&["agent", "dispatch", "hold slot"]);
+    let release = gate.wait_for_peer();
+    world.ok(&["agent", "dispatch", "unstarted task"]);
+    let row = world.row("w2");
+    let id = row["id"].as_str().unwrap();
+    assert_eq!(row["lifecycle"]["state"], "queued");
+    assert_eq!(
+        world
+            .client()
+            .ok("agents.send", json!({"id":id,"text":"held input"})),
+        "queued"
+    );
+    world.ok(&["agent", "stop", "w2"]);
+    release.release();
+    world.idle_polled("w1"); // Capacity is no longer the reason for refusal.
+    assert_eq!(world.row("w2")["lifecycle"]["state"], "parked");
+    let cli = world.demi(&["repair", "attach", "--id", id]);
+    assert!(!cli.status.success());
+    assert!(String::from_utf8_lossy(&cli.stderr).contains("w2 has never launched"));
+
+    let mut terminal = TuiPty::spawn(&world, 28, 120, &[]);
+    terminal.wait_for("director chat", WAIT, |t| t.shown("to director ·"));
+    terminal.send(b"\t\t\r");
+    terminal.wait_for("workers in Projects", WAIT, |t| {
+        t.shown("Projects") && t.shown("w2")
+    });
+    terminal.key(b"jj\r");
+    terminal.wait_for("never-launched worker selected", WAIT, |t| {
+        t.shown("to w2 ·")
+    });
+    terminal.key(b" oa");
+    terminal.wait_for("attach refusal", WAIT, |t| {
+        t.shown("Attach to w2 failed") && !t.shown("Check: attach to w2")
+    });
+    terminal.key(b"\x1b[27u l");
+    terminal.wait_for("definite refusal reason", WAIT, |t| {
+        t.shown("Issue details")
+            && t.shown("w2 has never launched")
+            && !t.shown("handback not confirmed")
+    });
+    terminal.quit();
+
+    assert!(world.host_calls().is_empty());
+    let mut client = world.client();
+    assert!(client.ok("attach.status", json!({"id":id})).is_null());
+    assert!(!world.agent_dir(id).join("events.1.log").exists());
+    assert_eq!(world.row("w2")["lifecycle"]["state"], "parked");
+    assert_eq!(world.row("w2")["held"], 1);
+
+    // Only an explicit Send runs the original dispatch, still followed by the
+    // held input and this new text. Neither attach attempted any of the three.
+    for input in ["unstarted task", "held input", "explicit new input"] {
+        world.expect_prompt(input, "handled");
+    }
+    client.ok("agents.send", json!({"id":id,"text":"explicit new input"}));
+    let mut user_texts = || {
+        client.ok("transcript.get", json!({"id":id}))["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| &entry["update"])
+            .filter(|update| update["sessionUpdate"] == "user_message_chunk")
+            .map(|update| update["content"]["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(wait(|| user_texts().len() == 3));
+    assert_eq!(
+        user_texts(),
+        ["unstarted task", "held input", "explicit new input"]
+    );
+    world.idle_polled("w2");
+    world.check_script_exit("w2");
+}
+
+#[test]
 fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
     let world = World::new();
     world.config("[director]\nname = 'Demi'\nexclude_tools = ['subagent', 'other_tool']\n");

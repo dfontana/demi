@@ -1,4 +1,4 @@
-use super::{Actor, AttachReleaseError};
+use super::{Actor, AttachBeginError, AttachBeginReply, AttachReleaseError};
 use crate::attach;
 use crate::attach::{Lease, ReturnProof};
 use crate::registry::AgentRecord;
@@ -7,7 +7,6 @@ use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::Idle;
 use demi_protocol::agent::{Lifecycle, Role, RunStatus, StopReason};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
-use tokio::sync::oneshot;
 
 const UNPROVEN: &str = "no durable proof that the interactive writer did not start or was reaped; attach lease retained";
 
@@ -25,13 +24,9 @@ impl Actor {
         Ok(())
     }
 
-    pub(super) async fn attach_begin(
-        &mut self,
-        force: bool,
-        reply: oneshot::Sender<Result<AttachResult>>,
-    ) {
+    pub(super) async fn attach_begin(&mut self, force: bool, reply: AttachBeginReply) {
         if let Err(e) = self.d.require_open() {
-            let _ = reply.send(Err(e));
+            let _ = reply.send(Err(AttachBeginError::NotAdmitted(e)));
             return;
         }
         let (rec, reserved) = match self.attach_admit().await {
@@ -57,7 +52,7 @@ impl Actor {
             if reserved {
                 self.set_lifecycle(rec.lifecycle);
             }
-            let _ = reply.send(Err(e));
+            let _ = reply.send(Err(AttachBeginError::Unconfirmed(e)));
             return;
         }
         self.attach.replies.push(reply);
@@ -76,16 +71,17 @@ impl Actor {
 
     /// Every refusal and the admission reservation that precede an attach's
     /// committed lease.
-    async fn attach_admit(&mut self) -> Result<Admit> {
+    async fn attach_admit(&mut self) -> std::result::Result<Admit, AttachBeginError> {
+        use AttachBeginError::NotAdmitted;
         let agent_id = self.id.0.clone();
         if let Some(l) = &self.attach.lease {
             if l.status.state == LeaseState::Attached {
-                let rec = self.record()?;
+                let rec = self.record().map_err(NotAdmitted)?;
                 return Ok(Admit::Reply(l.result(&self.d.cfg, &rec)));
             }
             if l.active() {
                 let name = self.record().map_or_else(|_| self.id.0.clone(), |r| r.name);
-                return Err(if l.status.state == LeaseState::Releasing {
+                return Err(NotAdmitted(if l.status.state == LeaseState::Releasing {
                     format!(
                         "an attach to {name} is already waiting for its turn to settle; \
                          run `demi repair attach --id {agent_id} --release` to cancel it"
@@ -94,13 +90,13 @@ impl Actor {
                     format!(
                         "{name} is returning from an attach; run `demi repair attach --id {agent_id}` again in a moment"
                     )
-                });
+                }));
             }
         }
         if self.stopping.is_some() {
-            return Err("agent is stopping".into());
+            return Err(NotAdmitted("agent is stopping".into()));
         }
-        let rec = self.record()?;
+        let rec = self.record().map_err(NotAdmitted)?;
         // Refuse every failed agent (send/resume refuse only a failed
         // workspace and otherwise relaunch): a failed attach would turn it
         // into a parked one and erase why it failed.
@@ -110,11 +106,12 @@ impl Actor {
                 .workspace_id
                 .as_ref()
                 .map(|w| self.d.reg.workspace(w))
-                .transpose()?
+                .transpose()
+                .map_err(NotAdmitted)?
                 .flatten()
                 .map(|w| w.state)
                 .filter(|state| !state.is_active());
-            return Err(match workspace {
+            return Err(NotAdmitted(match workspace {
                 // send/resume refuse this too: there is nothing to relaunch.
                 Some(state) => format!(
                     "{name} failed: {reason}; its workspace is {state}. If you intend to discard an eligible workspace, use `demi agent remove <agent>` and dispatch again"
@@ -123,7 +120,7 @@ impl Actor {
                     "{name} failed: {reason}; `demi message send` or `demi agent resume` relaunches it, then attach with ID: `demi repair attach --id {}`",
                     self.id.0
                 ),
-            });
+            }));
         }
         let reserved = self.conn.is_none();
         if reserved
@@ -131,17 +128,23 @@ impl Actor {
                 rec.lifecycle,
                 Lifecycle::Parked { .. } | Lifecycle::Stopped(_)
             )
-            && self.d.reg.latest_launch(&self.id)?.is_none()
+            && self
+                .d
+                .reg
+                .latest_launch(&self.id)
+                .map_err(NotAdmitted)?
+                .is_none()
         {
-            // A cancelled queued dispatch has never prepared its
-            // workspace. Attaching now would run in the source cwd.
-            return Err(format!(
+            // An unstarted dispatch may not have a prepared workspace. Its
+            // original task is still in the spec and idle handback would
+            // consume the first launch without delivering that task.
+            return Err(NotAdmitted(format!(
                 "{} has never launched; run `demi agent resume <agent>` before attaching",
                 rec.name
-            ));
+            )));
         }
         if reserved {
-            let repo = self.d.writer_repo(&rec).await?;
+            let repo = self.d.writer_repo(&rec).await.map_err(NotAdmitted)?;
             self.d.reserve_attach(&self.id, repo.as_deref())?;
         }
         Ok(Admit::Proceed(Box::new(rec), reserved))
@@ -176,7 +179,7 @@ impl Actor {
             no_writer_lifecycle
         });
         for r in self.attach.replies.drain(..) {
-            let _ = r.send(Err(message.clone()));
+            let _ = r.send(Err(AttachBeginError::Unconfirmed(message.clone())));
         }
     }
 
@@ -277,7 +280,7 @@ impl Actor {
                             };
                             self.attach_notice(&l, notice.clone());
                             for r in self.attach.replies.drain(..) {
-                                let _ = r.send(Err(notice.clone()));
+                                let _ = r.send(Err(AttachBeginError::Unconfirmed(notice.clone())));
                             }
                             // Keep the exact lease until the watcher can both observe
                             // disappearance and revoke the generation under flock.

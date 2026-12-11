@@ -78,6 +78,16 @@ const DIRECTOR_ATTACH_REFUSAL: &str =
     "director has an active attach lease; return it to Demi before replacing its session";
 
 #[derive(Debug, thiserror::Error)]
+pub(crate) enum AttachBeginError {
+    #[error("{0}")]
+    NotAdmitted(String),
+    #[error("{0}")]
+    Unconfirmed(String),
+}
+
+type AttachBeginReply = oneshot::Sender<std::result::Result<AttachResult, AttachBeginError>>;
+
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum AttachReleaseError {
     #[error("no active attach lease")]
     NoActiveLease,
@@ -116,7 +126,7 @@ pub enum Cmd {
     },
     AttachBegin {
         force: bool,
-        reply: oneshot::Sender<Result<AttachResult>>,
+        reply: AttachBeginReply,
     },
     AttachEnd {
         lease_id: String,
@@ -394,7 +404,7 @@ impl Receipts {
 #[derive(Default)]
 struct AttachState {
     lease: Option<Lease>,
-    replies: Vec<oneshot::Sender<Result<AttachResult>>>,
+    replies: Vec<AttachBeginReply>,
     closed: bool,
     awaiting_hydrate: bool,
 }
@@ -844,10 +854,11 @@ impl Actor {
                     return reply_error(reply, "panel job in progress or outcome unknown");
                 }
                 Cmd::AttachBegin { reply, .. } => {
-                    return reply_error(
-                        reply,
-                        "panel job in progress or outcome unknown; settle or stop its writer",
-                    );
+                    let _ = reply.send(Err(AttachBeginError::NotAdmitted(
+                        "panel job in progress or outcome unknown; settle or stop its writer"
+                            .into(),
+                    )));
+                    return;
                 }
                 c => c,
             }

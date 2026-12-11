@@ -2769,11 +2769,11 @@ mod tests {
                 .unwrap_err()
                 .contains("still used")
         );
-        assert!(
-            d.reserve_attach(&rec.id, None)
-                .unwrap_err()
-                .contains("not been proved")
-        );
+        assert!(matches!(
+            d.reserve_attach(&rec.id, None),
+            Err(crate::agent::AttachBeginError::NotAdmitted(message))
+                if message.contains("not been proved")
+        ));
         assert!(
             d.submit(&rec.id, None, &mut LaunchIntent::default(), true)
                 .unwrap_err()

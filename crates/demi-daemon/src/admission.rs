@@ -10,7 +10,7 @@ use demi_protocol::ids::AgentId;
 use demi_protocol::meta::Origin;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::Cmd;
+use crate::agent::{AttachBeginError, Cmd};
 use crate::daemon::Daemon;
 use crate::registry::AgentRecord;
 use crate::util::{Result, ctx};
@@ -304,25 +304,38 @@ impl Daemon {
 
     /// Attach from a dormant row cannot jump the queue. A running agent
     /// already owns a slot and retains it until the lease is completed.
-    pub(crate) fn reserve_attach(&self, id: &AgentId, repo: Option<&Path>) -> Result<()> {
+    pub(crate) fn reserve_attach(
+        &self,
+        id: &AgentId,
+        repo: Option<&Path>,
+    ) -> std::result::Result<(), AttachBeginError> {
+        use AttachBeginError::{NotAdmitted, Unconfirmed};
+
         let _gate = self.admission.lock().unwrap();
-        self.require_open()?;
-        if self.writer_busy(id)? {
-            return Err("previous session writer has not been proved stopped".into());
-        }
-        let rec = self.reg.agent(id)?.ok_or("unknown agent")?;
-        if matches!(rec.lifecycle, Lifecycle::Queued | Lifecycle::Starting) {
-            return Err("agent is queued or starting; wait for admission before attaching".into());
-        }
-        if !self.is_primary_director(id)?
-            && (!self.reg.queue()?.is_empty() || !self.capacity(repo)?)
-        {
-            return Err(
-                "capacity limit reached; resume the agent to queue it before attaching".into(),
-            );
-        }
-        self.reg.set_stop_intent(id, None)?;
-        self.reg.schedule(id, repo, None, false)
+        let check = || -> Result<()> {
+            self.require_open()?;
+            if self.writer_busy(id)? {
+                return Err("previous session writer has not been proved stopped".into());
+            }
+            let rec = self.reg.agent(id)?.ok_or("unknown agent")?;
+            if matches!(rec.lifecycle, Lifecycle::Queued | Lifecycle::Starting) {
+                return Err(
+                    "agent is queued or starting; wait for admission before attaching".into(),
+                );
+            }
+            if !self.is_primary_director(id)?
+                && (!self.reg.queue()?.is_empty() || !self.capacity(repo)?)
+            {
+                return Err("capacity limit reached; wait for a slot, then retry attach".into());
+            }
+            Ok(())
+        };
+        check().map_err(NotAdmitted)?;
+        // Once admission writes begin, do not claim a definite refusal.
+        self.reg.set_stop_intent(id, None).map_err(Unconfirmed)?;
+        self.reg
+            .schedule(id, repo, None, false)
+            .map_err(Unconfirmed)
     }
 }
 

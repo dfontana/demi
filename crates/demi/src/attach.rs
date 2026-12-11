@@ -246,9 +246,12 @@ impl demi_tui::ActionJob for TuiAttach {
             let code = error.code();
             let detail = error.into();
             match code {
-                Some(RpcError::INVALID_PARAMS | RpcError::METHOD_NOT_FOUND | RpcError::VERSION) => {
-                    OperationError::Refused(detail)
-                }
+                Some(
+                    RpcError::INVALID_PARAMS
+                    | RpcError::METHOD_NOT_FOUND
+                    | RpcError::VERSION
+                    | RpcError::ATTACH_NOT_ADMITTED,
+                ) => OperationError::Refused(detail),
                 _ => OperationError::Unconfirmed(detail),
             }
         })?;

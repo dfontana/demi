@@ -351,6 +351,10 @@ fn capacity_is_retained_across_attach_and_a_dormant_attach_cannot_bypass_it() {
     let active = c.spawn(&w.path("work"), active_task);
     assert!(wait(|| c.row(&active)["status"] == "waiting_input"));
     let error = c.request("attach.begin", json!({"id":parked})).unwrap_err();
+    assert_eq!(
+        error["code"],
+        demi_protocol::daemon::RpcError::ATTACH_NOT_ADMITTED
+    );
     assert!(
         error["message"]
             .as_str()
@@ -1197,7 +1201,8 @@ fn failed_zmx_create_is_recoverable_and_a_list_probe_failure_fails_closed() {
     c.idle(&id);
 
     fs::write(w.path("home/zmx-fail"), "").unwrap();
-    assert!(c.request("attach.begin", json!({"id":id})).is_err());
+    let error = c.request("attach.begin", json!({"id":id})).unwrap_err();
+    assert_eq!(error["code"], demi_protocol::daemon::RpcError::REFUSED);
     assert_eq!(c.state(&id)["state"], "failed");
     assert_eq!(c.row(&id)["lifecycle"]["state"], "parked");
     fs::remove_file(w.path("home/zmx-fail")).unwrap();

@@ -166,6 +166,9 @@ impl RpcError {
     pub const ATTACH_ZMX_SESSION_LIVE: i64 = 6;
     /// The actor declined a guarded Tree operation before taking any action.
     pub const NOT_ELIGIBLE: i64 = 7;
+    /// This attach.begin was refused before admission or lease changes.
+    /// It says nothing about an earlier lease or an unproved writer.
+    pub const ATTACH_NOT_ADMITTED: i64 = 8;
 
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         RpcError {
