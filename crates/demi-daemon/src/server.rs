@@ -1727,6 +1727,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disconnect_cancels_the_identity_wait_and_bridge_can_ack_the_exact_result() {
+        use crate::daemon::test_support::{record, scratch_daemon, settle};
+        use crate::delivery::tests::{attach_parent, durable_delivery_state, pump_once};
+        use demi_protocol::agent::Lifecycle;
+        use demi_protocol::delivery::{BridgeClaim, BridgeClaimKind, TurnStatus};
+        use demi_protocol::ids::DeliveryId;
+        use std::time::Duration;
+
+        let (dir, d) = scratch_daemon();
+        let mut parent = record("parent".into());
+        parent.lifecycle = Lifecycle::Attached;
+        d.reg.insert_agent(&parent).unwrap();
+        attach_parent(&d, &parent);
+        let mut child = record("child".into());
+        child.parent_id = Some(parent.id.clone());
+        child.spec.parent_id = child.parent_id.clone();
+        d.reg.insert_agent(&child).unwrap();
+
+        let (bridge_server, mut bridge) =
+            connected_rpc(d.clone(), dir.path().join("bridge.sock")).await;
+        let (wait_server, mut waiter) =
+            connected_rpc(d.clone(), dir.path().join("waiter.sock")).await;
+        for (client, kind) in [(&mut bridge, "bridge"), (&mut waiter, "mcp")] {
+            let reply = rpc(
+                client,
+                json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{
+                    "client":kind,"protocolVersion":PROTOCOL_VERSION,"agentId":parent.id
+                }}),
+            )
+            .await;
+            assert!(reply.error.is_none(), "{reply:?}");
+        }
+        assert!(crate::delivery::listening_parent(&d, &parent.id).unwrap());
+        let request =
+            json!({"jsonrpc":"2.0","id":2,"method":"agents.wait","params":{"ids":[child.id]}});
+        waiter
+            .get_mut()
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !d.deliveries.waiting(&parent.id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("identity-bound wait never registered");
+
+        drop(waiter);
+        tokio::time::timeout(Duration::from_secs(2), wait_server)
+            .await
+            .unwrap()
+            .unwrap();
+        // Joining the connection observes abort(), not yet the waiter task's
+        // Drop. Observe the existing router guard, not a timer or a new RPC.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while d.deliveries.waiting(&parent.id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("closed socket retained wait coverage");
+
+        settle(
+            &d.reg,
+            &child,
+            1,
+            TurnStatus::Done,
+            "result after disconnect",
+        );
+        let pending = d.reg.pending_deliveries().unwrap();
+        let [row] = pending.as_slice() else {
+            panic!("expected exactly one pending settlement")
+        };
+        assert_eq!(row.id, DeliveryId::from("child/1/1"));
+        assert_eq!(row.parent_id.as_ref(), Some(&parent.id));
+        assert_eq!(row.worker_id, child.id);
+        assert_eq!(row.turn, 1);
+        assert_eq!(durable_delivery_state(&d, &row.id), "pending");
+        pump_once(&d);
+        let notice: Value = read_rpc_line(&mut bridge).await;
+        assert_eq!(notice["method"], notification::BRIDGE_CLAIM);
+        let claim: BridgeClaim = serde_json::from_value(notice["params"].clone()).unwrap();
+        assert_eq!(claim.kind, BridgeClaimKind::Deliveries);
+        assert_eq!(
+            claim.text,
+            demi_protocol::envelope::format_results(&pending)
+        );
+        assert_eq!(
+            durable_delivery_state(&d, &row.id),
+            "pending",
+            "a socket write isn't a bridge ack"
+        );
+        let reply = rpc(&mut bridge, json!({"jsonrpc":"2.0","id":3,"method":rpc_method::BRIDGE_ACK,"params":{"token":claim.token}})).await;
+        assert!(reply.error.is_none(), "{reply:?}");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while durable_delivery_state(&d, &row.id) != "delivered" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bridge ack must commit the exact row as delivered");
+        assert!(d.reg.pending_deliveries().unwrap().is_empty());
+        drop(bridge);
+        tokio::time::timeout(Duration::from_secs(2), bridge_server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn reserved_panel_slash_never_gets_attributed_or_wakes_a_parked_target() {
         use crate::daemon::test_support::{record, scratch_daemon};
         let (dir, d) = scratch_daemon();

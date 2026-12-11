@@ -63,9 +63,10 @@ fn ntfy_world() -> World {
     fs::write(bin.join("curl"), script).unwrap();
     fs::set_permissions(bin.join("curl"), fs::Permissions::from_mode(0o755)).unwrap();
     // No real curl can be found if the test recorder is missing. Only
-    // expose the host executables that these disposable worlds need.
+    // expose the host executables that these disposable worlds need,
+    // including the suite's Python SQLite reader.
     let path = std::env::var_os("PATH").unwrap_or_default();
-    for command in ["cat", "sleep", "sh", "jj"] {
+    for command in ["cat", "sleep", "sh", "jj", "python3"] {
         let path = std::env::split_paths(&path)
             .map(|dir| dir.join(command))
             .find(|path| path.is_absolute() && path.is_file())
@@ -256,17 +257,14 @@ fn owner_tui(w: &World, extra: &[(&str, &str)]) -> TuiPty {
 }
 
 #[test]
-fn ntfy_skips_a_tui_turn_without_catchup_and_later_pushes_while_the_pty_is_open() {
+fn ntfy_only_observes_owner_feed_input_and_recovers_after_pty_hangup() {
     let mut w = ntfy_world();
-    w.config(format!("{NTFY}settled_active_grace_seconds = 8\n"));
-    w.expect_case(
-        "director",
-        vec![pi_text_exchange("from the editor", "visible in Demi")],
-    );
+    w.config(NTFY);
     w.start();
     let mut cli = w.client();
     let d = ensure_director(&mut cli);
-    let mut tui = owner_tui(&w, &[]);
+    let mut first = owner_tui(&w, &[]);
+    let mut second = owner_tui(&w, &[]);
     let mut inherited_tui = Client::connect(&w.runtime().join("demid.sock"));
     let hello = inherited_tui.ok(
         "hello",
@@ -299,150 +297,71 @@ fn ntfy_skips_a_tui_turn_without_catchup_and_later_pushes_while_the_pty_is_open(
 
     director_text(&w, &mut cli, &d, "no input yet", "visible but inactive");
     assert_eq!(titles(&w, 1), ["Director settled"]);
+    let peer = cli.id("director.create", json!({"name":"Peer"}));
 
-    tui.key(b"ifrom the editor\r");
-    tui.wait_for("result visible in Demi", WAIT, |p| {
-        p.shown("visible in Demi")
-    });
+    w.expect_case(
+        "director",
+        vec![pi_text_exchange(
+            "from second view",
+            "visible in both views",
+        )],
+    );
+    second.key(b"ifrom second view\r");
+    second.wait_for(
+        "result from the second view, focused on primary",
+        WAIT,
+        |p| p.shown("visible in both views") && p.shown("to director ·"),
+    );
     cli.idle(&d);
-    quiet(&w, 1); // Eligibility occurs inside the configured grace.
-    quiet(&w, 1); // Cross the grace with the PTY still open; do not catch up.
+    director_text(&w, &mut cli, &peer, "another root", "peer settled unseen");
+    assert!(
+        wait(|| {
+            let result = cli.ok("agents.result", json!({"id":peer}));
+            result["status"] == "done" && result["text"] == "peer settled unseen"
+        }),
+        "the peer root must actually settle before the quiet window"
+    );
+    cli.idle(&peer);
+    // Both roots have a new settlement. Only the second PTY typed, and its
+    // input suppresses even the independent peer neither view is focused on.
+    quiet(&w, 1);
+    assert!(second.shown("to director ·"));
 
-    director_text(&w, &mut cli, &d, "new after grace", "notify now");
+    second.hangup();
+    director_text(&w, &mut cli, &peer, "after PTY hangup", "new peer result");
     assert_eq!(titles(&w, 2), ["Director settled", "Director settled"]);
     assert_eq!(
         calls(&w)[1].body,
-        "director: finished; no agents have work in progress."
+        "Peer: finished; no agents have work in progress."
     );
-
-    let mut passive = owner_tui(&w, &[]);
-    tui.quit(); // The quit confirmation itself is input, but the view is gone.
-    director_text(
-        &w,
-        &mut cli,
-        &d,
-        "after last active view quits",
-        "passive view remains",
-    );
-    assert_eq!(titles(&w, 3)[2], "Director settled");
-    passive.quit();
-}
-
-#[test]
-fn ntfy_default_counts_any_owner_view_but_not_handoff_return_or_disconnect() {
-    let mut w = ntfy_world();
-    w.config(NTFY);
-    w.start();
-    let mut cli = w.client();
-    let d = ensure_director(&mut cli);
-    let mut first = owner_tui(&w, &[]);
-    let ready = w.path("editor-ready");
-    let mut second = owner_tui(
-        &w,
-        &[
-            (
-                "EDITOR",
-                "sh -c ': > \"$NTFY_EDITOR_READY\"; IFS= read -r line'",
-            ),
-            ("NTFY_EDITOR_READY", ready.to_str().unwrap()),
-        ],
-    );
-    second.key(b"idraft in second view");
-    second.wait_for("second owner's draft", WAIT, |p| {
-        p.shown("draft in second view")
+    first.wait_for("passive view still on primary", WAIT, |p| {
+        p.shown("visible in both views") && p.shown("to director ·")
     });
     first.quit();
-    director_text(&w, &mut cli, &d, "one view quit", "still an active view");
-    cli.idle(&d);
-    quiet(&w, 0);
-
-    question(
-        &w,
-        "director",
-        "question during activity",
-        "attention-color",
-    );
-    send(&mut cli, &d, "question during activity");
-    assert_eq!(titles(&w, 1), ["Director needs input"]);
-    second.wait_for("Inbox title for live question", WAIT, |p| {
-        p.output_contains(b"demi (1)")
-    });
-    answer(&mut cli, &d);
-    cli.idle(&d);
-    quiet(&w, 1);
-
-    second.key(b"\x07"); // Ctrl+g hands the terminal to $EDITOR.
-    assert!(
-        wait(|| ready.is_file()),
-        "external editor did not take the terminal"
-    );
-    director_text(
-        &w,
-        &mut cli,
-        &d,
-        "while terminal is borrowed",
-        "handoff result",
-    );
-    assert_eq!(titles(&w, 2)[1], "Director settled");
-    second.key(b"\r"); // finish read(1) in the editor, not input to Demi
-    second.wait_for("terminal returned", WAIT, |p| p.shown("handoff result"));
-    director_text(
-        &w,
-        &mut cli,
-        &d,
-        "after terminal return",
-        "no new input on return",
-    );
-    assert_eq!(titles(&w, 3)[2], "Director settled");
-
-    second.key(b"x");
-    second.wait_for("active view before hangup", WAIT, |p| {
-        p.shown("draft in second viewx")
-    });
-    second.hangup();
-    quiet(&w, 3); // Losing the last active PTY doesn't replay either skipped turn.
-    let mut replacement = owner_tui(&w, &[]);
-    director_text(&w, &mut cli, &d, "after PTY hangup", "new passive view");
-    assert_eq!(titles(&w, 4)[3], "Director settled");
-
-    replacement.key(b"iurgent routes still work");
-    replacement.wait_for("active replacement", WAIT, |p| {
-        p.shown("urgent routes still work")
-    });
-    failed(&w, "director", "active failure", "internal details", true);
-    send(&mut cli, &d, "active failure");
-    assert_eq!(titles(&w, 5)[4], "Director error");
-    cli.idle(&d);
-    failed(
-        &w,
-        "director",
-        "active limit",
-        "You have hit your ChatGPT usage limit (Plus plan). Try again in ~5 min.",
-        false,
-    );
-    send(&mut cli, &d, "active limit");
-    assert_eq!(titles(&w, 6)[5], "Director rate limited");
-    quiet(&w, 6);
-    replacement.quit();
 }
 
 #[test]
-fn ntfy_tui_can_report_and_clear_attention_while_a_command_is_in_flight() {
-    let mut w = ntfy_world();
-    w.config(format!("{NTFY}settled_active_grace_seconds = 8\n"));
-    let compact = w.pi_gate("hold the TUI's command worker during terminal handoff");
-    w.expect_case("director", vec![json!({"expect":{"type":"compact"},"emit":[
-        {"record":{"type":"compaction_start","reason":"manual"}},
-        {"wait":compact.path()},
-        {"record":{"type":"compaction_end","reason":"manual","aborted":false,"willRetry":false,"result":{"summary":"done","tokensBefore":10,"estimatedTokensAfter":2}}},
-        {"reply":{"success":true,"data":{"tokensBefore":10,"estimatedTokensAfter":2}}}
-    ]})]);
-    w.start();
-    let mut cli = w.client();
+fn ntfy_tui_reports_fresh_input_and_clear_on_its_feed_during_compact() {
+    use nix::sys::time::TimeValLike;
+    use nix::time::{ClockId, clock_gettime};
+
+    let monotonic_ms = || {
+        u64::try_from(
+            clock_gettime(ClockId::CLOCK_MONOTONIC)
+                .unwrap()
+                .num_milliseconds(),
+        )
+        .unwrap()
+    };
+    let w = World::new();
+    let peer = pty::ScriptedPeer::start(&w, "compact-input");
     let ready = w.path("editor-ready");
-    let mut tui = owner_tui(
+    let mut tui = TuiPty::spawn(
         &w,
+        28,
+        110,
         &[
+            ("TERM", "xterm-256color"),
             (
                 "EDITOR",
                 "sh -c ': > \"$NTFY_EDITOR_READY\"; IFS= read -r line'",
@@ -450,47 +369,74 @@ fn ntfy_tui_can_report_and_clear_attention_while_a_command_is_in_flight() {
             ("NTFY_EDITOR_READY", ready.to_str().unwrap()),
         ],
     );
-    let peer = cli.id("director.create", json!({"name":"peer"}));
-    tui.key(b"i/compact\r");
-    let compact_reply = compact.wait_for_peer();
-    tui.wait_for("active compact", WAIT, |p| p.shown("Compacting director"));
-    // Let the input that started /compact expire, while that command stays
-    // blocked. Only the new input while the host is busy can suppress now.
-    quiet_for(&w, 0, Duration::from_secs(9));
+    tui.wait_for("director chat", WAIT, |p| p.shown("to w1 ·"));
+    tui.key(&[pty::ESC, b"i/compact\r"].concat());
+    tui.wait_for("compact request held by the peer", WAIT, |p| {
+        p.shown("Compacting w1") && peer.call_count("agents.compact") == 1
+    });
 
+    // The compact receipt is gated. Any eligible tick strictly after this
+    // cutoff cannot be the /compact input, even if its frame arrived late.
+    let cutoff = monotonic_ms();
+    assert!(wait(|| monotonic_ms() > cutoff));
     tui.key(b"typing during compact");
     tui.wait_for("draft during compact", WAIT, |p| {
         p.shown("typing during compact")
     });
-    director_text(
-        &w,
-        &mut cli,
-        &peer,
-        "while active",
-        "peer result suppressed",
+    let presence = |tick: Value| {
+        json!({
+            "jsonrpc":"2.0", "method":"tui.presence",
+            "params":{"settledInput":{"lastInputMonotonicMs":tick}},
+        })
+    };
+    let input_tick = |frame: &Value| {
+        frame["params"]["settledInput"]["lastInputMonotonicMs"]
+            .as_u64()
+            .filter(|&tick| *frame == presence(json!(tick)))
+    };
+    assert!(
+        wait(|| peer
+            .input_frames()
+            .iter()
+            .any(|frame| { input_tick(frame).is_some_and(|tick| tick > cutoff) })),
+        "no fresh input notification on the subscribed socket: {:?}",
+        peer.input_frames()
     );
-    cli.idle(&peer);
-    quiet(&w, 0);
 
-    tui.key(b"\x07");
+    tui.key(b"\x07"); // Ctrl+g hands the terminal to $EDITOR.
     assert!(
         wait(|| ready.is_file()),
         "external editor did not take the terminal"
     );
-    director_text(
-        &w,
-        &mut cli,
-        &peer,
-        "while editor active",
-        "peer result should push",
+    assert!(
+        wait(|| peer.input_frames().last() == Some(&presence(Value::Null))),
+        "no clear notification on the subscribed socket: {:?}",
+        peer.input_frames()
     );
-    assert_eq!(titles(&w, 1), ["Director settled"]);
-    assert!(calls(&w)[0].body.starts_with("peer: "));
-    tui.key(b"\r");
-    compact_reply.release();
-    tui.wait_for("compaction reply after return", WAIT, |p| {
-        p.shown("Compacted director")
+
+    let through_clear = peer.input_frames().len();
+    tui.key(b"\r"); // return from the editor before expecting a repaint
+    peer.release();
+    tui.wait_for("compaction receipt after return", WAIT, |p| {
+        p.shown("Compacted w1")
     });
+    // The next deliberate input fences the passive return on the same socket.
+    // An extra report from the handoff/return would precede this newer tick.
+    let returned = monotonic_ms();
+    assert!(wait(|| monotonic_ms() > returned));
+    tui.key(b"x");
+    assert!(wait(|| peer.input_frames().len() > through_clear));
+    assert!(
+        input_tick(&peer.input_frames()[through_clear]).is_some_and(|tick| tick > returned),
+        "the first report after clear should be the new key, not editor return: {:?}",
+        peer.input_frames()
+    );
+    assert_eq!(peer.call_count("agents.compact"), 1);
+    assert_eq!(
+        peer.call_count("events.subscribe"),
+        1,
+        "input and clear used the same live feed"
+    );
     tui.quit();
 }
 
@@ -700,20 +646,26 @@ fn ntfy_idle_is_scoped_to_the_director_tree_and_ignores_unrelated_worker_attenti
     director_text(&w, &mut c, &d, "quick", "finished");
     c.idle(&d);
     assert_eq!(titles(&w, 1), ["Director settled"]);
+    let original = c.ok("agents.result", json!({"id":d}));
+    assert_eq!(original["turn"], 1);
     answer(&mut c, &worker);
     c.idle(&worker);
+    assert_eq!(c.ok("agents.result", json!({"id":worker}))["text"], "red");
     w.expect_prompt("another unrelated worker turn", "done separately");
     send(&mut c, &worker, "another unrelated worker turn");
     c.idle(&worker);
-    quiet(&w, 1);
-    // Passive session statistics are not new work.
-    for _ in 0..3 {
-        c.ok(
-            "agents.control",
-            json!({"id": d, "action": {"kind": "session_stats"}}),
-        );
-    }
-    // An interrupted run is not a successful finish.
+    let unrelated = c.ok("agents.result", json!({"id":worker}));
+    assert_eq!(unrelated["turn"], 2);
+    assert_eq!(unrelated["text"], "done separately");
+
+    // Keep actual stats and abort RPC/codec traffic, while the service test
+    // observes rearming decisions through the full debounce window.
+    let stats = c.ok(
+        "agents.control",
+        json!({"id":d,"action":{"kind":"session_stats"}}),
+    );
+    assert_eq!(stats["kind"], "session_stats");
+    assert_eq!(c.ok("agents.result", json!({"id":d})), original);
     w.expect_case("director", vec![working("interrupted work"),
         json!({"expect":{"type":"clear_queue"},"emit":[{"reply":{"success":true,"data":{"steering":[],"followUp":[]}}}]}),
         json!({"expect":{"type":"abort"},"emit":[
@@ -726,19 +678,29 @@ fn ntfy_idle_is_scoped_to_the_director_tree_and_ignores_unrelated_worker_attenti
     c.working(&d);
     c.ok("agents.interrupt", json!({"id": d}));
     c.idle(&d);
-    quiet(&w, 1);
+    let aborted = c.ok("agents.result", json!({"id":d}));
+    assert_eq!(aborted["turn"], 2);
+    assert_eq!(aborted["status"], "aborted");
+
+    director_text(&w, &mut c, &d, "new successful turn", "finished again");
+    c.idle(&d);
+    let fresh = c.ok("agents.result", json!({"id":d}));
+    assert_eq!(fresh["turn"], 3);
+    assert_eq!(fresh["status"], "done");
+    assert_eq!(fresh["text"], "finished again");
+    assert_eq!(titles(&w, 2), ["Director settled", "Director settled"]);
 }
 
 #[test]
-fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_when_it_settles_without_a_director_turn() {
+fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_after_the_owner_claim() {
     let mut w = ntfy_world();
     w.config(NTFY);
     w.start();
     let mut c = w.client();
     let d = ensure_director(&mut c);
 
-    // Keep the parent busy while it delegates, then park it. This keeps
-    // the descendant in the director's tree without running a relay turn.
+    // Keep the parent busy while it delegates, then kill its process. This
+    // keeps the descendant in the tree without running a relay turn.
     w.expect_case("worker", vec![working("parent holds open")]);
     let mut from_director = w.agent_client(&d);
     let parent = from_director.id(
@@ -757,6 +719,7 @@ fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_when_it_settles_without_a_di
     });
     c.working(&parent);
     c.ok("agents.stop", json!({"id":parent, "mode":"kill"}));
+    assert_eq!(c.row(&parent)["lifecycle"]["state"], "stopped");
 
     // The director's successful finish cannot notify while a descendant is
     // active, even though its own row is idle.
@@ -768,50 +731,105 @@ fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_when_it_settles_without_a_di
         "director is done",
     );
     c.idle(&d);
-    quiet_for(&w, 0, Duration::from_millis(2500));
+    let root_result = c.ok("agents.result", json!({"id":d}));
+    assert_eq!(root_result["turn"], 1);
     answer(&mut c, &delegate);
     c.idle(&delegate);
 
-    // Claim the descendant's owed result as the owner. That clears the final
-    // pending route without producing another director turn.
-    let result = c.ok("agents.wait", json!({"timeoutMs":1000}));
+    // Observe the exact durable debt before and after the one real pre-claim
+    // window. A public Idle row alone doesn't prove anything is still owed.
+    let read_delivery = || {
+        sql(
+            &w,
+            &format!(
+                "SELECT id, state FROM deliveries WHERE worker_id='{delegate}' AND parent_id='{parent}' AND launch_n=1 AND turn=1"
+            ),
+        )
+    };
+    let pending = read_delivery();
+    assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
+    let delivery_id = pending[0][0].as_str().unwrap();
+    assert_eq!(pending, json!([[delivery_id, "pending"]]));
+    quiet_for(&w, 0, Duration::from_millis(2500));
+    assert_eq!(read_delivery(), pending);
+
+    let result = c.ok("agents.wait", json!({"ids":[delegate],"timeoutMs":1000}));
     let deliveries = result["deliveries"].as_array().unwrap();
-    assert!(
-        deliveries
-            .iter()
-            .any(|delivery| delivery["workerId"] == delegate)
-    );
-    assert_eq!(c.ok("agents.result", json!({"id":d}))["turn"], 1);
+    assert_eq!(deliveries.len(), 1, "only the selected delegate is claimed");
+    assert_eq!(deliveries[0]["id"], delivery_id);
+    assert_eq!(deliveries[0]["workerId"], delegate);
+    assert_eq!(deliveries[0]["parentId"], parent);
+    assert_eq!(deliveries[0]["turn"], 1);
+    assert_eq!(deliveries[0]["status"], "done");
+    assert_eq!(deliveries[0]["text"], "red");
+    // No state-changing director RPC intervenes between claim and curl.
     assert_eq!(titles(&w, 1), ["Director settled"]);
-    quiet(&w, 1);
+    assert_eq!(
+        calls(&w)[0].body,
+        "director: finished; no agents have work in progress."
+    );
+    assert_eq!(read_delivery(), json!([[delivery_id, "claimed"]]));
+    assert_eq!(c.ok("agents.result", json!({"id":d})), root_result);
+}
+
+fn settle_before_push_is_configured(w: &World, c: &mut Client, id: &str) {
+    director_text(w, c, id, "done before push was configured", "already done");
+    c.idle(id);
+    let done = c.ok("agents.result", json!({"id":id}));
+    assert_eq!(done["turn"], 1);
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["text"], "already done");
 }
 
 #[test]
-fn ntfy_restart_is_silent_about_old_results_and_requests_without_config_none_run() {
+fn ntfy_requires_config_to_push_a_completed_turn() {
+    let mut w = ntfy_world();
+    w.start();
+    let mut c = w.client();
+    let d = ensure_director(&mut c);
+    settle_before_push_is_configured(&w, &mut c, &d);
+    // Exercise the real daemon's absent-config default across the idle settle
+    // horizon, not just a PushService with its config already set to None.
+    quiet(&w, 0);
+
+    // Only after observing silence, prove the same private PATH's recorder
+    // runs and writes to this World's log. No real curl is on that PATH.
+    let args = [
+        "--header",
+        "Title: recorder check",
+        "--url",
+        "http://127.0.0.1/recorder-check",
+    ];
+    let output = w
+        .cmd("curl")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"200");
+    let recorded = calls(&w);
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].args, args);
+}
+
+#[test]
+fn ntfy_restart_is_silent_about_old_results_and_requests() {
     let mut w = ntfy_world();
     w.start();
     let mut c = w.client();
     let d = ensure_director(&mut c);
     let director_dir = w.agent_dir(&d);
     let first_pid = common::pi_pid(&w, &d, 1);
-    director_text(
-        &w,
-        &mut c,
-        &d,
-        "done before push was configured",
-        "already done",
-    );
-    c.idle(&d);
-    quiet(&w, 0);
+    settle_before_push_is_configured(&w, &mut c, &d);
 
     w.config(NTFY);
     w.restart();
     let mut c = w.client();
     common::wait_for_child_exit(first_pid);
     assert_eq!(c.row(&d)["lifecycle"]["state"], "interrupted");
-    assert!(!director_dir.join("launch.2.json").exists());
-    quiet(&w, 0);
     failed(&w, "director", "error after restart", "boom", false);
+    assert!(!director_dir.join("launch.2.json").exists());
     send(&mut c, &d, "error after restart");
     assert_eq!(titles(&w, 1), ["Director error"]);
     c.idle(&d);
@@ -825,7 +843,7 @@ fn ntfy_restart_is_silent_about_old_results_and_requests_without_config_none_run
         ]
     })]);
     send(&mut c, &d, task);
-    assert_eq!(titles(&w, 2)[1], "Director needs input");
+    assert_eq!(titles(&w, 2), ["Director error", "Director needs input"]);
     let second_pid = common::pi_pid(&w, &d, 2);
 
     // Neither the old question nor the error is new after a restart, and
@@ -839,9 +857,12 @@ fn ntfy_restart_is_silent_about_old_results_and_requests_without_config_none_run
     assert_eq!(restored["lifecycle"]["state"], "interrupted");
     assert_eq!(restored["openRequests"], 0);
     assert_eq!(c.ok("requests.list", json!({"agentId":d})), json!([]));
-    assert_eq!(c.ok("agents.result", json!({"id":d}))["turn"], 2);
-    assert!(!director_dir.join("launch.3.json").exists());
+    let historical = c.ok("agents.result", json!({"id":d}));
+    assert_eq!(historical["turn"], 2);
+    // One actual startup observation; check all historical keys separately
+    // against a fresh PushService's snapshot of a reopened registry.
     quiet(&w, 2);
+    assert!(!director_dir.join("launch.3.json").exists());
 
     let fresh = c.id("director.new", json!({}));
     assert_ne!(fresh, d);
@@ -855,7 +876,10 @@ fn ntfy_restart_is_silent_about_old_results_and_requests_without_config_none_run
         "settled after restart",
     );
     c.idle(&fresh);
-    assert_eq!(titles(&w, 3)[2], "Director settled");
+    assert_eq!(
+        titles(&w, 3),
+        ["Director error", "Director needs input", "Director settled"]
+    );
     assert_eq!(
         calls(&w)[2].body,
         "Demi: finished; no agents have work in progress."
@@ -863,7 +887,7 @@ fn ntfy_restart_is_silent_about_old_results_and_requests_without_config_none_run
     let settled = c.ok("agents.result", json!({"id":fresh}));
     assert_eq!(settled["turn"], 1);
     assert_eq!(settled["text"], "settled after restart");
-    assert_eq!(c.ok("agents.result", json!({"id":d}))["turn"], 2);
+    assert_eq!(c.ok("agents.result", json!({"id":d})), historical);
     assert!(director_dir.join("events.1.log").exists());
     assert!(director_dir.join("events.2.log").exists());
     assert!(!director_dir.join("launch.3.json").exists());

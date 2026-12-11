@@ -528,10 +528,7 @@ fn dequeue_via_owner_rpc_preserves_a_pending_confirmation() {
 
 #[test]
 fn model_cli_control_uses_current_pi_rpc_shapes() {
-    let world = World::sandbox();
-    let initial_idle = world.pi_gate("post-turn idle probe before listing models");
-    let fake2_idle = world.pi_gate("post-turn idle probe before switching back");
-    let final_idle = world.pi_gate("post-turn idle probe before teardown");
+    let mut world = World::sandbox();
     let mut telemetry = common::pi_telemetry();
     telemetry.as_array_mut().unwrap().retain(|exchange| {
         exchange["expect"]["type"] != "get_state"
@@ -557,101 +554,86 @@ fn model_cli_control_uses_current_pi_rpc_shapes() {
             json!({"success":true,"data":{"model":{"provider":"fake","id":model},"thinkingLevel":thinking,"isStreaming":false,"isCompacting":false,"pendingMessageCount":0}}),
         )
     };
-    let gated_idle = |model, gate: &common::PiGate| {
-        let mut probe = state(model, "minimal");
-        probe["emit"]
-            .as_array_mut()
-            .unwrap()
-            .insert(0, json!({"wait":gate.path()}));
-        probe
-    };
-    let session_stats = |window| {
+    let session_stats = |window, used| {
         rpc_reply(
             json!({"type":"get_session_stats"}),
-            json!({"success":true,"data":{"tokens":{"input":10,"output":2,"cacheRead":0,"cacheWrite":0,"total":12},"contextUsage":{"tokens":12,"contextWindow":window,"percent":1.0}}}),
+            json!({"success":true,"data":{"tokens":{"input":10,"output":2,"cacheRead":0,"cacheWrite":0,"total":12},"contextUsage":{"tokens":used,"contextWindow":window,"percent":1.0}}}),
         )
     };
-    world.scripted(json!({"reusable":telemetry,"steps":[
-        state("fake-1", "minimal"),
-        common::pi_text_exchange("open controls", "ready"),
-        session_stats(100_000),
-        gated_idle("fake-1", &initial_idle),
-        models(),
-        levels(),
-        state("fake-1", "minimal"),
-        rpc_reply(
-            json!({"type":"set_model","provider":"fake","modelId":"fake-2"}),
-            json!({"success":true,"data":{"provider":"fake","id":"fake-2"}}),
-        ),
-        state("fake-2", "minimal"),
-        common::pi_text_exchange("after fake/fake-2", "ok: after fake/fake-2"),
-        session_stats(200_000),
-        gated_idle("fake-2", &fake2_idle),
-        rpc_reply(
-            json!({"type":"set_model","provider":"fake","modelId":"fake-1"}),
-            json!({"success":true,"data":{"provider":"fake","id":"fake-1"}}),
-        ),
-        state("fake-1", "minimal"),
-        common::pi_text_exchange("after fake/fake-1", "ok: after fake/fake-1"),
-        session_stats(100_000),
-        gated_idle("fake-1", &final_idle)
-    ]}));
-    world.ok(&["agent", "dispatch", "open controls"]);
-    let worker = world.idle("w1");
-    let log = world
-        .agent_dir(worker["id"].as_str().unwrap())
-        .join("events.1.log");
-    let state_replies = || {
-        fs::read_to_string(&log)
-            .unwrap()
-            .matches("\"command\":\"get_state\"")
-            .count()
-    };
-    let observe_idle = |probe: common::PiGate| {
-        let release = probe.wait_for_peer();
-        let previous = state_replies();
-        release.release();
-        assert!(wait(|| state_replies() > previous), "idle probe reply");
-    };
-    // Each turn invalidates the previous idle sample. Observe the periodic
-    // probe's reply before issuing ordered model controls or ending the test.
-    observe_idle(initial_idle);
+    // Model controls use the same RPCs for both roles. The primary director
+    // lets us test that exchange without ordering it against worker auto-park probes.
+    world.scripted_role(
+        "director",
+        json!({"reusable":telemetry,"steps":[
+            state("fake-1", "minimal"),
+            common::pi_text_exchange("open controls", "ready"),
+            session_stats(100_000, 12),
+            models(),
+            levels(),
+            state("fake-1", "minimal"),
+            rpc_reply(
+                json!({"type":"set_model","provider":"fake","modelId":"fake-2"}),
+                json!({"success":true,"data":{"provider":"fake","id":"fake-2"}}),
+            ),
+            state("fake-2", "minimal"),
+            common::pi_text_exchange("after fake/fake-2", "ok: after fake/fake-2"),
+            session_stats(200_000, 24),
+            rpc_reply(
+                json!({"type":"set_model","provider":"fake","modelId":"fake-1"}),
+                json!({"success":true,"data":{"provider":"fake","id":"fake-1"}}),
+            ),
+            state("fake-1", "minimal"),
+            common::pi_text_exchange("after fake/fake-1", "ok: after fake/fake-1"),
+            session_stats(100_000, 36)
+        ]}),
+    );
+    world.start_daemon(&[]);
+    let id = common::ensure_director(&mut world.client());
+    let director = "director";
+    assert_eq!(world.row(director)["id"], id);
 
-    let listed = world.ok(&["data", "models", "w1"]);
-    assert!(listed.contains("w1: current model fake/fake-1"), "{listed}");
+    let send_and_observe = |prompt, reply, model, window, used| {
+        world.ok(&["message", "send", director, prompt]);
+        // The distinct usage sample proves this turn's post-settlement stats
+        // reply arrived; an idle row on its own could still describe the last turn.
+        world.until(director, "observe settled turn and fresh context", |row| {
+            row["lifecycle"]["state"] == "running"
+                && row["status"] == "idle"
+                && row["model"] == model
+                && row["usage"]["context"]["window"] == window
+                && row["usage"]["context"]["used"] == used
+        });
+        let transcript = world.ok(&["data", "transcript", director]);
+        assert!(transcript.lines().any(|line| line == reply), "{transcript}");
+    };
+    send_and_observe("open controls", "ready", "fake/fake-1", 100_000, 12);
+
+    let listed = world.ok(&["data", "models", director]);
+    assert!(
+        listed.contains("director: current model fake/fake-1"),
+        "{listed}"
+    );
     assert!(listed.contains("fake/fake-2"), "{listed}");
-    let changed = world.ok(&["data", "models", "w1", "fake/fake-2"]);
-    assert!(changed.contains("w1: model fake/fake-2"), "{changed}");
-
-    world.ok(&["message", "send", "w1", "after fake/fake-2"]);
-    let fake2 = world.until("w1", "observe fake-2 context", |row| {
-        row["status"] == "idle"
-            && row["model"] == "fake/fake-2"
-            && row["usage"]["context"]["window"] == 200_000
-    });
-    assert_eq!(fake2["usage"]["context"]["window"], 200_000);
-    assert!(
-        world
-            .ok(&["data", "transcript", "w1"])
-            .contains("ok: after fake/fake-2")
+    let changed = world.ok(&["data", "models", director, "fake/fake-2"]);
+    assert!(changed.contains("director: model fake/fake-2"), "{changed}");
+    send_and_observe(
+        "after fake/fake-2",
+        "ok: after fake/fake-2",
+        "fake/fake-2",
+        200_000,
+        24,
     );
-    observe_idle(fake2_idle);
 
-    let changed = world.ok(&["data", "models", "w1", "fake/fake-1"]);
-    assert!(changed.contains("w1: model fake/fake-1"), "{changed}");
-    world.ok(&["message", "send", "w1", "after fake/fake-1"]);
-    let fake1 = world.until("w1", "observe fake-1 context", |row| {
-        row["status"] == "idle"
-            && row["model"] == "fake/fake-1"
-            && row["usage"]["context"]["window"] == 100_000
-    });
-    assert_eq!(fake1["usage"]["context"]["window"], 100_000);
-    assert!(
-        world
-            .ok(&["data", "transcript", "w1"])
-            .contains("ok: after fake/fake-1")
+    let changed = world.ok(&["data", "models", director, "fake/fake-1"]);
+    assert!(changed.contains("director: model fake/fake-1"), "{changed}");
+    send_and_observe(
+        "after fake/fake-1",
+        "ok: after fake/fake-1",
+        "fake/fake-1",
+        100_000,
+        36,
     );
-    observe_idle(final_idle);
+    world.stop_daemon();
 }
 
 #[test]

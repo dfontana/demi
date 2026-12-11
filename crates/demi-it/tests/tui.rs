@@ -340,7 +340,7 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
 }
 
 #[test]
-fn nested_leader_popups_escape_timeout_and_reject_old_destructive_keys() {
+fn nested_leader_popups_escape_and_reject_old_destructive_keys() {
     let (world, peer, mut terminal) = adversarial_world("leader", 28, 110);
     terminal.key(b"ichord draft\x1b[27u");
     wait_shown(&mut terminal, "chord draft");
@@ -388,28 +388,6 @@ fn nested_leader_popups_escape_timeout_and_reject_old_destructive_keys() {
         );
     }
 
-    terminal.key(b" ");
-    terminal.wait_for("root leader popup", WAIT, |t| t.shown("o Operations"));
-    terminal.key(b"o");
-    terminal.wait_for("Operations submenu before timeout", WAIT, |t| {
-        t.shown("Space o · Operations")
-    });
-    terminal.wait_for("Operations submenu timeout", Duration::from_secs(18), |t| {
-        !t.shown("Space o · Operations") && !t.shown("o Operations") && t.shown("to w1 ·")
-    });
-    // The first key after expiry is routed to the editor, not interpreted as
-    // a delayed kill chord.
-    terminal.key(b"k");
-    terminal.collect(Duration::from_millis(200));
-    assert!(terminal.shown("chord draft"));
-    assert!(!terminal.shown("Kill w1 now?") && !terminal.shown("Delete agent"));
-    assert!(peer.interrupts().is_empty() && peer.begins().is_empty());
-    assert!(
-        !peer
-            .calls()
-            .iter()
-            .any(|call| matches!(call.as_str(), "agents.stop" | "agents.remove"))
-    );
     quit_case(&world, &mut terminal);
 }
 
@@ -885,7 +863,7 @@ fn pending_send_keeps_new_draft_and_never_duplicates() {
 }
 
 #[test]
-fn lost_send_receipt_keeps_a_check_after_notice_expiry_and_reconnect() {
+fn lost_send_receipt_keeps_a_check_after_reconnect() {
     let (world, peer, mut terminal) = adversarial_world("feedback-recovery", 12, 40);
     terminal.key(b"iprivate owner draft\r");
     terminal.wait_for("the submitted draft and named Send progress", WAIT, |t| {
@@ -898,29 +876,32 @@ fn lost_send_receipt_keeps_a_check_after_notice_expiry_and_reconnect() {
     wait_shown(&mut terminal, "Error: Send to w1 not confirmed");
     terminal.key(b"m");
     wait_shown(&mut terminal, "Message · esc close");
+    let subscriptions = peer.call_count("events.subscribe");
+    let transcripts = peer.call_count("transcript.get");
     peer.disconnect_first_subscriber();
-    terminal.wait_for("subscription reconnects while reading", WAIT, |_| {
-        peer.call_count("events.subscribe") > 1
-    });
-    // Exercise one real banner deadline end-to-end. The unit test drives
-    // boundaries 9.999s and 10s without a terminal or sleeps.
-    terminal.collect(Duration::from_secs(11));
-    assert!(
-        terminal.shown("Error: Send to w1 not confirmed"),
-        "{}",
-        terminal.screen()
+    terminal.wait_for(
+        "replacement feed and transcript read behind the reader",
+        WAIT,
+        |t| {
+            peer.call_count("events.subscribe") > subscriptions
+                && peer.call_count("transcript.get") > transcripts
+                && t.shown("Message · esc close")
+                && t.shown("Error: Send to w1 not confirmed")
+        },
     );
     terminal.key(b"q");
-    assert!(!terminal.shown("Quit Demi TUI?"));
-    terminal.key(b"\x1b[27u");
-    terminal.wait_for("reader closes, only Check remains", WAIT, |t| {
-        t.shown("Check: send to w1")
-            && t.shown("private owner draft")
-            && !t.shown("Error: Send to w1 not confirmed")
-    });
-    terminal.key(b"m");
-    assert!(!terminal.shown("Message · esc close"));
-    terminal.key(b"\x1b[27u"); // Return from the editor's ordinary `m` prefix.
+    terminal.collect(Duration::from_millis(100));
+    assert!(terminal.shown("Message · esc close") && !terminal.shown("Quit Demi TUI?"));
+    terminal.key(pty::ESC);
+    terminal.wait_for(
+        "Esc closes the reader and keeps Check and the draft",
+        WAIT,
+        |t| {
+            !t.shown("Message · esc close")
+                && t.shown("Check: send to w1")
+                && t.shown("private owner draft")
+        },
+    );
     terminal.key(b" l");
     wait_shown(&mut terminal, "Issue details");
     let terminal_entries = count_bytes(terminal.output(), b"\x1b[>7u");
@@ -936,7 +917,10 @@ fn lost_send_receipt_keeps_a_check_after_notice_expiry_and_reconnect() {
     terminal.wait_for("dismissal leaves the draft unchanged", WAIT, |t| {
         !t.shown("Check: send to w1") && t.shown("private owner draft")
     });
-    assert_eq!(peer.sent().len(), 1, "recovery must never replay");
+    let sent = peer.sent();
+    assert_eq!(sent.len(), 1, "recovery must never replay");
+    assert_eq!(sent[0]["id"], "w1");
+    assert_eq!(sent[0]["text"], "private owner draft");
     quit_case(&world, &mut terminal);
 }
 

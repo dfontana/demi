@@ -13,12 +13,13 @@ path = "src/bin/demi-it.rs"
 
 [dependencies]
 demi = { path = "../demi" }
+demi-daemon = { path = "../demi-daemon", features = ["integration-test-support"] }
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
 demi-protocol = { path = "../demi-protocol" }
-nix = { workspace = true, features = ["poll"] }
+nix = { workspace = true, features = ["poll", "time"] }
 portable-pty = "=0.9.0"
 tempfile.workspace = true
 unicode-width.workspace = true

@@ -3,8 +3,7 @@
 use demi_protocol::daemon::RpcError;
 use serde_json::{Value, json};
 
-mod common;
-use common::{Client, World, ensure_director, sql};
+use crate::common::{Client, World, ensure_director, sql};
 
 fn worker(world: &World, caller: &mut Client, name: &str) -> String {
     let id = caller.id(

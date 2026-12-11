@@ -750,6 +750,20 @@ fn quiet_chat_folds_messages_and_preserves_composer_receipts_and_presentation() 
 
 #[test]
 fn dispatch_prompt_stays_open_while_clicking_exact_reply_markers_across_views() {
+    fn choose_atlas(tui: &mut TuiPty) {
+        tui.key(OPEN_PROJECTS);
+        show(tui, PICKER);
+        tui.key(b"j");
+        // Atlas can also be visible in the transcript. Match the selection
+        // marker and lead name on the same bordered picker row before Enter.
+        let selected = format!("│› · {LEAD} ");
+        tui.wait_for("Atlas highlighted in the Projects picker", WAIT, |t| {
+            t.shown(PICKER) && t.screen_rows().iter().any(|row| row.contains(&selected))
+        });
+        tui.key(b"\r");
+        show(tui, &format!("to {LEAD} ·"));
+    }
+
     let mut world = World::sandbox();
     world.start_daemon(&[]);
     let mut owner = world.client();
@@ -777,7 +791,10 @@ fn dispatch_prompt_stays_open_while_clicking_exact_reply_markers_across_views() 
     owner.idle(&root);
 
     let mut tui = open_tui(&world);
-    choose_project(&mut tui, b"j\r", LEAD);
+    // The picker snapshots its rows when it opens. In this single-lead
+    // fixture the New pill means the TUI has learned Atlas's project row.
+    show(&mut tui, "New · General");
+    choose_atlas(&mut tui);
     wait_clear(&mut tui, &mut owner, &root, &lead, reply);
     show(&mut tui, "│ Unread · Atlas");
     show(&mut tui, task);
@@ -832,7 +849,7 @@ fn dispatch_prompt_stays_open_while_clicking_exact_reply_markers_across_views() 
 
     let mut owner = world.client();
     let mut restarted = open_tui(&world);
-    choose_project(&mut restarted, b"j\r", LEAD);
+    choose_atlas(&mut restarted);
     show_presentation(&mut restarted, "All ·");
     show(&mut restarted, "│ Unread · Atlas");
     show(&mut restarted, task);

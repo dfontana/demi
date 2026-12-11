@@ -11,7 +11,6 @@ use ratatui::text::Line;
 mod acp;
 mod prose;
 mod regression;
-mod stream;
 
 #[path = "../support/plain.rs"]
 mod plain_support;

@@ -250,110 +250,72 @@ fn human_wait_cap_full_relaunch_restart_and_history_never_duplicate_results() {
 }
 
 #[test]
-fn pending_wait_has_priority_atomic_claims_and_disconnected_wait_releases() {
+fn independent_director_sockets_contest_one_durable_worker_claim() {
     let mut w = World::new();
     w.limits(1, 1);
     w.start();
     let mut c = w.client();
-    let parent = seeded_director(&w, &mut c);
-    c.idle(&parent);
-    let mut owner = w.agent_client(&parent);
-    // Register a default descendants wait before dispatch. A disconnected
-    // waiter must not suppress push or claim a later result.
-    let mut gone = w.agent_client(&parent);
-    writeln!(
-        gone.w,
-        "{}",
-        json!({"jsonrpc":"2.0","id":77,"method":"agents.wait","params":{}})
-    )
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    drop(gone);
-    // Hold settlement explicitly while the competing waiters register.
-    let (worker, covered) = spawn_gated(&w, &mut owner, "covered child", "covered");
-    let mut waiter1 = w.agent_client(&parent);
-    let mut waiter2 = w.agent_client(&parent);
-    let handle1 = std::thread::spawn(move || waiter1.ok("agents.wait", json!({"timeoutMs":1200})));
-    let id2 = worker.clone();
-    let handle2 = std::thread::spawn(move || {
-        waiter2.ok("agents.wait", json!({"ids":[id2],"timeoutMs":1200}))
-    });
-    // For two independent connections the protocol gives no registration
-    // receipt. Keep the existing short window for their requests to arrive;
-    // the eventual return and persisted claim prove registration won.
-    std::thread::sleep(Duration::from_millis(100));
-    covered.release();
-    let one = handle1.join().unwrap();
-    let two = handle2.join().unwrap();
-    assert_eq!(
-        one["deliveries"].as_array().unwrap().len() + two["deliveries"].as_array().unwrap().len(),
-        1
-    );
+    let parent = ensure_director(&mut c);
+    // A real interactive parent holds pushes until its current turn ends.
+    // That lets two independent director-bound sockets contest an already-durable result.
+    hold_director(&w, &mut c, &parent);
+    let mut director = w.agent_client(&parent);
+    w.expect_prompt("contested child", "covered result");
+    let worker = director.spawn(&w.path("work"), "contested child");
     c.idle(&worker);
-    assert!(
-        pushes(&mut c, &parent).is_empty(),
-        "a covered pending wait wins over push"
-    );
-    assert_eq!(
+    let read_delivery = || {
         sql(
             &w,
-            "SELECT state FROM deliveries WHERE parent_id IS NOT NULL"
-        )[0][0],
-        "claimed"
-    );
-    let mut child_caller = w.agent_client(&worker);
-    let (grandchild, descendant) = spawn_gated(
-        &w,
-        &mut child_caller,
-        "descendant task",
-        "descendant result",
-    );
-    w.expect_prompt("unrelated human worker", "unrelated result");
-    let unrelated = c.spawn(&w.path("work"), "unrelated human worker");
-    let waiting = std::thread::spawn(move || owner.ok("agents.wait", json!({"timeoutMs":1000})));
-    std::thread::sleep(Duration::from_millis(100));
-    descendant.release();
-    let descendants = waiting.join().unwrap();
-    assert_eq!(descendants["deliveries"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        descendants["deliveries"][0]["workerId"], grandchild,
-        "default scope includes grandchildren but not unrelated workers"
-    );
-    assert_eq!(
-        c.ok("agents.wait", json!({"ids":[unrelated],"timeoutMs":1000}))["deliveries"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(pushes(&mut c, &worker).is_empty());
-    let mut owner = w.agent_client(&parent);
-    let (worker2, disconnect) = spawn_gated(&w, &mut owner, "settle after disconnect", "not lost");
-    declare_result(
-        &w,
-        &mut c,
-        "director",
-        &worker2,
-        1,
-        "status=\"done\"",
-        "not lost",
-    );
-    let mut pending = w.agent_client(&parent);
-    writeln!(
-        pending.w,
-        "{}",
-        json!({"jsonrpc":"2.0","id":88,"method":"agents.wait","params":{"ids":[worker2]}})
-    )
-    .unwrap();
-    std::thread::sleep(Duration::from_millis(75));
-    drop(pending);
-    disconnect.release();
+            &format!(
+                "SELECT id, state FROM deliveries WHERE worker_id='{worker}' AND parent_id='{parent}' AND launch_n=1 AND turn=1"
+            ),
+        )
+    };
+    let pending = read_delivery();
+    let [row] = pending.as_array().unwrap().as_slice() else {
+        panic!("expected one durable child result: {pending}")
+    };
+    let id = row[0].as_str().unwrap();
+    assert_eq!(pending, json!([[id, "pending"]]));
+    assert_eq!(c.row(&parent)["status"], "waiting_input");
+
+    let mut any = w.agent_client(&parent);
+    let mut exact = w.agent_client(&parent);
+    let start = std::sync::Barrier::new(2);
+    let replies = std::thread::scope(|threads| {
+        let default = threads.spawn(|| {
+            start.wait();
+            any.ok("agents.wait", json!({"timeoutMs":1200}))
+        });
+        let scoped = threads.spawn(|| {
+            start.wait();
+            exact.ok("agents.wait", json!({"ids":[worker],"timeoutMs":1200}))
+        });
+        [default.join().unwrap(), scoped.join().unwrap()]
+    });
+    let deliveries = replies
+        .iter()
+        .flat_map(|r| r["deliveries"].as_array().unwrap())
+        .collect::<Vec<_>>();
+    let [claimed] = deliveries.as_slice() else {
+        panic!("exactly one socket must receive the claim: {replies:?}")
+    };
+    assert_eq!(claimed["id"], id);
+    assert_eq!(claimed["workerId"], worker);
+    assert_eq!(claimed["parentId"], parent);
+    assert_eq!(claimed["turn"], 1);
+    assert_eq!(claimed["status"], "done");
+    assert_eq!(claimed["text"], "covered result");
     assert!(
-        wait(|| pushes(&mut c, &parent)
-            .iter()
-            .any(|text| text.contains(&worker2))),
-        "disconnect must not eat the result"
+        wait(|| read_delivery() == json!([[id, "claimed"]])),
+        "wait receipt must commit the same row"
     );
+    assert!(pushes(&mut c, &parent).is_empty());
+    release(&mut c, &parent);
+    c.idle(&parent);
+    assert_eq!(result(&mut c, &parent)["text"], "released");
+    assert_eq!(read_delivery(), json!([[id, "claimed"]]));
+    assert!(pushes(&mut c, &parent).is_empty());
 }
 
 /// Runs the dependency-free real bridge wait operation under Node against

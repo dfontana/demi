@@ -8,8 +8,7 @@ use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::daemon::RpcError;
 use serde_json::{Value, json};
 
-mod common;
-use common::{Client, World, sql, wait};
+use crate::common::{Client, World, sql, wait};
 
 fn canonical_path(path: impl AsRef<Path>) -> PathBuf {
     fs::canonicalize(path).unwrap()

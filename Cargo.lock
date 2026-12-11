@@ -852,6 +852,7 @@ name = "demi-it"
 version = "0.0.1"
 dependencies = [
  "demi",
+ "demi-daemon",
  "demi-protocol",
  "nix 0.31.3",
  "portable-pty",

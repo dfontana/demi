@@ -645,6 +645,105 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_send_retains_its_reader_and_check_at_exact_notice_expiry() {
+        use crate::app::{Focus, OperationError};
+        use crate::worker::{Completion, Work};
+
+        let id = AgentId::from("agent-a");
+        let mut app = App {
+            agents: vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "name":"agent-a", "role":"worker", "depth":0,
+                    "harness":"pi", "cwd":"/tmp", "lifecycle":{"state":"running"},
+                    "status":"idle", "openRequests":0
+                }))
+                .unwrap(),
+            ],
+            selected: Some(id.clone()),
+            editor_agent: Some(id.clone()),
+            focus: Focus::Input,
+            ..App::default()
+        };
+        app.link.connected = true;
+        let draft = "private draft";
+        app.paste(draft);
+        press(&mut app, KeyCode::Enter);
+        let Some(Work::Send(submitted)) = app.pending.take() else {
+            panic!("Enter did not submit the draft");
+        };
+        assert_eq!(submitted.id, id);
+        assert_eq!(submitted.text, draft);
+        press(&mut app, KeyCode::Esc);
+        app.complete(Completion::Sent {
+            id: submitted.id,
+            revision: submitted.revision,
+            result: Err(OperationError::Unconfirmed("receipt lost".into())),
+        });
+        let deadline = app.message.notice.as_ref().unwrap().until;
+        let banner = "Error: Send to agent-a not confirmed";
+        let render = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        assert!(render(&mut app).contains(banner));
+        press(&mut app, KeyCode::Char('m'));
+        assert_eq!(snapshot(&app), banner);
+        app.dirty = false;
+        app.tick_visual_deadlines(deadline - Duration::from_millis(1));
+        assert!(
+            app.message.available() && !app.dirty,
+            "one millisecond before expiry"
+        );
+        assert_eq!(snapshot(&app), banner);
+
+        app.tick_visual_deadlines(deadline);
+        assert!(
+            app.dirty && !app.message.available(),
+            "expire at the boundary and repaint"
+        );
+        assert_eq!(
+            snapshot(&app),
+            banner,
+            "the reader owns an immutable snapshot"
+        );
+        assert!(render(&mut app).contains(banner));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(!app.quit && app.quit_confirmation.is_none());
+        assert_eq!(snapshot(&app), banner);
+
+        press(&mut app, KeyCode::Esc);
+        let restored = render(&mut app);
+        assert!(
+            !app.message.is_open() && !restored.contains(banner),
+            "{restored}"
+        );
+        assert!(
+            restored.contains("Check: send to agent-a") && restored.contains(draft),
+            "{restored}"
+        );
+        press(&mut app, KeyCode::Char('m'));
+        assert!(!app.message.is_open(), "an expired Notice cannot reopen");
+        press(&mut app, KeyCode::Esc); // reset the editor's ordinary `m` prefix
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('l'));
+        let issues = render(&mut app);
+        assert!(
+            issues.contains("Issue details") && issues.contains("receipt lost"),
+            "{issues}"
+        );
+        assert_eq!(app.editor.text(), draft);
+        assert_eq!(app.selected, Some(id));
+        assert!(app.pending.is_none() && app.action.is_none() && !app.mutation_pending);
+    }
+
+    #[test]
     fn passive_notice_is_right_aligned_with_a_bounded_hit_area() {
         let mut app = App::default();
         let row = Rect::new(2, 3, 116, 1);

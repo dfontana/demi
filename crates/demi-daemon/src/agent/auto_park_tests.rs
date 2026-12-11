@@ -3,8 +3,13 @@ use super::super::*;
 use super::*;
 use crate::agent::connected_actor::ConnectedActor;
 use crate::daemon::test_support::{FakeDriver, question, record, settle};
+use crate::journal::Journal;
 use crate::registry::DeliveryState;
 use demi_protocol::delivery::{TurnStatus, WaitParams};
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::task::Poll;
+use tokio::io::{AsyncReadExt, DuplexStream};
 
 struct World {
     base: ConnectedActor,
@@ -61,6 +66,116 @@ impl std::ops::DerefMut for World {
     fn deref_mut(&mut self) -> &mut ConnectedActor {
         &mut self.base
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn scheduled_auto_park_uses_a_fresh_minute_after_actor_restart() {
+    fn daemon_at(path: &std::path::Path) -> Arc<Daemon> {
+        let mut d = crate::daemon::test_support::daemon(path);
+        Arc::get_mut(&mut d).unwrap().cfg.idle_park_minutes = 1;
+        assert_eq!(d.cfg.idle_park_after(), Duration::from_secs(60));
+        d
+    }
+
+    fn connect(d: &Arc<Daemon>, launch: u32) -> (Actor, DuplexStream) {
+        let id = AgentId("worker".into());
+        if launch == 1 {
+            d.reg.insert_agent(&record(id.clone())).unwrap();
+        }
+        d.reg.set_lifecycle(&id, &Lifecycle::Running).unwrap();
+        d.reg.insert_launch(&id, launch).unwrap();
+        let journal = d.cfg.paths.state.join(crate::paths::events_log(launch));
+        let (stdin, peer) = tokio::io::duplex(64);
+        let mut actor = Actor::new(d.clone(), id, Arc::default());
+        actor.codec = Some(Box::new(FakeDriver::default()));
+        actor.conn = Some(Stdio::new(
+            Journal::create(&journal).unwrap(),
+            stdin,
+            tokio::io::empty(),
+            tokio::io::empty(),
+        ));
+        (actor, peer)
+    }
+
+    // Poll the actual select loop to quiescence at each clock step. With
+    // no queued command or unscripted I/O, a ready timer cannot lose to a
+    // test command used as a barrier. EOF is the stop side-effect witness.
+    async fn poll_actor(mut actor: Pin<&mut impl Future<Output = ()>>) {
+        poll_fn(|cx| {
+            assert!(actor.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    fn stop_intent(d: &Daemon) -> Option<crate::registry::StopIntent> {
+        d.reg
+            .agent(&AgentId("worker".into()))
+            .unwrap()
+            .unwrap()
+            .stop_intent
+    }
+
+    async fn assert_parked(d: &Daemon, peer: &mut DuplexStream) {
+        let intent = stop_intent(d).expect("scheduled tick persisted park intent");
+        assert_eq!(intent.mode, StopMode::Park);
+        assert_eq!(intent.auto_park.unwrap().idle_minutes, 1);
+        let eof = tokio::time::timeout(Duration::from_millis(1), peer.read(&mut [0u8; 1]))
+            .await
+            .expect("scheduled park closed the writer's stdin")
+            .unwrap();
+        assert_eq!(eof, 0);
+    }
+
+    let control_dir = tempfile::tempdir().unwrap();
+    let control_d = daemon_at(control_dir.path());
+    let (control, mut control_peer) = connect(&control_d, 1);
+    let (_control_tx, control_rx) = mpsc::unbounded_channel();
+    let mut control = Box::pin(control.run(control_rx, Boot::Dormant));
+    let restart_dir = tempfile::tempdir().unwrap();
+    let old_d = daemon_at(restart_dir.path());
+    let (old, _old_peer) = connect(&old_d, 1);
+    let (_old_tx, old_rx) = mpsc::unbounded_channel();
+    let mut old = Box::pin(old.run(old_rx, Boot::Dormant));
+    poll_actor(control.as_mut()).await;
+    poll_actor(old.as_mut()).await;
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        poll_actor(control.as_mut()).await;
+        poll_actor(old.as_mut()).await;
+    }
+    assert!(stop_intent(&old_d).is_none());
+    drop(old);
+    drop(old_d);
+
+    // Reopen the same registry, but create a fresh actor/connection for
+    // generation two. The control actor keeps its original clock running.
+    let restarted_d = daemon_at(restart_dir.path());
+    let (restarted, mut restarted_peer) = connect(&restarted_d, 2);
+    let (_restarted_tx, restarted_rx) = mpsc::unbounded_channel();
+    let mut restarted = Box::pin(restarted.run(restarted_rx, Boot::Dormant));
+    poll_actor(restarted.as_mut()).await;
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        poll_actor(control.as_mut()).await;
+        poll_actor(restarted.as_mut()).await;
+    }
+    // 65s since both original actors started, only 50s since restart.
+    assert_parked(&control_d, &mut control_peer).await;
+    assert!(
+        stop_intent(&restarted_d).is_none(),
+        "carried over the old idle baseline"
+    );
+    tokio::time::advance(Duration::from_secs(9)).await;
+    poll_actor(restarted.as_mut()).await;
+    assert!(
+        stop_intent(&restarted_d).is_none(),
+        "parked before a fresh minute"
+    );
+    // Allow for the normal five-second sampling cadence after the boundary.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    poll_actor(restarted.as_mut()).await;
+    assert_parked(&restarted_d, &mut restarted_peer).await;
 }
 
 #[tokio::test]

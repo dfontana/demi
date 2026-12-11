@@ -1,11 +1,21 @@
-//! The real `demi` CLI, daemon, writer guard and TUI, with two test-only
-//! seams: `scripted-pi` and the desktop notification recorder.
+//! The real `demi` CLI, daemon, writer guard and TUI, with test-only entry
+//! points for the scripted peer, notification recorder and accelerated auto-park.
 
 fn main() {
     if let Some(code) = demi::try_guard_entry() {
         std::process::exit(code);
     }
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("__daemon-auto-park-test") {
+        let result = demi_daemon::Config::from_env()
+            .map(|cfg| cfg.with_idle_park_after_for_test(std::time::Duration::from_millis(500)))
+            .and_then(demi_daemon::run);
+        if let Err(error) = result {
+            eprintln!("demi-it: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Integration tests must never reach the real desktop API, even if a
     // TUI captures desktop-looking environment variables. This fake notifier
     // appends `summary<TAB>body` to `notifications.log` in the TUI's

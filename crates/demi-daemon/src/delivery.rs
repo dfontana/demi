@@ -676,7 +676,7 @@ pub fn queued_text(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::daemon::test_support::{director_record, record, scratch_daemon, settle};
     use demi_adapters::driver::Settlement;
@@ -982,6 +982,30 @@ mod tests {
         assert_eq!(mixed.text(), envelope::format_batch(&rows[..2], &requests));
     }
 
+    pub(crate) fn attach_parent(d: &Daemon, parent: &crate::registry::AgentRecord) {
+        let mut lease = crate::attach::Lease::new(&d.cfg, parent, false);
+        lease.status.state = LeaseState::Attached;
+        d.reg.save_lease(&parent.id, &lease).unwrap();
+    }
+
+    pub(crate) fn durable_delivery_state(d: &Daemon, id: &DeliveryId) -> String {
+        rusqlite::Connection::open_with_flags(
+            d.cfg.paths.db(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT state FROM deliveries WHERE id = ?1",
+            [&id.0],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    pub(crate) fn pump_once(d: &Arc<Daemon>) {
+        pump(d).unwrap();
+    }
+
     fn seed_pushes(d: &Arc<Daemon>) -> (BridgeRegistration, mpsc::UnboundedReceiver<BridgeBatch>) {
         let parent = record("P1".into());
         d.reg.insert_agent(&parent).unwrap();
@@ -993,9 +1017,7 @@ mod tests {
         d.reg
             .open_request(&routed_request("R1").request, 1)
             .unwrap();
-        let mut lease = crate::attach::Lease::new(&d.cfg, &parent, false);
-        lease.status.state = LeaseState::Attached;
-        d.reg.save_lease(&parent.id, &lease).unwrap();
+        attach_parent(d, &parent);
         let (registration, pushes, _) = bridge(d.clone(), parent.id);
         (registration, pushes)
     }
@@ -1096,38 +1118,228 @@ mod tests {
         }
     }
 
+    async fn poll_pending<F: std::future::Future>(future: std::pin::Pin<&mut F>) {
+        tokio::select! {
+            biased;
+            _ = future => panic!("native wait must remain pending"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    fn assert_wait_scope(
+        d: &Daemon,
+        count: usize,
+        caller: Option<&AgentId>,
+        ids: Option<&[AgentId]>,
+    ) {
+        let state = d.deliveries.state.lock().unwrap();
+        assert_eq!(state.waits.len(), count);
+        assert!(
+            state
+                .waits
+                .values()
+                .any(|scope| scope.caller.as_ref() == caller && scope.ids.as_deref() == ids)
+        );
+    }
+
     #[tokio::test]
     async fn native_wait_coverage_filters_results_but_not_request_pushes() {
+        for drop_scoped_first in [true, false] {
+            check_wait_coverage_drop_order(drop_scoped_first).await;
+        }
+    }
+
+    async fn check_wait_coverage_drop_order(drop_scoped_first: bool) {
         let (_temp, d) = scratch_daemon();
-        let (_registration, mut rx) = seed_pushes(&d);
-        // A human wait covers all workers, including this child's result.
-        d.deliveries.state.lock().unwrap().waits.insert(
-            0,
-            Scope {
-                caller: None,
-                ids: None,
-            },
-        );
-        pump(&d).unwrap();
-        let batch = rx.recv().await.unwrap();
-        assert!(matches!(batch, BridgeBatch::Requests { .. }));
-        assert!(rx.try_recv().is_err());
-        let claim = wait(
+        let mut parent = record("P1".into());
+        parent.lifecycle = demi_protocol::agent::Lifecycle::Attached;
+        d.reg.insert_agent(&parent).unwrap();
+        attach_parent(&d, &parent);
+        let (_bridge, mut rx, _models) = bridge(d.clone(), parent.id.clone());
+        let mut worker = record("W1".into());
+        worker.parent_id = Some(parent.id.clone());
+        worker.spec.parent_id = worker.parent_id.clone();
+        d.reg.insert_agent(&worker).unwrap();
+        let mut waiting = Box::pin(wait(
             d.clone(),
-            Some("P1".into()),
+            Some(parent.id.clone()),
             WaitParams {
-                ids: Some(vec!["W1".into()]),
+                ids: Some(vec![worker.id.clone()]),
+                timeout_ms: None,
+            },
+        ));
+        let ids = Some(std::slice::from_ref(&worker.id));
+        poll_pending(waiting.as_mut()).await;
+        assert_wait_scope(&d, 1, Some(&parent.id), ids);
+        let mut human = Box::pin(wait(d.clone(), None, WaitParams::default()));
+        poll_pending(human.as_mut()).await;
+        assert_wait_scope(&d, 2, Some(&parent.id), ids);
+        assert_wait_scope(&d, 2, None, None);
+
+        settle(&d.reg, &worker, 1, TurnStatus::Done, "result");
+        let expected = d.reg.pending_deliveries().unwrap();
+        let [row] = expected.as_slice() else {
+            panic!("expected the exact child settlement")
+        };
+        assert_eq!(row.id, DeliveryId::from("W1/1/1"));
+        assert_eq!(row.worker_id, worker.id);
+        assert_eq!(row.parent_id.as_ref(), Some(&parent.id));
+        assert_eq!(row.turn, 1);
+        let request = routed_request("R1");
+        d.reg.open_request(&request.request, 1).unwrap();
+        {
+            let s = d.deliveries.state.lock().unwrap();
+            assert!(matches!(
+                push_target(&d, &s, &parent.id).unwrap(),
+                Some(PushTarget::Bridge(_))
+            ));
+        }
+
+        // Race the pump ahead of the waiter, without polling the waiter again.
+        pump(&d).unwrap();
+        assert!(
+            !d.deliveries
+                .state
+                .lock()
+                .unwrap()
+                .reserved
+                .contains(&row.id),
+            "push reserved a covered result"
+        );
+        assert_eq!(durable_delivery_state(&d, &row.id), "pending");
+        let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let BridgeBatch::Requests { requests, accepted } = batch else {
+            panic!("the covered result must not displace the request push")
+        };
+        assert_eq!(requests[0].request.id, request.request.id);
+        accepted.send(()).unwrap();
+        reservations_released(&d, true, true).await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(d.reg.pending_deliveries().unwrap(), expected);
+
+        let remaining = if drop_scoped_first {
+            drop(waiting);
+            assert_wait_scope(&d, 1, None, None);
+            human
+        } else {
+            drop(human);
+            assert_wait_scope(&d, 1, Some(&parent.id), ids);
+            waiting
+        };
+        pump(&d).unwrap();
+        assert!(
+            !d.deliveries
+                .state
+                .lock()
+                .unwrap()
+                .reserved
+                .contains(&row.id),
+            "one surviving wait must still cover the result (drop scoped first: {drop_scoped_first})"
+        );
+        assert_eq!(durable_delivery_state(&d, &row.id), "pending");
+        assert!(rx.try_recv().is_err());
+
+        drop(remaining);
+        assert!(d.deliveries.state.lock().unwrap().waits.is_empty());
+        pump(&d).unwrap();
+        let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let BridgeBatch::Deliveries {
+            deliveries,
+            accepted,
+        } = batch
+        else {
+            panic!("the same result must be pushable once coverage is dropped")
+        };
+        assert_eq!(deliveries, expected);
+        assert!(
+            d.deliveries
+                .state
+                .lock()
+                .unwrap()
+                .reserved
+                .contains(&row.id)
+        );
+        assert_eq!(durable_delivery_state(&d, &row.id), "pending");
+        accepted.send(()).unwrap();
+        reservations_released(&d, true, true).await;
+        assert_eq!(durable_delivery_state(&d, &row.id), "delivered");
+        pump(&d).unwrap();
+        assert!(d.deliveries.state.lock().unwrap().reserved.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_polled_default_wait_covers_grandchild_not_unrelated_result() {
+        let (_temp, d) = scratch_daemon();
+        let root = director_record("root".into());
+        let unrelated = record("unrelated".into());
+        d.reg.insert_agent(&root).unwrap();
+        d.reg.insert_agent(&unrelated).unwrap();
+        let mut waiting = Box::pin(wait(
+            d.clone(),
+            Some(root.id.clone()),
+            WaitParams::default(),
+        ));
+        poll_pending(waiting.as_mut()).await;
+        assert_wait_scope(&d, 1, Some(&root.id), None);
+        // The default scope must include descendants dispatched after wait
+        // registration, not just the tree present at the first poll.
+        let mut child = record("child".into());
+        child.parent_id = Some(root.id.clone());
+        child.spec.parent_id = child.parent_id.clone();
+        d.reg.insert_agent(&child).unwrap();
+        let mut grandchild = record("grandchild".into());
+        grandchild.parent_id = Some(child.id.clone());
+        grandchild.spec.parent_id = grandchild.parent_id.clone();
+        grandchild.depth = 2;
+        d.reg.insert_agent(&grandchild).unwrap();
+
+        settle(&d.reg, &unrelated, 1, TurnStatus::Done, "outside the tree");
+        assert!(
+            tokio::time::timeout(WAIT_POLL_INTERVAL * 2, waiting.as_mut())
+                .await
+                .is_err(),
+            "identity default wait must ignore an already-settled unrelated result"
+        );
+        assert_wait_scope(&d, 1, Some(&root.id), None);
+        let owner_claim = wait(
+            d.clone(),
+            None,
+            WaitParams {
+                ids: Some(vec![unrelated.id.clone()]),
                 timeout_ms: Some(0),
             },
         )
         .await
         .unwrap();
-        assert_eq!(claim.deliveries.len(), 1);
-        assert_eq!(d.reg.pending_deliveries().unwrap().len(), 1);
+        let outside = DeliveryId::from("unrelated/1/1");
+        assert_eq!(owner_claim.ids(), std::slice::from_ref(&outside));
+        assert_eq!(owner_claim.deliveries[0].turn, 1);
+        owner_claim.commit(DeliveryState::Claimed).unwrap();
+        drop(owner_claim);
+        assert_eq!(durable_delivery_state(&d, &outside), "claimed");
+        assert_wait_scope(&d, 1, Some(&root.id), None);
+
+        settle(&d.reg, &grandchild, 2, TurnStatus::Done, "in the tree");
+        let claim = tokio::time::timeout(WAIT_POLL_INTERVAL * 2, waiting)
+            .await
+            .expect("the identity's default wait must claim a grandchild")
+            .unwrap();
+        let nested = DeliveryId::from("grandchild/1/2");
+        assert_eq!(claim.ids(), std::slice::from_ref(&nested));
+        assert_eq!(claim.deliveries[0].worker_id, grandchild.id);
+        assert_eq!(claim.deliveries[0].parent_id.as_ref(), Some(&child.id));
+        assert_eq!(claim.deliveries[0].turn, 1);
+        assert!(d.deliveries.state.lock().unwrap().waits.is_empty());
+        claim.commit(DeliveryState::Claimed).unwrap();
         drop(claim);
+        assert_eq!(durable_delivery_state(&d, &nested), "claimed");
         assert!(d.deliveries.state.lock().unwrap().reserved.is_empty());
-        drop(batch);
-        reservations_released(&d, true, true).await;
     }
 
     #[test]

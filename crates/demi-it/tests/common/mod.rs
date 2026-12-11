@@ -352,11 +352,15 @@ impl World {
     /// Spawn `demi daemon` with `extra_env` on top of the World's environment,
     /// stderr to a numbered log, and wait for its socket.
     pub fn start_daemon(&mut self, extra_env: &[(&str, &str)]) {
+        self.start_daemon_with_entry("daemon", extra_env);
+    }
+
+    pub fn start_daemon_with_entry(&mut self, entry: &str, extra_env: &[(&str, &str)]) {
         self.starts += 1;
         let log = fs::File::create(self.path(&format!("daemon.{}.log", self.starts))).unwrap();
         let mut command = self.cmd(BIN);
         command
-            .arg("daemon")
+            .arg(entry)
             .envs(extra_env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())

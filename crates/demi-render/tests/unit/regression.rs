@@ -1,10 +1,14 @@
-use super::{markdown, plain, stream::StreamingMarkdown};
+use super::{markdown, plain};
 use crate::model::*;
 use crate::{TranscriptView, view::Hit};
+use demi_protocol::acp::{ContentBlock, ContentChunk, SessionUpdate, TextContent};
+use demi_protocol::event::TranscriptEntry;
+use demi_protocol::ids::Timestamp;
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use std::collections::HashSet;
 
 #[path = "../support/fixtures.rs"]
 mod fixtures;
@@ -20,23 +24,36 @@ fn physical(lines: &[Line<'_>], width: usize) {
     }
 }
 
-#[test]
-fn fixture_widths_including_tiny_and_zero_are_physical_rows() {
-    for make in [fixtures::pi, fixtures::claude, fixtures::dense] {
-        for width in 0..=100 {
-            let mut v = TranscriptView::new(make());
-            for expanded in [false, true] {
-                if expanded {
-                    v.expanded = v.items.iter().map(|i| i.id).collect();
-                }
-                physical(&v.snapshot_lines(width), width);
-                if width == 0 {
-                    assert!(v.visible(100).is_empty());
-                    assert_eq!(v.hit(0), None);
-                }
+fn check_fixture_widths(make: fn() -> Vec<Item>) {
+    for width in 0..=100 {
+        let mut v = TranscriptView::new(make());
+        for expanded in [false, true] {
+            if expanded {
+                v.expanded = v.items.iter().map(|i| i.id).collect();
+            }
+            physical(&v.snapshot_lines(width), width);
+            if width == 0 {
+                assert!(v.visible(100).is_empty());
+                assert_eq!(v.hit(0), None);
             }
         }
     }
+}
+
+// Let libtest schedule these independent fixture sweeps separately.
+#[test]
+fn pi_fixture_widths_are_physical_rows() {
+    check_fixture_widths(fixtures::pi);
+}
+
+#[test]
+fn claude_fixture_widths_are_physical_rows() {
+    check_fixture_widths(fixtures::claude);
+}
+
+#[test]
+fn dense_fixture_widths_are_physical_rows() {
+    check_fixture_widths(fixtures::dense);
 }
 
 #[test]
@@ -265,7 +282,7 @@ fn first_reference_definition_wins_across_fences_and_streaming() {
 }
 
 #[test]
-fn container_reference_definitions_do_not_add_phantom_content_or_unfreeze_rows() {
+fn container_reference_definitions_do_not_add_phantom_content() {
     for definition in [
         "> [x]: https://example.invalid\n>   \"title\"\n",
         "> [x]: https://example.invalid \"first\n> second\"\n",
@@ -344,29 +361,42 @@ After [one][a\[b\]\\c], [two][a&amp;b], [three][mixed label].
     }
 }
 
+fn stream_frame(
+    view: &mut TranscriptView,
+    changed: &HashSet<usize>,
+    text: &str,
+    width: usize,
+) -> Vec<Line<'static>> {
+    // A native text delta revises the cumulative text at the same position.
+    let entry = TranscriptEntry {
+        at: Timestamp(0),
+        update: SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+            TextContent::new(text),
+        ))),
+    };
+    view.sync_entries(&[entry], changed);
+    view.snapshot_lines(width)
+}
+
 fn check_stream(src: &str, width: usize, chunk: usize) {
-    let mut sm = StreamingMarkdown::new(width);
-    let mut prev = Vec::new();
-    let mut accumulated = String::new();
-    let cuts: Vec<_> = (0..src.len())
+    let mut view = TranscriptView::default();
+    let changed = HashSet::from([0]);
+    // Observe every original byte stride that ends on a UTF-8 boundary,
+    // including a final partial chunk.
+    for end in (chunk..src.len())
         .step_by(chunk)
         .chain([src.len()])
-        .filter(|i| src.is_char_boundary(*i))
-        .collect();
-    for pair in cuts.windows(2) {
-        let delta = &src[pair[0]..pair[1]];
-        accumulated.push_str(delta);
-        let frame = sm.push(delta);
-        assert!(
-            frame.starts_with(&prev),
-            "frozen rows changed: {accumulated:?}"
+        .filter(|&end| src.is_char_boundary(end))
+    {
+        let prefix = &src[..end];
+        let frame = stream_frame(&mut view, &changed, prefix, width);
+        assert_eq!(
+            frame,
+            markdown(prefix, width),
+            "width {width}, prefix {prefix:?}"
         );
-        assert_eq!(frame, markdown(&accumulated, width));
         physical(&frame, width);
-        assert!(sm.stable_rows() <= frame.len());
-        prev = frame[..sm.stable_rows()].to_vec();
     }
-    assert_eq!(sm.frame(), markdown(src, width));
 }
 
 #[test]
@@ -391,9 +421,37 @@ fn streaming_tables_fences_lists_and_unicode_match_one_shot() {
 }
 
 #[test]
-fn streaming_holds_back_links_that_later_definitions_can_change() {
+fn streaming_late_definitions_update_earlier_references() {
+    const LINK: &str = "Safe.\n\nSee [guide][g].\n\nTail.\n\n[g]: https://example.invalid\n";
+    let mut view = TranscriptView::default();
+    let changed = HashSet::from([0]);
+    let (prefix, _) = LINK.split_once("[g]:").unwrap();
+    let before = stream_frame(&mut view, &changed, prefix, 40);
+    let unresolved = plain(&before);
+    assert!(unresolved.contains("See [guide][g]."), "{unresolved:?}");
+    assert!(!unresolved.contains("https://example.invalid"));
+    let linked = |rows: &[Line<'_>]| -> String {
+        rows.iter()
+            .flat_map(|row| &row.spans)
+            .filter(|span| span.style == crate::theme::LINK)
+            .map(|span| span.content.as_ref())
+            .collect()
+    };
+    assert_eq!(linked(&before), "");
+
+    let after = stream_frame(&mut view, &changed, LINK, 40);
+    let resolved = plain(&after);
+    assert!(resolved.contains("https://example.invalid"), "{resolved:?}");
+    assert!(
+        !resolved.contains("[guide][g]") && !resolved.contains("[g]:"),
+        "{resolved:?}"
+    );
+    assert_eq!(linked(&after), "guidehttps://example.invalid");
+    assert_eq!(plain(&before[..1]), "Safe.");
+    assert_eq!(before[0], after[0]);
+
     for src in [
-        "Safe.\n\nSee [guide][g].\n\nTail.\n\n[g]: https://example.invalid\n",
+        LINK,
         "Safe.\n\nA note[^n].\n\nTail.\n\n[^n]: Later definition.\n",
         "Safe.\n\n```rs\nlet x = 1;\n```\n\nSee [g].\n\n[g]: https://example.invalid\n",
     ] {
@@ -403,9 +461,6 @@ fn streaming_holds_back_links_that_later_definitions_can_change() {
             }
         }
     }
-    let mut sm = StreamingMarkdown::new(40);
-    sm.push("Safe.\n\nNext.");
-    assert!(sm.stable_rows() > 0);
 }
 
 #[test]

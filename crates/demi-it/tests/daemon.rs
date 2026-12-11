@@ -1049,11 +1049,15 @@ fn cli_rpc_models_configuration_and_session_controls_use_literal_exchanges() {
     reusable[1]["emit"][0]["reply"]["data"] = json!({
         "tokens":{"input":4,"output":6,"total":10},"totalMessages":3
     });
-    let state = |provider: &str, model: &str, thinking: &str| {
-        json!({"expect":{"type":"get_state"},"emit":[{"reply":{"success":true,"data":{
+    let state = |provider: &str, model: &str, thinking: &str, session_name: Option<&str>| {
+        let mut data = json!({
             "model":{"provider":provider,"id":model},"thinkingLevel":thinking,
-            "sessionName":"feature","isStreaming":false,"isCompacting":false,"pendingMessageCount":0
-        }}}]})
+            "isStreaming":false,"isCompacting":false,"pendingMessageCount":0
+        });
+        if let Some(name) = session_name {
+            data["sessionName"] = json!(name);
+        }
+        json!({"expect":{"type":"get_state"},"emit":[{"reply":{"success":true,"data":data}}]})
     };
     let models = json!({"expect":{"type":"get_available_models"},"emit":[{"reply":{"success":true,"data":{"models":[
         {"provider":"fake","id":"fake-1","name":"Fake 1"},
@@ -1063,18 +1067,21 @@ fn cli_rpc_models_configuration_and_session_controls_use_literal_exchanges() {
     let set_model = json!({"expect":{"type":"set_model","provider":"fake","modelId":"fake-2"},"emit":[{"reply":{"success":true,"data":{"provider":"fake","id":"fake-2","name":"Fake 2"}}}]});
     let set_thinking = json!({"expect":{"type":"set_thinking_level","level":"high"},"emit":[{"reply":{"success":true,"data":{}}}]});
     let set_name = json!({"expect":{"type":"set_session_name","name":"feature"},"emit":[{"reply":{"success":true,"data":{}}}]});
+    let initial_state = state("fixture", "wire", "minimal", None);
+    let named_state = state("fake", "fake-2", "high", Some("feature"));
     let steps = vec![
-        state("fixture", "wire", "minimal"),
+        initial_state.clone(),
         common::pi_text_exchange("rpc baseline", "baseline complete"),
+        initial_state.clone(), // automatic post-turn worker idle probe
         models,
         thinking_levels,
-        state("fixture", "wire", "minimal"),
+        initial_state,
         set_model,
         set_thinking,
-        state("fake", "fake-2", "high"),
+        state("fake", "fake-2", "high", None),
         set_name,
-        state("fake", "fake-2", "high"),
-        state("fake", "fake-2", "high"),
+        named_state.clone(),
+        named_state,
         json!({"expect":{"type":"export_html","outputPath":"/tmp/session.html"},"emit":[{"reply":{"success":true,"data":{"path":"/tmp/session.html"}}}]}),
         json!({"expect":{"type":"get_last_assistant_text"},"emit":[{"reply":{"success":true,"data":{"text":"baseline complete"}}}]}),
         json!({"expect":{"type":"compact","customInstructions":"preserve the active plan"},"emit":[{"reply":{"success":true,"data":{"tokensBefore":10,"estimatedTokensAfter":2}}}]}),
@@ -1084,6 +1091,44 @@ fn cli_rpc_models_configuration_and_session_controls_use_literal_exchanges() {
     let mut c = w.client();
     let id = c.spawn(&w.path("work"), "rpc baseline");
     c.idle(&id);
+
+    // Settling invalidates the launch's idle sample. The idle row is not
+    // evidence that the worker's periodic probe has made it round trip.
+    let journal = w.agent_dir(&id).join("events.1.log");
+    assert!(
+        wait(|| {
+            let Ok(events) = fs::read_to_string(&journal) else {
+                return false;
+            };
+            let Some((records, _)) = events.rsplit_once('\n') else {
+                return false;
+            };
+            let mut post_turn = records
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.splitn(4, '\t');
+                    let direction = fields.nth(1)?;
+                    let record = serde_json::from_str::<Value>(fields.nth(1)?).ok()?;
+                    Some((direction, record))
+                })
+                .skip_while(|(dir, record)| *dir != "o" || record["type"] != "agent_settled")
+                .skip(1);
+            let Some((_, probe)) =
+                post_turn.find(|(dir, r)| *dir == "i" && r["type"] == "get_state")
+            else {
+                return false;
+            };
+            probe["id"].is_string()
+                && post_turn.any(|(dir, r)| {
+                    dir == "o"
+                        && r["type"] == "response"
+                        && r["command"] == "get_state"
+                        && r["id"] == probe["id"]
+                        && r["success"] == true
+                })
+        }),
+        "post-turn worker idle probe did not complete in {journal:?}"
+    );
 
     let commands = c.ok("agents.commands", json!({"id":id}));
     assert!(

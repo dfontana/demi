@@ -547,6 +547,581 @@ async fn ntfy_early_live_tree_work_is_not_consumed_by_the_idle_baseline() {
     d.push.shutdown().await;
 }
 
+async fn drain_push_tasks(push: &PushService) {
+    let tasks = std::mem::take(&mut *push.tasks.lock().unwrap());
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+fn recorded_alerts(log: &Path) -> Vec<(String, String)> {
+    let rows = match std::fs::read_to_string(log) {
+        Ok(rows) => rows,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return vec![],
+        Err(error) => panic!("read curl log: {error}"),
+    };
+    rows.lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let title = row["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|arg| arg.as_str()?.strip_prefix("Title: "))
+                .unwrap();
+            (title.to_owned(), row["body"].as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+fn recorded_titles(log: &Path) -> Vec<String> {
+    recorded_alerts(log)
+        .into_iter()
+        .map(|(title, _)| title)
+        .collect()
+}
+
+// Same entry point as the periodic daemon check; wait for all curl receipts
+// before asserting either the presence or the absence of a post.
+async fn check(d: &Daemon, now: Instant) {
+    d.push.check(d, now);
+    drain_push_tasks(&d.push).await;
+}
+
+async fn check_through_idle_settle(d: &Daemon, now: &mut Instant) {
+    check(d, *now).await;
+    *now += IDLE_SETTLE;
+    check(d, *now).await;
+}
+
+#[tokio::test]
+async fn ntfy_deep_work_and_unclaimed_result_block_idle_until_the_exact_owner_claim() {
+    use crate::registry::DeliveryState;
+    use demi_protocol::delivery::WaitParams;
+    use demi_protocol::ids::DeliveryId;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (program, log) = fake_curl(temp.path(), "");
+    let mut d = configured(temp.path());
+    Arc::get_mut(&mut d).unwrap().push = Arc::new(PushService::testing(program));
+    let root = director_named(&d, "Tree root");
+    let mut parent = record("parent".into());
+    parent.parent_id = Some(root.id.clone());
+    parent.spec.parent_id = parent.parent_id.clone();
+    parent.lifecycle = Lifecycle::Stopped(StopReason::User);
+    d.reg.insert_agent(&parent).unwrap();
+    let mut delegate = record("delegate".into());
+    delegate.parent_id = Some(parent.id.clone());
+    delegate.spec.parent_id = delegate.parent_id.clone();
+    delegate.depth = 2;
+    delegate.lifecycle = Lifecycle::Running;
+    d.reg.insert_agent(&delegate).unwrap();
+    d.push.start(&d);
+
+    let mut now = Instant::now();
+    d.push.run_started(&d, &delegate.id, 1);
+    d.reg.set_status(&delegate.id, RunStatus::Thinking).unwrap();
+    d.push.run_started(&d, &root.id, 1);
+    settle(&d.reg, &root, 1, TurnStatus::Done, "root done");
+    d.push.settled(&d, &root.id, 1);
+    let root_result = d.reg.result(&root.id, false).unwrap().unwrap();
+    assert_eq!(root_result.turn, 1);
+    check_through_idle_settle(&d, &mut now).await;
+    assert!(
+        recorded_alerts(&log).is_empty(),
+        "a busy grandchild blocks root idle"
+    );
+
+    settle(&d.reg, &delegate, 7, TurnStatus::Done, "delegate done");
+    d.reg.set_status(&delegate.id, RunStatus::Idle).unwrap();
+    assert!(d.reg.has_pending_delivery(&parent.id).unwrap());
+    let owed = d
+        .reg
+        .pending_deliveries()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.parent_id.as_ref() == Some(&parent.id))
+        .expect("delegate's exact pending delivery to its stopped parent");
+    assert_eq!(owed.id, DeliveryId::from("delegate/1/7"));
+    assert_eq!(owed.worker_id, delegate.id);
+    assert_eq!(owed.turn, 1);
+    assert_eq!(owed.status, TurnStatus::Done);
+    check_through_idle_settle(&d, &mut now).await;
+    assert!(
+        recorded_alerts(&log).is_empty(),
+        "a result owed to the stopped parent still blocks idle"
+    );
+
+    let claim = crate::delivery::wait(
+        d.clone(),
+        None,
+        WaitParams {
+            ids: Some(vec![delegate.id.clone()]),
+            timeout_ms: Some(0),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(claim.deliveries, [owed]);
+    assert!(!claim.owner_message);
+    assert!(d.reg.has_pending_delivery(&parent.id).unwrap());
+    check_through_idle_settle(&d, &mut now).await;
+    assert!(
+        recorded_alerts(&log).is_empty(),
+        "reservation alone does not release idle"
+    );
+
+    claim.commit(DeliveryState::Claimed).unwrap();
+    drop(claim);
+    assert!(!d.reg.has_pending_delivery(&parent.id).unwrap());
+    // No row_changed or extra root turn: only the periodic check sees the
+    // completed claim. The new candidate must honor the real debounce.
+    check(&d, now).await;
+    check(&d, now + IDLE_SETTLE - Duration::from_millis(1)).await;
+    assert!(recorded_alerts(&log).is_empty());
+    check(&d, now + IDLE_SETTLE).await;
+    let expected = [(
+        "Director settled".to_owned(),
+        "Tree root: finished; no agents have work in progress.".to_owned(),
+    )];
+    assert_eq!(recorded_alerts(&log), expected);
+    now += IDLE_SETTLE * 2;
+    check_through_idle_settle(&d, &mut now).await;
+    assert_eq!(
+        recorded_alerts(&log),
+        expected,
+        "idle is sent once for this root and turn"
+    );
+    assert_eq!(d.reg.result(&root.id, false).unwrap().unwrap(), root_result);
+    d.push.shutdown().await;
+}
+
+#[tokio::test]
+async fn ntfy_only_rearms_this_root_idle_after_another_successful_turn() {
+    use demi_protocol::agent::UsageSnapshot;
+    use demi_protocol::ids::Timestamp;
+    use demi_protocol::interaction::CloseOutcome;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (program, log) = fake_curl(temp.path(), "");
+    let mut d = configured(temp.path());
+    Arc::get_mut(&mut d).unwrap().push = Arc::new(PushService::testing(program));
+    let root = director_named(&d, "Scoped root");
+    let mut worker = record("human-parented".into());
+    worker.lifecycle = Lifecycle::Running;
+    d.reg.insert_agent(&worker).unwrap();
+    d.push.start(&d);
+    let mut now = Instant::now();
+    let original_key = IdleKey {
+        director: root.id.clone(),
+        turn: 1,
+        work: 1,
+    };
+    let idle_key = || {
+        d.push.state.lock().unwrap().roots[&root.id]
+            .idle_sent
+            .clone()
+    };
+    let sent = (
+        "Director settled".to_owned(),
+        "Scoped root: finished; no agents have work in progress.".to_owned(),
+    );
+    let original_post = std::slice::from_ref(&sent);
+
+    d.push.run_started(&d, &worker.id, 1);
+    let request = question("unrelated-question", &worker.id, 1);
+    d.reg.open_request(&request, 1).unwrap();
+    d.reg
+        .set_status(&worker.id, RunStatus::WaitingInput)
+        .unwrap();
+    d.push.row_changed(&d, &worker.id, now);
+    d.push.run_started(&d, &root.id, 1);
+    settle(&d.reg, &root, 1, TurnStatus::Done, "first success");
+    d.push.settled(&d, &root.id, 1);
+    check_through_idle_settle(&d, &mut now).await;
+    assert_eq!(
+        recorded_alerts(&log),
+        original_post,
+        "the unrelated open question neither alerts nor blocks root idle"
+    );
+    assert_eq!(idle_key(), Some(original_key.clone()));
+
+    d.reg
+        .close_request(&request.id, CloseOutcome::Answered)
+        .unwrap();
+    settle(&d.reg, &worker, 1, TurnStatus::Done, "answer consumed");
+    d.reg.set_status(&worker.id, RunStatus::Idle).unwrap();
+    d.push.row_changed(&d, &worker.id, now);
+    d.push.run_started(&d, &worker.id, 2);
+    d.reg.set_status(&worker.id, RunStatus::Thinking).unwrap();
+    d.push.observe(
+        &d,
+        &worker.id,
+        &AgentEvent::Status {
+            status: RunStatus::Thinking,
+            detail: None,
+        },
+    );
+    d.push.row_changed(&d, &worker.id, now);
+    check_through_idle_settle(&d, &mut now).await;
+    assert_eq!(
+        recorded_alerts(&log),
+        original_post,
+        "an unrelated live Thinking status must not re-arm the root"
+    );
+    assert_eq!(
+        d.push.state.lock().unwrap().roots[&root.id].work,
+        original_key.work
+    );
+    settle(&d.reg, &worker, 2, TurnStatus::Done, "another worker turn");
+    d.reg.set_status(&worker.id, RunStatus::Idle).unwrap();
+    d.push.row_changed(&d, &worker.id, now);
+    check_through_idle_settle(&d, &mut now).await;
+    assert_eq!(
+        recorded_alerts(&log),
+        original_post,
+        "unrelated work must not re-arm the root"
+    );
+    assert_eq!(idle_key(), Some(original_key.clone()));
+
+    let usage = UsageSnapshot {
+        input: 4,
+        output: 2,
+        cache_read: 0,
+        cache_write: 0,
+        cost_usd: None,
+        context: None,
+        model: None,
+        at: Timestamp(2),
+    };
+    d.reg.set_usage(&root.id, &usage).unwrap();
+    d.push.observe(&d, &root.id, &AgentEvent::Usage(usage));
+    d.push.row_changed(&d, &root.id, now);
+    check_through_idle_settle(&d, &mut now).await;
+    assert_eq!(
+        recorded_alerts(&log),
+        original_post,
+        "passive usage must not re-arm a sent key"
+    );
+    assert_eq!(idle_key(), Some(original_key.clone()));
+
+    d.push.run_started(&d, &root.id, 2);
+    d.reg.set_status(&root.id, RunStatus::Thinking).unwrap();
+    settle(&d.reg, &root, 2, TurnStatus::Aborted, "not a success");
+    d.push.settled(&d, &root.id, 1);
+    d.reg.set_status(&root.id, RunStatus::Idle).unwrap();
+    d.push.row_changed(&d, &root.id, now);
+    check_through_idle_settle(&d, &mut now).await;
+    assert_eq!(
+        recorded_alerts(&log),
+        original_post,
+        "an aborted turn is not a fresh idle key"
+    );
+    assert_eq!(idle_key(), Some(original_key));
+
+    d.push.run_started(&d, &root.id, 3);
+    settle(&d.reg, &root, 3, TurnStatus::Done, "fresh success");
+    d.push.settled(&d, &root.id, 1);
+    check_through_idle_settle(&d, &mut now).await;
+    assert_eq!(
+        idle_key(),
+        Some(IdleKey {
+            director: root.id.clone(),
+            turn: 3,
+            work: 3
+        })
+    );
+    let expected = [sent.clone(), sent];
+    assert_eq!(recorded_alerts(&log), expected);
+    now += IDLE_SETTLE;
+    check_through_idle_settle(&d, &mut now).await;
+    assert_eq!(
+        recorded_alerts(&log),
+        expected,
+        "fresh success does not repeat"
+    );
+    d.push.shutdown().await;
+}
+
+#[tokio::test]
+async fn ntfy_reopened_registry_baselines_old_idle_error_and_open_question() {
+    let temp = tempfile::tempdir().unwrap();
+    let (program, log) = fake_curl(temp.path(), "");
+    let mut now = Instant::now();
+    let (idle, interrupted, waiting) = {
+        let mut d = daemon(temp.path());
+        Arc::get_mut(&mut d).unwrap().push = Arc::new(PushService::testing(program.clone()));
+        let mut interrupted = director_record("Interrupted root".into());
+        interrupted.lifecycle = Lifecycle::Interrupted {
+            reason: Some("old process exited".into()),
+        };
+        d.reg
+            .insert_scheduled_agent_with_workspace(
+                &interrupted,
+                None,
+                None,
+                None,
+                true,
+                (None, &[]),
+            )
+            .unwrap();
+        settle(
+            &d.reg,
+            &interrupted,
+            1,
+            TurnStatus::Error,
+            "historical error",
+        );
+        let waiting = director_named(&d, "Waiting root");
+        d.reg
+            .open_request(&question("old-question", &waiting.id, 1), 1)
+            .unwrap();
+        let idle = director_named(&d, "Quiet root");
+        d.push.start(&d);
+        d.push.run_started(&d, &idle.id, 1);
+        settle(
+            &d.reg,
+            &idle,
+            1,
+            TurnStatus::Done,
+            "settled without push configuration",
+        );
+        assert!(d.push.condition(&d, &idle.id).unwrap().unwrap().idle);
+        check(&d, now).await;
+        now += IDLE_SETTLE;
+        check(&d, now).await;
+        assert!(
+            recorded_alerts(&log).is_empty(),
+            "push is opt-in even for eligible idle"
+        );
+        d.push.shutdown().await;
+        (idle, interrupted, waiting)
+    };
+
+    let mut d = configured(temp.path());
+    Arc::get_mut(&mut d).unwrap().push = Arc::new(PushService::testing(program));
+    // A still-open request in the DB must be baselined. The real restart
+    // journey separately checks the expired request owned by a dead Pi.
+    assert_eq!(
+        d.reg.open_requests(Some(&waiting.id)).unwrap()[0].id.0,
+        "old-question"
+    );
+    d.push.start(&d);
+    check(&d, now).await;
+    now += IDLE_SETTLE;
+    check(&d, now).await;
+    assert!(
+        recorded_alerts(&log).is_empty(),
+        "restored idle, error and open question are historical"
+    );
+
+    d.reg.configure_director_name(Some("Renamed root")).unwrap();
+    assert_eq!(
+        d.reg.agent(&interrupted.id).unwrap().unwrap().name,
+        "Renamed root"
+    );
+    check(&d, now).await;
+    now += IDLE_SETTLE;
+    check(&d, now).await;
+    assert!(
+        recorded_alerts(&log).is_empty(),
+        "renaming cannot re-key an old alert"
+    );
+
+    d.reg
+        .open_request(&question("fresh-question", &waiting.id, 2), 1)
+        .unwrap();
+    check(&d, now).await;
+    let mut expected = vec![(
+        "Director needs input".into(),
+        format!("Waiting root: {}", Alert::Question.text()),
+    )];
+    assert_eq!(recorded_alerts(&log), expected);
+
+    d.reg
+        .set_lifecycle(&interrupted.id, &Lifecycle::Running)
+        .unwrap();
+    d.push.run_started(&d, &interrupted.id, 2);
+    d.reg.set_status(&interrupted.id, RunStatus::Error).unwrap();
+    check(&d, now).await;
+    expected.push((
+        "Director error".into(),
+        format!("Renamed root: {}", Alert::Error.text()),
+    ));
+    assert_eq!(recorded_alerts(&log), expected);
+
+    d.push.run_started(&d, &idle.id, 2);
+    settle(&d.reg, &idle, 2, TurnStatus::Done, "fresh result");
+    check(&d, now).await;
+    assert_eq!(recorded_alerts(&log), expected, "fresh idle must debounce");
+    now += IDLE_SETTLE;
+    check(&d, now).await;
+    expected.push((
+        "Director settled".into(),
+        format!("Quiet root: {}", Alert::Idle.text()),
+    ));
+    assert_eq!(recorded_alerts(&log), expected);
+
+    check(&d, now + IDLE_SETTLE).await;
+    assert_eq!(
+        recorded_alerts(&log),
+        expected,
+        "each fresh identity publishes once"
+    );
+    d.push.shutdown().await;
+}
+
+#[tokio::test]
+async fn ntfy_active_owner_consumes_idle_without_replay_after_attention_ends() {
+    #[derive(Debug)]
+    enum End {
+        Expire,
+        Clear,
+        FeedLost,
+        Disconnect,
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let (program, log) = fake_curl(temp.path(), "");
+    let mut d = configured(temp.path());
+    Arc::get_mut(&mut d).unwrap().push = Arc::new(PushService::testing(program));
+    let root = director(&d);
+    settle(&d.reg, &root, 1, TurnStatus::Done, "historical result");
+    d.push.start(&d);
+    let first = d.notifications.register_tui();
+    let _first_feed = first.start_feed();
+    let mut now = Instant::now();
+    let check = |d: &Daemon, now| d.push.check_inner(d, &root.id, now, true);
+    let mut expected = Vec::new();
+
+    for (i, end) in [End::Expire, End::Clear, End::FeedLost, End::Disconnect]
+        .into_iter()
+        .enumerate()
+    {
+        // Keep the first registered feed passive. Only the second view has
+        // input. For expiry, put the same old tick outside a shorter nonzero
+        // grace instead of waiting for the OS monotonic clock to advance.
+        Arc::get_mut(&mut d)
+            .unwrap()
+            .cfg
+            .ntfy
+            .as_mut()
+            .unwrap()
+            .settled_active_grace = Duration::MAX;
+        let second = d.notifications.register_tui();
+        let second_feed = second.start_feed();
+        assert!(second.report_input(Some(0)));
+        let seq = 2 + 2 * i as u64;
+        settle(&d.reg, &root, seq, TurnStatus::Done, "seen by owner");
+        now += IDLE_SETTLE;
+        check(&d, now);
+        let candidate = d.push.state.lock().unwrap().roots[&root.id]
+            .idle_since
+            .as_ref()
+            .expect("fresh settlement must reach idle debounce")
+            .0
+            .clone();
+        now += IDLE_SETTLE;
+        check(&d, now);
+        assert_eq!(
+            d.push.state.lock().unwrap().roots[&root.id]
+                .idle_sent
+                .as_ref(),
+            Some(&candidate),
+            "the eligible idle key must be consumed while the second view is active: {end:?}"
+        );
+        drain_push_tasks(&d.push).await;
+        assert_eq!(
+            recorded_titles(&log),
+            expected,
+            "active second view: {end:?}"
+        );
+
+        match end {
+            End::Expire => {
+                Arc::get_mut(&mut d)
+                    .unwrap()
+                    .cfg
+                    .ntfy
+                    .as_mut()
+                    .unwrap()
+                    .settled_active_grace = Duration::from_millis(1);
+            }
+            End::Clear => assert!(second.report_input(None)),
+            End::FeedLost => drop(second_feed),
+            End::Disconnect => drop(second),
+        }
+        // Check twice, far enough apart for a mistakenly re-armed idle key
+        // to pass the settle window. Do this before introducing any new work.
+        for _ in 0..2 {
+            now += IDLE_SETTLE;
+            check(&d, now);
+            drain_push_tasks(&d.push).await;
+            assert_eq!(
+                recorded_titles(&log),
+                expected,
+                "replayed key after {end:?}"
+            );
+        }
+        settle(
+            &d.reg,
+            &root,
+            seq + 1,
+            TurnStatus::Done,
+            "new work after attention",
+        );
+        for _ in 0..2 {
+            now += IDLE_SETTLE;
+            check(&d, now);
+        }
+        drain_push_tasks(&d.push).await;
+        expected.push("Director settled".to_owned());
+        assert_eq!(recorded_titles(&log), expected, "fresh key after {end:?}");
+    }
+    d.push.shutdown().await;
+}
+
+#[tokio::test]
+async fn ntfy_urgent_attention_bypasses_active_owner_input() {
+    use demi_protocol::interaction::CloseOutcome;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (program, log) = fake_curl(temp.path(), "");
+    let mut d = configured(temp.path());
+    let setup = Arc::get_mut(&mut d).unwrap();
+    setup.push = Arc::new(PushService::testing(program));
+    setup.cfg.ntfy.as_mut().unwrap().settled_active_grace = Duration::MAX;
+    let root = director(&d);
+    d.push.start(&d);
+    let owner = d.notifications.register_tui();
+    let _feed = owner.start_feed();
+    assert!(owner.report_input(Some(0)));
+    let request = question("live-question", &root.id, 1);
+    d.reg.open_request(&request, 1).unwrap();
+    let mut expected = vec!["Director needs input"];
+    d.push.check_inner(&d, &root.id, Instant::now(), true);
+    drain_push_tasks(&d.push).await;
+    assert_eq!(recorded_titles(&log), expected);
+    d.reg
+        .close_request(&request.id, CloseOutcome::Answered)
+        .unwrap();
+    for (i, (status, title)) in [
+        (RunStatus::Error, "Director error"),
+        (RunStatus::RateLimited, "Director rate limited"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        d.push.run_started(&d, &root.id, i as u64 + 1);
+        d.reg.set_status(&root.id, status).unwrap();
+        d.push.check_inner(&d, &root.id, Instant::now(), true);
+        drain_push_tasks(&d.push).await;
+        expected.push(title);
+        assert_eq!(recorded_titles(&log), expected);
+    }
+    d.push.shutdown().await;
+}
+
 #[tokio::test]
 async fn ntfy_inflight_actor_telemetry_blocks_idle_without_changing_public_status() {
     let temp = tempfile::tempdir().unwrap();

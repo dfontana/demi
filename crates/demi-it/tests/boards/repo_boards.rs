@@ -1,9 +1,8 @@
 //! A director earns a board only by successfully launching a verified repo
 //! dispatch. All repositories, checkouts, agents, and the daemon are disposable.
+use crate::common::{self, Client, World, ensure_director, sql};
 use serde_json::{Value, json};
 use std::path::Path;
-mod common;
-use common::{Client, World, ensure_director, sql};
 
 fn dispatch(c: &mut Client, cwd: &Path, placement: Value) -> String {
     let id = c.id(

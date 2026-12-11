@@ -565,6 +565,11 @@ impl ScriptedPeer {
         self.params_for("agents.control")
     }
 
+    #[allow(dead_code, reason = "only used by daemon.rs")]
+    pub fn input_frames(&self) -> Vec<Value> {
+        self.params_for("settled input on feed")
+    }
+
     pub fn writes_len(&self) -> usize {
         // The TUI can render a frame before send_json bumps the count. Wait
         // for any in-flight write to be counted before taking a sample.
@@ -739,6 +744,7 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
         Ok(stream) => BufReader::new(stream),
         Err(_) => return,
     };
+    let mut subscribed = false;
     for line in reader.lines() {
         let Ok(line) = line else { break };
         let Ok(request) = serde_json::from_str::<Value>(&line) else {
@@ -763,6 +769,7 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
 
         let result = match method {
             "events.subscribe" => {
+                subscribed = true;
                 let mut replay = None;
                 {
                     let mut state = shared.state.lock().unwrap();
@@ -787,6 +794,8 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                         demi_protocol::chat::CAPABILITY,
                         demi_protocol::project::CAPABILITY,
                     ]
+                } else if mode == "compact-input" {
+                    vec![demi_protocol::daemon::TUI_SETTLED_INPUT_CAPABILITY]
                 } else {
                     Vec::new()
                 };
@@ -848,12 +857,28 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
             "agents.commands" => {
                 if mode == "spinner" {
                     json!([{"name":"name","source":"builtin","action":"name"}])
+                } else if mode == "compact-input" {
+                    json!([{"name":"compact","source":"builtin","action":"compact"}])
                 } else if mode == "feedback-panel-late" {
                     wait_flag(&shared, |state| state.released);
                     json!([{"name":"panel","source":"extension","action":"native_panel"}])
                 } else {
                     json!([])
                 }
+            }
+            "tui.presence" if mode == "compact-input" && subscribed => {
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .record("settled input on feed", &request);
+                // Input presence is a notification; the live feed must not
+                // get a response frame for it.
+                continue;
+            }
+            "agents.compact" if mode == "compact-input" => {
+                wait_flag(&shared, |state| state.released);
+                json!({"tokensBefore":10,"estimatedTokensAfter":2})
             }
             "agents.send" => {
                 shared.state.lock().unwrap().record("agents.send", &params);
@@ -943,7 +968,7 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
 }
 
 fn peer_rows(state: &PeerState) -> Value {
-    if state.mode == "spinner" {
+    if matches!(state.mode.as_str(), "spinner" | "compact-input") {
         return Value::Array(
             [("w1", "director", 0, None), ("w2", "director", 0, None), ("lead", "worker", 1, Some("w1")), ("deep", "worker", 2, Some("lead"))]
                 .into_iter()

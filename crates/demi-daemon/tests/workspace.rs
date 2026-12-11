@@ -110,18 +110,11 @@ fn verify_rejects_a_different_workspace_moved_to_the_same_store_path() {
 }
 
 fn recording_jj(sb: &Sandbox) -> (Jj, PathBuf) {
-    let wrapper = sb.root.join("jj-wrapper");
     let log = sb.root.join("jj-args.log");
-    fs::write(
-        &wrapper,
-        "#!/bin/sh\nprintf '%s\\n' '__JJ_CALL__' >> \"$JJ_ARGV_LOG\"\nprintf '%s\\n' \"$@\" >> \"$JJ_ARGV_LOG\"\nexec jj \"$@\"\n",
-    )
-    .unwrap();
-    let file = fs::File::open(&wrapper).unwrap();
-    nix::sys::stat::fchmod(&file, nix::sys::stat::Mode::from_bits_truncate(0o755)).unwrap();
-
     let mut jj = sb.jj.clone();
-    jj.program = wrapper;
+    // A sibling test's fork can briefly retain a writable descriptor to a
+    // freshly written script and make its first exec fail with ETXTBSY.
+    jj.program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/record-jj.sh");
     jj.env
         .push(("JJ_ARGV_LOG".into(), log.to_str().unwrap().to_owned()));
     (jj, log)

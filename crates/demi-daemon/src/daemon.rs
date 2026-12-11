@@ -79,12 +79,27 @@ pub struct Config {
     /// `[director]` (DESIGN §10). Read at start, like `launch_env`.
     pub director: crate::config::Director,
     pub idle_park_minutes: u32,
+    #[cfg(feature = "integration-test-support")]
+    idle_park_after_override: Option<Duration>,
     pub(crate) artifacts: Option<crate::config::ArtifactsConfig>,
 }
 
 impl Config {
     pub(crate) fn idle_park_after(&self) -> Duration {
+        #[cfg(feature = "integration-test-support")]
+        if let Some(after) = self.idle_park_after_override {
+            return after;
+        }
         Duration::from_secs(u64::from(self.idle_park_minutes) * 60)
+    }
+
+    /// Accelerate only the timer in the test multicall daemon, not the
+    /// configured minute value reported to the owner in park metadata.
+    #[doc(hidden)]
+    #[cfg(feature = "integration-test-support")]
+    pub fn with_idle_park_after_for_test(mut self, after: Duration) -> Self {
+        self.idle_park_after_override = Some(after);
+        self
     }
 
     /// Paths from the XDG environment. `DEMI_ZMX_COMMAND` (a JSON string
@@ -120,6 +135,8 @@ impl Config {
             launch_env: settings.launch_env,
             director: settings.director,
             idle_park_minutes,
+            #[cfg(feature = "integration-test-support")]
+            idle_park_after_override: None,
             artifacts: settings.artifacts,
         })
     }

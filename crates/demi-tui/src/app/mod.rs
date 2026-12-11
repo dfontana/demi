@@ -1433,6 +1433,14 @@ impl App {
         }
     }
 
+    fn tick_visual_deadlines(&mut self, now: Instant) {
+        self.dirty |= self.expire_leader(now);
+        self.dirty |= self.tick_spinner(now);
+        self.dirty |= self.tick_mail_pulse(now);
+        self.dirty |= self.expire_copy_toast(now);
+        self.dirty |= self.expire_message(now);
+    }
+
     fn terminal_resized(&mut self) {
         self.cancel_chat_intent();
         self.project_layout_only();
@@ -1485,12 +1493,7 @@ impl App {
                 self.rebuild_chat_keys();
                 self.dirty = true;
             }
-            let now = Instant::now();
-            self.dirty |= self.expire_leader(now);
-            self.dirty |= self.tick_spinner(now);
-            self.dirty |= self.tick_mail_pulse(now);
-            self.dirty |= self.expire_copy_toast(now);
-            self.dirty |= self.expire_message(now);
+            self.tick_visual_deadlines(Instant::now());
             if self.dirty {
                 // Images go out inside the draw, before ratatui flushes the
                 // rows that show them (same stdout, so in order).

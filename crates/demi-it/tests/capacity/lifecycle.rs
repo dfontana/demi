@@ -22,78 +22,96 @@ fn idle_auto_park_and_send_relaunches_workers_but_not_directors() {
     w.start();
     let mut c = w.client();
     let worker = c.spawn(&w.path("work"), "worker finishes and idles");
-    c.idle(&worker);
+    c.idle_after_reply(&worker, "the worker finished");
+    let worker_name = c.row(&worker)["name"].as_str().unwrap().to_owned();
     let director = ensure_director(&mut c);
     let beside = c.spawn(&w.path("work"), "admitted beside idle worker");
-    c.idle(&beside);
-    assert!(
-        c.messages(&beside)
-            .iter()
-            .any(|(_, text)| text == "idle work did not use a slot")
-    );
+    c.idle_after_reply(&beside, "idle work did not use a slot");
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "running");
 
-    // Observe after the old timer would have fired but before the new one
-    // can fire. These waits exercise the timer itself, not peer readiness.
-    std::thread::sleep(Duration::from_secs(15));
-    w.restart();
+    w.stop_daemon();
+    // A real restart and a fresh writer generation, with only the duration
+    // accelerated so the real tick, guard, proof, and queue stay in the test.
+    w.start_daemon_with_entry("__daemon-auto-park-test", &[]);
     let mut c = w.client();
     for id in [&worker, &beside, &director] {
         assert_eq!(c.row(id)["lifecycle"]["state"], "interrupted");
         assert!(!w.agent_dir(id).join("launch.2.json").exists());
     }
-    // Explicit relaunch starts the new idle baseline without replaying tasks.
     w.scripted(json!({"reusable":pi_telemetry(),"cases":[]}));
     w.ok(&["agent", "resume", "--all"]);
-    for id in [&worker, &beside, &director] {
-        c.idle(id);
+    for id in [&worker, &beside] {
+        let parked = c.until(id, "auto-parked after generation 2", |row| {
+            row["lifecycle"]["state"] == "parked"
+        });
+        assert_eq!(parked["lifecycle"]["auto"]["idleMinutes"], 1);
+        assert_eq!(
+            parked["lastActivity"]["summary"],
+            "Auto-parked after 1m idle"
+        );
+        // The exit receipt is written after the daemon reaps the guard.
+        // Require its generation-specific writer proof and peer exit too.
+        w.assert_script_exit(id, 2);
+        assert_eq!(
+            fs::read_to_string(w.agent_dir(id).join("writer.headless-2.proof")).unwrap(),
+            "headless-2 reaped\n"
+        );
+        common::wait_for_child_exit(pi_pid(&w, id, 2));
     }
-    std::thread::sleep(Duration::from_secs(50));
-    assert_eq!(
-        c.row(&worker)["lifecycle"]["state"],
-        "running",
-        "restart resets the idle timer"
-    );
-    let parked = c.until_for(
-        &worker,
-        "configured auto park",
-        Duration::from_secs(25),
-        |row| row["lifecycle"]["state"] == "parked",
-    );
-    assert_eq!(parked["lifecycle"]["auto"]["idleMinutes"], 1);
-    assert_eq!(
-        parked["lastActivity"]["summary"],
-        "Auto-parked after 1m idle"
-    );
-    assert_eq!(c.row(&director)["lifecycle"]["state"], "running");
-    assert_eq!(c.row(&director)["status"], "idle");
+    c.idle(&director);
 
     w.expect_case("worker", vec![start_exchange("spend the one slot")]);
     w.expect_prompt("wake after auto park", "the queued wake reached Pi");
     let holder = c.spawn(&w.path("work"), "spend the one slot");
     c.working(&holder);
     assert_eq!(
-        c.ok(
-            "agents.send",
-            json!({"id":worker,"text":"wake after auto park"})
-        ),
-        "queued"
+        w.ok(&["message", "send", &worker, "wake after auto park"]),
+        format!("{worker_name}: queued\n")
     );
-    c.ok("agents.stop", json!({"id":holder,"mode":"kill"}));
-    c.idle(&worker);
-    assert!(w.agent_dir(&worker).join("launch.3.json").is_file());
-    let messages = c.messages(&worker);
+    assert_eq!(c.row(&worker)["lifecycle"]["state"], "queued");
+    let dir = w.agent_dir(&worker);
     assert!(
-        messages
-            .iter()
-            .any(|(_, text)| text == "the queued wake reached Pi")
+        !dir.join("launch.3.json").exists(),
+        "the slot is still held"
     );
+    w.ok(&["agent", "stop", "--kill", &holder]);
+    // Check generation 3 after it can already have parked again, not in
+    // the transient idle interval between the reply and the next tick.
+    w.assert_script_exit(&worker, 3);
+    assert_eq!(c.transcript(&worker)["cursor"]["launch"], 3);
     assert_eq!(
-        messages
-            .iter()
-            .filter(|(_, text)| text == "worker finishes and idles")
-            .count(),
-        1
+        c.messages(&worker),
+        [
+            (
+                "user_message_chunk".into(),
+                "worker finishes and idles".into()
+            ),
+            ("agent_message_chunk".into(), "the worker finished".into()),
+            ("user_message_chunk".into(), "wake after auto park".into()),
+            (
+                "agent_message_chunk".into(),
+                "the queued wake reached Pi".into()
+            ),
+        ]
     );
+    let session = w
+        .path("home/data/demi/pi-sessions")
+        .join(&worker)
+        .join(format!("{worker}.jsonl"));
+    for launch in [1, 2, 3] {
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(dir.join(format!("launch.{launch}.json"))).unwrap())
+                .unwrap();
+        assert!(
+            manifest["argv"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|pair| { pair == ["--session", session.to_str().unwrap()] }),
+            "generation {launch} did not reuse the session: {manifest}"
+        );
+    }
+    assert!(!dir.join("launch.4.json").exists());
     assert_eq!(c.row(&director)["lifecycle"]["state"], "running");
 }
 

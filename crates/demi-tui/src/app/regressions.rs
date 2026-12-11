@@ -1,4 +1,4 @@
-use super::help::{LeaderMenu, LeaderState};
+use super::help::LeaderMenu;
 use super::*;
 use crate::editor::{self, Mode, Outcome};
 use crate::worker::Completion;
@@ -2719,46 +2719,79 @@ fn help_swallows_interrupt_and_dequeue_shortcuts() {
 }
 
 #[test]
-fn submenu_prefix_refreshes_deadline_and_timeout_routes_the_next_key_normally() {
+fn submenu_prefix_refreshes_deadline_and_the_idle_tick_closes_it_at_the_boundary() {
     let mut app = app();
+    app.focus = Focus::Input;
+    app.paste("chord draft");
+    app.key(code(CrosstermKeyCode::Esc));
     let status = app.notice_text().to_owned();
     app.key(key(' '));
-    let initial_deadline = leader_deadline(&app).expect("root menu has a timer");
     let stale_deadline = Instant::now() + Duration::from_secs(60);
-    let mut leader = app.leader.expect("leader state");
+    let leader = app.leader.as_mut().expect("root menu has a timer");
     leader.deadline = stale_deadline;
     leader.scroll = 3;
-    app.leader = Some(leader);
 
+    let before_submenu = Instant::now();
     app.key(key('o'));
     let submenu = app.leader.expect("opening a submenu retains a leader");
     assert_eq!(submenu.menu, LeaderMenu::Operations);
     assert_eq!(submenu.scroll, 0, "each submenu starts at its first row");
     assert!(
-        submenu.deadline > initial_deadline && submenu.deadline < stale_deadline,
+        submenu.deadline >= before_submenu + LEADER_TIMEOUT && submenu.deadline < stale_deadline,
         "opening a submenu refreshes its deadline without sleeping"
     );
+    assert!(screen(&mut app, 80, 24).contains("Space o · Operations"));
 
-    let expired = Instant::now();
-    app.leader = Some(LeaderState {
-        deadline: expired,
-        ..submenu
-    });
-    assert!(app.expire_leader(expired));
+    app.dirty = false;
+    app.tick_visual_deadlines(submenu.deadline - Duration::from_millis(1));
+    assert!(!app.dirty, "do not repaint one millisecond early");
+    assert!(screen(&mut app, 80, 24).contains("Space o · Operations"));
+
+    app.dirty = false;
+    app.tick_visual_deadlines(submenu.deadline);
+    assert!(app.dirty, "expiry must request repaint without a key");
     assert!(app.leader.is_none());
     assert_eq!(
         app.notice_text(),
         status,
         "expiry preserves unrelated status"
     );
-    assert!(!screen(&mut app, 80, 24).contains("Operations"));
-
-    app.key(key('i'));
-    assert_eq!(
-        app.focus,
-        Focus::Input,
-        "post-timeout key uses ordinary routing"
+    let rendered = screen(&mut app, 80, 24);
+    assert!(!rendered.contains("Operations"), "{rendered}");
+    assert!(
+        rendered.contains("chord draft") && rendered.contains("to agent-a ·"),
+        "{rendered}"
     );
+    assert_eq!(app.editor.text(), "chord draft");
+    assert_eq!(app.selected, Some(AgentId::from("agent-a")));
+}
+
+#[test]
+fn expired_operations_key_is_not_a_late_kill_chord_before_the_next_tick() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    let draft = "first line\nsecond line";
+    let second_line = draft.find('\n').unwrap() + 1;
+    app.paste(draft);
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(key(' '));
+    app.key(key('o'));
+    let submenu = app.leader.as_mut().expect("Operations submenu");
+    assert_eq!(submenu.menu, LeaderMenu::Operations);
+    submenu.deadline = Instant::now();
+
+    assert_eq!(app.editor.mode(), Mode::Normal);
+    assert!(app.editor.cursor_offset() >= second_line);
+    // Deliberately do not give the event loop an expiry tick first.
+    assert!(app.key(key('k')).is_none());
+    assert!(app.leader.is_none() && !app.kill_armed() && app.quit_confirmation.is_none());
+    assert!(app.pending.is_none() && !app.mutation_pending && app.action.is_none());
+    assert!(
+        app.editor.cursor_offset() < second_line,
+        "k must move up in the editor rather than vanish"
+    );
+    assert_eq!(app.editor.text(), draft);
+    assert_eq!(app.selected, Some(AgentId::from("agent-a")));
 }
 
 #[test]

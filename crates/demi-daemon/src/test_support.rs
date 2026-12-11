@@ -71,6 +71,8 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
             launch_env: crate::config::LaunchEnv::default(),
             director: crate::config::Director::default(),
             idle_park_minutes: 20,
+            #[cfg(feature = "integration-test-support")]
+            idle_park_after_override: None,
             artifacts: None,
         },
         bus: broadcast::channel(16).0,
