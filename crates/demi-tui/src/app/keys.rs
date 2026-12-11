@@ -749,6 +749,10 @@ impl App {
                 self.queue_lifecycle(work, status);
                 None
             }
+            (LeaderAction::Wake, _) => {
+                self.invoke_wake();
+                None
+            }
             (LeaderAction::Kill, Some(id)) => {
                 if !self.link.connected {
                     self.notice(Severity::Warning, "Cannot kill while offline");

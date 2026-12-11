@@ -65,8 +65,15 @@ fn subtree<'a>(rows: &'a [AgentRow], root: &'a AgentRow) -> Vec<&'a AgentRow> {
     rows.iter().filter(|row| seen.contains(&row.id)).collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeScope {
+    Subtree,
+    WakeSelected,
+}
+
 /// The exact scope and names at the moment the menu action is chosen.
 pub(crate) struct TreeJob {
+    scope: TreeScope,
     pub(super) operation: TreeOperation,
     pub(super) root: AgentId,
     pub(super) name: String,
@@ -76,11 +83,16 @@ pub(crate) struct TreeJob {
 
 impl TreeJob {
     pub(super) fn label(&self) -> String {
-        format!("{} at {}", self.operation.label(), safe_inline(&self.name))
+        let name = safe_inline(&self.name);
+        match self.scope {
+            TreeScope::Subtree => format!("{} at {name}", self.operation.label()),
+            TreeScope::WakeSelected => format!("Wake {name}"),
+        }
     }
 }
 
 pub(super) struct TreeRun {
+    scope: TreeScope,
     operation: TreeOperation,
     label: String,
     size: usize,
@@ -97,6 +109,14 @@ pub(super) struct TreeRun {
 
 impl App {
     pub(super) fn invoke_tree(&mut self, operation: TreeOperation) {
+        self.invoke_scoped_tree(operation, TreeScope::Subtree);
+    }
+
+    pub(super) fn invoke_wake(&mut self) {
+        self.invoke_scoped_tree(TreeOperation::Unpark, TreeScope::WakeSelected);
+    }
+
+    fn invoke_scoped_tree(&mut self, operation: TreeOperation, scope: TreeScope) {
         let Some(root) = self
             .selected
             .as_ref()
@@ -108,7 +128,10 @@ impl App {
         if !self.link.connected {
             self.notice(
                 Severity::Warning,
-                "Tree operations unavailable while offline",
+                match scope {
+                    TreeScope::Subtree => "Tree operations unavailable while offline",
+                    TreeScope::WakeSelected => "Cannot wake while offline",
+                },
             );
             return;
         }
@@ -116,7 +139,10 @@ impl App {
             self.notice(Severity::Info, "A Tree operation is still in progress");
             return;
         }
-        let rows = subtree(&self.agents, root);
+        let rows = match scope {
+            TreeScope::Subtree => subtree(&self.agents, root),
+            TreeScope::WakeSelected => vec![root],
+        };
         let size = rows.len();
         let targets = match operation {
             TreeOperation::Resume => resume_order(rows).map(named_target).collect(),
@@ -145,6 +171,7 @@ impl App {
                 .collect(),
         };
         let job = TreeJob {
+            scope,
             operation,
             root: root.id.clone(),
             name: root.name.clone(),
@@ -154,12 +181,15 @@ impl App {
         if job.targets.is_empty() {
             self.notice(
                 Severity::Info,
-                format!(
-                    "{}: no {} ({} skipped)",
-                    job.label(),
-                    operation.eligible_label(),
-                    size
-                ),
+                match scope {
+                    TreeScope::Subtree => format!(
+                        "{}: no {} ({} skipped)",
+                        job.label(),
+                        operation.eligible_label(),
+                        size
+                    ),
+                    TreeScope::WakeSelected => format!("{}: not parked", job.label()),
+                },
             );
         } else if operation == TreeOperation::Interrupt {
             self.quit_confirmation = Some(Confirmation::new(
@@ -208,6 +238,7 @@ impl App {
             }
         }
         self.tree_run = Some(TreeRun {
+            scope: job.scope,
             operation,
             label: job.label(),
             size: job.size,
@@ -266,11 +297,17 @@ impl App {
             }
             Ok(TreeReceipt::Skipped(reason)) => {
                 run.skipped += 1;
-                run.changed.push(format!("{name}: {reason}"));
+                run.changed.push(match run.scope {
+                    TreeScope::Subtree => format!("{name}: {reason}"),
+                    TreeScope::WakeSelected => reason,
+                });
             }
             Err(error) => {
-                let title = format!("{} — {name}", run.label);
-                let origin = RecoveryOrigin::Mutation(run.operation.verb(), id.clone());
+                let (title, verb) = match run.scope {
+                    TreeScope::Subtree => (format!("{} — {name}", run.label), run.operation.verb()),
+                    TreeScope::WakeSelected => (run.label.clone(), "wake"),
+                };
+                let origin = RecoveryOrigin::Mutation(verb, id.clone());
                 match &error {
                     OperationError::Refused(_) => run.refused += 1,
                     OperationError::Unconfirmed(_) => run.unconfirmed += 1,
@@ -313,11 +350,20 @@ impl App {
                 TreeOperation::Park => "parked",
                 _ => "confirmed",
             };
-            let mut summary = format!(
-                "{}: {} of {} {outcome}, {} skipped",
-                run.label, run.receipts, run.size, run.skipped
-            );
-            if run.queued != 0 {
+            let mut summary = match run.scope {
+                TreeScope::WakeSelected if run.receipts == 1 => {
+                    format!("{}: started without a prompt", run.label)
+                }
+                TreeScope::WakeSelected if run.queued == 1 => {
+                    format!("{}: queued for capacity", run.label)
+                }
+                TreeScope::WakeSelected if run.skipped == 1 => format!("{}: skipped", run.label),
+                _ => format!(
+                    "{}: {} of {} {outcome}, {} skipped",
+                    run.label, run.receipts, run.size, run.skipped
+                ),
+            };
+            if run.queued != 0 && run.scope == TreeScope::Subtree {
                 summary.push_str(&format!(", {} queued for capacity", run.queued));
             }
             if run.refused + run.unconfirmed != 0 {
@@ -339,7 +385,11 @@ impl App {
                 ));
             }
             if !run.changed.is_empty() {
-                summary.push_str(&format!("; skips at apply: {}", run.changed.join("; ")));
+                let reason = run.changed.join("; ");
+                summary.push_str(&match run.scope {
+                    TreeScope::Subtree => format!("; skips at apply: {reason}"),
+                    TreeScope::WakeSelected => format!(": {reason}"),
+                });
             }
             let severity = match (
                 run.receipts + run.queued,

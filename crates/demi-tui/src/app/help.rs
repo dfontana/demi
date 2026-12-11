@@ -34,6 +34,7 @@ pub(super) enum LeaderAction {
     Projects,
     Inbox,
     Park,
+    Wake,
     Kill,
     Delete,
     Resume,
@@ -88,6 +89,7 @@ impl LeaderMenu {
         const OPERATIONS: &[Binding] = &[
             Binding::new('a', Action::Attach, "Attach"),
             Binding::new('p', Action::Park, "Park"),
+            Binding::new('P', Action::Wake, "Wake"),
             Binding::new('k', Action::Kill, "Kill"),
             Binding::new('d', Action::Delete, "Delete"),
         ];
@@ -122,14 +124,14 @@ impl LeaderMenu {
                 || (self == Self::Root
                     && key.modifiers == KeyModifiers::SHIFT
                     && matches!(key.code, KeyCode::Char('A'..='Z')))
-                || (self == Self::Tree
+                || (matches!(self, Self::Operations | Self::Tree)
                     && key.modifiers == KeyModifiers::SHIFT
                     && matches!(key.code, KeyCode::Char('p' | 'P'))))
     }
 
     pub(super) fn action(self, key: KeyEvent) -> Option<LeaderAction> {
         // A CSI-u Shift+p may report the base key, unlike literal P.
-        let code = if self == Self::Tree
+        let code = if matches!(self, Self::Operations | Self::Tree)
             && key.code == KeyCode::Char('p')
             && key.modifiers == KeyModifiers::SHIFT
         {

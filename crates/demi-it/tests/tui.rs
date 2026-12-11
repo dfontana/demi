@@ -285,7 +285,7 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
     terminal.wait_for("Operations submenu", Duration::from_secs(8), |t| {
         t.shown("Space o · Operations")
     });
-    for action in ["a Attach", "p Park", "k Kill", "d Delete"] {
+    for action in ["a Attach", "p Park", "P Wake", "k Kill", "d Delete"] {
         assert!(
             terminal.shown(action),
             "missing {action:?}:\n{}",
@@ -3136,6 +3136,81 @@ fn tui_parks_kills_with_confirmation_repairs_and_resumes_tree() {
     terminal.confirm_quit();
     let status = terminal.wait_exit(Duration::from_secs(8));
     assert!(status.success(), "{status}");
+}
+
+#[test]
+fn operations_wake_is_promptless_for_only_the_selected_worker() {
+    let mut world = World::new();
+    world.config("[limits]\nmax_running = 1\n");
+    let gate = world.pi_gate("hold capacity until Wake is visibly queued");
+    let mut exchange = common::pi_text_exchange("hold capacity", "released");
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(2, json!({"wait":gate.path()}));
+    world.expect_case("worker", vec![exchange]);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let primary = common::ensure_director(&mut owner);
+    let spawn = |parent: &str, name: &str| {
+        world.agent_client(parent).id(
+            "agents.spawn",
+            json!({"role":"worker", "cwd":world.path("work"), "name":name}),
+        )
+    };
+    let lead = spawn(&primary, "Lead");
+    owner.idle(&lead);
+    let child = spawn(&lead, "Child");
+    owner.idle(&child);
+    owner.ok("agents.stop", json!({"id":child,"mode":"park"}));
+
+    let mut terminal = TuiPty::spawn(&world, 28, 140, &[]);
+    wait_shown(&mut terminal, "to director ·");
+    terminal.send(b"\t\t\r");
+    wait_shown(&mut terminal, "▸ Lead");
+    terminal.key(b"j\r");
+    wait_shown(&mut terminal, "to Lead ·");
+    let wait_for_parked_row = |terminal: &mut TuiPty| {
+        // The stop receipt and a different client's row do not prove this
+        // TUI has received the parked row it uses for Wake preselection.
+        terminal.key(b" w");
+        wait_shown(terminal, "Lead · parked");
+        terminal.key(b"\x1b[27u");
+        terminal.wait_for("Projects closed, same chat selected", WAIT, |t| {
+            !t.shown("Projects") && t.shown("to Lead ·")
+        });
+    };
+    terminal.key(b" op");
+    wait_shown(&mut terminal, "Parked Lead");
+    wait_for_parked_row(&mut terminal);
+    assert_eq!(owner.row(&lead)["lifecycle"]["state"], "parked");
+    world.assert_script_exit(&lead, 1);
+
+    let holder = owner.spawn_named(&world.path("work"), "hold capacity", "Slot holder");
+    let release = gate.wait_for_peer();
+    terminal.key(b" oP");
+    wait_shown(&mut terminal, "Wake Lead: queued for capacity");
+    assert_eq!(owner.row(&lead)["lifecycle"]["state"], "queued");
+    assert_eq!(owner.row(&child)["lifecycle"]["state"], "parked");
+    assert!(!world.agent_dir(&lead).join("events.2.log").exists());
+    release.release();
+    owner.idle(&holder);
+    owner.idle(&lead);
+
+    terminal.key(b" op");
+    wait_shown(&mut terminal, "Parked Lead");
+    wait_for_parked_row(&mut terminal);
+    world.assert_script_exit(&lead, 2);
+    // CSI-u Shift+p reports a lowercase base key, but must still Wake.
+    terminal.key(b" o\x1b[112;2u");
+    wait_shown(&mut terminal, "Wake Lead: started without a prompt");
+    owner.idle(&lead);
+    assert_eq!(owner.row(&child)["lifecycle"]["state"], "parked");
+    assert!(!world.agent_dir(&child).join("events.2.log").exists());
+    terminal.key(b" op");
+    wait_shown(&mut terminal, "Parked Lead");
+    world.assert_script_exit(&lead, 3);
+    terminal.quit();
 }
 
 #[test]

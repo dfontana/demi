@@ -2060,7 +2060,11 @@ fn pending_leader_ignores_nonpress_and_modified_keys_and_retires_shift_r() {
             KeyEvent::new(CrosstermKeyCode::Char(ch), KeyModifiers::ALT),
             KeyEvent::new(
                 CrosstermKeyCode::Char(ch.to_ascii_uppercase()),
-                KeyModifiers::SHIFT,
+                if ch == 'p' {
+                    KeyModifiers::SHIFT | KeyModifiers::ALT
+                } else {
+                    KeyModifiers::SHIFT
+                },
             ),
         ] {
             assert_eq!(app.key(event), None, "{event:?}");
@@ -2157,6 +2161,7 @@ fn leader_missing_selection_and_pending_actions_keep_their_errors() {
     for (menu, ch) in [
         (LeaderMenu::Operations, 'a'),
         (LeaderMenu::Operations, 'p'),
+        (LeaderMenu::Operations, 'P'),
         (LeaderMenu::Operations, 'k'),
         (LeaderMenu::Root, 'r'),
     ] {
@@ -2780,6 +2785,45 @@ fn leader_targeted_resume_and_park_keep_the_selected_subject() {
 }
 
 #[test]
+fn operations_wake_freezes_one_selected_id_and_is_case_sensitive() {
+    for event in [
+        key('P'),
+        KeyEvent::new(CrosstermKeyCode::Char('P'), KeyModifiers::SHIFT),
+        KeyEvent::new(CrosstermKeyCode::Char('p'), KeyModifiers::SHIFT),
+    ] {
+        let mut app = app();
+        app.agents[1].lifecycle = Lifecycle::Parked { auto: None };
+        app.agents[0].lifecycle = Lifecycle::Parked { auto: None };
+        app.agents[0].parent_id = Some("agent-b".into());
+        app.selected = Some("agent-b".into());
+        app.key(key(' '));
+        app.key(key('o'));
+        app.key(event);
+        app.selected = Some("agent-a".into());
+        assert!(app.quit_confirmation.is_none());
+        let Some(Work::Tree(job)) = app.pending else {
+            panic!("{event:?} must queue the exact singleton, not Resume or Park");
+        };
+        assert_eq!(job.operation, TreeOperation::Unpark);
+        assert_eq!(job.label(), "Wake agent-b");
+        assert_eq!(job.targets, [("agent-b".into(), "agent-b".to_owned())]);
+        assert_eq!(job.size, 1);
+    }
+
+    for submenu in [None, Some('b')] {
+        let mut app = app();
+        app.agents[0].lifecycle = Lifecycle::Parked { auto: None };
+        app.key(key(' '));
+        if let Some(ch) = submenu {
+            app.key(key(ch));
+        }
+        app.key(key('P'));
+        assert_eq!(app.notice_text(), UNKNOWN_LEADER_KEY);
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
 fn global_interrupt_and_help_keep_precedence_over_a_pending_leader() {
     let mut app = app();
     app.inbox.requests = vec![text_request("B", "agent-b")];
@@ -2987,7 +3031,7 @@ fn nested_leader_renders_only_the_current_menu_and_routes_before_its_deadline() 
     app.key(key('o'));
     let operations = screen(&mut app, 80, 24);
     assert!(operations.contains("Space o · Operations"), "{operations}");
-    for label in ["Attach", "Park", "Kill", "Delete"] {
+    for label in ["Attach", "Park", "Wake", "Kill", "Delete"] {
         assert!(operations.contains(label), "missing {label}: {operations}");
     }
     assert!(
