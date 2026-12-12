@@ -317,7 +317,7 @@ impl App {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        if self.command_lane == super::sync::CommandLane::Closed {
+        if !self.command_worker_open() {
             self.chat_worker_not_attempted("chat view", id);
             return;
         }
@@ -352,7 +352,7 @@ impl App {
         let Some(key) = self.chat.keys.get(&item) else {
             return;
         };
-        if self.command_lane == super::sync::CommandLane::Closed {
+        if !self.command_worker_open() {
             if let Some(id) = self.selected.clone() {
                 self.chat_worker_not_attempted("read state", id);
             }

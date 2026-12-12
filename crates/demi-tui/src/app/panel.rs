@@ -320,7 +320,7 @@ impl App {
             );
             return;
         }
-        if self.command_lane == super::sync::CommandLane::Closed {
+        if !self.command_worker_open() {
             self.notice(Severity::Error, "Host worker unavailable; panel not opened");
             return;
         }
@@ -376,7 +376,7 @@ impl App {
                 );
             }
             self.panels.generation = self.panels.generation.wrapping_add(1);
-            if self.command_lane != super::sync::CommandLane::Closed
+            if self.command_worker_open()
                 && let Some(v) = s.view
             {
                 self.panels.release = Some(PanelCall {
@@ -386,8 +386,7 @@ impl App {
                     },
                 });
             }
-            self.commands_due =
-                self.command_lane != super::sync::CommandLane::Closed && self.selected.is_some();
+            self.request_catalog();
             self.dirty = true;
         }
     }

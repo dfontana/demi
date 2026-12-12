@@ -349,7 +349,7 @@ impl App {
             return;
         };
         let request_id = request.id.clone();
-        if self.command_lane == super::sync::CommandLane::Closed {
+        if !self.command_worker_open() {
             self.answer_failed(
                 request.agent_id.clone(),
                 request_id,

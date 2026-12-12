@@ -52,7 +52,7 @@ impl App {
     }
 
     fn can_page_previous_block(&self) -> bool {
-        self.command_lane != super::sync::CommandLane::Closed
+        self.command_worker_open()
             && self.can_use_chat_controls()
             && !self.hit_rects.transcript_hidden
             && !self.hit_rects.transcript_area.is_empty()

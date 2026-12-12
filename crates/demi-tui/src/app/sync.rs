@@ -263,8 +263,33 @@ impl App {
             || self.transcript.older_step.is_some()
     }
 
+    /// The worker can service a deferred intent, even if currently busy.
+    pub(super) fn command_worker_open(&self) -> bool {
+        self.command_lane != CommandLane::Closed
+    }
+
+    pub(super) fn request_catalog(&mut self) -> bool {
+        self.commands_due = self.command_worker_open() && self.selected.is_some();
+        self.commands_due
+    }
+
+    pub(super) fn send_presence_now(&mut self, worker: &Worker) {
+        let presence = self.presence();
+        // Terminal handoff must not wait for telemetry behind an RPC. A
+        // later pump reconciles the desired state if this try did not fit.
+        if self.command_lane == CommandLane::Idle
+            && worker
+                .commands
+                .try_send(Work::Presence(presence.clone()))
+                .is_ok()
+        {
+            self.command_lane = CommandLane::Background;
+            self.link.reported_presence = Some(presence);
+        }
+    }
+
     pub(super) fn slash_catalog_error(&self, id: &AgentId) -> Option<&str> {
-        if self.command_lane == CommandLane::Closed {
+        if !self.command_worker_open() {
             Some("Host worker unavailable")
         } else {
             self.command_errors.get(id).map(String::as_str)
@@ -922,7 +947,7 @@ impl App {
         }
         match worker.replies.try_recv() {
             Ok(reply) => self.complete(reply),
-            Err(TryRecvError::Disconnected) if self.command_lane != CommandLane::Closed => {
+            Err(TryRecvError::Disconnected) if self.command_worker_open() => {
                 self.command_worker_closed();
             }
             Err(_) => {}
@@ -951,7 +976,7 @@ impl App {
             && let Some(action) = self.action.as_mut().and_then(|a| a.request.take())
         {
             Some(Work::Action(action))
-        } else if self.command_lane == CommandLane::Closed {
+        } else if !self.command_worker_open() {
             None
         } else if let Some(dialog) = self.director_create.as_mut()
             && std::mem::take(&mut dialog.repo_due)
@@ -1018,7 +1043,7 @@ impl App {
                 Work::Hydrate { before, .. } => *before,
                 _ => None,
             };
-            let sent = if self.command_lane == CommandLane::Closed {
+            let sent = if !self.command_worker_open() {
                 Err(TrySendError::Disconnected(work))
             } else {
                 worker.commands.try_send(work)
@@ -2009,7 +2034,7 @@ impl App {
         {
             self.root_selection.insert(root, previous.clone());
         }
-        self.commands_due = self.command_lane != CommandLane::Closed && self.selected.is_some();
+        self.request_catalog();
         // Retargeting ends this composer visit, even for an A → B → A round trip.
         self.dismiss_pickers();
 

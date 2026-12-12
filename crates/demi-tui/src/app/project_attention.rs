@@ -268,7 +268,7 @@ impl App {
     }
 
     fn live_project_tail(&self) -> bool {
-        self.command_lane != super::sync::CommandLane::Closed
+        self.command_worker_open()
             && self.can_use_chat_controls()
             && self.project_attention.lead.is_some()
             && !self.transcript.model_changed

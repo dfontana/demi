@@ -1279,21 +1279,6 @@ impl App {
         self.link.reported_input_monotonic_ms = None;
     }
 
-    fn send_presence_now(&mut self, worker: &Worker) {
-        let presence = self.presence();
-        // Terminal handoff must not wait for telemetry behind an RPC. A
-        // later pump reconciles the desired state if this try did not fit.
-        if self.command_lane == sync::CommandLane::Idle
-            && worker
-                .commands
-                .try_send(Work::Presence(presence.clone()))
-                .is_ok()
-        {
-            self.command_lane = sync::CommandLane::Background;
-            self.link.reported_presence = Some(presence);
-        }
-    }
-
     /// Caller-specific title invalidation and terminal error handling stay at
     /// the call sites; only visibility/presence and image bookkeeping is shared.
     fn begin_terminal_handoff(&mut self, worker: Option<&Worker>) {
@@ -1601,7 +1586,7 @@ impl App {
             events: None,
             ready: false,
         });
-        if self.command_lane == sync::CommandLane::Closed {
+        if !self.command_worker_open() {
             self.action_setup_failed("Host worker unavailable".into());
         }
         self.dirty = true;
@@ -2327,7 +2312,7 @@ impl App {
                         .as_ref()
                         .and_then(|id| self.slash_catalog_error(id))
                     {
-                        let compact = if self.command_lane == sync::CommandLane::Closed {
+                        let compact = if !self.command_worker_open() {
                             title = " Commands unavailable · Esc closes ";
                             Line::styled("Commands unavailable", theme::ERROR)
                         } else {
