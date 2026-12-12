@@ -3836,7 +3836,7 @@ fn tui_tree_never_calls_unguarded_mutations_on_an_older_daemon() {
     terminal.send(b" tc");
     wait_shown(
         &mut terminal,
-        "Compact tree at w1: 0 of 3 confirmed, 0 skipped, 3 refused",
+        "Compact tree at w1: 0 of 3 confirmed, 0 skipped, 3 not attempted",
     );
     assert_eq!(peer.call_count("agents.compact"), 0);
     terminal.send(b" l");
@@ -3852,12 +3852,12 @@ fn tui_tree_park_and_unpark_have_no_fallback_to_earlier_tree_or_single_agent_cal
     terminal.send(b" tP");
     wait_shown(
         &mut terminal,
-        "Park tree at w1: 0 of 3 parked, 1 skipped, 2 refused",
+        "Park tree at w1: 0 of 3 parked, 1 skipped, 2 not attempted",
     );
     terminal.send(b" tp");
     wait_shown(
         &mut terminal,
-        "Unpark tree at w1: 0 of 3 started, 2 skipped, 1 refused",
+        "Unpark tree at w1: 0 of 3 started, 2 skipped, 1 not attempted",
     );
     for method in [
         "agents.parkIdle",
