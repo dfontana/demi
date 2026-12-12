@@ -55,8 +55,9 @@ fn user(c: &mut PiCodec, text: &str) -> Vec<Output> {
             return out;
         }
         assert!(
-            out.is_empty(),
-            "a start does not prove a complete user message: {out:?}"
+            out.iter()
+                .all(|item| matches!(item, Output::Event(AgentEvent::Queue(_)))),
+            "a start may correct a preview but cannot prove a complete user message: {out:?}"
         );
     }
     unreachable!()
@@ -400,6 +401,55 @@ fn same_text_without_lane_removal_does_not_choose_a_delivery_id() {
         let out = user(&mut c, "same");
         assert!(accepted(&out).is_empty(), "{out:?}");
     }
+}
+
+#[test]
+fn an_unwitnessed_removal_cannot_lend_owner_identity_to_a_later_equal_peer_row() {
+    let mut c = codec();
+    send(&mut c, "d1", "steer", "same", Some(Origin::Human));
+    snapshot(&mut c, &["same"], &[]);
+    receipt(&mut c, "d1", "queued");
+    // The first owner row was consumed but its removal update was lost.
+    let out = user(&mut c, "same");
+    assert!(accepted(&out).is_empty());
+    send(&mut c, "d2", "steer", "same", Some(Origin::Agent));
+    // The new row looks like an unchanged prefix in Pi's projection.
+    let preview = snapshot(&mut c, &["same"], &[]);
+    receipt(&mut c, "d2", "queued");
+    clearing(&mut c, "d3");
+    snapshot(&mut c, &[], &[]);
+    let out = clear(&mut c, "d3", true, &["same"], &[]);
+    assert!(cleared_owner(&out).is_empty(), "{out:?}");
+    assert!(accepted(&out).is_empty(), "{out:?}");
+    assert!(matches!(out.last(), Some(Output::QueueClearFailed { .. })));
+    assert!(matches!(&preview[..], [Output::Event(AgentEvent::Queue(q))]
+        if q.len() == 1 && q[0].origin.is_none()));
+}
+
+#[test]
+fn a_displaced_row_does_not_hide_a_distinct_later_steer() {
+    let mut c = codec();
+    output(&mut c, json!({"type":"agent_start"}));
+    user(&mut c, "first");
+    send(&mut c, "d1", "steer", "old", Some(Origin::Demi));
+    snapshot(&mut c, &["old"], &[]);
+    receipt(&mut c, "d1", "queued");
+    output(&mut c, json!({"type":"agent_settled","aborted":true}));
+    output(&mut c, json!({"type":"agent_start"}));
+    snapshot(&mut c, &[], &[]);
+    assert!(accepted(&user(&mut c, "old")).is_empty());
+    send(&mut c, "d2", "steer", "new", Some(Origin::Human));
+    snapshot(&mut c, &["new"], &[]);
+    let preview = receipt(&mut c, "d2", "queued");
+    assert!(
+        preview
+            .iter()
+            .any(|o| matches!(o, Output::Event(AgentEvent::Queue(q))
+        if q.len() == 1 && q[0].origin == Some(Origin::Human))),
+        "{preview:?}"
+    );
+    snapshot(&mut c, &[], &[]);
+    assert_eq!(accepted(&user(&mut c, "new")), [("d2", true)]);
 }
 
 #[test]

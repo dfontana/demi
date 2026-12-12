@@ -27,6 +27,9 @@ enum Location {
     Observed,
     // May have been transformed or may belong to an indistinguishable row.
     Uncertain,
+    // Already observed at its exact text; only that text is now ambiguous.
+    // Unlike an unresolved input it cannot explain a different new append.
+    Displaced,
     // A matching removal and complete user event preceded the queue receipt.
     UserSeen,
     Finished,
@@ -312,22 +315,21 @@ impl PendingPrompts {
         if self.phase != Phase::Opening && !late_collision {
             return Removal::One(row);
         }
-        // A displaced message can displace another equal row on the next
-        // poll. Keep the ambiguity local to this text, not the whole queue.
-        for other in self
-            .queue
-            .iter_mut()
-            .flatten()
-            .filter(|r| r.text == row.text)
-        {
-            other.source = Source::Uncertain;
+        self.displace(&row.text);
+        Removal::Uncertain
+    }
+
+    // An ambiguous message can displace another equal row on the next
+    // poll. Keep the ambiguity local to this text, not the whole queue.
+    fn displace(&mut self, text: &str) {
+        for row in self.queue.iter_mut().flatten().filter(|r| r.text == text) {
+            row.source = Source::Uncertain;
         }
         for p in self.prompts.values_mut() {
-            if p.location == Location::Observed && p.text.as_deref() == Some(&row.text) {
-                p.location = Location::Uncertain;
+            if p.location == Location::Observed && p.text.as_deref() == Some(text) {
+                p.location = Location::Displaced;
             }
         }
-        Removal::Uncertain
     }
 
     fn preview(&self) -> Vec<QueuedMessage> {
@@ -416,8 +418,8 @@ impl PendingPrompts {
         }
     }
 
-    pub(super) fn user_start(&mut self, text: String) {
-        let id = self.user_candidate(&text);
+    pub(super) fn user_start(&mut self, text: String, out: &mut Vec<Decoded>) {
+        let id = self.user_candidate(&text, out);
         self.started = Some((text, id));
     }
 
@@ -428,7 +430,7 @@ impl PendingPrompts {
         let id = match self.started.take() {
             Some((started, id)) if started == text => id,
             Some(_) => None,
-            None => self.user_candidate(text),
+            None => self.user_candidate(text, out),
         }?;
         let p = self.prompts.get(&id)?;
         if !matches!(p.location, Location::Unseen | Location::Observed) || self.fenced {
@@ -449,9 +451,23 @@ impl PendingPrompts {
         origin
     }
 
-    fn user_candidate(&mut self, text: &str) -> Option<String> {
+    fn user_candidate(&mut self, text: &str, out: &mut Vec<Decoded>) -> Option<String> {
         let removed = self.removed.take();
         if self.fenced || self.before_empty.is_some() {
+            return None;
+        }
+        // Without the corresponding removal, an unchanged snapshot can
+        // hide a later equal append from a different sender. Withdraw the
+        // stale preview now, before a wake or clear can use that identity.
+        if !matches!(&removed, Some(Removal::One(row)) if row.text == text)
+            && self
+                .queue
+                .iter()
+                .flatten()
+                .any(|r| r.text == text && !matches!(r.source, Source::Uncertain))
+        {
+            self.displace(text);
+            PiCodec::event(out, super::AgentEvent::Queue(self.preview()));
             return None;
         }
         if let Some(removal) = removed {
@@ -464,7 +480,10 @@ impl PendingPrompts {
                     && !self.prompts.iter().any(|(other, p)| {
                         other != &id
                             && p.text.as_deref() == Some(text)
-                            && matches!(p.location, Location::Unseen | Location::Uncertain)
+                            && matches!(
+                                p.location,
+                                Location::Unseen | Location::Uncertain | Location::Displaced
+                            )
                     }) =>
                 {
                     Some(id)

@@ -693,7 +693,7 @@ impl PiCodec {
                 self.set_status(out, RunStatus::Thinking, None);
             }
             "agent_settled" => self.agent_settled(r, at, out),
-            "message_start" => self.message_start(&r["message"]),
+            "message_start" => self.message_start(&r["message"], out),
             "message_end" => self.message_end(&r["message"], project_opening, out),
             "message_update" => self.message_update(&r["assistantMessageEvent"], out),
             "tool_execution_start" => self.tool_start(r, out),
@@ -905,9 +905,9 @@ impl PiCodec {
         format!("{prefix}L{}{role}{}", self.launch, self.messages)
     }
 
-    fn message_start(&mut self, m: &Value) {
+    fn message_start(&mut self, m: &Value, out: &mut Vec<Decoded>) {
         if m["role"] == "user" {
-            self.pending_prompts.user_start(text_of(&m["content"]));
+            self.pending_prompts.user_start(text_of(&m["content"]), out);
         } else {
             self.pending_prompts.run_edge();
         }
