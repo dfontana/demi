@@ -437,8 +437,8 @@ fn run(paths: &Paths, cmd: Option<Cmd>) -> Result<()> {
 
 fn daemon(paths: &Paths, action: DaemonAction) -> Result<()> {
     match action {
-        DaemonAction::Status => match Client::connect_existing(paths) {
-            Ok(mut c) => {
+        DaemonAction::Status => match Client::connect_existing(paths)? {
+            Some(mut c) => {
                 let st = c.daemon_status()?;
                 outln!(
                     "demid running: pid {}, {} agents ({} running), up {}s",
@@ -449,7 +449,7 @@ fn daemon(paths: &Paths, action: DaemonAction) -> Result<()> {
                 );
                 Ok(())
             }
-            Err(_) => {
+            None => {
                 outln!("demid is not running");
                 Ok(())
             }
@@ -464,7 +464,7 @@ fn daemon(paths: &Paths, action: DaemonAction) -> Result<()> {
     }
 }
 
-/// Shutdown is accepted before hello, so restart works across versions.
+/// Shutdown is accepted before hello so an owner can stop an older daemon.
 fn stop_daemon(paths: &Paths) -> Result<()> {
     if std::env::var_os(demi_protocol::env::SOCKET).as_deref() == Some(paths.socket().as_os_str())
         && std::env::var(demi_protocol::env::AGENT_ID).is_ok_and(|id| !id.trim().is_empty())

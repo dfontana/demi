@@ -1,4 +1,4 @@
-//! Focused protocol-6 CLI wire/output checks with an exact socket peer.
+//! Focused CLI wire/output checks with an exact socket peer.
 //! No harness process or fixture compatibility path is involved.
 use crate::common;
 
@@ -9,6 +9,42 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::process::Output;
 use std::time::Duration;
+
+#[test]
+fn incompatible_daemon_is_not_reported_offline_or_a_reason_to_restart() {
+    let world = World::socket_only();
+    std::fs::create_dir_all(world.runtime()).unwrap();
+    let listener = UnixListener::bind(world.runtime().join("demid.sock")).unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        let hello: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(hello["method"], "hello");
+        writeln!(
+            stream,
+            "{}",
+            json!({
+                "jsonrpc":"2.0", "id":hello["id"],
+                "error":{"code":demi_protocol::daemon::RpcError::VERSION,
+                         "message":"protocol 9 != daemon 8; run `demi daemon restart`"}
+            })
+        )
+        .unwrap();
+    });
+    let out = world.demi(&["daemon", "status"]);
+    peer.join().unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        error.contains("matching client") && error.contains("docs/OPERATIONS.md"),
+        "{error}"
+    );
+    assert!(!error.contains("not running") && !error.contains("daemon restart"));
+}
 
 #[test]
 fn invalid_attach_command_payload_still_notifies_end_with_the_saved_lease() {

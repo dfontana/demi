@@ -281,8 +281,8 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             }
         };
         let id = req.id.clone();
-        // `daemon.shutdown` needs no hello, so `demi daemon restart` works
-        // across protocol versions.
+        // A mismatched owner client may still stop an old daemon. That
+        // does not imply the registry is compatible with another version.
         if !greeted && req.method != rpc_method::HELLO && req.method != rpc_method::DAEMON_SHUTDOWN
         {
             if let Some(id) = id {
@@ -746,7 +746,8 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         return Err(RpcError::new(
             RpcError::VERSION,
             format!(
-                "protocol {} != daemon {PROTOCOL_VERSION}; run `demi daemon restart`",
+                "protocol {} != daemon {PROTOCOL_VERSION}; use a matching client or bridge. \
+                 See docs/OPERATIONS.md before switching versions.",
                 h.protocol_version
             ),
         ));

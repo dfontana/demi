@@ -235,11 +235,23 @@ impl Client {
         Self::open(paths).map_err(|_| "demid is not running".to_owned())
     }
 
-    /// Connects and says hello without starting a daemon.
-    pub(crate) fn connect_existing(paths: &Paths) -> Result<Client> {
-        let mut c = Self::raw(paths)?;
+    /// No autostart. Only an absent listener means "not running"; a live
+    /// daemon refusing hello (including version skew) is a real error.
+    pub(crate) fn connect_existing(paths: &Paths) -> Result<Option<Client>> {
+        let mut c = match Self::open(paths) {
+            Ok(c) => c,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("connect to demid: {e}")),
+        };
         c.hello(paths)?;
-        Ok(c)
+        Ok(Some(c))
     }
 
     /// Connects and says hello, starting the daemon first if none is
@@ -306,11 +318,13 @@ impl Client {
         let info: DaemonInfo = self
             .request(method::HELLO, &hello, "decode hello")
             .map_err(|error| {
-                let message = error.to_string();
                 if error.code() == Some(RpcError::VERSION) {
-                    format!("{message}\n(the running daemon is a different version)")
+                    // An older daemon may suggest a restart that is unsafe
+                    // across a storage boundary. Don't relay its instructions.
+                    format!("running daemon is incompatible with client protocol {PROTOCOL_VERSION}; \
+                             use a matching client. See docs/OPERATIONS.md before switching versions.")
                 } else {
-                    message
+                    error.to_string()
                 }
             })?;
         self.notification_settings = info.notification_settings;
@@ -942,11 +956,7 @@ mod tests {
     fn connect_existing_does_not_start_a_missing_daemon() {
         let tmp = socket_test_dir();
         let paths = paths(&tmp);
-        let error = match Client::connect_existing(&paths) {
-            Ok(_) => panic!("unexpected daemon connection"),
-            Err(error) => error,
-        };
-        assert_eq!(error, "demid is not running");
+        assert!(Client::connect_existing(&paths).unwrap().is_none());
         assert!(!paths.runtime.exists(), "must not create startup files");
     }
 
@@ -973,7 +983,7 @@ mod tests {
             });
             writeln!(stream, "{response}").unwrap();
         });
-        let client = Client::connect_existing(&paths).unwrap();
+        let client = Client::connect_existing(&paths).unwrap().unwrap();
         assert_eq!(
             client.notification_settings(),
             NotificationSettings {
@@ -1004,10 +1014,8 @@ mod tests {
             Ok(_) => panic!("version mismatch was accepted"),
             Err(error) => error,
         };
-        assert_eq!(
-            error,
-            "version mismatch\n(the running daemon is a different version)"
-        );
+        assert!(error.contains("running daemon is incompatible"));
+        assert!(error.contains("docs/OPERATIONS.md"));
         daemon.join().unwrap();
     }
 

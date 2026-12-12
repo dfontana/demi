@@ -2886,10 +2886,10 @@ fn one_daemon_per_user_and_hello_comes_first() {
         )
         .unwrap_err();
     assert_eq!(old["code"], 2);
-    assert_eq!(
-        old["message"],
-        format!("protocol {previous} != daemon {PROTOCOL_VERSION}; run `demi daemon restart`")
-    );
+    let advice = old["message"].as_str().unwrap();
+    assert!(advice.contains(&format!("protocol {previous} != daemon {PROTOCOL_VERSION}")));
+    assert!(advice.contains("matching client or bridge") && advice.contains("docs/OPERATIONS.md"));
+    assert!(!advice.contains("daemon restart"));
     assert_eq!(
         c.request(
             "hello",
