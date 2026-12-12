@@ -926,7 +926,13 @@ fn an_owner_steered_workers_result_tells_its_parent_the_owner_prompted_it() {
     // the owner's too.
     let mut consume = pi_text_exchange("steer: stop after this", "changed direction");
     consume["emit"][0]["reply"]["data"]["disposition"] = json!("queued");
-    consume["emit"].as_array_mut().unwrap().remove(1); // same outer run
+    let emitted = consume["emit"].as_array_mut().unwrap();
+    emitted.remove(1); // same outer run
+    emitted.insert(0, json!({"record":{"type":"queue_update","steering":["steer: stop after this"],"followUp":[]}}));
+    emitted.insert(
+        2,
+        json!({"record":{"type":"queue_update","steering":[],"followUp":[]}}),
+    );
     w.expect_case("worker", vec![started("director starts work"), consume]);
     let steered = director.spawn(&w.path("work"), "director starts work");
     c.working(&steered);

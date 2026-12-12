@@ -77,6 +77,10 @@ fn logged_origins_reach_normalized_users_in_delivery_order_and_replay() {
         ),
         (
             false,
+            json!({"type":"queue_update","steering":["steer"],"followUp":["follow"]}),
+        ),
+        (
+            false,
             json!({"type":"queue_update","steering":[],"followUp":["follow"]}),
         ),
         (
@@ -1179,6 +1183,15 @@ fn queue_updates_carry_demi_origins_and_widgets_their_placement() {
     ] {
         c.decode_input(prompt.as_bytes(), Timestamp(1));
     }
+    feed(
+        &mut c,
+        &[
+            json!({"type":"queue_update","steering":["owner steer"],"followUp":[]}),
+            prompt_receipt("d1", "queued"),
+            json!({"type":"queue_update","steering":["owner steer"],"followUp":["worker result"]}),
+            prompt_receipt("d2", "queued"),
+        ],
+    );
     let ev = feed(
         &mut c,
         &[

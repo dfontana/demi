@@ -120,12 +120,22 @@ impl PendingPrompts {
         };
         let Some(p) = self
             .prompts
-            .get_mut(id)
+            .get(id)
             .filter(|p| p.receipt == Receipt::Pending)
         else {
             return false;
         };
         let disposition = r["data"]["disposition"].as_str();
+        if success
+            && disposition == Some("queued")
+            && let Some(lane) = p.follow_up
+        {
+            // This callback proves which RPC queued a row, not which
+            // transformation produced the displayed text. A competing
+            // callback invalidates the provisional match before any use.
+            self.invalidate_other_appends(lane, Some(id));
+        }
+        let p = self.prompts.get_mut(id).unwrap();
         if success
             && disposition == Some("queued")
             && p.location == Location::UserSeen
@@ -144,8 +154,32 @@ impl PendingPrompts {
                 Some("started") => Receipt::Started,
                 _ => Receipt::Legacy,
             };
+            if p.receipt == Receipt::Queued
+                && p.location == Location::Observed
+                && p.origin.is_some()
+                && !self.fenced
+                && self
+                    .queue
+                    .iter()
+                    .flatten()
+                    .any(|r| matches!(&r.source, Source::Prompt(source) if source == id))
+            {
+                PiCodec::event(out, super::AgentEvent::Queue(self.preview()));
+            }
         }
         true
+    }
+
+    fn invalidate_other_appends(&mut self, follow_up: bool, confirmed: Option<&str>) {
+        for (id, p) in &mut self.prompts {
+            if p.receipt == Receipt::Pending
+                && matches!(p.location, Location::Observed | Location::UserSeen)
+                && p.follow_up == Some(follow_up)
+                && Some(id.as_str()) != confirmed
+            {
+                p.location = Location::Uncertain;
+            }
+        }
     }
 
     pub(super) fn fence(&mut self) {
@@ -154,7 +188,7 @@ impl PendingPrompts {
     }
 
     pub(super) fn confirm_empty(&mut self) {
-        if self.fenced && self.clearing.is_empty() {
+        if self.clearing.is_empty() {
             // A correlated idle observation with an explicit empty queue
             // fences the lost prefix from a later independent prompt.
             *self = Self::default();
@@ -233,6 +267,10 @@ impl PendingPrompts {
                 });
             }
         }
+        self.preview()
+    }
+
+    fn preview(&self) -> Vec<QueuedMessage> {
         self.queue
             .iter()
             .enumerate()
@@ -242,45 +280,50 @@ impl PendingPrompts {
     }
 
     fn new_rows(&mut self, texts: Vec<String>, follow_up: bool) -> Vec<Row> {
-        // Match exact rows first, so an independently native row doesn't
-        // steal the attribution of a different, uniquely matched text.
-        let mut rows: Vec<_> = texts
-            .iter()
-            .map(|text| {
-                let ids = self.candidates(follow_up, Some(text));
-                let source = match ids.as_slice() {
-                    [id] if !self.fenced
-                        && self.prompts[id].location == Location::Unseen
-                        && texts.iter().filter(|s| *s == text).count() == 1 =>
-                    {
-                        self.prompts.get_mut(id).unwrap().location = Location::Observed;
-                        Source::Prompt(id.clone())
-                    }
-                    _ => Source::Native,
-                };
-                Row {
-                    text: text.clone(),
-                    source,
-                }
-            })
-            .collect();
-        let possible: Vec<_> = self.candidates(follow_up, None);
-        for row in &mut rows {
-            if matches!(row.source, Source::Native) && (self.fenced || !possible.is_empty()) {
-                row.source = Source::Uncertain;
-            }
+        if texts.is_empty() {
+            return Vec::new();
         }
-        // A transformed or ambiguous append must not become a newly
-        // attributed row on a later snapshot just because its peers left.
-        if rows
-            .iter()
-            .any(|row| matches!(row.source, Source::Uncertain))
-        {
+        // A new append cannot identify an older, still provisional
+        // append in the same lane. A pending match becomes observable
+        // only at its own queued receipt, never on text alone.
+        self.invalidate_other_appends(follow_up, None);
+        let possible = self.candidates(follow_up, None);
+        let source = if self.fenced || texts.len() != 1 || possible.is_empty() {
+            None
+        } else {
+            let mut matches = possible
+                .iter()
+                .filter(|id| self.prompts[*id].text.as_deref() == Some(&texts[0]));
+            let exact = matches.next();
+            exact
+                .filter(|_| {
+                    matches.next().is_none()
+                        && possible.iter().all(|id| {
+                            let p = &self.prompts[id];
+                            p.location == Location::Unseen
+                                && (possible.len() == 1 || p.receipt == Receipt::Pending)
+                        })
+                })
+                .cloned()
+        };
+        let source = if let Some(id) = source {
+            self.prompts.get_mut(&id).unwrap().location = Location::Observed;
+            Source::Prompt(id)
+        } else if self.fenced || !possible.is_empty() {
             for id in possible {
                 self.prompts.get_mut(&id).unwrap().location = Location::Uncertain;
             }
-        }
-        rows
+            Source::Uncertain
+        } else {
+            Source::Native
+        };
+        texts
+            .into_iter()
+            .map(|text| Row {
+                text,
+                source: source.clone(),
+            })
+            .collect()
     }
 
     fn candidates(&self, follow_up: bool, text: Option<&str>) -> Vec<String> {
@@ -299,10 +342,10 @@ impl PendingPrompts {
     fn normalized(&self, row: &Row, follow_up: bool) -> QueuedMessage {
         let origin = match &row.source {
             Source::Prompt(id) if !self.fenced => self.prompts.get(id).and_then(|p| {
-                (matches!(p.receipt, Receipt::Pending | Receipt::Queued)
-                    && p.location != Location::Finished)
-                    .then_some(p.origin)
-                    .flatten()
+                (p.receipt == Receipt::Queued
+                    && matches!(p.location, Location::Observed | Location::Unseen))
+                .then_some(p.origin)
+                .flatten()
             }),
             _ => None,
         };
@@ -325,7 +368,7 @@ impl PendingPrompts {
             None => self.user_candidate(text),
         }?;
         let p = self.prompts.get(&id)?;
-        if matches!(p.location, Location::Finished | Location::UserSeen) || self.fenced {
+        if !matches!(p.location, Location::Unseen | Location::Observed) || self.fenced {
             return None;
         }
         let origin = p.origin;
@@ -370,7 +413,10 @@ impl PendingPrompts {
                 && p.text.as_deref() == Some(text)
         });
         let (id, p) = exact.next()?;
-        (exact.next().is_none() && p.location == Location::Unseen).then(|| id.clone())
+        // A direct prompt has no queue row. A queued one must have
+        // positive removal evidence above, even if its text is unique.
+        (exact.next().is_none() && p.location == Location::Unseen && p.receipt != Receipt::Queued)
+            .then(|| id.clone())
     }
 
     fn finish_prompt(&mut self, id: &str) {
@@ -445,8 +491,8 @@ impl PendingPrompts {
                     Source::Native => cleared.push(self.normalized(&row, follow_up)),
                     Source::Prompt(id)
                         if self.prompts.get(id).is_some_and(|p| {
-                            !matches!(p.location, Location::Finished | Location::UserSeen)
-                                && matches!(p.receipt, Receipt::Pending | Receipt::Queued)
+                            matches!(p.location, Location::Observed | Location::Unseen)
+                                && p.receipt == Receipt::Queued
                         }) =>
                     {
                         cleared.push(self.normalized(&row, follow_up));

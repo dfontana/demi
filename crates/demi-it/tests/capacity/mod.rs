@@ -150,7 +150,9 @@ fn staged_batch(w: &World, seed: &str, held: &[String]) {
     let mut exchanges = vec![start(seed)];
     exchanges.extend(held.iter().enumerate().map(|(index, text)| {
         let mut emit = vec![
+            json!({"record":{"type":"queue_update","steering":[text],"followUp":[]}}),
             json!({"reply":{"success":true,"data":{"disposition":"queued"}}}),
+            json!({"record":{"type":"queue_update","steering":[],"followUp":[]}}),
             user_text(text),
         ];
         if index + 1 == held.len() {

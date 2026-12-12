@@ -110,7 +110,7 @@ fn user_origin(out: &[Output]) -> Option<Origin> {
 }
 
 #[test]
-fn queue_lanes_identify_same_text_even_before_prompt_receipts() {
+fn queue_lanes_identify_same_text_only_after_correlated_prompt_receipts() {
     for (follow, steer) in [
         (Origin::Demi, Origin::Human),
         (Origin::Human, Origin::Director),
@@ -122,12 +122,19 @@ fn queue_lanes_identify_same_text_even_before_prompt_receipts() {
         assert!(accepted(&out).is_empty());
         assert!(
             matches!(&out[..], [Output::Event(AgentEvent::Queue(q))]
-            if q.len() == 2 && !q[0].follow_up && q[0].origin == Some(steer)
-            && q[1].follow_up && q[1].origin == Some(follow)),
+            if q.len() == 2 && q.iter().all(|row| row.origin.is_none())),
             "{out:?}"
         );
         assert!(accepted(&receipt(&mut c, "d1", "queued")).is_empty());
-        assert!(accepted(&receipt(&mut c, "d2", "queued")).is_empty());
+        let confirmed = receipt(&mut c, "d2", "queued");
+        assert!(accepted(&confirmed).is_empty());
+        assert!(
+            confirmed
+                .iter()
+                .any(|out| matches!(out, Output::Event(AgentEvent::Queue(q))
+            if q.len() == 2 && !q[0].follow_up && q[0].origin == Some(steer)
+            && q[1].follow_up && q[1].origin == Some(follow)))
+        );
         assert!(accepted(&snapshot(&mut c, &[], &["same"])).is_empty());
         let out = user(&mut c, "same");
         assert_eq!(accepted(&out), [("d2", true)]);
@@ -164,6 +171,84 @@ fn a_started_same_text_prompt_can_compete_with_the_removed_row() {
     let out = user(&mut c, "same");
     assert!(accepted(&out).is_empty(), "{out:?}");
     assert_eq!(user_origin(&out), None);
+}
+
+#[test]
+fn unseen_queue_rows_do_not_supply_receipts_even_for_a_single_prompt() {
+    let mut c = codec();
+    send(&mut c, "d1", "followUp", "same", Some(Origin::Demi));
+    receipt(&mut c, "d1", "queued");
+    let out = user(&mut c, "same");
+    assert!(accepted(&out).is_empty(), "{out:?}");
+    assert_eq!(user_origin(&out), None);
+}
+
+#[test]
+fn one_append_and_its_own_receipt_can_resolve_overlapping_preflight() {
+    let mut c = codec();
+    send(&mut c, "d1", "steer", "first", Some(Origin::Human));
+    send(&mut c, "d2", "steer", "second", Some(Origin::Director));
+    let preview = snapshot(&mut c, &["first"], &[]);
+    assert!(
+        matches!(&preview[..], [Output::Event(AgentEvent::Queue(q))]
+        if q[0].origin.is_none()),
+        "{preview:?}"
+    );
+    let confirmed = receipt(&mut c, "d1", "queued");
+    assert!(
+        confirmed
+            .iter()
+            .any(|o| matches!(o, Output::Event(AgentEvent::Queue(q))
+        if q[0].origin == Some(Origin::Human))),
+        "{confirmed:?}"
+    );
+    assert!(accepted(&confirmed).is_empty());
+    snapshot(&mut c, &[], &[]);
+    let out = user(&mut c, "first");
+    assert_eq!(accepted(&out), [("d1", true)]);
+    assert_eq!(user_origin(&out), Some(Origin::Human));
+    snapshot(&mut c, &["second"], &[]);
+    receipt(&mut c, "d2", "queued");
+    snapshot(&mut c, &[], &[]);
+    let out = user(&mut c, "second");
+    assert_eq!(accepted(&out), [("d2", true)]);
+    assert_eq!(user_origin(&out), Some(Origin::Director));
+}
+
+#[test]
+fn transformed_prompt_overlapping_literal_input_is_not_an_owner_steer() {
+    for consume_first in [true, false] {
+        let mut c = codec();
+        send(
+            &mut c,
+            "d1",
+            "steer",
+            "rewritten by extension",
+            Some(Origin::Agent),
+        );
+        send(&mut c, "d2", "steer", "literal", Some(Origin::Human));
+        let preview = snapshot(&mut c, &["literal"], &[]);
+        assert!(
+            matches!(&preview[..], [Output::Event(AgentEvent::Queue(q))]
+            if q.len() == 1 && q[0].origin.is_none()),
+            "{preview:?}"
+        );
+        receipt(&mut c, "d1", "queued");
+        snapshot(&mut c, &["literal", "literal"], &[]);
+        receipt(&mut c, "d2", "queued");
+        if consume_first {
+            snapshot(&mut c, &["literal"], &[]);
+            let out = user(&mut c, "literal");
+            assert!(accepted(&out).is_empty(), "{out:?}");
+            assert_eq!(user_origin(&out), None);
+        }
+        clearing(&mut c, "d3");
+        snapshot(&mut c, &[], &[]);
+        let rows = vec!["literal"; if consume_first { 1 } else { 2 }];
+        let out = clear(&mut c, "d3", true, &rows, &[]);
+        assert!(cleared_owner(&out).is_empty(), "{out:?}");
+        assert!(accepted(&out).is_empty(), "{out:?}");
+    }
 }
 
 #[test]
@@ -241,16 +326,17 @@ fn observed_user_before_queue_receipt_waits_for_correlated_success() {
 }
 
 #[test]
-fn correlated_clear_can_precede_enqueue_receipt_without_losing_the_owner_text() {
+fn a_native_row_during_input_preflight_is_not_authority_to_restore_an_owner_draft() {
     let mut c = codec();
     send(&mut c, "d1", "steer", "owner text", Some(Origin::Human));
     snapshot(&mut c, &["owner text"], &[]);
     clearing(&mut c, "d2");
     snapshot(&mut c, &[], &[]);
     let out = clear(&mut c, "d2", true, &["owner text"], &[]);
-    assert_eq!(cleared_owner(&out), ["owner text"]);
-    assert_eq!(accepted(&out), [("d1", false)]);
-    receipt(&mut c, "d1", "queued");
+    assert!(cleared_owner(&out).is_empty());
+    assert!(accepted(&out).is_empty());
+    assert!(matches!(out.last(), Some(Output::QueueClearFailed(_))));
+    receipt(&mut c, "d1", "handled");
     let out = user(&mut c, "owner text");
     assert_eq!(user_origin(&out), None);
     assert!(accepted(&out).is_empty());
