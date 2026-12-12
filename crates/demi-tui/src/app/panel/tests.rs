@@ -149,6 +149,28 @@ fn a_known_failed_or_unsent_panel_decision_does_not_create_recovery() {
     }
 }
 
+#[test]
+fn command_worker_closure_discards_an_unsent_panel_apply() {
+    let mut a = app();
+    a.begin_panel("a".into(), "fixture", "");
+    let generation = a.panels.generation;
+    a.panel_reply(generation, None, Ok(view()));
+    a.panels.sheet.as_mut().unwrap().next = Some(PanelOp::Apply {
+        instance: "v".into(),
+        plan: "once".into(),
+    });
+    a.command_lane = super::super::sync::CommandLane::Closed;
+    a.panel_worker_closed();
+    let sheet = a.panels.sheet.as_ref().unwrap();
+    assert!(sheet.blocked && sheet.next.is_none());
+    assert!(sheet.notice.contains("not attempted"));
+    a.dismiss_panel();
+    assert!(a.panel_work().is_none());
+    assert!(a.issue_origins().next().is_none());
+    assert_eq!(a.editor.text(), "/short");
+    assert_eq!(a.editor_revision, 12);
+}
+
 fn draw_panel(a: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
     use ratatui::{Terminal, backend::TestBackend};
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();

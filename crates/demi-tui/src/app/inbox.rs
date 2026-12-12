@@ -1,6 +1,7 @@
 use super::board::safe_inline;
 use super::feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
-use super::message::Severity;
+use super::host::OperationError;
+use super::message::{RecoveryOrigin, Severity};
 use super::{
     App, ExternalEditorTarget, Focus, INBOX_PROMPT_HEIGHT_PERCENT, InputOwner, scroll_into_view,
 };
@@ -8,7 +9,7 @@ use crate::editor::{self, Editor, Outcome};
 use crate::worker::{Work, Worker};
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
-use demi_protocol::ids::RequestId;
+use demi_protocol::ids::{AgentId, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
 use demi_protocol::meta::DemiMeta;
 use demi_render::theme;
@@ -348,6 +349,14 @@ impl App {
             return;
         };
         let request_id = request.id.clone();
+        if self.command_lane == super::sync::CommandLane::Closed {
+            self.answer_failed(
+                request.agent_id.clone(),
+                request_id,
+                OperationError::NotAttempted("Host worker unavailable".into()),
+            );
+            return;
+        }
         let Some(form) = self
             .selected_form()
             .filter(|form| cancel || form.is_text || !form.choices.is_empty())
@@ -384,6 +393,29 @@ impl App {
                 }
             }
             Err(_) => self.inbox_issue(&request_id, "Cannot encode this response"),
+        }
+    }
+
+    pub(super) fn answer_failed(&mut self, agent: AgentId, id: RequestId, error: OperationError) {
+        self.inbox
+            .awaiting_custom_step
+            .take_if(|(owner, from)| *owner == agent && *from == id);
+        match error {
+            OperationError::NotAttempted(error) => {
+                self.inbox_issue(&id, format!("Answer not attempted: {error}"));
+            }
+            OperationError::Refused(error) => {
+                self.inbox_issue(&id, format!("Answer refused: {error}"));
+            }
+            OperationError::Unconfirmed(error) => {
+                let name = self.agent_name(&agent);
+                self.recovery(
+                    RecoveryOrigin::Answer(agent, id.clone()),
+                    Severity::Error,
+                    format!("Answer to {name} not confirmed"),
+                    format!("Answer to {name}’s request {id} was not confirmed: {error}. Inspect that request’s current state before answering again. Demi did not retry."),
+                );
+            }
         }
     }
 

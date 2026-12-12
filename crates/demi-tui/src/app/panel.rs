@@ -376,7 +376,9 @@ impl App {
                 );
             }
             self.panels.generation = self.panels.generation.wrapping_add(1);
-            if let Some(v) = s.view {
+            if self.command_lane != super::sync::CommandLane::Closed
+                && let Some(v) = s.view
+            {
                 self.panels.release = Some(PanelCall {
                     agent_id: s.id,
                     op: PanelOp::Close {
@@ -384,7 +386,8 @@ impl App {
                     },
                 });
             }
-            self.commands_due = self.selected.is_some();
+            self.commands_due =
+                self.command_lane != super::sync::CommandLane::Closed && self.selected.is_some();
             self.dirty = true;
         }
     }
@@ -459,6 +462,7 @@ impl App {
         Some(work)
     }
     pub(super) fn panel_worker_closed(&mut self) {
+        self.panels.release = None;
         let generation = self.panels.generation;
         if self
             .panels
@@ -482,8 +486,10 @@ impl App {
             // Don't invent a possible Apply effect from an unsent request.
             s.loading = false;
             s.sent_apply = false;
+            s.next = None;
+            s.preparing = None;
             s.blocked = true;
-            s.notice = "Host worker unavailable; Esc to close".into();
+            s.notice = "Panel request not attempted: host worker unavailable; Esc to close".into();
             self.dirty = true;
         }
     }

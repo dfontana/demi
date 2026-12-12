@@ -398,7 +398,8 @@ impl App {
     /// Scrolling up past the top fetches the preceding page.
     pub(super) fn scroll_up(&mut self, rows: usize) {
         self.project_layout_only();
-        if self.transcript.view.scroll == 0
+        if self.command_lane != super::sync::CommandLane::Closed
+            && self.transcript.view.scroll == 0
             && self.transcript.older.is_some()
             && self.transcript.older_fetch.is_none()
         {

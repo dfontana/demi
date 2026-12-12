@@ -1601,6 +1601,9 @@ impl App {
             events: None,
             ready: false,
         });
+        if self.command_lane == sync::CommandLane::Closed {
+            self.action_setup_failed("Host worker unavailable".into());
+        }
         self.dirty = true;
     }
 
@@ -2324,9 +2327,14 @@ impl App {
                         .as_ref()
                         .and_then(|id| self.slash_catalog_error(id))
                     {
-                        title = " Commands · Enter retries · Esc closes ";
+                        let compact = if self.command_lane == sync::CommandLane::Closed {
+                            title = " Commands unavailable · Esc closes ";
+                            Line::styled("Commands unavailable", theme::ERROR)
+                        } else {
+                            title = " Commands · Enter retries · Esc closes ";
+                            Line::styled("Error: retry ↵", theme::ERROR)
+                        };
                         let line = form_issue(message::Severity::Error, error);
-                        let compact = Line::styled("Error: retry ↵", theme::ERROR);
                         ((0, vec![line]), compact)
                     } else if !self.link.connected {
                         let line = Line::styled("Catalog needs connection", theme::MUTED);

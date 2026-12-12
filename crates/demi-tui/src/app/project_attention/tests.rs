@@ -1173,6 +1173,36 @@ fn passive_receipt_failure_never_rearms_the_attempted_reply() {
 }
 
 #[test]
+fn a_dead_command_worker_retires_a_queued_chat_view_change() {
+    let mut app = rich_app("lead");
+    app.editor.set_text("keep this draft");
+    app.link.reported_presence = Some(app.presence());
+    app.commands_due = true;
+    let (commands, rx) = mpsc::sync_channel(1);
+    let (tx, replies) = mpsc::sync_channel(1);
+    let worker = Worker::command_channels(commands, replies);
+    app.pump(&worker);
+    assert!(matches!(rx.try_recv(), Ok(Work::Commands(id)) if id == "lead".into()));
+    draw(&mut app, 80, 24);
+    key(&mut app, KeyCode::Char('v'));
+    assert!(app.chat_layout_write_pending());
+    drop(tx);
+    drop(rx);
+    app.pump(&worker);
+    assert!(!app.chat_layout_write_pending());
+    assert!(
+        app.notice_text()
+            .contains("Chat view update for lead not attempted")
+    );
+    assert!(!app.chat_all_activity());
+    assert_eq!(app.editor.text(), "keep this draft");
+    assert!(app.issue_origins().next().is_none());
+
+    key(&mut app, KeyCode::Char('v'));
+    assert!(!app.chat_layout_write_pending());
+}
+
+#[test]
 fn chat_mailbox_rejection_is_not_attempted_for_any_of_the_three_writes() {
     for full in [false, true] {
         for operation in ["read state", "chat view", "seen receipt"] {

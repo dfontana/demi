@@ -317,6 +317,10 @@ impl App {
         let Some(id) = self.selected.clone() else {
             return;
         };
+        if self.command_lane == super::sync::CommandLane::Closed {
+            self.chat_worker_not_attempted("chat view", id);
+            return;
+        }
         if self.chat.presentation_needs_refresh {
             self.notice(Severity::Info, "Refreshing chat presentation");
             self.refresh_chat();
@@ -348,6 +352,12 @@ impl App {
         let Some(key) = self.chat.keys.get(&item) else {
             return;
         };
+        if self.command_lane == super::sync::CommandLane::Closed {
+            if let Some(id) = self.selected.clone() {
+                self.chat_worker_not_attempted("read state", id);
+            }
+            return;
+        }
         if !matches!(self.chat.states.get(key), Some(FoldState::Confirmed(..))) {
             // Refresh only. A new deliberate action is needed from a
             // newly painted, confirmed state; never replay this intent.
@@ -587,6 +597,31 @@ impl App {
             seen,
             lead_receipt,
         })
+    }
+
+    pub(super) fn chat_command_worker_closed(&mut self) {
+        // Admitted project writes already use typed receipts. Only drop
+        // queued writes and unsent passive evidence here, not cached folds.
+        if let Some(intent) = self.chat.explicit.take() {
+            let params = match intent {
+                ChatBlockIntent::Keyboard((_, params)) => params,
+                ChatBlockIntent::Indicator(hit) => hit.params,
+            };
+            self.chat_worker_not_attempted("read state", params.id);
+        }
+        if let Some(params) = self.chat.presentation.take() {
+            self.chat_worker_not_attempted("chat view", params.id);
+        }
+        self.clear_passive_receipt();
+    }
+
+    fn chat_worker_not_attempted(&mut self, operation: &'static str, id: AgentId) {
+        self.chat_operation_error(
+            operation,
+            id,
+            OperationError::NotAttempted("Host worker unavailable".into()),
+            "",
+        );
     }
 
     pub(super) fn chat_work(&mut self) -> Option<Work> {

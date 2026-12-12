@@ -5087,6 +5087,202 @@ fn read_worker_panic_does_not_release_an_independent_send() {
 }
 
 #[test]
+fn lost_catalog_does_not_keep_or_rearm_the_deferred_slash() {
+    let (commands, rx) = mpsc::sync_channel(1);
+    let (tx, replies) = mpsc::sync_channel(1);
+    let worker = Worker::command_channels(commands, replies);
+    let mut app = app();
+    app.link.state = Link::Up;
+    app.link.reported_presence = Some(app.presence());
+    app.focus = Focus::Input;
+    app.paste("/review");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.popup.deferred_slash.is_some());
+    app.pump(&worker);
+    assert!(matches!(rx.try_recv(), Ok(Work::Commands(id)) if id == "agent-a".into()));
+    app.paste("  keep precisely  ");
+    let revision = app.editor_revision;
+    drop(tx); // The Commands read ended without a completion.
+    drop(rx);
+    app.pump(&worker);
+    assert_eq!(app.command_lane, sync::CommandLane::Closed);
+    assert!(app.popup.deferred_slash.is_none());
+    assert!(app.notice_text().contains("Slash submission not attempted"));
+    assert!(app.history.is_empty());
+    assert_eq!(app.editor.text(), "/review  keep precisely  ");
+    assert_eq!(app.editor_revision, revision);
+    assert!(app.pending.is_none());
+    assert!(app.issue_origins().next().is_none());
+
+    // Enter after closure fails synchronously; a second deferred wait must
+    // not start, even though the exact edited draft is still in the composer.
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.popup.deferred_slash.is_none() && app.pending.is_none());
+    assert_eq!(app.editor.text(), "/review  keep precisely  ");
+    assert!(app.notice_text().contains("Slash submission not attempted"));
+
+    app.editor.set_text("plain text is a separate receipt lane");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(matches!(app.pending, Some(Work::Send(_))));
+}
+
+#[test]
+fn unsent_custom_answer_retires_its_handoff_and_keeps_the_inbox_draft() {
+    use demi_protocol::interaction::RequestBody;
+    use demi_protocol::meta::DemiMeta;
+
+    let (commands, rx) = mpsc::sync_channel(1);
+    let (tx, replies) = mpsc::sync_channel(1);
+    let worker = Worker::command_channels(commands, replies);
+    let mut app = app();
+    let mut input = text_request("input", "agent-a");
+    let RequestBody::Elicitation(form) = &mut input.body else {
+        unreachable!();
+    };
+    DemiMeta {
+        continues_request: Some("choices".into()),
+        ..DemiMeta::default()
+    }
+    .write(&mut form.meta);
+    app.apply_snapshot(Ok(snapshot(vec![input])));
+    app.open_inbox();
+    app.key(code(CrosstermKeyCode::Enter));
+    type_text(&mut app, " edited answer");
+    let draft = app.inbox.editor.text();
+    let revision = app.inbox.revision;
+    app.pump(&worker);
+    assert!(matches!(rx.try_recv(), Ok(Work::Subscribe(_))));
+    // Cancel on the custom-input step requests its predecessor form again.
+    app.answer_inbox(true);
+    assert!(app.inbox.awaiting_custom_step.is_some());
+    drop(tx);
+    drop(rx);
+    app.pump(&worker);
+    assert!(app.inbox.awaiting_custom_step.is_none());
+    assert!(!app.mutation_pending());
+    assert!(app.inbox_editor_active());
+    assert_eq!(app.inbox.editor.text(), draft);
+    assert_eq!(app.inbox.revision, revision);
+    let (request, issue) = app.inbox.request_issue.as_ref().unwrap();
+    assert_eq!(request.0, "input");
+    assert!(issue.contains("Answer not attempted"), "{issue}");
+    assert!(app.issue_origins().next().is_none());
+    type_text(&mut app, " still editing");
+    assert_eq!(app.inbox.editor.text(), format!("{draft} still editing"));
+}
+
+#[test]
+fn a_custom_choice_waits_only_if_the_mailbox_admits_its_answer() {
+    use demi_protocol::interaction::RequestBody;
+    use demi_protocol::meta::DemiMeta;
+
+    let mut app = app();
+    let mut choices = request(
+        "choices",
+        "agent-a",
+        json!({"type":"string","enum":["Listed", "Custom"]}),
+    );
+    let RequestBody::Elicitation(form) = &mut choices.body else {
+        unreachable!();
+    };
+    DemiMeta {
+        custom_answer_option: Some("Custom".into()),
+        ..DemiMeta::default()
+    }
+    .write(&mut form.meta);
+    app.apply_snapshot(Ok(snapshot(vec![choices])));
+    app.open_inbox();
+    app.key(code(CrosstermKeyCode::Enter));
+    app.key(key('j'));
+    let enter = code(CrosstermKeyCode::Enter);
+    app.key(enter);
+    assert!(app.inbox.awaiting_custom_step.is_some());
+    let (commands, rx) = mpsc::sync_channel(1);
+    let (tx, replies) = mpsc::sync_channel(1);
+    commands.try_send(Work::Snapshot).unwrap(); // Force a local mailbox refusal.
+    let worker = Worker::command_channels(commands, replies);
+    app.pump(&worker);
+    assert!(app.inbox.awaiting_custom_step.is_none());
+    assert!(
+        app.inbox
+            .request_issue
+            .as_ref()
+            .unwrap()
+            .1
+            .contains("mailbox full")
+    );
+    assert_eq!(app.inbox.choice_index, 1);
+    assert!(matches!(rx.try_recv(), Ok(Work::Snapshot)));
+    assert!(rx.try_recv().is_err()); // Demi didn't enqueue the answer on its own.
+
+    app.key(enter); // The owner can choose again if the worker is still alive.
+    app.pump(&worker);
+    let Ok(Work::Respond {
+        agent,
+        id,
+        revision,
+        ..
+    }) = rx.try_recv()
+    else {
+        panic!("expected owner retry");
+    };
+    tx.send(Completion::Responded {
+        agent,
+        id,
+        revision,
+        result: Ok(()),
+    })
+    .unwrap();
+    app.pump(&worker);
+    assert!(app.inbox.awaiting_custom_step.is_some());
+    drop(tx);
+    drop(rx);
+    app.pump(&worker);
+    assert!(
+        app.inbox.awaiting_custom_step.is_some(),
+        "a confirmed reply can still receive its successor from the feed"
+    );
+}
+
+#[test]
+fn a_lost_command_worker_retires_an_unsent_attach_without_waiting_for_send() {
+    let (commands, rx) = mpsc::sync_channel(1);
+    let (tx, replies) = mpsc::sync_channel(1);
+    let worker = Worker::command_channels(commands, replies);
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.paste("send independently");
+    app.key(code(CrosstermKeyCode::Enter));
+    let (key, submission) = dispatch_queued_send(&mut app);
+    app.pump(&worker);
+    assert!(matches!(rx.try_recv(), Ok(Work::Subscribe(_))));
+    let target = app.selected.clone().unwrap();
+    app.start_action(HostAction::Attach(target.clone()));
+    assert!(app.action.as_ref().unwrap().request.is_some());
+    drop(tx);
+    drop(rx);
+    app.pump(&worker);
+    assert!(app.action.is_none());
+    assert!(
+        app.notice_text()
+            .contains("Attach to agent-a not attempted")
+    );
+    assert_eq!(
+        app.issue_categories().next(),
+        Some((&message::RecoveryOrigin::Attach(target), false))
+    );
+    assert!(app.mutation_pending());
+    assert_eq!(app.editor.text(), "send independently");
+    app.complete_receipt(Receipt::Sent {
+        key,
+        id: submission.id,
+        result: Ok(Disposition::Sent),
+    });
+    assert!(!app.mutation_pending());
+    assert!(app.editor.text().is_empty());
+}
+
+#[test]
 fn lost_background_reply_does_not_leave_queued_work_permanently_fenced() {
     let (commands, rx) = mpsc::sync_channel(1);
     let (tx, replies) = mpsc::sync_channel(1);

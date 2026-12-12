@@ -264,7 +264,18 @@ impl App {
     }
 
     pub(super) fn slash_catalog_error(&self, id: &AgentId) -> Option<&str> {
-        self.command_errors.get(id).map(String::as_str)
+        if self.command_lane == CommandLane::Closed {
+            Some("Host worker unavailable")
+        } else {
+            self.command_errors.get(id).map(String::as_str)
+        }
+    }
+
+    pub(super) fn slash_submission_not_attempted(&mut self, reason: &str) {
+        self.notice(
+            Severity::Error,
+            format!("Slash submission not attempted: {reason}; draft retained"),
+        );
     }
 
     fn has_unloaded_catalog_popup(&self, id: &AgentId) -> bool {
@@ -1044,13 +1055,29 @@ impl App {
                         Work::Interrupt(_) => self.interrupt_during_attach = false,
                         _ => {}
                     }
-                    if matches!(work, Work::Commands(_)) {
-                        self.commands_due = true;
-                    }
                     if matches!(work, Work::BoardRead { .. }) {
                         self.board.retry_due();
                     }
                     match work {
+                        Work::Commands(id) => {
+                            if self
+                                .popup
+                                .deferred_slash
+                                .take_if(|draft| draft.id == id)
+                                .is_some()
+                            {
+                                self.slash_submission_not_attempted(reason);
+                            }
+                            self.command_errors.insert(id, reason.into());
+                            self.dirty = true;
+                        }
+                        Work::Respond { agent, id, .. } => {
+                            self.answer_failed(
+                                agent,
+                                id,
+                                OperationError::NotAttempted(reason.into()),
+                            );
+                        }
                         Work::Action(_) => self.action_setup_failed(reason.into()),
                         Work::Hydrate {
                             before: Some(_), ..
@@ -1105,28 +1132,46 @@ impl App {
         // Mutating Host calls are guarded in the worker and send their typed
         // receipt before retiring it. The owner-slot Models read can lose its
         // reply here, but cannot have applied a configuration change.
-        if lane == CommandLane::Owner {
+        let deferred_picker_submit = if lane == CommandLane::Owner {
             self.clear_mutation_progress();
-            self.popup.pending_picker = None;
             self.interrupt_during_attach = false;
-        }
-        // Setup only constructs a job; an action whose thread started has a
-        // separate result channel and is not affected by command closure.
-        let lost_action_setup = self
-            .action
-            .as_ref()
-            .is_some_and(|action| action.request.is_none() && action.events.is_none());
+            self.popup
+                .pending_picker
+                .take()
+                .is_some_and(|picker| matches!(picker.intent, PickerIntent::Submit(_)))
+        } else {
+            false
+        };
+        // These waits are owned by the command worker, not the editor or
+        // the detached receipt lanes. Losing a read cannot submit the draft.
+        self.commands_due = false;
+        let deferred_slash = self.popup.deferred_slash.take().is_some();
         self.panel_worker_closed();
         self.cancel_older_step();
+        self.transcript.older_due = false;
         self.transcript.older_fetch = None;
         self.link.snapshot_inflight = false;
-        if lost_action_setup {
-            self.action_setup_failed("Host worker stopped during action setup".into());
-        } else if lane != CommandLane::Idle {
+        if lane != CommandLane::Idle {
             self.notice(
                 Severity::Error,
                 "Host worker stopped without a command reply",
             );
+        }
+        self.chat_command_worker_closed();
+        if deferred_slash || deferred_picker_submit {
+            self.slash_submission_not_attempted("host worker stopped");
+        }
+        // Setup only constructs a job. Neither a queued setup nor a lost
+        // setup reply started an action; a running action has its own lane.
+        if let Some(action) = &self.action
+            && action.events.is_none()
+        {
+            let reason = if action.request.is_some() {
+                "Host worker unavailable"
+            } else {
+                "Host worker stopped during action setup"
+            };
+            self.action_setup_failed(reason.into());
         }
     }
 
@@ -1451,10 +1496,11 @@ impl App {
                 result,
             } => {
                 self.clear_mutation_progress();
-                if result.is_ok()
-                    && self.inbox.request.as_ref() == Some(&id)
-                    && revision == self.inbox.revision
-                {
+                if let Err(error) = result {
+                    self.answer_failed(agent, id, error);
+                    return;
+                }
+                if self.inbox.request.as_ref() == Some(&id) && revision == self.inbox.revision {
                     // Not `Editor::clear`, which also enters Insert mode: an
                     // Esc pressed while this answer was in flight left it, and
                     // a late reply must not undo it.
@@ -1465,37 +1511,15 @@ impl App {
                     .inbox
                     .awaiting_custom_step
                     .as_ref()
-                    .is_some_and(|(_, from)| *from == id);
-                if result.is_err() && expects_successor {
-                    self.inbox.awaiting_custom_step = None;
-                }
+                    .is_some_and(|(owner, from)| *owner == agent && *from == id);
                 // Only a final answer closes the inbox. The next step of a
                 // custom answer may open after this response is acknowledged.
-                if result.is_ok()
-                    && !expects_successor
+                if !expects_successor
                     && self.focus == Focus::Inbox
                     && self.inbox.requests.iter().all(|r| r.id == id)
                 {
                     self.focus = self.prior_focus;
                     self.inbox.detail_open = false;
-                }
-                match result {
-                    Ok(()) => {}
-                    Err(OperationError::NotAttempted(error)) => {
-                        self.inbox_issue(&id, format!("Answer not attempted: {error}"));
-                    }
-                    Err(OperationError::Refused(error)) => {
-                        self.inbox_issue(&id, format!("Answer refused: {error}"));
-                    }
-                    Err(OperationError::Unconfirmed(error)) => {
-                        let name = self.agent_name(&agent);
-                        self.recovery(
-                            RecoveryOrigin::Answer(agent, id.clone()),
-                            Severity::Error,
-                            format!("Answer to {name} not confirmed"),
-                            format!("Answer to {name}’s request {id} was not confirmed: {error}. Inspect that request’s current state before answering again. Demi did not retry."),
-                        );
-                    }
                 }
             }
             Completion::Dequeued { id, result } => {
@@ -1652,7 +1676,7 @@ impl App {
         }
     }
 
-    fn action_setup_failed(&mut self, error: String) {
+    pub(super) fn action_setup_failed(&mut self, error: String) {
         let Some(action) = self.action.take() else {
             return;
         };
@@ -1985,7 +2009,7 @@ impl App {
         {
             self.root_selection.insert(root, previous.clone());
         }
-        self.commands_due = self.selected.is_some();
+        self.commands_due = self.command_lane != CommandLane::Closed && self.selected.is_some();
         // Retargeting ends this composer visit, even for an A → B → A round trip.
         self.dismiss_pickers();
 

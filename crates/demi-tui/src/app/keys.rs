@@ -1111,7 +1111,10 @@ impl App {
             self.editor_revision += 1;
             self.reset_popup_choice();
             if let Some(id) = self.selected.clone() {
-                if text.starts_with('/') && !self.commands.contains_key(&id) {
+                if text.starts_with('/')
+                    && !self.commands.contains_key(&id)
+                    && self.command_lane != super::sync::CommandLane::Closed
+                {
                     self.commands_due = true;
                 }
                 // `/model ` or `/thinking `: open the picker as soon as the
@@ -1195,7 +1198,7 @@ impl App {
             return true;
         };
         let Some(commands) = self.commands.get(&id) else {
-            self.commands_due = true;
+            self.commands_due = self.command_lane != super::sync::CommandLane::Closed;
             self.dirty = true;
             return true;
         };
@@ -1224,6 +1227,10 @@ impl App {
         }
         let slash = if let Some((name, arguments)) = slash_parts(text) {
             let Some(commands) = self.commands.get(id) else {
+                if self.command_lane == super::sync::CommandLane::Closed {
+                    self.slash_submission_not_attempted("host worker unavailable");
+                    return;
+                }
                 self.popup.deferred_slash = Some(submission);
                 self.commands_due = true;
                 self.dirty = true;

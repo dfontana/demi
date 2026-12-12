@@ -52,7 +52,8 @@ impl App {
     }
 
     fn can_page_previous_block(&self) -> bool {
-        self.can_use_chat_controls()
+        self.command_lane != super::sync::CommandLane::Closed
+            && self.can_use_chat_controls()
             && !self.hit_rects.transcript_hidden
             && !self.hit_rects.transcript_area.is_empty()
             && self.transcript_drag.is_none()
