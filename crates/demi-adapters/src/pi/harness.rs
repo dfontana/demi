@@ -813,14 +813,17 @@ mod tests {
         assert_eq!(
             d.decode(cleared.as_bytes(), Timestamp(2)),
             [Output::QueueCleared {
+                request_id: "d9".into(),
                 owner: vec!["s1".into(), "f1".into(), "f2".into()],
                 others: Vec::new(),
+                warning: None,
             }]
         );
 
         // What an agent or the director queued never goes to the owner; the
         // same text in the other queue stays the owner's.
         use demi_protocol::daemon::SendMode;
+        let (mut steering, mut follow_up) = (Vec::new(), Vec::new());
         for (text, origin, mode) in [
             ("from w", Origin::Agent, SendMode::FollowUp),
             ("same", Origin::Agent, SendMode::FollowUp),
@@ -836,15 +839,29 @@ mod tests {
                 .unwrap();
             d.decode_input(send.lines[0].as_bytes(), Timestamp(2));
             let id = serde_json::from_str::<Value>(&send.lines[0]).unwrap()["id"].clone();
+            if mode == SendMode::FollowUp {
+                follow_up.push(text);
+            } else {
+                steering.push(text);
+            }
+            let snapshot =
+                serde_json::json!({"type":"queue_update","steering":steering,"followUp":follow_up});
+            d.decode(snapshot.to_string().as_bytes(), Timestamp(2));
             let queued = serde_json::json!({"type":"response","id":id,"command":"prompt","success":true,"data":{"disposition":"queued"}});
             d.decode(queued.to_string().as_bytes(), Timestamp(2));
         }
         d.decode_input(br#"{"type":"clear_queue","id":"d99"}"#, Timestamp(2));
+        d.decode(
+            br#"{"type":"queue_update","steering":[],"followUp":[]}"#,
+            Timestamp(2),
+        );
         let cleared = r#"{"type":"response","id":"d99","command":"clear_queue","success":true,"data":{"steering":["same"],"followUp":["from w","same","mine"]}}"#;
         assert_eq!(
             d.decode(cleared.as_bytes(), Timestamp(2)).last(),
             Some(&Output::QueueCleared {
+                request_id: "d99".into(),
                 owner: vec!["same".into(), "mine".into()],
+                warning: None,
                 others: vec![
                     QueuedMessage {
                         text: "from w".into(),

@@ -31,28 +31,49 @@ impl Actor {
     pub(super) async fn interrupt(
         &mut self,
         reply: Option<oneshot::Sender<Result<InterruptResult>>>,
-        require_receipt: bool,
+        guarded_interrupt: bool,
     ) -> Result<()> {
-        self.clear_queue(HarnessCommand::Interrupt, false, reply, require_receipt)
-            .await
+        self.clear_queue(HarnessCommand::Interrupt, false, reply, guarded_interrupt)
     }
 
-    /// Write `command` and park `reply` until the harness reports the
-    /// cleared texts; `requeue` marks them for the editor.
-    pub(super) async fn clear_queue(
+    /// Queue the command and park its caller until the matching clear receipt.
+    /// Interrupt can include dialog cancellations and an abort, but only the
+    /// clear's reply supplies queue contents.
+    fn clear_queue(
         &mut self,
         command: HarnessCommand,
         requeue: bool,
         reply: Option<oneshot::Sender<Result<InterruptResult>>>,
-        require_receipt: bool,
+        guarded_interrupt: bool,
     ) -> Result<()> {
-        match self.write_cmd(command).await {
-            Ok(()) => {
-                self.receipts.clearing.push_back(Clearing {
-                    reply,
-                    requeue,
-                    require_receipt,
-                });
+        let admitted = (|| {
+            let (Some(codec), true) = (self.codec.as_mut(), self.conn.is_some()) else {
+                return Err(AGENT_NOT_RUNNING.into());
+            };
+            let encoded = codec.encode(&command)?;
+            let id = encoded
+                .response_ids
+                .into_iter()
+                .next()
+                .ok_or("queue clear requires a correlated receipt")?;
+            let policy = if self.has_staged_input() {
+                InputPolicy::Staged
+            } else {
+                InputPolicy::Direct
+            };
+            self.queue_lines(encoded.lines, None, None, policy, None)?;
+            Ok::<_, String>(id)
+        })();
+        match admitted {
+            Ok(id) => {
+                self.receipts.clearing.insert(
+                    id,
+                    Clearing {
+                        reply,
+                        requeue,
+                        guarded_interrupt,
+                    },
+                );
                 Ok(())
             }
             Err(e) => {
@@ -152,14 +173,7 @@ impl Actor {
         } else {
             None
         };
-        let policy = if matches!(&cmd, HarnessCommand::Interrupt | HarnessCommand::Dequeue)
-            && self.has_staged_input()
-        {
-            InputPolicy::Staged
-        } else {
-            InputPolicy::Direct
-        };
-        self.queue_lines(encoded.lines, tag, prompt, policy, None)
+        self.queue_lines(encoded.lines, tag, prompt, InputPolicy::Direct, None)
     }
 
     fn has_staged_input(&self) -> bool {
@@ -416,9 +430,7 @@ impl Actor {
                 "Pi is still compacting; wait before editing its native queue".into(),
             ));
         } else {
-            let _ = self
-                .clear_queue(HarnessCommand::Dequeue, true, Some(reply), false)
-                .await;
+            let _ = self.clear_queue(HarnessCommand::Dequeue, true, Some(reply), false);
         }
     }
 
@@ -477,14 +489,14 @@ impl Actor {
     pub(super) fn cleared_queue_receipt(
         &mut self,
         mut texts: Vec<String>,
-        require_receipt: bool,
+        guarded_interrupt: bool,
     ) -> Result<InterruptResult> {
         let held_queue_warning = match self.take_compaction_queue() {
             Ok(tail) => {
                 texts.extend(tail);
                 None
             }
-            Err(error) if require_receipt => {
+            Err(error) if guarded_interrupt => {
                 // The native queue is already cleared; return its text even
                 // if the durable tail must remain held for an explicit send.
                 self.hold_compaction_queue(&error);

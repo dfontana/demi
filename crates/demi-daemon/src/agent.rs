@@ -25,7 +25,7 @@ pub use policy::AdmissionRejection;
 pub use ring::Ring;
 use stdio::{PipeEvent, Stdio, WriteTag};
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -276,7 +276,7 @@ pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
 struct Clearing {
     reply: Option<oneshot::Sender<Result<InterruptResult>>>,
     requeue: bool,
-    require_receipt: bool,
+    guarded_interrupt: bool,
 }
 
 struct AnswerReceipt {
@@ -316,9 +316,9 @@ struct Receipts {
     /// A completed stdin write is the answer receipt; persist the state only
     /// when that correlated write finishes.
     answers: HashMap<String, AnswerReceipt>,
-    /// One entry per interrupt written, awaiting its cleared queue; `None`
-    /// for interrupts no client waits on (park, forced attach).
-    clearing: VecDeque<Clearing>,
+    /// One entry per admitted clear, keyed by its harness receipt ID. Park
+    /// and forced attach issue clears even when no client waits on them.
+    clearing: HashMap<String, Clearing>,
     /// RPC ids awaiting one of the control/prompt replies. Kept out of the
     /// persisted event stream; after a daemon restart no caller is waiting.
     controls: HashMap<String, PendingControl>,
@@ -342,13 +342,13 @@ impl Receipts {
     fn release_on_exit(&mut self) {
         self.delivery.clear();
         self.fail_answers("agent exited before answer receipt");
-        for c in self.clearing.drain(..) {
-            let result = if c.require_receipt {
-                Err("agent exited before the interrupt's native queue receipt".into())
+        for (_, c) in self.clearing.drain() {
+            let error = if c.requeue {
+                "agent exited before the dequeue's native queue receipt"
             } else {
-                Ok(InterruptResult::default())
+                "agent exited before the interrupt's native queue receipt"
             };
-            answer(c.reply, result);
+            answer(c.reply, Err(error.into()));
         }
     }
 }

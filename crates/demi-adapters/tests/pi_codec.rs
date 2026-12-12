@@ -145,6 +145,12 @@ fn refused_handled_and_cleared_prompts_cannot_attribute_a_later_identical_user()
     for disposition in ["refused", "handled", "cleared"] {
         let mut c = codec();
         c.decode_input(br#"{"type":"prompt","id":"d1","message":"same","streamingBehavior":"followUp","_meta":{"demi":{"origin":"director"}}}"#, Timestamp(1));
+        if disposition == "cleared" {
+            feed(
+                &mut c,
+                &[json!({"type":"queue_update","steering":[],"followUp":["same"]})],
+            );
+        }
         feed(
             &mut c,
             &[
@@ -156,10 +162,14 @@ fn refused_handled_and_cleared_prompts_cannot_attribute_a_later_identical_user()
             c.decode_input(br#"{"type":"clear_queue","id":"d2"}"#, Timestamp(2));
             feed(
                 &mut c,
-                &[
-                    json!({"type":"response","command":"clear_queue","id":"d2","success":true,
-                "data":{"steering":[],"followUp":["same"]}}),
-                ],
+                &[json!({"type":"queue_update","steering":[],"followUp":[]})],
+            );
+            let reply = json!({"type":"response","command":"clear_queue","id":"d2","success":true,
+                "data":{"steering":[],"followUp":["same"]}});
+            let out = c.decode(reply.to_string().as_bytes(), Timestamp(2));
+            assert!(
+                out.iter()
+                    .any(|d| matches!(d, Decoded::Cleared(id) if id == "d1"))
             );
         }
         let events = feed(

@@ -5,7 +5,7 @@ use demi_adapters::{
     pi::PiCodec,
 };
 use demi_protocol::{
-    acp::SessionUpdate,
+    acp::{NoticeSeverity, SessionUpdate},
     event::AgentEvent,
     ids::{AgentId, Timestamp},
     meta::{DemiMeta, Origin},
@@ -196,7 +196,9 @@ fn a_late_steer_does_not_identify_an_already_polled_follow_up() {
         if late {
             assert!(accepted(&out).is_empty(), "{out:?}");
             assert!(cleared_owner(&out).is_empty(), "{out:?}");
-            assert!(matches!(out.last(), Some(Output::QueueClearFailed(_))));
+            assert!(
+                matches!(out.last(), Some(Output::QueueClearFailed { request_id, .. }) if request_id == "d3")
+            );
         } else {
             assert_eq!(accepted(&out), [("d1", false)]);
             assert_eq!(cleared_owner(&out), ["same"]);
@@ -229,7 +231,9 @@ fn missing_poll_evidence_never_acks_a_matching_result_or_returns_it_as_owner_inp
         let cleared = clear(&mut c, "d3", true, &[], &[body]);
         assert!(accepted(&cleared).is_empty(), "{cleared:?}");
         assert!(cleared_owner(&cleared).is_empty());
-        assert!(matches!(cleared.last(), Some(Output::QueueClearFailed(_))));
+        assert!(
+            matches!(cleared.last(), Some(Output::QueueClearFailed { request_id, .. }) if request_id == "d3")
+        );
     }
 }
 
@@ -429,7 +433,7 @@ fn separate_same_lane_appends_preserve_fifo_rows_but_bulk_duplicates_do_not() {
             assert!(accepted(&out).is_empty(), "{out:?}");
             assert!(cleared_owner(&out).is_empty(), "{out:?}");
             assert!(
-                matches!(out.last(), Some(Output::QueueClearFailed(_))),
+                matches!(out.last(), Some(Output::QueueClearFailed { request_id, .. }) if request_id == "d3"),
                 "{out:?}"
             );
         }
@@ -466,7 +470,9 @@ fn a_native_row_during_input_preflight_is_not_authority_to_restore_an_owner_draf
     let out = clear(&mut c, "d2", true, &["owner text"], &[]);
     assert!(cleared_owner(&out).is_empty());
     assert!(accepted(&out).is_empty());
-    assert!(matches!(out.last(), Some(Output::QueueClearFailed(_))));
+    assert!(
+        matches!(out.last(), Some(Output::QueueClearFailed { request_id, .. }) if request_id == "d2")
+    );
     receipt(&mut c, "d1", "handled");
     let out = user(&mut c, "owner text");
     assert_eq!(user_origin(&out), None);
@@ -519,6 +525,22 @@ fn clear_is_correlated_and_does_not_return_transformed_or_ambiguous_text_as_owne
     let out = clear(&mut c, "d3", true, &["extension rewrite"], &["native"]);
     assert!(accepted(&out).is_empty(), "{out:?}");
     assert_eq!(cleared_owner(&out), ["native"]);
+    let Some(Output::QueueCleared {
+        request_id,
+        warning: Some(warning),
+        ..
+    }) = out.last()
+    else {
+        panic!("a mixed clear must carry a warning: {out:?}");
+    };
+    assert_eq!(request_id, "d3");
+    assert!(
+        out.iter().any(|entry| matches!(entry,
+            Output::Event(AgentEvent::Update(SessionUpdate::Notice(n)))
+                if n.severity == NoticeSeverity::Warning && &n.title == warning
+        )),
+        "the same warning must remain in the transcript: {out:?}"
+    );
     receipt(&mut c, "d2", "queued");
     snapshot(&mut c, &[], &["unrelated"]);
     snapshot(&mut c, &[], &[]);
@@ -538,7 +560,90 @@ fn a_partial_clear_without_a_snapshot_does_not_reassign_a_rewritten_prompt() {
     let out = clear(&mut c, "d3", true, &["literal"], &[]);
     assert!(accepted(&out).is_empty(), "{out:?}");
     assert!(cleared_owner(&out).is_empty(), "{out:?}");
-    assert!(matches!(out.last(), Some(Output::QueueClearFailed(_))));
+    assert!(
+        matches!(out.last(), Some(Output::QueueClearFailed { request_id, .. }) if request_id == "d3")
+    );
+}
+
+#[test]
+fn clear_without_a_snapshot_cannot_distinguish_a_native_literal_from_a_peer_rewrite() {
+    for mode in [Some("followUp"), None] {
+        let mut c = codec();
+        if let Some(mode) = mode {
+            send(&mut c, "peer", mode, "same", Some(Origin::Agent));
+        } else {
+            input(
+                &mut c,
+                json!({"type":"prompt","id":"peer","message":"same","_meta":{"demi":{"origin":"agent"}}}),
+            );
+        }
+        receipt(&mut c, "peer", "queued");
+        clearing(&mut c, "clear");
+        // The peer's text might have become "rewrite" while "same" was native.
+        let out = clear(&mut c, "clear", true, &[], &["same", "rewrite"]);
+        assert!(accepted(&out).is_empty(), "{mode:?}: {out:?}");
+        assert!(cleared_owner(&out).is_empty(), "{mode:?}: {out:?}");
+        assert!(
+            matches!(out.last(), Some(Output::QueueClearFailed { request_id, .. }) if request_id == "clear")
+        );
+    }
+}
+
+#[test]
+fn overlapping_clears_cannot_claim_an_empty_snapshot_with_no_unique_owner() {
+    let mut c = codec();
+    snapshot(&mut c, &[], &["native"]);
+    clearing(&mut c, "a");
+    clearing(&mut c, "b");
+    snapshot(&mut c, &[], &[]);
+    for id in ["b", "a"] {
+        let out = clear(&mut c, id, true, &[], &["native"]);
+        assert!(cleared_owner(&out).is_empty(), "{id}: {out:?}");
+        assert!(
+            matches!(out.last(), Some(Output::QueueClearFailed { request_id, .. }) if request_id == id)
+        );
+    }
+}
+
+#[test]
+fn a_later_clear_result_does_not_steal_or_discard_the_earlier_clears_snapshot() {
+    for (success, later_text) in [
+        (false, &["peer"][..]),
+        (true, &[][..]),
+        (true, &["peer"][..]),
+    ] {
+        let mut c = codec();
+        send(&mut c, "peer", "followUp", "peer", Some(Origin::Agent));
+        snapshot(&mut c, &[], &["peer"]);
+        receipt(&mut c, "peer", "queued");
+        clearing(&mut c, "a");
+        snapshot(&mut c, &[], &[]);
+        clearing(&mut c, "b");
+        let out = clear(&mut c, "b", success, &[], later_text);
+        assert!(accepted(&out).is_empty(), "{out:?}");
+        assert!(cleared_owner(&out).is_empty(), "{out:?}");
+        if success && later_text.is_empty() {
+            assert!(
+                matches!(out.last(), Some(Output::QueueCleared { request_id, warning: None, .. }) if request_id == "b")
+            );
+        } else {
+            assert!(
+                matches!(out.last(), Some(Output::QueueClearFailed { request_id, .. }) if request_id == "b")
+            );
+        }
+        let duplicate = clear(&mut c, "b", success, &[], later_text);
+        assert!(
+            duplicate.iter().all(|o| matches!(o, Output::Event(_))),
+            "{duplicate:?}"
+        );
+        let out = clear(&mut c, "a", true, &[], &["peer"]);
+        assert_eq!(accepted(&out), [("peer", false)], "{out:?}");
+        assert!(
+            matches!(out.last(), Some(Output::QueueCleared { request_id, owner, others, warning: None })
+            if request_id == "a" && owner.is_empty() && others[0].origin == Some(Origin::Agent))
+        );
+        assert!(clear(&mut c, "a", true, &[], &["peer"]).is_empty());
+    }
 }
 
 #[test]
@@ -550,7 +655,9 @@ fn failed_clear_does_not_cancel_or_return_live_rows() {
     clearing(&mut c, "d2");
     let out = clear(&mut c, "d2", false, &["same"], &[]);
     assert!(
-        out.iter().any(|o| matches!(o, Output::QueueClearFailed(_))),
+        out.iter().any(
+            |o| matches!(o, Output::QueueClearFailed { request_id, .. } if request_id == "d2")
+        ),
         "{out:?}"
     );
     assert!(

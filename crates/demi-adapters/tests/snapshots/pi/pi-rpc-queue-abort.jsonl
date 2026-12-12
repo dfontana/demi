@@ -101,7 +101,7 @@
 {"response":{"id":"r22","command":"follow_up","success":true}}
 {"event":{"type":"queue","data":[]}}
 {"response":{"id":"r23","command":"clear_queue","success":true}}
-{"queueCleared":[{"text":"Steer to be cleared","followUp":false},{"text":"Follow-up to be cleared","followUp":true}]}
+{"queueCleared":{"id":"r23","cleared":[{"text":"Steer to be cleared","followUp":false},{"text":"Follow-up to be cleared","followUp":true}]}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_33e23ae62e3b4393b2ecc7d5074a41fd|fc_083d30ac130e8738016adbfe5d3bac8191821516791c1bbb54","status":"failed","content":[{"type":"content","content":{"type":"text","text":"Command aborted"}}],"rawOutput":{"content":[{"type":"text","text":"Command aborted"}],"details":{}}}}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
 {"turnEnded":true}

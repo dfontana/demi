@@ -182,11 +182,12 @@ pub(crate) fn director_record(id: AgentId) -> AgentRecord {
 
 /// A normalized driver for actor tests: it records what it encodes (each
 /// command one line, `line-N`, correlated as `request-N`), hands back the
-/// events a test queued, and reports the busy/open/idle state a test sets.
+/// events and receipts a test queued, and reports the busy/open/idle state a test sets.
 /// It never speaks a harness wire format.
 pub(crate) struct FakeDriver {
     pub encoded: Arc<Mutex<Vec<HarnessCommand>>>,
     pub events: Vec<AgentEvent>,
+    pub outputs: Vec<Output>,
     pub busy: bool,
     pub open_requests: bool,
     pub idle: Idle,
@@ -197,6 +198,7 @@ impl Default for FakeDriver {
         Self {
             encoded: Default::default(),
             events: Vec::new(),
+            outputs: Vec::new(),
             busy: false,
             open_requests: false,
             idle: Idle::Confirmed,
@@ -219,6 +221,7 @@ impl Driver for FakeDriver {
         std::mem::take(&mut self.events)
             .into_iter()
             .map(Output::Event)
+            .chain(std::mem::take(&mut self.outputs))
             .collect()
     }
 

@@ -3,10 +3,11 @@ use super::connected_actor::ConnectedActor;
 use super::send::InputPolicy;
 use super::*;
 use crate::daemon::test_support::FakeDriver;
-use demi_adapters::driver::ControlResponse;
+use demi_adapters::driver::{ControlResponse, Output};
 use demi_protocol::control::AgentCommand;
 use demi_protocol::control::CommandAction;
 use demi_protocol::control::CommandSource;
+use demi_protocol::event::QueuedMessage;
 
 fn prompt_command(name: &str, action: CommandAction) -> AgentCommand {
     AgentCommand {
@@ -265,6 +266,73 @@ async fn tree_interrupt_returns_held_tail_but_never_invents_a_queue_receipt() {
     assert!(partial.held_queue_warning.is_some());
     assert_eq!(w.actor.compaction_queued, 0);
     assert_eq!(w.actor.d.reg.held_prompts(&w.actor.id).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reordered_queue_receipts_only_apply_the_matching_clear_mode() {
+    async fn receive(w: &mut ConnectedActor, output: Output) {
+        w.actor.codec = Some(Box::new(FakeDriver {
+            encoded: w.encoded.clone(),
+            outputs: vec![output],
+            ..FakeDriver::default()
+        }));
+        w.actor
+            .record_frame(Dir::Out, b"normalized test output".to_vec())
+            .await;
+    }
+
+    let mut w = ConnectedActor::new("clear-receipt-order");
+    let (reply, mut interrupt) = oneshot::channel();
+    w.actor.interrupt(Some(reply), false).await.unwrap();
+    let (reply, mut refused) = oneshot::channel();
+    w.actor.dequeue(reply).await;
+    let (reply, mut dequeue) = oneshot::channel();
+    w.actor.dequeue(reply).await;
+
+    let refused_clear = Output::QueueClearFailed {
+        request_id: "request-1".into(),
+        error: "queue unavailable".into(),
+    };
+    receive(&mut w, refused_clear.clone()).await;
+    assert_eq!(
+        refused.try_recv().unwrap().unwrap_err(),
+        "queue unavailable"
+    );
+    receive(&mut w, refused_clear).await;
+    assert!(matches!(
+        interrupt.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    let success = |id: &str, peer_text: &str| Output::QueueCleared {
+        request_id: id.into(),
+        owner: vec!["owner".into()],
+        warning: None,
+        others: vec![QueuedMessage {
+            text: peer_text.into(),
+            follow_up: true,
+            origin: Some(Origin::Agent),
+        }],
+    };
+    receive(&mut w, success("request-2", "put peer text back")).await;
+    assert_eq!(dequeue.try_recv().unwrap().unwrap().cleared, ["owner"]);
+    receive(&mut w, success("request-2", "duplicate peer text")).await;
+    assert!(matches!(
+        interrupt.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    receive(&mut w, success("request-0", "return peer text")).await;
+    assert_eq!(
+        interrupt.try_recv().unwrap().unwrap().cleared,
+        ["owner", "[queued by an agent] return peer text"]
+    );
+    assert!(matches!(
+        w.encoded.lock().unwrap().as_slice(),
+        [HarnessCommand::Interrupt, HarnessCommand::Dequeue, HarnessCommand::Dequeue,
+         HarnessCommand::Send { text, mode: SendMode::FollowUp, origin: Origin::Agent }]
+            if text == "put peer text back"
+    ));
 }
 
 #[tokio::test]

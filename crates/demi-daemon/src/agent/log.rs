@@ -314,17 +314,20 @@ impl Actor {
                             self.attach_failed(e);
                             self.d.publish_row(&self.id);
                         }
-                        Output::QueueClearFailed(error) => {
-                            // A failed clear consumes its own request slot, not
-                            // the next successful receipt or any offered text.
-                            if let Some(clearing) = self.receipts.clearing.pop_front()
+                        Output::QueueClearFailed { request_id, error } => {
+                            if let Some(clearing) = self.receipts.clearing.remove(&request_id)
                                 && let Some(reply) = clearing.reply
                             {
                                 let _ = reply.send(Err(error));
                             }
                         }
-                        Output::QueueCleared { owner, others } => {
-                            let Some(clearing) = self.receipts.clearing.pop_front() else {
+                        Output::QueueCleared {
+                            request_id,
+                            owner,
+                            others,
+                            ..
+                        } => {
+                            let Some(clearing) = self.receipts.clearing.remove(&request_id) else {
                                 continue;
                             };
                             let mut texts = owner;
@@ -352,7 +355,7 @@ impl Actor {
                             }
                             if let Some(r) = clearing.reply {
                                 let result =
-                                    self.cleared_queue_receipt(texts, clearing.require_receipt);
+                                    self.cleared_queue_receipt(texts, clearing.guarded_interrupt);
                                 cleared.push((r, result));
                             }
                         }

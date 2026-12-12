@@ -30,8 +30,16 @@ fn normalized(d: &Decoded) -> Value {
         Decoded::Consumed(id) => json!({"consumed": id}),
         Decoded::TurnEnded => json!({"turnEnded": true}),
         Decoded::Cleared(id) => json!({"cleared": id}),
-        Decoded::QueueCleared(cleared) => json!({"queueCleared": cleared}),
-        Decoded::QueueClearFailed(error) => json!({"queueClearFailed": error}),
+        Decoded::QueueCleared {
+            request_id,
+            cleared,
+            ..
+        } => {
+            json!({"queueCleared": {"id": request_id, "cleared": cleared}})
+        }
+        Decoded::QueueClearFailed { request_id, error } => {
+            json!({"queueClearFailed": {"id": request_id, "error": error}})
+        }
     }
 }
 

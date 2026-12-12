@@ -30,8 +30,14 @@ impl Driver for PiCodec {
                     id,
                     result: Err("removed from Pi's queue before it ran".into()),
                 }),
-                Decoded::QueueClearFailed(error) => out.push(Output::QueueClearFailed(error)),
-                Decoded::QueueCleared(cleared) => {
+                Decoded::QueueClearFailed { request_id, error } => {
+                    out.push(Output::QueueClearFailed { request_id, error })
+                }
+                Decoded::QueueCleared {
+                    request_id,
+                    cleared,
+                    warning,
+                } => {
                     // Demi's own pushes go back to their pending deliveries,
                     // not to the owner.
                     let (mut owner, mut others) = (Vec::new(), Vec::new());
@@ -44,7 +50,12 @@ impl Driver for PiCodec {
                             }
                         }
                     }
-                    out.push(Output::QueueCleared { owner, others });
+                    out.push(Output::QueueCleared {
+                        request_id,
+                        owner,
+                        others,
+                        warning,
+                    });
                 }
                 Decoded::Response(r) if r.command == wire::PROMPT => {
                     out.extend(control_response(&r));

@@ -69,8 +69,15 @@ pub enum Decoded {
     Cleared(String),
     /// Correlated queue clear, returning only rows with a known sender or
     /// a native/legacy owner fallback. An ambiguous row is not owner input.
-    QueueCleared(Vec<QueuedMessage>),
-    QueueClearFailed(String),
+    QueueCleared {
+        request_id: String,
+        cleared: Vec<QueuedMessage>,
+        warning: Option<String>,
+    },
+    QueueClearFailed {
+        request_id: String,
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

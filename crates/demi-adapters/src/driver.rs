@@ -19,6 +19,9 @@ use crate::command::HarnessCommand;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EncodedCommand {
     pub lines: Vec<String>,
+    /// IDs of correlated responses in command order (excluding unacknowledged
+    /// lines). Interrupt and Dequeue must put the queue clear's ID first,
+    /// not a dialog cancellation ID or the abort ID.
     pub response_ids: Vec<String>,
 }
 
@@ -131,12 +134,18 @@ pub enum Output {
     /// queue, in order: the owner's texts, and messages other agents sent
     /// (Demi's own pushes are left to their pending deliveries).
     QueueCleared {
+        request_id: String,
         owner: Vec<String>,
         /// Each with its sender's origin, never the owner's or Demi's.
         others: Vec<QueuedMessage>,
+        /// The clear succeeded but some removed text could not be attributed.
+        warning: Option<String>,
     },
     /// A correlated queue clear was rejected or not confirmed by the harness.
-    QueueClearFailed(String),
+    QueueClearFailed {
+        request_id: String,
+        error: String,
+    },
     /// A correlated, normalized reply to a control operation or `prompt`.
     Control {
         request_id: String,

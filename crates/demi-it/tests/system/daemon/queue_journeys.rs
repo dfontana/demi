@@ -34,6 +34,49 @@ fn refused_clear_cannot_return_speculative_text_or_complete_the_next_receipt() {
 }
 
 #[test]
+fn lost_dequeue_is_not_acknowledged_by_the_next_interrupt_or_by_exit() {
+    let mut w = World::new();
+    w.start();
+    let mut owner = w.client();
+    let task = "busy during overlapping queue clears";
+    let first_write = w.pi_gate("receive first clear without replying");
+    w.expect_case(
+        "worker",
+        vec![
+            json!({"expect":{"type":"prompt","message":task,"streamingBehavior":"steer"},"emit":[
+                {"reply":{"success":true,"data":{"disposition":"started"}}},
+                {"record":{"type":"agent_start"}},
+                {"record":prompt_record(task)}
+            ]}),
+            json!({"expect":{"type":"clear_queue"},"emit":[{"wait":first_write.path()}]}),
+            json!({"expect":{"type":"clear_queue"},"emit":[
+                {"reply":{"success":true,"data":{"steering":[],"followUp":[]}}}
+            ]}),
+            json!({"expect":{"type":"abort"},"emit":[
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":true}},
+            {"reply":{"success":true}}
+        ],"disconnect":true}),
+        ],
+    );
+
+    let id = owner.spawn_named(&w.path("work"), task, "target");
+    owner.working(&id);
+    let mut editor = w.client();
+    let target = id.clone();
+    let first = std::thread::spawn(move || editor.request("agents.dequeue", json!({"id":target})));
+    first_write.release(); // Pi received the dequeue before the interrupt was submitted.
+    let second = owner.request("agents.interrupt", json!({"id":id}));
+    let first = first.join().unwrap();
+    w.assert_script_exit(&id, 1);
+    assert!(
+        first.is_err(),
+        "the lost dequeue was acknowledged: {first:?}; interrupt: {second:?}"
+    );
+    assert_eq!(second.unwrap()["cleared"], json!([]));
+}
+
+#[test]
 fn interrupt_returns_only_the_unconsumed_follow_up_when_wire_text_collides() {
     interrupt_after_steer(true);
 }

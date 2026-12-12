@@ -72,7 +72,10 @@ enum Removal {
 }
 
 enum EmptySnapshot {
-    Before(Lanes<Row>),
+    Before {
+        request_id: String,
+        rows: Lanes<Row>,
+    },
     Uncertain,
 }
 
@@ -284,12 +287,14 @@ impl PendingPrompts {
                 _ => Removal::Uncertain,
             });
             if could_be_clear {
-                self.before_empty = Some(if self.before_empty.is_none() {
-                    EmptySnapshot::Before(previous)
-                } else {
-                    // More than one empty transition could have produced
-                    // the response; matching texts don't disambiguate it.
-                    EmptySnapshot::Uncertain
+                self.before_empty = Some(match (self.before_empty.as_ref(), self.clearing.len()) {
+                    (None, 1) => EmptySnapshot::Before {
+                        request_id: self.clearing.iter().next().unwrap().clone(),
+                        rows: previous,
+                    },
+                    // Multiple requests or empty transitions could account
+                    // for these rows; matching texts cannot disambiguate.
+                    _ => EmptySnapshot::Uncertain,
                 });
             }
         }
@@ -342,7 +347,7 @@ impl PendingPrompts {
         // append in the same lane. A pending match becomes observable
         // only at its own queued receipt, never on text alone.
         self.invalidate_other_appends(follow_up, None);
-        let possible = self.candidates(follow_up, None);
+        let possible = self.candidates(follow_up);
         let source = if self.fenced || texts.len() != 1 || possible.is_empty() {
             None
         } else {
@@ -382,14 +387,13 @@ impl PendingPrompts {
             .collect()
     }
 
-    fn candidates(&self, follow_up: bool, text: Option<&str>) -> Vec<String> {
+    fn candidates(&self, follow_up: bool) -> Vec<String> {
         self.prompts
             .iter()
             .filter(|(_, p)| {
                 p.follow_up == Some(follow_up)
                     && matches!(p.location, Location::Unseen | Location::Uncertain)
                     && matches!(p.receipt, Receipt::Pending | Receipt::Queued)
-                    && text.is_none_or(|text| p.text.as_deref() == Some(text))
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -490,11 +494,38 @@ impl PendingPrompts {
     }
 
     pub(super) fn clear_response(&mut self, r: &Value, out: &mut Vec<Decoded>) -> Option<Decoded> {
-        let id = r["id"].as_str()?;
-        if !self.clearing.remove(id) {
+        let request_id = r["id"].as_str()?;
+        if !self.clearing.remove(request_id) {
             return None;
         }
-        let before_empty = self.before_empty.take();
+        let failed = |error: &str| Decoded::QueueClearFailed {
+            request_id: request_id.into(),
+            error: error.into(),
+        };
+        let succeeded = |cleared, warning| Decoded::QueueCleared {
+            request_id: request_id.into(),
+            cleared,
+            warning,
+        };
+        let owns_snapshot = matches!(&self.before_empty,
+            Some(EmptySnapshot::Before { request_id: owner, .. }) if owner == request_id);
+        let still_clearing = !self.clearing.is_empty();
+        let ambiguous = !owns_snapshot && (self.before_empty.is_some() || still_clearing);
+        let before_empty = if !still_clearing || owns_snapshot {
+            // Other replies cannot use or discard a snapshot reserved for
+            // an earlier request. Once its owner replies, keep the fence
+            // for remaining requests instead of falling back to literal text.
+            let snapshot = self.before_empty.take();
+            if still_clearing {
+                self.before_empty = Some(EmptySnapshot::Uncertain);
+            }
+            match snapshot {
+                Some(EmptySnapshot::Before { rows, .. }) if owns_snapshot => Some(rows),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let texts = if r["success"] == true {
             parse_rows(&r["data"])
         } else {
@@ -504,23 +535,19 @@ impl PendingPrompts {
             let error = r["error"]
                 .as_str()
                 .unwrap_or("Pi did not confirm clearing its queue");
-            return Some(Decoded::QueueClearFailed(error.into()));
+            return Some(failed(error));
         };
         if texts.iter().all(Vec::is_empty) {
-            return Some(Decoded::QueueCleared(Vec::new()));
+            return Some(succeeded(Vec::new(), None));
         }
         self.removed = None;
         let expected = texts.iter().map(Vec::len).sum::<usize>();
-        if self.fenced {
-            return Some(Decoded::QueueClearFailed(UNATTRIBUTED_CLEAR.into()));
-        }
-        let before_empty = match before_empty {
-            Some(EmptySnapshot::Uncertain) => {
-                return Some(Decoded::QueueClearFailed(UNATTRIBUTED_CLEAR.into()));
+        if ambiguous || self.fenced {
+            if still_clearing && self.before_empty.is_none() {
+                self.before_empty = Some(EmptySnapshot::Uncertain);
             }
-            Some(EmptySnapshot::Before(rows)) => Some(rows),
-            None => None,
-        };
+            return Some(failed(UNATTRIBUTED_CLEAR));
+        }
         let mut cleared = Vec::new();
         for (lane, texts) in texts.into_iter().enumerate() {
             let follow_up = lane == 1;
@@ -537,11 +564,21 @@ impl PendingPrompts {
                     self.queue[lane].clear();
                 }
                 rows
-            } else if rows.is_empty() && before_empty.is_none() {
-                // Legacy journals can have receipts without queue snapshots.
-                // An unseen typed input with different text may be an input
-                // transformation, not an owner-native row.
-                self.clear_without_snapshot(texts, follow_up)
+            } else if rows.is_empty()
+                && before_empty.is_none()
+                && !self.possible_clear_candidate(follow_up)
+            {
+                // Legacy journals may omit snapshots. Only untracked native
+                // text can be returned without enqueue evidence: a tracked
+                // prompt might have been rewritten to any literal in its lane.
+                texts
+                    .into_iter()
+                    .map(|text| Row {
+                        text,
+                        source: Source::Native,
+                        before_poll: false,
+                    })
+                    .collect()
             } else {
                 // Do not assign a different list to obsolete row positions.
                 Vec::new()
@@ -564,49 +601,23 @@ impl PendingPrompts {
             }
         }
         if cleared.is_empty() {
-            return Some(Decoded::QueueClearFailed(UNATTRIBUTED_CLEAR.into()));
+            return Some(failed(UNATTRIBUTED_CLEAR));
         }
-        if cleared.len() != expected {
+        let warning = if cleared.len() != expected {
             PiCodec::notice(out, NoticeSeverity::Warning, UNATTRIBUTED_CLEAR, None);
-        }
-        Some(Decoded::QueueCleared(cleared))
+            Some(UNATTRIBUTED_CLEAR.into())
+        } else {
+            None
+        };
+        Some(succeeded(cleared, warning))
     }
 
-    fn clear_without_snapshot(&self, texts: Vec<String>, follow_up: bool) -> Vec<Row> {
-        let matches: Vec<_> = texts
-            .iter()
-            .map(|text| {
-                let ids = self.candidates(follow_up, Some(text));
-                match ids.as_slice() {
-                    [id] if texts.iter().filter(|s| *s == text).count() == 1
-                        && self.prompts[id].receipt == Receipt::Queued
-                        && self.prompts[id].location == Location::Unseen =>
-                    {
-                        Some(id.clone())
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
-        let unexplained = self.candidates(follow_up, None).iter().any(|id| {
-            let p = &self.prompts[id];
-            (p.origin.is_some() || p.text.as_ref().is_some_and(|t| texts.contains(t)))
-                && !matches.iter().any(|m| m.as_ref() == Some(id))
-        });
-        // With no positional evidence, a transformed unmatched prompt
-        // could account for any literal in this lane, even an exact hit.
-        if unexplained {
-            return Vec::new();
-        }
-        texts
-            .into_iter()
-            .zip(matches)
-            .map(|(text, id)| Row {
-                text,
-                before_poll: false,
-                source: id.map_or(Source::Native, Source::Prompt),
-            })
-            .collect()
+    fn possible_clear_candidate(&self, follow_up: bool) -> bool {
+        self.prompts.values().any(|p| {
+            p.follow_up.is_none_or(|mode| mode == follow_up)
+                && p.receipt != Receipt::Started
+                && !matches!(p.location, Location::Finished | Location::UserSeen)
+        })
     }
 }
 
