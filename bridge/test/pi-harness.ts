@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { AgentSession, ExtensionAPI, ExtensionError, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, JsonObject, Model, Provider, TranscriptContext } from "@earendil-works/pi-ai";
-import type { WaitResult } from "../src/protocol.ts";
+import { PROTOCOL_VERSION, type WaitResult } from "../src/protocol.ts";
 
 const PI_VERSION = "1.6.0";
 export const BRIDGE_TOOLS = [
@@ -102,7 +102,7 @@ export class JourneyPeer {
           this.cliHellos.push(params);
           if (this.dropWaitHello) { this.dropWaitHello = false; socket.destroy(); return; }
         }
-        this.reply(socket, request, { daemonVersion: "journey-peer", protocolVersion: 8, capabilities: [] }); return;
+        this.reply(socket, request, { daemonVersion: "journey-peer", protocolVersion: PROTOCOL_VERSION, capabilities: [] }); return;
       case "agents.get": this.reply(socket, request, { row: this.row(String(params.id ?? "pi-journey-director")), requests: [] }); return;
       case "agents.list": this.reply(socket, request, []); return;
       case "director.create": this.reply(socket, request, { id: "peer-1", name: params.name }); return;

@@ -220,7 +220,6 @@ impl Registry {
                         &p.id,
                         i64::MAX, // Recorded turns are u32: the newest page has no cursor.
                         MAX_CHAT_RECENT_LEAD_REPLIES,
-                        false,
                     )?,
                     root_id,
                     replies,

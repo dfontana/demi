@@ -47,10 +47,8 @@ methods! {
     DIRECTOR_CREATE: "director.create", DirectorCreateParams => SpawnResult;
     DIRECTOR_REPOS: "director.repos", Empty => Vec<DirectorRepo>;
     PROJECT_NEW_LEAD_REPLIES: "project.newLeadReplies", NewLeadRepliesParams => Vec<AgentId>;
-    PROJECT_LEAD_REPLIES: "project.leadReplies", LeadRepliesParams => LeadReplyPage;
     PROJECT_SEE_LEAD_REPLIES: "project.seeLeadReplies", SeeLeadRepliesParams => Empty;
     PROJECT_LEAD_REPLY_HISTORY: "project.leadReplyHistory", LeadRepliesParams => LeadReplyHistoryPage;
-    PROJECT_SET_LEAD_REPLY_SEEN: "project.setLeadReplySeen", SetLeadReplySeenParams => Empty;
     CHAT_STATE: "chat.state", ChatStateParams => ChatState;
     CHAT_SET_PRESENTATION: "chat.setPresentation", SetChatPresentationParams => Empty;
     CHAT_SET_BLOCK_SEEN: "chat.setBlockSeen", SetChatBlockSeenParams => Empty;

@@ -21,6 +21,7 @@ pub struct NewLeadRepliesParams {
     pub root_id: AgentId,
 }
 
+/// Page the audit history independently of the bounded chat state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LeadRepliesParams {
@@ -36,15 +37,6 @@ pub struct LeadReply {
     /// Identity of this canonical settlement, not a transcript cursor.
     pub id: DeliveryId,
     pub result: AgentResult,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct LeadReplyPage {
-    /// Tracked unseen completed replies, newest first; not exhaustive history.
-    pub replies: Vec<LeadReply>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub older_before: Option<DeliveryId>,
 }
 
 /// One tracked completed reply in the lead's bounded history.
@@ -64,17 +56,6 @@ pub struct LeadReplyHistoryPage {
     pub replies: Vec<LeadReplyHistoryItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub older_before: Option<DeliveryId>,
-}
-
-/// `project.setLeadReplySeen` sets one exact receipt to its desired state.
-/// A stale lane or an ID outside it is refused without changing anything.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SetLeadReplySeenParams {
-    pub root_id: AgentId,
-    pub lead_id: AgentId,
-    pub id: DeliveryId,
-    pub seen: bool,
 }
 
 /// `project.seeLeadReplies` marks exactly these IDs, atomically and idempotently.

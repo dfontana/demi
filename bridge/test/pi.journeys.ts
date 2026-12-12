@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import type { WaitResult } from "../src/protocol.ts";
+import { PROTOCOL_VERSION, type WaitResult } from "../src/protocol.ts";
 import { BRIDGE_TOOLS, createPiJourneyHarness, waitFor } from "./pi-harness.ts";
 
 const NO_EXPANSION = { expandPromptTemplates: false } as const;
@@ -81,12 +81,12 @@ test("Pi exposes artifact publication with a stage and sends only bundle metadat
   }
 });
 
-test("Pi 1.6 SDK loads the installed v8 bridge and exercises real tool mappings", async () => {
+test("Pi 1.6 SDK loads the installed bridge and exercises real tool mappings", async () => {
   const h = await createPiJourneyHarness();
   try {
     assert.deepEqual(
       { protocolVersion: h.peer.bridgeHellos[0]?.protocolVersion, client: h.peer.bridgeHellos[0]?.client, agentId: h.peer.bridgeHellos[0]?.agentId },
-      { protocolVersion: 8, client: "bridge", agentId: "pi-journey-director" },
+      { protocolVersion: PROTOCOL_VERSION, client: "bridge", agentId: "pi-journey-director" },
     );
     for (const name of BRIDGE_TOOLS) assert.ok(h.session.getActiveToolNames().includes(name), `missing active tool ${name}`);
     assert.ok(!h.session.getAllTools().some(({ name }) => name === "publish_feature_handoff"));

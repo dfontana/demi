@@ -163,8 +163,11 @@ fn wait_new(owner: &mut Client, root: &str, expected: Value) {
     );
 }
 
-fn replies(owner: &mut Client, root: &str, lead: &str) -> Value {
-    owner.ok("project.leadReplies", json!({"rootId":root,"leadId":lead}))["replies"].clone()
+fn recent_replies(owner: &mut Client, lead: &str) -> Vec<Value> {
+    owner.ok("chat.state", json!({"id":lead}))["lead"]["recent"]
+        .as_array()
+        .expect("live lead chat state")
+        .clone()
 }
 
 fn result_prompt(lead: &str, name: &str, turn: u32, prompt: &str, reply: &str) -> String {
@@ -273,7 +276,11 @@ fn wait_clear(tui: &mut TuiPty, owner: &mut Client, root: &str, lead: &str, body
         t.shown(body) && t.shown(&format!("to {LEAD} ·")) && !t.shown(&format!("New · {LEAD}"))
     });
     wait_new(owner, root, json!([]));
-    assert_eq!(replies(owner, root, lead), json!([]));
+    assert!(
+        recent_replies(owner, lead)
+            .iter()
+            .any(|item| item["result"]["text"] == body && item["seen"] == true)
+    );
 }
 
 // A paged response can be visible before the read baseline is confirmed.
@@ -418,13 +425,15 @@ fn exact_new_requires_focused_lead_reply_and_survives_focus_or_overlay() {
     let cli = world.ok(&["data", "transcript", LEAD]);
     assert!(cli.contains(prompt) && cli.contains(reply), "{cli}");
     wait_new(&mut owner, &root, json!([lead]));
-    let unseen = replies(&mut owner, &root, &lead);
     let rendered = await_message(&mut owner, &lead, "agent_message_chunk", reply);
-    assert_eq!(unseen.as_array().unwrap().len(), 1);
-    assert!(unseen[0]["id"].is_string());
-    assert!(rendered["messageId"].is_string());
+    let key = block_key("assistant", rendered["messageId"].as_str().unwrap());
+    let state = chat_state(&mut owner, &lead, &key);
+    let matched = state["lead"]["replies"].as_array().unwrap();
+    assert_eq!(matched.len(), 1);
+    assert!(matched[0]["id"].is_string());
+    assert_eq!(matched[0]["seen"], false);
     assert_eq!(
-        unseen[0]["result"]["sourceMessageId"],
+        matched[0]["result"]["sourceMessageId"],
         rendered["messageId"]
     );
 
@@ -434,7 +443,7 @@ fn exact_new_requires_focused_lead_reply_and_survives_focus_or_overlay() {
     assert!(!tui.shown(&format!("New · {OTHER}")));
     tui.key(OPEN_PROJECTS);
     show(&mut tui, &format!("{LEAD} New"));
-    assert_eq!(replies(&mut owner, &root, &lead), unseen);
+    assert_eq!(chat_state(&mut owner, &lead, &key), state);
     tui.key(b"k\r");
     wait_clear(&mut tui, &mut owner, &root, &lead, reply);
     wait_reply_seen(&mut owner, &root, &lead, reply, true);
@@ -1183,10 +1192,12 @@ fn quiet_general_shows_verified_lead_replies_without_becoming_the_lead_chat() {
             && t.shown("director · re Beacon")
     });
     let before = owner.transcript(&root)["entries"].clone();
-    let atlas_unseen = replies(&mut owner, &root, &lead);
-    let beacon_unseen = replies(&mut owner, &root, &other);
-    assert_eq!(atlas_unseen.as_array().unwrap().len(), 1);
-    assert_eq!(beacon_unseen.as_array().unwrap().len(), 1);
+    let atlas_replies = recent_replies(&mut owner, &lead);
+    let beacon_replies = recent_replies(&mut owner, &other);
+    for replies in [&atlas_replies, &beacon_replies] {
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0]["seen"], false);
+    }
 
     tui.key(b"v");
     tui.wait_for("All keeps original mail and director text", WAIT, |t| {
@@ -1233,8 +1244,8 @@ fn quiet_general_shows_verified_lead_replies_without_becoming_the_lead_chat() {
     });
     tui.key(ESC);
     assert_eq!(owner.transcript(&root)["entries"], before);
-    assert_eq!(replies(&mut owner, &root, &lead), atlas_unseen);
-    assert_eq!(replies(&mut owner, &root, &other), beacon_unseen);
+    assert_eq!(recent_replies(&mut owner, &lead), atlas_replies);
+    assert_eq!(recent_replies(&mut owner, &other), beacon_replies);
 
     let agenda = "The agenda covers testing and rollout.";
     world.expect_case(
@@ -1248,8 +1259,8 @@ fn quiet_general_shows_verified_lead_replies_without_becoming_the_lead_chat() {
     for lane in [&lead, &other] {
         assert!(message(&mut owner, lane, "user_message_chunk", agenda_draft).is_none());
     }
-    assert_eq!(replies(&mut owner, &root, &lead), atlas_unseen);
-    assert_eq!(replies(&mut owner, &root, &other), beacon_unseen);
+    assert_eq!(recent_replies(&mut owner, &lead), atlas_replies);
+    assert_eq!(recent_replies(&mut owner, &other), beacon_replies);
 
     let source = message(&mut owner, &root, "user_message_chunk", &push).unwrap();
     let key = block_key("user", source["messageId"].as_str().unwrap());
@@ -1281,7 +1292,7 @@ fn quiet_general_shows_verified_lead_replies_without_becoming_the_lead_chat() {
     expand(&mut tui, &folded);
     show(&mut tui, detail);
     assert!(block_is_unread(&chat_state(&mut owner, &root, &key), &key));
-    assert_eq!(replies(&mut owner, &root, &other), beacon_unseen);
+    assert_eq!(recent_replies(&mut owner, &other), beacon_replies);
     tui.quit();
 }
 
@@ -1419,10 +1430,9 @@ fn quiet_general_keeps_mixed_unwitnessed_and_owner_pasted_mail_readable_without_
     show(&mut tui, raw_reply);
     assert!(!tui.shown("director · re ") && !source_label(&tui, LEAD));
     wait_new(&mut owner, &root, json!(ids));
-    assert_eq!(
-        replies(&mut owner, &root, &lead).as_array().unwrap().len(),
-        2
-    );
+    let replies = recent_replies(&mut owner, &lead);
+    assert_eq!(replies.len(), 2);
+    assert!(replies.iter().all(|item| item["seen"] == false));
     tui.quit();
 }
 

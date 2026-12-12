@@ -1215,10 +1215,8 @@ async fn call(
     if matches!(
         method,
         rpc_method::PROJECT_NEW_LEAD_REPLIES
-            | rpc_method::PROJECT_LEAD_REPLIES
             | rpc_method::PROJECT_SEE_LEAD_REPLIES
             | rpc_method::PROJECT_LEAD_REPLY_HISTORY
-            | rpc_method::PROJECT_SET_LEAD_REPLY_SEEN
     ) && !is_owner_client(caller_kind, caller_id.as_ref())
     {
         return Err(refused("lead reply attention is owner-only"));
@@ -1228,7 +1226,6 @@ async fn call(
             let p: NewLeadRepliesParams = params(p)?;
             ok(d.reg.new_lead_replies(&p.root_id).map_err(refused)?)
         }
-        rpc_method::PROJECT_LEAD_REPLIES => ok(d.reg.lead_replies(params(p)?).map_err(refused)?),
         rpc_method::PROJECT_SEE_LEAD_REPLIES => {
             let p = params::<project::SeeLeadRepliesParams>(p)?;
             if d.reg.see_lead_replies(&p).map_err(refused)? {
@@ -1240,14 +1237,6 @@ async fn call(
         }
         rpc_method::PROJECT_LEAD_REPLY_HISTORY => {
             ok(d.reg.lead_reply_history(params(p)?).map_err(refused)?)
-        }
-        rpc_method::PROJECT_SET_LEAD_REPLY_SEEN => {
-            let p = params::<project::SetLeadReplySeenParams>(p)?;
-            if d.reg.set_lead_reply_seen(&p).map_err(refused)? {
-                // Seen and unseen changes use the same payload-free refresh hint.
-                d.publish_replayed_row(&p.lead_id);
-            }
-            ok(Empty::default())
         }
         rpc_method::CHAT_STATE => {
             let p = params::<ChatStateParams>(p)?;
@@ -2014,10 +2003,8 @@ mod tests {
                 rpc_method::CHAT_SET_PRESENTATION,
                 rpc_method::CHAT_SET_BLOCK_SEEN,
                 rpc_method::PROJECT_NEW_LEAD_REPLIES,
-                rpc_method::PROJECT_LEAD_REPLIES,
                 rpc_method::PROJECT_SEE_LEAD_REPLIES,
                 rpc_method::PROJECT_LEAD_REPLY_HISTORY,
-                rpc_method::PROJECT_SET_LEAD_REPLY_SEEN,
             ] {
                 let response = rpc(
                     &mut client,
@@ -2088,23 +2075,24 @@ mod tests {
             .result
             .unwrap();
             assert_eq!(new, if seen { json!([]) } else { json!([lead.id]) });
-            let page = rpc(
+            let state = rpc(
                 &mut watcher,
-                json!({"jsonrpc":"2.0", "id":3, "method":rpc_method::PROJECT_LEAD_REPLIES,
-                    "params":{"rootId":root.id, "leadId":lead.id}}),
+                json!({"jsonrpc":"2.0", "id":3, "method":rpc_method::CHAT_STATE,
+                    "params":{"id":lead.id, "keys":[{"kind":"settlement", "id":pending[0].id}]}}),
             )
             .await
             .result
             .unwrap();
-            let page: project::LeadReplyPage = serde_json::from_value(page).unwrap();
-            if seen {
-                assert!(page.replies.is_empty());
-            } else {
-                assert_eq!(page.replies.len(), 1);
-                assert_eq!(page.replies[0].id, pending[0].id);
-                assert_eq!(page.replies[0].result.text, "display me");
-                assert_eq!(page.replies[0].result.id, lead.id);
-            }
+            let state: chat::ChatState = serde_json::from_value(state).unwrap();
+            let lane = state.lead.unwrap();
+            assert_eq!(lane.root_id, root.id);
+            let [item] = lane.replies.as_slice() else {
+                panic!("expected a single exact match, got {:?}", lane.replies);
+            };
+            assert_eq!(item.reply.id, pending[0].id);
+            assert_eq!(item.reply.result.text, "display me");
+            assert_eq!(item.reply.result.id, lead.id);
+            assert_eq!(item.seen, seen);
             // The independent writer acknowledges the reply only after the
             // second non-consuming read. A refused batch does not invalidate.
             if round == 1 {
@@ -2145,7 +2133,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lead_reply_history_and_desired_seen_rpc_emit_change_hints_both_ways() {
+    async fn explicit_chat_receipts_emit_change_hints_and_update_lead_reply_history() {
         use crate::daemon::test_support::{director_record, record, scratch_daemon, settle};
         use demi_protocol::delivery::TurnStatus;
         use tokio::sync::broadcast::error::TryRecvError;
@@ -2183,68 +2171,41 @@ mod tests {
         assert_eq!(history.replies[0].reply.result.text, "history reply");
         assert!(!history.replies[0].seen);
 
-        let set_seen = |id, seen| {
+        let key = json!({"kind":"settlement", "id":delivery_id});
+        let set_seen = |id, agent, seen| {
             json!({
-                "jsonrpc":"2.0", "id":id, "method":rpc_method::PROJECT_SET_LEAD_REPLY_SEEN,
-                "params":{"rootId":root.id, "leadId":lead.id, "id":delivery_id, "seen":seen}
+                "jsonrpc":"2.0", "id":id, "method":rpc_method::CHAT_SET_BLOCK_SEEN,
+                "params":{"id":agent, "key":key, "leadReceipt":delivery_id, "seen":seen}
             })
         };
-        let response = rpc(&mut client, set_seen(3, true)).await;
-        assert_eq!(response.result.unwrap(), json!({}));
-        assert_eq!(hints.try_recv().unwrap(), expected_hint);
-        let history = rpc(&mut client, read_history(4)).await.result.unwrap();
-        assert_eq!(history["replies"][0]["seen"], json!(true));
-        assert_eq!(
-            rpc(
+        for (id, seen, field) in [(3, true, "read"), (7, false, "unread")] {
+            let response = rpc(&mut client, set_seen(id, &lead.id, seen)).await;
+            assert_eq!(response.result.unwrap(), json!({}));
+            assert_eq!(hints.try_recv().unwrap(), expected_hint);
+            let history = rpc(&mut client, read_history(id + 1)).await.result.unwrap();
+            assert_eq!(history["replies"][0]["seen"], json!(seen));
+            let state = rpc(
                 &mut client,
-                json!({"jsonrpc":"2.0", "id":5,
-                "method":rpc_method::PROJECT_LEAD_REPLIES,
-                "params":{"rootId":root.id, "leadId":lead.id}})
+                json!({"jsonrpc":"2.0", "id":id + 2, "method":rpc_method::CHAT_STATE,
+                    "params":{"id":lead.id, "keys":[key]}}),
             )
             .await
             .result
-            .unwrap()["replies"],
-            json!([]),
-            "the existing unseen RPC reflects the desired receipt"
-        );
-        assert_eq!(
-            rpc(&mut client, set_seen(6, true)).await.result.unwrap(),
-            json!({})
-        );
-        assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
+            .unwrap();
+            assert_eq!(state[field], json!([key]));
+            assert_eq!(state["lead"]["replies"][0]["id"], json!(delivery_id));
+            assert_eq!(state["lead"]["replies"][0]["seen"], json!(seen));
+            let retry = rpc(&mut client, set_seen(id + 3, &lead.id, seen)).await;
+            assert_eq!(retry.result.unwrap(), json!({}));
+            assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
+        }
 
-        assert_eq!(
-            rpc(&mut client, set_seen(7, false)).await.result.unwrap(),
-            json!({})
-        );
-        assert_eq!(hints.try_recv().unwrap(), expected_hint);
-        let history = rpc(&mut client, read_history(8)).await.result.unwrap();
-        assert_eq!(history["replies"][0]["seen"], json!(false));
-        let unseen = rpc(
-            &mut client,
-            json!({"jsonrpc":"2.0", "id":9,
-                "method":rpc_method::PROJECT_LEAD_REPLIES,
-                "params":{"rootId":root.id, "leadId":lead.id}}),
-        )
-        .await
-        .result
-        .unwrap();
-        assert_eq!(unseen["replies"][0]["id"], json!(delivery_id));
-        assert_eq!(
-            rpc(&mut client, set_seen(10, false)).await.result.unwrap(),
-            json!({})
-        );
-        assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
-
-        let unavailable = rpc(
-            &mut client,
-            json!({"jsonrpc":"2.0", "id":11,
-                "method":rpc_method::PROJECT_SET_LEAD_REPLY_SEEN,
-                "params":{"rootId":lead.id, "leadId":lead.id, "id":delivery_id, "seen":true}}),
-        )
-        .await;
+        // A valid receipt cannot be used to mutate a chat outside its lane.
+        let unavailable = rpc(&mut client, set_seen(11, &root.id, true)).await;
         assert_eq!(unavailable.error.unwrap().code, RpcError::REFUSED);
         assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
+        let history = rpc(&mut client, read_history(12)).await.result.unwrap();
+        assert_eq!(history["replies"][0]["seen"], json!(false));
 
         drop(client);
         server.await.unwrap();

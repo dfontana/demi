@@ -1,6 +1,9 @@
 use super::*;
 use crate::daemon::test_support::{director_record, record as worker, settle, temp_registry};
 use crate::registry::AgentRecord;
+use demi_protocol::chat::{
+    ChatBlockKey, ChatBlockKind, ChatState, ChatStateParams, SetChatBlockSeenParams,
+};
 use demi_protocol::delivery::TurnStatus::{Aborted, Done, Error, Interrupted, RateLimited};
 
 fn root(reg: &Registry, name: &str) -> AgentRecord {
@@ -18,16 +21,10 @@ fn child(reg: &Registry, parent: &AgentRecord, name: &str) -> AgentRecord {
     child
 }
 
-fn page(
-    reg: &Registry,
-    root: &AgentRecord,
-    lead: &AgentRecord,
-    before: Option<DeliveryId>,
-) -> Result<LeadReplyPage> {
-    reg.lead_replies(LeadRepliesParams {
-        root_id: root.id.clone(),
-        lead_id: lead.id.clone(),
-        before,
+fn chat(reg: &Registry, lead: &AgentRecord) -> Result<ChatState> {
+    reg.chat_state(&ChatStateParams {
+        id: lead.id.clone(),
+        keys: vec![],
     })
 }
 
@@ -57,17 +54,18 @@ fn history(
     })
 }
 
-fn set_seen(
-    reg: &Registry,
-    root: &AgentRecord,
-    lead: &AgentRecord,
-    id: DeliveryId,
-    seen: bool,
-) -> Result<bool> {
-    reg.set_lead_reply_seen(&SetLeadReplySeenParams {
-        root_id: root.id.clone(),
-        lead_id: lead.id.clone(),
-        id,
+fn settlement_key(id: &DeliveryId) -> ChatBlockKey {
+    ChatBlockKey {
+        kind: ChatBlockKind::Settlement,
+        id: id.0.clone(),
+    }
+}
+
+fn set_seen(reg: &Registry, lead: &AgentRecord, id: &DeliveryId, seen: bool) -> Result<bool> {
+    reg.set_chat_block_seen(&SetChatBlockSeenParams {
+        id: lead.id.clone(),
+        key: settlement_key(id),
+        lead_receipt: Some(id.clone()),
         seen,
     })
 }
@@ -95,27 +93,13 @@ fn history_paginates_all_replies_and_sets_exact_receipts_idempotently() {
     assert_eq!(first.replies.last().unwrap().reply.id, older_before);
 
     let newest = first.replies[0].reply.id.clone();
-    assert!(set_seen(&reg, &director, &atlas, newest.clone(), true).unwrap());
-    assert!(!set_seen(&reg, &director, &atlas, newest.clone(), true).unwrap());
-    let after_seen = history(&reg, &director, &atlas, None).unwrap();
-    assert!(after_seen.replies[0].seen);
-    assert!(
-        page(&reg, &director, &atlas, None)
-            .unwrap()
-            .replies
-            .iter()
-            .all(|reply| reply.id != newest)
-    );
-    assert!(set_seen(&reg, &director, &atlas, newest.clone(), false).unwrap());
-    assert!(!set_seen(&reg, &director, &atlas, newest.clone(), false).unwrap());
-    assert!(!history(&reg, &director, &atlas, None).unwrap().replies[0].seen);
-    assert!(
-        page(&reg, &director, &atlas, None)
-            .unwrap()
-            .replies
-            .iter()
-            .any(|reply| reply.id == newest)
-    );
+    for seen in [true, false] {
+        assert!(set_seen(&reg, &atlas, &newest, seen).unwrap());
+        assert!(!set_seen(&reg, &atlas, &newest, seen).unwrap());
+        let mut expected = first.clone();
+        expected.replies[0].seen = seen;
+        assert_eq!(history(&reg, &director, &atlas, None).unwrap(), expected);
+    }
 
     let older = history(&reg, &director, &atlas, Some(older_before.clone())).unwrap();
     assert_eq!(
@@ -131,14 +115,18 @@ fn history_paginates_all_replies_and_sets_exact_receipts_idempotently() {
         .reply
         .id
         .clone();
-    assert!(set_seen(&reg, &director, &atlas, foreign_id.clone(), true).is_err());
+    let foreign = ChatStateParams {
+        id: atlas.id.clone(),
+        keys: vec![settlement_key(&foreign_id)],
+    };
+    let chat_before = reg.chat_state(&foreign).unwrap();
+    assert!(set_seen(&reg, &atlas, &foreign_id, true).is_err());
     assert!(history(&reg, &director, &atlas, Some(foreign_id)).is_err());
-    assert!(set_seen(&reg, &peer, &atlas, newest.clone(), true).is_err());
-    assert!(!history(&reg, &director, &atlas, None).unwrap().replies[0].seen);
+    assert!(history(&reg, &peer, &atlas, None).is_err());
+    assert_eq!(reg.chat_state(&foreign).unwrap(), chat_before);
     assert!(history(&reg, &director, &atlas, Some(DeliveryId("missing".into()))).is_err());
 
-    // Existing receipts (including those written by the old RPC) remain
-    // indexed. A seen cursor is still a usable history boundary on reopen.
+    // A seen cursor remains a usable history boundary on reopen.
     let older_seen = older.replies[0].reply.id.clone();
     mark(
         &reg,
@@ -161,7 +149,7 @@ fn history_paginates_all_replies_and_sets_exact_receipts_idempotently() {
 }
 
 #[test]
-fn new_and_unseen_reads_are_scoped_and_never_claimed() {
+fn new_and_chat_reads_are_scoped_and_never_claimed() {
     let (dir, reg) = temp_registry();
     let director = root(&reg, "D");
     let atlas = child(&reg, &director, "Atlas");
@@ -188,27 +176,29 @@ fn new_and_unseen_reads_are_scoped_and_never_claimed() {
         std::slice::from_ref(&beacon.id)
     );
     assert!(reg.new_lead_replies(&atlas.id).is_err());
-    assert!(page(&reg, &director, &fixture, None).is_err());
-    assert!(page(&reg, &director, &beacon, None).is_err());
+    assert!(chat(&reg, &fixture).unwrap().lead.is_none());
+    let beacon_lane = chat(&reg, &beacon).unwrap().lead.unwrap();
+    assert_eq!(beacon_lane.root_id, peer.id);
+    let peer_id = beacon_lane.recent[0].reply.id.clone();
     let pending = reg.pending_deliveries().unwrap();
     assert_eq!(pending.len(), 9);
-    let unread = page(&reg, &director, &atlas, None).unwrap();
+    let atlas_lane = chat(&reg, &atlas).unwrap().lead.unwrap();
+    assert_eq!(atlas_lane.root_id, director.id);
     assert_eq!(
-        unread
-            .replies
+        atlas_lane
+            .recent
             .iter()
-            .map(|r| (r.result.turn, r.result.text.as_str()))
+            .map(|item| (
+                item.reply.result.turn,
+                item.reply.result.text.as_str(),
+                item.seen
+            ))
             .collect::<Vec<_>>(),
-        [(7, "seven"), (1, "one")]
+        [(7, "seven", false), (1, "one", false)]
     );
-    assert_eq!(page(&reg, &director, &atlas, None).unwrap(), unread);
-    let newest = unread.replies[0].id.clone();
-    let oldest = unread.replies[1].id.clone();
-    let peer_id = page(&reg, &peer, &beacon, None)
-        .unwrap()
-        .replies
-        .remove(0)
-        .id;
+    assert_eq!(chat(&reg, &atlas).unwrap().lead.unwrap(), atlas_lane);
+    let newest = atlas_lane.recent[0].reply.id.clone();
+    let oldest = atlas_lane.recent[1].reply.id.clone();
     assert!(
         mark(
             &reg,
@@ -218,8 +208,8 @@ fn new_and_unseen_reads_are_scoped_and_never_claimed() {
         )
         .is_err()
     );
-    assert_eq!(page(&reg, &director, &atlas, None).unwrap(), unread);
-    assert!(page(&reg, &director, &atlas, Some(peer_id.clone())).is_err());
+    assert_eq!(chat(&reg, &atlas).unwrap().lead.unwrap(), atlas_lane);
+    assert!(history(&reg, &director, &atlas, Some(peer_id.clone())).is_err());
 
     assert!(
         reg.all_in_live_lead_lane(&director.id, &atlas.id, &[newest.clone(), oldest.clone()])
@@ -261,64 +251,34 @@ fn new_and_unseen_reads_are_scoped_and_never_claimed() {
         reg.new_lead_replies(&director.id).unwrap().as_slice(),
         std::slice::from_ref(&atlas.id)
     );
-    assert_eq!(
-        page(&reg, &director, &atlas, None).unwrap().replies,
-        [unread.replies[1].clone()]
-    );
+    let mut expected = atlas_lane;
+    expected.recent[0].seen = true;
+    assert_eq!(chat(&reg, &atlas).unwrap().lead.unwrap(), expected);
     mark(&reg, &director, &atlas, vec![oldest]).unwrap();
     assert!(reg.new_lead_replies(&director.id).unwrap().is_empty());
-    assert!(
-        page(&reg, &director, &atlas, None)
-            .unwrap()
-            .replies
-            .is_empty()
-    );
+    expected.recent[1].seen = true;
+    assert_eq!(chat(&reg, &atlas).unwrap().lead.unwrap(), expected);
     assert_eq!(reg.pending_deliveries().unwrap(), pending_after_delivery);
 }
 
 #[test]
-fn unseen_paging_is_bounded_and_marked_cursor_keeps_its_boundary() {
+fn oversized_batch_does_not_mark_any_reply() {
     let (_dir, reg) = temp_registry();
     let director = root(&reg, "D");
     let atlas = child(&reg, &director, "Atlas");
-    for seq in 1..=MAX_LEAD_REPLY_BATCH as u64 + 2 {
-        settle(&reg, &atlas, seq, Done, "response");
-    }
-    let newest = page(&reg, &director, &atlas, None).unwrap();
-    assert_eq!(newest.replies.len(), MAX_LEAD_REPLY_BATCH);
-    assert_eq!(
-        newest.replies[0].result.turn,
-        MAX_LEAD_REPLY_BATCH as u32 + 2
-    );
-    let before = newest.older_before.unwrap();
-    assert_eq!(newest.replies.last().unwrap().id, before);
+    settle(&reg, &atlas, 1, Done, "response");
+    let before = chat(&reg, &atlas).unwrap();
+    let id = &before.lead.as_ref().unwrap().recent[0].reply.id;
     assert!(
         mark(
             &reg,
             &director,
             &atlas,
-            vec![before.clone(); MAX_LEAD_REPLY_BATCH + 1]
+            vec![id.clone(); MAX_LEAD_REPLY_BATCH + 1]
         )
         .is_err()
     );
-    assert!(
-        page(&reg, &director, &atlas, None)
-            .unwrap()
-            .replies
-            .iter()
-            .any(|r| r.id == before)
-    );
-    mark(&reg, &director, &atlas, vec![before.clone()]).unwrap();
-    let older = page(&reg, &director, &atlas, Some(before)).unwrap();
-    assert_eq!(
-        older
-            .replies
-            .iter()
-            .map(|r| r.result.turn)
-            .collect::<Vec<_>>(),
-        [2, 1]
-    );
-    assert!(older.older_before.is_none());
+    assert_eq!(chat(&reg, &atlas).unwrap(), before);
 }
 
 #[test]
@@ -327,7 +287,14 @@ fn replaced_roots_and_removed_leads_cannot_inherit_read_receipts_or_cursors() {
     let old = root(&reg, "D");
     let atlas = child(&reg, &old, "Atlas");
     settle(&reg, &atlas, 1, Done, "old root");
-    let old_id = page(&reg, &old, &atlas, None).unwrap().replies.remove(0).id;
+    let old_id = chat(&reg, &atlas)
+        .unwrap()
+        .lead
+        .unwrap()
+        .recent
+        .remove(0)
+        .reply
+        .id;
     let next = director_record(AgentId("N".into()));
     reg.replace_director(&old.id, &next, None, None).unwrap();
     // Canonical recipient was retargeted, historical read-model membership was not.
@@ -337,32 +304,40 @@ fn replaced_roots_and_removed_leads_cannot_inherit_read_receipts_or_cursors() {
     );
     assert!(reg.new_lead_replies(&old.id).is_err());
     assert!(reg.new_lead_replies(&next.id).unwrap().is_empty());
-    assert!(page(&reg, &old, &atlas, None).is_err());
     assert!(history(&reg, &old, &atlas, None).is_err());
-    assert!(page(&reg, &next, &atlas, None).unwrap().replies.is_empty());
+    let stale = ChatStateParams {
+        id: atlas.id.clone(),
+        keys: vec![settlement_key(&old_id)],
+    };
+    let before = reg.chat_state(&stale).unwrap();
+    let lane = before.lead.as_ref().unwrap();
+    assert_eq!(lane.root_id, next.id);
+    assert!(lane.replies.is_empty());
+    assert!(lane.recent.is_empty());
     assert!(
         history(&reg, &next, &atlas, None)
             .unwrap()
             .replies
             .is_empty()
     );
+    assert!(mark(&reg, &old, &atlas, vec![old_id.clone()]).is_err());
     assert!(mark(&reg, &next, &atlas, vec![old_id.clone()]).is_err());
-    assert!(set_seen(&reg, &old, &atlas, old_id.clone(), true).is_err());
-    assert!(set_seen(&reg, &next, &atlas, old_id.clone(), true).is_err());
+    assert!(set_seen(&reg, &atlas, &old_id, true).is_err());
+    assert_eq!(reg.chat_state(&stale).unwrap(), before);
     for root in [&old, &next] {
         assert!(
             !reg.all_in_live_lead_lane(&root.id, &atlas.id, std::slice::from_ref(&old_id))
                 .unwrap()
         );
     }
-    assert!(page(&reg, &next, &atlas, Some(old_id)).is_err());
+    assert!(history(&reg, &next, &atlas, Some(old_id)).is_err());
     // An actor can take this old AgentRecord just before director replacement.
     // The new settlement belongs to Atlas under its now-registered root, while
     // canonical routing retains the destination from the actor's old snapshot.
     settle(&reg, &atlas, 2, Done, "new root");
-    let page_before_removal = page(&reg, &next, &atlas, None).unwrap();
-    assert_eq!(page_before_removal.replies.len(), 1);
-    let reply = &page_before_removal.replies[0];
+    let lane = chat(&reg, &atlas).unwrap().lead.unwrap();
+    assert_eq!(lane.recent.len(), 1);
+    let reply = &lane.recent[0].reply;
     assert_eq!(reply.result.text, "new root");
     let pending = reg.pending_deliveries().unwrap();
     assert_eq!(pending[1].parent_id.as_ref(), Some(&old.id));
@@ -373,8 +348,10 @@ fn replaced_roots_and_removed_leads_cannot_inherit_read_receipts_or_cursors() {
     );
     reg.remove_agent(&atlas.id).unwrap();
     assert!(reg.new_lead_replies(&next.id).unwrap().is_empty());
-    assert!(page(&reg, &next, &atlas, None).is_err());
+    assert!(chat(&reg, &atlas).is_err());
+    assert!(history(&reg, &next, &atlas, None).is_err());
     assert!(mark(&reg, &next, &atlas, vec![reply.id.clone()]).is_err());
+    assert!(set_seen(&reg, &atlas, &reply.id, true).is_err());
     let rows: u32 = reg
         .with(|c| c.query_row("SELECT COUNT(*) FROM lead_replies", [], |r| r.get(0)))
         .unwrap();
@@ -406,8 +383,8 @@ fn legacy_history_is_not_relabelled_or_counted_as_new_on_upgrade() {
         .unwrap()
     );
     settle(&reg, &atlas, 2, Done, "tracked");
-    let page = page(&reg, &director, &atlas, None).unwrap();
+    let page = history(&reg, &director, &atlas, None).unwrap();
     assert_eq!(page.replies.len(), 1);
-    assert_eq!(page.replies[0].result.turn, 2);
+    assert_eq!(page.replies[0].reply.result.turn, 2);
     assert!(page.older_before.is_none());
 }

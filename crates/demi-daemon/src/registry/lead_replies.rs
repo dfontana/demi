@@ -3,8 +3,8 @@
 //! are settlements. A missing row is *not* evidence that the owner has read it.
 
 use demi_protocol::project::{
-    LeadRepliesParams, LeadReply, LeadReplyHistoryItem, LeadReplyHistoryPage, LeadReplyPage,
-    MAX_LEAD_REPLY_BATCH, SeeLeadRepliesParams, SetLeadReplySeenParams,
+    LeadRepliesParams, LeadReply, LeadReplyHistoryItem, LeadReplyHistoryPage, MAX_LEAD_REPLY_BATCH,
+    SeeLeadRepliesParams,
 };
 
 use super::{
@@ -77,12 +77,9 @@ pub(super) fn bounded_replies(
     lead: &AgentId,
     before_turn: i64,
     limit: usize,
-    unseen: bool,
 ) -> rusqlite::Result<Vec<LeadReplyHistoryItem>> {
-    // Keep a literal predicate so SQLite can use the partial unseen index.
-    let unseen_filter = if unseen { " AND v.seen=0" } else { "" };
     let mut q = c.prepare(&format!(
-        "{REPLY_ROWS}{unseen_filter} AND v.turn<?3 ORDER BY v.turn DESC LIMIT ?4"
+        "{REPLY_ROWS} AND v.turn<?3 ORDER BY v.turn DESC LIMIT ?4"
     ))?;
     q.query_map(
         params![root.0, lead.0, before_turn, limit as i64],
@@ -135,19 +132,7 @@ impl Registry {
         })
     }
 
-    pub(crate) fn lead_replies(&self, p: LeadRepliesParams) -> Result<LeadReplyPage> {
-        let page = self.lead_reply_page(p, true)?;
-        Ok(LeadReplyPage {
-            replies: page.replies.into_iter().map(|item| item.reply).collect(),
-            older_before: page.older_before,
-        })
-    }
-
     pub(crate) fn lead_reply_history(&self, p: LeadRepliesParams) -> Result<LeadReplyHistoryPage> {
-        self.lead_reply_page(p, false)
-    }
-
-    fn lead_reply_page(&self, p: LeadRepliesParams, unseen: bool) -> Result<LeadReplyHistoryPage> {
         self.with_tx(|tx| {
             require_lane(tx, &p.root_id, &p.lead_id)?;
             let boundary = match p.before {
@@ -168,7 +153,6 @@ impl Registry {
                 &p.lead_id,
                 boundary,
                 MAX_LEAD_REPLY_BATCH + 1,
-                unseen,
             )?;
             let older_before = if replies.len() > MAX_LEAD_REPLY_BATCH {
                 replies.truncate(MAX_LEAD_REPLY_BATCH);
@@ -180,33 +164,6 @@ impl Registry {
                 replies,
                 older_before,
             })
-        })
-    }
-
-    /// Set the receipt for one tracked reply to an exact desired state. The
-    /// lane check, membership check and write share a transaction.
-    pub(crate) fn set_lead_reply_seen(&self, p: &SetLeadReplySeenParams) -> Result<bool> {
-        self.with_tx(|tx| {
-            require_lane(tx, &p.root_id, &p.lead_id)?;
-            let state = i64::from(p.seen);
-            let changed = tx.execute(
-                "UPDATE lead_replies SET seen=?4
-                 WHERE root_id=?1 AND lead_id=?2 AND delivery_id=?3 AND seen<>?4",
-                params![p.root_id.0, p.lead_id.0, p.id.0, state],
-            )?;
-            if changed == 1 {
-                return Ok(true);
-            }
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM lead_replies
-                 WHERE root_id=?1 AND lead_id=?2 AND delivery_id=?3)",
-                params![p.root_id.0, p.lead_id.0, p.id.0],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                return Err("lead reply ID is unavailable in this lane".into());
-            }
-            Ok(false)
         })
     }
 

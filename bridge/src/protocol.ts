@@ -2,7 +2,7 @@
 // module. Do not edit; regenerate with
 // `DEMI_UPDATE_SCHEMA=1 cargo test -p demi-protocol --features codegen`.
 
-export const PROTOCOL_VERSION = 8;
+export const PROTOCOL_VERSION = 9;
 /** Wait default and ceiling, in milliseconds. */
 export const MAX_WAIT_MS = 120000;
 /** Result display cap, in UTF-8 bytes (not characters). */

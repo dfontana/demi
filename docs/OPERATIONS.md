@@ -226,7 +226,9 @@ Older launches and a guard killed before publishing its group may have no witnes
 
 For a **breaking protocol or writer-lifecycle upgrade**, first use the **old** runtime to leave attachments and stop all live writers, including directors. Quit Pi rather than detaching. Stop the old daemon with `demi daemon stop` and verify no old writers remain before replacing the binary. In particular, stopping a shim-based daemon alone does not retire its shims. Back up durable state before the cutover. Do not do a rolling restart across this boundary: surviving Pi processes won't reload the embedded bridge, and an older build may not honor a newer writer fence. Quiesce and prove cleanup before rollback as well; do not delete a lock or proof file to force a start.
 
-The former feature-review CLI, TUI view, bridge tool and RPCs have been removed without replacement in protocol 8, which refuses older clients and bridges. Upgrade the daemon and CLI/TUI together and relaunch Pi with the matching embedded bridge. Remove `publish_feature_handoff` from any explicit tool selections or scripts that reference it. Any legacy `reviews.db` and its SQLite sidecars in the state directory are left untouched and unused; preserve them together in a quiesced backup if you need the old records.
+Protocol 9 refuses older clients and bridges. For an individual read choice, use `chat.state` and `chat.setBlockSeen`, not the removed `project.leadReplies` or `project.setLeadReplySeen`. `project.leadReplyHistory` is the paged audit; `project.newLeadReplies` and `project.seeLeadReplies` list and acknowledge exact New items.
+
+Protocol 8 removed the former feature-review CLI, TUI view, bridge tool and RPCs without replacement. Upgrade the daemon and CLI/TUI together and relaunch Pi with the matching embedded bridge. Remove `publish_feature_handoff` from any explicit tool selections or scripts that reference it. Any legacy `reviews.db` and its SQLite sidecars in the state directory are left untouched and unused; preserve them together in a quiesced backup if you need the old records.
 
 ## Cut a release
 
