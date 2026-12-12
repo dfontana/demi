@@ -398,6 +398,26 @@ pub struct Registry {
 /// Characters of each queued message a row carries (its first line).
 const QUEUED_PREVIEW: usize = 240;
 
+/// Both native and compaction rows show the same bounded first line.
+/// Envelope syntax alone must not relabel an owner's paste as agent mail.
+fn queue_preview(text: &str, origin: Option<Origin>) -> String {
+    let display;
+    let text = if matches!(origin, Some(Origin::Agent | Origin::Director))
+        && let Some((name, body)) = demi_protocol::envelope::parse_agent_message(text)
+    {
+        display = format!("from {name}: {body}");
+        display.as_str()
+    } else {
+        text
+    };
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(QUEUED_PREVIEW)
+        .collect()
+}
+
 /// One harness process's display state. The model/thinking report outlives
 /// the process (a parked row shows what it last ran); extension UI and the
 /// queue end with it.
@@ -1266,15 +1286,7 @@ impl Registry {
                 let queued: Vec<_> = queued
                     .iter()
                     .map(|q| QueuedMessage {
-                        // An agent's message previews as `from <name>: <body>`,
-                        // not its envelope's opening tag.
-                        text: crate::delivery::queued_text(&q.text)
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .chars()
-                            .take(QUEUED_PREVIEW)
-                            .collect(),
+                        text: queue_preview(&q.text, q.origin),
                         ..q.clone()
                     })
                     .collect();
@@ -1319,14 +1331,7 @@ impl Registry {
             .compaction_queue = prompts
             .iter()
             .map(|prompt| QueuedMessage {
-                text: prompt
-                    .text
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(QUEUED_PREVIEW)
-                    .collect(),
+                text: queue_preview(&prompt.text, Some(prompt.origin)),
                 follow_up: prompt.mode == demi_protocol::daemon::SendMode::FollowUp,
                 origin: Some(prompt.origin),
             })
@@ -2323,6 +2328,14 @@ mod tests {
         assert_eq!(rows[1].2.as_deref(), Some(repo.to_string_lossy().as_ref()));
         assert_eq!(rows[1].3, None);
         assert!(rows[0].0 > 1 && rows[1].0 > rows[0].0);
+    }
+
+    #[test]
+    fn queue_preview_keeps_plain_and_incomplete_content_literal() {
+        assert_eq!(queue_preview("my own\ntext", Some(Origin::Human)), "my own");
+        let partial = "<agent-message from=\"x\">";
+        assert_eq!(queue_preview(partial, Some(Origin::Agent)), partial);
+        assert_eq!(queue_preview(&"x".repeat(300), None).len(), QUEUED_PREVIEW);
     }
 
     #[test]

@@ -662,15 +662,6 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
     result
 }
 
-/// How an agent's queued message reads in a row preview or the owner's
-/// draft: `from <name>: <body>`; other text unchanged.
-pub fn queued_text(text: &str) -> String {
-    match envelope::parse_agent_message(text) {
-        Some((name, body)) => format!("from {name}: {body}"),
-        None => text.to_owned(),
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -679,13 +670,41 @@ pub(crate) mod tests {
     use demi_protocol::ids::Timestamp;
 
     #[test]
-    fn queued_agent_messages_read_as_their_sender_and_body() {
-        let text = envelope::format_agent_message("a&b", &AgentId("A1".into()), "fix it\nmore");
-        assert_eq!(queued_text(&text), "from a&b: fix it\nmore");
-        assert_eq!(queued_text("my own\ntext"), "my own\ntext");
+    fn owner_pasted_mail_stays_literal_in_queue_previews() {
+        use demi_protocol::{
+            event::{AgentEvent, QueuedMessage},
+            meta::Origin,
+        };
+
+        let (_temp, d) = scratch_daemon();
+        let target = record("target".into());
+        d.reg.insert_agent(&target).unwrap();
+        let text = envelope::format_agent_message("a&b", &"other".into(), "body\nmore");
+        let queue = [
+            Some(Origin::Human),
+            None,
+            Some(Origin::Agent),
+            Some(Origin::Director),
+        ]
+        .into_iter()
+        .map(|origin| QueuedMessage {
+            text: text.clone(),
+            follow_up: false,
+            origin,
+        })
+        .collect();
+        d.reg
+            .apply_live_event(&target.id, &AgentEvent::Queue(queue));
+        let row = d.reg.row(&target).unwrap();
+        let preview = row
+            .queued
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect::<Vec<_>>();
+        let literal = text.lines().next().unwrap();
         assert_eq!(
-            queued_text("<agent-message from=\"x\">"),
-            "<agent-message from=\"x\">"
+            preview,
+            [literal, literal, "from a&b: body", "from a&b: body"]
         );
     }
 
