@@ -53,6 +53,12 @@ pub(super) fn settled_through(c: &rusqlite::Connection, worker: &AgentId) -> rus
     )
 }
 
+const SELECTED_DELIVERIES: &str = "
+    SELECT r.id, route.parent_id, r.payload, selected.key FROM json_each(?1) selected
+    CROSS JOIN result_routes route ON route.result_id=selected.value
+    CROSS JOIN turn_results r ON r.id=route.result_id
+    WHERE route.state=?2 AND (?3 IS NULL OR route.parent_id=?3)";
+
 fn decode_delivery(r: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
     let a: AgentResult = from_json(&r.get::<_, String>(2)?)?;
     Ok(Delivery {
@@ -196,21 +202,20 @@ impl Registry {
         }
         // One batch lookup with no variable-count limit. Drive primary-key
         // lookups from the ID array rather than rescanning all pending rows.
+        let mut slots = vec![None; ids.len()];
         let ids = to_json(&ids);
         self.with(|c| {
-            let mut st = c.prepare_cached(
-                "SELECT r.id, route.parent_id, r.payload FROM json_each(?1) selected
-                 CROSS JOIN result_routes route ON route.result_id=selected.value
-                 CROSS JOIN turn_results r ON r.id=route.result_id
-                 WHERE route.state=?2 AND (?3 IS NULL OR route.parent_id=?3)
-                 ORDER BY selected.key",
-            )?;
-            st.query_map(
-                params![ids, DeliveryState::Pending, parent.map(|id| &id.0)],
-                decode_delivery,
-            )?
-            .collect()
-        })
+            let mut st = c.prepare_cached(SELECTED_DELIVERIES)?;
+            let mut rows =
+                st.query(params![ids, DeliveryState::Pending, parent.map(|id| &id.0)])?;
+            while let Some(row) = rows.next()? {
+                // json_each.key is the input array offset. An SQL ORDER BY
+                // here can spill entire result bodies to disk under the lock.
+                slots[row.get::<_, u32>(3)? as usize] = Some(decode_delivery(row)?);
+            }
+            Ok(())
+        })?;
+        Ok(slots.into_iter().flatten().collect())
     }
 
     #[cfg(test)]
@@ -257,5 +262,57 @@ impl Registry {
             }
             tx.commit()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::test_support::{record, settle, temp_registry};
+    use demi_protocol::delivery::TurnStatus;
+
+    #[test]
+    fn selected_batch_keeps_input_order_and_skips_stale_routes_without_sorting_bodies() {
+        let (_dir, reg) = temp_registry();
+        let parent = record("parent".into());
+        reg.insert_agent(&parent).unwrap();
+        let mut worker = record("worker".into());
+        worker.parent_id = Some(parent.id.clone());
+        worker.spec.parent_id = worker.parent_id.clone();
+        reg.insert_agent(&worker).unwrap();
+        for n in 1..=12 {
+            settle(&reg, &worker, n, TurnStatus::Done, "result");
+        }
+        let mut ids = reg
+            .pending_result_routes(RoutePlan::Push)
+            .unwrap()
+            .into_iter()
+            .map(|route| route.id)
+            .collect::<Vec<_>>();
+        ids.reverse();
+        reg.delivery_state(&ids[1..2], DeliveryState::Claimed)
+            .unwrap();
+        reg.with(|c| {
+            c.execute(
+                "UPDATE result_routes SET parent_id='other' WHERE result_id=?1",
+                [&ids[3].0],
+            )?;
+            let mut st = c.prepare(SELECTED_DELIVERIES)?;
+            let mut rows = st.query(params![to_json(&ids), DeliveryState::Pending, parent.id.0])?;
+            while rows.next()?.is_some() {}
+            drop(rows);
+            assert_eq!(st.get_status(rusqlite::StatementStatus::Sort), 0);
+            Ok(())
+        })
+        .unwrap();
+        let turns = |destination| {
+            reg.load_pending_deliveries(&ids, destination)
+                .unwrap()
+                .into_iter()
+                .map(|delivery| delivery.turn)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(turns(Some(&parent.id)), [12, 10, 8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(turns(None), [12, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
     }
 }
