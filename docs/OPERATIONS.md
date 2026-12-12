@@ -201,6 +201,21 @@ in tuicr rather than opening a missing name. No cleanup deletes tuicr data.
 
 ## Upgrade an existing runtime
 
+**Registry 2 is a fresh-state boundary.** There is no in-place conversion.
+The new daemon refuses a previous or unversioned registry before applying
+its schema. It does not create replacement agents. A previous binary may
+rename a newer registry and silently start an empty one.
+
+To switch, first quiesce **all** writers and clients using the old runtime as
+described below. Keep a consistent backup of the old state and data directories,
+including Pi sessions, workspaces and review bundles. Use fresh, separate
+XDG state **and data** directories for the new runtime. Do not point the
+new registry at old artifact storage: reconciliation can remove bundles
+whose creators are no longer registered. Old sessions, agent IDs, boards,
+receipts and publications do not appear in the fresh registry. To roll back,
+quiesce again and use the old binary with its matching old directories.
+Do not interchange registry files or copy SQLite files over a running daemon.
+
 An ordinary `demi daemon restart` interrupts headless work. A stable interactive attachment can remain in zmx. Reopen clients and explicitly resume the headless agents you want to continue; don't reissue the interrupted prompt blindly.
 
 Do not let a short-lived `systemd-run` helper auto-start demid: service teardown can kill both the daemon and its guards. Run foreground `demi daemon` in a dedicated service or durable owner terminal instead.

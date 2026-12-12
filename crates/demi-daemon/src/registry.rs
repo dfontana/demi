@@ -1,7 +1,5 @@
-//! The registry (DESIGN §5): agents, launches, workspaces and open requests
-//! in SQLite (WAL). Harness session files stay the truth; this is
-//! rebuildable metadata. An unknown schema version is renamed aside, never
-//! migrated and never deleted.
+//! The registry owns durable coordination and owner receipts in SQLite.
+//! Harness session files, not the registry or journal, own model history.
 
 mod boards;
 mod chat;
@@ -32,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::util::{Result, ctx, now};
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 
 const DDL: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -72,9 +70,7 @@ CREATE TABLE IF NOT EXISTS cache_scopes(
   CHECK ((leaf_dev IS NULL) = (leaf_ino IS NULL)),
   CHECK ((leaf_dev IS NULL) = (generation IS NULL)),
   CHECK ((state = 'pending-delete') = (pending_intent IS NOT NULL)));
--- Additive metadata keeps schema-v1 registries readable without rewriting
--- the core workspaces table. Missing rows are legacy workspaces with no
--- recorded source or creator and are never granted implicit placement rights.
+-- Missing placement evidence never grants implicit membership.
 CREATE TABLE IF NOT EXISTS workspace_placement(
   workspace_id TEXT PRIMARY KEY, source_root TEXT, creator_id TEXT, project_lead_id TEXT);
 CREATE TABLE IF NOT EXISTS attach_leases(
@@ -426,79 +422,68 @@ pub struct Reported {
 }
 
 impl Registry {
-    /// Opens or creates the database. A database with another schema version
-    /// is renamed to `<name>.<version>.<ms>.old` and a fresh one is created.
+    /// No implicit upgrade, reset or downgrade. Check the on-disk contract
+    /// before changing journal mode or installing any current schema objects.
     pub fn open(path: &Path) -> Result<Registry> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(ctx("state dir"))?;
         }
-        let conn = Self::connect(path)?;
-        let version: Option<String> = conn
+        let mut conn = Connection::open(path).map_err(ctx("open registry"))?;
+        let fresh: bool = conn
             .query_row(
-                "SELECT value FROM meta WHERE key = 'schema_version'",
+                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
                 [],
-                |r| r.get(0),
+                |row| row.get(0),
             )
-            .optional()
-            .unwrap_or(None);
-        match version.as_deref() {
-            Some(SCHEMA_VERSION) => {}
-            None if Self::is_empty(&conn)? => {
-                conn.execute(
-                    "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)",
-                    [SCHEMA_VERSION],
+            .map_err(ctx("inspect registry"))?;
+        if !fresh {
+            let version: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get(0),
                 )
-                .map_err(ctx("meta"))?;
-            }
-            other => {
-                drop(conn);
-                let aside = PathBuf::from(format!(
-                    "{}.{}.{}.old",
-                    path.display(),
-                    other.unwrap_or("unknown"),
-                    now_epoch_ms()
+                .optional()
+                .map_err(ctx("read registry schema version"))?;
+            if version.as_deref() != Some(SCHEMA_VERSION) {
+                return Err(format!(
+                    "incompatible registry schema {} at {} (expected {SCHEMA_VERSION}); \
+                     no automatic migration or reset. See docs/OPERATIONS.md before switching versions",
+                    version.as_deref().unwrap_or("unknown"),
+                    path.display()
                 ));
-                std::fs::rename(path, &aside).map_err(ctx("rename old registry"))?;
-                for ext in ["-wal", "-shm"] {
-                    let side = PathBuf::from(format!("{}{ext}", path.display()));
-                    let _ = std::fs::rename(&side, format!("{}{ext}", aside.display()));
-                }
-                return Self::open(path);
             }
         }
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(ctx("pragmas"))?;
+        let tx = conn
+            .transaction()
+            .map_err(ctx("registry schema transaction"))?;
+        tx.execute_batch(DDL).map_err(ctx("schema"))?;
+        tx.execute_batch(lead_replies::DDL)
+            .map_err(ctx("lead reply schema"))?;
+        tx.execute_batch(chat::DDL).map_err(ctx("chat schema"))?;
+        tx.execute_batch(child_results::DDL)
+            .map_err(ctx("child result schema"))?;
+        tx.execute_batch(boards::DDL).map_err(ctx("board schema"))?;
+        tx.execute_batch(boards::REPO_DDL)
+            .map_err(ctx("repo board schema"))?;
+        if fresh {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)",
+                [SCHEMA_VERSION],
+            )
+            .map_err(ctx("meta"))?;
+        }
+        tx.commit().map_err(ctx("registry schema commit"))?;
         Ok(Registry {
             conn: Mutex::new(conn),
             live: Mutex::default(),
             stale: Mutex::default(),
         })
-    }
-
-    fn connect(path: &Path) -> Result<Connection> {
-        let conn = Connection::open(path).map_err(ctx("open registry"))?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
-        )
-        .map_err(ctx("pragmas"))?;
-        conn.execute_batch(DDL).map_err(ctx("schema"))?;
-        conn.execute_batch(lead_replies::DDL)
-            .map_err(ctx("lead reply schema"))?;
-        conn.execute_batch(chat::DDL).map_err(ctx("chat schema"))?;
-        conn.execute_batch(child_results::DDL)
-            .map_err(ctx("child result schema"))?;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(ctx("board schema transaction"))?;
-        tx.execute_batch(boards::DDL).map_err(ctx("board schema"))?;
-        tx.execute_batch(boards::REPO_DDL)
-            .map_err(ctx("repo board schema"))?;
-        tx.commit().map_err(ctx("board schema commit"))?;
-        Ok(conn)
-    }
-
-    fn is_empty(conn: &Connection) -> Result<bool> {
-        conn.query_row("SELECT COUNT(*) FROM agents", [], |r| r.get::<_, i64>(0))
-            .map(|n| n == 0)
-            .map_err(ctx("count agents"))
     }
 
     pub(crate) fn panel_intent(&self) -> Result<Option<(AgentId, u32, String)>> {
@@ -977,7 +962,7 @@ impl Registry {
     }
 
     /// Return the durable primary director, backfilling only the unambiguous
-    /// schema-v1 case of exactly one legacy root director. If several roots
+    /// case of exactly one unmarked root director. If several roots
     /// exist without the marker, refuse to guess which one owns primary UX.
     pub(crate) fn primary_director(&self) -> Result<Option<AgentRecord>> {
         self.with_tx(Self::primary_director_on)
@@ -2269,7 +2254,7 @@ mod tests {
                 |r| r.get::<_, String>(0)
             ))
             .unwrap(),
-            "1"
+            SCHEMA_VERSION
         );
     }
 
@@ -2286,7 +2271,7 @@ mod tests {
             ("failed", WorkspaceState::Failed),
             ("forgotten", WorkspaceState::Forgotten),
         ] {
-            // Simulate schema-1 rows written before the enum existed.
+            // Simulate untyped workspace state in an otherwise valid registry.
             reg.with(|c| {
                 c.execute("UPDATE workspaces SET state = ?1", [text])
                     .map(drop)
@@ -2303,7 +2288,7 @@ mod tests {
             })
             .unwrap();
             drop(reg);
-            // Do not migrate, repair, or discard a schema-1 DB with a bad row.
+            // Do not repair or discard an otherwise current DB with a bad row.
             reg = Registry::open(&path).unwrap();
             for error in [
                 reg.workspace(&ws.id).unwrap_err(),
@@ -2618,7 +2603,7 @@ mod tests {
                     |r| r.get::<_, String>(0),
                 ))
                 .unwrap(),
-                "1"
+                SCHEMA_VERSION
             );
         }
     }
@@ -2729,27 +2714,36 @@ mod tests {
     }
 
     #[test]
-    fn unknown_schema_versions_are_renamed_aside() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("demi.db");
-        {
-            let reg = Registry::open(&path).unwrap();
-            reg.insert_agent(&record("A", "w1")).unwrap();
-            reg.with(|c| {
-                c.execute(
-                    "UPDATE meta SET value = '0' WHERE key = 'schema_version'",
-                    [],
-                )
-            })
+    fn incompatible_registry_is_refused_before_schema_or_journal_changes() {
+        for version in [Some("1"), Some("999"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("demi.db");
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta VALUES ('marker', 'intact');",
+            )
             .unwrap();
+            if let Some(value) = version {
+                db.execute("INSERT INTO meta VALUES ('schema_version', ?1)", [value])
+                    .unwrap();
+            }
+            drop(db);
+
+            let error = Registry::open(&path).err().expect("must refuse");
+            assert!(error.contains("incompatible registry schema"), "{error}");
+            let original = Connection::open(&path).unwrap();
+            let intact: bool = original
+                .query_row(
+                    "SELECT (SELECT value FROM meta WHERE key = 'marker') = 'intact'
+                     AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'agents')
+                     AND (SELECT journal_mode FROM pragma_journal_mode) = 'delete'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(intact);
         }
-        let reg = Registry::open(&path).unwrap();
-        assert!(reg.agents().unwrap().is_empty());
-        let aside: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("demi.db.0.") && n.ends_with(".old"))
-            .collect();
-        assert_eq!(aside.len(), 1, "the old database is kept");
     }
 }

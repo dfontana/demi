@@ -44,7 +44,7 @@ impl std::error::Error for BoardError {}
 
 type BoardResult<T> = std::result::Result<T, BoardError>;
 
-/// Tables are additive to schema 1. Posts retain immutable author/mention
+/// Board tables are additive. Posts retain immutable author/mention
 /// snapshots and have no foreign key to `agents`, so removing a participant
 /// does not erase contributions in another agent's board.
 pub(super) const DDL: &str = r#"
@@ -771,17 +771,17 @@ mod tests {
     }
 
     #[test]
-    fn board_schema_is_additive_idempotent_and_keeps_schema_one() {
+    fn board_schema_is_additive_idempotent_and_keeps_registry_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("demi.db");
 
-        // Simulate an existing schema-1 registry before board tables existed.
+        // Simulate a current registry missing its additive board tables.
         let legacy = Connection::open(&path).unwrap();
         legacy.execute_batch(REGISTRY_DDL).unwrap();
         legacy
             .execute(
-                "INSERT INTO meta(key, value) VALUES ('schema_version', '1')",
-                [],
+                "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)",
+                [SCHEMA_VERSION],
             )
             .unwrap();
         legacy
@@ -819,7 +819,7 @@ mod tests {
         }
         assert!(has_object(&conn, "index", "board_threads_parent_creation").unwrap());
         assert!(has_object(&conn, "index", "board_posts_thread_order").unwrap());
-        assert!(path.exists(), "schema-1 registry was not renamed aside");
+        assert!(path.exists(), "existing registry is still present");
         assert_eq!(
             std::fs::read_dir(dir.path())
                 .unwrap()

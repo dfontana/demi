@@ -2802,6 +2802,46 @@ fn wait_returns_typed_deliveries_and_the_rust_rendered_envelopes() {
 }
 
 #[test]
+fn daemon_refuses_v1_before_registering_agents_or_opening_the_artifact_store() {
+    let w = World::new();
+    fs::create_dir_all(w.path("home/state/demi")).unwrap();
+    // Existing stores are opened for orphan cleanup even when hosting is off.
+    let artifacts = w.path("home/data/demi/artifacts/v1/artifacts.sqlite");
+    fs::create_dir_all(artifacts.parent().unwrap()).unwrap();
+    fs::File::create(&artifacts).unwrap();
+    rusqlite::Connection::open(w.path("home/state/demi/demi.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version', '1');",
+        )
+        .unwrap();
+    let mut daemon = w
+        .cmd(BIN)
+        .arg("daemon")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if !wait(|| daemon.try_wait().unwrap().is_some()) {
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        panic!("daemon did not refuse v1");
+    }
+    let output = daemon.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("incompatible registry schema 1"),
+        "{diagnostic}"
+    );
+    assert_eq!(
+        sql(&w, "SELECT name FROM sqlite_schema WHERE type='table'"),
+        json!([["meta"]])
+    );
+    assert_eq!(fs::metadata(artifacts).unwrap().len(), 0);
+}
+
+#[test]
 fn shutdown_works_before_and_after_hello() {
     for greeted in [false, true] {
         let mut w = World::new();
@@ -2837,14 +2877,18 @@ fn one_daemon_per_user_and_hello_comes_first() {
             .unwrap_err()["code"],
         2
     );
-    // Protocol 7 clients are refused exactly; no legacy wire compatibility.
+    // Even the immediately preceding wire contract must be refused.
+    let previous = PROTOCOL_VERSION - 1;
     let old = c
-        .request("hello", json!({"client": "cli", "protocolVersion": 7}))
+        .request(
+            "hello",
+            json!({"client": "cli", "protocolVersion": previous}),
+        )
         .unwrap_err();
     assert_eq!(old["code"], 2);
     assert_eq!(
         old["message"],
-        format!("protocol 7 != daemon {PROTOCOL_VERSION}; run `demi daemon restart`")
+        format!("protocol {previous} != daemon {PROTOCOL_VERSION}; run `demi daemon restart`")
     );
     assert_eq!(
         c.request(
