@@ -8,6 +8,7 @@ mod result_sources;
 mod turn_results;
 pub(crate) use boards::BoardError;
 pub(crate) use storage::{CacheDeleteIntent, CacheScopeRecord, CacheScopeState};
+pub(crate) use turn_results::{PendingResultRoute, RoutePlan};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -826,6 +827,21 @@ impl Registry {
                 |r| r.get(0),
             )
         })
+    }
+
+    /// Live subtree checks for RPC reach and default waits share the same
+    /// starting edge. Display trees and frozen settlement edges are not proof.
+    pub(crate) fn in_subtree(
+        &self,
+        root: &AgentId,
+        target: &AgentId,
+        include_root: bool,
+    ) -> Result<bool> {
+        let row = self.agent(target)?;
+        if include_root && root == target {
+            return Ok(row.is_some());
+        }
+        self.has_ancestor(row.and_then(|agent| agent.parent_id), root)
     }
 
     /// Whether `ancestor` is on the parent chain that starts at `start`

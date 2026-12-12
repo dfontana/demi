@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::Cmd;
 use crate::daemon::Daemon;
-use crate::registry::DeliveryState;
+use crate::registry::{DeliveryState, PendingResultRoute, RoutePlan};
 use crate::util::Result;
 
 #[derive(Default)]
@@ -46,6 +46,19 @@ impl State {
         self.backoff
             .get(parent)
             .is_some_and(|(until, _)| tokio::time::Instant::now() < *until)
+    }
+
+    /// Plan against the same unreserved metadata under the router guard.
+    /// Wait takes what its scope covers; push skips what any wait covers.
+    fn available_routes(
+        &self,
+        d: &Daemon,
+        plan: RoutePlan,
+    ) -> Result<impl Iterator<Item = PendingResultRoute> + '_> {
+        Ok(d.reg
+            .pending_result_routes(plan)?
+            .into_iter()
+            .filter(|route| !self.reserved.contains(&route.id)))
     }
 
     fn reserve(&mut self, d: &Arc<Daemon>, batch: Batch) -> Reservation {
@@ -346,12 +359,10 @@ fn covers(d: &Daemon, scope: &Scope, worker: &AgentId) -> Result<bool> {
     let Some(caller) = &scope.caller else {
         return Ok(true);
     };
-    let parent = d.reg.agent(worker)?.and_then(|a| a.parent_id);
-    d.reg.has_ancestor(parent, caller)
+    d.reg.in_subtree(caller, worker, false)
 }
 
 pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Result<WaitClaim> {
-    let p_caller = caller.clone();
     let ms = p.timeout_ms.unwrap_or(MAX_WAIT_MS);
     if ms > MAX_WAIT_MS {
         return Err(format!("timeoutMs must be at most {MAX_WAIT_MS}"));
@@ -379,7 +390,7 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
     // tool call returns; holding it for the whole timeout made the owner
     // retype. Such a wait returns at once, with whatever has settled.
     let owner_waiting = |d: &Daemon| {
-        p_caller
+        caller
             .as_ref()
             .is_some_and(|caller| d.reg.owner_steer_queued(caller))
     };
@@ -387,10 +398,8 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
         {
             let mut s = d.deliveries.state.lock().unwrap();
             let mut ids = Vec::new();
-            for route in d.reg.pending_result_routes(false)? {
-                if !s.reserved.contains(&route.id)
-                    && covers(&d, &s.waits[&registration.id], &route.worker)?
-                {
+            for route in s.available_routes(&d, RoutePlan::Wait)? {
+                if covers(&d, &s.waits[&registration.id], &route.worker)? {
                     ids.push(route.id);
                 }
             }
@@ -615,21 +624,14 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
     let mut pushes = Vec::new();
     let mut s = d.deliveries.state.lock().unwrap();
     let mut groups: HashMap<AgentId, (Vec<DeliveryId>, Vec<RoutedRequest>)> = HashMap::new();
-    for route in d.reg.pending_result_routes(true)? {
+    'route: for route in s.available_routes(d, RoutePlan::Push)? {
         let Some(parent) = route.parent else { continue };
-        if s.reserved.contains(&route.id) {
-            continue;
-        }
-        let mut waiting = false;
         for scope in s.waits.values() {
             if covers(d, scope, &route.worker)? {
-                waiting = true;
-                break;
+                continue 'route;
             }
         }
-        if !waiting {
-            groups.entry(parent).or_default().0.push(route.id);
-        }
+        groups.entry(parent).or_default().0.push(route.id);
     }
     for (parent, request) in d.reg.pending_request_routes()? {
         if !s.reserved_requests.contains(&request.request.id) {

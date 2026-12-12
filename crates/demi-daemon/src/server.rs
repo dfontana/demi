@@ -800,12 +800,9 @@ fn is_in_subtree(
     target: &AgentId,
     include_root: bool,
 ) -> std::result::Result<bool, RpcError> {
-    let target_agent = d.reg.agent(target).map_err(refused)?;
-    if include_root && root == target {
-        return Ok(target_agent.is_some());
-    }
-    let parent = target_agent.and_then(|agent| agent.parent_id);
-    d.reg.has_ancestor(parent, root).map_err(refused)
+    d.reg
+        .in_subtree(root, target, include_root)
+        .map_err(refused)
 }
 
 /// Identity-bound reads can see the caller's tree, including its parent and

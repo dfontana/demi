@@ -32,6 +32,11 @@ CREATE INDEX IF NOT EXISTS result_routes_push ON result_routes(state, parent_id)
   WHERE parent_id IS NOT NULL;
 ";
 
+pub(crate) enum RoutePlan {
+    Wait,
+    Push,
+}
+
 pub(crate) struct PendingResultRoute {
     pub id: DeliveryId,
     pub parent: Option<AgentId>,
@@ -148,14 +153,12 @@ impl Registry {
     /// Plan without loading payloads. Waits include parentless routes and
     /// use global arrival order; pushes use the addressed index and keep FIFO
     /// order within each recipient.
-    pub(crate) fn pending_result_routes(
-        &self,
-        addressed_only: bool,
-    ) -> Result<Vec<PendingResultRoute>> {
-        let order = if addressed_only {
-            "AND route.parent_id IS NOT NULL ORDER BY route.parent_id, route.rowid"
-        } else {
-            "ORDER BY route.rowid"
+    pub(crate) fn pending_result_routes(&self, plan: RoutePlan) -> Result<Vec<PendingResultRoute>> {
+        let order = match plan {
+            RoutePlan::Push => {
+                "AND route.parent_id IS NOT NULL ORDER BY route.parent_id, route.rowid"
+            }
+            RoutePlan::Wait => "ORDER BY route.rowid",
         };
         self.with(|c| {
             let mut st = c.prepare_cached(&format!(
@@ -206,7 +209,7 @@ impl Registry {
     #[cfg(test)]
     pub fn pending_deliveries(&self) -> Result<Vec<Delivery>> {
         let ids = self
-            .pending_result_routes(false)?
+            .pending_result_routes(RoutePlan::Wait)?
             .into_iter()
             .map(|route| route.id)
             .collect::<Vec<_>>();
