@@ -933,7 +933,13 @@ fn an_owner_steered_workers_result_tells_its_parent_the_owner_prompted_it() {
         2,
         json!({"record":{"type":"queue_update","steering":[],"followUp":[]}}),
     );
-    w.expect_case("worker", vec![started("director starts work"), consume]);
+    let task = "director starts work";
+    let mut opening = started(task);
+    opening["emit"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"record":{"type":"message_end","message":{"role":"user","content":task}}}));
+    w.expect_case("worker", vec![opening, consume]);
     let steered = director.spawn(&w.path("work"), "director starts work");
     c.working(&steered);
     declare_result(

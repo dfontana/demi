@@ -44,6 +44,17 @@ struct Prompt {
 struct Row {
     text: String,
     source: Source,
+    // Steering posted after Pi may have polled for follow-ups cannot
+    // prove that the core consumed the same row the UI text-matched.
+    before_poll: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    BetweenTurns,
+    Opening,
+    InTurn,
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +81,7 @@ pub(super) struct PendingPrompts {
     prompts: HashMap<String, Prompt>,
     clearing: HashSet<String>,
     queue: Lanes<Row>,
+    phase: Phase,
     // An empty snapshot before a clear reply is not itself a clear receipt.
     before_empty: Option<EmptySnapshot>,
     // A single removal can belong to the next user message. Latch the
@@ -200,8 +212,21 @@ impl PendingPrompts {
         self.started = None;
     }
 
-    pub(super) fn settled(&mut self) {
+    pub(super) fn opening(&mut self) {
+        self.phase = Phase::Opening;
+    }
+
+    pub(super) fn assistant_start(&mut self) {
+        self.phase = Phase::InTurn;
+    }
+
+    pub(super) fn turn_end(&mut self) {
         self.run_edge();
+        self.phase = Phase::BetweenTurns;
+    }
+
+    pub(super) fn settled(&mut self) {
+        self.turn_end();
         // An expanded started prompt must not attribute a later run. Queued
         // prompts, and independent requests still in preflight, survive.
         self.prompts
@@ -243,6 +268,7 @@ impl PendingPrompts {
                 new.into_iter()
                     .map(|text| Row {
                         text,
+                        before_poll: false,
                         source: Source::Uncertain,
                     })
                     .collect()
@@ -253,7 +279,7 @@ impl PendingPrompts {
         if changed {
             self.removed = Some(match removed.pop() {
                 Some(row) if !could_be_clear && removed.is_empty() && self.removed.is_none() => {
-                    Removal::One(row)
+                    self.removal(row, previous[0].len() > self.queue[0].len())
                 }
                 _ => Removal::Uncertain,
             });
@@ -268,6 +294,27 @@ impl PendingPrompts {
             }
         }
         self.preview()
+    }
+
+    fn removal(&mut self, row: Row, steering: bool) -> Removal {
+        if !row.before_poll {
+            // Pi publishes a run's triggering user message before polling.
+            // A follow-up queued while that run was preparing cannot be it.
+            let mut uncertain = self.phase == Phase::Opening;
+            // When both lanes have the same text, Pi's public projection
+            // always removes steering first. A steer arriving after the
+            // poll may instead have displaced an already-drained follow-up.
+            if steering {
+                for other in self.queue[1].iter_mut().filter(|r| r.text == row.text) {
+                    other.source = Source::Uncertain;
+                    uncertain = true;
+                }
+            }
+            if uncertain {
+                return Removal::Uncertain;
+            }
+        }
+        Removal::One(row)
     }
 
     fn preview(&self) -> Vec<QueuedMessage> {
@@ -321,6 +368,7 @@ impl PendingPrompts {
             .into_iter()
             .map(|text| Row {
                 text,
+                before_poll: self.phase == Phase::InTurn,
                 source: source.clone(),
             })
             .collect()
@@ -362,6 +410,9 @@ impl PendingPrompts {
     }
 
     pub(super) fn user_end(&mut self, text: &str, out: &mut Vec<Decoded>) -> Option<Origin> {
+        if self.phase == Phase::Opening {
+            self.phase = Phase::InTurn;
+        }
         let id = match self.started.take() {
             Some((started, id)) if started == text => id,
             Some(_) => None,
@@ -396,6 +447,7 @@ impl PendingPrompts {
                 Removal::One(Row {
                     text: removed,
                     source: Source::Prompt(id),
+                    ..
                 }) if removed == text
                     && !self.prompts.iter().any(|(other, p)| {
                         other != &id
@@ -538,6 +590,7 @@ impl PendingPrompts {
             .zip(matches)
             .map(|(text, id)| Row {
                 text,
+                before_poll: false,
                 source: match id {
                     Some(id) => Source::Prompt(id),
                     None if unexplained => Source::Uncertain,

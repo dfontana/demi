@@ -18,6 +18,10 @@ The optional name affects the primary director, not its Pi `/name` label or peer
 - Pi session files and linked workspaces are under `$XDG_DATA_HOME/demi` (default `~/.local/share/demi`). Logs and build caches are not substitutes for session files or source backups.
 - The socket and Demi's zmx runtime default to `/tmp/demi-$UID`. If overriding with `DEMI_RUNTIME_DIR`, keep the path short. For alternate executables or wrappers, set `DEMI_PI_COMMAND` and `DEMI_ZMX_COMMAND` as nonempty JSON argv arrays in the daemon environment, not shell snippets.
 
+## Uncertain queue changes
+
+Pi reports queue entries as text, not request IDs. If identical inputs, an input transformation or a missing queue event make the sender unclear, Demi can display a message without confirming who sent it. Interrupt or dequeue can report that Pi cleared items whose senders it could not identify. Only attributable text is returned as yours. Check the session and the remaining queue before sending anything again; that warning does not mean the original input ran or that it was safely cancelled.
+
 ## Diagnose infrastructure
 
 Run `demi repair doctor` for a read-only report, even before starting Demi.

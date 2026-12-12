@@ -116,6 +116,8 @@ fn queue_lanes_identify_same_text_only_after_correlated_prompt_receipts() {
         (Origin::Human, Origin::Director),
     ] {
         let mut c = codec();
+        output(&mut c, json!({"type":"agent_start"}));
+        user(&mut c, "initial");
         send(&mut c, "d1", "followUp", "same", Some(follow));
         send(&mut c, "d2", "steer", "same", Some(steer));
         let out = snapshot(&mut c, &["same"], &["same"]);
@@ -155,6 +157,97 @@ fn queue_lanes_identify_same_text_only_after_correlated_prompt_receipts() {
         assert!(accepted(&out).is_empty());
         assert_eq!(user_origin(&out), None);
     }
+}
+
+#[test]
+fn a_late_steer_does_not_identify_an_already_polled_follow_up() {
+    // Both orders can yield the same public queue projection: Pi always
+    // removes an equal steering row first, even if the core had drained the
+    // follow-up before that steer arrived. Only the earlier poll is safe.
+    for late in [false, true] {
+        let mut c = codec();
+        output(&mut c, json!({"type":"agent_start"}));
+        user(&mut c, "initial");
+        send(&mut c, "d1", "followUp", "same", Some(Origin::Human));
+        snapshot(&mut c, &[], &["same"]);
+        receipt(&mut c, "d1", "queued");
+        if late {
+            output(&mut c, json!({"type":"turn_end"}));
+        }
+        send(&mut c, "d2", "steer", "same", Some(Origin::Director));
+        snapshot(&mut c, &["same"], &["same"]);
+        receipt(&mut c, "d2", "queued");
+        if !late {
+            output(&mut c, json!({"type":"turn_end"}));
+        }
+        output(&mut c, json!({"type":"turn_start"}));
+        snapshot(&mut c, &[], &["same"]);
+        let out = user(&mut c, "same");
+        if late {
+            assert!(accepted(&out).is_empty(), "{out:?}");
+            assert_eq!(user_origin(&out), None);
+        } else {
+            assert_eq!(accepted(&out), [("d2", true)]);
+            assert_eq!(user_origin(&out), Some(Origin::Director));
+        }
+        clearing(&mut c, "d3");
+        snapshot(&mut c, &[], &[]);
+        let out = clear(&mut c, "d3", true, &[], &["same"]);
+        if late {
+            assert!(accepted(&out).is_empty(), "{out:?}");
+            assert!(cleared_owner(&out).is_empty(), "{out:?}");
+            assert!(matches!(out.last(), Some(Output::QueueClearFailed(_))));
+        } else {
+            assert_eq!(accepted(&out), [("d1", false)]);
+            assert_eq!(cleared_owner(&out), ["same"]);
+        }
+    }
+}
+
+const RESULT_BODY: &str = "<agent-result id=\"worker-1\" name=\"helper\" turn=\"1\" status=\"done\">\nDone\n</agent-result>";
+
+#[test]
+fn missing_poll_evidence_never_acks_a_matching_result_or_returns_it_as_owner_input() {
+    for body in ["same", RESULT_BODY] {
+        let mut c = codec();
+        send(&mut c, "d1", "followUp", body, Some(Origin::Demi));
+        receipt(&mut c, "d1", "queued");
+        send(&mut c, "d2", "steer", body, Some(Origin::Human));
+        receipt(&mut c, "d2", "queued");
+        let both = snapshot(&mut c, &[body], &[body]);
+        assert!(matches!(&both[..], [Output::Event(AgentEvent::Queue(q))]
+            if q[0].origin == Some(Origin::Human) && !q[0].follow_up
+            && q[1].origin == Some(Origin::Demi) && q[1].follow_up));
+        snapshot(&mut c, &[], &[body]);
+        let out = output(
+            &mut c,
+            json!({"type":"message_end","message":{"role":"user","content":body}}),
+        );
+        assert!(accepted(&out).is_empty(), "{out:?}");
+        assert_eq!(user_origin(&out), None);
+        clearing(&mut c, "d3");
+        let cleared = clear(&mut c, "d3", true, &[], &[body]);
+        assert!(accepted(&cleared).is_empty(), "{cleared:?}");
+        assert!(cleared_owner(&cleared).is_empty());
+        assert!(matches!(cleared.last(), Some(Output::QueueClearFailed(_))));
+    }
+}
+
+#[test]
+fn an_unidentified_run_opener_cannot_ack_a_queued_result() {
+    let mut c = codec();
+    let body = RESULT_BODY;
+    send(&mut c, "d1", "followUp", body, Some(Origin::Demi));
+    snapshot(&mut c, &[], &[body]);
+    receipt(&mut c, "d1", "queued");
+    // A native run was preparing the same text before the RPC got in.
+    // The initial user event is published before the first possible poll.
+    output(&mut c, json!({"type":"agent_start"}));
+    output(&mut c, json!({"type":"turn_start"}));
+    snapshot(&mut c, &[], &[]);
+    let out = user(&mut c, body);
+    assert!(accepted(&out).is_empty(), "{out:?}");
+    assert_eq!(user_origin(&out), None);
 }
 
 #[test]

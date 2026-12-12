@@ -105,6 +105,9 @@ fn interrupt_after_steer(same_wire_text: bool) {
             .as_array()
             .is_some_and(|queue| queue.len() == 2)
     });
+    // The peer has sent its last message; prevent an unrelated automatic
+    // child-result push after the interrupt from racing the script checks.
+    owner.ok("agents.stop", json!({"id":peer,"mode":"kill"}));
     consume.release();
     assert!(
         wait(|| owner.user_texts(&target).iter().any(|t| t == steer)),

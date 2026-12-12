@@ -675,6 +675,7 @@ impl PiCodec {
                 self.idle_confirmed = false;
                 self.idle_checks.clear();
                 if !self.running {
+                    self.pending_prompts.opening();
                     self.final_text.clear();
                     self.final_message_id = None;
                     self.message = None;
@@ -754,7 +755,7 @@ impl PiCodec {
             "queue_update" => Self::event(out, AgentEvent::Queue(self.pending_prompts.snapshot(r))),
             // Known records with nothing to show: run/turn edges, config changes.
             "turn_end" => {
-                self.pending_prompts.run_edge();
+                self.pending_prompts.turn_end();
                 out.push(Decoded::TurnEnded);
             }
             "turn_start"
@@ -904,6 +905,7 @@ impl PiCodec {
             self.pending_prompts.run_edge();
         }
         if m["role"] == "assistant" {
+            self.pending_prompts.assistant_start();
             self.message = Some(self.next_message_id('m'));
             if let (Some(p), Some(id)) = (m["provider"].as_str(), m["model"].as_str()) {
                 self.model = Some(format!("{p}/{id}"));
