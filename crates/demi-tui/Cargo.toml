@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+integration-test-support = []
+
 [dependencies]
 arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
 base64.workspace = true

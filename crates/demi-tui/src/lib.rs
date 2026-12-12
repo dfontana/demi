@@ -16,3 +16,7 @@ pub use app::{
     Subscription, TreeOperation, TreeReceipt, resume_all_order, run,
 };
 pub use terminal::with_terminal_suspended;
+
+#[cfg(feature = "integration-test-support")]
+#[doc(hidden)]
+pub use app::test_support::{run_pty_child, use_lazy_syntax};

@@ -1,7 +1,7 @@
 //! Offline JavaScript unit tests. The annotation suite exercises controller logic;
 //! DOM mocks aren't evidence about a real browser's sandbox, layout or gestures.
 
-mod common;
+use crate::common;
 use common::World;
 
 #[test]

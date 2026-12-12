@@ -5,10 +5,7 @@ use super::desktop_cases::{answer, failed, question};
 use super::*;
 use common::pi_text_exchange;
 
-#[allow(dead_code, reason = "these scenarios use only the PTY driver")]
-#[path = "../common/pty.rs"]
-mod pty;
-use pty::TuiPty;
+use crate::pty::{self, TuiPty};
 
 fn send(c: &mut Client, id: &str, text: &str) {
     c.ok("agents.send", json!({"id":id,"text":text}));
@@ -63,8 +60,7 @@ fn ntfy_world() -> World {
     fs::write(bin.join("curl"), script).unwrap();
     fs::set_permissions(bin.join("curl"), fs::Permissions::from_mode(0o755)).unwrap();
     // No real curl can be found if the test recorder is missing. Only
-    // expose the host executables that these disposable worlds need,
-    // including the suite's Python SQLite reader.
+    // expose the host executables that these disposable worlds need.
     let path = std::env::var_os("PATH").unwrap_or_default();
     for command in ["cat", "sleep", "sh", "jj", "python3"] {
         let path = std::env::split_paths(&path)
@@ -104,9 +100,22 @@ fn titles(w: &World, n: usize) -> Vec<String> {
     got
 }
 
-/// Long enough for the 2 s idle settle and a 2 s periodic recheck.
+/// Count completed periodic evaluations, not a guess at scheduler latency.
+/// Discount an in-flight pass, then require a baseline and three more passes
+/// (100 ms * 20 per interval on the test settle clock). A recorded pass
+/// also requires every spawned publication task to have finished.
+fn through_settle(w: &World) {
+    let passes = || {
+        w.daemon_logs()
+            .matches("demi-it: push sweep drained")
+            .count()
+    };
+    let before = passes();
+    assert!(wait(|| passes() >= before + 5), "{}", w.daemon_logs());
+}
+
 fn quiet(w: &World, n: usize) {
-    std::thread::sleep(Duration::from_secs(5));
+    through_settle(w);
     assert_eq!(calls(w).len(), n, "{:?}", titles(w, calls(w).len()));
 }
 
@@ -212,9 +221,9 @@ impl LoopbackNtfy {
             .expect("real curl did not post to the loopback ntfy server")
     }
 
-    fn assert_quiet(&self, duration: Duration) {
-        match self.alerts.recv_timeout(duration) {
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+    fn assert_quiet(&self) {
+        match self.alerts.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Ok(alert) => panic!("unexpected alert after daemon restart: {}", alert.title),
             Err(error) => panic!("loopback ntfy server stopped unexpectedly: {error}"),
         }
@@ -324,7 +333,8 @@ fn ntfy_only_observes_owner_feed_input_and_recovers_after_pty_hangup() {
     cli.idle(&peer);
     // Both roots have a new settlement. Only the second PTY typed, and its
     // input suppresses even the independent peer neither view is focused on.
-    quiet(&w, 1);
+    // A detached late publish could outlive all the tracked sweep tasks.
+    quiet_for(&w, 1, Duration::from_secs(5));
     assert!(second.shown("to director ·"));
 
     second.hangup();
@@ -448,7 +458,7 @@ fn ntfy_zero_grace_preserves_an_eligible_push_from_the_tui() {
         "director",
         vec![pi_text_exchange("always notify", "zero grace result")],
     );
-    w.start();
+    w.start_with_checks();
     let mut tui = owner_tui(&w, &[]);
     tui.key(b"ialways notify\r");
     tui.wait_for("zero grace result", WAIT, |p| p.shown("zero grace result"));
@@ -460,7 +470,7 @@ fn ntfy_zero_grace_preserves_an_eligible_push_from_the_tui() {
 fn ntfy_pushes_director_attention_once_with_fixed_text_and_curl_arguments() {
     let mut w = ntfy_world();
     w.config(NTFY);
-    w.start();
+    w.start_with_checks();
     let mut c = w.client();
     let d = ensure_director(&mut c);
 
@@ -567,7 +577,7 @@ fn ntfy_peer_roots_are_independent_over_loopback_and_restart_is_silent() {
         "[notify.ntfy]\nserver_url = 'http://{}/prefix/'\ntopic = 'test-topic'\n",
         loopback.address
     ));
-    w.start();
+    w.start_with_checks();
     let mut owner = w.client();
     let primary = ensure_director(&mut owner);
     let primary_task = "primary remains busy";
@@ -622,20 +632,22 @@ fn ntfy_peer_roots_are_independent_over_loopback_and_restart_is_silent() {
 
     let primary_pid = common::pi_pid(&w, &primary, 1);
     let peer_pid = common::pi_pid(&w, &peer, 1);
-    w.restart();
+    w.stop_daemon();
+    w.start_with_checks();
     let mut owner = w.client();
     common::wait_for_child_exit(primary_pid);
     common::wait_for_child_exit(peer_pid);
     assert_eq!(owner.row(&primary)["lifecycle"]["state"], "interrupted");
     assert_eq!(owner.row(&peer)["lifecycle"]["state"], "interrupted");
-    loopback.assert_quiet(Duration::from_secs(5));
+    through_settle(&w);
+    loopback.assert_quiet();
 }
 
 #[test]
 fn ntfy_idle_is_scoped_to_the_director_tree_and_ignores_unrelated_worker_attention() {
     let mut w = ntfy_world();
     w.config(NTFY);
-    w.start();
+    w.start_with_checks();
     let mut c = w.client();
     let d = ensure_director(&mut c);
     // This human-parented worker is outside the director's tree. Its open
@@ -784,7 +796,7 @@ fn settle_before_push_is_configured(w: &World, c: &mut Client, id: &str) {
 #[test]
 fn ntfy_requires_config_to_push_a_completed_turn() {
     let mut w = ntfy_world();
-    w.start();
+    w.start_with_checks();
     let mut c = w.client();
     let d = ensure_director(&mut c);
     settle_before_push_is_configured(&w, &mut c, &d);
@@ -824,7 +836,8 @@ fn ntfy_restart_is_silent_about_old_results_and_requests() {
     settle_before_push_is_configured(&w, &mut c, &d);
 
     w.config(NTFY);
-    w.restart();
+    w.stop_daemon();
+    w.start_with_checks();
     let mut c = w.client();
     common::wait_for_child_exit(first_pid);
     assert_eq!(c.row(&d)["lifecycle"]["state"], "interrupted");
@@ -849,7 +862,8 @@ fn ntfy_restart_is_silent_about_old_results_and_requests() {
     // Neither the old question nor the error is new after a restart, and
     // the dead question cannot be answered. Renaming alone is also silent.
     w.config(format!("{NTFY}[director]\nname = 'Demi'\n"));
-    w.restart();
+    w.stop_daemon();
+    w.start_with_checks();
     let mut c = w.client();
     common::wait_for_child_exit(second_pid);
     let restored = c.row(&d);
@@ -897,7 +911,7 @@ fn ntfy_restart_is_silent_about_old_results_and_requests() {
 fn ntfy_failed_curl_is_tried_once_per_transition_and_shutdown_reaps_a_hung_one() {
     let mut w = ntfy_world();
     w.config(NTFY);
-    w.start();
+    w.start_with_checks();
     let mut c = w.client();
     let d = ensure_director(&mut c);
     fs::write(w.path("curl-fail"), "").unwrap();

@@ -1,7 +1,6 @@
 //! Process and wire mechanics shared by the integration suites. Scenario
 //! setup, Pi peer scripts, daemon startup/log conventions and assertions stay in
 //! each suite. Compile this as a test module, not into the multicall binary.
-#![allow(dead_code, reason = "each integration suite uses a different subset")]
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -353,6 +352,11 @@ impl World {
     /// stderr to a numbered log, and wait for its socket.
     pub fn start_daemon(&mut self, extra_env: &[(&str, &str)]) {
         self.start_daemon_with_entry("daemon", extra_env);
+    }
+
+    /// For eligibility and completed push sweeps, not real-clock witnesses.
+    pub fn start_with_checks(&mut self) {
+        self.start_daemon_with_entry("__daemon-checks", &[]);
     }
 
     pub fn start_daemon_with_entry(&mut self, entry: &str, extra_env: &[(&str, &str)]) {
@@ -768,15 +772,31 @@ pub fn wait_for_child_exit(pid: i32) {
 
 /// Inspect or mutate only this World's database, committing before returning.
 pub fn sql(world: &World, query: &str) -> Value {
-    let output = world.cmd("python3")
-        .args(["-c", "import sqlite3,json,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print(json.dumps(r))"])
-        .arg(world.path("home/state/demi/demi.db")).arg(query).output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    use rusqlite::{Connection, types::ValueRef};
+    // Independent connection per observation, never a daemon handle. Walking
+    // even a zero-column statement to DONE commits mutations before we return.
+    let db = Connection::open_with_flags(
+        world.path("home/state/demi/demi.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap();
+    let mut stmt = db.prepare(query).unwrap();
+    let columns = stmt.column_count();
+    let mut rows = stmt.query([]).unwrap();
+    let mut values = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        let cells = (0..columns)
+            .map(|column| match row.get_ref(column).unwrap() {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => n.into(),
+                ValueRef::Real(n) => n.into(),
+                ValueRef::Text(s) => std::str::from_utf8(s).unwrap().into(),
+                ValueRef::Blob(_) => panic!("not a JSON column in {query}"),
+            })
+            .collect();
+        values.push(Value::Array(cells));
+    }
+    Value::Array(values)
 }
 
 /// Ensure the single global director, without seeding a model turn.

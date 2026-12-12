@@ -389,46 +389,43 @@ fn accepted_capacity_sends_cross_the_bounded_pipe_byte_limit_in_fifo() {
     let holder = c.spawn(&w.path("work"), &blocker);
     c.working(&holder);
     let queued = c.spawn(&w.path("work"), "byte seed");
-    // One Pi input line is capped at 8 MiB; 17 individually valid 1 MiB
-    // messages exceed the 16 MiB pipe limit and must still be staged.
-    let followups: Vec<_> = (0..17)
-        .map(|i| format!("byte-followup-{i:02}-{}", "x".repeat(1 << 20)))
-        .collect();
-    staged_batch(&w, "byte seed", &followups);
-    for text in &followups {
+    // Cross the actual 16 MiB queue with just three individually valid
+    // (<8 MiB) frames. The line-limit journey exercises many small sends
+    // and checks the full transcript; here the strict peer validates every
+    // byte in order before emitting a short final receipt.
+    let mut steps = vec![start("byte seed")];
+    for (i, mib) in [6_usize, 6, 5].into_iter().enumerate() {
+        let text = format!("byte-followup-{i}-{}", "x".repeat(mib << 20));
         assert_eq!(
             c.ok("agents.send", json!({"id":queued,"text":text})),
             "queued",
             "every queued send is acknowledged before admission"
         );
+        steps.push(json!({
+            "expect":{"type":"prompt","message":text,"streamingBehavior":"steer"},
+            "emit":[{"reply":{"success":true,"data":{"disposition":"queued"}}}]
+        }));
     }
+    let receipt = "byte FIFO complete";
+    assert_eq!(
+        c.ok("agents.send", json!({"id":queued,"text":receipt})),
+        "queued"
+    );
+    steps.push(json!({
+        "expect":{"type":"prompt","message":receipt,"streamingBehavior":"steer"},
+        "emit":[
+            {"reply":{"success":true,"data":{"disposition":"queued"}}},
+            user_text(receipt),
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":false}}
+        ]
+    }));
+    w.expect_case("worker", steps);
     c.ok("agents.stop", json!({"id":holder,"mode":"kill"}));
     c.idle(&queued);
-    let expected: Vec<_> = std::iter::once("byte seed".to_owned())
-        .chain(followups)
-        .collect();
-    assert!(
-        wait_for(WAIT, || c.user_texts(&queued).len() >= expected.len()),
-        "accepted byte batch did not reach Pi"
-    );
-    let actual = c.user_texts(&queued);
-    assert_eq!(
-        actual.len(),
-        expected.len(),
-        "wrong number of consumed user messages"
-    );
-    assert!(
-        actual == expected,
-        "byte FIFO mismatch: actual prefixes={:?}, expected prefixes={:?}",
-        actual
-            .iter()
-            .map(|text| text.get(..32).unwrap_or(text))
-            .collect::<Vec<_>>(),
-        expected
-            .iter()
-            .map(|text| text.get(..32).unwrap_or(text))
-            .collect::<Vec<_>>()
-    );
+    assert_eq!(c.user_texts(&queued), ["byte seed", receipt]);
+    c.ok("agents.stop", json!({"id":queued,"mode":"park"}));
+    w.assert_script_exit(&queued, 1);
 }
 
 #[test]

@@ -582,6 +582,46 @@ fn directors_picker_discovers_new_in_another_root_without_switching() {
 }
 
 #[test]
+fn early_enter_requires_a_new_action_on_the_confirmed_heading() {
+    use ratatui::style::Modifier;
+    let mut app = rich_app("root");
+    with_entries(&mut app, vec![entry("exact", "A paged reply")]);
+    app.project_new_loaded("root".into(), Ok(vec![]));
+    let request = chat_request(&mut app);
+    select_latest(&mut app);
+
+    let heading = |app: &mut App| {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let view = &app.transcript.view;
+        let inner = app.hit_rects.transcript_inner;
+        let y =
+            inner.y + (view.chat_heading_row(view.focused.unwrap()).unwrap() - view.scroll) as u16;
+        let buffer = terminal.backend().buffer();
+        let x = (inner.x..inner.right())
+            .find(|&x| buffer[(x, y)].symbol() == "U")
+            .unwrap();
+        ((x - inner.x, y - inner.y), buffer[(x, y)].modifier)
+    };
+    let (before, pending) = heading(&mut app);
+    key(&mut app, KeyCode::Enter);
+    let refresh = chat_request(&mut app); // refresh, never an optimistic write
+    chat_baseline(&mut app, request, vec![], false);
+    chat_baseline(&mut app, refresh, vec![], false);
+    let (after, confirmed) = heading(&mut app);
+    assert_eq!(before, after);
+    assert_no_chat_write(&mut app);
+    assert!(!pending.contains(Modifier::REVERSED));
+    assert!(pending.contains(Modifier::UNDERLINED));
+    assert!(confirmed.contains(Modifier::REVERSED));
+    let params = explicit(&mut app);
+    assert!(params.seen);
+    assert_eq!(params.key.id, "exact");
+    assert_eq!(params.key.kind, ChatBlockKind::Assistant);
+    assert_no_chat_write(&mut app);
+}
+
+#[test]
 fn explicit_read_folds_after_confirmation_and_unread_survives_blur() {
     let mut app = rich_app("lead");
     with_entries(&mut app, vec![entry("message", "Complete answer")]);

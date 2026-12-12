@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
-mod common;
+use crate::common;
 use common::{BIN, WAIT, World, pi_pid, sql, wait_for_child_exit};
+use serde_json::{Value, json};
 
 fn canonical_path(path: impl AsRef<Path>) -> PathBuf {
     fs::canonicalize(path).unwrap()
 }
 
 impl World {
-    fn new() -> Self {
+    fn for_workspace_api() -> Self {
         Self::sandbox()
     }
 
@@ -70,7 +70,7 @@ impl World {
         ]
     }
 
-    fn repo(&self, name: &str) -> PathBuf {
+    fn bookmarked_repo(&self, name: &str) -> PathBuf {
         self.init_repo(name, "seed.txt", "base\n", true)
     }
 }
@@ -103,8 +103,8 @@ fn idle_abort() -> Value {
 
 #[test]
 fn settled_workspace_diffstat_is_persisted_and_cli_removal_guards_shared_users() {
-    let world = World::new();
-    let repo = world.repo("review");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("review");
     let dispatch = world.dispatch_isolated(&repo, "main", "reviewer", "initial task");
     let id = dispatch.split_whitespace().nth(1).unwrap().to_owned();
     world.idle("reviewer");
@@ -237,11 +237,11 @@ fn settled_workspace_diffstat_is_persisted_and_cli_removal_guards_shared_users()
 
 #[test]
 fn root_base_is_refused_before_dispatch_and_nested_children_pin_parent_without_a_new_commit() {
-    let world = World::new();
+    let world = World::for_workspace_api();
     // An invalid base is rejected synchronously before the agent or workspace
     // is queued; it cannot fall back to trunk or start a harness.
     world.config("[limits]\nwriters_per_repo = 3\n");
-    let repo = world.repo("nested");
+    let repo = world.bookmarked_repo("nested");
     fs::write(
         repo.join("owner-unsnapshotted.txt"),
         "owner stays untouched\n",
@@ -389,8 +389,8 @@ fn root_base_is_refused_before_dispatch_and_nested_children_pin_parent_without_a
 
 #[test]
 fn owner_can_resume_diff_and_remove_a_legacy_workspace_forked_from_a_linked_checkout() {
-    let world = World::new();
-    let repo = world.repo("legacy-store");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("legacy-store");
     let linked = world.path("work/linked");
     world.jj(
         &repo,
@@ -440,8 +440,8 @@ fn owner_can_resume_diff_and_remove_a_legacy_workspace_forked_from_a_linked_chec
 
 #[test]
 fn a_bookmark_named_after_the_pinned_hash_cannot_redirect_creation_or_diff() {
-    let world = World::new();
-    let repo = world.repo("hash-bookmark");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("hash-bookmark");
     let pin = world.commit_id(&repo, "main");
     fs::write(repo.join("other.txt"), "not in main\n").unwrap();
     world.jj(&repo, &["commit", "-m", "other"]);
@@ -462,7 +462,7 @@ fn a_bookmark_named_after_the_pinned_hash_cannot_redirect_creation_or_diff() {
 
 #[test]
 fn isolated_dispatch_uses_parent_snapshot_only_through_bound_same_repo_lineage() {
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     let data_root = world.path("home/data");
     fs::create_dir(&data_root).unwrap();
     let data_alias = world.path("home/data-alias");
@@ -471,7 +471,7 @@ fn isolated_dispatch_uses_parent_snapshot_only_through_bound_same_repo_lineage()
         "XDG_DATA_HOME".into(),
         data_alias.to_string_lossy().into_owned(),
     ));
-    let repo = world.repo("nested-identity");
+    let repo = world.bookmarked_repo("nested-identity");
     world.jj(
         &repo,
         &[
@@ -583,8 +583,8 @@ fn isolated_dispatch_uses_parent_snapshot_only_through_bound_same_repo_lineage()
 
 #[test]
 fn invalid_base_is_refused_before_agent_or_workspace_intent_is_persisted() {
-    let world = World::new();
-    let repo = world.repo("failed-state");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("failed-state");
     let rejected = world.demi(&World::dispatch_args(
         &repo,
         "root()",
@@ -606,9 +606,9 @@ fn invalid_base_is_refused_before_agent_or_workspace_intent_is_persisted() {
 
 #[test]
 fn restart_fails_unlaunched_creating_intents_and_preserves_unverified_leftovers() {
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     world.config("[limits]\nmax_running = 1\n");
-    let repo = world.repo("creating-state");
+    let repo = world.bookmarked_repo("creating-state");
     world.start_daemon(&[]);
     let task = "hold workspace capacity";
     world.expect_case("worker", vec![held_task(task)]);
@@ -738,8 +738,8 @@ fn restart_fails_unlaunched_creating_intents_and_preserves_unverified_leftovers(
 
 #[test]
 fn default_removal_keeps_work_of_an_agent_killed_mid_turn() {
-    let world = World::new();
-    let repo = world.repo("killed");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("killed");
     let slow = "slow: keep this turn active";
     world.expect_case("worker", vec![json!({
         "expect":{"type":"prompt","message":slow,"streamingBehavior":"steer"},
@@ -786,41 +786,9 @@ fn default_removal_keeps_work_of_an_agent_killed_mid_turn() {
 }
 
 #[test]
-fn parked_agents_can_be_killed_and_removed_with_default_workspace_cleanup() {
-    let world = World::new();
-    let repo = world.repo("parked");
-    for name in ["a", "b"] {
-        world.dispatch_isolated(&repo, "main", name, "task");
-        world.idle(name);
-    }
-    let a_id = world.row("a")["id"].as_str().unwrap().to_owned();
-    let diff = rpc(&world, "workspaces.diff", json!({"id":a_id}));
-    assert_eq!(diff.as_str().unwrap(), "");
-
-    world.ok(&["agent", "stop", "a"]);
-    world.until("a", "park", |row| row["lifecycle"]["state"] == "parked");
-    assert!(
-        world
-            .ok(&["agent", "stop", "a", "--kill"])
-            .contains("stopped")
-    );
-    assert_eq!(world.row("a")["lifecycle"]["state"], "stopped");
-
-    world.ok(&["agent", "stop", "b"]);
-    world.until("b", "park", |row| row["lifecycle"]["state"] == "parked");
-    world.ok(&["agent", "stop", "b", "--kill"]);
-    let workspace = PathBuf::from(world.row("b")["cwd"].as_str().unwrap());
-    let deleted = world.ok(&["agent", "remove", "b"]);
-    assert!(deleted.contains("b: removed"), "{deleted}");
-    assert!(!workspace.exists());
-    world.ok(&["daemon", "restart"]);
-    assert!(!world.rows().iter().any(|row| row["name"] == "b"));
-}
-
-#[test]
 fn lifecycle_commands_take_several_agents_and_carry_on_past_a_failure() {
-    let world = World::new();
-    let repo = world.repo("several");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("several");
     for name in ["x", "y"] {
         let prompt = format!("{name}: task");
         world.expect_case(
@@ -835,6 +803,8 @@ fn lifecycle_commands_take_several_agents_and_carry_on_past_a_failure() {
         world.idle(name);
     }
 
+    let x_id = world.row("x")["id"].as_str().unwrap().to_owned();
+    assert_eq!(rpc(&world, "workspaces.diff", json!({"id":x_id})), "");
     assert_eq!(
         world.ok(&["message", "interrupt", "x", "y"]),
         "x: interrupted\ny: interrupted\n"
@@ -858,7 +828,11 @@ fn lifecycle_commands_take_several_agents_and_carry_on_past_a_failure() {
     let both = world.demi(&["agent", "resume", "x", "--all"]);
     assert!(!both.status.success(), "an agent list and --all conflict");
 
-    world.ok(&["agent", "stop", "--kill", "x", "y"]);
+    // Exercise both live and parked workspace cleanup in the same batch.
+    world.ok(&["agent", "stop", "y"]);
+    world.until("y", "park", |row| row["lifecycle"]["state"] == "parked");
+    let killed = world.ok(&["agent", "stop", "--kill", "x", "y"]);
+    assert!(killed.contains("y: stopped"), "{killed}");
     for name in ["x", "y"] {
         world.until(name, "kill", |row| row["lifecycle"]["state"] == "stopped");
     }
@@ -872,6 +846,14 @@ fn lifecycle_commands_take_several_agents_and_carry_on_past_a_failure() {
     assert!(dirs.iter().all(|d| !d.exists()));
     assert_eq!(removed.matches("y: removed").count(), 1, "{removed}");
     assert!(removed.contains("x: removed") && removed.contains("y: removed"));
+
+    world.ok(&["daemon", "restart"]);
+    assert!(
+        !world
+            .rows()
+            .iter()
+            .any(|row| row["name"] == "x" || row["name"] == "y")
+    );
 
     // One agent keeps the old single-error output.
     let single = world.demi(&["agent", "remove", "x"]);
@@ -916,8 +898,8 @@ fn show_until(world: &World, name: &str, want: &str) -> String {
 /// characters of the agent id.
 #[test]
 fn workspaces_are_named_after_the_agent_with_an_id_suffix_on_collision() {
-    let world = World::new();
-    let repo = world.repo("named");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("named");
     dispatch_isolated(&world, &repo, "Scout");
     let names = world.jj(&repo, &["workspace", "list", "-T", "name ++ \"\\n\""]);
     assert!(names.lines().any(|n| n == "demi-scout"), "{names}");
@@ -971,8 +953,8 @@ fn rewrite_workspace_parent(world: &World, repo: &Path, workspace: &Path, seed: 
 
 #[test]
 fn stale_live_send_recovers_once_and_preserves_dirty_edits_in_jj() {
-    let world = World::new();
-    let repo = world.repo("stale-live");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("stale-live");
     // A repo setting must not enable recovery on passive diff.
     world.jj(
         &repo,
@@ -1053,9 +1035,9 @@ fn stale_live_send_recovers_once_and_preserves_dirty_edits_in_jj() {
 
 #[test]
 fn stale_parked_send_resume_and_deferred_send_refresh_at_admission() {
-    let world = World::new();
+    let world = World::for_workspace_api();
     world.config("[limits]\nmax_running = 1\n");
-    let repo = world.repo("stale-parked");
+    let repo = world.bookmarked_repo("stale-parked");
     let id = dispatch_isolated(&world, &repo, "worker");
     let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
     let park = |launch| {
@@ -1132,8 +1114,8 @@ fn stale_parked_send_resume_and_deferred_send_refresh_at_admission() {
 
 #[test]
 fn stale_unmanaged_shared_checkout_is_left_alone_on_send() {
-    let world = World::new();
-    let repo = world.repo("stale-default");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("stale-default");
     world.ok(&["agent", "ls"]);
     rpc(
         &world,
@@ -1160,8 +1142,8 @@ fn stale_unmanaged_shared_checkout_is_left_alone_on_send() {
 
 #[test]
 fn non_stale_jj_error_refuses_turn_and_relaunch_without_delivery() {
-    let world = World::new();
-    let repo = world.repo("snapshot-error");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("snapshot-error");
     let id = dispatch_isolated(&world, &repo, "worker");
     let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
     let config = |value| {
@@ -1209,8 +1191,8 @@ fn dispatch_isolated_quiet(world: &World, repo: &Path, name: &str) -> Output {
 /// workspaces (jj would merge two concurrent adds of one name).
 #[test]
 fn concurrent_dispatches_with_colliding_names_get_distinct_workspaces() {
-    let world = World::new();
-    let repo = world.repo("race");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("race");
     world.config("[limits]\nwriters_per_repo = 8\n");
     let long_a = format!("{}-a", "l".repeat(40));
     let long_b = format!("{}-b", "l".repeat(40));
@@ -1264,8 +1246,8 @@ fn concurrent_dispatches_with_colliding_names_get_distinct_workspaces() {
 /// one lock and one namespace, so same-slug names stay distinct.
 #[test]
 fn concurrent_same_slug_dispatches_from_two_workspaces_of_one_repo_get_distinct_names() {
-    let world = World::new();
-    let repo = world.repo("p2");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("p2");
     let second = world.path("work/p2b");
     world.jj(
         &repo,
@@ -1315,8 +1297,8 @@ fn concurrent_same_slug_dispatches_from_two_workspaces_of_one_repo_get_distinct_
 
 #[test]
 fn parked_stale_delete_preserves_tracked_and_new_edits_in_jj() {
-    let world = World::new();
-    let repo = world.repo("stale-delete");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("stale-delete");
     fs::write(repo.join("tracked.txt"), "original tracked contents\n").unwrap();
     world.jj(&repo, &["squash"]);
     let id = dispatch_isolated(&world, &repo, "worker");
@@ -1390,8 +1372,8 @@ fn parked_stale_delete_preserves_tracked_and_new_edits_in_jj() {
 
 #[test]
 fn native_stale_delete_failure_leaves_the_parked_agent_and_workspace_registered() {
-    let world = World::new();
-    let repo = world.repo("stale-delete-failure");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("stale-delete-failure");
     let id = dispatch_isolated(&world, &repo, "worker");
     let workspace = PathBuf::from(world.row("worker")["cwd"].as_str().unwrap());
     world.ok(&["agent", "stop", "worker"]);
@@ -1442,8 +1424,8 @@ fn native_stale_delete_failure_leaves_the_parked_agent_and_workspace_registered(
 
 #[test]
 fn stale_remove_preserves_the_workspace_until_the_owner_reconciles_it() {
-    let world = World::new();
-    let repo = world.repo("gone");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("gone");
     dispatch_isolated(&world, &repo, "old");
     let workspace = PathBuf::from(world.row("old")["cwd"].as_str().unwrap());
     fs::write(workspace.join("done.txt"), "work\n").unwrap();
@@ -1522,9 +1504,9 @@ fn agent_env(world: &World, agent: &str, name: &str) -> String {
 /// and default creator removal deletes it, never another directory.
 #[test]
 fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     record_launch_env(&mut world);
-    let repo = world.repo("cachey");
+    let repo = world.bookmarked_repo("cachey");
     let caches = world.path("home/.cache/demi");
     // The cache base can already exist and must keep its permissions.
     use std::os::unix::fs::PermissionsExt;
@@ -1693,9 +1675,9 @@ fn workspace_cache_dir_and_launch_env_follow_the_workspace() {
 #[test]
 fn workspace_forget_reports_cache_delete_failure_without_failing() {
     use std::os::unix::fs::PermissionsExt;
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     record_launch_env(&mut world);
-    let repo = world.repo("cachefail");
+    let repo = world.bookmarked_repo("cachefail");
     dispatch_isolated(&world, &repo, "ro");
     dispatch_isolated(&world, &repo, "stuck");
     let cache_of = |name: &str| PathBuf::from(agent_env(&world, name, "DEMI_CACHE_DIR"));
@@ -1754,9 +1736,9 @@ fn workspace_forget_reports_cache_delete_failure_without_failing() {
 
 #[test]
 fn combined_remove_retries_only_its_own_pending_cache_after_source_is_gone() {
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     record_launch_env(&mut world);
-    let repo = world.repo("combined-cache-retry");
+    let repo = world.bookmarked_repo("combined-cache-retry");
     dispatch_isolated(&world, &repo, "lead");
     let source = PathBuf::from(world.row("lead")["cwd"].as_str().unwrap());
     let cache = PathBuf::from(agent_env(&world, "lead", "DEMI_CACHE_DIR"));
@@ -1779,8 +1761,8 @@ fn combined_remove_retries_only_its_own_pending_cache_after_source_is_gone() {
 
 #[test]
 fn default_removal_cannot_delete_replacement_source_or_touch_its_working_copy() {
-    let world = World::new();
-    let repo = world.repo("cache-replacement");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("cache-replacement");
     dispatch_isolated(&world, &repo, "test-kept");
     let old = world.row("test-kept");
     let source = PathBuf::from(old["cwd"].as_str().unwrap());
@@ -1828,9 +1810,9 @@ fn default_removal_cannot_delete_replacement_source_or_touch_its_working_copy() 
 
 #[test]
 fn destructive_remove_retires_a_creating_cache_with_no_leaf() {
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     record_launch_env(&mut world);
-    let repo = world.repo("cache-mkdir-failed");
+    let repo = world.bookmarked_repo("cache-mkdir-failed");
     dispatch_isolated(&world, &repo, "stuck");
     let source = PathBuf::from(world.row("stuck")["cwd"].as_str().unwrap());
     let cache = PathBuf::from(agent_env(&world, "stuck", "DEMI_CACHE_DIR"));
@@ -1851,9 +1833,9 @@ fn destructive_remove_retires_a_creating_cache_with_no_leaf() {
 #[test]
 fn recycled_cache_inode_cannot_supply_a_missing_generation_witness() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     record_launch_env(&mut world);
-    let repo = world.repo("cache-witness");
+    let repo = world.bookmarked_repo("cache-witness");
     dispatch_isolated(&world, &repo, "lead");
     let cache = PathBuf::from(agent_env(&world, "lead", "DEMI_CACHE_DIR"));
     let scope = format!(
@@ -1888,8 +1870,8 @@ fn recycled_cache_inode_cannot_supply_a_missing_generation_witness() {
 
 #[test]
 fn xdg_cache_inside_checkout_is_refused_without_creating_outputs() {
-    let mut world = World::new();
-    let repo = world.repo("bad-cache-root");
+    let mut world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("bad-cache-root");
     let bad = repo.join("cache-home");
     world
         .extra_env
@@ -1916,9 +1898,9 @@ fn xdg_cache_inside_checkout_is_refused_without_creating_outputs() {
 /// joiner is live, prune at quiescence, then resume with an empty cache.
 #[test]
 fn owner_prunes_a_retained_workspace_cache_and_resumes_cold() {
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     record_launch_env(&mut world);
-    let repo = world.repo("retained-cache");
+    let repo = world.bookmarked_repo("retained-cache");
     dispatch_isolated(&world, &repo, "lead");
     let lead = world.row("lead");
     let ws = lead["workspaceId"].as_str().unwrap();
@@ -2013,10 +1995,10 @@ fn owner_prunes_a_retained_workspace_cache_and_resumes_cold() {
 
 #[test]
 fn queued_join_blocks_cache_prune_even_if_the_creator_is_dormant() {
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     record_launch_env(&mut world);
     world.config("[limits]\nmax_running = 1\n");
-    let repo = world.repo("queue-cache");
+    let repo = world.bookmarked_repo("queue-cache");
     dispatch_isolated(&world, &repo, "lead");
     let lead = world.row("lead");
     let ws = lead["workspaceId"].as_str().unwrap();
@@ -2068,9 +2050,9 @@ fn queued_join_blocks_cache_prune_even_if_the_creator_is_dormant() {
 
 #[test]
 fn shared_checkout_cache_survives_a_dormant_claim_but_not_owner_prune() {
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     record_launch_env(&mut world);
-    let repo = world.repo("external-cache");
+    let repo = world.bookmarked_repo("external-cache");
     expect_task(&world, "external build", "external checkout ready");
     world.ok(&[
         "agent",
@@ -2111,9 +2093,9 @@ fn shared_checkout_cache_survives_a_dormant_claim_but_not_owner_prune() {
 /// explicitly isolated, and a missing mapped subdirectory is refused.
 #[test]
 fn a_worker_child_shares_parent_workspace_only_for_valid_mapped_paths() {
-    let world = World::new();
-    let repo = world.repo("parentrepo");
-    let other = world.repo("otherrepo");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("parentrepo");
+    let other = world.bookmarked_repo("otherrepo");
     dispatch_isolated(&world, &repo, "lead");
     let workspace = PathBuf::from(world.row("lead")["cwd"].as_str().unwrap());
     let ws_id = world.row("lead")["workspaceId"]
@@ -2267,7 +2249,7 @@ fn a_worker_child_shares_parent_workspace_only_for_valid_mapped_paths() {
 /// per-workspace value when demid was started from inside one).
 #[test]
 fn skipped_launch_env_templates_are_unset_not_inherited_from_demid() {
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     record_launch_env(&mut world);
     world.config("[launch.env]\nCARGO_TARGET_DIR = '{cache}/target'\nWS_DIR = '{workspace}'\n");
     // The first command starts demid with this environment.
@@ -2328,9 +2310,9 @@ fn skipped_launch_env_templates_are_unset_not_inherited_from_demid() {
 fn director_can_reap_a_previously_registered_direct_lead_only_through_combined_removal() {
     use nix::fcntl::{Flock, FlockArg};
 
-    let mut world = World::new();
+    let mut world = World::for_workspace_api();
     world.start_daemon(&[]);
-    let repo = world.repo("director-cleanup");
+    let repo = world.bookmarked_repo("director-cleanup");
     let mut owner = world.client();
     let director_id = common::ensure_director(&mut owner);
     let mut director = world.agent_client(&director_id);
@@ -2505,8 +2487,8 @@ fn director_can_reap_a_previously_registered_direct_lead_only_through_combined_r
 /// disposes the registered workspace only when it reaches its creator.
 #[test]
 fn remove_takes_children_first_and_forgets_the_original_creator_workspace() {
-    let world = World::new();
-    let repo = world.repo("removerepo");
+    let world = World::for_workspace_api();
+    let repo = world.bookmarked_repo("removerepo");
     dispatch_isolated(&world, &repo, "lead");
     let workspace = PathBuf::from(world.row("lead")["cwd"].as_str().unwrap());
     let lead_id = world.row("lead")["id"].as_str().unwrap().to_owned();

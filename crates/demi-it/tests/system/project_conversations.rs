@@ -3,13 +3,7 @@
 
 use serde_json::{Value, json};
 
-mod common;
-#[path = "common/pty.rs"]
-#[allow(
-    dead_code,
-    reason = "this suite uses only the project conversation PTY subset"
-)]
-mod pty;
+use crate::{common, pty};
 
 use common::{BIN, Client, PiGate, WAIT, World, ensure_director, pi_text_exchange, wait};
 use pty::{ESC, TuiPty};
@@ -282,6 +276,16 @@ fn wait_clear(tui: &mut TuiPty, owner: &mut Client, root: &str, lead: &str, body
     assert_eq!(replies(owner, root, lead), json!([]));
 }
 
+// A paged response can be visible before the read baseline is confirmed.
+// Enter exactly once, only when this pair has an actionable heading.
+fn selected_reply(tui: &TuiPty, heading: &str, reply: &str) -> bool {
+    tui.screen_rows().windows(2).enumerate().any(|(y, pair)| {
+        pair[0].trim().strip_prefix("│ ") == Some(heading)
+            && pair[1].trim().strip_prefix("│ ") == Some(reply)
+            && tui.selected_text(y, &pair[0], heading)
+    })
+}
+
 #[test]
 fn comma_finds_the_previous_reply_through_multiple_quiet_history_pages() {
     let mut world = World::sandbox();
@@ -330,7 +334,10 @@ fn comma_finds_the_previous_reply_through_multiple_quiet_history_pages() {
     show(&mut tui, latest);
     transcript_focus(&mut tui);
     assert!(!tui.shown(nearest));
-    tui.key(b",");
+    tui.send(b",");
+    tui.wait_for("current reply selected", WAIT, |t| {
+        selected_reply(t, "Unread · director", latest)
+    });
     assert!(
         !tui.shown(nearest),
         "the first comma selects the newest reply"
@@ -359,8 +366,15 @@ fn comma_finds_the_previous_reply_through_multiple_quiet_history_pages() {
     };
     let nearest_key = key(nearest);
     let earlier_key = key(earlier);
+    tui.wait_for("nearest reply selected", WAIT, |t| {
+        selected_reply(t, "Unread · director", nearest)
+    });
     tui.key(b"\r");
     wait_block_read(&mut owner, &root, &nearest_key, true);
+    assert!(!block_is_read(
+        &chat_state(&mut owner, &root, &newest_key),
+        &newest_key
+    ));
     assert!(!block_is_read(
         &chat_state(&mut owner, &root, &earlier_key),
         &earlier_key
@@ -514,7 +528,7 @@ fn quiet_chat_folds_messages_and_preserves_composer_receipts_and_presentation() 
     transcript_focus(&mut tui);
     tui.key(b","); // From an unselected transcript, comma picks the live-tail block.
     tui.wait_for("assistant heading is selected as Unread", WAIT, |t| {
-        t.shown("Unread · director") && t.shown(root_reply)
+        selected_reply(t, "Unread · director", root_reply)
     });
     tui.key(b"\r");
     tui.wait_for(
@@ -529,7 +543,7 @@ fn quiet_chat_folds_messages_and_preserves_composer_receipts_and_presentation() 
     tui.wait_for(
         "Enter expands the selected assistant as Unread",
         WAIT,
-        |t| t.shown("Unread · director") && t.shown(root_reply) && t.shown(general_draft),
+        |t| selected_reply(t, "Unread · director", root_reply) && t.shown(general_draft),
     );
     wait_block_read(&mut owner, &root, &root_key, false);
     tui.key(b"\r");
@@ -637,7 +651,7 @@ fn quiet_chat_folds_messages_and_preserves_composer_receipts_and_presentation() 
     tui.key(b".");
     tui.key(b".");
     tui.wait_for("director's parent reply is selected", WAIT, |t| {
-        t.shown("Unread · director · re Atlas") && t.shown(lead_copy)
+        selected_reply(t, "Unread · director · re Atlas", lead_copy)
     });
     tui.key(b"\r");
     tui.wait_for("parent copy folds as Read", WAIT, |t| {
@@ -677,7 +691,7 @@ fn quiet_chat_folds_messages_and_preserves_composer_receipts_and_presentation() 
     transcript_focus(&mut tui);
     tui.key(b",");
     tui.wait_for("Atlas's exact assistant block is selected", WAIT, |t| {
-        t.shown("Unread · Atlas") && t.shown(lead_reply)
+        selected_reply(t, "Unread · Atlas", lead_reply)
     });
     tui.key(b"\r");
     tui.wait_for("explicit read folds Atlas's reply", WAIT, |t| {

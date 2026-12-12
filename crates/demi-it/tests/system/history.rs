@@ -1,9 +1,9 @@
 //! History and removal outcomes over the real daemon and explicit Pi wire scripts.
+use crate::common;
+use common::{BIN, Client, World, pi_pid, until, wait_for_child_exit};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
-mod common;
-use common::{BIN, Client, World, pi_pid, until, wait_for_child_exit};
 
 fn expect_task(world: &World, input: &str) {
     world.expect_prompt(input, "history task complete");
@@ -36,12 +36,12 @@ fn tool_batch(input: &str, output: &str, count: usize) -> Vec<serde_json::Value>
 }
 
 impl World {
-    fn new() -> Self {
+    fn for_history() -> Self {
         let world = Self::socket_only();
         fs::create_dir_all(world.path("home/config/demi")).unwrap();
         world
     }
-    fn start(&mut self) {
+    fn start_history(&mut self) {
         self.start_daemon(&[]);
     }
     fn kill_and_unlink_socket(&mut self) {
@@ -62,8 +62,8 @@ impl Client {
 
 #[test]
 fn pages_across_relaunches_and_restart_without_duplicate_chunks() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_history();
+    w.start_history();
     let mut c = w.client();
     w.expect_prompt("first history launch", "one-two-three");
     w.expect_prompt("second history launch", "reply to second launch");
@@ -83,7 +83,7 @@ fn pages_across_relaunches_and_restart_without_duplicate_chunks() {
         "one-two-three"
     );
     w.kill_and_unlink_socket();
-    w.start();
+    w.start_history();
     c = w.client();
     let mut entries = Vec::new();
     let mut before = Value::Null;
@@ -122,11 +122,11 @@ fn pages_across_relaunches_and_restart_without_duplicate_chunks() {
 
 #[test]
 fn restart_and_explicit_relaunch_do_not_need_older_logs() {
-    let mut w = World::new();
+    let mut w = World::for_history();
     w.expect_prompt("old launch", "old reply");
     w.expect_prompt("live launch", "live reply");
     w.expect_prompt("after restart", "reply after daemon restart");
-    w.start();
+    w.start_history();
     let mut c = w.client();
     let id = c.spawn_named(&w.path("work"), "old launch", "live-only");
     c.idle(&id);
@@ -184,8 +184,8 @@ fn restart_and_explicit_relaunch_do_not_need_older_logs() {
 #[test]
 fn live_launch_is_served_from_memory_and_pages_into_finished_launches() {
     use std::os::unix::fs::PermissionsExt;
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_history();
+    w.start_history();
     let mut c = w.client();
     w.expect_prompt("finished launch", "finished reply");
     w.expect_prompt("live one", "live one reply");
@@ -237,8 +237,8 @@ fn live_launch_is_served_from_memory_and_pages_into_finished_launches() {
 
 #[test]
 fn cli_show_pages_to_the_start() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_history();
+    w.start_history();
     let mut c = w.client();
     // Three launches of 400 tool rows: more than one 1000-entry page.
     for turn in 1..=3 {
@@ -282,8 +282,8 @@ fn cli_show_pages_to_the_start() {
 
 #[test]
 fn cli_remove_refuses_live_then_reuses_name_and_never_deletes_sessions() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_history();
+    w.start_history();
     let mut c = w.client();
     expect_task(&w, "hello");
     expect_task(&w, "again");
@@ -334,12 +334,12 @@ fn lock_held(dir: &std::path::Path) -> bool {
 
 #[test]
 fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
-    let mut w = World::new();
+    let mut w = World::for_history();
     w.work_jj(&["git", "init", "--colocate"]);
     fs::write(w.path("work/source.txt"), "base\n").unwrap();
     w.work_jj(&["describe", "-m", "base"]);
     w.work_jj(&["bookmark", "create", "main", "-r", "@"]);
-    w.start();
+    w.start_history();
     let mut c = w.client();
     expect_task(&w, "own");
     expect_task(&w, "review");
@@ -411,12 +411,12 @@ fn removal_offers_workspace_forget_but_refuses_an_active_shared_user() {
 
 #[test]
 fn kept_workspace_message_and_default_cleanup_of_a_missing_workspace_dir() {
-    let mut w = World::new();
+    let mut w = World::for_history();
     w.work_jj(&["git", "init", "--colocate"]);
     fs::write(w.path("work/source.txt"), "base\n").unwrap();
     w.work_jj(&["describe", "-m", "base"]);
     w.work_jj(&["bookmark", "create", "main", "-r", "@"]);
-    w.start();
+    w.start_history();
     let mut c = w.client();
     let mut isolated = |name: &str| {
         let task = format!("go {name}");
@@ -474,8 +474,8 @@ fn kept_workspace_message_and_default_cleanup_of_a_missing_workspace_dir() {
 
 #[test]
 fn configured_zero_retention_prunes_finished_artifacts_but_preserves_fresh_live_launches() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_history();
+    w.start_history();
     let mut c = w.client();
     expect_task(&w, "finished");
     expect_task(&w, "before restart");
@@ -488,7 +488,7 @@ fn configured_zero_retention_prunes_finished_artifacts_but_preserves_fresh_live_
     fs::write(w.agent_dir(&old).join("unknown.log"), "keep").unwrap();
     w.kill_and_unlink_socket();
     w.config("[logs]\nretention_days = 0\n");
-    w.start();
+    w.start_history();
     c = w.client();
     wait_for_child_exit(pid);
     until(|| !w.agent_dir(&old).join("events.1.log").exists());

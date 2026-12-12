@@ -24,8 +24,12 @@ fn physical(lines: &[Line<'_>], width: usize) {
     }
 }
 
-fn check_fixture_widths(make: fn() -> Vec<Item>) {
-    for width in 0..=100 {
+fn check_fixture_widths(make: fn() -> Vec<Item>, offset: usize) {
+    // Every column count still has a full transcript oracle. Concentrate
+    // overlap on tiny terminals, wrap boundaries and common viewport sizes.
+    for width in
+        (0..=100).filter(|w| *w <= 8 || matches!(*w, 39..=41 | 79..=81 | 100) || w % 3 == offset)
+    {
         let mut v = TranscriptView::new(make());
         for expanded in [false, true] {
             if expanded {
@@ -43,17 +47,17 @@ fn check_fixture_widths(make: fn() -> Vec<Item>) {
 // Let libtest schedule these independent fixture sweeps separately.
 #[test]
 fn pi_fixture_widths_are_physical_rows() {
-    check_fixture_widths(fixtures::pi);
+    check_fixture_widths(fixtures::pi, 0);
 }
 
 #[test]
 fn claude_fixture_widths_are_physical_rows() {
-    check_fixture_widths(fixtures::claude);
+    check_fixture_widths(fixtures::claude, 1);
 }
 
 #[test]
 fn dense_fixture_widths_are_physical_rows() {
-    check_fixture_widths(fixtures::dense);
+    check_fixture_widths(fixtures::dense, 2);
 }
 
 #[test]
@@ -402,9 +406,9 @@ fn check_stream(src: &str, width: usize, chunk: usize) {
 #[test]
 fn streaming_tables_fences_lists_and_unicode_match_one_shot() {
     for width in [40, 100] {
-        for chunk in [1, 9] {
-            check_stream(fixtures::FINAL_MD, width, chunk);
-        }
+        // Keep the long mixed transcript for cross-block invalidation;
+        // exercise individual keystrokes on the focused constructs below.
+        check_stream(fixtures::FINAL_MD, width, 9);
     }
     for src in [
         "Intro.\n\n| A | B |\n|---|---|\n| 界 | 🎉 |\n\nTail.",

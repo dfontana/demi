@@ -866,6 +866,12 @@ impl PushService {
         let Some(config) = daemon.cfg.ntfy.clone() else {
             return;
         };
+        #[cfg(feature = "integration-test-support")]
+        let now = daemon
+            .cfg
+            .test_checks
+            .as_ref()
+            .map_or(now, |checks| (checks.push_now)(now));
         let (snapshot, alerts) = {
             let mut service = self.state.lock().unwrap();
             let Some((root, snapshot)) = self.baselined_snapshot(daemon, director, &mut service)
@@ -913,6 +919,16 @@ impl PushService {
                 }
             }));
         }
+    }
+
+    /// Observe only; do not join, cancel or advance any publication.
+    #[cfg(feature = "integration-test-support")]
+    pub(crate) fn publications_finished(&self) -> bool {
+        self.tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|task| task.is_finished())
     }
 
     /// Normal daemon shutdown cancels, kills and reaps every in-flight curl

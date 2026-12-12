@@ -8,10 +8,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-mod common;
-#[path = "common/pty.rs"]
-#[allow(dead_code, reason = "this suite uses only the owner panel PTY subset")]
-mod pty;
+use crate::{common, pty};
 use common::{Client, World};
 use pty::TuiPty;
 

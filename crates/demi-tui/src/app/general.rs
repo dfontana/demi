@@ -508,6 +508,18 @@ impl App {
             })
     }
 
+    /// The heading is selectable before its read baseline arrives. Distinguish
+    /// refresh-only Enter from a confirmed selection without changing layout.
+    pub(super) fn pending_heading(&self) -> Option<usize> {
+        let view = &self.transcript.view;
+        let item = view.focused?;
+        let key = self.chat.keys.get(&item)?;
+        if matches!(self.chat.states.get(key), Some(FoldState::Confirmed(_))) {
+            return None;
+        }
+        view.chat_heading_row(item)?.checked_sub(view.scroll)
+    }
+
     fn visible_keyboard_intent(&self) -> Option<(ItemId, SetChatBlockSeenParams)> {
         if !self.can_use_chat_controls() || !self.chat_viewport_available() {
             return None;

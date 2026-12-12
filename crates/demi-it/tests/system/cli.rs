@@ -8,7 +8,7 @@ use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
-mod common;
+use crate::common;
 use common::{BIN, World, pi_pid, wait, wait_for_child_exit};
 
 impl World {

@@ -546,7 +546,11 @@ impl Actor {
         }
         let mut attach_tick = tokio::time::interval(ATTACH_POLL_INTERVAL);
         attach_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let auto_park_recheck = self.d.cfg.idle_park_after().min(AUTO_PARK_RECHECK);
+        let auto_park_recheck = self
+            .d
+            .cfg
+            .idle_park_after()
+            .min(self.d.cfg.recheck(AUTO_PARK_RECHECK));
         let auto_park_recheck = auto_park_recheck.max(AUTO_PARK_MIN_RECHECK);
         let mut auto_park_tick = tokio::time::interval(auto_park_recheck);
         auto_park_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

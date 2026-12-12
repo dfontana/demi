@@ -1253,18 +1253,19 @@ async fn ntfy_real_curl_requires_http_2xx_and_never_follows_302() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        // Publish waits for curl to exit. Keep accepting redirects until
+        // that causal boundary rather than guessing how long curl needs.
+        let (exited, done) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut requests = Vec::new();
-            let mut last_request: Option<Instant> = None;
             while Instant::now() < deadline {
-                if last_request.is_some_and(|at| at.elapsed() >= Duration::from_millis(250)) {
-                    break;
-                }
                 let (mut stream, _) = match listener.accept() {
                     Ok(connection) => connection,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
+                        if done.recv_timeout(Duration::from_millis(5)).is_ok() {
+                            break;
+                        }
                         continue;
                     }
                     Err(error) => panic!("local HTTP accept: {error}"),
@@ -1308,7 +1309,6 @@ async fn ntfy_real_curl_requires_http_2xx_and_never_follows_302() {
                 );
                 stream.write_all(response.as_bytes()).unwrap();
                 requests.push(request);
-                last_request = Some(Instant::now());
             }
             requests
         });
@@ -1316,6 +1316,7 @@ async fn ntfy_real_curl_requires_http_2xx_and_never_follows_302() {
         let result = ntfy
             .publish(program.to_str().unwrap(), Alert::Idle, "Demi", CURL_TIMEOUT)
             .await;
+        let _ = exited.send(());
         let requests = server.join().unwrap();
         assert_eq!(
             requests.len(),

@@ -1,0 +1,28 @@
+//! External contracts run with independent Worlds under the native test harness.
+//! Compile process and terminal mechanics once. Scenario modules own their setup.
+#[path = "../common/mod.rs"]
+mod common;
+#[path = "../common/pty.rs"]
+mod pty;
+
+mod artifacts;
+mod artifacts_subtree;
+mod attach;
+#[path = "../boards/mod.rs"]
+mod boards;
+mod bridge;
+mod cli;
+mod cli_attach;
+mod cli_typed;
+mod client_timeouts;
+mod compaction;
+mod daemon;
+mod history;
+mod hydration;
+mod jj;
+mod panels;
+mod project_conversations;
+mod test_support;
+mod transcript_selection;
+mod tui;
+mod workspace_api;

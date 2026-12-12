@@ -85,6 +85,10 @@ impl TuiPty {
                 command.env_remove(key);
             }
         }
+        // Keep the normal eager startup in the graphics journeys.
+        if pixel_width == 0 {
+            command.env("DEMI_IT_LAZY_SYNTAX", "1");
+        }
         if let Some(cwd) = cwd.or(base.get_current_dir()) {
             command.cwd(cwd);
         }
@@ -261,15 +265,15 @@ impl TuiPty {
     }
 
     pub fn confirm_quit(&mut self) {
-        self.key(b"q");
+        self.send(b"q");
         self.wait_for("quit confirmation", Duration::from_secs(8), |t| {
             t.shown("Quit Demi TUI?") && t.shown("Esc Cancel")
         });
-        self.key(b"\x1b[113;1:3uq"); // report q release, then press again
+        self.send(b"\x1b[113;1:3uq"); // report q release, then press again
     }
 
     pub fn quit(&mut self) -> portable_pty::ExitStatus {
-        self.key(&[ESC, ESC].concat());
+        self.send(&[ESC, ESC].concat());
         self.confirm_quit();
         let status = self.wait_exit(Duration::from_secs(8));
         assert!(
@@ -321,6 +325,57 @@ impl TuiPty {
     pub fn cursor_cell(&self) -> Option<(u16, u16)> {
         let screen = self.parser.screen();
         (!screen.hide_cursor()).then(|| screen.cursor_position())
+    }
+
+    /// Check actual painted cells, not a heading repeated elsewhere on screen.
+    pub fn selected_text(&self, row: usize, line: &str, heading: &str) -> bool {
+        use unicode_width::UnicodeWidthStr;
+        let Some((prefix, _)) = line.split_once(heading) else {
+            return false;
+        };
+        let x = prefix.width();
+        (x..x + heading.width()).all(|col| {
+            self.parser
+                .screen()
+                .cell(row as u16, col as u16)
+                .is_some_and(|c| c.inverse())
+        })
+    }
+
+    /// The short, single-line editor in the completion journey. A historical
+    /// echo, a popup candidate or an invisible trailing space isn't this draft.
+    pub fn inserting(&self, expected: &str) -> bool {
+        use unicode_width::UnicodeWidthStr;
+        let Some((y, x)) = self.cursor_cell() else {
+            return false;
+        };
+        if y + 3 != self.rows || x as usize != 1 + expected.width() {
+            return false;
+        }
+        let rows = self.screen_rows();
+        let mode = rows[y as usize + 1].trim_end();
+        mode.starts_with('╰')
+            && mode.ends_with(" INSERT ╯")
+            && rows[y as usize]
+                .trim_end()
+                .strip_prefix('│')
+                .and_then(|s| s.strip_suffix('│'))
+                .is_some_and(|s| s.trim_end() == expected)
+    }
+
+    pub fn syntax_colors_differ(&self, code: &str, left: usize, right: usize) -> bool {
+        use unicode_width::UnicodeWidthStr;
+        self.screen_rows().iter().enumerate().any(|(row, line)| {
+            let Some((prefix, _)) = line.split_once(code) else {
+                return false;
+            };
+            let cell = |offset| {
+                self.parser
+                    .screen()
+                    .cell(row as u16, (prefix.width() + offset) as u16)
+            };
+            matches!((cell(left),cell(right)), (Some(a), Some(b)) if a.fgcolor()!=b.fgcolor())
+        })
     }
 
     pub fn screen(&self) -> String {

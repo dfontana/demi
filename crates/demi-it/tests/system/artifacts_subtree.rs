@@ -5,10 +5,7 @@ use std::net::{Ipv4Addr, TcpListener};
 
 use serde_json::{Value, json};
 
-mod common;
-#[allow(dead_code, reason = "this journey uses only the PTY client helper")]
-#[path = "common/pty.rs"]
-mod pty;
+use crate::{common, pty};
 use common::{WAIT, World};
 use pty::TuiPty;
 

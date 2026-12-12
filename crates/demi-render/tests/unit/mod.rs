@@ -9,6 +9,7 @@
 use ratatui::text::Line;
 
 mod acp;
+mod graphics;
 mod prose;
 mod regression;
 

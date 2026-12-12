@@ -1,5 +1,5 @@
 //! The sandbox every integration suite runs in never reaches the owner's real state.
-mod common;
+use crate::common;
 
 use common::{BIN, World};
 use serde_json::{Value, json};

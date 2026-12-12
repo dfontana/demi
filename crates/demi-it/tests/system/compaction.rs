@@ -4,7 +4,7 @@ use std::thread;
 
 use serde_json::{Value, json};
 
-mod common;
+use crate::common;
 use common::{Client, World, pi_telemetry, pi_text_exchange, sql, wait};
 
 fn scripted(world: &World, steps: Vec<Value>) {

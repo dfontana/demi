@@ -1,4 +1,5 @@
 use super::help::LeaderMenu;
+use super::test_support::*;
 use super::*;
 use crate::editor::{self, Mode, Outcome};
 use crate::worker::Completion;
@@ -11,12 +12,9 @@ use demi_protocol::agent::RunStatus;
 use demi_protocol::agent::StopReason;
 use demi_protocol::control::AgentControl;
 use demi_protocol::control::AgentControlResult;
-use demi_protocol::control::ConfigureResult;
 use demi_protocol::daemon::Disposition;
 use demi_protocol::daemon::{SpawnResult, StopMode};
 use demi_protocol::event::AgentEvent;
-use demi_protocol::history::TranscriptPage;
-use demi_protocol::interaction::InteractionResponse;
 use ratatui::layout::Position;
 use serde_json::Value;
 use serde_json::json;
@@ -27,7 +25,7 @@ mod transcript_selection;
 use crossterm::event::{KeyEventKind, MouseButton};
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc;
 
 fn key(c: char) -> KeyEvent {
     KeyEvent::new(CrosstermKeyCode::Char(c), KeyModifiers::NONE)
@@ -45,12 +43,6 @@ fn ctrl(c: char) -> KeyEvent {
 }
 fn repeat(code: CrosstermKeyCode) -> KeyEvent {
     KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat)
-}
-fn row(id: &str) -> AgentRow {
-    serde_json::from_value(json!({"id":id,"name":id,"role":"worker","depth":0,
-        "harness":"pi","cwd":"/tmp","lifecycle":{"state":"running"},"status":"idle",
-        "openRequests":0}))
-    .unwrap()
 }
 fn tree_agent(id: &str, name: &str, parent: Option<&str>) -> AgentRow {
     let mut agent = row(id);
@@ -83,25 +75,6 @@ fn with_message(request: InteractionRequest, message: &str) -> InteractionReques
     let mut wire = serde_json::to_value(request).unwrap();
     wire["body"]["request"]["message"] = json!(message);
     serde_json::from_value(wire).unwrap()
-}
-fn snapshot(requests: Vec<InteractionRequest>) -> Snapshot {
-    Snapshot {
-        agents: vec![row("agent-a"), row("agent-b")],
-        requests,
-        ..Snapshot::default()
-    }
-}
-fn app() -> App {
-    App {
-        agents: vec![row("agent-a"), row("agent-b")],
-        selected: Some("agent-a".into()),
-        editor_agent: Some("agent-a".into()),
-        link: LinkState {
-            connected: true,
-            ..LinkState::default()
-        },
-        ..App::default()
-    }
 }
 fn screen(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -4778,202 +4751,6 @@ fn slash_loading_and_path_completion_preserve_unicode_whitespace() {
     );
 }
 
-type FakeReceiptGate = std::sync::Arc<std::sync::Mutex<Option<Receiver<()>>>>;
-
-struct FakeHost {
-    events: Sender<&'static str>,
-    subscribe_gate: Option<Receiver<()>>,
-    send_gate: FakeReceiptGate,
-    send_error: Option<OperationError>,
-}
-
-struct FakeReceiptTransport {
-    events: Sender<&'static str>,
-    send_gate: FakeReceiptGate,
-    send_error: Option<OperationError>,
-}
-
-impl ReceiptTransport for FakeReceiptTransport {
-    fn send(&self, _: AgentId, _: String, _: SendMode) -> OperationResult<Disposition> {
-        self.events.send("send").unwrap();
-        let gate = self.send_gate.lock().unwrap().take();
-        if let Some(gate) = gate {
-            gate.recv().unwrap();
-        }
-        self.send_error.clone().map_or(Ok(Disposition::Sent), Err)
-    }
-
-    fn compact(
-        &self,
-        _: AgentId,
-        _: Option<String>,
-    ) -> OperationResult<demi_protocol::control::CompactResult> {
-        Err("compaction is unavailable".into())
-    }
-
-    fn tree_target(&self, operation: TreeOperation, id: AgentId) -> OperationResult<TreeReceipt> {
-        match operation {
-            TreeOperation::Resume if id.0 == "agent-b" => Err("the agent is running".into()),
-            TreeOperation::Resume => Ok(TreeReceipt::Applied),
-            TreeOperation::Interrupt if id.0 == "child" => Ok(TreeReceipt::InterruptRequested(
-                demi_protocol::daemon::InterruptResult {
-                    cleared: vec!["child's queued text".into()],
-                    held_queue_warning: None,
-                },
-            )),
-            TreeOperation::Interrupt if id.0 == "grandchild" => Err(OperationError::Unconfirmed(
-                "transport closed after write".into(),
-            )),
-            TreeOperation::Interrupt => Ok(TreeReceipt::Skipped("now idle".into())),
-            _ => Err("unexpected test operation".into()),
-        }
-    }
-}
-struct FakeSubscription(Option<Receiver<Notification>>);
-impl Subscription for FakeSubscription {
-    fn next(&mut self) -> Result<Notification, String> {
-        match &self.0 {
-            Some(rx) => rx.recv().map_err(|_| "closed".into()),
-            None => {
-                std::thread::park();
-                Err("closed".into())
-            }
-        }
-    }
-}
-struct FakeJob {
-    events: Sender<&'static str>,
-    gate: Option<Receiver<()>>,
-}
-impl ActionJob for FakeJob {
-    fn prepare(&mut self) -> OperationResult<ForegroundAction> {
-        self.events.send("prepare").unwrap();
-        if let Some(gate) = self.gate.take() {
-            let _ = gate.recv();
-        }
-        let events = self.events.clone();
-        Ok(Box::new(move || {
-            events.send("foreground").unwrap();
-            Ok(())
-        }))
-    }
-    fn finish(&mut self, result: Result<(), String>) -> OperationResult<ActionOutput> {
-        self.events.send("finish").unwrap();
-        result
-            .map(|()| ActionOutput::Attach {
-                state: demi_protocol::attach::LeaseState::Attached,
-                detail: "lease retained".into(),
-                command_failed: false,
-            })
-            .map_err(OperationError::Refused)
-    }
-}
-impl Host for FakeHost {
-    fn subscribe(&mut self, _: BTreeMap<AgentId, Cursor>) -> Result<Box<dyn Subscription>, String> {
-        self.events.send("subscribe").unwrap();
-        if let Some(gate) = self.subscribe_gate.take() {
-            gate.recv().unwrap();
-        }
-        Ok(Box::new(FakeSubscription(None)))
-    }
-    fn snapshot(&mut self) -> Result<Snapshot, String> {
-        self.events.send("snapshot").unwrap();
-        Ok(snapshot(Vec::new()))
-    }
-    fn director_create(
-        &mut self,
-        name: String,
-        _repo_keys: Vec<String>,
-    ) -> OperationResult<SpawnResult> {
-        self.events.send("director_create").unwrap();
-        Ok(SpawnResult {
-            id: "created-root".into(),
-            name,
-        })
-    }
-    fn board_read(&mut self, _: BoardRead) -> Result<BoardReadResult, String> {
-        self.events.send("board_read").unwrap();
-        Err("board read failed".into())
-    }
-    fn transcript(
-        &mut self,
-        _: &AgentId,
-        _: Option<TranscriptPosition>,
-    ) -> Result<TranscriptPage, String> {
-        self.events.send("transcript").unwrap();
-        Ok(page(vec![], None, None))
-    }
-    fn receipt_transport(&self) -> impl ReceiptTransport {
-        FakeReceiptTransport {
-            events: self.events.clone(),
-            send_gate: self.send_gate.clone(),
-            send_error: self.send_error.clone(),
-        }
-    }
-    fn interrupt(&mut self, _: &AgentId) -> OperationResult<Vec<String>> {
-        self.events.send("interrupt").unwrap();
-        Ok(Vec::new())
-    }
-    fn dequeue(&mut self, _: &AgentId) -> OperationResult<Vec<String>> {
-        self.events.send("dequeue").unwrap();
-        Ok(Vec::new())
-    }
-    fn stop(&mut self, _: &AgentId, mode: StopMode) -> OperationResult<Lifecycle> {
-        self.events.send("stop").unwrap();
-        Ok(match mode {
-            StopMode::Park => Lifecycle::Parked { auto: None },
-            StopMode::Kill => Lifecycle::Stopped(demi_protocol::agent::StopReason::User),
-        })
-    }
-    fn resume(&mut self, id: &AgentId, _repair: bool) -> OperationResult<()> {
-        self.events.send("resume").unwrap();
-        if id.0 == "agent-b" {
-            Err("the agent is running".into())
-        } else {
-            Ok(())
-        }
-    }
-    fn remove(
-        &mut self,
-        _: &AgentId,
-        _: demi_protocol::history::RemoveWorkspace,
-    ) -> OperationResult<demi_protocol::history::RemoveResult> {
-        self.events.send("remove").unwrap();
-        Err("removal is unavailable".into())
-    }
-    fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> OperationResult<()> {
-        Ok(())
-    }
-    fn commands(&mut self, _: &AgentId) -> Result<Vec<AgentCommand>, String> {
-        Err("command discovery is unavailable".into())
-    }
-    fn configure(
-        &mut self,
-        _: &AgentId,
-        _: Option<String>,
-        _: Option<String>,
-    ) -> OperationResult<ConfigureResult> {
-        Err("model configuration is unavailable".into())
-    }
-    fn models(&mut self, _: &AgentId) -> Result<ModelsResult, String> {
-        Err("model discovery is unavailable".into())
-    }
-    fn scoped_models(&mut self, _: &AgentId) -> Result<ModelsResult, String> {
-        Err("scoped model discovery is unavailable".into())
-    }
-    fn control(&mut self, _: &AgentId, _: AgentControl) -> OperationResult<AgentControlResult> {
-        Err("session control is unavailable".into())
-    }
-    fn presence(&mut self, _: TuiPresenceParams) -> Result<(), String> {
-        Ok(())
-    }
-    fn action(&mut self, _: HostAction) -> Result<Box<dyn ActionJob>, String> {
-        Ok(Box::new(FakeJob {
-            events: self.events.clone(),
-            gate: self.send_gate.lock().unwrap().take(),
-        }))
-    }
-}
 fn pump_until(app: &mut App, worker: &Worker, predicate: impl Fn(&App) -> bool) {
     let end = Instant::now() + Duration::from_secs(3);
     while !predicate(app) {
@@ -5278,21 +5055,6 @@ fn tool_call(agent: &str, seq: u64, id: &str, output: &str) -> EventEnvelope {
         "toolCallId":id,"title":format!("bash {id}"),"kind":"execute",
         "status":"completed","content":[{"type":"content",
         "content":{"type":"text","text":output}}]}}}))
-    .unwrap()
-}
-fn page(
-    entries: Vec<EventEnvelope>,
-    at: Option<Cursor>,
-    before: Option<TranscriptPosition>,
-) -> TranscriptPage {
-    let mut t = Transcript::default();
-    for e in entries {
-        if let AgentEvent::Update(u) = e.event {
-            t.apply(e.at, &u);
-        }
-    }
-    serde_json::from_value(json!({"entries":t.entries(),"cursor":at,"before":before,
-        "unavailableLaunches":[]}))
     .unwrap()
 }
 fn texts(app: &App) -> Vec<String> {

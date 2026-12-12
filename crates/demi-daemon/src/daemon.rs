@@ -52,6 +52,14 @@ pub(crate) const RESUME_MESSAGE: &str = "Demi: your previous turn was interrupte
 this was not a rejection of your last action. Re-check the current state (files, workspace, \
 running processes) before repeating any side effect, then continue the task.";
 
+#[cfg(feature = "integration-test-support")]
+#[derive(Debug, Clone)]
+pub(crate) struct TestChecks {
+    period: Duration,
+    pub(crate) push_now: fn(Instant) -> Instant,
+    after_push_drain: fn(),
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub paths: Paths,
@@ -81,6 +89,8 @@ pub struct Config {
     pub idle_park_minutes: u32,
     #[cfg(feature = "integration-test-support")]
     idle_park_after_override: Option<Duration>,
+    #[cfg(feature = "integration-test-support")]
+    pub(crate) test_checks: Option<TestChecks>,
     pub(crate) artifacts: Option<crate::config::ArtifactsConfig>,
 }
 
@@ -100,6 +110,32 @@ impl Config {
     pub fn with_idle_park_after_for_test(mut self, after: Duration) -> Self {
         self.idle_park_after_override = Some(after);
         self
+    }
+
+    /// Only in the multicall test daemon: schedule eligibility checks and
+    /// supply the push evaluator's monotonic clock. No I/O or park deadlines.
+    #[cfg(feature = "integration-test-support")]
+    #[doc(hidden)]
+    pub fn with_test_checks(
+        mut self,
+        period: Duration,
+        push_now: fn(Instant) -> Instant,
+        after_push_drain: fn(),
+    ) -> Self {
+        self.test_checks = Some(TestChecks {
+            period,
+            push_now,
+            after_push_drain,
+        });
+        self
+    }
+
+    pub(crate) fn recheck(&self, normal: Duration) -> Duration {
+        #[cfg(feature = "integration-test-support")]
+        if let Some(checks) = &self.test_checks {
+            return normal.min(checks.period);
+        }
+        normal
     }
 
     /// Paths from the XDG environment. `DEMI_ZMX_COMMAND` (a JSON string
@@ -137,6 +173,8 @@ impl Config {
             idle_park_minutes,
             #[cfg(feature = "integration-test-support")]
             idle_park_after_override: None,
+            #[cfg(feature = "integration-test-support")]
+            test_checks: None,
             artifacts: settings.artifacts,
         })
     }
@@ -1790,9 +1828,15 @@ pub fn run(cfg: Config) -> Result<()> {
         let drainer = d.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(QUEUE_RECHECK).await;
+                tokio::time::sleep(drainer.cfg.recheck(QUEUE_RECHECK)).await;
                 drainer.drain_queue();
                 drainer.push.check(&drainer, Instant::now());
+                #[cfg(feature = "integration-test-support")]
+                if let Some(checks) = &drainer.cfg.test_checks
+                    && drainer.push.publications_finished()
+                {
+                    (checks.after_push_drain)();
+                }
             }
         });
         crate::delivery::start(d.clone());

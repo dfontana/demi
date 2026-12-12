@@ -2,8 +2,11 @@
 //! The fake foreground zmx exits immediately to model Ctrl-\\ detaching while
 //! leaving its session (and the single-writer lease) alive.
 
+use crate::{common, pty};
+use common::{BIN, WAIT, World, wait, wait_for_child_exit, wait_for_interval};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use pty::TuiPty;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -13,15 +16,6 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
-mod common;
-#[path = "common/pty.rs"]
-#[allow(
-    dead_code,
-    reason = "this suite shares the PTY driver but not the TUI socket peer"
-)]
-mod pty;
-use common::{BIN, WAIT, World, wait, wait_for_child_exit, wait_for_interval};
-use pty::TuiPty;
 
 fn gated_exchange(input: &str, output: &str, gate: &std::path::Path) -> Value {
     let mut exchange = common::pi_text_exchange(input, output);
@@ -48,7 +42,7 @@ exit "${DEMI_TEST_TUI_EXIT:-0}"
 "#;
 
 impl World {
-    fn new() -> Self {
+    fn for_cli_attach() -> Self {
         let mut world = Self::sandbox();
         fs::create_dir(world.path("work/agent-cwd")).unwrap();
         fs::write(world.path("pi-wrapper.sh"), PI_WRAPPER).unwrap();
@@ -203,7 +197,7 @@ impl World {
 
 #[test]
 fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     let cwd = world.path("work/agent-cwd");
     world.expect_prompt("initial task", "ready");
     world.expect_case(
@@ -331,7 +325,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
 
 #[test]
 fn parked_worker_attaches_directly_from_operations_and_exact_cli() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     let cwd = world.path("work/agent-cwd");
     world.expect_prompt("original task", "original result");
     world.ok(&[
@@ -422,7 +416,7 @@ fn parked_worker_attaches_directly_from_operations_and_exact_cli() {
 
 #[test]
 fn attach_refuses_a_never_launched_parked_worker_without_touching_its_inputs() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     world.config("[limits]\nmax_running = 1\n");
     let gate = world.pi_gate("hold initial capacity");
     world.expect_case(
@@ -505,7 +499,7 @@ fn attach_refuses_a_never_launched_parked_worker_without_touching_its_inputs() {
 
 #[test]
 fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     world.config("[director]\nname = 'Demi'\nexclude_tools = ['subagent', 'other_tool']\n");
     let cwd = world.path("work/agent-cwd");
     world.expect_prompt("worker task", "ready");
@@ -546,7 +540,7 @@ fn director_exclude_tools_reach_only_the_director_on_launch_and_attach() {
 
 #[test]
 fn replacing_an_attached_director_is_refused_without_creating_a_second() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     world.ok(&["agent", "director", "recreate"]);
     world.idle_polled("director");
     let director_id = world.row("director")["id"].as_str().unwrap().to_owned();
@@ -584,7 +578,7 @@ fn attach_exec(world: &World, agent: &Path) -> Command {
 
 #[test]
 fn attach_exec_keeps_the_tty_foreground_and_receipts_terminal_sigint() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     let agent = world.path("home/agent");
     fs::create_dir(&agent).unwrap();
     fs::write(agent.join("attach.lease123.authority"), b"armed\n").unwrap();
@@ -666,7 +660,7 @@ finally:
 
 #[test]
 fn attach_exec_requires_exact_armed_generation_authority() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     let agent = world.path("home/authority-agent");
     fs::create_dir(&agent).unwrap();
     let exit = agent.join("attach.lease123.exit");
@@ -695,7 +689,7 @@ fn attach_exec_requires_exact_armed_generation_authority() {
 
 #[test]
 fn attach_exec_crash_without_generation_proof_refuses_replacement_and_leaves_child_alone() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     let agent = world.path("home/guarded-agent");
     fs::create_dir(&agent).unwrap();
     fs::write(agent.join("attach.lease123.authority"), b"armed\n").unwrap();
@@ -855,7 +849,7 @@ fn cli_notifies_attach_end_after_the_foreground_command_fails() {
 
 #[test]
 fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     let gate = world.pi_gate("cancel-wait");
     world.expect_case(
         "worker",
@@ -931,7 +925,7 @@ fn ctrl_c_on_a_waiting_cli_attach_cancels_the_pending_handoff() {
 
 #[test]
 fn hangup_during_the_wait_cancels_the_pending_handoff() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     let gate = world.pi_gate("hangup-wait");
     world.expect_case(
         "worker",
@@ -986,7 +980,7 @@ fn wait_for_file(path: &std::path::Path) {
 
 #[test]
 fn ctrl_c_too_late_to_cancel_attaches_instead_of_hiding_pi() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     world.expect_prompt("ready task", "ready");
     world.ok(&["agent", "dispatch", "ready task"]);
     world.idle_polled("w1");
@@ -1025,7 +1019,7 @@ fn ctrl_c_too_late_to_cancel_attaches_instead_of_hiding_pi() {
 
 #[test]
 fn ctrl_c_before_the_zmx_client_takes_the_terminal_still_ends_the_attach() {
-    let world = World::new();
+    let world = World::for_cli_attach();
     world.expect_prompt("ready task", "ready");
     world.ok(&["agent", "dispatch", "ready task"]);
     world.idle_polled("w1");

@@ -1,9 +1,9 @@
 //! Display-only Pi hydration from explicit get_entries wire replies.
 //! Session files are test-owned fixtures; the RPC peer never persists state.
+use crate::common;
+use common::{BIN, Client, World, until as wait};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
-mod common;
-use common::{BIN, Client, World, until as wait};
 
 const PI_WRAPPER: &str = r#"#!/bin/sh
 if [ "$1" = "--mode" ] && [ "$2" = "rpc" ]; then
@@ -15,7 +15,7 @@ exit 0
 "#;
 
 impl World {
-    fn new() -> Self {
+    fn for_hydration() -> Self {
         let mut world = Self::socket_only();
         fs::write(world.path("pi-wrapper.sh"), PI_WRAPPER).unwrap();
         fs::set_permissions(
@@ -35,7 +35,7 @@ impl World {
                 json!(["python3", world.path("zmx.py")]).to_string(),
             ),
         ]);
-        world.start();
+        world.start_hydration();
         world
     }
 
@@ -45,7 +45,7 @@ impl World {
         command
     }
 
-    fn start(&mut self) {
+    fn start_hydration(&mut self) {
         self.start_daemon(&[]);
     }
 
@@ -201,7 +201,7 @@ fn hydration_case(w: &World, since: &str, entries: Vec<Value>, leaf: &str) {
 
 #[test]
 fn two_attach_hydrations_compaction_restart_and_park_do_not_reinject_history() {
-    let mut w = World::new();
+    let mut w = World::for_hydration();
     let mut c = w.client();
     let id = c.seed(&w);
     let base = vec![
@@ -345,7 +345,7 @@ fn two_attach_hydrations_compaction_restart_and_park_do_not_reinject_history() {
 
 #[test]
 fn restart_while_attached_keeps_the_lease_tail_and_hydrates_once_on_return() {
-    let mut w = World::new();
+    let mut w = World::for_hydration();
     let mut c = w.client();
     let id = c.seed(&w);
     let base = vec![
@@ -384,7 +384,7 @@ fn restart_while_attached_keeps_the_lease_tail_and_hydrates_once_on_return() {
 
 #[test]
 fn a_pi_branch_change_is_notice_then_append_and_paging_stays_stable() {
-    let mut w = World::new();
+    let mut w = World::for_hydration();
     let mut c = w.client();
     let id = c.seed(&w);
     let base = vec![
@@ -471,7 +471,7 @@ fn a_pi_branch_change_is_notice_then_append_and_paging_stays_stable() {
 
 #[test]
 fn an_oversized_hydration_fails_with_one_notice_and_leaves_the_agent_idle() {
-    let w = World::new();
+    let w = World::for_hydration();
     let mut c = w.client();
     let id = c.seed(&w);
     let base = vec![

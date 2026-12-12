@@ -1,14 +1,13 @@
 //! Images and Mermaid diagrams through kitty Unicode placeholders, and the
 //! text fallbacks when graphics are off or rendering fails.
 
+use super::plain;
+use crate as demi_render;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use demi_render::TranscriptView;
 use demi_render::graphics::{Kitty, is_image_row};
 use demi_render::model::{Image, Item, ItemBody, Tool, ToolKind, ToolOut, ToolStatus};
-#[path = "support/plain.rs"]
-mod plain_support;
-use plain_support::plain;
 use ratatui::text::Line;
 
 const KITTY: Kitty = Kitty {

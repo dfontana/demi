@@ -1,6 +1,6 @@
 //! Focused protocol-6 CLI wire/output checks with an exact socket peer.
 //! No harness process or fixture compatibility path is involved.
-mod common;
+use crate::common;
 
 use common::{BIN, World};
 use demi_protocol::PROTOCOL_VERSION;
@@ -97,6 +97,10 @@ fn script(world: &World, args: &[&str], steps: Vec<Step>, identity: bool) -> Out
             }
             writeln!(stream, "{response}").unwrap();
         }
+        // Do not close on the last expected request: a duplicate mutation
+        // could otherwise be an unobserved write to a closing socket.
+        let mut extra = String::new();
+        assert_eq!(reader.read_line(&mut extra).unwrap(), 0, "{extra}");
     });
     let mut cmd = world.cmd(BIN);
     if identity {
@@ -178,6 +182,38 @@ fn typed_send_and_configuration_keep_modes_identity_and_output() {
         false,
     );
     assert_eq!(stdout(&out), "worker: model fake/fake-2 · thinking low\n");
+}
+
+#[test]
+fn remove_binds_aliases_once_and_removes_the_joiner_before_the_creator() {
+    let w = World::socket_only();
+    let mut creator = row("lead", "AAA", "parked");
+    let mut joiner = row("review", "BBB", "parked");
+    for agent in [&mut creator, &mut joiner] {
+        agent["workspaceId"] = json!("shared");
+        agent["workspaceCreator"] = json!("AAA");
+    }
+    let out = script(
+        &w,
+        &["agent", "remove", "lead", "review", "AAA"],
+        vec![
+            resolved("lead", creator.clone()),
+            resolved("review", joiner),
+            resolved("AAA", creator),
+            (
+                "agents.remove",
+                json!({"id":"BBB","workspace":"keep"}),
+                Ok(json!({"workspaceForgotten":false})),
+            ),
+            (
+                "agents.remove",
+                json!({"id":"AAA","workspace":"forget"}),
+                Ok(json!({"workspaceForgotten":true})),
+            ),
+        ],
+        false,
+    );
+    assert_eq!(stdout(&out), "review: removed\nlead: removed\n");
 }
 
 #[test]

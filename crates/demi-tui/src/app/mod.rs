@@ -1628,6 +1628,12 @@ fn repaint_all(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Res
 }
 
 fn prewarm_common_syntax() {
+    // Short-lived PTYs can exercise the same renderer with cold grammars.
+    // Do not compile four unused languages for every independent session.
+    #[cfg(feature = "integration-test-support")]
+    if test_support::LAZY_SYNTAX.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     // two-face's SyntaxSet and common grammar first-use work are initialized
     // away from the UI thread. Timings and exclusions are documented in the
     // crate README; this deliberately makes no first-paint budget claim.
@@ -2427,7 +2433,10 @@ impl App {
             self.transcript.frame_images = self.transcript.view.visible_images(height);
             self.transcript.frame_live = Some(self.transcript.view.image_ids());
         }
-        let visible = self.transcript.view.visible(height);
+        let mut visible = self.transcript.view.visible(height);
+        if let Some(heading) = self.pending_heading().and_then(|row| visible.get_mut(row)) {
+            heading.style = heading.style.not_reversed().underlined();
+        }
         frame.render_widget(Paragraph::new(Text::from(visible)), inner);
         if self
             .transcript_drag
@@ -2723,6 +2732,8 @@ mod modal_tests;
 #[cfg(test)]
 #[path = "regressions.rs"]
 mod regressions;
+#[cfg(any(test, feature = "integration-test-support"))]
+pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {

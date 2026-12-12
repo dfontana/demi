@@ -10,14 +10,14 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
+use crate::common;
+use common::{
+    BIN, Client, WAIT, World, ensure_director, pi_pid, sql, wait, wait_for, wait_for_child_exit,
+};
 use demi_protocol::{PROTOCOL_VERSION, daemon::RpcError};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
-mod common;
-use common::{
-    BIN, Client, WAIT, World, ensure_director, pi_pid, sql, wait, wait_for, wait_for_child_exit,
-};
 
 #[test]
 fn limits_queue_fifo_survives_restart_and_drains_on_park() {
@@ -473,19 +473,19 @@ fn rate_limited_director_relaunches_on_owner_send_at_full_capacity() {
     c.idle(&queued);
 }
 
-#[path = "capacity/mod.rs"]
+#[path = "../capacity/mod.rs"]
 mod capacity_cases;
-#[path = "delivery/mod.rs"]
+#[path = "../delivery/mod.rs"]
 mod delivery_cases;
-#[path = "desktop/mod.rs"]
+#[path = "../desktop/mod.rs"]
 mod desktop_cases;
-#[path = "integration/director_threads.rs"]
+#[path = "../integration/director_threads.rs"]
 mod director_threads_cases;
-#[path = "integration/mod.rs"]
+#[path = "../integration/mod.rs"]
 mod integration_cases;
-#[path = "mcp/mod.rs"]
+#[path = "../mcp/mod.rs"]
 mod mcp_cases;
-#[path = "push/mod.rs"]
+#[path = "../push/mod.rs"]
 mod push_cases;
 
 impl World {
@@ -1121,7 +1121,7 @@ fn cli_rpc_models_configuration_and_session_controls_use_literal_exchanges() {
         json!({"expect":{"type":"compact","customInstructions":"preserve the active plan"},"emit":[{"reply":{"success":true,"data":{"tokensBefore":10,"estimatedTokensAfter":2}}}]}),
     ];
     w.scripted_role("worker", json!({"reusable":reusable,"steps":steps}));
-    w.start();
+    w.start_with_checks();
     let mut c = w.client();
     let id = c.spawn(&w.path("work"), "rpc baseline");
     c.idle(&id);
@@ -3622,7 +3622,7 @@ fn rows_show_the_harness_reported_model_and_thinking_when_none_was_chosen() {
         {"expect":{"type":"set_thinking_level","level":"high"},"emit":[{"reply":{"success":true,"data":{}}}]},
         high_state
     ]}));
-    w.start();
+    w.start_with_checks();
     let mut c = w.client();
     let director = c.id("director.ensure", json!({}));
     let worker = c.spawn(&w.path("work"), "no model chosen");

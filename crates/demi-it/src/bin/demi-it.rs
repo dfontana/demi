@@ -6,6 +6,28 @@ fn main() {
         std::process::exit(code);
     }
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("__daemon-checks") {
+        use std::time::{Duration, Instant};
+        // One clock per real daemon process. Only PushService sees scaled
+        // instants; the shipping two-second settle test runs unchanged.
+        fn push_now(now: Instant) -> Instant {
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let start = *START.get_or_init(|| now);
+            start + now.saturating_duration_since(start) * 20
+        }
+        let result = demi_daemon::Config::from_env()
+            .map(|cfg| {
+                cfg.with_test_checks(Duration::from_millis(100), push_now, || {
+                    eprintln!("demi-it: push sweep drained");
+                })
+            })
+            .and_then(demi_daemon::run);
+        if let Err(error) = result {
+            eprintln!("demi-it: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("__daemon-auto-park-test") {
         let result = demi_daemon::Config::from_env()
             .map(|cfg| cfg.with_idle_park_after_for_test(std::time::Duration::from_millis(500)))
@@ -58,6 +80,9 @@ fn main() {
             peer_failure(&error);
         }
         return;
+    }
+    if args.len() == 1 && std::env::var_os("DEMI_IT_LAZY_SYNTAX").is_some() {
+        demi_tui::use_lazy_syntax();
     }
     std::process::exit(demi::main(args));
 }

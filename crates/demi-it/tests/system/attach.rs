@@ -1,6 +1,13 @@
 //! Attach and lease journeys against the real daemon and exact Pi RPC scripts.
 //! zmx remains a test double; session files are owned by the tests.
+use crate::common;
+use common::{BIN, Client, World, pi_pid, sql, wait, wait_for_child_exit};
 use demi_protocol::PROTOCOL_VERSION;
+use demi_protocol::{
+    delivery::{AgentResult, Delivery},
+    envelope::{format_requests, format_results},
+    interaction::{InteractionRequest, RoutedRequest},
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -8,13 +15,6 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     time::Duration,
-};
-mod common;
-use common::{BIN, Client, World, pi_pid, sql, wait, wait_for_child_exit};
-use demi_protocol::{
-    delivery::{AgentResult, Delivery},
-    envelope::{format_requests, format_results},
-    interaction::{InteractionRequest, RoutedRequest},
 };
 
 const PI_WRAPPER: &str = r#"#!/bin/sh
@@ -47,7 +47,7 @@ exit "${DEMI_TEST_TUI_EXIT:-0}"
 "#;
 
 impl World {
-    fn new() -> Self {
+    fn for_attach() -> Self {
         let mut world = Self::socket_only();
         fs::write(world.path("pi-wrapper.sh"), PI_WRAPPER).unwrap();
         fs::set_permissions(
@@ -71,7 +71,7 @@ impl World {
         world
     }
 
-    fn start(&mut self) {
+    fn start_attach(&mut self) {
         self.start_with_mcp_snapshot(None);
     }
 
@@ -127,7 +127,7 @@ impl Client {
         self.ok("attach.status", json!({"id":id}))
     }
 
-    fn messages(&mut self, id: &str) -> String {
+    fn message_text(&mut self, id: &str) -> String {
         self.ok("transcript.get", json!({"id":id})).to_string()
     }
 
@@ -143,9 +143,9 @@ impl Client {
 
 #[test]
 fn attached_pi_keeps_scoped_output_and_its_lease_blocks_prune() {
-    let mut w = World::new();
+    let mut w = World::for_attach();
     let repo = w.init_repo("attach-storage", "seed", "seed", true);
-    w.start();
+    w.start_attach();
     let mut c = w.client();
     let worker = c.ok(
         "agents.spawn",
@@ -307,9 +307,9 @@ fn option<'a>(argv: &'a [Value], flag: &str) -> &'a str {
 
 #[test]
 fn capacity_is_retained_across_attach_and_a_dormant_attach_cannot_bypass_it() {
-    let mut w = World::new();
+    let mut w = World::for_attach();
     w.config("[limits]\nmax_running = 1\n");
-    w.start();
+    w.start_attach();
     let mut c = w.client();
 
     w.expect_prompt("parked task", "parked result");
@@ -383,8 +383,8 @@ fn capacity_is_retained_across_attach_and_a_dormant_attach_cannot_bypass_it() {
 
 #[test]
 fn immediate_attach_waits_for_prompt_receipt_before_closing_rpc_stdin() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     let gate = w.pi_gate("preflight");
     let task = "preflight task";
@@ -458,8 +458,8 @@ fn immediate_attach_waits_for_prompt_receipt_before_closing_rpc_stdin() {
 
 #[test]
 fn restart_midstream_after_completed_attach_keeps_hydration_and_partial_reply() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("seed", "ready");
     let id = c.spawn(&w.path("work"), "seed");
@@ -548,7 +548,7 @@ fn restart_midstream_after_completed_attach_keeps_hydration_and_partial_reply() 
 
 #[test]
 fn mcp_modes_and_tool_modifiers_survive_launch_resume_attach_and_return() {
-    let mut w = World::new();
+    let mut w = World::for_attach();
     w.start_with_mcp_snapshot(Some("stale-daemon-startup-snapshot"));
     let mut c = w.client();
     add_empty_hydration(&w);
@@ -598,7 +598,9 @@ fn mcp_modes_and_tool_modifiers_survive_launch_resume_attach_and_return() {
             }),
         );
         c.idle(&id);
-        assert!(wait(|| c.messages(&id).contains(&format!("result {name}"))));
+        assert!(wait(|| c
+            .message_text(&id)
+            .contains(&format!("result {name}"))));
         let initial = index * 4;
         assert_eq!(
             w.wait_launches(initial + 1).len(),
@@ -659,8 +661,8 @@ fn mcp_modes_and_tool_modifiers_survive_launch_resume_attach_and_return() {
 
 #[test]
 fn launch_model_and_thinking_survive_park_resume_and_attach() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("model seed", "ready");
     add_empty_hydration(&w);
@@ -669,7 +671,7 @@ fn launch_model_and_thinking_survive_park_resume_and_attach() {
         json!({"task":"model seed","role":"worker","cwd":w.path("work"),"model":"fake/fake-2","thinking":"high"}),
     );
     c.idle(&id);
-    assert!(wait(|| c.messages(&id).contains("ready")));
+    assert!(wait(|| c.message_text(&id).contains("ready")));
     let launched = w.wait_launches(1);
     assert_eq!(
         option(launched[0]["argv"].as_array().unwrap(), "--model"),
@@ -708,8 +710,8 @@ fn launch_model_and_thinking_survive_park_resume_and_attach() {
 
 #[test]
 fn attach_is_a_fenced_single_writer_handoff_and_hydrates_without_replaying_the_task() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("seed task", "headless answer");
     let entries = vec![
@@ -807,13 +809,13 @@ fn attach_is_a_fenced_single_writer_handoff_and_hydrates_without_replaying_the_t
         format!("{generation} reaped\n")
     );
     assert!(wait(|| {
-        let text = c.messages(&id);
+        let text = c.message_text(&id);
         text.contains("headless answer") && text.contains("attached reply")
     }));
     w.expect_prompt("after attach", "post-attach answer");
     c.ok("agents.send", json!({"id":id,"text":"after attach"}));
     c.idle(&id);
-    assert!(c.messages(&id).contains("post-attach answer"));
+    assert!(c.message_text(&id).contains("post-attach answer"));
 
     let launch =
         fs::read_to_string(w.path(&format!("home/state/demi/agents/{id}/events.2.log"))).unwrap();
@@ -833,8 +835,8 @@ fn attach_is_a_fenced_single_writer_handoff_and_hydrates_without_replaying_the_t
 
 #[test]
 fn attached_lease_survives_daemon_restart_and_exit_while_daemon_is_down() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("restart seed", "seed answer");
     let base = vec![
@@ -888,7 +890,7 @@ fn attached_lease_survives_daemon_restart_and_exit_while_daemon_is_down() {
              BEGIN INSERT INTO repeated_attach_writes VALUES (1); END"
         ),
     );
-    w.start();
+    w.start_attach();
     let mut c = w.client();
     // Explicit detach-status requests exercise the live-zmx poll without
     // depending on timer ticks or comparing millisecond timestamps.
@@ -915,10 +917,10 @@ fn attached_lease_survives_daemon_restart_and_exit_while_daemon_is_down() {
             .extension()
             .is_none_or(|extension| extension != "json")
     })));
-    w.start();
+    w.start_attach();
     let mut c = w.client();
     c.completed(&id);
-    assert!(wait(|| c.messages(&id).contains("attached reply")));
+    assert!(wait(|| c.message_text(&id).contains("attached reply")));
     assert_eq!(
         w.wait_launches(3).len(),
         3,
@@ -971,8 +973,8 @@ fn dialog_case(task: &str, native: &str, response: Option<&str>) -> Vec<Value> {
 
 #[test]
 fn default_attach_wait_keeps_pi_input_answerable_and_force_cancels_it() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     let task = "answer this question";
     w.expect_case("worker", dialog_case(task, "native-dialog", Some("blue")));
@@ -1003,7 +1005,7 @@ fn default_attach_wait_keeps_pi_input_answerable_and_force_cancels_it() {
     );
     w.finish(&id);
     c.completed(&id);
-    assert!(c.messages(&id).contains("answered"));
+    assert!(c.message_text(&id).contains("answered"));
 
     let task = "cancel this question";
     w.expect_case("worker", dialog_case(task, "native-force", None));
@@ -1023,8 +1025,8 @@ fn default_attach_wait_keeps_pi_input_answerable_and_force_cancels_it() {
 
 #[test]
 fn interrupt_ends_a_default_attach_wait() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     let task = "interrupt while Pi awaits input";
     w.expect_case("worker", dialog_case(task, "native-interrupt", None));
@@ -1065,8 +1067,8 @@ fn interrupt_ends_a_default_attach_wait() {
 
 #[test]
 fn restart_during_release_fails_without_restarting_the_handoff() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     let gate = w.pi_gate("release");
     let task = "finish before handoff";
@@ -1111,8 +1113,8 @@ fn restart_during_release_fails_without_restarting_the_handoff() {
 
 #[test]
 fn attach_end_reports_the_exit_and_release_ends_a_stuck_lease() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("seed", "ready");
     w.expect_prompt("back", "back response");
@@ -1187,13 +1189,13 @@ fn attach_end_reports_the_exit_and_release_ends_a_stuck_lease() {
     assert_eq!(c.row(&id)["lifecycle"]["state"], "parked");
     fs::remove_file(w.path("home/zmx-list-fail")).unwrap();
     c.ok("agents.send", json!({"id":id,"text":"back"}));
-    assert!(wait(|| c.messages(&id).contains("back response")));
+    assert!(wait(|| c.message_text(&id).contains("back response")));
 }
 
 #[test]
 fn failed_zmx_create_is_recoverable_and_a_list_probe_failure_fails_closed() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("seed", "ready");
     add_empty_hydration(&w);
@@ -1224,7 +1226,7 @@ fn failed_zmx_create_is_recoverable_and_a_list_probe_failure_fails_closed() {
 fn switching_pi_sessions_while_attached_does_not_replace_the_session_ref() {
     // Pi's non-RPC fixture selects this prepared alternate session while
     // attached; Demi must still reopen its own stored SessionRef on return.
-    let mut w = World::new();
+    let mut w = World::for_attach();
     let switched = w.path("home/data/elsewhere/other.jsonl");
     fs::create_dir_all(switched.parent().unwrap()).unwrap();
     fs::write(
@@ -1245,7 +1247,7 @@ fn switching_pi_sessions_while_attached_does_not_replace_the_session_ref() {
         "DEMI_TEST_SWITCH_SESSION".into(),
         switched.to_string_lossy().into_owned(),
     ));
-    w.start();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("seed", "ready");
     w.expect_prompt("after switch", "original session resumed");
@@ -1282,20 +1284,20 @@ fn switching_pi_sessions_while_attached_does_not_replace_the_session_ref() {
         );
     }
     assert!(c.state(&id)["notice"].is_null());
-    let transcript = c.messages(&id);
+    let transcript = c.message_text(&id);
     assert!(
         transcript.contains("ready") && !transcript.contains("another session response"),
         "{transcript}"
     );
     c.ok("agents.send", json!({"id":id,"text":"after switch"}));
     c.idle(&id);
-    assert!(c.messages(&id).contains("original session resumed"));
+    assert!(c.message_text(&id).contains("original session resumed"));
 }
 
 #[test]
 fn late_failed_zmx_creation_cannot_start_a_second_session_writer() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("seed", "ready");
     w.expect_prompt("RPC owns the fence", "RPC response");
@@ -1410,8 +1412,8 @@ fn declare_open_question(w: &World, task: &str, id: &str, title: &str, options: 
 
 #[test]
 fn attached_result_without_bridge_waits_until_lease_returns() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("parent", "parent ready");
     w.expect_prompt("child task", "child result");
@@ -1425,7 +1427,7 @@ fn attached_result_without_bridge_waits_until_lease_returns() {
     drop(bridge);
     c.idle(&child);
     assert!(
-        !c.messages(&parent).contains("<agent-result"),
+        !c.message_text(&parent).contains("<agent-result"),
         "a completed child cannot write to its attached parent"
     );
 
@@ -1439,7 +1441,7 @@ fn attached_result_without_bridge_waits_until_lease_returns() {
     w.finish(&parent);
     c.completed(&parent);
     assert!(wait(|| {
-        let transcript = c.messages(&parent);
+        let transcript = c.message_text(&parent);
         transcript.contains("<agent-result")
             && transcript.contains("child result")
             && transcript.contains("delivery accepted")
@@ -1448,8 +1450,8 @@ fn attached_result_without_bridge_waits_until_lease_returns() {
 
 #[test]
 fn attached_result_claim_is_reoffered_across_disconnect_and_restart_until_ack() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("parent seed", "parent ready");
     w.expect_prompt("child task", "child result");
@@ -1488,7 +1490,7 @@ fn attached_result_claim_is_reoffered_across_disconnect_and_restart_until_ack() 
         "bridge and Rust render identical result bytes"
     );
     assert!(
-        !c.messages(&parent).contains("<agent-result"),
+        !c.message_text(&parent).contains("<agent-result"),
         "demid never writes an attached Pi session"
     );
     assert_ack_refused(&mut c, token(&first), NOT_BRIDGE);
@@ -1520,13 +1522,13 @@ fn attached_result_claim_is_reoffered_across_disconnect_and_restart_until_ack() 
     );
     w.finish(&parent);
     c.completed(&parent);
-    assert!(!c.messages(&parent).contains("<agent-result"));
+    assert!(!c.message_text(&parent).contains("<agent-result"));
 }
 
 #[test]
 fn attached_request_claim_reoffers_until_ack_and_dead_requests_expire_on_restart() {
-    let mut w = World::new();
-    w.start();
+    let mut w = World::for_attach();
+    w.start_attach();
     let mut c = w.client();
     w.expect_prompt("parent seed", "parent ready");
     let parent = c.spawn(&w.path("work"), "parent seed");
@@ -1603,13 +1605,13 @@ fn attached_request_claim_reoffers_until_ack_and_dead_requests_expire_on_restart
 
 #[test]
 fn partial_bridge_acceptance_keeps_other_kind_pending_for_lease_release() {
-    let mut w = World::new();
+    let mut w = World::for_attach();
     w.expect_prompt("parent seed", "parent ready");
     w.expect_prompt("produce a partial result", "partial result");
     let question = "open a partial question";
     declare_open_question(&w, question, "native-partial", "Partial", &["yes", "no"]);
     add_empty_hydration(&w);
-    w.start();
+    w.start_attach();
     let mut c = w.client();
     let parent = c.spawn(&w.path("work"), "parent seed");
     c.idle(&parent);
@@ -1672,9 +1674,9 @@ fn partial_bridge_acceptance_keeps_other_kind_pending_for_lease_release() {
     w.finish(&parent);
     c.completed(&parent);
     assert!(wait(|| c
-        .messages(&parent)
+        .message_text(&parent)
         .contains("pending request received")));
-    assert!(!c.messages(&parent).contains("<agent-result"));
+    assert!(!c.message_text(&parent).contains("<agent-result"));
     assert!(wait(|| request_state() == "delivered"));
     let mut stale = delivery_bridge(&w, &parent);
     assert_ack_refused(&mut stale, token(&reoffered), STALE_TOKEN);

@@ -73,6 +73,8 @@ pub(crate) fn daemon(dir: &Path) -> Arc<Daemon> {
             idle_park_minutes: 20,
             #[cfg(feature = "integration-test-support")]
             idle_park_after_override: None,
+            #[cfg(feature = "integration-test-support")]
+            test_checks: None,
             artifacts: None,
         },
         bus: broadcast::channel(16).0,

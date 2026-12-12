@@ -7,15 +7,13 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::Signal;
 use serde_json::{Value, json};
 
-mod common;
-#[path = "common/pty.rs"]
-mod pty;
+use crate::{common, pty};
 use common::{Client, WAIT, World};
 use common::{pi_pid, process_alive};
 use pty::{ScriptedPeer, TuiPty, kill_pid, terminal_mode, wait_for_world};
 
 impl World {
-    fn new() -> Self {
+    fn for_tui() -> Self {
         let mut world = Self::sandbox();
         fs::write(
             world.path("jj.toml"),
@@ -176,7 +174,7 @@ fn count_bytes(bytes: &[u8], needle: &[u8]) -> usize {
 
 #[test]
 fn closing_the_autostarting_tui_pty_mid_turn_keeps_the_same_daemon_and_pi_launch() {
-    let world = World::new();
+    let world = World::for_tui();
     let prompt = "finish after my terminal disconnects";
     let reply = "turn finished after PTY disconnect";
     let gate = world.pi_gate("the TUI has disconnected before Pi can reply");
@@ -342,16 +340,16 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
 #[test]
 fn nested_leader_popups_escape_and_reject_old_destructive_keys() {
     let (world, peer, mut terminal) = adversarial_world("leader", 28, 110);
-    terminal.key(b"ichord draft\x1b[27u");
+    terminal.send(b"ichord draft\x1b[27u");
     wait_shown(&mut terminal, "chord draft");
 
-    terminal.key(b" ");
+    terminal.send(b" ");
     terminal.wait_for("root leader popup", WAIT, |t| t.shown("o Operations"));
-    terminal.key(b"o");
+    terminal.send(b"o");
     terminal.wait_for("Operations submenu", Duration::from_secs(8), |t| {
         t.shown("Space o · Operations")
     });
-    terminal.key(pty::ESC);
+    terminal.send(pty::ESC);
     terminal.wait_for("Esc closes nested menu", Duration::from_secs(8), |t| {
         !t.shown("Space o · Operations")
             && !t.shown("o Operations")
@@ -363,9 +361,9 @@ fn nested_leader_popups_escape_and_reject_old_destructive_keys() {
     // Old root-level park, kill, delete, repo board and uppercase artifact
     // shortcuts close the root popup as unknown keys, without action.
     for old_key in *b"pkdBA" {
-        terminal.key(b" ");
+        terminal.send(b" ");
         terminal.wait_for("root leader popup", WAIT, |t| t.shown("o Operations"));
-        terminal.key(&[old_key]);
+        terminal.send(&[old_key]);
         terminal.wait_for(
             "old leader shortcut closes popup",
             Duration::from_secs(8),
@@ -375,7 +373,6 @@ fn nested_leader_popups_escape_and_reject_old_destructive_keys() {
                     && !t.shown("Space b · Boards")
             },
         );
-        terminal.collect(Duration::from_millis(200));
         assert!(terminal.shown("chord draft"));
         assert!(!terminal.shown("Kill w1 now?") && !terminal.shown("Delete agent"));
         assert!(!terminal.shown("Agent Board") && !terminal.shown("Repository Boards"));
@@ -389,6 +386,14 @@ fn nested_leader_popups_escape_and_reject_old_destructive_keys() {
     }
 
     quit_case(&world, &mut terminal);
+    // Include requests sent during the final redraw and before clean exit.
+    assert!(peer.interrupts().is_empty() && peer.begins().is_empty());
+    assert!(
+        !peer
+            .calls()
+            .iter()
+            .any(|call| matches!(call.as_str(), "agents.stop" | "agents.remove"))
+    );
 }
 
 #[test]
@@ -509,9 +514,7 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
     terminal.wait_for("help first column", Duration::from_secs(8), |t| {
         t.shown("Keys") && t.shown("leader key") && !t.shown("decline")
     });
-    for _ in 0..60 {
-        terminal.key(b"j");
-    }
+    terminal.send(&[b'j'; 60]);
     terminal.wait_for("help last column", Duration::from_secs(8), |t| {
         t.shown("select request or choice")
             && !t.shown("decline")
@@ -596,7 +599,7 @@ fn backspace_bytes_and_protocol_repeats_edit_once_per_event_across_terminal_susp
     ];
     for phase in ["initial", "resumed"] {
         if phase == "resumed" {
-            terminal.key(b"\x07");
+            terminal.send(b"\x07");
             terminal.wait_for(
                 "external editor sees cooked terminal",
                 Duration::from_secs(8),
@@ -633,7 +636,7 @@ fn backspace_bytes_and_protocol_repeats_edit_once_per_event_across_terminal_susp
             for chunk in chunks {
                 terminal.key(chunk);
             }
-            terminal.key(b"\r");
+            terminal.send(b"\r");
             terminal.wait_for("sent text", Duration::from_secs(8), |_| {
                 peer.sent().len() == before + 1
             });
@@ -650,14 +653,14 @@ fn backspace_bytes_and_protocol_repeats_edit_once_per_event_across_terminal_susp
     }
 
     peer.open_request(ScriptedPeer::text_request("BS", "w1"));
-    terminal.key(b"\x1b[27u\x1b[27u i");
+    terminal.send(b"\x1b[27u\x1b[27u i");
     wait_shown(&mut terminal, "Inbox");
-    terminal.key(b"\r");
+    terminal.send(b"\r");
     terminal.wait_for("inbox editor", Duration::from_secs(8), |t| {
         t.shown("default-BS")
     });
     let inbox_zero_before = title_occurrences(&terminal, 0);
-    terminal.key(b"\x08\x08\x1b[127;1:2u\x1b[127;1:3u\r");
+    terminal.send(b"\x08\x08\x1b[127;1:2u\x1b[127;1:3u\r");
     terminal.wait_for("inbox response", Duration::from_secs(8), |_| {
         peer.responses().len() == 1
     });
@@ -789,7 +792,7 @@ fn bracketed_paste_never_sends_and_idle_ui_does_not_redraw() {
 
 #[test]
 fn paste_stays_with_the_thinking_picker_then_the_selected_composer() {
-    let world = World::new();
+    let world = World::for_tui();
     let draft = format!("{}Ω", "wide界\tword ".repeat(2048));
     world.scripted_role("director", json!({
         "reusable": common::pi_telemetry(),
@@ -1003,6 +1006,12 @@ fn stopped(terminal: &mut TuiPty, message: &str) {
     terminal.wait_for("settled status", Duration::from_secs(8), |t| {
         t.shown(message) && t.footer().starts_with(" □0   ◆")
     });
+}
+
+// Sample real silence on pending Send, unrelated work and a return
+// to idle, not every label change. App tests cover the tick deadline.
+fn stays_stopped(terminal: &mut TuiPty, message: &str) {
+    stopped(terminal, message);
     terminal.collect(Duration::from_millis(150));
     assert!(
         terminal.footer().starts_with(" □0   ◆"),
@@ -1026,12 +1035,12 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     terminal.wait_for("startup project and chat state applied", WAIT, |t| {
         t.shown("New · General") && t.shown("All ·")
     });
-    terminal.key(b"ioriginal\r");
+    terminal.send(b"ioriginal\r");
     terminal.wait_for("send received", Duration::from_secs(8), |_| {
         peer.sent().len() == 1
     });
-    stopped(&mut terminal, "Sending to w1");
-    terminal.key(b" edited while waiting");
+    stays_stopped(&mut terminal, "Sending to w1");
+    terminal.send(b" edited while waiting");
     wait_shown(&mut terminal, "original edited while waiting");
     assert_eq!(peer.sent().len(), 1);
     peer.push_row(json!({"id":"w1","name":"w1","role":"director","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0,"extensionStatus":{"mcp":"MCP ready: 2 servers"}}));
@@ -1049,7 +1058,7 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     assert!(!terminal.footer().contains("Message accepted"));
     animates(&mut terminal, &peer, 0, "");
     assert!(terminal.shown("original edited while waiting"));
-    terminal.key(b"\x03");
+    terminal.send(b"\x03");
     terminal.wait_for("interrupt pending", Duration::from_secs(8), |_| {
         peer.interrupts().len() == 1
     });
@@ -1060,16 +1069,16 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     stopped(&mut terminal, "Interrupt confirmed for w1");
     assert!(terminal.shown("original edited while waiting"));
     peer.push_row(json!({"id":"w2","name":"w2","role":"director","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
-    stopped(&mut terminal, "Interrupt confirmed for w1");
+    stays_stopped(&mut terminal, "Interrupt confirmed for w1");
 
     let mut deep = json!({"id":"deep","name":"deep","role":"worker","depth":2,"parentId":"lead","harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"tool","openRequests":0});
     peer.push_row(deep.clone());
     animates(&mut terminal, &peer, 1, "Interrupt confirmed for w1");
     deep["status"] = json!("idle");
     peer.push_row(deep);
-    stopped(&mut terminal, "Interrupt confirmed for w1");
+    stays_stopped(&mut terminal, "Interrupt confirmed for w1");
 
-    terminal.key(b"\x1b[27u%vdi/name Spinner journey\r");
+    terminal.send(b"\x1b[27u%vdi/name Spinner journey\r");
     terminal.wait_for("session-name control", Duration::from_secs(8), |_| {
         peer.controls().len() == 1
     });
@@ -1083,7 +1092,7 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
         &mut terminal,
         "Updated w1's session name to Spinner journey",
     );
-    terminal.key(b"/name Rejected\r");
+    terminal.send(b"/name Rejected\r");
     terminal.wait_for("second control", Duration::from_secs(8), |_| {
         peer.controls().len() == 2
     });
@@ -1362,6 +1371,23 @@ fn help_mouse_events_cannot_change_the_selected_interrupt_target() {
 }
 
 #[test]
+fn first_rust_fence_is_highlighted_without_speculative_prewarm() {
+    let (world, peer, mut terminal) = adversarial_world("push", 28, 110);
+    terminal.wait_for("live feed", WAIT, |_| {
+        peer.call_count("events.subscribe") == 1
+    });
+    let code = "fn lazy_grammar() {}";
+    let update = json!({"sessionUpdate":"agent_message_chunk","messageId":"fence",
+        "content":{"type":"text","text":format!("```rust\n{code}\n```")}});
+    peer.add_entry(json!({"at":1,"update":update}));
+    peer.event(json!("w1"), json!({"type":"update","data":update}));
+    terminal.wait_for("keyword and function have distinct colors", WAIT, |t| {
+        t.syntax_colors_differ(code, 0, 3)
+    });
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
 fn push_transcript_rows_focus_and_reconnect_do_not_poll_or_duplicate() {
     let (world, peer, mut terminal) = adversarial_world("push", 28, 110);
     terminal.wait_for("first subscriber", Duration::from_secs(8), |t| {
@@ -1445,7 +1471,7 @@ fn graphics_case(mode: &str, expected: &str, kitty: bool) {
     } else {
         match mode {
             "graphics-da1" => terminal.send(b"\x1b[?62;22c"),
-            "graphics-silent" | "graphics-late" => {}
+            "graphics-late" => {}
             "graphics-split-late" | "graphics-abandoned-apc" => terminal.send(b"\x1b_Gi=31;O"),
             "graphics-abandoned-da1" => terminal.send(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;"),
             "graphics-split-da1" => terminal.send(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;"),
@@ -1518,10 +1544,6 @@ fn kitty_graphics_da1_only_keeps_text_placeholders() {
     graphics_case("graphics-da1", "plain", false);
 }
 #[test]
-fn kitty_graphics_silent_terminal_keeps_text_placeholders() {
-    graphics_case("graphics-silent", "plain", false);
-}
-#[test]
 fn kitty_graphics_late_reply_preserves_real_editor_input() {
     graphics_case("graphics-late", "before=31;OKafter", false);
 }
@@ -1544,7 +1566,7 @@ fn kitty_graphics_abandoned_apc_replays_owner_input_while_idle() {
 
 #[test]
 fn external_review_opens_only_unlanded_changes_and_offers_notes_on_return() {
-    let world = &mut World::new();
+    let world = &mut World::for_tui();
     let repo = world.init_repo("review-repo", "seed.txt", "base\n", true);
     // Fetch the repository's own local Git export once. The remote-tracking
     // main stays behind when the local landing bookmark later moves.
@@ -1859,10 +1881,10 @@ fn quitting_during_an_attach_wait_explains_the_retained_lease() {
 
 #[test]
 fn tui_sends_from_editor_and_restores_the_terminal() {
-    let world = World::new();
+    let world = World::for_tui();
     let repo = world.init_repo("repo", "a.txt", "base contents\n", true);
     let capture =
-        include_str!("../../../fixtures/pi/pi-ext-ui-select-answer-then-abort-pending.jsonl");
+        include_str!("../../../../fixtures/pi/pi-ext-ui-select-answer-then-abort-pending.jsonl");
     let question = common::pi_capture(capture, "out", |v| {
         v["type"] == "extension_ui_request" && v["method"] == "select"
     });
@@ -1950,7 +1972,7 @@ fn inbox_custom_answer_stays_focused_and_escape_returns_to_choices() {
 }
 
 fn custom_answer_journey(columns: u16) {
-    let world = World::new();
+    let world = World::for_tui();
     let first_input = world.pi_gate("select acknowledged before custom input opens");
     let options = json!([
         "1. red — Choose red.",
@@ -2027,7 +2049,7 @@ fn tui_starts_the_global_director_and_fresh_sessions_preserve_children_and_histo
 }
 
 fn global_director_journey(director_name: &str) {
-    let world = World::new();
+    let world = World::for_tui();
     if director_name != "director" {
         world.config("[director]\nname = 'Demi'\n");
     }
@@ -2166,7 +2188,7 @@ fn global_director_journey(director_name: &str) {
 }
 
 fn chat_header_project_journey(cols: u16) {
-    let mut world = World::new();
+    let mut world = World::for_tui();
     world.expect_case(
         "worker",
         vec![common::pi_text_exchange("Lead instruction", "Lead reply")],
@@ -2227,7 +2249,7 @@ fn chat_header_project_journey(cols: u16) {
         "the header must not reserve a permanent sidebar:\n{}",
         terminal.screen()
     );
-    terminal.key(b"iAgenda draft");
+    terminal.send(b"iAgenda draft");
     wait_shown(&mut terminal, "Agenda draft");
 
     // Escape returns to Transcript; two Tabs reach Directors and Projects.
@@ -2235,7 +2257,7 @@ fn chat_header_project_journey(cols: u16) {
     terminal.wait_for("director chooser", WAIT, |t| {
         t.shown("Directors") && t.shown("director") && t.shown("zz-Peer")
     });
-    terminal.key(b"j\r");
+    terminal.send(b"j\r");
     terminal.wait_for("peer director selected", WAIT, |t| {
         t.shown("to zz-Peer ·") && !t.shown("Agenda draft")
     });
@@ -2248,7 +2270,7 @@ fn chat_header_project_journey(cols: u16) {
     terminal.wait_for("project chooser", WAIT, |t| {
         t.shown("Projects") && t.shown("General") && t.shown("Lead")
     });
-    terminal.key(b"j\r");
+    terminal.send(b"j\r");
     terminal.wait_for("Lead selected without the director draft", WAIT, |t| {
         t.shown("to Lead ·") && !t.shown("Agenda draft") && !t.shown("Projects")
     });
@@ -2258,7 +2280,7 @@ fn chat_header_project_journey(cols: u16) {
             .contains("Lead instruction")
     );
 
-    terminal.key(b"iLead instruction\r");
+    terminal.send(b"iLead instruction\r");
     terminal.wait_for("lead-only response", WAIT, |t| {
         t.shown("to Lead ·") && t.shown("Lead reply")
     });
@@ -2279,15 +2301,15 @@ fn chat_header_project_journey(cols: u16) {
     terminal.wait_for("collapsed Lead branch", WAIT, |t| {
         t.shown("Projects") && t.shown("▸ Lead") && !t.shown("Nested")
     });
-    terminal.key(b"\x1b[C");
+    terminal.send(b"\x1b[C");
     terminal.wait_for("nested project row", WAIT, |t| {
         t.shown("▾ Lead") && t.shown("Nested")
     });
-    terminal.key(b"j\r");
+    terminal.send(b"j\r");
     terminal.wait_for("deep agent selected from Projects", WAIT, |t| {
         t.shown("to Nested ·") && !t.shown("Agenda draft") && !t.shown("Projects")
     });
-    terminal.key(b"iNested instruction\r");
+    terminal.send(b"iNested instruction\r");
     terminal.wait_for("nested-only response", WAIT, |t| {
         t.shown("to Nested ·") && t.shown("Nested reply")
     });
@@ -2304,7 +2326,7 @@ fn chat_header_project_journey(cols: u16) {
     terminal.wait_for("project chooser for General", WAIT, |t| {
         t.shown("Projects") && t.shown("General") && t.shown("Lead")
     });
-    terminal.key(b"k\r");
+    terminal.send(b"k\r");
     terminal.wait_for("General and the director draft restored", WAIT, |t| {
         t.shown("to director ·") && t.shown("Agenda draft") && !t.shown("Projects")
     });
@@ -2336,7 +2358,7 @@ fn chat_header_switches_projects_and_restores_drafts_at_narrow_and_wide_widths()
 
 #[test]
 fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_draft() {
-    let mut world = World::new();
+    let mut world = World::for_tui();
     let repo = world.init_repo("RailRepo", "seed", "rail", true);
     world.scripted_role(
         "director",
@@ -2455,7 +2477,7 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
 
 #[test]
 fn unavailable_model_picker_leaves_readable_issue_details() {
-    let world = World::new();
+    let world = World::for_tui();
     let mut terminal = TuiPty::spawn(&world, 24, 120, &[]);
     terminal.wait_for("director idle", WAIT, |t| {
         t.shown("to director ·")
@@ -2483,7 +2505,7 @@ fn unavailable_model_picker_leaves_readable_issue_details() {
 
 #[test]
 fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
-    let world = World::new();
+    let world = World::for_tui();
     let gate = world.pi_gate("compact");
     let mut configure_case = vec![pi_reply(
         json!({"type":"set_model","provider":"openai","modelId":"gpt-6-sol"}),
@@ -2566,16 +2588,16 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
     wait_shown(&mut terminal, "sent after external compact");
     terminal.send(b"preserved draft\r");
     terminal.wait_for("normal send refusal retains draft", WAIT, |t| {
-        t.shown("currently compacting") && t.shown("preserved draft")
+        t.shown("currently compacting") && t.inserting("preserved draft")
     });
     terminal.key(b"\r");
     terminal.wait_for("retained draft is sent", Duration::from_secs(12), |t| {
-        t.shown("draft accepted") && !t.shown("Action pending")
+        t.shown("draft accepted") && !t.shown("Action pending") && t.inserting("")
     });
     terminal.send(b"/com");
-    terminal.collect(Duration::from_millis(200));
+    terminal.wait_for("completion draft", WAIT, |t| t.inserting("/com"));
     terminal.send(b"\t");
-    terminal.collect(Duration::from_millis(200));
+    terminal.wait_for("completed token", WAIT, |t| t.inserting("/compact"));
     terminal.send(b"\t");
     terminal.collect(Duration::from_millis(100));
     terminal.key(b"\r");
@@ -2650,7 +2672,7 @@ fn tui_completes_slash_commands_opens_model_picker_and_retains_refused_draft() {
 
 #[test]
 fn tui_compact_keeps_parked_visits_deletion_and_owner_input_live() {
-    let world = World::new();
+    let world = World::for_tui();
     let gate = world.pi_gate("hold owner compaction");
     let reply_gate = world.pi_gate("hold correlated compact reply after Idle");
     world.scripted_role("director", json!({
@@ -2768,7 +2790,7 @@ fn tui_compact_keeps_parked_visits_deletion_and_owner_input_live() {
 
 #[test]
 fn tui_takes_back_the_compaction_queue_without_touching_native_input() {
-    let mut world = World::new();
+    let mut world = World::for_tui();
     let gate = world.pi_gate("hold manual compact during Alt+Up");
     world.start_daemon(&[]);
     let mut owner = world.client();
@@ -2855,7 +2877,7 @@ fn tui_takes_back_the_compaction_queue_without_touching_native_input() {
 
 #[test]
 fn tui_selected_compact_clears_before_reply_and_cannot_run_on_a_second_enter() {
-    let world = World::new();
+    let world = World::for_tui();
     let first = world.pi_gate("compact success");
     let refused = world.pi_gate("compact refusal");
     let edited = world.pi_gate("compact refusal with new draft");
@@ -2952,7 +2974,7 @@ fn tui_selected_compact_clears_before_reply_and_cannot_run_on_a_second_enter() {
 
 #[test]
 fn tui_defers_a_slash_command_until_the_slow_catalog_arrives() {
-    let world = World::new();
+    let world = World::for_tui();
     let gate = world.pi_gate("catalog");
     world.scripted_role(
         "director",
@@ -3041,7 +3063,7 @@ fn choose_project_chat(terminal: &mut TuiPty, name: &str) {
 
 #[test]
 fn tui_parks_kills_with_confirmation_repairs_and_resumes_tree() {
-    let world = World::new();
+    let world = World::for_tui();
     for index in 1..=4 {
         let task = format!("hi-{index}");
         world.expect_prompt(&task, "done");
@@ -3140,7 +3162,7 @@ fn tui_parks_kills_with_confirmation_repairs_and_resumes_tree() {
 
 #[test]
 fn operations_wake_is_promptless_for_only_the_selected_worker() {
-    let mut world = World::new();
+    let mut world = World::for_tui();
     world.config("[limits]\nmax_running = 1\n");
     let gate = world.pi_gate("hold capacity until Wake is visibly queued");
     let mut exchange = common::pi_text_exchange("hold capacity", "released");
@@ -3168,14 +3190,14 @@ fn operations_wake_is_promptless_for_only_the_selected_worker() {
     wait_shown(&mut terminal, "to director ·");
     terminal.send(b"\t\t\r");
     wait_shown(&mut terminal, "▸ Lead");
-    terminal.key(b"j\r");
+    terminal.send(b"j\r");
     wait_shown(&mut terminal, "to Lead ·");
     let wait_for_parked_row = |terminal: &mut TuiPty| {
         // The stop receipt and a different client's row do not prove this
         // TUI has received the parked row it uses for Wake preselection.
-        terminal.key(b" w");
+        terminal.send(b" w");
         wait_shown(terminal, "Lead · parked");
-        terminal.key(b"\x1b[27u");
+        terminal.send(b"\x1b[27u");
         terminal.wait_for("Projects closed, same chat selected", WAIT, |t| {
             !t.shown("Projects") && t.shown("to Lead ·")
         });
@@ -3188,7 +3210,7 @@ fn operations_wake_is_promptless_for_only_the_selected_worker() {
 
     let holder = owner.spawn_named(&world.path("work"), "hold capacity", "Slot holder");
     let release = gate.wait_for_peer();
-    terminal.key(b" oP");
+    terminal.send(b" oP");
     wait_shown(&mut terminal, "Wake Lead: queued for capacity");
     assert_eq!(owner.row(&lead)["lifecycle"]["state"], "queued");
     assert_eq!(owner.row(&child)["lifecycle"]["state"], "parked");
@@ -3202,7 +3224,7 @@ fn operations_wake_is_promptless_for_only_the_selected_worker() {
     wait_for_parked_row(&mut terminal);
     world.assert_script_exit(&lead, 2);
     // CSI-u Shift+p reports a lowercase base key, but must still Wake.
-    terminal.key(b" o\x1b[112;2u");
+    terminal.send(b" o\x1b[112;2u");
     wait_shown(&mut terminal, "Wake Lead: started without a prompt");
     owner.idle(&lead);
     assert_eq!(owner.row(&child)["lifecycle"]["state"], "parked");
@@ -3233,11 +3255,10 @@ fn board_parent_view_is_read_only_at_wide_and_narrow_widths() {
     }));
     for cols in [56, 110] {
         let mut terminal = TuiPty::spawn(&world, 28, cols, &[]);
-        wait_shown(&mut terminal, "director");
-        terminal.collect(Duration::from_millis(1100));
+        wait_shown(&mut terminal, "to director ·");
         terminal.send(b" ba");
         wait_shown(&mut terminal, "Shared status schema");
-        terminal.key(b"\r");
+        terminal.send(b"\r");
         wait_shown(&mut terminal, "Status can be absent.");
         wait_shown(&mut terminal, "board-author");
         terminal.send(b"iDO-NOT-SEND\r");
@@ -3264,7 +3285,7 @@ fn board_parent_view_is_read_only_at_wide_and_narrow_widths() {
 /// clean stale parked creator, and refuses a running worker.
 #[test]
 fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_one() {
-    let world = World::new();
+    let world = World::for_tui();
     let repo = world.init_repo("repo", "a.txt", "base contents\n", true);
     let names = ["a1-busy", "a2-keep", "a3-forget", "a4-delete"];
     for name in names {
@@ -3354,7 +3375,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     ] {
         wait_shown(&mut terminal, text);
     }
-    terminal.key(b"x");
+    terminal.send(b"x");
     terminal.wait_for("kept row removed", Duration::from_secs(15), |t| {
         !t.shown("to a2-keep ·")
     });
@@ -3368,7 +3389,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     ] {
         wait_shown(&mut terminal, text);
     }
-    terminal.key(b"x");
+    terminal.send(b"x");
     terminal.wait_for("forgotten row removed", Duration::from_secs(15), |t| {
         !t.shown("to a3-forget ·")
     });
@@ -3379,7 +3400,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     for text in ["Deleted a4-delete.", "directory and cache deleted"] {
         wait_shown(&mut terminal, text);
     }
-    terminal.key(b"x");
+    terminal.send(b"x");
     terminal.wait_for("deleted row removed", Duration::from_secs(15), |t| {
         !t.shown("to a4-delete ·")
     });
@@ -3410,7 +3431,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
 
 #[test]
 fn tui_separates_board_scopes_and_assigns_multiple_repositories_at_creation() {
-    let mut world = World::new();
+    let mut world = World::for_tui();
     let alpha = world.init_repo("Alpha", "seed", "alpha", true);
     let beta = world.init_repo("Beta", "seed", "beta", true);
     world.start_daemon(&[]);
@@ -3510,7 +3531,7 @@ fn tui_separates_board_scopes_and_assigns_multiple_repositories_at_creation() {
 
 #[test]
 fn tui_launches_named_peer_switches_transcripts_and_preserves_primary_without_pausing_it() {
-    let mut world = World::new();
+    let mut world = World::for_tui();
     world.scripted_role(
         "director",
         json!({
@@ -3666,7 +3687,7 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
     const KILL: &str = "Kill w1 now?";
     const WAITING: &str = "Waiting for pending command.";
 
-    let world = World::new();
+    let mut world = World::for_tui();
     let idle_probe = world.pi_gate("post-turn worker idle probe");
     let levels = world.pi_gate("hold worker thinking choices");
     let configure = world.pi_gate("hold worker set_thinking_level reply");
@@ -3698,6 +3719,7 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
             high_state
         ]
     }));
+    world.start_with_checks();
     world.ok(&["agent", "dispatch", "start thinking worker"]);
     let worker = world.idle("w1");
     let worker_log = world
@@ -3825,7 +3847,7 @@ fn tui_tree_park_and_unpark_have_no_fallback_to_earlier_tree_or_single_agent_cal
 fn tui_tree_parks_and_unparks_only_settled_scoped_workers_without_releasing_held_text() {
     use demi_protocol::daemon::RpcError;
 
-    let mut world = World::new();
+    let mut world = World::for_tui();
     let limits = |n| format!("[limits]\nmax_running = {n}\nwriters_per_repo = {n}\n");
     world.config(limits(1));
     world.expect_case(
@@ -3857,7 +3879,7 @@ fn tui_tree_parks_and_unparks_only_settled_scoped_workers_without_releasing_held
             )],
         );
     }
-    world.start_daemon(&[]);
+    world.start_with_checks();
     let mut owner = world.client();
     let director = common::ensure_director(&mut owner);
     let peer = owner.id("director.create", json!({"name":"zz-Peer"}));
@@ -4028,7 +4050,7 @@ fn tui_tree_parks_and_unparks_only_settled_scoped_workers_without_releasing_held
 
 #[test]
 fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
-    let mut world = World::new();
+    let mut world = World::for_tui();
     let compact = world.pi_gate("both live idle compacts reached Pi");
     world.expect_case("worker", vec![json!({"expect":{"type":"compact"},"emit":[
         {"wait":compact.path()},
@@ -4191,7 +4213,7 @@ fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
 
 #[test]
 fn tui_hydrates_another_chat_while_send_waits_for_pi() {
-    let world = World::new();
+    let world = World::for_tui();
     let gate = world.pi_gate("hold Send in Pi preflight compaction");
     let mut original = common::pi_text_exchange("original prompt", "original reply");
     original["emit"].as_array_mut().unwrap().splice(
