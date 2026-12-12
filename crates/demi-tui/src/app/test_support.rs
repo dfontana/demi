@@ -121,16 +121,16 @@ struct FakeJob {
     gate: Option<Receiver<()>>,
 }
 impl ActionJob for FakeJob {
-    fn prepare(&mut self) -> OperationResult<ForegroundAction> {
+    fn prepare(&mut self) -> OperationResult<PreparedAction> {
         self.events.send("prepare").unwrap();
         if let Some(gate) = self.gate.take() {
             let _ = gate.recv();
         }
         let events = self.events.clone();
-        Ok(Box::new(move || {
+        Ok(PreparedAction::Foreground(Box::new(move || {
             events.send("foreground").unwrap();
             Ok(())
-        }))
+        })))
     }
     fn finish(&mut self, result: Result<(), String>) -> OperationResult<ActionOutput> {
         self.events.send("finish").unwrap();

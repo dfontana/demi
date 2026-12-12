@@ -15,7 +15,7 @@ use demi_protocol::{
     daemon::RpcError,
     ids::AgentId,
 };
-use demi_tui::{ActionOutput, OperationError, OperationResult};
+use demi_tui::{ActionOutput, OperationError, OperationResult, PreparedAction};
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
 
 /// Begin an attach lease, run the daemon-provided argv directly with inherited
@@ -237,26 +237,18 @@ impl TuiAttach {
 }
 
 impl demi_tui::ActionJob for TuiAttach {
-    fn prepare(&mut self) -> OperationResult<demi_tui::ForegroundAction> {
+    fn prepare(&mut self) -> OperationResult<PreparedAction> {
         let mut client = Client::connect(&self.paths).map_err(OperationError::NotAttempted)?;
         let (lease_id, result) =
             begin(&mut client, &self.id, false).map_err(crate::host::operation_error)?;
         self.lease = Some((client, lease_id));
         match result {
-            Ok(result) => Ok(Box::new(move || execute(&result))),
-            Err(error) => {
-                // A lease ID was returned even though the foreground argv
-                // couldn't be decoded; preserve end and its result.
-                match self.finish(Err(error))? {
-                    ActionOutput::Attach {
-                        state: LeaseState::Completed,
-                        detail,
-                        ..
-                    } => Err(OperationError::Refused(detail)),
-                    ActionOutput::Attach { detail, .. } => Err(OperationError::Unconfirmed(detail)),
-                    _ => unreachable!("finish with an attach lease only returns an attach result"),
-                }
-            }
+            Ok(result) => Ok(PreparedAction::Foreground(Box::new(move || {
+                execute(&result)
+            }))),
+            // We already have a lease. Preserve the handback receipt even
+            // though there is no usable command to run in the terminal.
+            Err(error) => self.finish(Err(error)).map(PreparedAction::Done),
         }
     }
 

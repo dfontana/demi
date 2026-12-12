@@ -234,12 +234,19 @@ pub trait Host {
     fn presence(&mut self, presence: TuiPresenceParams) -> Result<(), String>;
 }
 
+/// Preparation can itself finish a compound action (e.g. hand a
+/// partially decoded lease back) without suspending the terminal.
+pub enum PreparedAction {
+    Foreground(ForegroundAction),
+    Done(ActionOutput),
+}
+
 /// A host action that may wait, e.g. attach waiting for a turn to settle.
 /// Pushed updates, hydration and interrupts continue meanwhile.
 pub trait ActionJob: Send {
     /// May block. Only the returned interactive foreground command runs with
     /// the terminal suspended.
-    fn prepare(&mut self) -> OperationResult<ForegroundAction>;
+    fn prepare(&mut self) -> OperationResult<PreparedAction>;
     /// Called once with the foreground command's result, without retries
     /// (e.g. the lease notification or a draft to offer on viewer return).
     fn finish(&mut self, result: Result<(), String>) -> OperationResult<ActionOutput>;

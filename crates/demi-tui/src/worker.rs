@@ -25,8 +25,8 @@ use demi_protocol::project::SeeLeadRepliesParams;
 
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    OperationError, OperationResult, PickerKind, ReceiptTransport, RemoveChoice, Snapshot,
-    Submission, Subscription, TreeJob, TreeOperation, TreeReceipt,
+    OperationError, OperationResult, PickerKind, PreparedAction, ReceiptTransport, RemoveChoice,
+    Snapshot, Submission, Subscription, TreeJob, TreeOperation, TreeReceipt,
 };
 use crate::files::{self, Entry, Source};
 
@@ -605,7 +605,8 @@ pub(crate) fn spawn_action(mut job: Box<dyn ActionJob>) -> Result<Receiver<Actio
     let (tx, events) = mpsc::channel();
     spawn_named("demi-action", "host action", move || {
         let done = match job.prepare() {
-            Ok(foreground) => {
+            Ok(PreparedAction::Done(output)) => Ok(output),
+            Ok(PreparedAction::Foreground(foreground)) => {
                 let (result_tx, result) = mpsc::channel();
                 if tx.send(ActionEvent::Ready(foreground, result_tx)).is_err() {
                     return;

@@ -12,8 +12,8 @@ mod worker;
 
 pub use app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    InputReporter, OperationError, OperationResult, ReceiptTransport, ReviewNotes, Snapshot,
-    Subscription, TreeOperation, TreeReceipt, resume_all_order, run,
+    InputReporter, OperationError, OperationResult, PreparedAction, ReceiptTransport, ReviewNotes,
+    Snapshot, Subscription, TreeOperation, TreeReceipt, resume_all_order, run,
 };
 pub use terminal::with_terminal_suspended;
 

@@ -25,6 +25,67 @@ fn pre_dispatch_rejection_is_known_but_generic_daemon_refusal_is_not() {
 }
 
 #[test]
+fn invalid_foreground_attach_preserves_the_confirmed_handback() {
+    use demi_tui::ActionJob;
+
+    let tmp = socket_test_dir();
+    let paths = Paths {
+        runtime: tmp.path().join("rt"),
+        state: tmp.path().join("state"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir(&paths.runtime).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for (method, result) in [
+            (
+                "hello",
+                json!({"daemonVersion":"fixture","protocolVersion":PROTOCOL_VERSION,"capabilities":[]}),
+            ),
+            (method::ATTACH_BEGIN, json!({"leaseId":"L-1"})),
+            (
+                method::ATTACH_END,
+                json!({
+                    "leaseId":"L-1","state":"completed","zmxSession":"session","startedAt":1
+                }),
+            ),
+        ] {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method);
+            if method == method::ATTACH_END {
+                assert_eq!(request["params"]["leaseId"], "L-1");
+            }
+            writeln!(
+                stream,
+                "{}",
+                json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+            )
+            .unwrap();
+        }
+        assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+    });
+    let result = crate::attach::TuiAttach::new(paths, AgentId("target".into())).prepare();
+    peer.join().unwrap();
+    let Ok(demi_tui::PreparedAction::Done(demi_tui::ActionOutput::Attach {
+        state: demi_protocol::attach::LeaseState::Completed,
+        command_failed: true,
+        detail,
+    })) = result
+    else {
+        panic!("lost the confirmed handback");
+    };
+    assert!(detail.contains("invalid attach.begin response"), "{detail}");
+}
+
+#[test]
 fn chat_writes_keep_admission_evidence_and_never_replay_a_lost_reply() {
     let tmp = socket_test_dir();
     let paths = Paths {

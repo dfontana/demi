@@ -22,8 +22,8 @@ mod tree_ops;
 
 pub use host::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    InputReporter, OperationError, OperationResult, ReceiptTransport, ReviewNotes, Snapshot,
-    Subscription, TreeOperation, TreeReceipt,
+    InputReporter, OperationError, OperationResult, PreparedAction, ReceiptTransport, ReviewNotes,
+    Snapshot, Subscription, TreeOperation, TreeReceipt,
 };
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;

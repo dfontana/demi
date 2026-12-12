@@ -255,8 +255,9 @@ impl Job {
 }
 
 impl ActionJob for Job {
-    fn prepare(&mut self) -> demi_tui::OperationResult<ForegroundAction> {
+    fn prepare(&mut self) -> demi_tui::OperationResult<demi_tui::PreparedAction> {
         self.prepare_viewer()
+            .map(demi_tui::PreparedAction::Foreground)
             .map_err(demi_tui::OperationError::NotAttempted)
     }
 
