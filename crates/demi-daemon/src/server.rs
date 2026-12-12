@@ -2009,6 +2009,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_lifecycle_refusals_have_positive_evidence_on_the_wire() {
+        use crate::daemon::test_support::{record, scratch_daemon};
+        use demi_protocol::agent::{Lifecycle, Role};
+
+        let (temp, d) = scratch_daemon();
+        let mut director = record("director".into());
+        director.role = Role::Director;
+        director.spec.role = Role::Director;
+        director.lifecycle = Lifecycle::Queued;
+        d.reg.insert_agent(&director).unwrap();
+        let mut repair = record("repair-target".into());
+        repair.role = Role::Director;
+        repair.spec.role = Role::Director;
+        repair.lifecycle = Lifecycle::Interrupted { reason: None };
+        d.reg.insert_agent(&repair).unwrap();
+        d.reg.insert_launch(&repair.id, 1).unwrap();
+        assert!(
+            d.reg
+                .begin_panel_intent(&repair.id, 1, "pending-job")
+                .unwrap()
+        );
+
+        let (server, mut client) = connected_rpc(d.clone(), temp.path().join("stop.sock")).await;
+        assert!(
+            rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":0, "method":rpc_method::HELLO,
+                    "params":{"client":"tui", "protocolVersion":PROTOCOL_VERSION}}),
+            )
+            .await
+            .error
+            .is_none()
+        );
+        for (index, (method, params, code, message, evidence)) in [
+            (
+                rpc_method::AGENTS_STOP,
+                json!({"id":director.id, "mode":"park"}),
+                RpcError::REFUSED,
+                "directors never park; use `demi agent stop --kill <director>` only when you intend to stop one",
+                Some(NoEffect::Refused),
+            ),
+            (
+                rpc_method::AGENTS_RESUME,
+                json!({"id":director.id}),
+                RpcError::REFUSED,
+                "the agent is not stopped",
+                Some(NoEffect::Refused),
+            ),
+            (
+                rpc_method::AGENTS_RESUME,
+                json!({"id":director.id, "requireEligible":true}),
+                RpcError::NOT_ELIGIBLE,
+                "agent is no longer interrupted or rate-limited with no live writer",
+                None,
+            ),
+            (
+                rpc_method::AGENTS_STOP,
+                json!({"id":repair.id, "mode":"park"}),
+                RpcError::REFUSED,
+                "panel job in progress or outcome unknown; settle or stop its writer",
+                Some(NoEffect::Refused),
+            ),
+            (
+                rpc_method::AGENTS_RESUME,
+                json!({"id":repair.id, "repair":true}),
+                RpcError::REFUSED,
+                "panel job lacks settlement or exact writer proof",
+                None,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":index + 1, "method":method, "params":params}),
+            )
+            .await;
+            let error = response.error.expect(method);
+            assert_eq!(error.code, code, "{method}");
+            assert_eq!(error.message, message, "{method}");
+            assert_eq!(error.no_effect, evidence, "{method}");
+        }
+        for target in [&director, &repair] {
+            let current = d.reg.require_agent(&target.id).unwrap();
+            assert_eq!(current.lifecycle, target.lifecycle);
+            assert!(current.stop_intent.is_none());
+            assert!(d.reg.held_prompts(&target.id).unwrap().is_empty());
+        }
+        assert!(d.reg.queue().unwrap().is_empty());
+        assert!(d.reg.latest_launch(&director.id).unwrap().is_none());
+        assert_eq!(d.reg.latest_launch(&repair.id).unwrap().unwrap().n, 1);
+        assert_eq!(d.reg.panel_intent().unwrap().unwrap().2, "pending-job");
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn guarded_tree_skip_keeps_its_code_and_owner_denial_has_evidence() {
         use crate::daemon::test_support::{record, scratch_daemon};
 

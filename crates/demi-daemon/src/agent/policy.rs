@@ -1,7 +1,7 @@
 //! Actor-time command admission. Server caller authority, launch reservation,
 //! and the receipts for admitted operations are separate decisions.
 
-use super::{Actor, AttachBeginError, Cmd, DIRECTOR_ATTACH_REFUSAL, reply_error};
+use super::{AGENT_STOPPING, Actor, AttachBeginError, Cmd, DIRECTOR_ATTACH_REFUSAL, reply_error};
 use crate::attach::Lease;
 use crate::registry::AgentRecord;
 use demi_adapters::driver::Idle;
@@ -210,6 +210,15 @@ impl Cmd {
     }
 }
 
+/// A lifecycle check can prove a refusal, but a failed lookup cannot.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum LifecycleGateError {
+    #[error("{0}")]
+    Refused(&'static str),
+    #[error("{0}")]
+    Lookup(String),
+}
+
 /// Proof sent by the admission gates before an operation can take effect.
 /// Never sent from the admitted handler's receipt or transport paths.
 #[derive(Debug, PartialEq, Eq)]
@@ -283,8 +292,66 @@ impl Actor {
             c.reject("unpark requires Tree eligibility", &mut rejected);
             return;
         }
-        drop(rejected);
-        self.run_command(c, guarded, fenced).await;
+        // Plain lifecycle commands don't go through the Tree check. Give
+        // their known early refusals proof here, after both writer fences.
+        match c {
+            Cmd::Stop {
+                mode: mode @ StopMode::Park,
+                reply,
+            } if !guarded => match self.park_role_gate() {
+                Ok(()) => {
+                    drop(rejected);
+                    self.park_admitted(reply).await;
+                }
+                Err(LifecycleGateError::Refused(reason)) => {
+                    Cmd::Stop { mode, reply }.reject(reason, &mut rejected);
+                }
+                Err(LifecycleGateError::Lookup(error)) => reply_error(reply, error),
+            },
+            Cmd::Resume { repair, reply } if !guarded => match self.resume_target() {
+                Ok(record) => {
+                    drop(rejected);
+                    let _ = reply.send(self.resume_admitted(&record, repair).await);
+                }
+                Err(LifecycleGateError::Refused(reason)) => {
+                    Cmd::Resume { repair, reply }.reject(reason, &mut rejected);
+                }
+                Err(LifecycleGateError::Lookup(error)) => reply_error(reply, error),
+            },
+            c => {
+                drop(rejected);
+                self.run_command(c, guarded, fenced).await;
+            }
+        }
+    }
+
+    pub(super) fn park_role_gate(&self) -> Result<(), LifecycleGateError> {
+        let record = self.record().map_err(LifecycleGateError::Lookup)?;
+        if record.role == Role::Director {
+            return Err(LifecycleGateError::Refused(
+                "directors never park; use `demi agent stop --kill <director>` only when you intend to stop one",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn resume_target(&self) -> Result<AgentRecord, LifecycleGateError> {
+        if self.conn.is_some() {
+            // A rate-limit stop shows `stopped` before Pi has exited.
+            return Err(LifecycleGateError::Refused(if self.stopping.is_some() {
+                AGENT_STOPPING
+            } else {
+                "the agent is running"
+            }));
+        }
+        let record = self.record().map_err(LifecycleGateError::Lookup)?;
+        if matches!(
+            record.lifecycle,
+            Lifecycle::Attached | Lifecycle::Queued | Lifecycle::Starting
+        ) {
+            return Err(LifecycleGateError::Refused("the agent is not stopped"));
+        }
+        Ok(record)
     }
 
     fn tree_ineligibility(&self, gate: TreeGate) -> Option<&'static str> {

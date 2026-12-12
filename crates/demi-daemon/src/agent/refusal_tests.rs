@@ -297,6 +297,37 @@ async fn tree_skip_precedes_idle_reset_and_attach_precedes_the_panel_fence() {
 }
 
 #[tokio::test]
+async fn direct_resume_with_a_live_writer_refuses_before_trying_to_relaunch() {
+    let mut w = ConnectedActor::new("resume-live");
+    let a = &mut w.actor;
+    for expected in ["the agent is running", AGENT_STOPPING] {
+        if expected == AGENT_STOPPING {
+            // The row is already Stopped, but its rate-limited writer is
+            // still connected. Its stop must beat any decision from the row.
+            a.begin_rate_limit_stop();
+        }
+        let (reply, receipt) = oneshot::channel();
+        let (cmd, rejected) = rpc_command(
+            Cmd::Resume {
+                repair: false,
+                reply,
+            },
+            false,
+        );
+        a.command(cmd).await;
+        assert_eq!(
+            rejected.await.unwrap(),
+            AdmissionRejection::Refused(expected)
+        );
+        assert!(receipt.await.is_err());
+        assert!(a.d.reg.queue().unwrap().is_empty());
+        assert_eq!(a.d.reg.latest_launch(&a.id).unwrap().unwrap().n, 1);
+    }
+    assert!(w.encoded.lock().unwrap().is_empty());
+    assert!(crate::journal::read_log(&w.journal, 0).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn repair_may_cross_the_panel_gate_only_for_its_dormant_generation() {
     for (live, matching_generation) in [(true, true), (false, false), (false, true)] {
         let mut w = ConnectedActor::new("repair");

@@ -59,22 +59,29 @@ impl Actor {
         reply: Option<oneshot::Sender<Result<()>>>,
         guarded_park: bool,
     ) {
-        if mode == StopMode::Park {
-            match self.record() {
-                Ok(record) if record.role == Role::Director => {
-                    answer(
-                        reply,
-                        Err("directors never park; use `demi agent stop --kill <director>` only when you intend to stop one".into()),
-                    );
-                    return;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    answer(reply, Err(error));
-                    return;
-                }
-            }
+        if mode == StopMode::Park
+            && let Err(error) = self.park_role_gate()
+        {
+            answer(reply, Err(error.to_string()));
+            return;
         }
+        self.stop_admitted(mode, auto_park, reply, guarded_park)
+            .await;
+    }
+
+    /// Ordinary Park has already checked the role at command admission.
+    pub(super) async fn park_admitted(&mut self, reply: oneshot::Sender<Result<()>>) {
+        self.stop_admitted(StopMode::Park, None, Some(reply), false)
+            .await;
+    }
+
+    async fn stop_admitted(
+        &mut self,
+        mode: StopMode,
+        auto_park: Option<AutoPark>,
+        reply: Option<oneshot::Sender<Result<()>>>,
+        guarded_park: bool,
+    ) {
         if self.conn.is_none() {
             match self.d.cancel_queued(&self.id, mode) {
                 Ok(true) => {
