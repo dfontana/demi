@@ -145,6 +145,9 @@ impl Actor {
         }
     }
 
+    /// Route both direct refusal and pipe completion through the same tag.
+    /// Only an answer commits on write. A successful prompt/control write
+    /// keeps its caller pending for the matching harness receipt.
     pub(super) fn write_receipt(&mut self, tag: WriteTag, result: Result<()>) {
         match tag {
             WriteTag::Answer(native) => {
@@ -171,8 +174,10 @@ impl Actor {
                 }
             }
             WriteTag::Control(id) => {
-                if let Err(error) = result {
-                    self.fail_control_write(&id, error);
+                if let Err(error) = result
+                    && let Some(pending) = self.receipts.controls.remove(&id)
+                {
+                    self.fail_pending_control(pending, error);
                 }
             }
         }
@@ -436,12 +441,12 @@ impl Actor {
             self.stats_at = Some(Instant::now());
             let _ = self.write_cmd(HarnessCommand::GetStats).await;
         }
-        let ready = self.ready_for_post_record_actions();
+        let ready = self.runtime().ready_for_post_record_actions();
         if ready && std::mem::take(&mut self.want_diffstat) {
             self.snapshot_diffstat().await;
         }
         if ready
-            && !self.compacting()
+            && !self.runtime().compacting
             && let Some(s) = self.stopping.as_mut()
             && s.mode == StopMode::Park
             && !s.escalated

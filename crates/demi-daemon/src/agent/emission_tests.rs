@@ -53,7 +53,11 @@ fn readiness_policies_differ_on_driver_input_and_pending_prompts() {
             ..FakeDriver::default()
         }) as Box<dyn Driver>);
         assert_eq!(a.runtime().ready_for_new_turn(), expected.0, "busy={busy}");
-        assert_eq!(a.ready_for_post_record_actions(), expected.1, "busy={busy}");
+        assert_eq!(
+            a.runtime().ready_for_post_record_actions(),
+            expected.1,
+            "busy={busy}"
+        );
     }
 }
 

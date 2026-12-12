@@ -139,6 +139,8 @@ async fn runtime_distinguishes_actionable_dialogs_from_stale_wait_status() {
     let runtime = a.runtime();
     assert!(runtime.holds_deliveries(false));
     assert!(!runtime.busy_for_notifications(false));
+    assert!(runtime.retirement_blocked());
+    assert!(runtime.park_needs_interrupt());
     assert!(!runtime.park_idle_candidate());
     assert!(!runtime.ready_for_post_record_actions());
 }
@@ -156,6 +158,8 @@ async fn runtime_distinguishes_a_turn_receipt_from_an_unrelated_control() {
     assert!(!runtime.park_idle_candidate());
     assert!(!runtime.holds_deliveries(false));
     assert!(runtime.ready_for_new_turn());
+    assert!(!runtime.manual_compaction_blocked());
+    assert!(!runtime.retirement_blocked());
 
     a.receipts.controls.clear();
     a.receipts.controls.insert(
@@ -193,6 +197,8 @@ async fn runtime_keeps_distinct_status_rules_for_attach_park_and_drain() {
     w.actor.status = RunStatus::Error;
     let runtime = w.actor.runtime();
     assert!(runtime.compaction_drain_barriers_clear());
+    assert!(runtime.manual_compaction_blocked());
+    assert!(runtime.park_needs_interrupt());
     assert!(!runtime.ready_for_new_turn());
     assert!(!runtime.holds_deliveries(false));
     assert!(!runtime.attach_idle_candidate());

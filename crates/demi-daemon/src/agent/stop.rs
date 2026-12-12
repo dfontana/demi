@@ -1,6 +1,6 @@
 use super::{Actor, DIRECTOR_ATTACH_REFUSAL, KILL_GRACE, PARK_GRACE, Stopping, answer};
 use crate::util::Result;
-use demi_protocol::agent::{AutoPark, Lifecycle, Role, RunStatus, StopReason};
+use demi_protocol::agent::{AutoPark, Lifecycle, Role, StopReason};
 use demi_protocol::daemon::StopMode;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -35,15 +35,7 @@ impl Actor {
             return Err("director is already stopping".into());
         }
         if self.conn.is_some() {
-            let busy = self.compacting()
-                || self.compaction_queued != 0
-                || self.status.is_starting_or_mid_turn()
-                || self.awaiting_input
-                || self
-                    .codec
-                    .as_ref()
-                    .is_some_and(|codec| codec.is_busy() || codec.has_open_requests());
-            if busy {
+            if self.runtime().retirement_blocked() {
                 return Err(
                     "director is busy or has an open question; interrupt or let it settle before `demi agent director recreate`".into(),
                 );
@@ -164,12 +156,7 @@ impl Actor {
         };
         match mode {
             StopMode::Park => {
-                // Only idle and starting may close stdin without an
-                // interrupt; rate-limited and error statuses still need one.
-                let busy = self.compacting()
-                    || !matches!(self.status, RunStatus::Idle | RunStatus::Starting);
-                let dialogs = self.codec.as_ref().is_some_and(|c| c.has_open_requests());
-                if busy || dialogs {
+                if self.runtime().park_needs_interrupt() {
                     let _ = self.interrupt(None, false).await;
                 } else {
                     self.close_stdin().await;

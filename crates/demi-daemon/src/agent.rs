@@ -490,6 +490,38 @@ impl RuntimeFacts<'_> {
         !self.input_lane_clear() || self.driver_busy
     }
 
+    /// Neither manual compaction nor retiring a director waits on
+    /// unrelated control writes, unlike parking or opening a new turn.
+    fn turn_in_flight(&self) -> bool {
+        self.compacting || self.awaiting_input || self.driver_busy
+    }
+
+    fn manual_compaction_blocked(&self) -> bool {
+        self.turn_in_flight()
+            || self.compaction_queued
+            || self
+                .receipts
+                .controls
+                .values()
+                .any(|p| matches!(p, PendingControl::SendPreflight { .. }))
+            || self.status.is_mid_turn()
+            || self.status == RunStatus::Error
+    }
+
+    fn retirement_blocked(&self) -> bool {
+        self.turn_in_flight()
+            || self.compaction_queued
+            || self.status.is_starting_or_mid_turn()
+            || self.native_dialog
+    }
+
+    fn park_needs_interrupt(&self) -> bool {
+        // Even a settled Error or RateLimited status needs an interrupt.
+        self.compacting
+            || self.native_dialog
+            || !matches!(self.status, RunStatus::Idle | RunStatus::Starting)
+    }
+
     fn new_turn_barriers_clear(&self) -> bool {
         !self.input_or_driver_busy()
             && !self.native_dialog
@@ -598,17 +630,19 @@ impl Actor {
             native_dialog: codec.is_some_and(Driver::has_open_requests),
             pipe_pending: self.conn.as_ref().is_some_and(Stdio::input_pending),
             awaiting_input: self.awaiting_input,
-            compacting: self.compacting(),
+            compacting: self.status == RunStatus::Compacting
+                || codec.is_some_and(Driver::is_compacting)
+                || self
+                    .receipts
+                    .controls
+                    .values()
+                    .any(|p| matches!(p, PendingControl::Compact(_))),
             compaction_queued: self.compaction_queued != 0,
             receipts: &self.receipts,
             stopping: self.stopping.is_some(),
             active_lease: self.attach.lease.as_ref().is_some_and(Lease::active),
             awaiting_hydrate: self.attach.awaiting_hydrate,
         }
-    }
-
-    fn ready_for_post_record_actions(&self) -> bool {
-        self.runtime().ready_for_post_record_actions()
     }
 
     /// An actor before its first launch or restore.

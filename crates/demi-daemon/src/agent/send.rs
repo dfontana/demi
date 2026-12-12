@@ -411,7 +411,7 @@ impl Actor {
                 cleared,
                 held_queue_warning: None,
             }));
-        } else if self.compacting() {
+        } else if self.runtime().compacting {
             let _ = reply.send(Err(
                 "Pi is still compacting; wait before editing its native queue".into(),
             ));

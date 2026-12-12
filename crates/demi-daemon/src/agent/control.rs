@@ -5,7 +5,6 @@ use crate::registry::Reported;
 use crate::util::Result;
 use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::ControlResponse;
-use demi_protocol::agent::RunStatus;
 use demi_protocol::daemon::Disposition;
 use tokio::sync::oneshot;
 
@@ -106,18 +105,12 @@ impl Actor {
             barrier,
         );
         if let Err(error) = &result {
-            self.fail_control_write(&request_id, error.clone());
+            self.write_receipt(WriteTag::Control(request_id), Err(error.clone()));
         }
         result
     }
 
-    pub(super) fn fail_control_write(&mut self, id: &str, error: String) {
-        if let Some(pending) = self.receipts.controls.remove(id) {
-            self.fail_pending_control(pending, error);
-        }
-    }
-
-    fn fail_pending_control(&mut self, pending: PendingControl, error: String) {
+    pub(super) fn fail_pending_control(&mut self, pending: PendingControl, error: String) {
         if matches!(pending, PendingControl::CompactionPrompt(_)) {
             self.hold_compaction_queue(&error);
         }
@@ -129,7 +122,7 @@ impl Actor {
         instructions: Option<String>,
         reply: oneshot::Sender<Result<CompactResult>>,
     ) -> Result<()> {
-        if self.control_busy() || self.compaction_queued != 0 {
+        if self.runtime().manual_compaction_blocked() {
             let error = "refusing to compact while the agent is busy; Pi manual compaction aborts the active turn";
             let _ = reply.send(Err(error.into()));
             return Err(error.into());
@@ -139,28 +132,6 @@ impl Actor {
             PendingControl::Compact(reply),
         )
         .await
-    }
-
-    pub(super) fn compacting(&self) -> bool {
-        self.status == RunStatus::Compacting
-            || self
-                .codec
-                .as_ref()
-                .is_some_and(|codec| codec.is_compacting())
-            || self
-                .receipts
-                .controls
-                .values()
-                .any(|p| matches!(p, PendingControl::Compact(_)))
-    }
-
-    fn control_busy(&self) -> bool {
-        self.compacting() || self.awaiting_input
-            || self.codec.as_ref().is_some_and(|codec| codec.is_busy())
-            || self.receipts.controls.values().any(|p| matches!(p, PendingControl::SendPreflight { .. }))
-            // Error blocks compaction too, though it is not mid-turn.
-            || self.status.is_mid_turn()
-            || self.status == RunStatus::Error
     }
 
     pub(super) async fn configure(
