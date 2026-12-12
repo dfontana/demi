@@ -153,6 +153,23 @@ fn reaping_a_child_removes_its_fact_route_and_edge_but_not_the_parents_fold() {
         reg.exact_live_child_result(&lead.id, &nested.id, &delivery)
             .unwrap()
     );
+    reg.with(|c| {
+        // A nested witness never creates lead attention, and its two ID
+        // columns cannot be separated even by a malformed write.
+        let count: u32 = c.query_row("SELECT COUNT(*) FROM lead_reply_attention", [], |r| {
+            r.get(0)
+        })?;
+        assert_eq!(count, 0);
+        assert!(
+            c.execute(
+                "UPDATE turn_results SET source_parent_id=NULL WHERE id=?1",
+                [&delivery.0]
+            )
+            .is_err()
+        );
+        Ok(())
+    })
+    .unwrap();
     let fold = ChatBlockKey {
         kind: ChatBlockKind::ChildTool,
         id: "wait-tool-nested".into(),
@@ -176,7 +193,7 @@ fn reaping_a_child_removes_its_fact_route_and_edge_but_not_the_parents_fold() {
             c.query_row(
                 "SELECT (SELECT COUNT(*) FROM turn_results),
                 (SELECT COUNT(*) FROM result_routes),
-                (SELECT COUNT(*) FROM result_sources)",
+                (SELECT COUNT(*) FROM lead_reply_attention)",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )

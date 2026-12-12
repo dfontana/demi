@@ -424,22 +424,26 @@ impl Registry {
             std::fs::create_dir_all(dir).map_err(ctx("state dir"))?;
         }
         let mut conn = Connection::open(path).map_err(ctx("open registry"))?;
-        let fresh: bool = conn
+        let (fresh, has_meta): (bool, bool) = conn
             .query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
+                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema),
+                        EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta')",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(ctx("inspect registry"))?;
         if !fresh {
-            let version: Option<String> = conn
-                .query_row(
+            let version: Option<String> = if has_meta {
+                conn.query_row(
                     "SELECT value FROM meta WHERE key = 'schema_version'",
                     [],
                     |row| row.get(0),
                 )
                 .optional()
-                .map_err(ctx("read registry schema version"))?;
+                .map_err(ctx("read registry schema version"))?
+            } else {
+                None
+            };
             if version.as_deref() != Some(SCHEMA_VERSION) {
                 return Err(format!(
                     "incompatible registry schema {} at {} (expected {SCHEMA_VERSION}); \
@@ -448,6 +452,12 @@ impl Registry {
                     path.display()
                 ));
             }
+            // A version marker alone cannot turn a partial ledger into a
+            // fresh one. Refuse before creating any dependent views or indexes.
+            conn.prepare("SELECT source_root_id, source_parent_id FROM turn_results LIMIT 0")
+                .map_err(ctx(
+                    "incompatible registry schema: missing turn identity; see docs/OPERATIONS.md",
+                ))?;
         }
         conn.execute_batch(
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;
@@ -460,8 +470,6 @@ impl Registry {
         tx.execute_batch(DDL).map_err(ctx("schema"))?;
         tx.execute_batch(turn_results::DDL)
             .map_err(ctx("turn result schema"))?;
-        tx.execute_batch(result_sources::DDL)
-            .map_err(ctx("result source schema"))?;
         tx.execute_batch(lead_replies::DDL)
             .map_err(ctx("lead reply schema"))?;
         tx.execute_batch(chat::DDL).map_err(ctx("chat schema"))?;
@@ -1434,11 +1442,11 @@ impl Registry {
             }
             tx.execute(
                 "DELETE FROM lead_reply_attention WHERE result_id IN
-                 (SELECT result_id FROM result_sources WHERE root_id=?1)", [&id.0],
+                 (SELECT id FROM turn_results WHERE source_root_id=?1 AND source_parent_id=?1)", [&id.0],
             )?;
             tx.execute("DELETE FROM chat_presentations WHERE agent_id = ?1", [&id.0])?;
             tx.execute("DELETE FROM chat_blocks WHERE agent_id = ?1", [&id.0])?;
-            // Routes, source edges and lead attention of the removed worker
+            // Routes and lead attention of the removed worker
             // cascade from its results. Other chats' witnessed folds survive.
             tx.execute("DELETE FROM turn_results WHERE worker_id = ?1", [&id.0])?;
             tx.execute(
@@ -2232,7 +2240,6 @@ mod tests {
                 "request_routes",
                 "turn_results",
                 "result_routes",
-                "result_sources",
                 "lead_reply_attention",
             ]
             .into_iter()
@@ -2610,17 +2617,20 @@ mod tests {
 
     #[test]
     fn incompatible_registry_is_refused_before_schema_or_journal_changes() {
-        for version in [Some("1"), Some("999"), None] {
+        // Also refuse a partial registry claiming the current version.
+        for version in [Some("1"), Some("999"), None, Some(SCHEMA_VERSION)] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("demi.db");
             let db = Connection::open(&path).unwrap();
             db.execute_batch(
                 "PRAGMA journal_mode = DELETE;
-                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 INSERT INTO meta VALUES ('marker', 'intact');",
+                 CREATE TABLE marker(value TEXT);
+                 INSERT INTO marker VALUES ('intact');",
             )
             .unwrap();
             if let Some(value) = version {
+                db.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                    .unwrap();
                 db.execute("INSERT INTO meta VALUES ('schema_version', ?1)", [value])
                     .unwrap();
             }
@@ -2631,7 +2641,7 @@ mod tests {
             let original = Connection::open(&path).unwrap();
             let intact: bool = original
                 .query_row(
-                    "SELECT (SELECT value FROM meta WHERE key = 'marker') = 'intact'
+                    "SELECT (SELECT value FROM marker) = 'intact'
                      AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'agents')
                      AND (SELECT journal_mode FROM pragma_journal_mode) = 'delete'",
                     [],

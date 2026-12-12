@@ -9,12 +9,11 @@ use rusqlite::OptionalExtension;
 
 use super::{Connection, Registry, Result, params, to_json};
 
-pub(super) const DDL: &str = "
-CREATE TABLE IF NOT EXISTS result_sources(
-  result_id TEXT PRIMARY KEY NOT NULL REFERENCES turn_results(id) ON DELETE CASCADE,
-  root_id TEXT NOT NULL, parent_id TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS result_sources_root ON result_sources(root_id);
-";
+/// An optional pair on the immutable turn. It has no lifetime of its own.
+pub(super) struct SourceEdge {
+    pub root: AgentId,
+    pub parent: AgentId,
+}
 
 /// Determine the live lane by relation, never by name, workspace or depth alone.
 pub(super) fn live_root(c: &Connection, lead: &AgentId) -> rusqlite::Result<Option<AgentId>> {
@@ -63,51 +62,44 @@ fn live_root_for_edge(
     .optional()
 }
 
-fn source(result: &AgentResult) -> Option<&str> {
-    result.source_message_id.as_deref().filter(|id| {
-        !id.trim().is_empty()
-            && result.status == TurnStatus::Done
-            && result.error.is_none()
-            && !result.text.trim().is_empty()
-    })
-}
-
 /// A direct lead uses the registered parent at settlement, even if its
 /// routing snapshot is stale. A nested worker needs a canonical source and
 /// an exact match between the actor's destination and the registered edge.
-pub(super) fn record(
+pub(super) fn resolve(
     c: &Connection,
     destination: Option<&AgentId>,
-    id: &str,
     result: &AgentResult,
     full_text: &str,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Option<SourceEdge>> {
     if result.status != TurnStatus::Done || full_text.trim().is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(root) = live_root(c, &result.id)? {
-        c.execute(
-            "INSERT INTO result_sources(result_id,root_id,parent_id) VALUES (?1,?2,?2)",
-            params![id, root.0],
-        )?;
-        c.execute(
-            "INSERT INTO lead_reply_attention(result_id) VALUES (?1)",
-            [id],
-        )?;
-    } else if let (Some(parent), Some(source_id)) = (destination, source(result))
-        && let Some(root) = live_root_for_edge(c, parent, &result.id)?
-    {
-        // Preserve the first recorded nested witness for a reused source.
-        // The source ID itself lives only on the result fact.
-        c.execute(
-            "INSERT INTO result_sources(result_id,root_id,parent_id)
-             SELECT ?1,?2,?3 WHERE NOT EXISTS (
-               SELECT 1 FROM turn_results r JOIN result_sources s ON s.result_id=r.id
-               WHERE r.worker_id=?4 AND r.source_message_id=?5 AND s.root_id<>s.parent_id)",
-            params![id, root.0, parent.0, result.id.0, source_id],
-        )?;
+        return Ok(Some(SourceEdge {
+            parent: root.clone(),
+            root,
+        }));
     }
-    Ok(())
+    let (Some(parent), Some(source)) = (destination, result.source_message_id.as_deref()) else {
+        return Ok(None);
+    };
+    if source.trim().is_empty() || result.error.is_some() || result.text.trim().is_empty() {
+        return Ok(None);
+    }
+    let Some(root) = live_root_for_edge(c, parent, &result.id)? else {
+        return Ok(None);
+    };
+    // A reused assistant identity cannot establish another nested witness.
+    let reused: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_results
+         WHERE worker_id=?1 AND source_message_id=?2 AND source_root_id<>source_parent_id)",
+        params![result.id.0, source],
+        |r| r.get(0),
+    )?;
+    Ok((!reused).then(|| SourceEdge {
+        root,
+        parent: parent.clone(),
+    }))
 }
 
 impl Registry {
@@ -125,10 +117,9 @@ impl Registry {
                 return Ok(false);
             }
             let mut q = tx.prepare(
-                "SELECT EXISTS(SELECT 1 FROM result_sources s
-                 JOIN turn_results r ON r.id=s.result_id
-                 JOIN result_routes route ON route.result_id=r.id AND route.parent_id=s.parent_id
-                 WHERE s.root_id=?1 AND s.parent_id=?1 AND r.worker_id=?2 AND s.result_id=?3)",
+                "SELECT EXISTS(SELECT 1 FROM turn_results r
+                 JOIN result_routes route ON route.result_id=r.id AND route.parent_id=r.source_parent_id
+                 WHERE r.source_root_id=?1 AND r.source_parent_id=?1 AND r.worker_id=?2 AND r.id=?3)",
             )?;
             for id in deliveries {
                 if !q.query_row(params![root.0, lead.0, id.0], |r| r.get::<_, bool>(0))? {
@@ -153,11 +144,10 @@ impl Registry {
             // witness and does not require an ancestry walk.
             let root = tx
                 .query_row(
-                    "SELECT s.root_id FROM result_sources s
-                     JOIN turn_results r ON r.id=s.result_id
-                     JOIN result_routes route ON route.result_id=r.id AND route.parent_id=s.parent_id
-                     WHERE s.result_id=?3 AND s.parent_id=?1 AND r.worker_id=?2
-                       AND s.root_id<>s.parent_id",
+                    "SELECT r.source_root_id FROM turn_results r
+                     JOIN result_routes route ON route.result_id=r.id AND route.parent_id=r.source_parent_id
+                     WHERE r.id=?3 AND r.source_parent_id=?1 AND r.worker_id=?2
+                       AND r.source_root_id<>r.source_parent_id",
                     params![parent.0, child.0, delivery.0],
                     |row| row.get::<_, String>(0).map(AgentId),
                 )

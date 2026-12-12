@@ -16,8 +16,12 @@ CREATE TABLE IF NOT EXISTS turn_results(
   worker_id TEXT GENERATED ALWAYS AS (json_extract(payload, '$.id')) STORED NOT NULL,
   turn INTEGER GENERATED ALWAYS AS (json_extract(payload, '$.turn')) STORED NOT NULL,
   source_message_id TEXT GENERATED ALWAYS AS (json_extract(payload, '$.sourceMessageId')) STORED,
+  source_root_id TEXT, source_parent_id TEXT,
   payload TEXT NOT NULL, full_text TEXT,
+  CHECK((source_root_id IS NULL) = (source_parent_id IS NULL)),
   UNIQUE(worker_id, turn), UNIQUE(worker_id, launch_n, settle_seq));
+CREATE INDEX IF NOT EXISTS turn_results_lane ON turn_results(source_root_id, worker_id, turn)
+  WHERE source_root_id=source_parent_id;
 CREATE INDEX IF NOT EXISTS turn_results_source ON turn_results(worker_id, source_message_id)
   WHERE source_message_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS result_routes(
@@ -92,15 +96,18 @@ impl Registry {
                 settled_at: at,
             };
             let id = format!("{}/{launch}/{seq}", a.id);
+            let edge = result_sources::resolve(&tx, a.parent_id.as_ref(), &result, &s.text)?;
             let inserted = tx.execute(
-                "INSERT INTO turn_results(id,launch_n,settle_seq,payload,full_text)
-                 VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO turn_results(id,launch_n,settle_seq,payload,full_text,source_root_id,source_parent_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO NOTHING",
                 params![
                     id,
                     launch,
                     seq as i64,
                     to_json(&result),
-                    truncated.then_some(&s.text)
+                    truncated.then_some(&s.text),
+                    edge.as_ref().map(|e| &e.root.0),
+                    edge.as_ref().map(|e| &e.parent.0),
                 ],
             )?;
             if inserted == 1 {
@@ -112,7 +119,9 @@ impl Registry {
                         DeliveryState::Pending
                     ],
                 )?;
-                result_sources::record(&tx, a.parent_id.as_ref(), &id, &result, &s.text)?;
+                if edge.is_some_and(|e| e.root == e.parent) {
+                    tx.execute("INSERT INTO lead_reply_attention(result_id) VALUES (?1)", [id])?;
+                }
             }
             tx.commit()
         })

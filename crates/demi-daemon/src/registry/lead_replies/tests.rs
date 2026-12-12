@@ -149,29 +149,49 @@ fn history_paginates_all_replies_and_sets_exact_receipts_idempotently() {
 }
 
 #[test]
-fn new_refresh_does_not_walk_seen_history() {
-    let (_dir, reg) = temp_registry();
-    let director = root(&reg, "D");
-    let lead = child(&reg, &director, "Atlas");
-    // Use SQLite work rather than wall-clock timing or plan-description strings.
-    let steps = || {
-        reg.with(|c| {
-            c.execute("UPDATE lead_reply_attention SET seen=1", [])?;
-            let mut stmt = c.prepare(NEW_LEADS)?;
-            assert!(!stmt.exists(params![director.id.0, to_json(&Role::Worker)])?);
-            Ok(stmt.get_status(rusqlite::StatementStatus::VmStep))
-        })
-        .unwrap()
+fn empty_new_and_history_queries_do_not_walk_other_turns() {
+    // Compare SQLite work, not wall-clock timing or plan-description strings.
+    use rusqlite::StatementStatus::VmStep;
+    let steps = |turns| {
+        let (_dir, reg) = temp_registry();
+        let old = root(&reg, "D");
+        let lead = child(&reg, &old, "Atlas");
+        for seq in 1..=turns {
+            settle(&reg, &lead, seq, Done, "reply");
+        }
+        let new = reg
+            .with(|c| {
+                c.execute("UPDATE lead_reply_attention SET seen=1", [])?;
+                let mut q = c.prepare(NEW_LEADS)?;
+                assert!(!q.exists(params![old.id.0, to_json(&Role::Worker)])?);
+                Ok(q.get_status(VmStep))
+            })
+            .unwrap();
+        let next = director_record("next".into());
+        reg.replace_director(&old.id, &next, None, None).unwrap();
+        let history = reg
+            .with(|c| {
+                let mut q = history_query(c)?;
+                assert!(!q.exists(params![
+                    next.id.0,
+                    lead.id.0,
+                    i64::MAX,
+                    MAX_LEAD_REPLY_BATCH as i64
+                ])?);
+                Ok(q.get_status(VmStep))
+            })
+            .unwrap();
+        [new, history]
     };
-    settle(&reg, &lead, 1, Done, "reply");
-    let first = steps();
-    for seq in 2..=128 {
-        settle(&reg, &lead, seq, Done, "reply");
-    }
-    let later = steps();
+    let [new, history] = steps(1);
+    let [seen, retired] = steps(128);
     assert!(
-        later <= first * 2,
-        "New refresh grew from {first} to {later} steps"
+        seen <= new * 2,
+        "New scanned seen turns: {new} → {seen} steps"
+    );
+    assert!(
+        retired <= history * 2,
+        "history scanned the old lane: {history} → {retired} steps"
     );
 }
 
@@ -393,17 +413,26 @@ fn replaced_roots_and_removed_leads_cannot_inherit_read_receipts_or_cursors() {
 fn missing_source_history_is_not_relabelled_or_counted_as_new_on_replay() {
     let (dir, reg) = temp_registry();
     let director = root(&reg, "D");
-    let atlas = child(&reg, &director, "Atlas");
-    settle(&reg, &atlas, 1, Done, "pre-upgrade");
-    reg.with(|c| c.execute_batch("DELETE FROM result_sources"))
-        .unwrap();
+    // This turn predates the verified relationship. A duplicate settlement
+    // after reparenting must not retroactively grant a source or attention.
+    let mut atlas = worker("Atlas".into());
+    reg.insert_agent(&atlas).unwrap();
+    settle(&reg, &atlas, 1, Done, "unlinked");
+    atlas.parent_id = Some(director.id.clone());
+    reg.with(|c| {
+        c.execute(
+            "UPDATE agents SET parent_id=?1 WHERE id=?2",
+            params![director.id.0, atlas.id.0],
+        )
+    })
+    .unwrap();
     drop(reg);
     let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
     assert_eq!(
         reg.result(&atlas.id, false).unwrap().unwrap().text,
-        "pre-upgrade"
+        "unlinked"
     );
-    settle(&reg, &atlas, 1, Done, "duplicate of pre-upgrade settlement");
+    settle(&reg, &atlas, 1, Done, "duplicate unlinked settlement");
     assert!(reg.new_lead_replies(&director.id).unwrap().is_empty());
     assert!(
         !reg.all_in_live_lead_lane(

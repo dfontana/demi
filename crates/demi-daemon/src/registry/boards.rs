@@ -779,6 +779,9 @@ mod tests {
         let legacy = Connection::open(&path).unwrap();
         legacy.execute_batch(REGISTRY_DDL).unwrap();
         legacy
+            .execute_batch(super::super::turn_results::DDL)
+            .unwrap();
+        legacy
             .execute(
                 "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)",
                 [SCHEMA_VERSION],

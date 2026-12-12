@@ -15,14 +15,14 @@ use super::{
 
 pub(super) const DDL: &str = "
 CREATE TABLE IF NOT EXISTS lead_reply_attention(
-  result_id TEXT PRIMARY KEY NOT NULL REFERENCES result_sources(result_id) ON DELETE CASCADE,
+  result_id TEXT PRIMARY KEY NOT NULL REFERENCES turn_results(id) ON DELETE CASCADE,
   seen INTEGER NOT NULL DEFAULT 0 CHECK(seen IN (0, 1)));
 CREATE INDEX IF NOT EXISTS lead_reply_attention_unseen ON lead_reply_attention(result_id)
   WHERE seen=0;
 CREATE VIEW IF NOT EXISTS lead_reply_rows AS
-  SELECT r.id, s.root_id, r.worker_id AS lead_id, r.turn, r.payload, a.seen
-  FROM lead_reply_attention a JOIN result_sources s ON a.result_id=s.result_id
-  JOIN turn_results r ON r.id=s.result_id WHERE s.root_id=s.parent_id;
+  SELECT r.id, r.source_root_id AS root_id, r.worker_id AS lead_id, r.turn, r.payload, a.seen
+  FROM lead_reply_attention a JOIN turn_results r ON r.id=a.result_id
+  WHERE r.source_root_id=r.source_parent_id;
 ";
 
 fn require_lane(
@@ -39,10 +39,9 @@ fn require_lane(
 // Start with the partial unseen index once, not the entire root's
 // settlement history once per child. CROSS JOIN fixes this loop order.
 const NEW_LEADS: &str = "SELECT DISTINCT child.id FROM lead_reply_attention a
-    CROSS JOIN result_sources s ON s.result_id=a.result_id
-    JOIN turn_results r ON r.id=s.result_id
+    CROSS JOIN turn_results r ON r.id=a.result_id
     JOIN agents child ON child.id=r.worker_id
-    WHERE a.seen=0 AND s.root_id=?1 AND s.parent_id=?1
+    WHERE a.seen=0 AND r.source_root_id=?1 AND r.source_parent_id=?1
       AND child.parent_id=?1 AND child.role=?2 ORDER BY child.id";
 
 const REPLY_ROWS: &str = "SELECT id, payload, seen FROM lead_reply_rows
@@ -72,6 +71,12 @@ pub(super) fn exact_reply(
     .optional()
 }
 
+fn history_query(c: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
+    c.prepare(&format!(
+        "{REPLY_ROWS} AND turn<?3 ORDER BY turn DESC LIMIT ?4"
+    ))
+}
+
 pub(super) fn bounded_replies(
     c: &Connection,
     root: &AgentId,
@@ -79,9 +84,7 @@ pub(super) fn bounded_replies(
     before_turn: i64,
     limit: usize,
 ) -> rusqlite::Result<Vec<LeadReplyHistoryItem>> {
-    let mut q = c.prepare(&format!(
-        "{REPLY_ROWS} AND turn<?3 ORDER BY turn DESC LIMIT ?4"
-    ))?;
+    let mut q = history_query(c)?;
     q.query_map(
         params![root.0, lead.0, before_turn, limit as i64],
         decode_reply,

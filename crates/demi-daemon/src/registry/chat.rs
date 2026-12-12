@@ -90,9 +90,8 @@ fn resolve_assistant(
         return Ok(None);
     }
     let mut q = c.prepare(
-        "SELECT r.id, s.result_id IS NOT NULL FROM turn_results r
-         LEFT JOIN result_sources s ON s.result_id=r.id AND s.root_id=s.parent_id
-         WHERE r.worker_id=?1 AND r.source_message_id=?2 LIMIT 2",
+        "SELECT id, source_root_id IS NOT NULL AND source_root_id=source_parent_id
+         FROM turn_results WHERE worker_id=?1 AND source_message_id=?2 LIMIT 2",
     )?;
     let mut rows = q.query(params![lead.0, source])?;
     let Some(first) = rows.next()? else {
@@ -121,12 +120,14 @@ fn resolve_lead_block(
             assistant: Some(key.clone()),
         })),
         ChatBlockKind::Settlement => {
-            let source: Option<Option<String>> = c.query_row(
-                "SELECT r.source_message_id FROM result_sources s JOIN turn_results r ON r.id=s.result_id
-                 WHERE s.result_id=?1 AND s.root_id=s.parent_id AND r.worker_id=?2",
-                params![key.id, lead.0],
-                |r| r.get(0),
-            ).optional()?;
+            let source: Option<Option<String>> = c
+                .query_row(
+                    "SELECT source_message_id FROM turn_results
+                 WHERE id=?1 AND source_root_id=source_parent_id AND worker_id=?2",
+                    params![key.id, lead.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
             let Some(source) = source else {
                 return Ok(None);
             };

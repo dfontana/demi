@@ -13,7 +13,6 @@ fn persisted_director_state(w: &World) -> Vec<Value> {
         "request_routes",
         "turn_results",
         "result_routes",
-        "result_sources",
         "lead_reply_attention",
     ]
     .into_iter()
