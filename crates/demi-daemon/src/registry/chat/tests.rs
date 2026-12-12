@@ -458,7 +458,8 @@ fn invalid_explicit_receipt_rolls_back_the_chat_block_change() {
                 seen: true,
                 lead_receipt: receipt,
             })
-            .unwrap_err(),
+            .unwrap_err()
+            .to_string(),
             "expected lead receipt does not match the current chat block",
         );
     }

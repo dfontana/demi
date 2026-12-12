@@ -53,7 +53,7 @@ fn mark(
     root: &AgentRecord,
     lead: &AgentRecord,
     ids: Vec<DeliveryId>,
-) -> Result<bool> {
+) -> std::result::Result<bool, ChatWriteError> {
     reg.see_lead_replies(&SeeLeadRepliesParams {
         root_id: root.id.clone(),
         lead_id: lead.id.clone(),
@@ -81,7 +81,12 @@ fn settlement_key(id: &DeliveryId) -> ChatBlockKey {
     }
 }
 
-fn set_seen(reg: &Registry, lead: &AgentRecord, id: &DeliveryId, seen: bool) -> Result<bool> {
+fn set_seen(
+    reg: &Registry,
+    lead: &AgentRecord,
+    id: &DeliveryId,
+    seen: bool,
+) -> std::result::Result<bool, ChatWriteError> {
     reg.set_chat_block_seen(&SetChatBlockSeenParams {
         id: lead.id.clone(),
         key: settlement_key(id),

@@ -234,6 +234,16 @@ impl From<&str> for TxError {
     }
 }
 
+/// A rejection from a chat/lead attention write explicitly checked before
+/// any writes, or an SQL error without an effect guarantee (including commit).
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ChatWriteError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("registry: {0}")]
+    Sql(#[from] rusqlite::Error),
+}
+
 // These states are registry-only plain SQL text, not protocol/serde enums.
 // Keep the legacy values and query predicates: invalid rows excluded by a
 // state filter are not read or globally scanned for validation.
@@ -566,17 +576,21 @@ impl Registry {
         &self,
         f: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, TxError>,
     ) -> Result<T> {
-        let mut conn = self.conn.lock().unwrap();
-        let run = || {
-            let tx = conn.transaction()?;
-            let value = f(&tx)?;
-            tx.commit()?;
-            Ok(value)
-        };
-        run().map_err(|error| match error {
+        self.transaction(f).map_err(|error| match error {
             TxError::Sql(e) => format!("registry: {e}"),
             TxError::Refused(message) => message,
         })
+    }
+
+    fn transaction<T, E: From<rusqlite::Error>>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     /// The next `w<n>` name; names are never reused.

@@ -14,9 +14,9 @@ use demi_protocol::ids::{AgentId, DeliveryId};
 use demi_protocol::project::LeadReplyHistoryItem;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use super::Registry;
 use super::lead_replies::{bounded_replies, exact_reply, mark_seen, receipt_in_lane};
 use super::result_sources::live_root;
+use super::{ChatWriteError, Registry};
 use crate::util::Result;
 
 pub(super) const DDL: &str = "
@@ -251,10 +251,13 @@ impl Registry {
 
     /// Persist only the non-default All preference; Quiet is the absence of
     /// a row. Returns true only when the effective preference changed.
-    pub(crate) fn set_chat_presentation(&self, p: &SetChatPresentationParams) -> Result<bool> {
-        self.with_tx(|tx| {
+    pub(crate) fn set_chat_presentation(
+        &self,
+        p: &SetChatPresentationParams,
+    ) -> std::result::Result<bool, ChatWriteError> {
+        self.transaction(|tx| {
             if !require_agent(tx, &p.id)? {
-                return Err(format!("unknown agent {}", p.id).into());
+                return Err(ChatWriteError::Refused(format!("unknown agent {}", p.id)));
             }
             let old = tx
                 .query_row(
@@ -286,19 +289,22 @@ impl Registry {
     /// Set exact durable fold state and its expected lead receipt atomically.
     /// An absent receipt is an expectation too, not permission to adopt one
     /// that appeared since the owner read the block.
-    pub(crate) fn set_chat_block_seen(&self, p: &SetChatBlockSeenParams) -> Result<bool> {
-        p.key.validate()?;
+    pub(crate) fn set_chat_block_seen(
+        &self,
+        p: &SetChatBlockSeenParams,
+    ) -> std::result::Result<bool, ChatWriteError> {
+        p.key.validate().map_err(ChatWriteError::Refused)?;
         if let Some(receipt) = &p.lead_receipt
             && receipt.0.len() > demi_protocol::chat::MAX_CHAT_KEY_ID_BYTES
         {
-            return Err(format!(
+            return Err(ChatWriteError::Refused(format!(
                 "lead receipt ID exceeds {} UTF-8 bytes",
                 demi_protocol::chat::MAX_CHAT_KEY_ID_BYTES
-            ));
+            )));
         }
-        self.with_tx(|tx| {
+        self.transaction(|tx| {
             if !require_agent(tx, &p.id)? {
-                return Err(format!("unknown agent {}", p.id).into());
+                return Err(ChatWriteError::Refused(format!("unknown agent {}", p.id)));
             }
             let root = live_root(tx, &p.id)?;
             let block = resolve_lead_block(tx, &p.id, &p.key)?;
@@ -309,7 +315,9 @@ impl Registry {
                 None
             };
             if p.lead_receipt != receipt {
-                return Err("expected lead receipt does not match the current chat block".into());
+                return Err(ChatWriteError::Refused(
+                    "expected lead receipt does not match the current chat block".into(),
+                ));
             }
 
             let key = block.as_ref().map_or(&p.key, |block| &block.settlement);

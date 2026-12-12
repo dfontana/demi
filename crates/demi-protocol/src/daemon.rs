@@ -141,18 +141,32 @@ pub struct RpcRequest {
     pub params: Value,
 }
 
+/// Positive evidence about the effect of this request, not about earlier
+/// calls or the current state of the target. Absence is not a refusal proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NoEffect {
+    /// The intended operation was not dispatched.
+    NotAttempted,
+    /// The operation was explicitly rejected with no effect.
+    Refused,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_effect: Option<NoEffect>,
 }
 
 impl RpcError {
     pub const PARSE: i64 = -32700;
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
-    /// The call was valid but the daemon refused it (unknown agent, wrong
-    /// lifecycle, request already answered...).
+    /// Generic operation error, including refusals and uncertain outcomes.
+    /// The code alone does not establish that no effect occurred.
     pub const REFUSED: i64 = 1;
     /// `hello` was missing or the protocol versions differ.
     pub const VERSION: i64 = 2;
@@ -174,7 +188,20 @@ impl RpcError {
         RpcError {
             code,
             message: message.into(),
+            no_effect: None,
         }
+    }
+
+    /// Explicit evidence takes precedence. Only codes with their own proof
+    /// can establish no effect without the optional field.
+    pub fn no_effect(&self) -> Option<NoEffect> {
+        self.no_effect.or(match self.code {
+            Self::INVALID_PARAMS | Self::METHOD_NOT_FOUND | Self::VERSION => {
+                Some(NoEffect::NotAttempted)
+            }
+            Self::NOT_ELIGIBLE | Self::ATTACH_NOT_ADMITTED => Some(NoEffect::Refused),
+            _ => None,
+        })
     }
 }
 
@@ -416,4 +443,58 @@ pub struct DaemonStatus {
     pub running: u32,
     pub pid: u32,
     pub uptime_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rpc_error_evidence_is_optional_and_round_trips() {
+        let plain = json!({"code": RpcError::REFUSED, "message": "agent task ended"});
+        let mut error: RpcError = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(error.no_effect(), None);
+        assert_eq!(serde_json::to_value(&error).unwrap(), plain);
+
+        for (evidence, name) in [
+            (NoEffect::NotAttempted, "not_attempted"),
+            (NoEffect::Refused, "refused"),
+        ] {
+            error.no_effect = Some(evidence);
+            let wire = serde_json::to_value(&error).unwrap();
+            assert_eq!(
+                wire,
+                json!({"code": RpcError::REFUSED,
+                "message": "agent task ended", "noEffect": name})
+            );
+            let decoded: RpcError = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded, error);
+            assert_eq!(decoded.no_effect(), Some(evidence));
+        }
+    }
+
+    #[test]
+    fn only_codes_with_no_effect_proof_supply_implicit_evidence() {
+        for (code, evidence) in [
+            (RpcError::INVALID_PARAMS, Some(NoEffect::NotAttempted)),
+            (RpcError::METHOD_NOT_FOUND, Some(NoEffect::NotAttempted)),
+            (RpcError::VERSION, Some(NoEffect::NotAttempted)),
+            (RpcError::NOT_ELIGIBLE, Some(NoEffect::Refused)),
+            (RpcError::ATTACH_NOT_ADMITTED, Some(NoEffect::Refused)),
+            (RpcError::REFUSED, None),
+            (RpcError::ATTACH_NO_ACTIVE_LEASE, None),
+            (RpcError::ATTACH_TOO_LATE, None),
+            (RpcError::ATTACH_SESSION_LOCKED, None),
+            (RpcError::ATTACH_ZMX_SESSION_LIVE, None),
+            (RpcError::PARSE, None),
+        ] {
+            let error = RpcError::new(code, "same message for all codes");
+            assert_eq!(error.no_effect, None);
+            assert_eq!(error.no_effect(), evidence, "code {code}");
+        }
+        let mut error = RpcError::new(RpcError::INVALID_PARAMS, "explicit evidence wins");
+        error.no_effect = Some(NoEffect::Refused);
+        assert_eq!(error.no_effect(), Some(NoEffect::Refused));
+    }
 }

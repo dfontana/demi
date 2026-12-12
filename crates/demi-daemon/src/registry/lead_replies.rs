@@ -9,8 +9,8 @@ use demi_protocol::project::{
 
 use super::result_sources::live_root;
 use super::{
-    AgentId, Connection, DeliveryId, OptionalExtension, Registry, Result, Role, TxError, from_json,
-    params, to_json,
+    AgentId, ChatWriteError, Connection, DeliveryId, OptionalExtension, Registry, Result, Role,
+    from_json, params, to_json,
 };
 
 pub(super) const DDL: &str = "
@@ -25,16 +25,11 @@ CREATE VIEW IF NOT EXISTS lead_reply_rows AS
   WHERE r.source_root_id=r.source_parent_id;
 ";
 
-fn require_lane(
-    c: &Connection,
-    root: &AgentId,
-    lead: &AgentId,
-) -> std::result::Result<(), TxError> {
-    if live_root(c, lead)?.as_ref() != Some(root) {
-        return Err("project lead lane is unavailable".into());
-    }
-    Ok(())
+fn in_live_lane(c: &Connection, root: &AgentId, lead: &AgentId) -> rusqlite::Result<bool> {
+    Ok(live_root(c, lead)?.as_ref() == Some(root))
 }
+
+const LANE_UNAVAILABLE: &str = "project lead lane is unavailable";
 
 // Start with the partial unseen index once, not the entire root's
 // settlement history once per child. CROSS JOIN fixes this loop order.
@@ -135,7 +130,9 @@ impl Registry {
 
     pub(crate) fn lead_reply_history(&self, p: LeadRepliesParams) -> Result<LeadReplyHistoryPage> {
         self.with_tx(|tx| {
-            require_lane(tx, &p.root_id, &p.lead_id)?;
+            if !in_live_lane(tx, &p.root_id, &p.lead_id)? {
+                return Err(LANE_UNAVAILABLE.into());
+            }
             let boundary = match p.before {
                 None => i64::MAX,
                 Some(id) => tx
@@ -169,21 +166,33 @@ impl Registry {
     }
 
     /// Return whether any unseen row became seen, only after the transaction commits.
-    pub(crate) fn see_lead_replies(&self, p: &SeeLeadRepliesParams) -> Result<bool> {
+    pub(crate) fn see_lead_replies(
+        &self,
+        p: &SeeLeadRepliesParams,
+    ) -> std::result::Result<bool, ChatWriteError> {
         if p.ids.len() > MAX_LEAD_REPLY_BATCH {
-            return Err(format!(
+            return Err(ChatWriteError::Refused(format!(
                 "at most {MAX_LEAD_REPLY_BATCH} lead reply IDs may be marked at once"
-            ));
+            )));
         }
-        self.with_tx(|tx| {
-            require_lane(tx, &p.root_id, &p.lead_id)?;
-            let mut changed = false;
+        self.transaction(|tx| {
+            if !in_live_lane(tx, &p.root_id, &p.lead_id)? {
+                return Err(ChatWriteError::Refused(LANE_UNAVAILABLE.into()));
+            }
+            // Check every ID before writing any receipt. A bad later ID can
+            // then prove no effect without relying on a successful rollback.
+            let mut eligible = Vec::new();
             for id in &p.ids {
-                let reply = exact_reply(tx, &p.root_id, &p.lead_id, id)?
-                    .ok_or("lead reply ID is unavailable in this lane")?;
+                let reply = exact_reply(tx, &p.root_id, &p.lead_id, id)?.ok_or_else(|| {
+                    ChatWriteError::Refused("lead reply ID is unavailable in this lane".into())
+                })?;
                 if super::chat::can_passively_read(tx, &p.lead_id, &reply)? {
-                    changed |= mark_seen(tx, id, true)?;
+                    eligible.push(id);
                 }
+            }
+            let mut changed = false;
+            for id in eligible {
+                changed |= mark_seen(tx, id, true)?;
             }
             Ok(changed)
         })

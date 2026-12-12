@@ -18,9 +18,9 @@ use demi_protocol::control::{
 };
 use demi_protocol::daemon::{
     AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, EligibleParams, Empty,
-    Hello, IdParams, Notification, RequestsListParams, ResolveParams, RespondParams, ResumeParams,
-    RpcError, RpcRequest, RpcResponse, SendParams, StopMode, StopParams, SubscribeParams,
-    TuiPresence,
+    Hello, IdParams, NoEffect, Notification, RequestsListParams, ResolveParams, RespondParams,
+    ResumeParams, RpcError, RpcRequest, RpcResponse, SendParams, StopMode, StopParams,
+    SubscribeParams, TuiPresence,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
 use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams};
@@ -45,7 +45,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::agent::{AttachBeginError, AttachReleaseError, Cmd};
 use crate::board_rpc;
 use crate::daemon::Daemon;
-use crate::registry::{AgentRecord, RequestState, WorkspaceRecord};
+use crate::registry::{AgentRecord, ChatWriteError, RequestState, WorkspaceRecord};
 
 const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -53,6 +53,20 @@ type RpcResult = std::result::Result<Value, RpcError>;
 
 fn refused(e: impl Into<String>) -> RpcError {
     RpcError::new(RpcError::REFUSED, e)
+}
+
+fn no_effect(evidence: NoEffect, message: impl Into<String>) -> RpcError {
+    RpcError {
+        no_effect: Some(evidence),
+        ..refused(message)
+    }
+}
+
+fn chat_write_error(error: ChatWriteError) -> RpcError {
+    match error {
+        ChatWriteError::Refused(reason) => no_effect(NoEffect::Refused, reason),
+        ChatWriteError::Sql(_) => refused(error.to_string()),
+    }
 }
 
 fn agent(d: &Daemon, id: &AgentId) -> std::result::Result<AgentRecord, RpcError> {
@@ -697,10 +711,13 @@ async fn ask<T, E: Refusal>(
     id: &AgentId,
     make: impl FnOnce(oneshot::Sender<std::result::Result<T, E>>) -> Cmd,
 ) -> std::result::Result<T, RpcError> {
-    let h = d.handle(id).map_err(refused)?;
+    let h = d
+        .handle(id)
+        .map_err(|e| no_effect(NoEffect::NotAttempted, e))?;
     let (tx, rx) = oneshot::channel();
     h.tx.send(make(tx))
-        .map_err(|_| refused("agent task ended"))?;
+        .map_err(|_| no_effect(NoEffect::NotAttempted, "agent task ended"))?;
+    // The command entered the actor mailbox. A dropped reply may follow a write.
     rx.await
         .map_err(|_| refused("agent task ended"))?
         .map_err(Refusal::into_rpc)
@@ -735,7 +752,10 @@ fn require_tree_owner(
     caller: Option<&AgentId>,
 ) -> Result<(), RpcError> {
     if guarded && !is_owner_client(kind, caller) {
-        return Err(refused("Tree operations are owner-only"));
+        return Err(no_effect(
+            NoEffect::Refused,
+            "Tree operations are owner-only",
+        ));
     }
     Ok(())
 }
@@ -866,9 +886,12 @@ fn authorize_target(
     };
     agent(d, target)?;
     if caller_id == target {
-        return Err(refused(format!(
-            "an agent cannot {verb} itself; {target} is your own id (your parent is in your `agents` row)"
-        )));
+        return Err(no_effect(
+            NoEffect::Refused,
+            format!(
+                "an agent cannot {verb} itself; {target} is your own id (your parent is in your `agents` row)"
+            ),
+        ));
     }
     let caller = caller_agent(d, caller_id)?;
     if parent_ok && caller.parent_id.as_ref() == Some(target) {
@@ -877,10 +900,13 @@ fn authorize_target(
     if is_in_subtree(d, caller_id, target, false)? {
         return Ok(());
     }
-    Err(refused(format!(
-        "{target} is outside your reach: an agent may {verb} only {}its own descendants",
-        if parent_ok { "its parent and " } else { "" }
-    )))
+    Err(no_effect(
+        NoEffect::Refused,
+        format!(
+            "{target} is outside your reach: an agent may {verb} only {}its own descendants",
+            if parent_ok { "its parent and " } else { "" }
+        ),
+    ))
 }
 
 /// Explicit waits must cover descendants only, just like implicit waits.
@@ -1188,7 +1214,7 @@ async fn call(
             | rpc_method::CHAT_SET_BLOCK_SEEN
     ) && !is_owner_client(caller_kind, caller_id.as_ref())
     {
-        return Err(refused("Quiet Chat is owner-only"));
+        return Err(no_effect(NoEffect::Refused, "Quiet Chat is owner-only"));
     }
     if matches!(
         method,
@@ -1197,7 +1223,10 @@ async fn call(
             | rpc_method::PROJECT_LEAD_REPLY_HISTORY
     ) && !is_owner_client(caller_kind, caller_id.as_ref())
     {
-        return Err(refused("lead reply attention is owner-only"));
+        return Err(no_effect(
+            NoEffect::Refused,
+            "lead reply attention is owner-only",
+        ));
     }
     match method {
         rpc_method::PROJECT_NEW_LEAD_REPLIES => {
@@ -1206,7 +1235,7 @@ async fn call(
         }
         rpc_method::PROJECT_SEE_LEAD_REPLIES => {
             let p = params::<project::SeeLeadRepliesParams>(p)?;
-            if d.reg.see_lead_replies(&p).map_err(refused)? {
+            if d.reg.see_lead_replies(&p).map_err(chat_write_error)? {
                 // Owner event subscribers refetch the authoritative New state.
                 // This ordinary row has no attention payload and doesn't run ntfy.
                 d.publish_replayed_row(&p.lead_id);
@@ -1222,14 +1251,14 @@ async fn call(
         }
         rpc_method::CHAT_SET_PRESENTATION => {
             let p = params::<SetChatPresentationParams>(p)?;
-            if d.reg.set_chat_presentation(&p).map_err(refused)? {
+            if d.reg.set_chat_presentation(&p).map_err(chat_write_error)? {
                 d.publish_replayed_row(&p.id);
             }
             ok(Empty::default())
         }
         rpc_method::CHAT_SET_BLOCK_SEEN => {
             let p = params::<SetChatBlockSeenParams>(p)?;
-            if d.reg.set_chat_block_seen(&p).map_err(refused)? {
+            if d.reg.set_chat_block_seen(&p).map_err(chat_write_error)? {
                 d.publish_replayed_row(&p.id);
             }
             ok(Empty::default())
@@ -1772,6 +1801,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn actor_dispatch_failure_is_distinct_from_lost_reply_on_the_wire() {
+        use crate::agent::Boot;
+        use crate::daemon::test_support::{install_handle, record, scratch_daemon};
+        use demi_protocol::daemon::Disposition;
+
+        let (temp, d) = scratch_daemon();
+        let target = record("send-target".into());
+        let (server, mut client) = connected_rpc(d.clone(), temp.path().join("send.sock")).await;
+        let hello = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":0, "method":rpc_method::HELLO,
+                "params":{"client":"tui", "protocolVersion":PROTOCOL_VERSION}}),
+        )
+        .await;
+        assert!(hello.error.is_none());
+        let send = |id| {
+            json!({"jsonrpc":"2.0", "id":id, "method":rpc_method::AGENTS_SEND,
+                "params":{"id":target.id, "text":"owner text"}})
+        };
+
+        let missing = rpc(&mut client, send(1)).await.error.unwrap();
+        assert_eq!(missing.code, RpcError::REFUSED);
+        assert_eq!(missing.no_effect, Some(NoEffect::NotAttempted));
+        d.reg.insert_agent(&target).unwrap();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut handle = crate::agent::start(d.clone(), target.id.clone(), Boot::Dormant);
+        handle.tx = tx;
+        install_handle(&d, target.id.clone(), handle.clone());
+        drop(rx);
+        let closed = rpc(&mut client, send(2)).await.error.unwrap();
+        assert_eq!(closed.code, RpcError::REFUSED);
+        assert_eq!(closed.message, "agent task ended");
+        assert_eq!(closed.no_effect, Some(NoEffect::NotAttempted));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle.tx = tx;
+        install_handle(&d, target.id.clone(), handle);
+        for (id, outcome) in [
+            (3, None),
+            (4, Some(Err(closed.message.clone()))),
+            (5, Some(Ok(Disposition::Sent))),
+        ] {
+            let expect_receipt = matches!(outcome, Some(Ok(_)));
+            let (response, ()) = tokio::join!(rpc(&mut client, send(id)), async {
+                let cmd = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                    .await
+                    .expect("expected to receive the input")
+                    .unwrap();
+                let Cmd::Send { text, reply, .. } = cmd else {
+                    panic!("expected a send command");
+                };
+                assert_eq!(text, "owner text");
+                if let Some(outcome) = outcome {
+                    reply.send(outcome).unwrap();
+                }
+                // Otherwise drop the actor's reply after it received the command.
+            });
+            if expect_receipt {
+                assert_eq!(response.result.unwrap(), json!("sent"));
+            } else {
+                let error = response.error.unwrap();
+                assert_eq!(error.code, closed.code);
+                assert_eq!(error.message, closed.message);
+                assert_eq!(error.no_effect(), None);
+            }
+        }
+
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn guarded_tree_skip_keeps_its_code_and_owner_denial_has_evidence() {
+        use crate::daemon::test_support::{record, scratch_daemon};
+
+        let (temp, d) = scratch_daemon();
+        let worker = record("parked-worker".into());
+        d.reg.insert_agent(&worker).unwrap();
+        for (socket, caller) in [("bound.sock", Some(&worker.id)), ("owner.sock", None)] {
+            let (server, mut client) = connected_rpc(d.clone(), temp.path().join(socket)).await;
+            let hello = rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":0, "method":rpc_method::HELLO,
+                    "params":{"client":"tui", "protocolVersion":PROTOCOL_VERSION, "agentId":caller}}),
+            )
+            .await;
+            assert!(hello.error.is_none());
+            let error = rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":1, "method":rpc_method::AGENTS_PARK_IDLE,
+                    "params":{"id":worker.id}}),
+            )
+            .await
+            .error
+            .unwrap();
+            if caller.is_some() {
+                assert_eq!(error.code, RpcError::REFUSED);
+                assert_eq!(error.no_effect, Some(NoEffect::Refused));
+                assert!(d.existing_handle(&worker.id).is_none());
+            } else {
+                assert_eq!(error.code, RpcError::NOT_ELIGIBLE);
+                assert_eq!(error.no_effect, None);
+                assert_eq!(error.no_effect(), Some(NoEffect::Refused));
+            }
+            drop(client);
+            server.await.unwrap();
+        }
+        assert_eq!(
+            d.reg.require_agent(&worker.id).unwrap().lifecycle,
+            worker.lifecycle
+        );
+    }
+
+    #[tokio::test]
     async fn disconnect_cancels_the_identity_wait_and_bridge_can_ack_the_exact_result() {
         use crate::daemon::test_support::{record, scratch_daemon, settle};
         use crate::delivery::tests::{attach_parent, durable_delivery_state, pump_once};
@@ -2010,6 +2154,7 @@ mod tests {
                 let error = response.error.unwrap();
                 assert_eq!(error.code, RpcError::REFUSED);
                 assert!(error.message.contains("owner-only"));
+                assert_eq!(error.no_effect, Some(NoEffect::Refused));
             }
             drop(client);
             server.await.unwrap();
@@ -2110,14 +2255,37 @@ mod tests {
                 use tokio::sync::broadcast::error::TryRecvError;
 
                 let mut nudges = d.bus.subscribe();
+                let stale_lane = rpc(
+                    &mut client,
+                    json!({"jsonrpc":"2.0", "id":4, "method":rpc_method::PROJECT_SEE_LEAD_REPLIES,
+                        "params":{"rootId":lead.id, "leadId":lead.id, "ids":[pending[0].id]}}),
+                )
+                .await
+                .error
+                .unwrap();
+                assert_eq!(stale_lane.code, RpcError::REFUSED);
+                assert_eq!(stale_lane.no_effect, Some(NoEffect::Refused));
                 let bad = rpc(
                     &mut client,
                     json!({"jsonrpc":"2.0", "id":4, "method":rpc_method::PROJECT_SEE_LEAD_REPLIES,
                         "params":{"rootId":root.id, "leadId":lead.id, "ids":[pending[0].id, "foreign"]}}),
                 )
                 .await;
-                assert_eq!(bad.error.unwrap().code, RpcError::REFUSED);
+                let error = bad.error.unwrap();
+                assert_eq!(error.code, RpcError::REFUSED);
+                assert_eq!(error.no_effect, Some(NoEffect::Refused));
                 assert_eq!(nudges.try_recv(), Err(TryRecvError::Empty));
+                assert_eq!(
+                    rpc(
+                        &mut client,
+                        json!({"jsonrpc":"2.0", "id":4, "method":rpc_method::PROJECT_NEW_LEAD_REPLIES,
+                            "params":{"rootId":root.id}}),
+                    )
+                    .await
+                    .result
+                    .unwrap(),
+                    json!([lead.id]),
+                );
                 for _ in 0..2 {
                     let response = rpc(
                         &mut client,
@@ -2216,7 +2384,9 @@ mod tests {
 
         // A valid receipt cannot be used to mutate a chat outside its lane.
         let unavailable = rpc(&mut client, set_seen(11, &root.id, true)).await;
-        assert_eq!(unavailable.error.unwrap().code, RpcError::REFUSED);
+        let error = unavailable.error.unwrap();
+        assert_eq!(error.code, RpcError::REFUSED);
+        assert_eq!(error.no_effect, Some(NoEffect::Refused));
         assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
         let history = rpc(&mut client, read_history(12)).await.result.unwrap();
         assert_eq!(history["replies"][0]["seen"], json!(false));
@@ -2225,6 +2395,88 @@ mod tests {
         server.await.unwrap();
         assert!(d.existing_handle(&root.id).is_none());
         assert!(d.existing_handle(&lead.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn owner_write_validation_has_evidence_but_a_failed_sql_commit_does_not() {
+        use crate::daemon::test_support::{record, scratch_daemon};
+        use demi_protocol::project::MAX_LEAD_REPLY_BATCH;
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let (temp, d) = scratch_daemon();
+        let chat = record("chat".into());
+        d.reg.insert_agent(&chat).unwrap();
+        let (server, mut client) = connected_rpc(d.clone(), temp.path().join("write.sock")).await;
+        let hello = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":0, "method":rpc_method::HELLO,
+                "params":{"client":"tui", "protocolVersion":PROTOCOL_VERSION}}),
+        )
+        .await;
+        assert!(hello.error.is_none());
+        let mut hints = d.bus.subscribe();
+        for (method, params, message) in [
+            (
+                rpc_method::CHAT_SET_BLOCK_SEEN,
+                json!({"id":"missing", "key":{"kind":"assistant", "id":" "}, "seen":true}),
+                "chat block ID must not be blank".into(),
+            ),
+            (
+                rpc_method::PROJECT_SEE_LEAD_REPLIES,
+                json!({"rootId":"missing", "leadId":"missing", "ids":vec!["id"; MAX_LEAD_REPLY_BATCH + 1]}),
+                format!("at most {MAX_LEAD_REPLY_BATCH} lead reply IDs may be marked at once"),
+            ),
+            (
+                rpc_method::CHAT_SET_PRESENTATION,
+                json!({"id":"missing", "allActivity":true}),
+                "unknown agent missing".into(),
+            ),
+        ] {
+            let error = rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}),
+            )
+            .await
+            .error
+            .unwrap();
+            assert_eq!(error.code, RpcError::REFUSED);
+            assert_eq!(error.message, message);
+            assert_eq!(error.no_effect, Some(NoEffect::Refused));
+        }
+
+        // The write itself succeeds, but the deferred constraint fails at commit.
+        rusqlite::Connection::open(d.cfg.paths.db())
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE test_parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE test_child(id INTEGER REFERENCES test_parent(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER fail_commit AFTER INSERT ON chat_presentations
+                 BEGIN INSERT INTO test_child VALUES (1); END;",
+            )
+            .unwrap();
+        let error = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":2, "method":rpc_method::CHAT_SET_PRESENTATION,
+                "params":{"id":chat.id, "allActivity":true}}),
+        )
+        .await
+        .error
+        .unwrap();
+        assert_eq!(error.code, RpcError::REFUSED);
+        assert!(error.message.contains("FOREIGN KEY constraint failed"));
+        assert_eq!(error.no_effect(), None);
+        assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
+        let state = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0", "id":3, "method":rpc_method::CHAT_STATE,
+                "params":{"id":chat.id}}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(state["allActivity"], false);
+        drop(client);
+        server.await.unwrap();
     }
 
     #[tokio::test]
