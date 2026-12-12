@@ -13,7 +13,7 @@ use crate::worker::{
 use demi_protocol::agent::{Lifecycle, Role, RunStatus};
 use demi_protocol::attach::LeaseState;
 use demi_protocol::control::{AgentControl, AgentControlResult, ModelsResult};
-use demi_protocol::daemon::{Disposition, Notification, SendMode, StopMode};
+use demi_protocol::daemon::{Disposition, InterruptResult, Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -1501,10 +1501,12 @@ impl App {
             Completion::Dequeued { id, result } => {
                 self.clear_mutation_progress();
                 let name = self.agent_name(&id);
-                let result = result.map(|cleared| self.restore_queue(&id, cleared));
-                match result {
-                    Ok(0) => self.report(Ok(format!("Nothing of yours is queued for {name}"))),
-                    Ok(n) => self.report(Ok(format!(
+                match result.map(|receipt| self.queue_receipt(&id, "dequeue", receipt)) {
+                    Ok(None) => {}
+                    Ok(Some(0)) => {
+                        self.report(Ok(format!("Nothing of yours is queued for {name}")))
+                    }
+                    Ok(Some(n)) => self.report(Ok(format!(
                         "{n} queued message(s) returned to {name}'s draft"
                     ))),
                     Err(error) => self.mutation_error(
@@ -1819,24 +1821,24 @@ impl App {
         }
     }
 
-    fn on_interrupted(&mut self, id: AgentId, result: OperationResult<Vec<String>>) {
+    fn on_interrupted(&mut self, id: AgentId, result: OperationResult<InterruptResult>) {
         self.clear_mutation_progress();
         let during_attach = std::mem::take(&mut self.interrupt_during_attach);
         let name = self.agent_name(&id);
-        let result = result.map(|cleared| self.restore_queue(&id, cleared));
-        match result {
+        match result.map(|receipt| self.queue_receipt(&id, "interrupt", receipt)) {
             Err(error) => self.mutation_error(
                 "interrupt",
                 id,
                 error,
                 "Inspect the turn and queue before interrupting again.",
             ),
+            Ok(None) => {}
             // A late receipt must not replace the attach return guidance.
-            Ok(0) if during_attach && self.action.is_none() => {}
-            Ok(0) => self.notice(Severity::Info, format!("Interrupt confirmed for {name}")),
-            Ok(n) => self.notice(
+            Ok(Some(0)) if during_attach && self.action.is_none() => {}
+            Ok(Some(0)) => self.notice(Severity::Info, format!("Interrupt requested for {name}")),
+            Ok(Some(n)) => self.notice(
                 Severity::Info,
-                format!("Interrupted {name}; {n} queued message(s) returned to {name}’s draft"),
+                format!("Interrupt requested for {name}; {n} queued message(s) returned to {name}’s draft"),
             ),
         }
     }
@@ -2030,8 +2032,39 @@ impl App {
         }
     }
 
-    /// Appends an interrupt's cleared texts to the originating agent's draft.
-    pub(super) fn restore_queue(&mut self, id: &AgentId, cleared: Vec<String>) -> usize {
+    /// Restore only the confirmed subset. A partial receipt already has a
+    /// warning; don't replace it with a routine success or an empty-queue claim.
+    pub(super) fn queue_receipt(
+        &mut self,
+        id: &AgentId,
+        operation: &'static str,
+        receipt: InterruptResult,
+    ) -> Option<usize> {
+        let returned = self.restore_queue(id, receipt.cleared);
+        let mut warnings = Vec::new();
+        if let Some(reason) = receipt.native_queue_warning {
+            warnings.push(reason);
+        }
+        if let Some(reason) = receipt.held_queue_warning {
+            warnings.push(format!("compaction input still held: {reason}"));
+        }
+        if warnings.is_empty() {
+            return Some(returned);
+        }
+        self.operation_issue(
+            RecoveryOrigin::Mutation(operation, id.clone()),
+            Severity::Warning,
+            format!(
+                "{}: restored {returned} queued message(s); others omitted",
+                self.agent_name(id)
+            ),
+            warnings.join("; "),
+        );
+        None
+    }
+
+    /// Prepend returned texts to the originating agent's draft.
+    fn restore_queue(&mut self, id: &AgentId, cleared: Vec<String>) -> usize {
         if cleared.is_empty() {
             return 0;
         }

@@ -1554,17 +1554,49 @@ fn inbox_interrupt_targets_request_agent_and_cancel_is_unambiguous() {
 }
 
 #[test]
+fn partial_queue_receipts_restore_only_the_subset_and_keep_the_warning() {
+    for interrupt in [false, true] {
+        let mut app = app();
+        app.editor.set_text("new draft");
+        let id = "agent-a".into();
+        let result = Ok(demi_protocol::daemon::InterruptResult {
+            cleared: vec!["mine".into()],
+            native_queue_warning: Some("one sender unknown".into()),
+            held_queue_warning: None,
+        });
+        app.complete(if interrupt {
+            Completion::Interrupted { id, result }
+        } else {
+            Completion::Dequeued { id, result }
+        });
+        assert_eq!(app.editor.text(), "mine\n\nnew draft");
+        assert!(
+            app.notice_text().contains("one sender unknown"),
+            "{}",
+            app.notice_text()
+        );
+        assert_eq!(app.issue_origins().count(), 1);
+    }
+}
+
+#[test]
 fn interrupt_returns_cleared_queue_to_the_draft() {
     let mut app = app();
     app.complete(Completion::Interrupted {
         id: "agent-a".into(),
-        result: Ok(vec!["first".into(), "second".into()]),
+        result: Ok(demi_protocol::daemon::InterruptResult {
+            cleared: vec!["first".into(), "second".into()],
+            ..Default::default()
+        }),
     });
     assert_eq!(app.editor.text(), "first\n\nsecond");
     app.editor.set_text("my draft\n");
     app.complete(Completion::Interrupted {
         id: "agent-a".into(),
-        result: Ok(vec!["third".into()]),
+        result: Ok(demi_protocol::daemon::InterruptResult {
+            cleared: vec!["third".into()],
+            ..Default::default()
+        }),
     });
     assert_eq!(
         app.editor.text(),
@@ -1578,7 +1610,7 @@ fn interrupt_returns_cleared_queue_to_the_draft() {
     );
     app.complete(Completion::Interrupted {
         id: "agent-a".into(),
-        result: Ok(vec![]),
+        result: Ok(Default::default()),
     });
     assert_eq!(
         app.editor.text(),
@@ -1588,7 +1620,10 @@ fn interrupt_returns_cleared_queue_to_the_draft() {
     app.editor.set_text("keep trailing spaces  ");
     app.complete(Completion::Interrupted {
         id: "agent-a".into(),
-        result: Ok(vec!["fourth".into()]),
+        result: Ok(demi_protocol::daemon::InterruptResult {
+            cleared: vec!["fourth".into()],
+            ..Default::default()
+        }),
     });
     assert_eq!(app.editor.text(), "fourth\n\nkeep trailing spaces  ");
 }
@@ -1731,7 +1766,10 @@ fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
 
     app.complete(Completion::Interrupted {
         id: "w1".into(),
-        result: Ok(vec!["queued for w1".into()]),
+        result: Ok(demi_protocol::daemon::InterruptResult {
+            cleared: vec!["queued for w1".into()],
+            ..Default::default()
+        }),
     });
     assert_eq!(app.editor.text(), "draft for w2");
     assert!(app.notice_text().contains("w1"), "{}", app.notice_text());
@@ -1781,7 +1819,10 @@ fn pushed_selection_change_keeps_late_send_and_queue_results_with_their_agent() 
     assert_eq!(app.drafts[&AgentId::from("agent-a")].editor.text(), "");
     app.complete(Completion::Interrupted {
         id: "agent-a".into(),
-        result: Ok(vec!["queued for a".into()]),
+        result: Ok(demi_protocol::daemon::InterruptResult {
+            cleared: vec!["queued for a".into()],
+            ..Default::default()
+        }),
     });
     assert_eq!(app.editor.text(), "draft for b");
     assert_eq!(
@@ -1802,7 +1843,10 @@ fn inbox_interrupt_queue_returns_to_the_request_agents_draft() {
 
     app.complete(Completion::Interrupted {
         id: "agent-b".into(),
-        result: Ok(vec!["queued for agent-b".into()]),
+        result: Ok(demi_protocol::daemon::InterruptResult {
+            cleared: vec!["queued for agent-b".into()],
+            ..Default::default()
+        }),
     });
     assert_eq!(app.editor.text(), "");
     assert!(
@@ -2332,7 +2376,7 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
         result: Ok(TreeReceipt::InterruptRequested(
             demi_protocol::daemon::InterruptResult {
                 cleared: vec!["stale reply must not be restored".into()],
-                held_queue_warning: None,
+                ..Default::default()
             },
         )),
     });
@@ -2367,6 +2411,12 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
     assert!(
         app.notice_text()
             .contains("queued message(s) returned to their drafts")
+    );
+    assert!(
+        app.notice_text()
+            .contains("unknown senders omitted for 1 agent"),
+        "{}",
+        app.notice_text()
     );
     app.selected = Some("child".into());
     app.sync_editor_agent();
@@ -8545,7 +8595,10 @@ fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
     );
     app.complete(Completion::Dequeued {
         id: "agent-a".into(),
-        result: Ok(vec!["one".into(), "two".into()]),
+        result: Ok(demi_protocol::daemon::InterruptResult {
+            cleared: vec!["one".into(), "two".into()],
+            ..Default::default()
+        }),
     });
     assert_eq!(app.editor.text(), "one\n\ntwo\n\ntyping");
     assert!(
@@ -8562,7 +8615,7 @@ fn alt_up_takes_queued_messages_back_into_the_draft_without_interrupting() {
     );
     app.complete(Completion::Dequeued {
         id: "agent-a".into(),
-        result: Ok(vec![]),
+        result: Ok(Default::default()),
     });
     assert!(
         app.notice_text().contains("Nothing of yours is queued"),

@@ -1093,17 +1093,17 @@ fn footer_animates_for_confirmed_tree_work_not_pending_requests() {
     animates(&mut terminal, &peer, 0, "Interrupting w1");
     peer.release_interrupt();
     wait_shown(&mut terminal, "All ·");
-    stopped(&mut terminal, "Interrupt confirmed for w1");
+    stopped(&mut terminal, "Interrupt requested for w1");
     assert!(terminal.shown("original edited while waiting"));
     peer.push_row(json!({"id":"w2","name":"w2","role":"director","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
-    stays_stopped(&mut terminal, "Interrupt confirmed for w1");
+    stays_stopped(&mut terminal, "Interrupt requested for w1");
 
     let mut deep = json!({"id":"deep","name":"deep","role":"worker","depth":2,"parentId":"lead","harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"tool","openRequests":0});
     peer.push_row(deep.clone());
-    animates(&mut terminal, &peer, 1, "Interrupt confirmed for w1");
+    animates(&mut terminal, &peer, 1, "Interrupt requested for w1");
     deep["status"] = json!("idle");
     peer.push_row(deep);
-    stays_stopped(&mut terminal, "Interrupt confirmed for w1");
+    stays_stopped(&mut terminal, "Interrupt requested for w1");
 
     terminal.send(b"\x1b[27u%vdi/name Spinner journey\r");
     terminal.wait_for("session-name control", Duration::from_secs(8), |_| {
@@ -1247,7 +1247,7 @@ fn inbox_cancel_and_interrupt_bind_to_request_and_brackets_are_literal() {
     });
     assert_eq!(peer.interrupts()[0]["id"], "w2");
     assert!(peer.responses().is_empty());
-    wait_shown(&mut terminal, "Interrupt confirmed for w2");
+    wait_shown(&mut terminal, "Interrupt requested for w2");
     let inbox_zero_before = title_occurrences(&terminal, 0);
     terminal.key(b"\x18");
     terminal.wait_for("request cancellation", Duration::from_secs(8), |_| {

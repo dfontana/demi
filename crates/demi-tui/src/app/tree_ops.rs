@@ -90,6 +90,7 @@ pub(super) struct TreeRun {
     refused: usize,
     unconfirmed: usize,
     returned: usize,
+    native_queue_warnings: usize,
     held_queue_warnings: usize,
     changed: Vec<String>,
     remaining: HashMap<AgentId, String>,
@@ -248,6 +249,7 @@ impl App {
             refused: 0,
             unconfirmed: 0,
             returned: 0,
+            native_queue_warnings: 0,
             held_queue_warnings: 0,
             changed: Vec::new(),
             remaining: job.targets.iter().cloned().collect(),
@@ -283,19 +285,16 @@ impl App {
             return;
         };
         let mut issue = None;
-        let mut cleared = Vec::new();
-        let mut held_tail = None;
+        let mut queue = None;
         match result {
             Ok(TreeReceipt::Applied) => run.receipts += 1,
             Ok(TreeReceipt::Queued) => run.queued += 1,
             Ok(TreeReceipt::InterruptRequested(receipt)) => {
                 run.receipts += 1;
                 run.returned += receipt.cleared.len();
-                cleared = receipt.cleared;
-                if let Some(reason) = receipt.held_queue_warning {
-                    run.held_queue_warnings += 1;
-                    held_tail = Some(reason);
-                }
+                run.native_queue_warnings += usize::from(receipt.native_queue_warning.is_some());
+                run.held_queue_warnings += usize::from(receipt.held_queue_warning.is_some());
+                queue = Some(receipt);
             }
             Ok(TreeReceipt::Skipped(reason)) => {
                 run.skipped += 1;
@@ -322,14 +321,8 @@ impl App {
         if run.operation == TreeOperation::Compact {
             self.release_compaction(&id, CompactionOwner::Tree(batch));
         }
-        self.restore_queue(&id, cleared);
-        if let Some(reason) = held_tail {
-            self.operation_issue(
-                RecoveryOrigin::Mutation("interrupt", id),
-                Severity::Warning,
-                format!("{name}: compaction input still held"),
-                reason,
-            );
+        if let Some(receipt) = queue {
+            self.queue_receipt(&id, "interrupt", receipt);
         }
         if let Some((title, origin, error)) = issue {
             match error {
@@ -397,6 +390,12 @@ impl App {
                     run.returned
                 ));
             }
+            if run.native_queue_warnings != 0 {
+                summary.push_str(&format!(
+                    "; queue entries with unknown senders omitted for {} agent(s); see Issue details",
+                    run.native_queue_warnings
+                ));
+            }
             if run.held_queue_warnings != 0 {
                 summary.push_str(&format!(
                     "; compaction input still held for {} agent(s); see Issue details",
@@ -410,7 +409,10 @@ impl App {
                     TreeScope::WakeSelected => format!(": {reason}"),
                 });
             }
-            let severity = match (run.receipts + run.queued, failed + run.held_queue_warnings) {
+            let severity = match (
+                run.receipts + run.queued,
+                failed + run.native_queue_warnings + run.held_queue_warnings,
+            ) {
                 (_, 0) => Severity::Info,
                 (0, _) => Severity::Error,
                 _ => Severity::Warning,

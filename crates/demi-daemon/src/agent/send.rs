@@ -423,7 +423,7 @@ impl Actor {
             // would require submitting prompts while Pi may still be compacting.
             let _ = reply.send(self.take_compaction_queue().map(|cleared| InterruptResult {
                 cleared,
-                held_queue_warning: None,
+                ..InterruptResult::default()
             }));
         } else if self.runtime().compacting {
             let _ = reply.send(Err(
@@ -489,6 +489,7 @@ impl Actor {
     pub(super) fn cleared_queue_receipt(
         &mut self,
         mut texts: Vec<String>,
+        native_queue_warning: Option<String>,
         guarded_interrupt: bool,
     ) -> Result<InterruptResult> {
         let held_queue_warning = match self.take_compaction_queue() {
@@ -506,6 +507,7 @@ impl Actor {
         };
         Ok(InterruptResult {
             cleared: texts,
+            native_queue_warning,
             held_queue_warning,
         })
     }

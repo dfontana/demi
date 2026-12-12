@@ -3,7 +3,7 @@ use super::*;
 use demi_protocol::{
     agent::Lifecycle,
     control::{AgentControl, AgentControlResult, ConfigureResult},
-    daemon::{Disposition, SpawnResult, StopMode},
+    daemon::{Disposition, InterruptResult, SpawnResult, StopMode},
     event::AgentEvent,
     history::TranscriptPage,
     interaction::InteractionResponse,
@@ -91,6 +91,7 @@ impl ReceiptTransport for FakeReceiptTransport {
             TreeOperation::Interrupt if id.0 == "child" => Ok(TreeReceipt::InterruptRequested(
                 demi_protocol::daemon::InterruptResult {
                     cleared: vec!["child's queued text".into()],
+                    native_queue_warning: Some("one sender unknown".into()),
                     held_queue_warning: None,
                 },
             )),
@@ -185,13 +186,13 @@ impl Host for FakeHost {
             send_error: self.send_error.clone(),
         }
     }
-    fn interrupt(&mut self, _: &AgentId) -> OperationResult<Vec<String>> {
+    fn interrupt(&mut self, _: &AgentId) -> OperationResult<InterruptResult> {
         self.events.send("interrupt").unwrap();
-        Ok(Vec::new())
+        Ok(InterruptResult::default())
     }
-    fn dequeue(&mut self, _: &AgentId) -> OperationResult<Vec<String>> {
+    fn dequeue(&mut self, _: &AgentId) -> OperationResult<InterruptResult> {
         self.events.send("dequeue").unwrap();
-        Ok(Vec::new())
+        Ok(InterruptResult::default())
     }
     fn stop(&mut self, _: &AgentId, mode: StopMode) -> OperationResult<Lifecycle> {
         self.events.send("stop").unwrap();

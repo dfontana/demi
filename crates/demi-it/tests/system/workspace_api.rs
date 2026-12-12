@@ -807,7 +807,7 @@ fn lifecycle_commands_take_several_agents_and_carry_on_past_a_failure() {
     assert_eq!(rpc(&world, "workspaces.diff", json!({"id":x_id})), "");
     assert_eq!(
         world.ok(&["message", "interrupt", "x", "y"]),
-        "x: interrupted\ny: interrupted\n"
+        "x: interrupt requested\ny: interrupt requested\n"
     );
     let out = world.demi(&["agent", "stop", "x", "nope", "y", "x"]);
     assert!(!out.status.success());

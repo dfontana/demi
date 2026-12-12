@@ -17,7 +17,9 @@ use demi_protocol::chat::{
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
-use demi_protocol::daemon::{Notification, SpawnResult, StopMode, TuiPresenceParams};
+use demi_protocol::daemon::{
+    InterruptResult, Notification, SpawnResult, StopMode, TuiPresenceParams,
+};
 use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
@@ -173,12 +175,12 @@ pub(crate) enum Completion {
     /// The agent and texts taken back from its queue without interrupting it.
     Dequeued {
         id: AgentId,
-        result: OperationResult<Vec<String>>,
+        result: OperationResult<InterruptResult>,
     },
     /// The agent and texts the interrupt cleared from its queue.
     Interrupted {
         id: AgentId,
-        result: OperationResult<Vec<String>>,
+        result: OperationResult<InterruptResult>,
     },
     Responded {
         agent: AgentId,

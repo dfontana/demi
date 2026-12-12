@@ -77,6 +77,61 @@ fn lost_dequeue_is_not_acknowledged_by_the_next_interrupt_or_by_exit() {
 }
 
 #[test]
+fn interrupt_returns_a_safe_subset_and_warns_before_abort_settles() {
+    let mut w = World::new();
+    w.start();
+    let mut owner = w.client();
+    let abort = w.pi_gate("Interrupt receipt precedes settlement");
+    w.expect_case("worker", vec![
+        json!({"expect":{"type":"prompt","message":"long task","streamingBehavior":"steer"},"emit":[
+            {"reply":{"success":true,"data":{"disposition":"started"}}},
+            {"record":{"type":"agent_start"}},
+            {"record":prompt_record("long task")}
+        ]}),
+        json!({"expect":{"type":"prompt","message":"recoverable","streamingBehavior":"steer"},"emit":[
+            {"record":{"type":"queue_update","steering":["recoverable"],"followUp":[]}},
+            {"reply":{"success":true,"data":{"disposition":"queued"}}}
+        ]}),
+        json!({"expect":{"type":"prompt","message":"original","streamingBehavior":"followUp"},"emit":[
+            {"record":{"type":"queue_update","steering":["recoverable"],"followUp":["transformed"]}},
+            {"reply":{"success":true,"data":{"disposition":"queued"}}}
+        ]}),
+        json!({"expect":{"type":"clear_queue"},"emit":[
+            {"record":{"type":"queue_update","steering":[],"followUp":[]}},
+            {"reply":{"success":true,"data":{"steering":["recoverable"],"followUp":["transformed"]}}}
+        ]}),
+        json!({"expect":{"type":"abort"},"emit":[
+            {"wait":abort.path()},
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":true}},
+            {"reply":{"success":true}}
+        ]})
+    ]);
+    let id = owner.spawn_named(&w.path("work"), "long task", "target");
+    owner.working(&id);
+    w.ok(&["message", "send", "--steer", "target", "recoverable"]);
+    owner.ok(
+        "agents.send",
+        json!({"id":id,"text":"original","mode":"follow_up"}),
+    );
+    let out = w.demi(&["message", "interrupt", "target"]);
+    assert_ne!(owner.row(&id)["status"], "idle");
+    abort.release();
+    owner.idle(&id);
+    w.check_script_exit("target");
+    assert!(out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("target:") && stderr.contains("did not identify every sender"),
+        "{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "target: cleared from the queue: recoverable\ntarget: interrupt requested\n"
+    );
+}
+
+#[test]
 fn interrupt_returns_only_the_unconsumed_follow_up_when_wire_text_collides() {
     interrupt_after_steer(true);
 }
@@ -162,7 +217,9 @@ fn interrupt_after_steer(same_wire_text: bool) {
     w.check_script_exit("target");
     assert_eq!(
         output,
-        format!("target: cleared from the queue: [queued by peer] {note}\ntarget: interrupted\n"),
+        format!(
+            "target: cleared from the queue: [queued by peer] {note}\ntarget: interrupt requested\n"
+        ),
         "Interrupt must return the remaining peer follow-up with its sender, not as owner text"
     );
     assert_eq!(both["queued"][0]["followUp"], false, "{both}");

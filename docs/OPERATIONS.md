@@ -20,7 +20,7 @@ The optional name affects the primary director, not its Pi `/name` label or peer
 
 ## Uncertain queue changes
 
-Pi reports queue entries as text, not request IDs. If identical inputs, an input transformation or a missing queue event make the sender unclear, Demi can display a message without confirming who sent it. Interrupt or dequeue can report that Pi cleared items whose senders it could not identify. Only attributable text is returned as yours. Check the session and the remaining queue before sending anything again; that warning does not mean the original input ran or that it was safely cancelled.
+Pi reports queue entries as text, not request IDs. If identical inputs, an input transformation or a missing queue event make the sender unclear, Demi can display a message without confirming who sent it. Interrupt or dequeue can report that Pi cleared items whose senders it could not identify. Only attributable text is returned as yours. If some entries were recovered and others omitted, look for a warning alongside the returned messages (in Issue details in the TUI). “Interrupt requested” confirms the request and queue response, not that the turn has already stopped. Check the session and the remaining queue before sending anything again; that warning does not mean the original input ran or that it was safely cancelled.
 
 ## Diagnose infrastructure
 

@@ -436,10 +436,17 @@ fn configured(
 }
 
 fn interrupt(c: &mut Client, a: &AgentRow) -> Result<()> {
-    for text in c.interrupt(&a.id)?.cleared {
+    let receipt = c.interrupt(&a.id)?;
+    if let Some(reason) = receipt.native_queue_warning {
+        eprintln!("{}: warning: {reason}", a.name);
+    }
+    if let Some(reason) = receipt.held_queue_warning {
+        eprintln!("{}: compaction input still held: {reason}", a.name);
+    }
+    for text in receipt.cleared {
         outln!("{}: cleared from the queue: {text}", a.name);
     }
-    outln!("{}: interrupted", a.name);
+    outln!("{}: interrupt requested", a.name);
     Ok(())
 }
 

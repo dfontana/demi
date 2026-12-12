@@ -390,12 +390,12 @@ impl demi_tui::Host for TuiHost {
         TuiReceiptTransport(self.paths.clone())
     }
 
-    fn interrupt(&mut self, id: &AgentId) -> OperationResult<Vec<String>> {
-        self.operation(|c| c.interrupt(id)).map(|r| r.cleared)
+    fn interrupt(&mut self, id: &AgentId) -> OperationResult<InterruptResult> {
+        self.operation(|c| c.interrupt(id))
     }
 
-    fn dequeue(&mut self, id: &AgentId) -> OperationResult<Vec<String>> {
-        self.operation(|c| c.dequeue(id)).map(|r| r.cleared)
+    fn dequeue(&mut self, id: &AgentId) -> OperationResult<InterruptResult> {
+        self.operation(|c| c.dequeue(id))
     }
 
     fn stop(&mut self, id: &AgentId, mode: StopMode) -> OperationResult<Lifecycle> {

@@ -249,7 +249,7 @@ async fn tree_interrupt_returns_held_tail_but_never_invents_a_queue_receipt() {
 
     let returned = w
         .actor
-        .cleared_queue_receipt(vec!["native queued".into()], true)
+        .cleared_queue_receipt(vec!["native queued".into()], None, true)
         .unwrap();
     assert_eq!(returned.cleared, ["native queued", "unsent tail"]);
     assert_eq!(returned.held_queue_warning, None);
@@ -260,8 +260,16 @@ async fn tree_interrupt_returns_held_tail_but_never_invents_a_queue_receipt() {
     w.actor.compaction_queued = 2;
     let partial = w
         .actor
-        .cleared_queue_receipt(vec!["native queued".into()], true)
+        .cleared_queue_receipt(
+            vec!["native queued".into()],
+            Some("one sender unknown".into()),
+            true,
+        )
         .unwrap();
+    assert_eq!(
+        partial.native_queue_warning.as_deref(),
+        Some("one sender unknown")
+    );
     assert_eq!(partial.cleared, ["native queued"]);
     assert!(partial.held_queue_warning.is_some());
     assert_eq!(w.actor.compaction_queued, 0);

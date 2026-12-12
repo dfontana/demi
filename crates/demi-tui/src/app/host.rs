@@ -11,8 +11,8 @@ use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    DirectorRepo, Disposition, Notification, NotificationSettings, SendMode, SpawnResult, StopMode,
-    TuiPresenceParams,
+    DirectorRepo, Disposition, InterruptResult, Notification, NotificationSettings, SendMode,
+    SpawnResult, StopMode, TuiPresenceParams,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -182,9 +182,9 @@ pub trait Host {
     /// runs one-shot Send and Compact calls off the command worker.
     fn receipt_transport(&self) -> impl ReceiptTransport;
     /// Returns the queued messages the interrupt cleared, so they are not lost.
-    fn interrupt(&mut self, id: &AgentId) -> OperationResult<Vec<String>>;
+    fn interrupt(&mut self, id: &AgentId) -> OperationResult<InterruptResult>;
     /// Returns the queued messages taken back; the running turn continues.
-    fn dequeue(&mut self, id: &AgentId) -> OperationResult<Vec<String>>;
+    fn dequeue(&mut self, id: &AgentId) -> OperationResult<InterruptResult>;
     /// Park or kill; returns the agent's lifecycle afterwards, since stopping
     /// an agent that isn't running may change nothing.
     fn stop(&mut self, id: &AgentId, mode: StopMode) -> OperationResult<Lifecycle>;
@@ -264,7 +264,7 @@ pub enum TreeOperation {
 pub enum TreeReceipt {
     Applied,
     Queued,
-    InterruptRequested(demi_protocol::daemon::InterruptResult),
+    InterruptRequested(InterruptResult),
     Skipped(String),
 }
 

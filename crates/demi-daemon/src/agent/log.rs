@@ -325,7 +325,7 @@ impl Actor {
                             request_id,
                             owner,
                             others,
-                            ..
+                            warning,
                         } => {
                             let Some(clearing) = self.receipts.clearing.remove(&request_id) else {
                                 continue;
@@ -354,8 +354,11 @@ impl Actor {
                                 }));
                             }
                             if let Some(r) = clearing.reply {
-                                let result =
-                                    self.cleared_queue_receipt(texts, clearing.guarded_interrupt);
+                                let result = self.cleared_queue_receipt(
+                                    texts,
+                                    warning,
+                                    clearing.guarded_interrupt,
+                                );
                                 cleared.push((r, result));
                             }
                         }

@@ -457,7 +457,7 @@ fn ops_interrupt_ends_the_turn_and_clears_queued_followups() {
     world.ok(&["message", "send", "--follow-up", "w1", "do", "this", "next"]);
     assert_eq!(
         world.ok(&["message", "interrupt", "w1"]),
-        "w1: cleared from the queue: do this next\nw1: interrupted\n"
+        "w1: cleared from the queue: do this next\nw1: interrupt requested\n"
     );
     world.idle("w1");
     let show = world.ok(&["data", "transcript", "w1"]);

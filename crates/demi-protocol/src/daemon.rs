@@ -393,6 +393,10 @@ pub struct SpawnResult {
 #[serde(rename_all = "camelCase")]
 pub struct InterruptResult {
     pub cleared: Vec<String>,
+    /// The native clear succeeded, but some entries could not be attributed.
+    /// Return the safe subset and tell the caller about the omission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_queue_warning: Option<String>,
     /// Tree interruption can return the native texts even when it could not
     /// also take the held compaction tail back from the registry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
