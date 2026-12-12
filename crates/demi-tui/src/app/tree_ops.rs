@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use demi_protocol::agent::{AgentRow, Lifecycle, RunStatus};
 use demi_protocol::ids::AgentId;
@@ -7,7 +7,7 @@ use super::board::safe_inline;
 use super::host::{OperationError, OperationResult, TreeOperation, TreeReceipt};
 use super::message::{RecoveryOrigin, Severity};
 use super::sync::CompactionWait;
-use super::tree::resume_order;
+use super::tree::{resume_order, row_forest};
 use super::{App, Confirmation, ConfirmationKind};
 use crate::worker::{Work, Worker};
 
@@ -46,23 +46,9 @@ impl TreeOperation {
 /// Uses the registry rows, not navigation's grouping, search or fold state.
 /// Missing parents are not inferred from depth, role, workspace or name.
 fn subtree<'a>(rows: &'a [AgentRow], root: &'a AgentRow) -> Vec<&'a AgentRow> {
-    let mut children = HashMap::<&AgentId, Vec<&AgentRow>>::new();
-    for row in rows {
-        if let Some(parent) = &row.parent_id {
-            children.entry(parent).or_default().push(row);
-        }
-    }
-    let mut seen = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(row) = stack.pop() {
-        if seen.insert(&row.id)
-            && let Some(children) = children.get(&row.id)
-        {
-            stack.extend(children);
-        }
-    }
+    let ids = row_forest(rows).reachable_ids(&root.id);
     // Keep the original row order for ties in the existing bulk Resume sort.
-    rows.iter().filter(|row| seen.contains(&row.id)).collect()
+    rows.iter().filter(|row| ids.contains(&row.id)).collect()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -407,4 +393,30 @@ impl App {
 
 fn named_target(row: &AgentRow) -> (AgentId, String) {
     (row.id.clone(), safe_inline(&row.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::row;
+
+    #[test]
+    fn tree_resume_keeps_registry_order_for_tied_targets() {
+        let agent = |id, parent: Option<&str>| {
+            let mut row = row(id);
+            row.parent_id = parent.map(Into::into);
+            row.lifecycle = Lifecycle::Interrupted { reason: None };
+            row
+        };
+        let rows = [
+            agent("grandchild", Some("child")),
+            agent("peer", None),
+            agent("root", None),
+            agent("child", Some("root")),
+        ];
+        let targets: Vec<_> = resume_order(subtree(&rows, &rows[2]))
+            .map(|r| r.id.0.as_str())
+            .collect();
+        assert_eq!(targets, ["grandchild", "root", "child"]);
+    }
 }

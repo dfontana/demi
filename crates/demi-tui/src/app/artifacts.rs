@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::{AgentRow, Role};
 use demi_protocol::artifact::{ArtifactListResult, ArtifactReceipt, ArtifactStatus};
+use demi_protocol::forest::Registration;
 use demi_protocol::ids::AgentId;
 use demi_render::theme;
 use ratatui::layout::Rect;
@@ -11,6 +12,7 @@ use ratatui::widgets::{Block, Paragraph};
 
 use super::{
     App, Focus, Link, NO_AGENT_SELECTED, board::safe_inline, message::Severity, scroll_into_view,
+    tree::row_forest,
 };
 use crate::worker::Work;
 
@@ -22,14 +24,8 @@ struct ArtifactScope {
 
 impl ArtifactScope {
     fn from_rows(root: &AgentId, rows: &[AgentRow]) -> Option<Self> {
-        let mut by_id = HashMap::new();
-        for row in rows {
-            by_id
-                .entry(&row.id)
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(row));
-        }
-        let selected = by_id.get(root).copied().flatten()?;
+        let forest = row_forest(rows);
+        let selected = &rows[forest.lookup(root).unique()?];
         let mut scope = Self {
             root: root.clone(),
             parents: HashMap::from([(root.clone(), selected.parent_id.clone())]),
@@ -37,38 +33,28 @@ impl ArtifactScope {
         // A uniquely registered selection always identifies its own receipts.
         // To include others, verify its lineage without the chat chooser's
         // visual fallback for malformed or orphaned rows.
-        let mut row = selected;
-        for _ in 0..by_id.len() {
-            let Some(parent) = &row.parent_id else {
-                break;
-            };
-            if row.role == Role::Director {
-                return Some(scope);
-            }
-            let Some(next) = by_id.get(parent).copied().flatten() else {
-                return Some(scope);
-            };
-            row = next;
-        }
-        if row.parent_id.is_some() {
+        let verified = forest
+            .lineage(root)
+            .map_while(Registration::unique)
+            .map(|index| &rows[index])
+            .find(|row| row.parent_id.is_none() || row.role == Role::Director)
+            .is_some_and(|row| row.parent_id.is_none());
+        if !verified {
             return Some(scope);
-        }
-        let mut children: HashMap<&AgentId, Vec<&AgentRow>> = HashMap::new();
-        for row in by_id.values().flatten() {
-            if row.role != Role::Director
-                && let Some(parent) = &row.parent_id
-            {
-                children.entry(parent).or_default().push(row);
-            }
         }
         let mut pending = vec![selected];
         // With unique rows and verified lineage, a descendant cannot reach
         // the selected row by two paths or join a cycle.
         while let Some(row) = pending.pop() {
             scope.parents.insert(row.id.clone(), row.parent_id.clone());
-            if let Some(children) = children.get(&row.id) {
-                pending.extend(children);
-            }
+            pending.extend(
+                forest
+                    .children(&row.id)
+                    .map(|index| &rows[index])
+                    .filter(|child| {
+                        child.role != Role::Director && forest.lookup(&child.id).unique().is_some()
+                    }),
+            );
         }
         Some(scope)
     }
@@ -327,5 +313,50 @@ impl App {
             })
             .collect();
         frame.render_widget(Paragraph::new(lines), rows);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::test_support::row;
+
+    #[test]
+    fn artifact_scope_never_crosses_ambiguous_or_malformed_edges() {
+        let agent = |id, parent: Option<&str>, role| {
+            let mut row = row(id);
+            row.role = role;
+            row.parent_id = parent.map(Into::into);
+            row
+        };
+        let (d, w) = (Role::Director, Role::Worker);
+        let rows = [
+            agent("root", None, d),
+            agent("child", Some("root"), w),
+            agent("duplicate", Some("root"), w),
+            agent("duplicate", Some("child"), w),
+            agent("below-duplicate", Some("duplicate"), w),
+            agent("nested-director", Some("child"), d),
+            agent("below-director", Some("nested-director"), w),
+            agent("orphan", Some("missing"), w),
+            agent("below-orphan", Some("orphan"), w),
+            agent("cycle", Some("cycle"), w),
+            agent("below-cycle", Some("cycle"), w),
+        ];
+
+        let scope = ArtifactScope::from_rows(&"root".into(), &rows).unwrap();
+        assert_eq!(
+            scope.parents,
+            HashMap::from([("root".into(), None), ("child".into(), Some("root".into()))])
+        );
+        for selected in ["below-duplicate", "nested-director", "orphan", "cycle"] {
+            let selected = AgentId::from(selected);
+            let scope = ArtifactScope::from_rows(&selected, &rows).unwrap();
+            assert_eq!(scope.parents.len(), 1);
+            assert!(scope.parents.contains_key(&selected));
+        }
+        for missing in ["duplicate", "missing"] {
+            assert!(ArtifactScope::from_rows(&missing.into(), &rows).is_none());
+        }
     }
 }

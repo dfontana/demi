@@ -10,6 +10,7 @@ use demi_protocol::acp::{NoticeSeverity, SessionUpdate};
 use demi_protocol::agent::{Lifecycle, RunStatus, StopReason};
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::event::AgentEvent;
+use demi_protocol::forest::AgentForest;
 use demi_protocol::ids::AgentId;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -749,18 +750,8 @@ impl PushService {
         // Only this director and its currently linked descendants form the
         // aggregate tree. Human-parented workers and retired, detached rows
         // are separate trees and must not delay this director's idle notice.
-        let mut tree_ids = HashSet::from([director.id.clone()]);
-        let mut parents = vec![director.id.clone()];
-        while let Some(parent) = parents.pop() {
-            for child in agents
-                .iter()
-                .filter(|agent| agent.parent_id.as_ref() == Some(&parent))
-            {
-                if tree_ids.insert(child.id.clone()) {
-                    parents.push(child.id.clone());
-                }
-            }
-        }
+        let tree_ids = AgentForest::new(agents.iter().map(|a| (&a.id, a.parent_id.as_ref())))
+            .reachable_ids(&director.id);
 
         // Queued and starting rows represent explicit admitted/pending work;
         // attached rows are still being driven by the owner. Parked/stopped/

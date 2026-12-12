@@ -1,9 +1,10 @@
 use super::App;
 use demi_protocol::agent::{AgentRow, Lifecycle, Role, RunStatus, StopReason};
+use demi_protocol::forest::{AgentForest, Registration};
 use demi_protocol::ids::AgentId;
 #[cfg(test)]
 use demi_render::theme;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 #[cfg(test)]
 #[path = "tree_tests.rs"]
@@ -44,35 +45,30 @@ impl App {
     }
 
     pub(super) fn director_roots(&self) -> Vec<&AgentRow> {
-        let mut roots: Vec<_> = self
-            .agents
-            .iter()
-            .filter(|agent| agent.role == Role::Director && agent.parent_id.is_none())
-            .collect();
-        roots.sort_by(|a, b| natural_cmp(&a.name, &b.name));
-        roots
+        natural_order(
+            self.agents
+                .iter()
+                .filter(|agent| agent.role == Role::Director && agent.parent_id.is_none()),
+        )
     }
 
     pub(super) fn director_root_for(&self, id: &AgentId) -> Option<AgentId> {
-        let by_id: HashMap<&AgentId, &AgentRow> =
-            self.agents.iter().map(|agent| (&agent.id, agent)).collect();
-        director_root_in(&by_id, id).map(|row| row.id.clone())
+        director_root_in(&row_forest(&self.agents), &self.agents, id).map(|row| row.id.clone())
     }
 
     /// `None` means no activity in the selected director's verified tree.
     /// `Some(0)` means the director is working, but none of its descendants are.
     pub(super) fn director_tree_activity(&self) -> Option<usize> {
         let selected = self.selected.as_ref()?;
-        let by_id: HashMap<&AgentId, &AgentRow> =
-            self.agents.iter().map(|agent| (&agent.id, agent)).collect();
-        let root = director_root_in(&by_id, selected)?;
+        let forest = row_forest(&self.agents);
+        let root = director_root_in(&forest, &self.agents, selected)?;
         let workers = self
             .agents
             .iter()
             .filter(|row| {
                 row.id != root.id
                     && working(row)
-                    && director_root_in(&by_id, &row.id)
+                    && director_root_in(&forest, &self.agents, &row.id)
                         .is_some_and(|member_root| member_root.id == root.id)
             })
             .count();
@@ -82,24 +78,17 @@ impl App {
     /// Parent-first, naturally ordered real chats. Orphans and cycles have no
     /// director root, but their AgentIds still belong in the chooser.
     pub(super) fn chat_rows(&self) -> Vec<ChatRow<'_>> {
-        let mut children = HashMap::<Option<&AgentId>, Vec<&AgentRow>>::new();
-        let by_id: HashSet<_> = self.agents.iter().map(|r| &r.id).collect();
-        for row in &self.agents {
-            let parent = row.parent_id.as_ref().filter(|id| by_id.contains(id));
-            children.entry(parent).or_default().push(row);
-        }
-        for siblings in children.values_mut() {
-            siblings.sort_by(|a, b| natural_cmp(&a.name, &b.name));
-        }
+        let forest = row_forest(&self.agents);
+        // Display a missing parent as a top-level chat; then start from any
+        // still-unvisited row so even a rootless cycle stays reachable.
+        let starts = natural_order(self.agents.iter().filter(|row| {
+            row.parent_id
+                .as_ref()
+                .is_none_or(|id| forest.lookup(id) == Registration::Missing)
+        }));
         let mut out = Vec::with_capacity(self.agents.len());
         let mut visited = HashSet::new();
-        let starts = children
-            .get(&None)
-            .into_iter()
-            .flatten()
-            .copied()
-            .chain(&self.agents);
-        for start in starts {
+        for start in starts.into_iter().chain(&self.agents) {
             let root =
                 (start.role == Role::Director && start.parent_id.is_none()).then_some(&start.id);
             let mut stack = vec![(start, 0)];
@@ -107,12 +96,10 @@ impl App {
                 if visited.insert(&row.id) {
                     out.push(ChatRow { row, root, level });
                     stack.extend(
-                        children
-                            .get(&Some(&row.id))
+                        natural_order(forest.children(&row.id).map(|index| &self.agents[index]))
                             .into_iter()
-                            .flatten()
                             .rev()
-                            .map(|r| (*r, level + 1)),
+                            .map(|r| (r, level + 1)),
                     );
                 }
             }
@@ -121,23 +108,27 @@ impl App {
     }
 }
 
+pub(super) fn row_forest(rows: &[AgentRow]) -> AgentForest<'_> {
+    AgentForest::new(rows.iter().map(|row| (&row.id, row.parent_id.as_ref())))
+}
+
 fn director_root_in<'a>(
-    by_id: &HashMap<&AgentId, &'a AgentRow>,
+    forest: &AgentForest<'_>,
+    rows: &'a [AgentRow],
     id: &AgentId,
 ) -> Option<&'a AgentRow> {
-    let mut row = by_id.get(id).copied();
-    // Bound the walk when handed a snapshot with cyclic parent pointers.
-    for _ in 0..by_id.len() {
-        let agent = row?;
-        if agent.role == Role::Director && agent.parent_id.is_none() {
-            return Some(agent);
-        }
-        row = agent
-            .parent_id
-            .as_ref()
-            .and_then(|parent| by_id.get(parent).copied());
-    }
-    None
+    // Keep navigation's last-row lookup, not the artifact scope's uniqueness rule.
+    forest
+        .lineage(id)
+        .filter_map(Registration::last)
+        .map(|index| &rows[index])
+        .find(|row| row.role == Role::Director && row.parent_id.is_none())
+}
+
+fn natural_order<'a>(rows: impl Iterator<Item = &'a AgentRow>) -> Vec<&'a AgentRow> {
+    let mut rows: Vec<_> = rows.collect();
+    rows.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+    rows
 }
 
 /// The agent is launching or mid-turn: the footer spinner animates for it.

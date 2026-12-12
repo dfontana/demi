@@ -24,6 +24,7 @@ use demi_protocol::daemon::{
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
 use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams};
+use demi_protocol::forest::AgentForest;
 use demi_protocol::history::{RemoveParams, RemoveWorkspace, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
 
@@ -832,22 +833,11 @@ fn visible_agents(
     };
     let root = d.reg.tree_root(caller).map_err(refused)?;
     // Traverse the single registry snapshot, not one DB query per row.
-    let mut children = HashMap::<_, Vec<_>>::new();
-    for row in &agents {
-        if let Some(parent) = &row.parent_id {
-            children.entry(parent).or_default().push(&row.id);
-        }
-    }
-    let mut visible = HashSet::new();
-    let mut pending = vec![&root];
-    while let Some(id) = pending.pop() {
-        if visible.insert(id)
-            && let Some(children) = children.get(id)
-        {
-            pending.extend(children);
-        }
-    }
-    let ids: HashSet<AgentId> = visible.into_iter().cloned().collect();
+    let ids: HashSet<_> = AgentForest::new(agents.iter().map(|a| (&a.id, a.parent_id.as_ref())))
+        .reachable_ids(&root)
+        .into_iter()
+        .cloned()
+        .collect();
     Ok(agents.into_iter().filter(|a| ids.contains(&a.id)).collect())
 }
 
