@@ -30,6 +30,7 @@ impl Driver for PiCodec {
                     id,
                     result: Err("removed from Pi's queue before it ran".into()),
                 }),
+                Decoded::QueueClearFailed(error) => out.push(Output::QueueClearFailed(error)),
                 Decoded::QueueCleared(cleared) => {
                     // Demi's own pushes go back to their pending deliveries,
                     // not to the owner.
@@ -177,7 +178,7 @@ impl Driver for PiCodec {
     fn idle(&self) -> Idle {
         if self.idle_confirmed() && !self.is_busy() {
             Idle::Confirmed
-        } else if !self.pending_prompts.is_empty() {
+        } else if self.pending_prompts.awaiting_receipts() {
             Idle::AwaitingReceipts
         } else {
             Idle::Unconfirmed

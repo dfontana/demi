@@ -34,9 +34,11 @@ use crate::tools::{Class, classify_pi, describe_pi, pi_dispatch_result_title};
 use serde::Deserialize;
 
 mod driver;
+mod pending;
 mod project_reply;
 mod project_result;
 mod project_wait;
+use pending::PendingPrompts;
 use project_reply::ProjectReply;
 use project_result::{ProjectOpening, ProjectPrompt, ProjectWitness};
 use project_wait::WaitSources;
@@ -65,9 +67,10 @@ pub enum Decoded {
     TurnEnded,
     /// `clear_queue` removed this queued prompt (its id) before Pi consumed it.
     Cleared(String),
-    /// Everything one `clear_queue` took out of Pi's queue, in order, each
-    /// with the origin Demi sent it with (`None`: not sent through Demi).
+    /// Correlated queue clear, returning only rows with a known sender or
+    /// a native/legacy owner fallback. An ambiguous row is not owner input.
     QueueCleared(Vec<QueuedMessage>),
+    QueueClearFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -178,17 +181,6 @@ struct Tool {
     args: Value,
 }
 
-/// A logged prompt, retained until its user message or a refusal/cancellation.
-/// Pi does not echo command metadata; only exact text can be correlated.
-struct PromptAttribution {
-    id: String,
-    text: String,
-    origin: Option<Origin>,
-    queued: bool,
-    /// Sent as a follow-up (`streamingBehavior: "followUp"`), not a steer.
-    follow_up: bool,
-}
-
 pub struct PiCodec {
     agent_id: AgentId,
     launch: u32,
@@ -214,10 +206,7 @@ pub struct PiCodec {
     /// compaction and transient get_state/retry liveness samples.
     run_open: bool,
     run_generation: u64,
-    /// Prompts written but not yet acknowledged by their correlated receipt.
-    /// Input handlers/auth can await while Pi still reports idle.
-    pending_prompts: HashSet<String>,
-    prompt_origins: Vec<PromptAttribution>,
+    pending_prompts: PendingPrompts,
     project_prompt: Option<ProjectPrompt>,
     project_reply: Option<ProjectReply>,
     project_witness: ProjectWitness,
@@ -322,8 +311,7 @@ impl PiCodec {
             starting: false,
             run_open: false,
             run_generation: 0,
-            pending_prompts: HashSet::new(),
-            prompt_origins: Vec::new(),
+            pending_prompts: PendingPrompts::default(),
             project_prompt: None,
             project_reply: None,
             project_witness: ProjectWitness::default(),
@@ -367,7 +355,7 @@ impl PiCodec {
     /// Includes work written to stdin whose agent_start has not arrived yet.
     /// The driver must not close stdin for a waiting attach in this gap.
     pub fn is_busy(&self) -> bool {
-        self.running || self.starting || !self.pending_prompts.is_empty()
+        self.running || self.starting || self.pending_prompts.awaiting_receipts()
     }
 
     /// An idle state sample requested after every outstanding prompt receipt.
@@ -444,7 +432,7 @@ impl PiCodec {
         }
         self.running = false;
         self.starting = false;
-        self.pending_prompts.clear();
+        self.pending_prompts = PendingPrompts::default();
         self.fence_project_context();
         self.idle_checks.clear();
         self.idle_confirmed = false;
@@ -472,6 +460,7 @@ impl PiCodec {
     /// The skipped record could also have been a competing prompt or witness.
     pub fn history_gap(&mut self) {
         self.history_incomplete = true;
+        self.pending_prompts.fence();
         self.message = None;
         self.final_message_id = None;
         self.fence_project_context();
@@ -498,6 +487,7 @@ impl PiCodec {
         if rec["type"].is_string() {
             self.record(&rec, at, &mut out);
         } else {
+            self.pending_prompts.fence();
             self.fence_project_context();
             out.push(Decoded::Event(AgentEvent::Raw(rec)));
         }
@@ -513,6 +503,7 @@ impl PiCodec {
         let mut out = Vec::new();
         self.expire_into(at, &mut out);
         if !head.starts_with(br#"{"type":"agent_end""#) {
+            self.pending_prompts.fence();
             let head = String::from_utf8_lossy(&head[..head.len().min(200)]);
             let desc = format!("{bytes} bytes, over the {RECORD_CAP_LABEL} cap; it began: {head}");
             Self::notice(
@@ -532,6 +523,7 @@ impl PiCodec {
         let mut out = Vec::new();
         self.expire_into(at, &mut out);
         let Ok(r) = serde_json::from_slice::<Value>(line) else {
+            self.pending_prompts.fence();
             self.fence_project_context();
             return events_only(out);
         };
@@ -561,26 +553,22 @@ impl PiCodec {
             if !had_project_prompt
                 && !self.run_open
                 && !self.is_busy()
-                && self.prompt_origins.is_empty()
+                && self.pending_prompts.is_empty()
                 && let Some(attempt) = self.project_witness.next_attempt()
                 && let Some(text) = r["message"].as_str()
             {
                 self.project_prompt =
                     ProjectPrompt::from_input(&self.agent_id, &r, id, text, attempt);
             }
-            self.pending_prompts.insert(id.to_owned());
-            if let Some(text) = r["message"].as_str() {
-                self.prompt_origins.push(PromptAttribution {
-                    id: id.to_owned(),
-                    text: text.to_owned(),
-                    origin: serde_json::from_value(r["_meta"]["demi"]["origin"].clone()).ok(),
-                    queued: false,
-                    follow_up: r["streamingBehavior"] == "followUp",
-                });
-            }
+            self.pending_prompts.input(&r, id);
+        }
+        if r["type"] == wire::CLEAR_QUEUE
+            && let Some(id) = r["id"].as_str()
+        {
+            self.pending_prompts.clear_input(id);
         }
         if r["type"] == wire::GET_STATE
-            && self.pending_prompts.is_empty()
+            && !self.pending_prompts.awaiting_receipts()
             && let Some(id) = r["id"].as_str()
         {
             self.idle_checks.insert(id.to_owned());
@@ -758,14 +746,17 @@ impl PiCodec {
                     self.set_status(out, RunStatus::Thinking, None);
                 }
                 if let Some(cleared) = cleared {
-                    out.push(Decoded::QueueCleared(cleared));
+                    out.push(cleared);
                 }
             }
             // The whole current queue, shown above the input. Texts Demi
             // queued carry their origin so its own pushes are labelled.
-            "queue_update" => self.queue_update(r, out),
+            "queue_update" => Self::event(out, AgentEvent::Queue(self.pending_prompts.snapshot(r))),
             // Known records with nothing to show: run/turn edges, config changes.
-            "turn_end" => out.push(Decoded::TurnEnded),
+            "turn_end" => {
+                self.pending_prompts.run_edge();
+                out.push(Decoded::TurnEnded);
+            }
             "turn_start"
             | "agent_end"
             | "thinking_level_changed"
@@ -803,10 +794,7 @@ impl PiCodec {
         self.running = false;
         self.starting = false;
         self.idle_checks.clear();
-        // Queued messages survive a settled/aborted run. A transformed
-        // started prompt cannot safely be matched in a later run.
-        self.prompt_origins
-            .retain(|p| p.queued || self.pending_prompts.contains(&p.id));
+        self.pending_prompts.settled();
         // Settlements have no prompt id: another prompt can still be
         // awaiting input/auth preflight, outside this settled run.
         let aborted = r["aborted"].as_bool().unwrap_or(false);
@@ -867,16 +855,12 @@ impl PiCodec {
 
     /// Correlated-response state. A `clear_queue` response returns what it
     /// cleared, emitted after the response itself.
-    fn response_bookkeeping(
-        &mut self,
-        r: &Value,
-        out: &mut Vec<Decoded>,
-    ) -> Option<Vec<QueuedMessage>> {
+    fn response_bookkeeping(&mut self, r: &Value, out: &mut Vec<Decoded>) -> Option<Decoded> {
         if r["command"] == wire::GET_STATE {
             self.idle_confirmed = r["id"]
                 .as_str()
                 .is_some_and(|id| self.idle_checks.remove(id))
-                && self.pending_prompts.is_empty()
+                && !self.pending_prompts.awaiting_receipts()
                 && r["success"] == true
                 && r["data"]["isStreaming"] == false
                 && r["data"]["isCompacting"] != true
@@ -884,13 +868,12 @@ impl PiCodec {
             if self.idle_confirmed {
                 self.running = false;
                 self.starting = false;
+                if r["data"]["pendingMessageCount"].as_u64() == Some(0) {
+                    self.pending_prompts.confirm_empty();
+                }
             }
         }
-        if r["command"] == wire::PROMPT
-            && r["success"].is_boolean()
-            && let Some(id) = r["id"].as_str()
-            && self.pending_prompts.remove(id)
-        {
+        if r["command"] == wire::PROMPT && self.pending_prompts.receipt(r, out) {
             // Both acceptance (started/queued/handled) and rejection
             // resolve preflight. Neither proves the whole session idle.
             self.idle_confirmed = false;
@@ -902,76 +885,10 @@ impl PiCodec {
                 self.open_run();
             }
         }
-        if r["command"] == wire::PROMPT {
-            if r["success"] == false || r["data"]["disposition"] == "handled" {
-                self.prompt_origins
-                    .retain(|p| Some(p.id.as_str()) != r["id"].as_str());
-            } else if r["data"]["disposition"] == "queued"
-                && let Some(p) = self
-                    .prompt_origins
-                    .iter_mut()
-                    .find(|p| Some(p.id.as_str()) == r["id"].as_str())
-            {
-                p.queued = true;
-            }
-        }
         if r["command"] == wire::CLEAR_QUEUE {
-            // The response names exactly the cancelled texts, unlike
-            // queue_update (which also fires when work is consumed). Pi
-            // answers `{steering:[…], followUp:[…]}`; steers were due first.
-            let mut cleared = Vec::new();
-            for (key, follow_up) in wire::QUEUE_KEYS {
-                for text in r["data"][key].as_array().into_iter().flatten() {
-                    let Some(text) = text.as_str() else { continue };
-                    // Match the queue it was in too: the owner and an
-                    // agent can queue the same text in different modes.
-                    let sent = (r["success"] == true)
-                        .then(|| {
-                            self.prompt_origins.iter().position(|p| {
-                                p.queued && p.follow_up == follow_up && p.text == text
-                            })
-                        })
-                        .flatten()
-                        .map(|i| self.prompt_origins.remove(i));
-                    let origin = sent.as_ref().and_then(|p| p.origin);
-                    if let Some(p) = sent {
-                        out.push(Decoded::Cleared(p.id));
-                    }
-                    cleared.push(QueuedMessage {
-                        text: text.to_owned(),
-                        follow_up,
-                        origin,
-                    });
-                }
-            }
-            return Some(cleared);
+            return self.pending_prompts.clear_response(r, out);
         }
         None
-    }
-
-    fn queue_update(&mut self, r: &Value, out: &mut Vec<Decoded>) {
-        let mut used = HashSet::new();
-        let mut queued = Vec::new();
-        for (key, follow_up) in wire::QUEUE_KEYS {
-            for text in r[key].as_array().into_iter().flatten() {
-                let Some(text) = text.as_str() else { continue };
-                let origin = self
-                    .prompt_origins
-                    .iter()
-                    .enumerate()
-                    .find(|(i, p)| p.text == text && !used.contains(i))
-                    .and_then(|(i, p)| {
-                        used.insert(i);
-                        p.origin
-                    });
-                queued.push(QueuedMessage {
-                    text: text.to_owned(),
-                    follow_up,
-                    origin,
-                });
-            }
-        }
-        Self::event(out, AgentEvent::Queue(queued));
     }
 
     fn next_message_id(&mut self, role: char) -> String {
@@ -981,6 +898,11 @@ impl PiCodec {
     }
 
     fn message_start(&mut self, m: &Value) {
+        if m["role"] == "user" {
+            self.pending_prompts.user_start(text_of(&m["content"]));
+        } else {
+            self.pending_prompts.run_edge();
+        }
         if m["role"] == "assistant" {
             self.message = Some(self.next_message_id('m'));
             if let (Some(p), Some(id)) = (m["provider"].as_str(), m["model"].as_str()) {
@@ -1006,13 +928,7 @@ impl PiCodec {
                 });
                 let message_id = MessageId::new(id);
                 let text = text_of(&m["content"]);
-                let origin = match self.take_prompt_origin(&text) {
-                    Some((id, origin)) => {
-                        out.push(Decoded::Consumed(id));
-                        origin
-                    }
-                    None => None,
-                };
+                let origin = self.pending_prompts.user_end(&text, out);
                 let chunk = ContentChunk::new(text_block(text))
                     .message_id(message_id.clone())
                     .meta(with_meta(&DemiMeta {
@@ -1068,24 +984,6 @@ impl PiCodec {
         if !self.pending_errors.contains(&error) {
             self.pending_errors.push(error);
         }
-    }
-
-    fn take_prompt_origin(&mut self, text: &str) -> Option<(String, Option<Origin>)> {
-        let i = self.prompt_origins.iter().position(|p| p.text == text)?;
-        let origin = self.prompt_origins[i].origin;
-        // Identical queued texts can be delivered out of submission order
-        // (steer before follow-up). Do not guess between different senders.
-        if self
-            .prompt_origins
-            .iter()
-            .any(|p| p.text == text && p.origin != origin)
-        {
-            for p in self.prompt_origins.iter_mut().filter(|p| p.text == text) {
-                p.origin = None;
-            }
-        }
-        let p = self.prompt_origins.remove(i);
-        Some((p.id, p.origin))
     }
 
     fn message_update(&mut self, e: &Value, out: &mut Vec<Decoded>) {

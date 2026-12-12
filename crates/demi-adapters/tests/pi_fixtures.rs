@@ -31,6 +31,7 @@ fn normalized(d: &Decoded) -> Value {
         Decoded::TurnEnded => json!({"turnEnded": true}),
         Decoded::Cleared(id) => json!({"cleared": id}),
         Decoded::QueueCleared(cleared) => json!({"queueCleared": cleared}),
+        Decoded::QueueClearFailed(error) => json!({"queueClearFailed": error}),
     }
 }
 

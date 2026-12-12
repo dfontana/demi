@@ -135,6 +135,8 @@ pub enum Output {
         /// Each with its sender's origin, never the owner's or Demi's.
         others: Vec<QueuedMessage>,
     },
+    /// A correlated queue clear was rejected or not confirmed by the harness.
+    QueueClearFailed(String),
     /// A correlated, normalized reply to a control operation or `prompt`.
     Control {
         request_id: String,

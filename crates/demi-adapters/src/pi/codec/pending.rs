@@ -1,0 +1,531 @@
+//! Pi queue text is a projection, not a command identifier. The journal
+//! supplies requests/receipts; snapshots supply lane, position and removal
+//! evidence. Keep those together so display, consumption and clear agree.
+
+use std::collections::{HashMap, HashSet};
+
+use demi_protocol::{acp::NoticeSeverity, event::QueuedMessage, meta::Origin};
+use serde_json::Value;
+
+use super::{Decoded, PiCodec, wire};
+
+const UNATTRIBUTED_CLEAR: &str =
+    "Pi cleared its queue but did not identify every sender; check the session before resending";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receipt {
+    Pending,
+    Started,
+    Queued,
+    Legacy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Location {
+    Unseen,
+    // This id is attached to a snapshot row, even if the row was removed.
+    Observed,
+    // May have been transformed or may belong to an indistinguishable row.
+    Uncertain,
+    // A matching removal and complete user event preceded the queue receipt.
+    UserSeen,
+    Finished,
+}
+
+struct Prompt {
+    text: Option<String>,
+    origin: Option<Origin>,
+    follow_up: Option<bool>,
+    receipt: Receipt,
+    location: Location,
+}
+
+#[derive(Debug, Clone)]
+struct Row {
+    text: String,
+    source: Source,
+}
+
+#[derive(Debug, Clone)]
+enum Source {
+    Native,
+    Prompt(String),
+    Uncertain,
+}
+
+type Lanes<T> = [Vec<T>; 2];
+
+enum Removal {
+    One(Row),
+    Uncertain,
+}
+
+enum EmptySnapshot {
+    Before(Lanes<Row>),
+    Uncertain,
+}
+
+#[derive(Default)]
+pub(super) struct PendingPrompts {
+    prompts: HashMap<String, Prompt>,
+    clearing: HashSet<String>,
+    queue: Lanes<Row>,
+    // An empty snapshot before a clear reply is not itself a clear receipt.
+    before_empty: Option<EmptySnapshot>,
+    // A single removal can belong to the next user message. Latch the
+    // decision at message_start when present, before other queue changes.
+    removed: Option<Removal>,
+    started: Option<(String, Option<String>)>,
+    fenced: bool,
+}
+
+impl PendingPrompts {
+    pub(super) fn awaiting_receipts(&self) -> bool {
+        self.prompts.values().any(|p| p.receipt == Receipt::Pending)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.prompts.is_empty()
+    }
+
+    pub(super) fn input(&mut self, r: &Value, id: &str) {
+        self.prompts.insert(
+            id.into(),
+            Prompt {
+                text: r["message"].as_str().map(str::to_owned),
+                origin: serde_json::from_value(r["_meta"]["demi"]["origin"].clone()).ok(),
+                follow_up: match r["streamingBehavior"].as_str() {
+                    Some("followUp") => Some(true),
+                    // The older recorded RPC also uses `now` for steer.
+                    Some(behavior) if !behavior.is_empty() => Some(false),
+                    _ => None,
+                },
+                receipt: Receipt::Pending,
+                location: Location::Unseen,
+            },
+        );
+    }
+
+    pub(super) fn clear_input(&mut self, id: &str) {
+        if self.clearing.is_empty() {
+            self.before_empty = None;
+        }
+        self.clearing.insert(id.into());
+    }
+
+    /// Returns whether this answered a prompt's preflight.
+    pub(super) fn receipt(&mut self, r: &Value, out: &mut Vec<Decoded>) -> bool {
+        let (Some(id), Some(success)) = (r["id"].as_str(), r["success"].as_bool()) else {
+            return false;
+        };
+        let Some(p) = self
+            .prompts
+            .get_mut(id)
+            .filter(|p| p.receipt == Receipt::Pending)
+        else {
+            return false;
+        };
+        let disposition = r["data"]["disposition"].as_str();
+        if success
+            && disposition == Some("queued")
+            && p.location == Location::UserSeen
+            && !self.fenced
+        {
+            out.push(Decoded::Consumed(id.into()));
+        }
+        if !success
+            || disposition == Some("handled")
+            || matches!(p.location, Location::Finished | Location::UserSeen)
+        {
+            self.prompts.remove(id);
+        } else {
+            p.receipt = match disposition {
+                Some("queued") => Receipt::Queued,
+                Some("started") => Receipt::Started,
+                _ => Receipt::Legacy,
+            };
+        }
+        true
+    }
+
+    pub(super) fn fence(&mut self) {
+        self.fenced = true;
+        self.run_edge();
+    }
+
+    pub(super) fn confirm_empty(&mut self) {
+        if self.fenced && self.clearing.is_empty() {
+            // A correlated idle observation with an explicit empty queue
+            // fences the lost prefix from a later independent prompt.
+            *self = Self::default();
+        }
+    }
+
+    pub(super) fn run_edge(&mut self) {
+        self.removed = None;
+        self.started = None;
+    }
+
+    pub(super) fn settled(&mut self) {
+        self.run_edge();
+        // An expanded started prompt must not attribute a later run. Queued
+        // prompts, and independent requests still in preflight, survive.
+        self.prompts
+            .retain(|_, p| matches!(p.receipt, Receipt::Pending | Receipt::Queued));
+    }
+
+    pub(super) fn snapshot(&mut self, r: &Value) -> Vec<QueuedMessage> {
+        let Some(texts) = parse_rows(r) else {
+            self.fence();
+            return Vec::new();
+        };
+        let previous = std::mem::take(&mut self.queue);
+        let mut changed = false;
+        let mut removed = Vec::new();
+        let empty = texts.iter().all(Vec::is_empty);
+        for (lane, (old, new)) in previous.iter().zip(texts).enumerate() {
+            let follow_up = lane == 1;
+            let rows = if new.is_empty() && !old.is_empty() {
+                changed = true;
+                removed.extend(old.iter().cloned());
+                Vec::new()
+            } else if new.len() >= old.len() && old.iter().zip(&new).all(|(o, n)| o.text == *n) {
+                let mut rows = old.clone();
+                rows.extend(self.new_rows(new.into_iter().skip(old.len()).collect(), follow_up));
+                rows
+            } else if let Some(i) = one_removed(old, &new) {
+                changed = true;
+                let mut rows = old.clone();
+                removed.push(rows.remove(i));
+                rows
+            } else {
+                // A mixed replacement or missing delta cannot transfer old
+                // row identities to the new order.
+                changed = true;
+                removed.extend(old.iter().cloned().map(|row| Row {
+                    source: Source::Uncertain,
+                    ..row
+                }));
+                new.into_iter()
+                    .map(|text| Row {
+                        text,
+                        source: Source::Uncertain,
+                    })
+                    .collect()
+            };
+            self.queue[lane] = rows;
+        }
+        let could_be_clear = empty && !self.clearing.is_empty();
+        if changed {
+            self.removed = Some(match removed.pop() {
+                Some(row) if !could_be_clear && removed.is_empty() && self.removed.is_none() => {
+                    Removal::One(row)
+                }
+                _ => Removal::Uncertain,
+            });
+            if could_be_clear {
+                self.before_empty = Some(if self.before_empty.is_none() {
+                    EmptySnapshot::Before(previous)
+                } else {
+                    // More than one empty transition could have produced
+                    // the response; matching texts don't disambiguate it.
+                    EmptySnapshot::Uncertain
+                });
+            }
+        }
+        self.queue
+            .iter()
+            .enumerate()
+            .flat_map(|(lane, rows)| rows.iter().map(move |r| (lane, r)))
+            .map(|(lane, row)| self.normalized(row, lane == 1))
+            .collect()
+    }
+
+    fn new_rows(&mut self, texts: Vec<String>, follow_up: bool) -> Vec<Row> {
+        // Match exact rows first, so an independently native row doesn't
+        // steal the attribution of a different, uniquely matched text.
+        let mut rows: Vec<_> = texts
+            .iter()
+            .map(|text| {
+                let ids = self.candidates(follow_up, Some(text));
+                let source = match ids.as_slice() {
+                    [id] if !self.fenced
+                        && self.prompts[id].location == Location::Unseen
+                        && texts.iter().filter(|s| *s == text).count() == 1 =>
+                    {
+                        self.prompts.get_mut(id).unwrap().location = Location::Observed;
+                        Source::Prompt(id.clone())
+                    }
+                    _ => Source::Native,
+                };
+                Row {
+                    text: text.clone(),
+                    source,
+                }
+            })
+            .collect();
+        let possible: Vec<_> = self.candidates(follow_up, None);
+        for row in &mut rows {
+            if matches!(row.source, Source::Native) && (self.fenced || !possible.is_empty()) {
+                row.source = Source::Uncertain;
+            }
+        }
+        // A transformed or ambiguous append must not become a newly
+        // attributed row on a later snapshot just because its peers left.
+        if rows
+            .iter()
+            .any(|row| matches!(row.source, Source::Uncertain))
+        {
+            for id in possible {
+                self.prompts.get_mut(&id).unwrap().location = Location::Uncertain;
+            }
+        }
+        rows
+    }
+
+    fn candidates(&self, follow_up: bool, text: Option<&str>) -> Vec<String> {
+        self.prompts
+            .iter()
+            .filter(|(_, p)| {
+                p.follow_up == Some(follow_up)
+                    && matches!(p.location, Location::Unseen | Location::Uncertain)
+                    && matches!(p.receipt, Receipt::Pending | Receipt::Queued)
+                    && text.is_none_or(|text| p.text.as_deref() == Some(text))
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn normalized(&self, row: &Row, follow_up: bool) -> QueuedMessage {
+        let origin = match &row.source {
+            Source::Prompt(id) if !self.fenced => self.prompts.get(id).and_then(|p| {
+                (matches!(p.receipt, Receipt::Pending | Receipt::Queued)
+                    && p.location != Location::Finished)
+                    .then_some(p.origin)
+                    .flatten()
+            }),
+            _ => None,
+        };
+        QueuedMessage {
+            text: row.text.clone(),
+            follow_up,
+            origin,
+        }
+    }
+
+    pub(super) fn user_start(&mut self, text: String) {
+        let id = self.user_candidate(&text);
+        self.started = Some((text, id));
+    }
+
+    pub(super) fn user_end(&mut self, text: &str, out: &mut Vec<Decoded>) -> Option<Origin> {
+        let id = match self.started.take() {
+            Some((started, id)) if started == text => id,
+            Some(_) => None,
+            None => self.user_candidate(text),
+        }?;
+        let p = self.prompts.get(&id)?;
+        if matches!(p.location, Location::Finished | Location::UserSeen) || self.fenced {
+            return None;
+        }
+        let origin = p.origin;
+        // The started/legacy response already accepted its prompt. For a
+        // queued delivery require both halves of the evidence, in either
+        // order. An early user event alone does not resolve preflight.
+        if p.receipt == Receipt::Pending && p.location == Location::Observed {
+            self.prompts.get_mut(&id).unwrap().location = Location::UserSeen;
+            return None;
+        }
+        if p.receipt == Receipt::Queued {
+            out.push(Decoded::Consumed(id.clone()));
+        }
+        self.finish_prompt(&id);
+        origin
+    }
+
+    fn user_candidate(&mut self, text: &str) -> Option<String> {
+        let removed = self.removed.take();
+        if self.fenced || self.before_empty.is_some() {
+            return None;
+        }
+        if let Some(removal) = removed {
+            return match removal {
+                Removal::One(Row {
+                    text: removed,
+                    source: Source::Prompt(id),
+                }) if removed == text
+                    && !self.prompts.iter().any(|(other, p)| {
+                        other != &id
+                            && p.text.as_deref() == Some(text)
+                            && matches!(p.location, Location::Unseen | Location::Uncertain)
+                    }) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            };
+        }
+        let mut exact = self.prompts.iter().filter(|(_, p)| {
+            !matches!(p.location, Location::Finished | Location::UserSeen)
+                && p.text.as_deref() == Some(text)
+        });
+        let (id, p) = exact.next()?;
+        (exact.next().is_none() && p.location == Location::Unseen).then(|| id.clone())
+    }
+
+    fn finish_prompt(&mut self, id: &str) {
+        if let Some(p) = self.prompts.get_mut(id) {
+            if p.receipt == Receipt::Pending {
+                p.location = Location::Finished;
+            } else {
+                self.prompts.remove(id);
+            }
+        }
+    }
+
+    pub(super) fn clear_response(&mut self, r: &Value, out: &mut Vec<Decoded>) -> Option<Decoded> {
+        let id = r["id"].as_str()?;
+        if !self.clearing.remove(id) {
+            return None;
+        }
+        let before_empty = self.before_empty.take();
+        let texts = if r["success"] == true {
+            parse_rows(&r["data"])
+        } else {
+            None
+        };
+        let Some(texts) = texts else {
+            let error = r["error"]
+                .as_str()
+                .unwrap_or("Pi did not confirm clearing its queue");
+            return Some(Decoded::QueueClearFailed(error.into()));
+        };
+        if texts.iter().all(Vec::is_empty) {
+            return Some(Decoded::QueueCleared(Vec::new()));
+        }
+        self.removed = None;
+        let expected = texts.iter().map(Vec::len).sum::<usize>();
+        if self.fenced {
+            return Some(Decoded::QueueClearFailed(UNATTRIBUTED_CLEAR.into()));
+        }
+        let before_empty = match before_empty {
+            Some(EmptySnapshot::Uncertain) => {
+                return Some(Decoded::QueueClearFailed(UNATTRIBUTED_CLEAR.into()));
+            }
+            Some(EmptySnapshot::Before(rows)) => Some(rows),
+            None => None,
+        };
+        let mut cleared = Vec::new();
+        for (lane, texts) in texts.into_iter().enumerate() {
+            let follow_up = lane == 1;
+            let rows = before_empty
+                .as_ref()
+                .map_or(&self.queue[lane], |old| &old[lane]);
+            let matched =
+                rows.len() == texts.len() && rows.iter().zip(&texts).all(|(r, t)| r.text == *t);
+            let rows = if matched {
+                // A snapshot may have raced an unresolved enqueue receipt.
+                // The clear's exact payload is the cancellation evidence.
+                let rows = rows.clone();
+                if before_empty.is_none() {
+                    self.queue[lane].clear();
+                }
+                rows
+            } else if rows.is_empty() && before_empty.is_none() {
+                // Legacy journals can have receipts without queue snapshots.
+                // An unseen typed input with different text may be an input
+                // transformation, not an owner-native row.
+                self.clear_without_snapshot(texts, follow_up)
+            } else {
+                // Do not assign a different list to obsolete row positions.
+                Vec::new()
+            };
+            for row in rows {
+                match &row.source {
+                    Source::Native => cleared.push(self.normalized(&row, follow_up)),
+                    Source::Prompt(id)
+                        if self.prompts.get(id).is_some_and(|p| {
+                            !matches!(p.location, Location::Finished | Location::UserSeen)
+                                && matches!(p.receipt, Receipt::Pending | Receipt::Queued)
+                        }) =>
+                    {
+                        cleared.push(self.normalized(&row, follow_up));
+                        self.finish_prompt(id);
+                        out.push(Decoded::Cleared(id.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if cleared.is_empty() {
+            return Some(Decoded::QueueClearFailed(UNATTRIBUTED_CLEAR.into()));
+        }
+        if cleared.len() != expected {
+            PiCodec::notice(out, NoticeSeverity::Warning, UNATTRIBUTED_CLEAR, None);
+        }
+        Some(Decoded::QueueCleared(cleared))
+    }
+
+    fn clear_without_snapshot(&self, texts: Vec<String>, follow_up: bool) -> Vec<Row> {
+        let matches: Vec<_> = texts
+            .iter()
+            .map(|text| {
+                let ids = self.candidates(follow_up, Some(text));
+                match ids.as_slice() {
+                    [id] if texts.iter().filter(|s| *s == text).count() == 1
+                        && self.prompts[id].receipt == Receipt::Queued
+                        && self.prompts[id].location == Location::Unseen =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let unexplained = self.candidates(follow_up, None).iter().any(|id| {
+            let p = &self.prompts[id];
+            (p.origin.is_some() || p.text.as_ref().is_some_and(|t| texts.contains(t)))
+                && !matches.iter().any(|m| m.as_ref() == Some(id))
+        });
+        texts
+            .into_iter()
+            .zip(matches)
+            .map(|(text, id)| Row {
+                text,
+                source: match id {
+                    Some(id) => Source::Prompt(id),
+                    None if unexplained => Source::Uncertain,
+                    None => Source::Native,
+                },
+            })
+            .collect()
+    }
+}
+
+fn parse_rows(r: &Value) -> Option<Lanes<String>> {
+    let read = |key: &str| -> Option<Vec<String>> {
+        r[key]
+            .as_array()?
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    Some([read(wire::QUEUE_KEYS[0].0)?, read(wire::QUEUE_KEYS[1].0)?])
+}
+
+fn one_removed(old: &[Row], new: &[String]) -> Option<usize> {
+    if old.len() != new.len() + 1 {
+        return None;
+    }
+    // Pi removes the first occurrence of the text in a lane, not the last
+    // member of a run of identical rows.
+    (0..old.len()).find(|i| {
+        !old[..*i].iter().any(|r| r.text == old[*i].text)
+            && old
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| j != i)
+                .zip(new)
+                .all(|((_, o), n)| o.text == *n)
+    })
+}

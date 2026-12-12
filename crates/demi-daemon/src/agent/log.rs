@@ -314,6 +314,15 @@ impl Actor {
                             self.attach_failed(e);
                             self.d.publish_row(&self.id);
                         }
+                        Output::QueueClearFailed(error) => {
+                            // A failed clear consumes its own request slot, not
+                            // the next successful receipt or any offered text.
+                            if let Some(clearing) = self.receipts.clearing.pop_front()
+                                && let Some(reply) = clearing.reply
+                            {
+                                let _ = reply.send(Err(error));
+                            }
+                        }
                         Output::QueueCleared { owner, others } => {
                             let Some(clearing) = self.receipts.clearing.pop_front() else {
                                 continue;

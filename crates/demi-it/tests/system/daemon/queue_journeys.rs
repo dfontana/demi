@@ -1,0 +1,126 @@
+//! Owner Send and Interrupt against the real daemon and a scripted Pi queue.
+
+use super::{World, agent_msg, json, prompt_record, text_case, wait};
+
+#[test]
+fn refused_clear_cannot_return_speculative_text_or_complete_the_next_receipt() {
+    let mut w = World::new();
+    w.start();
+    let mut owner = w.client();
+    let task = "busy during queue edit";
+    w.expect_case("worker", vec![
+        json!({"expect":{"type":"prompt","message":task,"streamingBehavior":"steer"},"emit":[
+            {"reply":{"success":true,"data":{"disposition":"started"}}},
+            {"record":{"type":"agent_start"}},
+            {"record":prompt_record(task)}
+        ]}),
+        json!({"expect":{"type":"clear_queue"},"emit":[
+            {"reply":{"success":false,"error":"queue unavailable","data":{"steering":["not cleared"],"followUp":[]}}}
+        ]}),
+        json!({"expect":{"type":"clear_queue"},"emit":[
+            {"reply":{"success":true,"data":{"steering":["mine"],"followUp":[]}}},
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":false}}
+        ]})
+    ]);
+    let id = owner.spawn_named(&w.path("work"), task, "target");
+    owner.working(&id);
+    let first = owner.request("agents.dequeue", json!({"id":id}));
+    let second = owner.ok("agents.dequeue", json!({"id":id}));
+    owner.idle(&id);
+    w.check_script_exit("target");
+    assert!(first.is_err(), "a failed clear was acknowledged: {first:?}");
+    assert_eq!(second["cleared"], json!(["mine"]));
+}
+
+#[test]
+fn interrupt_returns_only_the_unconsumed_follow_up_when_wire_text_collides() {
+    interrupt_after_steer(true);
+}
+
+#[test]
+fn interrupt_returns_only_the_unconsumed_follow_up_with_distinct_wire_text() {
+    interrupt_after_steer(false);
+}
+
+fn interrupt_after_steer(same_wire_text: bool) {
+    let mut w = World::new();
+    let cwd = w.path("work");
+    text_case(&w, "peer initial task", "peer ready");
+    w.start();
+    let mut owner = w.client();
+    let peer = owner.spawn_named(&cwd, "peer initial task", "peer");
+    owner.idle_after_reply(&peer, "peer ready");
+
+    let task = "busy turn with both Pi queue lanes";
+    let note = "peer follow-up";
+    let follow_up = agent_msg("peer", &peer, note);
+    let steer = if same_wire_text {
+        follow_up.as_str()
+    } else {
+        "owner steer"
+    };
+    let consume = w.pi_gate("consume steering lane");
+    w.expect_case("worker", vec![
+        json!({"expect":{"type":"prompt","message":task,"streamingBehavior":"steer"},"emit":[
+            {"reply":{"success":true,"data":{"disposition":"started"}}},
+            {"record":{"type":"agent_start"}},
+            {"record":prompt_record(task)}
+        ]}),
+        json!({"expect":{"type":"prompt","message":follow_up,"streamingBehavior":"followUp"},"emit":[
+            {"record":{"type":"queue_update","steering":[],"followUp":[follow_up]}},
+            {"reply":{"success":true,"data":{"disposition":"queued"}}}
+        ]}),
+        json!({"expect":{"type":"prompt","message":steer,"streamingBehavior":"steer"},"emit":[
+            {"record":{"type":"queue_update","steering":[steer],"followUp":[follow_up]}},
+            {"reply":{"success":true,"data":{"disposition":"queued"}}},
+            {"wait":consume.path()},
+            // Pi publishes the smaller queue before the consumed user message,
+            // which has no request ID or lane of its own.
+            {"record":{"type":"queue_update","steering":[],"followUp":[follow_up]}},
+            {"record":{"type":"message_start","message":prompt_record(steer)["message"]}},
+            {"record":prompt_record(steer)}
+        ]}),
+        json!({"expect":{"type":"clear_queue"},"emit":[
+            {"record":{"type":"queue_update","steering":[],"followUp":[]}},
+            {"reply":{"success":true,"data":{"steering":[],"followUp":[follow_up]}}}
+        ]}),
+        json!({"expect":{"type":"abort"},"emit":[
+            {"record":{"type":"agent_end","messages":[],"willRetry":false}},
+            {"record":{"type":"agent_settled","aborted":true}},
+            {"reply":{"success":true}}
+        ]})
+    ]);
+
+    let mut from_peer = w.agent_client(&peer);
+    let target = from_peer.spawn_named(&cwd, task, "target");
+    owner.working(&target);
+    from_peer.ok(
+        "agents.send",
+        json!({"id":target,"text":note,"mode":"follow_up"}),
+    );
+    w.ok(&["message", "send", "--steer", "target", steer]);
+    let both = owner.until(&target, "both queue lanes visible", |row| {
+        row["queued"]
+            .as_array()
+            .is_some_and(|queue| queue.len() == 2)
+    });
+    consume.release();
+    assert!(
+        wait(|| owner.user_texts(&target).iter().any(|t| t == steer)),
+        "the steering message must be consumed before Interrupt"
+    );
+
+    let output = w.ok(&["message", "interrupt", "target"]);
+    owner.idle(&target);
+    w.check_script_exit("target");
+    assert_eq!(
+        output,
+        format!("target: cleared from the queue: [queued by peer] {note}\ntarget: interrupted\n"),
+        "Interrupt must return the remaining peer follow-up with its sender, not as owner text"
+    );
+    assert_eq!(both["queued"][0]["followUp"], false, "{both}");
+    assert_eq!(both["queued"][0]["origin"], "human", "{both}");
+    assert_eq!(both["queued"][1]["followUp"], true, "{both}");
+    assert_eq!(both["queued"][1]["origin"], "agent", "{both}");
+}

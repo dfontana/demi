@@ -2,7 +2,6 @@
 {"event":{"type":"status_line","data":{"key":"prompt-stash"}}}
 {"response":{"id":"r1","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
-{"consumed":"r1"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Call the ask_user_question tool exactly once to ask me one single-choice question: 'Which color?' with options 'red' and 'blue'. Then reply with the chosen color only."},"messageId":"L1u1"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_551fd251e57b4c18b1c09292f9728bf2|fc_0665c875f9e4ae49016adbfeed16f081a2934f2d6b43fce4eb","title":"ask_user_question","name":"ask_user_question","_meta":{"demi":{"toolKind":"question"}}}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_551fd251e57b4c18b1c09292f9728bf2|fc_0665c875f9e4ae49016adbfeed16f081a2934f2d6b43fce4eb","kind":"other","status":"pending","title":"ask_user_question","locations":[],"rawInput":{"questions":[{"question":"Which color?","header":"Color","options":[{"label":"red","description":"Choose red."},{"label":"blue","description":"Choose blue."}]}]}}}}
@@ -23,7 +22,6 @@
 {"event":{"type":"status","data":{"status":"idle"}}}
 {"response":{"id":"r4","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
-{"consumed":"r4"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Call the ask_user_question tool exactly once to ask me one single-choice question: 'Which color?' with options 'red' and 'blue'. Then reply with the chosen color only."},"messageId":"L1u4"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call","toolCallId":"call_ca69c10b5b284c5c9e554dad7f274939|fc_0665c875f9e4ae49016adbfef1ef9081a29b3984371e7d2183","title":"ask_user_question","name":"ask_user_question","_meta":{"demi":{"toolKind":"question"}}}}}
 {"event":{"type":"update","data":{"sessionUpdate":"tool_call_update","toolCallId":"call_ca69c10b5b284c5c9e554dad7f274939|fc_0665c875f9e4ae49016adbfef1ef9081a29b3984371e7d2183","kind":"other","status":"pending","title":"ask_user_question","locations":[],"rawInput":{"questions":[{"question":"Which color?","header":"Color","options":[{"label":"red","description":"Choose red."},{"label":"blue","description":"Choose blue."}]}]}}}}

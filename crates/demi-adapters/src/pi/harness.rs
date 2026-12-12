@@ -808,6 +808,7 @@ mod tests {
             "a queued follow-up must block auto-park"
         );
 
+        d.decode_input(br#"{"type":"clear_queue","id":"d9"}"#, Timestamp(2));
         let cleared = r#"{"type":"response","id":"d9","command":"clear_queue","success":true,"data":{"steering":["s1"],"followUp":["f1","f2"]}}"#;
         assert_eq!(
             d.decode(cleared.as_bytes(), Timestamp(2)),
@@ -838,7 +839,8 @@ mod tests {
             let queued = serde_json::json!({"type":"response","id":id,"command":"prompt","success":true,"data":{"disposition":"queued"}});
             d.decode(queued.to_string().as_bytes(), Timestamp(2));
         }
-        let cleared = r#"{"type":"response","id":"d10","command":"clear_queue","success":true,"data":{"steering":["same"],"followUp":["from w","same","mine"]}}"#;
+        d.decode_input(br#"{"type":"clear_queue","id":"d99"}"#, Timestamp(2));
+        let cleared = r#"{"type":"response","id":"d99","command":"clear_queue","success":true,"data":{"steering":["same"],"followUp":["from w","same","mine"]}}"#;
         assert_eq!(
             d.decode(cleared.as_bytes(), Timestamp(2)).last(),
             Some(&Output::QueueCleared {

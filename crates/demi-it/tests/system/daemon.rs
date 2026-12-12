@@ -19,6 +19,8 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use serde_json::{Value, json};
 
+mod queue_journeys;
+
 #[test]
 fn limits_queue_fifo_survives_restart_and_drains_on_park() {
     let mut w = World::new();
@@ -1687,6 +1689,8 @@ fn queued_pi_messages_keep_caller_origins_in_history_across_daemon_restart() {
             {"record":{"type":"agent_end","messages":[],"willRetry":false}},
             {"record":{"type":"agent_settled","aborted":false}},
             {"record":{"type":"agent_start"}},
+            // Pi reports a queue removal before each user message.
+            {"record":{"type":"queue_update","steering":[],"followUp":[worker_text]}},
             {"record":prompt_record(&director_text)},
             {"record":{"type":"message_start","message":{"role":"assistant"}}},
             {"record":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"director follow-up handled"}}},
@@ -1694,6 +1698,7 @@ fn queued_pi_messages_keep_caller_origins_in_history_across_daemon_restart() {
             {"record":{"type":"agent_end","messages":[],"willRetry":false}},
             {"record":{"type":"agent_settled","aborted":false}},
             {"record":{"type":"agent_start"}},
+            {"record":{"type":"queue_update","steering":[],"followUp":[]}},
             {"record":prompt_record(&worker_text)},
             {"record":{"type":"message_start","message":{"role":"assistant"}}},
             {"record":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"worker follow-up handled"}}},

@@ -4,7 +4,6 @@
 {"response":{"id":"r2","command":"get_messages","success":true}}
 {"response":{"id":"r3","command":"prompt","success":true}}
 {"event":{"type":"status","data":{"status":"thinking"}}}
-{"consumed":"r3"}
 {"event":{"type":"update","data":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Headless again. What was the codeword, and what did I ask you while attached? One line."},"messageId":"L1u1"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"P"},"messageId":"L1m2"}}}
 {"event":{"type":"update","data":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"INE"},"messageId":"L1m2"}}}
