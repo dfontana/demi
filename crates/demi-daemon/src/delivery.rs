@@ -386,14 +386,15 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
     loop {
         {
             let mut s = d.deliveries.state.lock().unwrap();
-            let mut deliveries = Vec::new();
-            for v in d.reg.pending_deliveries()? {
-                if !s.reserved.contains(&v.id)
-                    && covers(&d, &s.waits[&registration.id], &v.worker_id)?
+            let mut ids = Vec::new();
+            for route in d.reg.pending_result_routes(false)? {
+                if !s.reserved.contains(&route.id)
+                    && covers(&d, &s.waits[&registration.id], &route.worker)?
                 {
-                    deliveries.push(v);
+                    ids.push(route.id);
                 }
             }
+            let deliveries = d.reg.load_pending_deliveries(&ids, None)?;
             let owner_message = owner_waiting(&d);
             if !deliveries.is_empty() || owner_message || tokio::time::Instant::now() >= deadline {
                 let reservation = s.reserve(
@@ -614,7 +615,8 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
     let mut pushes = Vec::new();
     let mut s = d.deliveries.state.lock().unwrap();
     let mut groups: HashMap<AgentId, (Vec<DeliveryId>, Vec<RoutedRequest>)> = HashMap::new();
-    for route in d.reg.pending_push_routes()? {
+    for route in d.reg.pending_result_routes(true)? {
+        let Some(parent) = route.parent else { continue };
         if s.reserved.contains(&route.id) {
             continue;
         }
@@ -626,7 +628,7 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
             }
         }
         if !waiting {
-            groups.entry(route.parent).or_default().0.push(route.id);
+            groups.entry(parent).or_default().0.push(route.id);
         }
     }
     for (parent, request) in d.reg.pending_request_routes()? {
@@ -638,7 +640,7 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
         .into_iter()
         .try_for_each(|(parent, (ids, requests))| {
             if let Some(target) = push_target(d, &s, &parent)? {
-                let deliveries = d.reg.pending_push_deliveries(&parent, &ids)?;
+                let deliveries = d.reg.load_pending_deliveries(&ids, Some(&parent))?;
                 if !deliveries.is_empty() || !requests.is_empty() {
                     let batch = Batch {
                         deliveries,
@@ -982,6 +984,74 @@ pub(crate) mod tests {
         (registration, pushes)
     }
 
+    fn set_result_status(d: &Daemon, id: &DeliveryId, status: &str) {
+        rusqlite::Connection::open(d.cfg.paths.db())
+            .unwrap()
+            .execute(
+                "UPDATE turn_results SET payload=json_set(payload,'$.status',?1) WHERE id=?2",
+                rusqlite::params![status, id.0],
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_wait_skips_unselected_and_reserved_payloads_in_route_order() {
+        let (_temp, d) = scratch_daemon();
+        let root = record("root".into());
+        d.reg.insert_agent(&root).unwrap();
+        let seed = |id: &str, in_scope, text| {
+            let mut worker = record(id.into());
+            if in_scope {
+                worker.parent_id = Some(root.id.clone());
+                worker.spec.parent_id = worker.parent_id.clone();
+            }
+            d.reg.insert_agent(&worker).unwrap();
+            settle(&d.reg, &worker, 1, TurnStatus::Done, text);
+            (worker.id, DeliveryId(format!("{id}/1/1")))
+        };
+        let (reserved_worker, reserved_id) = seed("reserved", true, "reserved");
+        let (_, first) = seed("z-first", true, "first");
+        let (_, outside) = seed("outside", false, "outside");
+        let (_, second) = seed("a-second", true, "second");
+        let poll = |caller, ids| {
+            wait(
+                d.clone(),
+                caller,
+                WaitParams {
+                    ids,
+                    timeout_ms: Some(0),
+                },
+            )
+        };
+        let reserved = poll(None, Some(vec![reserved_worker])).await.unwrap();
+        assert_eq!(reserved.deliveries()[0].id, reserved_id);
+
+        // Neither an already-reserved descendant nor an unrelated owner-only
+        // result belongs in this native wait. Make either decode attempt fail.
+        set_result_status(&d, &reserved_id, "invalid for reserved result");
+        set_result_status(&d, &outside, "invalid for unrelated result");
+        assert!(d.reg.pending_deliveries().is_err());
+        let claim = poll(Some(root.id.clone()), None).await.unwrap();
+        assert_eq!(
+            claim.reservation.batch.delivery_ids().collect::<Vec<_>>(),
+            [&first, &second]
+        );
+        claim.commit().unwrap();
+        assert_eq!(durable_delivery_state(&d, &first), "claimed");
+        assert_eq!(durable_delivery_state(&d, &second), "claimed");
+        assert_eq!(durable_delivery_state(&d, &reserved_id), "pending");
+        assert_eq!(durable_delivery_state(&d, &outside), "pending");
+
+        set_result_status(&d, &reserved_id, "done");
+        set_result_status(&d, &outside, "done");
+        drop(reserved); // No socket receipt: the first result is claimable again.
+        let all = poll(None, None).await.unwrap();
+        assert_eq!(
+            all.reservation.batch.delivery_ids().collect::<Vec<_>>(),
+            [&reserved_id, &outside]
+        );
+    }
+
     #[tokio::test]
     async fn push_does_not_load_parentless_pending_facts_and_owner_wait_still_claims() {
         let (_temp, d) = scratch_daemon();
@@ -994,20 +1064,12 @@ pub(crate) mod tests {
         // A valid SQL payload that cannot be decoded as a delivery. If the
         // pump loads every pending result before filtering, this blocks the
         // unrelated routed result above. Test-only corruption, then restore.
-        let db = rusqlite::Connection::open(d.cfg.paths.db()).unwrap();
-        let set_status = |status: &str| {
-            db.execute(
-                "UPDATE turn_results SET payload=json_set(payload,'$.status',?1) WHERE id=?2",
-                rusqlite::params![status, id.0],
-            )
-            .unwrap();
-        };
-        set_status("not a turn status");
+        set_result_status(&d, &id, "not a turn status");
         assert!(d.reg.pending_deliveries().is_err());
         assert!(pump(&d).is_ok());
         assert_eq!(d.deliveries.state.lock().unwrap().reserved.len(), 1);
         assert_eq!(durable_delivery_state(&d, &id), "pending");
-        set_status("done");
+        set_result_status(&d, &id, "done");
 
         let params = WaitParams {
             ids: Some(vec![owner_worker.id.clone()]),

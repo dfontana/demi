@@ -32,9 +32,9 @@ CREATE INDEX IF NOT EXISTS result_routes_push ON result_routes(state, parent_id)
   WHERE parent_id IS NOT NULL;
 ";
 
-pub(crate) struct PushRoute {
+pub(crate) struct PendingResultRoute {
     pub id: DeliveryId,
-    pub parent: AgentId,
+    pub parent: Option<AgentId>,
     pub worker: AgentId,
 }
 
@@ -145,34 +145,28 @@ impl Registry {
         })
     }
 
-    /// Wait can consume both addressed and owner-only (null parent) routes.
-    pub fn pending_deliveries(&self) -> Result<Vec<Delivery>> {
+    /// Plan without loading payloads. Waits include parentless routes and
+    /// use global arrival order; pushes use the addressed index and keep FIFO
+    /// order within each recipient.
+    pub(crate) fn pending_result_routes(
+        &self,
+        addressed_only: bool,
+    ) -> Result<Vec<PendingResultRoute>> {
+        let order = if addressed_only {
+            "AND route.parent_id IS NOT NULL ORDER BY route.parent_id, route.rowid"
+        } else {
+            "ORDER BY route.rowid"
+        };
         self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT r.id, route.parent_id, r.payload FROM result_routes route
-                 JOIN turn_results r ON r.id=route.result_id
-                 WHERE route.state=?1 ORDER BY route.rowid",
-            )?;
-            st.query_map([DeliveryState::Pending], decode_delivery)?
-                .collect()
-        })
-    }
-
-    /// The pump plans against addressed pending routes only. It does not
-    /// decode turn payloads for covered waits, reservations or absent listeners.
-    /// Preserve arrival order within each parent while using the routed index.
-    pub(crate) fn pending_push_routes(&self) -> Result<Vec<PushRoute>> {
-        self.with(|c| {
-            let mut st = c.prepare(
+            let mut st = c.prepare_cached(&format!(
                 "SELECT route.result_id, route.parent_id, r.worker_id FROM result_routes route
                  JOIN turn_results r ON r.id=route.result_id
-                 WHERE route.state=?1 AND route.parent_id IS NOT NULL
-                 ORDER BY route.parent_id, route.rowid",
-            )?;
+                 WHERE route.state=?1 {order}"
+            ))?;
             st.query_map([DeliveryState::Pending], |r| {
-                Ok(PushRoute {
+                Ok(PendingResultRoute {
                     id: DeliveryId(r.get(0)?),
-                    parent: AgentId(r.get(1)?),
+                    parent: r.get::<_, Option<String>>(1)?.map(AgentId),
                     worker: AgentId(r.get(2)?),
                 })
             })?
@@ -180,34 +174,43 @@ impl Registry {
         })
     }
 
-    pub(crate) fn pending_push_deliveries(
+    /// Only load selected IDs, in the supplied order. Recheck that each row
+    /// is still pending and, for a push, still addressed to the same parent.
+    pub(crate) fn load_pending_deliveries(
         &self,
-        parent: &AgentId,
         ids: &[DeliveryId],
+        parent: Option<&AgentId>,
     ) -> Result<Vec<Delivery>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        // One batch lookup with no variable-count limit. Drive primary-key
+        // lookups from the ID array rather than rescanning all pending rows.
+        let ids = to_json(&ids);
         self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT r.id, route.parent_id, r.payload FROM result_routes route
-                 JOIN turn_results r ON r.id=route.result_id
-                 WHERE route.result_id=?1 AND route.parent_id=?2 AND route.state=?3",
+            let mut st = c.prepare_cached(
+                "SELECT r.id, route.parent_id, r.payload FROM json_each(?1) selected
+                 CROSS JOIN result_routes route ON route.result_id=selected.value
+                 CROSS JOIN turn_results r ON r.id=route.result_id
+                 WHERE route.state=?2 AND (?3 IS NULL OR route.parent_id=?3)
+                 ORDER BY selected.key",
             )?;
-            let mut rows = Vec::new();
-            for id in ids {
-                if let Some(row) = st
-                    .query_row(
-                        params![id.0, parent.0, DeliveryState::Pending],
-                        decode_delivery,
-                    )
-                    .optional()?
-                {
-                    rows.push(row);
-                }
-            }
-            Ok(rows)
+            st.query_map(
+                params![ids, DeliveryState::Pending, parent.map(|id| &id.0)],
+                decode_delivery,
+            )?
+            .collect()
         })
+    }
+
+    #[cfg(test)]
+    pub fn pending_deliveries(&self) -> Result<Vec<Delivery>> {
+        let ids = self
+            .pending_result_routes(false)?
+            .into_iter()
+            .map(|route| route.id)
+            .collect::<Vec<_>>();
+        self.load_pending_deliveries(&ids, None)
     }
 
     /// Pending recipient work blocks idle parking, including reserved but
