@@ -20,6 +20,7 @@ mod panel;
 pub mod paths;
 mod pi_agent_dir;
 mod push;
+mod record;
 mod recovery;
 mod registry;
 mod server;

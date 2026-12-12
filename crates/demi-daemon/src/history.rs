@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use demi_adapters::driver::{Driver, Output};
+use demi_adapters::driver::Driver;
 use demi_protocol::daemon::TranscriptResult;
 use demi_protocol::event::{AgentEvent, EventEnvelope, TranscriptEntry};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
@@ -12,7 +12,8 @@ use demi_protocol::ids::{AgentId, Cursor, Timestamp};
 use demi_protocol::transcript::Transcript;
 
 use crate::daemon::Daemon;
-use crate::journal::{self, Dir};
+use crate::journal;
+use crate::record::{self, Decoded, Display, Step};
 use crate::registry::AgentRecord;
 use crate::util::{Result, ctx};
 
@@ -59,14 +60,6 @@ enum Coverage {
     Complete,
 }
 
-/// What a logged record decoded to, at its cursor.
-#[allow(clippy::large_enum_variant)]
-enum Step {
-    /// A harness snapshot; its event is `AgentEvent::Hydrated`.
-    Hydrated(Vec<TranscriptEntry>),
-    Event(AgentEvent),
-}
-
 /// Decode one launch log in order with the actor's cursors. A finished
 /// launch also gets the driver's closing events. A gap fences later proof,
 /// not display of the records that remain. `f` returns false to stop early.
@@ -92,44 +85,18 @@ fn walk(
             driver.history_gap();
             coverage = Coverage::Incomplete;
         }
-        // Snapshots first in their record, as in the actor.
-        let mut steps = Vec::new();
-        let mut events = Vec::new();
-        match r.dir {
-            Dir::Out | Dir::Oversized { .. } => {
-                let outputs = match r.dir {
-                    Dir::Oversized { bytes } => driver.decode_oversized(&r.body, bytes, r.at),
-                    _ => driver.decode(&r.body, r.at),
-                };
+        let display = match record::decode(driver.as_mut(), &r) {
+            Decoded::Events(events) => Display::events(events),
+            Decoded::Stdout(outputs) => {
+                let mut display = Display::default();
                 for output in outputs {
-                    match output {
-                        Output::Event(e) => events.push(Step::Event(e)),
-                        Output::Hydrated(Ok(h)) => steps.push(Step::Hydrated(h)),
-                        Output::Hydrated(Err(_))
-                        | Output::Probed
-                        | Output::TurnEnded
-                        | Output::QueueCleared { .. }
-                        | Output::Settled(_)
-                        | Output::Accepted { .. }
-                        | Output::Control { .. } => {}
-                    }
+                    // Only the actor handles live effects.
+                    display.observe(output);
                 }
+                display
             }
-            Dir::In => events.extend(
-                driver
-                    .decode_input(&r.body, r.at)
-                    .into_iter()
-                    .map(Step::Event),
-            ),
-            Dir::Tick => events.extend(driver.expire(r.at).into_iter().map(Step::Event)),
-        }
-        steps.append(&mut events);
-        for (idx, step) in steps.into_iter().enumerate() {
-            let cursor = Cursor {
-                launch: n,
-                seq: r.seq,
-                idx: idx as u32,
-            };
+        };
+        for (cursor, step) in record::indexed(n, r.seq, None, display.steps()) {
             last = Some(cursor);
             if !f(cursor, r.at, step) {
                 return Ok(coverage);
@@ -145,14 +112,7 @@ fn walk(
             driver.history_gap();
             coverage = Coverage::Incomplete;
         }
-        for e in driver.finish() {
-            let idx = last.filter(|c| c.seq == last_seq).map_or(0, |c| c.idx + 1);
-            let cursor = Cursor {
-                launch: n,
-                seq: last_seq,
-                idx,
-            };
-            last = Some(cursor);
+        for (cursor, e) in record::indexed(n, last_seq, last, driver.finish()) {
             if !f(cursor, last_at, Step::Event(e)) {
                 break;
             }
@@ -232,15 +192,11 @@ pub(crate) fn events_after(
                 if cursor <= since {
                     return true;
                 }
-                let event = match step {
-                    Step::Hydrated(_) => AgentEvent::Hydrated,
-                    Step::Event(e) => e,
-                };
                 open = f(EventEnvelope {
                     agent_id: rec.id.clone(),
                     cursor,
                     at,
-                    event,
+                    event: step.into_event(),
                 });
                 open
             },

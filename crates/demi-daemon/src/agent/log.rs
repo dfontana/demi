@@ -3,6 +3,7 @@ use super::ring::Ring;
 use super::stdio::InputError;
 use crate::journal::{Dir, Record};
 use crate::paths::{exit_json, stderr_log};
+use crate::record::{self, Decoded, Display, Observed, Step};
 use crate::util::now;
 use crate::writer::{self, Proof};
 use demi_adapters::command::HarnessCommand;
@@ -200,7 +201,9 @@ impl Actor {
     ) {
         self.begin_record();
         if let Some(codec) = self.codec.as_mut() {
-            let events = codec.decode_input(&record.body, record.at);
+            let Decoded::Events(events) = record::decode(codec.as_mut(), record) else {
+                unreachable!("only input is reduced before writing stdin");
+            };
             // The reducer reflects the journaled input intent at its exact
             // cursor. The registry keeps the claimed answer in Answering
             // until the correlated write actually completes.
@@ -225,28 +228,50 @@ impl Actor {
         // Receipts are answered once this record's events (a `started`
         // receipt's running status) are persisted and published.
         let mut receipts = Vec::new();
-        let events: Vec<AgentEvent> = match r.dir {
-            Dir::Out | Dir::Oversized { .. } => {
-                let previous_run = codec.run_generation();
-                let decoded = match r.dir {
-                    Dir::Oversized { bytes } => codec.decode_oversized(&r.body, bytes, r.at),
-                    _ => codec.decode(&r.body, r.at),
-                };
+        let previous_run = match r.dir {
+            Dir::Out | Dir::Oversized { .. } => Some(codec.run_generation()),
+            Dir::In => unreachable!("input is reduced before writing stdin"),
+            Dir::Tick => {
+                self.tick_for = None;
+                None
+            }
+        };
+        let events = match record::decode(codec.as_mut(), &r) {
+            Decoded::Events(events) => Display::events(events),
+            Decoded::Stdout(decoded) => {
                 let generation = codec.run_generation();
-                if generation != previous_run {
+                if Some(generation) != previous_run {
                     self.d.push.run_started(&self.d, &self.id, generation);
                 }
-                // Hydration markers come first in their record, as the
-                // snapshot is applied before the record's other events.
-                let mut markers = Vec::new();
-                let mut events = Vec::new();
-                for d in decoded {
-                    match d {
-                        Output::Event(e) => {
-                            if let Some(excerpt) = owner_prompt(&e) {
+                let mut display = Display::default();
+                for output in decoded {
+                    let effect = match display.observe(output) {
+                        Observed::Event(event) => {
+                            if let Some(excerpt) = owner_prompt(event) {
                                 self.owner_prompt = Some(excerpt);
                             }
-                            events.push(e)
+                            continue;
+                        }
+                        Observed::Hydrated(entries) => {
+                            self.attach.awaiting_hydrate = false;
+                            for e in std::mem::take(entries) {
+                                self.transcript.apply(e.at, &e.update);
+                            }
+                            self.idle_after_hydrate();
+                            if let Some(l) = &mut self.attach.lease
+                                && l.status.state == LeaseState::Resuming
+                            {
+                                l.status.state = LeaseState::Completed;
+                                let _ = self.save_attach();
+                            }
+                            self.d.publish_row(&self.id);
+                            continue;
+                        }
+                        Observed::Effect(effect) => effect,
+                    };
+                    match effect {
+                        Output::Event(_) | Output::Hydrated(Ok(_)) => {
+                            unreachable!("display output was already observed")
                         }
                         Output::Probed => self.checking_idle = false,
                         Output::TurnEnded => {
@@ -277,21 +302,6 @@ impl Actor {
                             }
                             settled = true;
                             self.d.push.settled(&self.d, &self.id, self.launch);
-                        }
-                        Output::Hydrated(Ok(h)) => {
-                            self.attach.awaiting_hydrate = false;
-                            markers.push(AgentEvent::Hydrated);
-                            for e in h {
-                                self.transcript.apply(e.at, &e.update);
-                            }
-                            self.idle_after_hydrate();
-                            if let Some(l) = &mut self.attach.lease
-                                && l.status.state == LeaseState::Resuming
-                            {
-                                l.status.state = LeaseState::Completed;
-                                let _ = self.save_attach();
-                            }
-                            self.d.publish_row(&self.id);
                         }
                         Output::Hydrated(Err(e)) => {
                             self.attach.awaiting_hydrate = false;
@@ -334,22 +344,16 @@ impl Actor {
                         }
                     }
                 }
-                markers.extend(events);
-                markers
-            }
-            Dir::In => unreachable!("input is reduced before writing stdin"),
-            Dir::Tick => {
-                self.tick_for = None;
-                codec.expire(r.at)
+                display
             }
         };
         if self.codec.as_ref().is_some_and(|c| c.is_busy()) {
             self.awaiting_input = false;
         }
-        if events.iter().any(resets_idle_baseline) {
+        if events.iter_events().any(resets_idle_baseline) {
             self.idle_since = None;
         }
-        let rate_limited = events.iter().any(|event| {
+        let rate_limited = events.iter_events().any(|event| {
             matches!(
                 event,
                 AgentEvent::Status {
@@ -360,7 +364,7 @@ impl Actor {
         });
         // Extension status/widgets and the queue also live on the row.
         let mut live_ui_changed = false;
-        for e in &events {
+        for e in events.iter_events() {
             live_ui_changed |= self.d.reg.apply_live_event(&self.id, e);
         }
         if live_ui_changed {
@@ -368,9 +372,9 @@ impl Actor {
         }
         let publish_settlement = settled
             && !events
-                .iter()
+                .iter_events()
                 .any(|event| matches!(event, AgentEvent::Status { .. }));
-        self.emit_record_events(&r, events, None);
+        self.emit_record_events(&r, events.steps().map(Step::into_event), None);
         // Settlement can change the project projection even with a deduped
         // status. Publish a row invalidation without a second push/status edge.
         if publish_settlement {
@@ -448,33 +452,13 @@ impl Actor {
         }
     }
 
-    /// The cursor for events that follow the last record's own events.
-    fn next_cursor(&self) -> Cursor {
-        match self.cursor {
-            Some(c) if c.launch == self.launch && c.seq == self.last_seq => Cursor {
-                idx: c.idx + 1,
-                ..c
-            },
-            _ => Cursor {
-                launch: self.launch,
-                seq: self.last_seq,
-                idx: 0,
-            },
-        }
-    }
-
     fn emit_record_events(
         &mut self,
         record: &Record,
-        events: Vec<AgentEvent>,
+        events: impl IntoIterator<Item = AgentEvent>,
         answer: Option<&demi_protocol::ids::RequestId>,
     ) {
-        for (i, event) in events.into_iter().enumerate() {
-            let cursor = Cursor {
-                launch: self.launch,
-                seq: record.seq,
-                idx: i as u32,
-            };
+        for (cursor, event) in record::indexed(self.launch, record.seq, None, events) {
             let pending_answer = matches!(&event, AgentEvent::InteractionClose { request_id, outcome: demi_protocol::interaction::CloseOutcome::Answered } if Some(request_id) == answer);
             self.emit(cursor, record.at, event, true, !pending_answer);
         }
@@ -567,9 +551,10 @@ impl Actor {
         self.receipts.release_on_exit();
         if let Some(mut codec) = self.codec.take() {
             let at = self.last_at.unwrap_or_else(now);
-            for e in codec.finish() {
-                let cursor = self.next_cursor();
-                self.emit(cursor, at, e, false, true);
+            for (cursor, event) in
+                record::indexed(self.launch, self.last_seq, self.cursor, codec.finish())
+            {
+                self.emit(cursor, at, event, false, true);
             }
         }
     }

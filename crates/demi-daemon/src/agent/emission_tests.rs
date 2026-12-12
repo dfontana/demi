@@ -263,7 +263,6 @@ fn synthetic_closes_publish_after_the_last_record_and_update_requests_and_transc
         assert_eq!(env.at, Timestamp(1234));
     }
     assert_eq!(a.cursor, ring.last().map(|e| e.cursor));
-    assert_eq!(a.next_cursor().idx, 5);
     assert_eq!(
         d.reg.request(&request.id).unwrap().unwrap().1,
         RequestState::Expired
@@ -278,6 +277,149 @@ fn synthetic_closes_publish_after_the_last_record_and_update_requests_and_transc
     assert!(a.stats_at.is_none());
     assert_eq!(a.last_seq, 8);
     assert_eq!(a.last_at, Some(Timestamp(1234)));
+}
+
+#[tokio::test]
+async fn replay_and_live_share_record_order_without_replaying_effects() {
+    use demi_adapters::driver::Harness;
+    use demi_adapters::pi::PiHarness;
+    use demi_protocol::interaction::CloseOutcome;
+
+    // In Pi's decoded order, the timed dialog expires *before* the snapshot.
+    // In the published order, hydration is first and neither reply takes a
+    // cursor slot. The last logged record may or may not have its own event.
+    let log = concat!(
+        "1\to\t1\t{\"type\":\"extension_ui_request\",\"id\":\"answer\",\"method\":\"select\",\"title\":\"Pick\",\"options\":[\"a\"]}\n",
+        "2\ti\t2\t{\"type\":\"extension_ui_response\",\"id\":\"answer\",\"value\":\"a\"}\n",
+        "3\to\t3\t{\"type\":\"extension_ui_request\",\"id\":\"tick\",\"method\":\"select\",\"title\":\"Pick\",\"options\":[\"a\"],\"timeout\":1}\n",
+        "4\tt\t4\t\n",
+        "5\to\t5\t{\"type\":\"extension_ui_request\",\"id\":\"hydrate\",\"method\":\"select\",\"title\":\"Pick\",\"options\":[\"a\"],\"timeout\":2}\n",
+        "6\ti\t6\t{\"type\":\"get_entries\",\"id\":\"d1\"}\n",
+        "7\to\t7\t{\"type\":\"response\",\"id\":\"d1\",\"command\":\"get_entries\",\"success\":true,\"data\":{\"entries\":[{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"attached text\"}}],\"leafId\":\"e1\"}}\n",
+        "8\tx\t8\t9000000\t{\"type\":\"other\"\n",
+        "9\ti\t9\t{\"type\":\"prompt\",\"id\":\"d2\",\"message\":\"go\"}\n",
+        "10\to\t10\t{\"type\":\"response\",\"id\":\"d2\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"handled\"}}\n",
+        "11\to\t11\t{\"type\":\"agent_settled\",\"aborted\":false}\n",
+        "12\to\t12\t{\"type\":\"tool_execution_start\",\"toolCallId\":\"tool\",\"toolName\":\"bash\",\"args\":{}}\n",
+    );
+    for silent_last in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut d = daemon(temp.path());
+        let harness = Arc::new(PiHarness {
+            data: temp.path().into(),
+            command: vec![],
+        });
+        Arc::get_mut(&mut d).unwrap().cfg.harness = harness.clone();
+        let mut a = actor(d.clone(), vec![]);
+        let rec = a.record().unwrap();
+        a.codec = Some(harness.driver(a.id.clone(), 1, rec.cwd.clone()));
+        let dir = d.cfg.paths.agent_dir(&a.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::paths::events_log(1));
+        let tail = if silent_last {
+            "13\ti\t13\t{\"type\":\"get_state\",\"id\":\"d3\"}\n"
+        } else {
+            ""
+        };
+        std::fs::write(&path, format!("{log}{tail}")).unwrap();
+        let request_id = RequestId(format!("{}/L1/answer", a.id));
+        let (delivery, mut receipt) = oneshot::channel();
+        a.receipts.delivery.insert("d2".into(), delivery);
+        let mut notes = d.bus.subscribe();
+
+        let mut replayed = Vec::new();
+        assert!(
+            crate::history::events_after(&d, &rec, RING_START, |e| {
+                replayed.push(e);
+                true
+            })
+            .unwrap()
+        );
+        let page = crate::history::page(&d, rec, None, 20, None).unwrap();
+        assert!(page.unavailable_launches.is_empty());
+        assert!(notifications(&mut notes).is_empty());
+        assert!(d.reg.result(&a.id, false).unwrap().is_none());
+        assert!(d.reg.request(&request_id).unwrap().is_none());
+        assert_eq!(d.reg.latest_launch(&a.id).unwrap().unwrap().last_seq, 0);
+        assert!(matches!(
+            receipt.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        for record in crate::journal::records(&path).unwrap() {
+            let record = record.unwrap();
+            if record.seq == 2 {
+                assert!(d.reg.claim_request_answer(&request_id).unwrap());
+                a.reduce_input(&record, Some(&request_id));
+                assert_eq!(
+                    d.reg.request(&request_id).unwrap().unwrap().1,
+                    RequestState::Answering
+                );
+                d.reg.finish_request_answer(&request_id, true).unwrap();
+            } else if record.dir == Dir::In {
+                a.reduce_input(&record, None);
+            } else {
+                a.on_record(record).await;
+            }
+        }
+        a.finish_launch();
+        assert_eq!(receipt.try_recv().unwrap(), Ok(()));
+        assert!(d.reg.result(&a.id, false).unwrap().is_some());
+        let live = published_events(&a);
+        assert_eq!(live, replayed);
+        assert_eq!(a.transcript.entries(), page.transcript.entries);
+        assert_eq!(a.cursor, page.transcript.cursor);
+
+        let events_at = |seq| {
+            live.iter()
+                .filter(move |e| e.cursor.seq == seq)
+                .map(|e| &e.event)
+                .collect::<Vec<_>>()
+        };
+        assert!(matches!(
+            events_at(2).as_slice(),
+            [AgentEvent::InteractionClose {
+                outcome: CloseOutcome::Answered,
+                ..
+            }]
+        ));
+        assert!(matches!(
+            events_at(4).as_slice(),
+            [AgentEvent::InteractionClose {
+                outcome: CloseOutcome::Expired,
+                ..
+            }]
+        ));
+        assert!(matches!(
+            events_at(7).as_slice(),
+            [
+                AgentEvent::Hydrated,
+                AgentEvent::InteractionClose {
+                    outcome: CloseOutcome::Expired,
+                    ..
+                }
+            ]
+        ));
+        assert!(matches!(
+            events_at(8).as_slice(),
+            [AgentEvent::Update(SessionUpdate::Notice(_))]
+        ));
+        assert!(events_at(10).is_empty());
+        let end = live.last().unwrap();
+        assert_eq!(
+            end.cursor,
+            Cursor {
+                launch: 1,
+                seq: if silent_last { 13 } else { 12 },
+                idx: if silent_last { 0 } else { 2 }
+            }
+        );
+        assert_eq!(end.at, Timestamp(end.cursor.seq));
+        assert!(matches!(
+            end.event,
+            AgentEvent::Update(SessionUpdate::ToolCallUpdate(_))
+        ));
+    }
 }
 
 fn with_pipe_ends(a: &mut Actor) -> std::path::PathBuf {
