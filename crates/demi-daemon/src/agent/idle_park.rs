@@ -1,5 +1,4 @@
 use super::{Actor, Cmd};
-use crate::attach::Lease;
 use crate::util::now;
 use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::Idle;
@@ -151,21 +150,10 @@ impl Actor {
     /// Check local blockers before touching the registry, then require the
     /// stored lease, requests and deliveries to be clear before any idle probe.
     pub(super) fn auto_park_idle(&self) -> Option<Idle> {
-        let conn = self.conn.as_ref()?;
-        let codec = self.codec.as_ref()?;
-        if self.status != RunStatus::Idle
-            || self.stopping.is_some()
-            || codec.is_busy()
-            || codec.has_open_requests()
-            || self.compaction_queued != 0
-            || self.compacting()
-            || self.receipts.outstanding()
-            || self.awaiting_input
-            || conn.input_pending()
-            || self.attach.lease.as_ref().is_some_and(Lease::active)
-        {
+        if !self.runtime().park_idle_candidate() {
             return None;
         }
+        let codec = self.codec.as_ref()?;
         let rec = self.record().ok()?;
         if rec.role != Role::Worker || rec.lifecycle != Lifecycle::Running {
             return None;

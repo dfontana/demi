@@ -153,9 +153,8 @@ impl Actor {
     /// A fresh RPC return with no prompt is idle, whether or not hydration
     /// worked. Do not race a send already queued behind hydration.
     pub(super) fn idle_after_hydrate(&mut self) {
-        if self.status == RunStatus::Starting
-            && !self.awaiting_input
-            && !self.codec.as_ref().is_some_and(|c| c.is_busy())
+        let runtime = self.runtime();
+        if runtime.status == RunStatus::Starting && !runtime.awaiting_input && !runtime.driver_busy
         {
             let _ = self.set_run_status(RunStatus::Idle);
         }
@@ -192,14 +191,9 @@ impl Actor {
         };
         match l.status.state {
             LeaseState::Releasing => {
-                if let Some(conn) = &self.conn {
-                    // In particular a staged slash preflight has not yet
-                    // produced a pending prompt or invalidated Pi's idle sample.
-                    let candidate = matches!(self.status, RunStatus::Idle | RunStatus::Starting)
-                        && !self.compacting()
-                        && !self.awaiting_input
-                        && !conn.input_pending();
-                    if candidate && !self.attach.closed {
+                let runtime = self.runtime();
+                if runtime.connected {
+                    if runtime.attach_idle_candidate() && !self.attach.closed {
                         let idle = self.codec.as_ref().map(|c| c.idle());
                         if idle == Some(Idle::Confirmed) {
                             self.attach.closed = true;

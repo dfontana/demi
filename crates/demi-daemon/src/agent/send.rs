@@ -87,10 +87,14 @@ impl Actor {
                 {
                     return Err("parent relaunch queued for capacity".into());
                 }
-            } else if self.compacting() || self.draining_compaction_queue() {
-                return Err("agent is compacting or draining queued owner input".into());
-            } else if self.ready_for_new_turn() {
-                self.prepare_workspace_for_turn().await?;
+            } else {
+                let runtime = self.runtime();
+                if runtime.compaction_blocks_live_send() {
+                    return Err("agent is compacting or draining queued owner input".into());
+                }
+                if runtime.ready_for_new_turn() {
+                    self.prepare_workspace_for_turn().await?;
+                }
             }
             let codec = self.codec.as_mut().ok_or(AGENT_NOT_RUNNING)?;
             let command = match provenance {
@@ -497,16 +501,7 @@ impl Actor {
     pub(super) async fn pump_compaction_queue(&mut self) {
         if self.compaction_queued == 0
             || !self.rpc_live.load(Ordering::Relaxed)
-            || self.stopping.is_some()
-            || self.attach.awaiting_hydrate
-            || self
-                .attach
-                .lease
-                .as_ref()
-                .is_some_and(|lease| lease.active())
-            || !self.receipts.clearing.is_empty()
-            || !matches!(self.status, RunStatus::Idle | RunStatus::Error)
-            || !self.new_turn_barriers_clear()
+            || !self.runtime().compaction_drain_barriers_clear()
             || crate::panel::fenced(&self.d, &self.id).unwrap_or(true)
         {
             return;
@@ -566,10 +561,6 @@ impl Actor {
                 return Err(AGENT_STOPPING.into());
             }
             let mut disposition = Disposition::Sent;
-            if self.conn.is_some() && (self.compacting() || self.draining_compaction_queue()) {
-                self.queue_for_compaction(prompt.clone())?;
-                return Ok(Disposition::Queued);
-            }
             if self.conn.is_none() {
                 self.validate_prompt(&prompt.text)?;
                 let rec = self.record()?;
@@ -628,7 +619,12 @@ impl Actor {
                 }
                 disposition = Disposition::Relaunched;
             } else {
-                if self.ready_for_new_turn() {
+                let runtime = self.runtime();
+                if runtime.compaction_blocks_live_send() {
+                    self.queue_for_compaction(prompt.clone())?;
+                    return Ok(Disposition::Queued);
+                }
+                if runtime.ready_for_new_turn() {
                     // Snapshot only between turns, never during an active turn.
                     self.prepare_workspace_for_turn().await?;
                 }
@@ -769,97 +765,5 @@ impl Actor {
         };
         self.relaunch(&rec, intent, LaunchPrompts::All).await?;
         Ok(())
-    }
-
-    /// A settled status with a driver and no open dialogs allows diffstat
-    /// capture and park completion. Unlike new-turn readiness, pending
-    /// prompts/input and driver busy state do not block these actions.
-    pub(super) fn ready_for_post_record_actions(&self) -> bool {
-        self.status.is_settled()
-            && !self.conn.as_ref().is_some_and(|conn| conn.input_pending())
-            && self.codec.as_ref().is_some_and(|c| !c.has_open_requests())
-    }
-
-    /// Whether push notifications must treat this agent as busy
-    /// (`commands_waiting`: its command queue is not empty). Broader than
-    /// both readiness notions: it also covers pending writes.
-    /// Telemetry only; it never changes lifecycle, admission or the codec.
-    pub(super) fn busy_for_notifications(&self, commands_waiting: bool) -> bool {
-        commands_waiting
-            || self.compaction_queued != 0
-            || self.compacting()
-            || self.conn.as_ref().is_some_and(|c| c.input_pending())
-            || self.stopping.is_some()
-            || self.receipts.outstanding()
-            || self.awaiting_input
-            || self.attach.awaiting_hydrate
-            || self.codec.as_ref().is_some_and(|codec| codec.is_busy())
-    }
-
-    /// Result and request pushes wait while a live harness runs, or is about
-    /// to start, a run, so a burst of them reaches it as one new turn rather
-    /// than one queued follow-up each (Pi drains follow-ups one per model
-    /// call). A turn that ended in error takes a push like an idle one. With
-    /// no live harness (parked) nothing is held: the push relaunches it.
-    pub(super) fn holds_deliveries(&self, commands_waiting: bool) -> bool {
-        if self.conn.is_none() {
-            return false;
-        }
-        commands_waiting
-            || self.compaction_queued != 0
-            || self.compacting()
-            || self.conn.as_ref().is_some_and(|c| c.input_pending())
-            || self.stopping.is_some()
-            // Not a waiting_input status alone: an extension command's dialog
-            // can close outside a run and leave it behind (open dialogs and
-            // a running harness are checked below).
-            || self.status.is_working()
-            || self.status == RunStatus::Starting
-            || self.awaiting_input
-            || !self.receipts.delivery.is_empty()
-            || self
-                .codec
-                .as_ref()
-                .is_some_and(|c| c.has_open_requests() || c.is_busy())
-            || self.receipts.controls.values().any(|p| {
-                matches!(
-                    p,
-                    PendingControl::Prompt { .. } | PendingControl::SendPreflight { .. } | PendingControl::CompactionPrompt(_)
-                )
-            })
-    }
-
-    fn draining_compaction_queue(&self) -> bool {
-        self.compaction_queued != 0
-            || self
-                .receipts
-                .controls
-                .values()
-                .any(|p| matches!(p, PendingControl::CompactionPrompt(_)))
-    }
-
-    /// No turn is running or waiting to start: the next prompt starts one.
-    /// Unlike post-record actions, this waits for pending prompts/input and
-    /// a non-busy driver, but permits an absent driver.
-    pub(super) fn ready_for_new_turn(&self) -> bool {
-        self.status.is_settled() && self.new_turn_barriers_clear()
-    }
-
-    fn new_turn_barriers_clear(&self) -> bool {
-        !self.compacting()
-            && !self.conn.as_ref().is_some_and(|conn| conn.input_pending())
-            && !self.awaiting_input
-            && self
-                .codec
-                .as_ref()
-                .is_none_or(|c| !c.has_open_requests() && !c.is_busy())
-            && !self.receipts.controls.values().any(|p| {
-                matches!(
-                    p,
-                    PendingControl::Prompt { .. }
-                        | PendingControl::SendPreflight { .. }
-                        | PendingControl::CompactionPrompt(_)
-                )
-            })
     }
 }

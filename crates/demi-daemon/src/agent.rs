@@ -411,7 +411,7 @@ struct AttachState {
 
 struct Actor {
     notification_busy: Arc<AtomicBool>,
-    /// Published [`Actor::holds_deliveries`] for the delivery pump.
+    /// Published [`RuntimeFacts::holds_deliveries`] for the delivery pump.
     delivery_hold: Arc<AtomicBool>,
     rpc_live: Arc<AtomicBool>,
     notification_restored: Arc<AtomicBool>,
@@ -457,6 +457,128 @@ struct Actor {
     owner_prompt: Option<String>,
 }
 
+/// Observations for one readiness decision, read from the live actor rather
+/// than retained between events. No registry checks or writer proof here.
+struct RuntimeFacts<'a> {
+    status: RunStatus,
+    connected: bool,
+    driver_present: bool,
+    driver_busy: bool,
+    native_dialog: bool,
+    pipe_pending: bool,
+    awaiting_input: bool,
+    compacting: bool,
+    compaction_queued: bool,
+    receipts: &'a Receipts,
+    stopping: bool,
+    active_lease: bool,
+    awaiting_hydrate: bool,
+}
+
+impl RuntimeFacts<'_> {
+    fn writer_in_transition(&self) -> bool {
+        self.stopping || self.active_lease || self.awaiting_hydrate
+    }
+
+    fn input_lane_clear(&self) -> bool {
+        // The pipe includes staged input that has not yet produced a prompt
+        // receipt or invalidated an idle sample in the driver.
+        !self.compacting && !self.pipe_pending && !self.awaiting_input
+    }
+
+    fn input_or_driver_busy(&self) -> bool {
+        !self.input_lane_clear() || self.driver_busy
+    }
+
+    fn new_turn_barriers_clear(&self) -> bool {
+        !self.input_or_driver_busy()
+            && !self.native_dialog
+            && !self.receipts.controls.values().any(|p| {
+                matches!(
+                    p,
+                    PendingControl::Prompt { .. }
+                        | PendingControl::SendPreflight { .. }
+                        | PendingControl::CompactionPrompt(_)
+                )
+            })
+    }
+
+    fn ready_for_new_turn(&self) -> bool {
+        self.status.is_settled() && self.new_turn_barriers_clear()
+    }
+
+    fn ready_for_post_record_actions(&self) -> bool {
+        // Unlike new-turn readiness this requires a driver, but does not
+        // wait for its busy flag or for prompt receipts once the pipe drains.
+        self.status.is_settled() && !self.pipe_pending && self.driver_present && !self.native_dialog
+    }
+
+    fn attach_idle_candidate(&self) -> bool {
+        self.connected
+            && matches!(self.status, RunStatus::Idle | RunStatus::Starting)
+            && self.input_lane_clear()
+    }
+
+    fn park_idle_candidate(&self) -> bool {
+        self.connected
+            && self.driver_present
+            && self.status == RunStatus::Idle
+            && !self.stopping
+            && !self.active_lease
+            && !self.compaction_queued
+            && !self.input_or_driver_busy()
+            && !self.native_dialog
+            && !self.receipts.outstanding()
+    }
+
+    fn tree_interruptible(&self) -> bool {
+        // A native dialog is actionable even outside a model turn. A status
+        // left behind by a closed dialog is not evidence of an active turn.
+        self.native_dialog
+            || (self.status.eligible_for_tree_interrupt()
+                && (self.status != RunStatus::WaitingInput || self.driver_busy))
+    }
+
+    fn compaction_blocks_live_send(&self) -> bool {
+        self.compacting
+            || self.compaction_queued
+            || self
+                .receipts
+                .controls
+                .values()
+                .any(|p| matches!(p, PendingControl::CompactionPrompt(_)))
+    }
+
+    fn compaction_drain_barriers_clear(&self) -> bool {
+        !self.writer_in_transition()
+            && self.receipts.clearing.is_empty()
+            && matches!(self.status, RunStatus::Idle | RunStatus::Error)
+            && self.new_turn_barriers_clear()
+    }
+
+    fn busy_for_notifications(&self, commands_waiting: bool) -> bool {
+        commands_waiting
+            || self.compaction_queued
+            || self.input_or_driver_busy()
+            || self.stopping
+            || self.receipts.outstanding()
+            || self.awaiting_hydrate
+    }
+
+    fn holds_deliveries(&self, commands_waiting: bool) -> bool {
+        // Batch push while a live writer is active. A parked agent can wake
+        // on a push; stale WaitingInput and a settled Error do not hold it.
+        self.connected
+            && (commands_waiting
+                || self.compaction_queued
+                || self.stopping
+                || self.status.is_working()
+                || self.status == RunStatus::Starting
+                || !self.new_turn_barriers_clear()
+                || !self.receipts.delivery.is_empty())
+    }
+}
+
 /// Answer a caller who may not be waiting (a park the daemon started
 /// itself has no reply); one who went away is ignored.
 fn answer<T>(reply: Option<oneshot::Sender<Result<T>>>, result: Result<T>) {
@@ -466,6 +588,29 @@ fn answer<T>(reply: Option<oneshot::Sender<Result<T>>>, result: Result<T>) {
 }
 
 impl Actor {
+    fn runtime(&self) -> RuntimeFacts<'_> {
+        let codec = self.codec.as_deref();
+        RuntimeFacts {
+            status: self.status,
+            connected: self.conn.is_some(),
+            driver_present: codec.is_some(),
+            driver_busy: codec.is_some_and(Driver::is_busy),
+            native_dialog: codec.is_some_and(Driver::has_open_requests),
+            pipe_pending: self.conn.as_ref().is_some_and(Stdio::input_pending),
+            awaiting_input: self.awaiting_input,
+            compacting: self.compacting(),
+            compaction_queued: self.compaction_queued != 0,
+            receipts: &self.receipts,
+            stopping: self.stopping.is_some(),
+            active_lease: self.attach.lease.as_ref().is_some_and(Lease::active),
+            awaiting_hydrate: self.attach.awaiting_hydrate,
+        }
+    }
+
+    fn ready_for_post_record_actions(&self) -> bool {
+        self.runtime().ready_for_post_record_actions()
+    }
+
     /// An actor before its first launch or restore.
     fn new(d: Arc<Daemon>, id: AgentId, ring: Arc<Mutex<Ring>>) -> Self {
         Self {
@@ -575,12 +720,13 @@ impl Actor {
             let stop_due = self.stopping.as_ref().map(|s| s.deadline);
             // Push must not confuse a prompt awaiting its receipt (or a
             // queued command) with an idle director/tree.
+            let runtime = self.runtime();
             self.notification_busy.store(
-                self.busy_for_notifications(!rx.is_empty()),
+                runtime.busy_for_notifications(!rx.is_empty()),
                 Ordering::Relaxed,
             );
             self.delivery_hold
-                .store(self.holds_deliveries(!rx.is_empty()), Ordering::Relaxed);
+                .store(runtime.holds_deliveries(!rx.is_empty()), Ordering::Relaxed);
             tokio::select! {
                 _ = shutdown.changed() => {},
                 cmd = rx.recv() => match cmd {
@@ -716,15 +862,8 @@ impl Actor {
         ) {
             return Some("not a guarded Tree operation");
         }
-        if self.d.closing()
-            || self.stopping.is_some()
-            || self.attach.awaiting_hydrate
-            || self
-                .attach
-                .lease
-                .as_ref()
-                .is_some_and(|lease| lease.active())
-        {
+        let runtime = self.runtime();
+        if self.d.closing() || runtime.writer_in_transition() {
             return Some("agent is stopping or changing writers");
         }
         let Ok(record) = self.record() else {
@@ -743,25 +882,15 @@ impl Actor {
         {
             return Some("agent has no live headless writer");
         }
-        if self.compacting() {
+        if runtime.compacting {
             return Some("agent is compacting");
         }
         match command {
-            Cmd::Interrupt { .. } => {
-                let native_wait = self
-                    .codec
-                    .as_ref()
-                    .is_some_and(|codec| codec.has_open_requests());
-                let active = self.status.eligible_for_tree_interrupt()
-                    && (self.status != RunStatus::WaitingInput
-                        || native_wait
-                        || self.codec.as_ref().is_some_and(|codec| codec.is_busy()));
-                // An extension dialog can open without a model turn.
-                (!active && !native_wait).then_some("agent has no active turn or native input")
-            }
-            Cmd::Compact { .. } => (self.status != RunStatus::Idle
-                || self.compaction_queued != 0
-                || !self.ready_for_new_turn())
+            Cmd::Interrupt { .. } => (!runtime.tree_interruptible())
+                .then_some("agent has no active turn or native input"),
+            Cmd::Compact { .. } => (runtime.status != RunStatus::Idle
+                || runtime.compaction_queued
+                || !runtime.new_turn_barriers_clear())
             .then_some("agent is not live and idle with input barriers clear"),
             Cmd::Stop {
                 mode: StopMode::Park,

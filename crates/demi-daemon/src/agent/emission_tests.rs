@@ -52,7 +52,7 @@ fn readiness_policies_differ_on_driver_input_and_pending_prompts() {
             busy,
             ..FakeDriver::default()
         }) as Box<dyn Driver>);
-        assert_eq!(a.ready_for_new_turn(), expected.0, "busy={busy}");
+        assert_eq!(a.runtime().ready_for_new_turn(), expected.0, "busy={busy}");
         assert_eq!(a.ready_for_post_record_actions(), expected.1, "busy={busy}");
     }
 }
@@ -101,7 +101,7 @@ async fn post_record_diffstat_and_park_keep_their_distinct_readiness_policy() {
         open_requests: false,
         ..FakeDriver::default()
     }));
-    assert!(!a.ready_for_new_turn());
+    assert!(!a.runtime().ready_for_new_turn());
     let before = Instant::now();
     a.after_record().await;
     assert!(!a.want_diffstat);

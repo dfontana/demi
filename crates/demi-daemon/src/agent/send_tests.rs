@@ -2,6 +2,7 @@
 use super::connected_actor::ConnectedActor;
 use super::send::InputPolicy;
 use super::*;
+use crate::daemon::test_support::FakeDriver;
 use demi_adapters::driver::ControlResponse;
 use demi_protocol::control::AgentCommand;
 use demi_protocol::control::CommandAction;
@@ -115,6 +116,86 @@ async fn tree_actor_rechecks_live_eligibility_before_encoding_or_resetting_idle(
     assert!(receipt.await.is_err());
     assert!(w.encoded.lock().unwrap().is_empty());
     assert!(crate::journal::read_log(&w.journal, 0).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn runtime_distinguishes_actionable_dialogs_from_stale_wait_status() {
+    let mut w = ConnectedActor::new("dialog-readiness");
+    let a = &mut w.actor;
+    let interrupt = Cmd::Interrupt {
+        reply: oneshot::channel().0,
+    };
+    a.status = RunStatus::WaitingInput;
+    assert!(a.tree_ineligibility(&interrupt).is_some());
+    assert!(!a.runtime().holds_deliveries(false));
+
+    // A dialog can open at Idle without a turn or a pending write.
+    a.status = RunStatus::Idle;
+    a.codec = Some(Box::new(FakeDriver {
+        open_requests: true,
+        ..Default::default()
+    }));
+    assert_eq!(a.tree_ineligibility(&interrupt), None);
+    let runtime = a.runtime();
+    assert!(runtime.holds_deliveries(false));
+    assert!(!runtime.busy_for_notifications(false));
+    assert!(!runtime.park_idle_candidate());
+    assert!(!runtime.ready_for_post_record_actions());
+}
+
+#[tokio::test]
+async fn runtime_distinguishes_a_turn_receipt_from_an_unrelated_control() {
+    let mut w = ConnectedActor::new("receipt-readiness");
+    let a = &mut w.actor;
+    a.receipts.controls.insert(
+        "commands".into(),
+        PendingControl::Commands(oneshot::channel().0),
+    );
+    let runtime = a.runtime();
+    assert!(runtime.busy_for_notifications(false));
+    assert!(!runtime.park_idle_candidate());
+    assert!(!runtime.holds_deliveries(false));
+    assert!(runtime.ready_for_new_turn());
+
+    a.receipts.controls.clear();
+    a.receipts.controls.insert(
+        "prompt".into(),
+        PendingControl::CompactionPrompt(Prompt {
+            text: "last queued message".into(),
+            mode: SendMode::Auto,
+            origin: Origin::Demi,
+        }),
+    );
+    let runtime = a.runtime();
+    // The last dequeue emptied the queue but its receipt still gates input.
+    assert!(runtime.compaction_blocks_live_send());
+    assert!(runtime.holds_deliveries(false));
+    assert!(!runtime.ready_for_new_turn());
+    assert!(runtime.ready_for_post_record_actions());
+
+    a.conn = None;
+    assert!(a.runtime().busy_for_notifications(true));
+    assert!(
+        !a.runtime().holds_deliveries(true),
+        "a parked writer can wake on push"
+    );
+}
+
+#[tokio::test]
+async fn runtime_keeps_distinct_status_rules_for_attach_park_and_drain() {
+    let mut w = ConnectedActor::new("status-readiness");
+    w.actor.status = RunStatus::Starting;
+    let runtime = w.actor.runtime();
+    assert!(runtime.attach_idle_candidate());
+    assert!(!runtime.park_idle_candidate());
+    assert!(runtime.holds_deliveries(false));
+
+    w.actor.status = RunStatus::Error;
+    let runtime = w.actor.runtime();
+    assert!(runtime.compaction_drain_barriers_clear());
+    assert!(!runtime.ready_for_new_turn());
+    assert!(!runtime.holds_deliveries(false));
+    assert!(!runtime.attach_idle_candidate());
 }
 
 #[tokio::test]
@@ -281,6 +362,10 @@ async fn attach_waits_for_staged_preflight_and_following_prompts() {
     // The fake driver's last sample is idle, and no prompt has reached the
     // bounded pipe. The staged inputs alone must keep the lease waiting.
     assert!(!world.actor.awaiting_input);
+    let runtime = world.actor.runtime();
+    assert!(!runtime.ready_for_new_turn());
+    assert!(!runtime.ready_for_post_record_actions());
+    assert!(runtime.holds_deliveries(false));
     world.actor.attach_poll().await;
     assert!(!world.actor.attach.closed);
     world.actor.pump_staged_input();

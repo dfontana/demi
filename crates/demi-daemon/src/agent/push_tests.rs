@@ -112,7 +112,7 @@ async fn a_started_receipt_marks_the_row_running_until_the_run_settles() {
     assert_eq!(row_status(&a), RunStatus::Thinking);
     assert!(!a.d.capacity(None).unwrap(), "a started run holds its slot");
     assert!(harness_busy(&a));
-    assert!(!a.ready_for_new_turn());
+    assert!(!a.runtime().ready_for_new_turn());
     feed(&mut a, 3, Dir::Out, json!({"type":"agent_start"})).await;
     assert_eq!(row_status(&a), RunStatus::Thinking);
     let settled = json!({"type":"agent_settled","aborted":false});
