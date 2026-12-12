@@ -2,6 +2,7 @@ use super::*;
 use crate::daemon::test_support::{director_record, record as worker, temp_registry};
 use crate::registry::AgentRecord;
 use demi_adapters::driver::Settlement;
+use demi_protocol::chat::{ChatBlockKey, ChatBlockKind, ChatStateParams, SetChatBlockSeenParams};
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::ids::Timestamp;
 
@@ -140,7 +141,7 @@ fn only_a_new_canonical_child_settlement_on_a_frozen_two_edge_lane_qualifies() {
 }
 
 #[test]
-fn removing_any_frozen_edge_participant_drops_nested_evidence() {
+fn reaping_a_child_removes_its_fact_route_and_edge_but_not_the_parents_fold() {
     let (_dir, reg) = temp_registry();
     let root = director_record("root".into());
     reg.insert_agent(&root).unwrap();
@@ -152,9 +153,64 @@ fn removing_any_frozen_edge_participant_drops_nested_evidence() {
         reg.exact_live_child_result(&lead.id, &nested.id, &delivery)
             .unwrap()
     );
+    let fold = ChatBlockKey {
+        kind: ChatBlockKind::ChildTool,
+        id: "wait-tool-nested".into(),
+    };
+    reg.set_chat_block_seen(&SetChatBlockSeenParams {
+        id: lead.id.clone(),
+        key: fold.clone(),
+        seen: true,
+        lead_receipt: None,
+    })
+    .unwrap();
     reg.remove_agent(&nested.id).unwrap();
     assert!(
         !reg.exact_live_child_result(&lead.id, &nested.id, &delivery)
+            .unwrap()
+    );
+    assert!(reg.result(&nested.id, true).unwrap().is_none());
+    assert!(reg.pending_deliveries().unwrap().is_empty());
+    let counts: (u32, u32, u32) = reg
+        .with(|c| {
+            c.query_row(
+                "SELECT (SELECT COUNT(*) FROM turn_results),
+                (SELECT COUNT(*) FROM result_routes),
+                (SELECT COUNT(*) FROM result_sources)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(counts, (0, 0, 0));
+    assert_eq!(
+        reg.chat_state(&ChatStateParams {
+            id: lead.id,
+            keys: vec![fold.clone()]
+        })
+        .unwrap()
+        .read,
+        [fold]
+    );
+}
+
+#[test]
+fn reusing_a_nested_source_never_creates_another_witness() {
+    let (_dir, reg) = temp_registry();
+    let root = director_record("root".into());
+    reg.insert_agent(&root).unwrap();
+    let lead = child(&reg, &root, "lead");
+    let nested = child(&reg, &lead, "nested");
+    settle(&reg, &nested, 1, "first", Some("assistant-1"));
+    settle(&reg, &nested, 2, "second", Some("assistant-1"));
+    let first = pending_id(&reg, &nested, 1);
+    let second = pending_id(&reg, &nested, 2);
+    assert!(
+        reg.exact_live_child_result(&lead.id, &nested.id, &first)
+            .unwrap()
+    );
+    assert!(
+        !reg.exact_live_child_result(&lead.id, &nested.id, &second)
             .unwrap()
     );
 }

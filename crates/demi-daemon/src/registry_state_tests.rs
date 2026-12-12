@@ -99,7 +99,7 @@ fn rejects_invalid<S: FromSql + std::fmt::Debug>(table: &str, valid: &str) {
 fn state_decoders_reject_unknown_json_cased_and_nontext_values() {
     rejects_invalid::<RequestState>("requests.state", "open");
     rejects_invalid::<RouteState>("request_routes.state", "pending");
-    rejects_invalid::<DeliveryState>("deliveries.state", "pending");
+    rejects_invalid::<DeliveryState>("result_routes.state", "pending");
     // Other enums' valid values are not accepted accidentally.
     assert!(RequestState::column_result(ValueRef::Text(b"pending")).is_err());
     assert!(RouteState::column_result(ValueRef::Text(b"claimed")).is_err());
@@ -339,7 +339,7 @@ fn delivery_pending_claimed_and_delivered_are_first_commit_wins_across_reopen() 
     let reg = Registry::open(&path).unwrap();
     let raw = reg
         .with(|c| {
-            c.prepare("SELECT state FROM deliveries ORDER BY rowid")?
+            c.prepare("SELECT state FROM result_routes ORDER BY rowid")?
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()
         })

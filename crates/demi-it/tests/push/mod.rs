@@ -754,7 +754,7 @@ fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_after_the_owner_claim() {
         sql(
             &w,
             &format!(
-                "SELECT id, state FROM deliveries WHERE worker_id='{delegate}' AND parent_id='{parent}' AND launch_n=1 AND turn=1"
+                "SELECT r.id, state FROM turn_results r JOIN result_routes route ON route.result_id=r.id WHERE worker_id='{delegate}' AND parent_id='{parent}' AND launch_n=1 AND turn=1"
             ),
         )
     };

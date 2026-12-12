@@ -190,7 +190,9 @@ fn director_ensure_and_replacement_bypass_capacity_and_reparent_pending_results(
     c.idle(&child);
     assert!(wait(|| sql(
         &w,
-        &format!("SELECT COUNT(*) FROM deliveries WHERE parent_id='{current}' AND state='pending'")
+        &format!(
+            "SELECT COUNT(*) FROM result_routes WHERE parent_id='{current}' AND state='pending'"
+        )
     )[0][0]
         == 1));
     // The pending result moves to (and is accepted by) the fresh director.
@@ -210,7 +212,7 @@ fn director_ensure_and_replacement_bypass_capacity_and_reparent_pending_results(
     assert_eq!(
         sql(
             &w,
-            &format!("SELECT COUNT(*) FROM deliveries WHERE parent_id='{current}'")
+            &format!("SELECT COUNT(*) FROM result_routes WHERE parent_id='{current}'")
         )[0][0],
         0
     );
@@ -223,7 +225,9 @@ fn director_ensure_and_replacement_bypass_capacity_and_reparent_pending_results(
     c.idle(&fresh);
     assert!(wait(|| sql(
         &w,
-        &format!("SELECT state FROM deliveries WHERE worker_id='{child}'")
+        &format!(
+            "SELECT state FROM result_routes route JOIN turn_results r ON route.result_id=r.id WHERE worker_id='{child}'"
+        )
     )[0][0]
         == "delivered"));
     assert_eq!(
@@ -341,7 +345,7 @@ fn parked_parent_delivery_queues_behind_existing_admission_without_duplicate_pro
     assert_eq!(
         sql(
             &w,
-            "SELECT state FROM deliveries WHERE parent_id IS NOT NULL"
+            "SELECT state FROM result_routes WHERE parent_id IS NOT NULL"
         )[0][0],
         "delivered"
     );

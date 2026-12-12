@@ -1465,7 +1465,9 @@ fn attached_result_claim_is_reoffered_across_disconnect_and_restart_until_ack() 
     let first = bridge_claim(&mut bridge, "deliveries");
     let rows = sql(
         &w,
-        &format!("SELECT id,parent_id,payload FROM deliveries WHERE worker_id='{child}'"),
+        &format!(
+            "SELECT r.id,parent_id,payload FROM turn_results r JOIN result_routes route ON route.result_id=r.id WHERE worker_id='{child}'"
+        ),
     );
     let row = &rows[0];
     let result: AgentResult = serde_json::from_str(row[2].as_str().unwrap()).unwrap();
@@ -1646,7 +1648,9 @@ fn partial_bridge_acceptance_keeps_other_kind_pending_for_lease_release() {
     bridge.ok("bridge.ack", json!({"token":token(&delivery)}));
     assert!(wait(|| sql(
         &w,
-        &format!("SELECT state FROM deliveries WHERE worker_id='{result_worker}'")
+        &format!(
+            "SELECT state FROM result_routes route JOIN turn_results r ON route.result_id=r.id WHERE worker_id='{result_worker}'"
+        )
     )[0][0]
         == "delivered"));
     assert_eq!(

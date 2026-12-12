@@ -7,30 +7,23 @@ use demi_protocol::project::{
     SeeLeadRepliesParams,
 };
 
+use super::result_sources::live_root;
 use super::{
     AgentId, Connection, DeliveryId, OptionalExtension, Registry, Result, Role, TxError, from_json,
     params, to_json,
 };
 
 pub(super) const DDL: &str = "
-CREATE TABLE IF NOT EXISTS lead_replies(
-  root_id TEXT NOT NULL, lead_id TEXT NOT NULL, turn INTEGER NOT NULL,
-  delivery_id TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL DEFAULT 0 CHECK(seen IN (0, 1)),
-  PRIMARY KEY(root_id, lead_id, turn));
-CREATE INDEX IF NOT EXISTS lead_replies_unseen ON lead_replies(root_id, lead_id, turn)
+CREATE TABLE IF NOT EXISTS lead_reply_attention(
+  result_id TEXT PRIMARY KEY NOT NULL REFERENCES result_sources(result_id) ON DELETE CASCADE,
+  seen INTEGER NOT NULL DEFAULT 0 CHECK(seen IN (0, 1)));
+CREATE INDEX IF NOT EXISTS lead_reply_attention_unseen ON lead_reply_attention(result_id)
   WHERE seen=0;
+CREATE VIEW IF NOT EXISTS lead_reply_rows AS
+  SELECT r.id, s.root_id, r.worker_id AS lead_id, r.turn, r.payload, a.seen
+  FROM lead_reply_attention a JOIN result_sources s ON a.result_id=s.result_id
+  JOIN turn_results r ON r.id=s.result_id WHERE s.root_id=s.parent_id;
 ";
-
-/// Determine the live lane by relation, never by name, workspace or depth alone.
-pub(super) fn live_root(c: &Connection, lead: &AgentId) -> rusqlite::Result<Option<AgentId>> {
-    c.query_row(
-        "SELECT root.id FROM agents child JOIN agents root ON child.parent_id = root.id
-         WHERE child.id = ?1 AND child.role = ?2 AND root.role = ?3 AND root.parent_id IS NULL",
-        params![lead.0, to_json(&Role::Worker), to_json(&Role::Director)],
-        |r| r.get::<_, String>(0).map(AgentId),
-    )
-    .optional()
-}
 
 fn require_lane(
     c: &Connection,
@@ -43,9 +36,8 @@ fn require_lane(
     Ok(())
 }
 
-const REPLY_ROWS: &str = "SELECT v.delivery_id, d.payload, v.seen
-    FROM lead_replies v JOIN deliveries d ON v.delivery_id=d.id
-    WHERE v.root_id=?1 AND v.lead_id=?2";
+const REPLY_ROWS: &str = "SELECT id, payload, seen FROM lead_reply_rows
+    WHERE root_id=?1 AND lead_id=?2";
 
 fn decode_reply(r: &rusqlite::Row<'_>) -> rusqlite::Result<LeadReplyHistoryItem> {
     Ok(LeadReplyHistoryItem {
@@ -64,7 +56,7 @@ pub(super) fn exact_reply(
     delivery: &DeliveryId,
 ) -> rusqlite::Result<Option<LeadReplyHistoryItem>> {
     c.query_row(
-        &format!("{REPLY_ROWS} AND v.delivery_id=?3"),
+        &format!("{REPLY_ROWS} AND id=?3"),
         params![root.0, lead.0, delivery.0],
         decode_reply,
     )
@@ -79,7 +71,7 @@ pub(super) fn bounded_replies(
     limit: usize,
 ) -> rusqlite::Result<Vec<LeadReplyHistoryItem>> {
     let mut q = c.prepare(&format!(
-        "{REPLY_ROWS} AND v.turn<?3 ORDER BY v.turn DESC LIMIT ?4"
+        "{REPLY_ROWS} AND turn<?3 ORDER BY turn DESC LIMIT ?4"
     ))?;
     q.query_map(
         params![root.0, lead.0, before_turn, limit as i64],
@@ -88,23 +80,25 @@ pub(super) fn bounded_replies(
     .collect()
 }
 
-/// Called only for a newly inserted, nonempty successful reply in the settlement
-/// transaction. Root replacement can rewrite deliveries.parent_id later, so we
-/// freeze source-lane membership *here*. The actor may already hold an older
-/// parent snapshot for delivery. Neither fact establishes receipt by a director.
-pub(super) fn record(
+pub(super) fn receipt_in_lane(
     c: &Connection,
+    root: &AgentId,
     lead: &AgentId,
-    turn: u32,
-    delivery: &str,
-) -> rusqlite::Result<()> {
-    if let Some(root) = live_root(c, lead)? {
-        c.execute(
-            "INSERT INTO lead_replies(root_id, lead_id, turn, delivery_id) VALUES (?1, ?2, ?3, ?4)",
-            params![root.0, lead.0, turn, delivery],
-        )?;
-    }
-    Ok(())
+    id: &DeliveryId,
+) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lead_reply_rows WHERE root_id=?1 AND lead_id=?2 AND id=?3)",
+        params![root.0, lead.0, id.0],
+        |r| r.get(0),
+    )
+}
+
+/// The caller has already verified the receipt's exact live lane in this transaction.
+pub(super) fn mark_seen(c: &Connection, id: &DeliveryId, seen: bool) -> rusqlite::Result<bool> {
+    Ok(c.execute(
+        "UPDATE lead_reply_attention SET seen=?2 WHERE result_id=?1 AND seen<>?2",
+        params![id.0, seen],
+    )? == 1)
 }
 
 impl Registry {
@@ -121,7 +115,7 @@ impl Registry {
             }
             let mut q = tx.prepare(
                 "SELECT child.id FROM agents child WHERE child.parent_id=?1 AND child.role=?2
-                 AND EXISTS (SELECT 1 FROM lead_replies v
+                 AND EXISTS (SELECT 1 FROM lead_reply_rows v
                              WHERE v.root_id=?1 AND v.lead_id=child.id AND v.seen=0)
                  ORDER BY child.id",
             )?;
@@ -139,8 +133,8 @@ impl Registry {
                 None => i64::MAX,
                 Some(id) => tx
                     .query_row(
-                        "SELECT turn FROM lead_replies
-                         WHERE root_id=?1 AND lead_id=?2 AND delivery_id=?3",
+                        "SELECT turn FROM lead_reply_rows
+                         WHERE root_id=?1 AND lead_id=?2 AND id=?3",
                         params![p.root_id.0, p.lead_id.0, id.0],
                         |r| r.get::<_, i64>(0),
                     )
@@ -176,59 +170,17 @@ impl Registry {
         }
         self.with_tx(|tx| {
             require_lane(tx, &p.root_id, &p.lead_id)?;
-            let mut mark = tx.prepare(
-                "UPDATE lead_replies SET seen=1
-                 WHERE root_id=?1 AND lead_id=?2 AND delivery_id=?3 AND seen=0",
-            )?;
-            let mut exists = tx.prepare(
-                "SELECT EXISTS(SELECT 1 FROM lead_replies
-                 WHERE root_id=?1 AND lead_id=?2 AND delivery_id=?3)",
-            )?;
             let mut changed = false;
             for id in &p.ids {
-                let scope = params![p.root_id.0, p.lead_id.0, id.0];
-                if super::chat::explicit_unread_receipt(tx, &p.root_id, &p.lead_id, id)? {
-                    if !exists.query_row(scope, |r| r.get::<_, bool>(0))? {
-                        return Err("lead reply ID is unavailable in this lane".into());
-                    }
-                    // `project.seeLeadReplies` is an automatic receipt. A
-                    // deliberate Quiet Chat unread choice wins, while rows
-                    // without that explicit choice retain legacy behavior.
-                    continue;
-                }
-                if mark.execute(scope)? == 1 {
-                    changed = true;
-                } else if !exists.query_row(scope, |r| r.get::<_, bool>(0))? {
+                if !receipt_in_lane(tx, &p.root_id, &p.lead_id, id)? {
                     return Err("lead reply ID is unavailable in this lane".into());
+                }
+                // Passive attention never overrides a deliberate unread fold.
+                if !super::chat::explicit_unread_receipt(tx, &p.lead_id, id)? {
+                    changed |= mark_seen(tx, id, true)?;
                 }
             }
             Ok(changed)
-        })
-    }
-
-    /// Qualify an entire typed batch before labelling it as project-only. Neither
-    /// the rendered envelope nor a retargeted delivery proves source membership.
-    /// Seen receipts and claim state are irrelevant to provenance.
-    pub(crate) fn all_in_live_lead_lane(
-        &self,
-        root: &AgentId,
-        lead: &AgentId,
-        deliveries: &[DeliveryId],
-    ) -> Result<bool> {
-        self.with_tx(|tx| {
-            if deliveries.is_empty() || live_root(tx, lead)?.as_ref() != Some(root) {
-                return Ok(false);
-            }
-            let mut q = tx.prepare(
-                "SELECT EXISTS(SELECT 1 FROM lead_replies v JOIN deliveries d ON v.delivery_id=d.id
-                 WHERE v.root_id=?1 AND v.lead_id=?2 AND v.delivery_id=?3 AND d.parent_id=?1)",
-            )?;
-            for id in deliveries {
-                if !q.query_row(params![root.0, lead.0, id.0], |r| r.get::<_, bool>(0))? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
         })
     }
 }

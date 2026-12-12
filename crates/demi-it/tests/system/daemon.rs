@@ -1927,7 +1927,7 @@ fn daemon_crash_kills_headless_pi_and_preserves_partial_history_without_delivery
     let before = c.transcript(&id);
     let before_entries = before["entries"].as_array().unwrap();
     assert!(before_entries.len() >= 2);
-    assert_eq!(sql(&w, "SELECT COUNT(*) FROM deliveries")[0][0], 0);
+    assert_eq!(sql(&w, "SELECT COUNT(*) FROM turn_results")[0][0], 0);
     w.kill_daemon();
     wait_for_child_exit(pid);
     w.start();
@@ -1945,7 +1945,7 @@ fn daemon_crash_kills_headless_pi_and_preserves_partial_history_without_delivery
             .any(|(_, text)| text.contains("four five six"))
     );
     assert_eq!(
-        sql(&w, "SELECT COUNT(*) FROM deliveries")[0][0],
+        sql(&w, "SELECT COUNT(*) FROM turn_results")[0][0],
         0,
         "a partial result is not delivered"
     );

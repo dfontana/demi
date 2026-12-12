@@ -1,0 +1,235 @@
+//! Settled turn facts and their independently consumed delivery routes.
+
+use demi_protocol::delivery::{AgentResult, Delivery, RESULT_TEXT_CAP};
+
+use super::{
+    AgentId, AgentRecord, DeliveryId, DeliveryState, OptionalExtension, Registry, RequestState,
+    Result, RouteState, Timestamp, from_json, params, result_sources, to_json,
+};
+
+pub(super) const DDL: &str = "
+CREATE TABLE IF NOT EXISTS turn_results(
+  id TEXT PRIMARY KEY NOT NULL,
+  launch_n INTEGER NOT NULL, settle_seq INTEGER NOT NULL,
+  payload TEXT NOT NULL, full_text TEXT,
+  worker_id TEXT GENERATED ALWAYS AS (json_extract(payload, '$.id')) NOT NULL,
+  turn INTEGER GENERATED ALWAYS AS (json_extract(payload, '$.turn')) NOT NULL,
+  source_message_id TEXT GENERATED ALWAYS AS (json_extract(payload, '$.sourceMessageId')),
+  UNIQUE(worker_id, turn), UNIQUE(worker_id, launch_n, settle_seq));
+CREATE INDEX IF NOT EXISTS turn_results_source ON turn_results(worker_id, source_message_id)
+  WHERE source_message_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS result_routes(
+  result_id TEXT PRIMARY KEY NOT NULL REFERENCES turn_results(id) ON DELETE CASCADE,
+  parent_id TEXT, state TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS result_routes_wait ON result_routes(state);
+CREATE INDEX IF NOT EXISTS result_routes_push ON result_routes(state, parent_id)
+  WHERE parent_id IS NOT NULL;
+";
+
+pub(crate) struct PushRoute {
+    pub id: DeliveryId,
+    pub parent: AgentId,
+    pub worker: AgentId,
+}
+
+fn decode_delivery(r: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
+    let a: AgentResult = from_json(&r.get::<_, String>(2)?)?;
+    Ok(Delivery {
+        id: DeliveryId(r.get(0)?),
+        parent_id: r.get::<_, Option<String>>(1)?.map(AgentId),
+        worker_id: a.id,
+        worker_name: a.name,
+        turn: a.turn,
+        status: a.status,
+        text: a.text,
+        truncated: a.truncated,
+        error: a.error,
+        usage: a.usage,
+        owner_prompt: a.owner_prompt,
+        settled_at: a.settled_at,
+    })
+}
+
+impl Registry {
+    /// Idempotent even if demid dies before advancing last_seq. Old replay
+    /// records never call this, so upgrading does not replay historical results.
+    pub fn settle(
+        &self,
+        a: &AgentRecord,
+        launch: u32,
+        seq: u64,
+        at: Timestamp,
+        s: demi_adapters::driver::Settlement,
+        owner_prompt: Option<String>,
+    ) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let turn: u32 = tx.query_row(
+                "SELECT COALESCE(MAX(turn), 0) + 1 FROM turn_results WHERE worker_id=?1",
+                [&a.id.0],
+                |r| r.get(0),
+            )?;
+            let truncated = s.text.len() > RESULT_TEXT_CAP;
+            let text = if truncated {
+                s.text[..s.text.floor_char_boundary(RESULT_TEXT_CAP)].to_owned()
+            } else {
+                s.text.clone()
+            };
+            let result = AgentResult {
+                source_message_id: s.source_message_id,
+                id: a.id.clone(),
+                name: a.name.clone(),
+                turn,
+                status: s.status,
+                text,
+                truncated,
+                error: s.error,
+                usage: s.usage,
+                session: Some(a.session_ref.clone()),
+                owner_prompt,
+                settled_at: at,
+            };
+            let id = format!("{}/{launch}/{seq}", a.id);
+            let inserted = tx.execute(
+                "INSERT INTO turn_results(id,launch_n,settle_seq,payload,full_text)
+                 VALUES (?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",
+                params![
+                    id,
+                    launch,
+                    seq as i64,
+                    to_json(&result),
+                    truncated.then_some(&s.text)
+                ],
+            )?;
+            if inserted == 1 {
+                tx.execute(
+                    "INSERT INTO result_routes(result_id,parent_id,state) VALUES (?1,?2,?3)",
+                    params![
+                        id,
+                        a.parent_id.as_ref().map(|p| &p.0),
+                        DeliveryState::Pending
+                    ],
+                )?;
+                result_sources::record(&tx, a.parent_id.as_ref(), &id, &result, &s.text)?;
+            }
+            tx.commit()
+        })
+    }
+
+    pub fn result(&self, id: &AgentId, full: bool) -> Result<Option<AgentResult>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT payload, full_text FROM turn_results WHERE worker_id=?1 ORDER BY turn DESC LIMIT 1",
+                [&id.0],
+                |r| {
+                    let mut result: AgentResult = from_json(&r.get::<_, String>(0)?)?;
+                    if full && let Some(full_text) = r.get(1)? {
+                        result.text = full_text;
+                        result.truncated = false;
+                    }
+                    Ok(result)
+                },
+            )
+            .optional()
+        })
+    }
+
+    /// Wait can consume both addressed and owner-only (null parent) routes.
+    pub fn pending_deliveries(&self) -> Result<Vec<Delivery>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT r.id, route.parent_id, r.payload FROM result_routes route
+                 JOIN turn_results r ON r.id=route.result_id
+                 WHERE route.state=?1 ORDER BY route.rowid",
+            )?;
+            st.query_map([DeliveryState::Pending], decode_delivery)?
+                .collect()
+        })
+    }
+
+    /// The pump plans against addressed pending routes only. It does not
+    /// decode turn payloads for covered waits, reservations or absent listeners.
+    pub(crate) fn pending_push_routes(&self) -> Result<Vec<PushRoute>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT route.result_id, route.parent_id, r.worker_id FROM result_routes route
+                 JOIN turn_results r ON r.id=route.result_id
+                 WHERE route.state=?1 AND route.parent_id IS NOT NULL ORDER BY route.rowid",
+            )?;
+            st.query_map([DeliveryState::Pending], |r| {
+                Ok(PushRoute {
+                    id: DeliveryId(r.get(0)?),
+                    parent: AgentId(r.get(1)?),
+                    worker: AgentId(r.get(2)?),
+                })
+            })?
+            .collect()
+        })
+    }
+
+    pub(crate) fn pending_push_deliveries(
+        &self,
+        parent: &AgentId,
+        ids: &[DeliveryId],
+    ) -> Result<Vec<Delivery>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT r.id, route.parent_id, r.payload FROM result_routes route
+                 JOIN turn_results r ON r.id=route.result_id
+                 WHERE route.result_id=?1 AND route.parent_id=?2 AND route.state=?3",
+            )?;
+            let mut rows = Vec::new();
+            for id in ids {
+                if let Some(row) = st
+                    .query_row(
+                        params![id.0, parent.0, DeliveryState::Pending],
+                        decode_delivery,
+                    )
+                    .optional()?
+                {
+                    rows.push(row);
+                }
+            }
+            Ok(rows)
+        })
+    }
+
+    /// Pending recipient work blocks idle parking, including reserved but
+    /// unacknowledged result batches and request routes. Errors fail closed
+    /// at the caller; there is no parallel delivery state.
+    pub fn has_pending_delivery(&self, recipient: &AgentId) -> Result<bool> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM result_routes WHERE state=?1 AND parent_id=?2)
+                     OR EXISTS(SELECT 1 FROM request_routes route
+                               JOIN requests req ON req.id = route.request_id
+                               JOIN agents worker ON worker.id = req.agent_id
+                               WHERE route.state = ?3 AND req.state = ?4
+                                 AND worker.parent_id = ?2)",
+                params![
+                    DeliveryState::Pending,
+                    recipient.0,
+                    RouteState::Pending,
+                    RequestState::Open
+                ],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    pub fn delivery_state(&self, ids: &[DeliveryId], state: DeliveryState) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for id in ids {
+                tx.execute(
+                    "UPDATE result_routes SET state=?1 WHERE result_id=?2 AND state=?3",
+                    params![state, id.0, DeliveryState::Pending],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+}

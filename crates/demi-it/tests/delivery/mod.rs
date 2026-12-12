@@ -81,7 +81,7 @@ fn pending_batch(w: &World, parent: &str, requests: &[RoutedRequest]) -> String 
     let rows = sql(
         w,
         &format!(
-            "SELECT payload FROM deliveries WHERE parent_id='{parent}' AND state='pending' ORDER BY rowid"
+            "SELECT payload FROM turn_results r JOIN result_routes route ON route.result_id=r.id WHERE parent_id='{parent}' AND state='pending' ORDER BY route.rowid"
         ),
     );
     let mut messages = Vec::new();
@@ -139,7 +139,7 @@ fn release(c: &mut Client, parent: &str) {
 fn pending_results(w: &World) -> i64 {
     sql(
         w,
-        "SELECT COUNT(*) FROM deliveries WHERE state='pending' AND parent_id IS NOT NULL",
+        "SELECT COUNT(*) FROM result_routes WHERE state='pending' AND parent_id IS NOT NULL",
     )[0][0]
         .as_i64()
         .unwrap()
@@ -233,14 +233,14 @@ fn human_wait_cap_full_relaunch_restart_and_history_never_duplicate_results() {
     }
     assert_eq!(sql(&w, "SELECT last_seq FROM launches WHERE n=2")[0][0], 0);
     assert_eq!(result(&mut c, &id)["turn"], 2);
-    assert_eq!(sql(&w, "SELECT COUNT(*) FROM deliveries")[0][0], 2);
+    assert_eq!(sql(&w, "SELECT COUNT(*) FROM turn_results")[0][0], 2);
     c.ok("agents.resume", json!({"id":id}));
     c.idle(&id);
     assert_eq!(result(&mut c, &id)["turn"], 2);
     c.ok("agents.send", json!({"id":id,"text":"third"}));
     assert!(wait(|| result(&mut c, &id)["turn"] == 3));
     c.idle(&id);
-    assert_eq!(sql(&w, "SELECT COUNT(*) FROM deliveries")[0][0], 3);
+    assert_eq!(sql(&w, "SELECT COUNT(*) FROM turn_results")[0][0], 3);
     assert!(
         pushes(&mut c, &id).is_empty(),
         "human-parented workers get no push"
@@ -267,7 +267,7 @@ fn independent_director_sockets_contest_one_durable_worker_claim() {
         sql(
             &w,
             &format!(
-                "SELECT id, state FROM deliveries WHERE worker_id='{worker}' AND parent_id='{parent}' AND launch_n=1 AND turn=1"
+                "SELECT r.id, state FROM turn_results r JOIN result_routes route ON route.result_id=r.id WHERE worker_id='{worker}' AND parent_id='{parent}' AND launch_n=1 AND turn=1"
             ),
         )
     };
@@ -375,7 +375,9 @@ fn aborted_native_wait_rejects_promptly_and_releases_coverage() {
     );
     assert!(wait(|| sql(
         &w,
-        &format!("SELECT state FROM deliveries WHERE worker_id='{worker}'")
+        &format!(
+            "SELECT state FROM result_routes route JOIN turn_results r ON route.result_id=r.id WHERE worker_id='{worker}'"
+        )
     )[0][0]
         == "delivered"));
     assert_eq!(result(&mut c, &worker)["status"], "done");
@@ -423,7 +425,7 @@ fn result_push_idle_new_turn_busy_held_until_idle_and_batch() {
     assert_eq!(
         sql(
             &w,
-            "SELECT COUNT(*) FROM deliveries WHERE state='pending' AND parent_id IS NOT NULL"
+            "SELECT COUNT(*) FROM result_routes WHERE state='pending' AND parent_id IS NOT NULL"
         )[0][0],
         2
     );
@@ -478,7 +480,7 @@ fn result_push_idle_new_turn_busy_held_until_idle_and_batch() {
     );
     assert!(wait(|| sql(
         &w,
-        "SELECT COUNT(*) FROM deliveries WHERE state='pending' AND parent_id IS NOT NULL"
+        "SELECT COUNT(*) FROM result_routes WHERE state='pending' AND parent_id IS NOT NULL"
     )[0][0]
         == 0));
 }
@@ -512,7 +514,7 @@ fn stdio_write_is_not_harness_acceptance() {
     assert_eq!(
         sql(
             &w,
-            "SELECT state FROM deliveries WHERE parent_id IS NOT NULL"
+            "SELECT state FROM result_routes WHERE parent_id IS NOT NULL"
         )[0][0],
         "pending",
         "matching request bytes are insufficient without the correlated receipt"
@@ -520,7 +522,7 @@ fn stdio_write_is_not_harness_acceptance() {
     receipt.release();
     assert!(wait(|| sql(
         &w,
-        "SELECT state FROM deliveries WHERE parent_id IS NOT NULL"
+        "SELECT state FROM result_routes WHERE parent_id IS NOT NULL"
     )[0][0]
         == "delivered"));
 }
@@ -536,7 +538,7 @@ fn restart_after_accept_before_successful_mark_repeats_same_worker_turn_not_loss
     // delivered marking while allowing the harness to accept the message.
     sql(
         &w,
-        "CREATE TRIGGER fail_delivery_mark BEFORE UPDATE OF state ON deliveries WHEN NEW.state='delivered' BEGIN SELECT RAISE(ABORT, 'accept-to-mark regression'); END",
+        "CREATE TRIGGER fail_delivery_mark BEFORE UPDATE OF state ON result_routes WHEN NEW.state='delivered' BEGIN SELECT RAISE(ABORT, 'accept-to-mark regression'); END",
     );
     let mut owner = w.agent_client(&parent);
     let (worker, gate) = spawn_gated(&w, &mut owner, "one result", "the stored result");
@@ -589,7 +591,7 @@ fn restart_after_accept_before_successful_mark_repeats_same_worker_turn_not_loss
     assert_eq!(
         sql(
             &w,
-            "SELECT state FROM deliveries WHERE parent_id IS NOT NULL"
+            "SELECT state FROM result_routes WHERE parent_id IS NOT NULL"
         ),
         json!([["delivered"]])
     );
@@ -605,7 +607,7 @@ fn a_busy_directors_held_result_survives_interrupt_and_kill() {
     let state = |w: &World, worker: &str| {
         sql(
             w,
-            &format!("SELECT state FROM deliveries WHERE worker_id='{worker}'"),
+            &format!("SELECT state FROM result_routes route JOIN turn_results r ON route.result_id=r.id WHERE worker_id='{worker}'"),
         )[0][0]
             .clone()
     };

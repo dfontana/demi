@@ -385,7 +385,7 @@ async fn actor_requires_confirmed_idle_and_only_probes_when_receipts_allow_it() 
 
 #[tokio::test]
 async fn actor_fails_closed_when_parking_registry_checks_fail() {
-    for table in ["attach_leases", "requests", "deliveries"] {
+    for table in ["attach_leases", "requests", "result_routes"] {
         let mut w = World::new().await;
         // A corrupt/unavailable store must not turn an old baseline into a
         // park. The separate connection touches only this temporary registry.

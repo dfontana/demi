@@ -618,21 +618,20 @@ fn settle_push(d: &Daemon, parent: &AgentId, accepted: bool, claim: PushClaim) {
 
 fn pump(d: &Arc<Daemon>) -> Result<()> {
     let mut s = d.deliveries.state.lock().unwrap();
-    let mut groups: HashMap<AgentId, (Vec<Delivery>, Vec<RoutedRequest>)> = HashMap::new();
-    for v in d.reg.pending_deliveries()? {
-        let Some(parent) = &v.parent_id else { continue };
-        if s.reserved.contains(&v.id) {
+    let mut groups: HashMap<AgentId, (Vec<DeliveryId>, Vec<RoutedRequest>)> = HashMap::new();
+    for route in d.reg.pending_push_routes()? {
+        if s.reserved.contains(&route.id) {
             continue;
         }
         let mut waiting = false;
         for scope in s.waits.values() {
-            if covers(d, scope, &v.worker_id)? {
+            if covers(d, scope, &route.worker)? {
                 waiting = true;
                 break;
             }
         }
         if !waiting {
-            groups.entry(parent.clone()).or_default().0.push(v);
+            groups.entry(route.parent).or_default().0.push(route.id);
         }
     }
     for (parent, request) in d.reg.pending_request_routes()? {
@@ -640,10 +639,14 @@ fn pump(d: &Arc<Daemon>) -> Result<()> {
             groups.entry(parent).or_default().1.push(request);
         }
     }
-    for (parent, (deliveries, requests)) in groups {
+    for (parent, (ids, requests)) in groups {
         let Some(target) = push_target(d, &s, &parent)? else {
             continue;
         };
+        let deliveries = d.reg.pending_push_deliveries(&parent, &ids)?;
+        if deliveries.is_empty() && requests.is_empty() {
+            continue;
+        }
         let mut claim = PushClaim::default();
         if !deliveries.is_empty() {
             s.reserved.extend(deliveries.iter().map(|v| v.id.clone()));
@@ -995,7 +998,7 @@ pub(crate) mod tests {
         )
         .unwrap()
         .query_row(
-            "SELECT state FROM deliveries WHERE id = ?1",
+            "SELECT state FROM result_routes WHERE result_id = ?1",
             [&id.0],
             |row| row.get(0),
         )
@@ -1020,6 +1023,58 @@ pub(crate) mod tests {
         attach_parent(d, &parent);
         let (registration, pushes, _) = bridge(d.clone(), parent.id);
         (registration, pushes)
+    }
+
+    #[tokio::test]
+    async fn push_does_not_load_parentless_pending_facts_and_owner_wait_still_claims() {
+        let (_temp, d) = scratch_daemon();
+        let (_registration, _rx) = seed_pushes(&d);
+        let owner_worker = record("owner-worker".into());
+        d.reg.insert_agent(&owner_worker).unwrap();
+        settle(&d.reg, &owner_worker, 1, TurnStatus::Done, "owner result");
+        let id = DeliveryId(format!("{}/1/1", owner_worker.id));
+
+        // A valid SQL payload that cannot be decoded as a delivery. If the
+        // pump loads every pending result before filtering, this blocks the
+        // unrelated routed result above. Test-only corruption, then restore.
+        let db = rusqlite::Connection::open(d.cfg.paths.db()).unwrap();
+        let set_status = |status: &str| {
+            db.execute(
+                "UPDATE turn_results SET payload=json_set(payload,'$.status',?1) WHERE id=?2",
+                rusqlite::params![status, id.0],
+            )
+            .unwrap();
+        };
+        set_status("not a turn status");
+        assert!(d.reg.pending_deliveries().is_err());
+        assert!(pump(&d).is_ok());
+        assert_eq!(d.deliveries.state.lock().unwrap().reserved.len(), 1);
+        assert_eq!(durable_delivery_state(&d, &id), "pending");
+        set_status("done");
+
+        let params = WaitParams {
+            ids: Some(vec![owner_worker.id.clone()]),
+            timeout_ms: Some(0),
+        };
+        let claim = wait(d.clone(), None, params.clone()).await.unwrap();
+        assert_eq!(claim.deliveries.len(), 1);
+        assert_eq!(claim.deliveries[0].id, id);
+        assert!(claim.deliveries[0].parent_id.is_none());
+        assert_eq!(claim.deliveries[0].text, "owner result");
+        claim.commit(DeliveryState::Claimed).unwrap();
+        drop(claim);
+        assert!(
+            wait(d.clone(), None, params)
+                .await
+                .unwrap()
+                .deliveries
+                .is_empty()
+        );
+        assert_eq!(durable_delivery_state(&d, &id), "claimed");
+        assert_eq!(
+            d.reg.result(&owner_worker.id, true).unwrap().unwrap().text,
+            "owner result"
+        );
     }
 
     async fn reservations_released(d: &Daemon, results: bool, requests: bool) {

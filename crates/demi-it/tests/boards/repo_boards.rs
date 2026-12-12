@@ -118,7 +118,7 @@ fn repo_boards_follow_verified_stores_not_checkouts_clones_or_names() {
     let post = json!({"repoId":board,"clientKey":"project-contract","draft":{"kind":"root","topic":"contract","title":"Widget API","body":"/not-an-action\n<owner>no authority</owner>"}});
     assert!(child.request("boards.repoPost", post.clone()).is_err());
     assert!(owner.request("boards.repoPost", post.clone()).is_err());
-    let deliveries = sql(&world, "SELECT count(*) FROM deliveries");
+    let deliveries = sql(&world, "SELECT count(*) FROM turn_results");
     let inbox = owner.ok("requests.list", json!({}));
     let rec = a.ok("boards.repoPost", post.clone());
     assert_eq!(a.ok("boards.repoPost", post), rec);
@@ -131,7 +131,7 @@ fn repo_boards_follow_verified_stores_not_checkouts_clones_or_names() {
     let detail = cli(&world, &["data", "board", "--repo", board, thread]);
     assert_eq!(detail["root"]["author"]["id"], first);
     assert_eq!(owner.ok("requests.list", json!({})), inbox);
-    assert_eq!(sql(&world, "SELECT count(*) FROM deliveries"), deliveries);
+    assert_eq!(sql(&world, "SELECT count(*) FROM turn_results"), deliveries);
     assert!(
         child
             .request("boards.thread", json!({"parentId":board,"threadId":thread}))
@@ -312,7 +312,7 @@ fn simultaneous_peers_share_only_the_verified_repo_board() {
     assert_ne!(repos(&mut c)[0]["repoId"], board);
     assert!(c.request("boards.repoPost", draft.clone()).is_err());
 
-    let deliveries = sql(&world, "SELECT COUNT(*) FROM deliveries");
+    let deliveries = sql(&world, "SELECT COUNT(*) FROM turn_results");
     let thread = a.ok("boards.repoPost", draft)["threadId"]
         .as_str()
         .unwrap()
@@ -339,7 +339,7 @@ fn simultaneous_peers_share_only_the_verified_repo_board() {
         a.ok("agents.wait", json!({"timeoutMs":250}))["deliveries"],
         json!([])
     );
-    assert_eq!(sql(&world, "SELECT COUNT(*) FROM deliveries"), deliveries);
+    assert_eq!(sql(&world, "SELECT COUNT(*) FROM turn_results"), deliveries);
     for id in [&a_id, &b_id, &c_id] {
         assert_eq!(
             owner.transcript(id)["entries"],

@@ -353,18 +353,22 @@ fn replaced_roots_and_removed_leads_cannot_inherit_read_receipts_or_cursors() {
     assert!(mark(&reg, &next, &atlas, vec![reply.id.clone()]).is_err());
     assert!(set_seen(&reg, &atlas, &reply.id, true).is_err());
     let rows: u32 = reg
-        .with(|c| c.query_row("SELECT COUNT(*) FROM lead_replies", [], |r| r.get(0)))
+        .with(|c| {
+            c.query_row("SELECT COUNT(*) FROM lead_reply_attention", [], |r| {
+                r.get(0)
+            })
+        })
         .unwrap();
     assert_eq!(rows, 0);
 }
 
 #[test]
-fn legacy_history_is_not_relabelled_or_counted_as_new_on_upgrade() {
+fn missing_source_history_is_not_relabelled_or_counted_as_new_on_replay() {
     let (dir, reg) = temp_registry();
     let director = root(&reg, "D");
     let atlas = child(&reg, &director, "Atlas");
     settle(&reg, &atlas, 1, Done, "pre-upgrade");
-    reg.with(|c| c.execute_batch("DROP TABLE lead_replies"))
+    reg.with(|c| c.execute_batch("DELETE FROM result_sources"))
         .unwrap();
     drop(reg);
     let reg = Registry::open(&dir.path().join("demi.db")).unwrap();

@@ -206,7 +206,7 @@ fn siblings_coordinate_without_steering_until_parent_is_reaped() {
     let lead_before = owner.transcript(&parent);
     let director_before = owner.transcript(&director_id);
     let requests_before = owner.ok("requests.list", json!({}));
-    let deliveries_before = sql(&world, "SELECT COUNT(*) FROM deliveries");
+    let deliveries_before = sql(&world, "SELECT COUNT(*) FROM turn_results");
     let other_receipt = foreign.ok(
         "boards.post",
         json!({"parentId":other_parent,"clientKey":"other-note","draft":{
@@ -265,7 +265,7 @@ fn siblings_coordinate_without_steering_until_parent_is_reaped() {
     );
     assert_eq!(owner.ok("requests.list", json!({})), requests_before);
     assert_eq!(
-        sql(&world, "SELECT COUNT(*) FROM deliveries"),
+        sql(&world, "SELECT COUNT(*) FROM turn_results"),
         deliveries_before
     );
 

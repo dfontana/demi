@@ -3,8 +3,9 @@
 
 mod boards;
 mod chat;
-pub(crate) mod child_results;
 pub(crate) mod lead_replies;
+mod result_sources;
+mod turn_results;
 pub(crate) use boards::BoardError;
 pub(crate) use storage::{CacheDeleteIntent, CacheScopeRecord, CacheScopeState};
 
@@ -17,7 +18,6 @@ use demi_protocol::agent::{
     RunStatus, SessionRef, SpawnSpec, StopReason, UsageSnapshot,
 };
 use demi_protocol::daemon::StopMode;
-use demi_protocol::delivery::{AgentResult, Delivery, RESULT_TEXT_CAP, TurnStatus};
 use demi_protocol::event::{AgentEvent, QueuedMessage};
 use demi_protocol::ids::DeliveryId;
 use demi_protocol::ids::{AgentId, RequestId, Timestamp, WorkspaceId};
@@ -81,11 +81,6 @@ CREATE TABLE IF NOT EXISTS requests(
   created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS request_routes(
   request_id TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'pending');
-CREATE TABLE IF NOT EXISTS deliveries(
-  id TEXT PRIMARY KEY, worker_id TEXT NOT NULL, parent_id TEXT,
-  turn INTEGER NOT NULL, launch_n INTEGER NOT NULL, settle_seq INTEGER NOT NULL,
-  payload TEXT NOT NULL, full_text TEXT NOT NULL, state TEXT NOT NULL,
-  UNIQUE(worker_id, turn), UNIQUE(worker_id, launch_n, settle_seq));
 ";
 
 fn to_json<T: Serialize>(v: &T) -> String {
@@ -291,7 +286,7 @@ sql_state!(RouteState, "request_routes.state", {
     Pending => "pending",
     Delivered => "delivered",
 });
-sql_state!(DeliveryState, "deliveries.state", {
+sql_state!(DeliveryState, "result_routes.state", {
     Pending => "pending",
     Delivered => "delivered",
     Claimed => "claimed",
@@ -463,11 +458,13 @@ impl Registry {
             .transaction()
             .map_err(ctx("registry schema transaction"))?;
         tx.execute_batch(DDL).map_err(ctx("schema"))?;
+        tx.execute_batch(turn_results::DDL)
+            .map_err(ctx("turn result schema"))?;
+        tx.execute_batch(result_sources::DDL)
+            .map_err(ctx("result source schema"))?;
         tx.execute_batch(lead_replies::DDL)
             .map_err(ctx("lead reply schema"))?;
         tx.execute_batch(chat::DDL).map_err(ctx("chat schema"))?;
-        tx.execute_batch(child_results::DDL)
-            .map_err(ctx("child result schema"))?;
         tx.execute_batch(boards::DDL).map_err(ctx("board schema"))?;
         tx.execute_batch(boards::REPO_DDL)
             .map_err(ctx("repo board schema"))?;
@@ -550,115 +547,6 @@ impl Registry {
         run().map_err(|error| match error {
             TxError::Sql(e) => format!("registry: {e}"),
             TxError::Refused(message) => message,
-        })
-    }
-
-    /// Idempotent even if demid dies before advancing last_seq. Old replay
-    /// records never call this, so upgrading does not replay historical results.
-    pub fn settle(
-        &self,
-        a: &AgentRecord,
-        launch: u32,
-        seq: u64,
-        at: Timestamp,
-        s: demi_adapters::driver::Settlement,
-        owner_prompt: Option<String>,
-    ) -> Result<()> {
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            let turn: u32 = tx.query_row("SELECT COALESCE(MAX(turn), 0) + 1 FROM deliveries WHERE worker_id = ?1", [&a.id.0], |r| r.get(0))?;
-            let mut text = s.text.clone();
-            let truncated = text.len() > RESULT_TEXT_CAP;
-            if truncated {
-                let mut end = RESULT_TEXT_CAP;
-                while !text.is_char_boundary(end) { end -= 1; }
-                text.truncate(end);
-            }
-            let result = AgentResult {
-                source_message_id: s.source_message_id,
-                id: a.id.clone(), name: a.name.clone(), turn, status: s.status,
-                text, truncated, error: s.error, usage: s.usage, session: Some(a.session_ref.clone()), owner_prompt, settled_at: at,
-            };
-            let delivery = format!("{}/{launch}/{seq}", a.id);
-            let inserted = tx.execute("INSERT OR IGNORE INTO deliveries(id, worker_id, parent_id, turn, launch_n, settle_seq, payload, full_text, state) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![delivery, a.id.0, a.parent_id.as_ref().map(|p| &p.0), turn, launch, seq as i64, to_json(&result), s.text, DeliveryState::Pending])?;
-            if inserted == 1 {
-                child_results::record(&tx, a.parent_id.as_ref(), &delivery, &result)?;
-                if result.status == TurnStatus::Done && !s.text.trim().is_empty() {
-                    lead_replies::record(&tx, &a.id, turn, &delivery)?;
-                }
-            }
-            tx.commit()
-        })
-    }
-
-    pub fn result(&self, id: &AgentId, full: bool) -> Result<Option<AgentResult>> {
-        self.with(|c| c.query_row("SELECT payload, full_text FROM deliveries WHERE worker_id = ?1 ORDER BY turn DESC LIMIT 1", [&id.0], |r| {
-            let mut result: AgentResult = from_json(&r.get::<_, String>(0)?)?;
-            if full { result.text = r.get(1)?; result.truncated = false; }
-            Ok(result)
-        }).optional())
-    }
-
-    pub fn pending_deliveries(&self) -> Result<Vec<Delivery>> {
-        self.with(|c| {
-            let mut st = c.prepare(
-                "SELECT id, parent_id, payload FROM deliveries WHERE state = ?1 ORDER BY rowid",
-            )?;
-            st.query_map([DeliveryState::Pending], |r| {
-                let a: AgentResult = from_json(&r.get::<_, String>(2)?)?;
-                Ok(Delivery {
-                    id: DeliveryId(r.get(0)?),
-                    parent_id: r.get::<_, Option<String>>(1)?.map(AgentId),
-                    worker_id: a.id,
-                    worker_name: a.name,
-                    turn: a.turn,
-                    status: a.status,
-                    text: a.text,
-                    truncated: a.truncated,
-                    error: a.error,
-                    usage: a.usage,
-                    owner_prompt: a.owner_prompt,
-                    settled_at: a.settled_at,
-                })
-            })?
-            .collect()
-        })
-    }
-
-    /// Pending recipient work blocks idle parking, including reserved but
-    /// unacknowledged result batches and request routes. Errors fail closed
-    /// at the caller; there is no parallel delivery state.
-    pub fn has_pending_delivery(&self, recipient: &AgentId) -> Result<bool> {
-        self.with(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM deliveries WHERE state = ?1 AND parent_id = ?2)
-                     OR EXISTS(SELECT 1 FROM request_routes route
-                               JOIN requests req ON req.id = route.request_id
-                               JOIN agents worker ON worker.id = req.agent_id
-                               WHERE route.state = ?3 AND req.state = ?4
-                                 AND worker.parent_id = ?2)",
-                params![
-                    DeliveryState::Pending,
-                    recipient.0,
-                    RouteState::Pending,
-                    RequestState::Open
-                ],
-                |r| r.get(0),
-            )
-        })
-    }
-
-    pub fn delivery_state(&self, ids: &[DeliveryId], state: DeliveryState) -> Result<()> {
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            for id in ids {
-                tx.execute(
-                    "UPDATE deliveries SET state = ?1 WHERE id = ?2 AND state = ?3",
-                    params![state, id.0, DeliveryState::Pending],
-                )?;
-            }
-            tx.commit()
         })
     }
 
@@ -896,7 +784,7 @@ impl Registry {
             // Settled results already exist independently of agent rows.
             // Move their destination in the same transaction as child links.
             tx.execute(
-                "UPDATE deliveries SET parent_id = ?1 WHERE parent_id = ?2",
+                "UPDATE result_routes SET parent_id = ?1 WHERE parent_id = ?2",
                 params![new.id.0, old_id.0],
             )?;
             tx.execute("DELETE FROM admissions WHERE agent_id = ?1", [&old_id.0])?;
@@ -1544,11 +1432,15 @@ impl Registry {
             ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE agent_id = ?1"), [&id.0])?;
             }
-            tx.execute("DELETE FROM lead_replies WHERE root_id = ?1 OR lead_id = ?1", [&id.0])?;
+            tx.execute(
+                "DELETE FROM lead_reply_attention WHERE result_id IN
+                 (SELECT result_id FROM result_sources WHERE root_id=?1)", [&id.0],
+            )?;
             tx.execute("DELETE FROM chat_presentations WHERE agent_id = ?1", [&id.0])?;
             tx.execute("DELETE FROM chat_blocks WHERE agent_id = ?1", [&id.0])?;
-            child_results::remove_agent(tx, id)?;
-            tx.execute("DELETE FROM deliveries WHERE worker_id = ?1", [&id.0])?;
+            // Routes, source edges and lead attention of the removed worker
+            // cascade from its results. Other chats' witnessed folds survive.
+            tx.execute("DELETE FROM turn_results WHERE worker_id = ?1", [&id.0])?;
             tx.execute(
                 "DELETE FROM repo_board_dispatch WHERE child_id=?1 OR director_id=?1",
                 [&id.0],
@@ -2338,7 +2230,10 @@ mod tests {
                 "admissions",
                 "requests",
                 "request_routes",
-                "deliveries",
+                "turn_results",
+                "result_routes",
+                "result_sources",
+                "lead_reply_attention",
             ]
             .into_iter()
             .map(|table| {

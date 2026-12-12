@@ -13,7 +13,8 @@ use demi_protocol::ids::{AgentId, DeliveryId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::Registry;
-use super::lead_replies::{bounded_replies, exact_reply, live_root};
+use super::lead_replies::{bounded_replies, exact_reply, mark_seen, receipt_in_lane};
+use super::result_sources::live_root;
 use crate::util::Result;
 
 pub(super) const DDL: &str = "
@@ -56,104 +57,97 @@ fn block_state(
     .optional()
 }
 
-fn receipt_for_key(
-    c: &Connection,
-    root: &AgentId,
-    lead: &AgentId,
-    key: &ChatBlockKey,
-) -> rusqlite::Result<Option<DeliveryId>> {
-    match key.kind {
-        ChatBlockKind::Assistant => unique_source_delivery(c, root, lead, &key.id),
-        ChatBlockKind::Settlement => receipt_in_lane(c, root, lead, &key.id),
-        ChatBlockKind::User | ChatBlockKind::ChildTool => Ok(None),
+/// The durable fold lives in the lead's own chat, under an exact settlement
+/// key. Its assistant alias is valid only if that source identifies one fact
+/// in this chat, not merely one candidate in the current director's lane.
+struct LeadBlock {
+    settlement: ChatBlockKey,
+    assistant: Option<ChatBlockKey>,
+}
+
+impl LeadBlock {
+    fn id(&self) -> DeliveryId {
+        DeliveryId(self.settlement.id.clone())
+    }
+
+    fn seen(&self, c: &Connection, lead: &AgentId) -> rusqlite::Result<Option<bool>> {
+        let value = block_state(c, lead, &self.settlement)?;
+        if value.is_none()
+            && let Some(assistant) = &self.assistant
+        {
+            // A local assistant key can have been written before settlement.
+            return block_state(c, lead, assistant);
+        }
+        Ok(value)
     }
 }
 
-fn receipt_in_lane(
+fn resolve_assistant(
     c: &Connection,
-    root: &AgentId,
-    lead: &AgentId,
-    delivery: &str,
-) -> rusqlite::Result<Option<DeliveryId>> {
-    c.query_row(
-        "SELECT delivery_id FROM lead_replies
-         WHERE root_id = ?1 AND lead_id = ?2 AND delivery_id = ?3",
-        params![root.0, lead.0, delivery],
-        |r| r.get::<_, String>(0).map(DeliveryId),
-    )
-    .optional()
-}
-
-fn receipt_source(
-    c: &Connection,
-    root: &AgentId,
-    lead: &AgentId,
-    delivery: &DeliveryId,
-) -> rusqlite::Result<Option<String>> {
-    c.query_row(
-        "SELECT json_extract(d.payload, '$.sourceMessageId')
-         FROM lead_replies v JOIN deliveries d ON d.id = v.delivery_id
-         WHERE v.root_id = ?1 AND v.lead_id = ?2 AND v.delivery_id = ?3",
-        params![root.0, lead.0, delivery.0],
-        |r| r.get(0),
-    )
-    .optional()
-    .map(Option::flatten)
-}
-
-fn unique_source_delivery(
-    c: &Connection,
-    root: &AgentId,
     lead: &AgentId,
     source: &str,
 ) -> rusqlite::Result<Option<DeliveryId>> {
+    if !ChatBlockKey::valid_transcript_id(source) {
+        return Ok(None);
+    }
     let mut q = c.prepare(
-        "SELECT v.delivery_id FROM lead_replies v JOIN deliveries d ON d.id = v.delivery_id
-         WHERE v.root_id = ?1 AND v.lead_id = ?2
-           AND json_extract(d.payload, '$.sourceMessageId') = ?3
-         ORDER BY v.turn DESC LIMIT 2",
+        "SELECT r.id, s.result_id IS NOT NULL FROM turn_results r
+         LEFT JOIN result_sources s ON s.result_id=r.id AND s.root_id=s.parent_id
+         WHERE r.worker_id=?1 AND r.source_message_id=?2 LIMIT 2",
     )?;
-    let mut rows = q.query(params![root.0, lead.0, source])?;
+    let mut rows = q.query(params![lead.0, source])?;
     let Some(first) = rows.next()? else {
         return Ok(None);
     };
     let id = DeliveryId(first.get(0)?);
-    // Reused source IDs are not receipt identities, even with an ID hint.
-    Ok(rows.next()?.is_none().then_some(id))
+    let direct: bool = first.get(1)?;
+    Ok((direct && rows.next()?.is_none()).then_some(id))
 }
 
-/// The receipt must already have been resolved for this key in this lane.
-fn receipt_alias(
+fn settlement_key(id: DeliveryId) -> ChatBlockKey {
+    ChatBlockKey {
+        kind: ChatBlockKind::Settlement,
+        id: id.0,
+    }
+}
+
+fn resolve_lead_block(
     c: &Connection,
-    root: &AgentId,
     lead: &AgentId,
     key: &ChatBlockKey,
-    receipt: &DeliveryId,
-) -> rusqlite::Result<Option<ChatBlockKey>> {
-    Ok(match key.kind {
-        // The assistant lookup already proved source uniqueness.
-        ChatBlockKind::Assistant => Some(ChatBlockKey {
-            kind: ChatBlockKind::Settlement,
-            id: receipt.0.clone(),
-        }),
+) -> rusqlite::Result<Option<LeadBlock>> {
+    match key.kind {
+        ChatBlockKind::Assistant => Ok(resolve_assistant(c, lead, &key.id)?.map(|id| LeadBlock {
+            settlement: settlement_key(id),
+            assistant: Some(key.clone()),
+        })),
         ChatBlockKind::Settlement => {
-            let Some(id) = receipt_source(c, root, lead, receipt)? else {
+            let source: Option<Option<String>> = c.query_row(
+                "SELECT r.source_message_id FROM result_sources s JOIN turn_results r ON r.id=s.result_id
+                 WHERE s.result_id=?1 AND s.root_id=s.parent_id AND r.worker_id=?2",
+                params![key.id, lead.0],
+                |r| r.get(0),
+            ).optional()?;
+            let Some(source) = source else {
                 return Ok(None);
             };
-            let alias = ChatBlockKey {
-                kind: ChatBlockKind::Assistant,
-                id,
-            };
-            if alias.validate().is_ok()
-                && unique_source_delivery(c, root, lead, &alias.id)?.as_ref() == Some(receipt)
+            let assistant = if let Some(id) = source
+                && resolve_assistant(c, lead, &id)?.is_some_and(|same| same.0 == key.id)
             {
-                Some(alias)
+                Some(ChatBlockKey {
+                    kind: ChatBlockKind::Assistant,
+                    id,
+                })
             } else {
                 None
-            }
+            };
+            Ok(Some(LeadBlock {
+                settlement: key.clone(),
+                assistant,
+            }))
         }
-        ChatBlockKind::User | ChatBlockKind::ChildTool => None,
-    })
+        ChatBlockKind::User | ChatBlockKind::ChildTool => Ok(None),
+    }
 }
 
 impl Registry {
@@ -190,21 +184,16 @@ impl Registry {
                 if !requested.insert(key) {
                     continue;
                 }
-                let mut value = block_state(tx, &p.id, key)?;
-                if let Some(root) = &root
-                    && let Some(receipt) = receipt_for_key(tx, root, &p.id, key)?
-                {
-                    if value.is_none()
-                        && let Some(alias) = receipt_alias(tx, root, &p.id, key, &receipt)?
+                let value = if let Some(block) = resolve_lead_block(tx, &p.id, key)? {
+                    if let Some(root) = &root
+                        && deliveries.insert(block.id())
                     {
-                        value = block_state(tx, &p.id, &alias)?;
+                        replies.extend(exact_reply(tx, root, &p.id, &block.id())?);
                     }
-                    if !deliveries.contains(&receipt) {
-                        let item = exact_reply(tx, root, &p.id, &receipt)?;
-                        deliveries.insert(receipt);
-                        replies.extend(item);
-                    }
-                }
+                    block.seen(tx, &p.id)?
+                } else {
+                    block_state(tx, &p.id, key)?
+                };
                 match value {
                     Some(true) => read.push(key.clone()),
                     Some(false) => unread.push(key.clone()),
@@ -288,90 +277,60 @@ impl Registry {
                 return Err(format!("unknown agent {}", p.id).into());
             }
             let root = live_root(tx, &p.id)?;
-            let receipt = if let Some(explicit) = &p.lead_receipt {
+            let block = resolve_lead_block(tx, &p.id, &p.key)?;
+            if let Some(explicit) = &p.lead_receipt {
                 let Some(root) = root.as_ref() else {
-                    return Err(
-                        "lead receipt is unavailable in the selected agent's live lane".into(),
-                    );
+                    return Err("lead receipt is unavailable in the selected agent's live lane".into());
                 };
-                if receipt_in_lane(tx, root, &p.id, &explicit.0)?.is_none() {
-                    return Err(
-                        "lead receipt is unavailable in the selected agent's live lane".into(),
-                    );
+                if !receipt_in_lane(tx, root, &p.id, explicit)? {
+                    return Err("lead receipt is unavailable in the selected agent's live lane".into());
                 }
-                let matches = match p.key.kind {
-                    ChatBlockKind::Assistant => {
-                        receipt_for_key(tx, root, &p.id, &p.key)?.as_ref() == Some(explicit)
-                    }
-                    ChatBlockKind::Settlement => explicit.0 == p.key.id,
-                    ChatBlockKind::User | ChatBlockKind::ChildTool => false,
-                };
-                if !matches {
+                if !block.as_ref().is_some_and(|block| block.settlement.id == explicit.0) {
                     return Err("lead receipt does not match the chat block key".into());
                 }
-                Some(explicit.clone())
-            } else if let Some(root) = root.as_ref() {
-                receipt_for_key(tx, root, &p.id, &p.key)?
-            } else {
-                None
-            };
-
-            let alias = match (root.as_ref(), receipt.as_ref()) {
-                (Some(root), Some(receipt)) => receipt_alias(tx, root, &p.id, &p.key, receipt)?,
-                _ => None,
-            };
-            let mut changed = false;
-            for key in std::iter::once(&p.key).chain(alias.as_ref()) {
-                changed |= tx.execute(
-                    "INSERT INTO chat_blocks(agent_id, kind, block_id, seen)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(agent_id, kind, block_id)
-                     DO UPDATE SET seen = excluded.seen
-                     WHERE chat_blocks.seen <> excluded.seen",
-                    params![p.id.0, kind_text(key.kind), key.id, p.seen],
-                )? == 1;
             }
-            if let (Some(root), Some(receipt)) = (root, receipt) {
-                changed |= tx.execute(
-                    "UPDATE lead_replies SET seen = ?4
-                     WHERE root_id = ?1 AND lead_id = ?2 AND delivery_id = ?3 AND seen <> ?4",
-                    params![root.0, p.id.0, receipt.0, p.seen],
-                )? == 1;
+
+            let key = block.as_ref().map_or(&p.key, |block| &block.settlement);
+            let mut changed = tx.execute(
+                "INSERT INTO chat_blocks(agent_id, kind, block_id, seen)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(agent_id, kind, block_id)
+                 DO UPDATE SET seen = excluded.seen
+                 WHERE chat_blocks.seen <> excluded.seen",
+                params![p.id.0, kind_text(key.kind), key.id, p.seen],
+            )? == 1;
+            if let Some(block) = block {
+                if let Some(assistant) = &block.assistant {
+                    // An earlier write before source resolution is subsumed
+                    // by this canonical write; do not leave a stale alias.
+                    tx.execute(
+                        "DELETE FROM chat_blocks WHERE agent_id=?1 AND kind='assistant' AND block_id=?2",
+                        params![p.id.0, assistant.id],
+                    )?;
+                }
+                if let Some(root) = &root
+                    && receipt_in_lane(tx, root, &p.id, &block.id())?
+                {
+                    changed |= mark_seen(tx, &block.id(), p.seen)?;
+                }
             }
             Ok(changed)
         })
     }
 }
 
-/// Whether an exact tracked lead reply has an explicitly unread Quiet Chat
-/// alias. Used only by the legacy batch `project.seeLeadReplies` path so a
-/// delayed automatic receipt cannot override an explicit unread choice.
+/// A delayed passive receipt cannot override an explicit unread choice.
+/// The caller has already checked exact live lead membership.
 pub(super) fn explicit_unread_receipt(
     c: &Connection,
-    root: &AgentId,
     lead: &AgentId,
     delivery: &DeliveryId,
 ) -> rusqlite::Result<bool> {
-    let mut q = c.prepare(
-        "SELECT b.kind = 'settlement', b.block_id
-         FROM lead_replies v JOIN deliveries d ON d.id = v.delivery_id
-         JOIN chat_blocks b ON b.agent_id = v.lead_id AND b.seen = 0
-         WHERE v.root_id = ?1 AND v.lead_id = ?2 AND v.delivery_id = ?3
-           AND ((b.kind = 'settlement' AND b.block_id = v.delivery_id)
-             OR (b.kind = 'assistant' AND b.block_id = json_extract(d.payload, '$.sourceMessageId')))",
-    )?;
-    let mut rows = q.query(params![root.0, lead.0, delivery.0])?;
-    let mut source = None;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, bool>(0)? {
-            return Ok(true);
-        }
-        source = Some(row.get::<_, String>(1)?);
-    }
-    Ok(match source {
-        Some(source) => unique_source_delivery(c, root, lead, &source)?.as_ref() == Some(delivery),
-        None => false,
-    })
+    let key = settlement_key(delivery.clone());
+    let Some(block) = resolve_lead_block(c, lead, &key)? else {
+        return Ok(false);
+    };
+    Ok(block.seen(c, lead)? == Some(false))
 }
 
 #[cfg(test)]

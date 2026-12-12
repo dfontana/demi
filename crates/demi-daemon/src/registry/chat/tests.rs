@@ -105,6 +105,24 @@ fn state_distinguishes_never_touched_from_explicit_unread_and_persists_alias_rec
         })
         .unwrap()
     );
+    assert!(
+        !reg.set_chat_block_seen(&SetChatBlockSeenParams {
+            id: lead.id.clone(),
+            key: settlement.clone(),
+            seen: true,
+            lead_receipt: Some(delivery.clone()),
+        })
+        .unwrap(),
+        "the settlement and assistant aliases are the same explicit receipt"
+    );
+    let stored: Vec<(String, String)> = reg
+        .with(|c| {
+            c.prepare("SELECT kind, block_id FROM chat_blocks")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(stored, [("settlement".into(), delivery.0.clone())]);
     let read = state(&reg, &lead.id, vec![assistant.clone(), settlement.clone()]);
     assert_eq!(read.read, [assistant.clone(), settlement.clone()]);
     assert!(read.unread.is_empty());
@@ -287,9 +305,78 @@ fn assistant_unread_before_settlement_blocks_automatic_receipt_and_resolves_alia
         })
         .unwrap()
     );
+    let has_raw_assistant: bool = reg
+        .with(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_blocks WHERE kind='assistant')",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert!(
+        !has_raw_assistant,
+        "an exact receipt subsumes a pre-settlement local key"
+    );
     let after = state(&reg, &lead.id, vec![key.clone(), alias.clone()]);
     assert_eq!(after.read, [key, alias]);
     assert!(after.lead.unwrap().replies[0].seen);
+}
+
+#[test]
+fn retiring_a_director_preserves_local_folds_but_never_links_a_reused_source() {
+    let (_dir, reg) = temp_registry();
+    let old = root(&reg, "old");
+    let lead = child(&reg, &old, "lead");
+    let source = assistant("reused");
+    settle(&reg, &lead, 1, Some(&source.id));
+    let old_result = DeliveryId(format!("{}/1/1", lead.id));
+    let old_key = settlement(&old_result);
+    assert!(
+        reg.set_chat_block_seen(&SetChatBlockSeenParams {
+            id: lead.id.clone(),
+            key: source.clone(),
+            seen: true,
+            lead_receipt: None,
+        })
+        .unwrap()
+    );
+
+    let next = director_record(AgentId("new".into()));
+    reg.replace_director(&old.id, &next, None, None).unwrap();
+    reg.remove_agent(&old.id).unwrap();
+    let after = state(&reg, &lead.id, vec![source.clone(), old_key.clone()]);
+    assert_eq!(after.read, [source.clone(), old_key.clone()]);
+    let lane = after.lead.unwrap();
+    assert_eq!(lane.root_id, next.id);
+    assert!(lane.replies.is_empty() && lane.recent.is_empty());
+
+    // The old result is no longer a live lead reply, but its source still
+    // disqualifies any assistant alias from inheriting a fold in the new lane.
+    settle(&reg, &lead, 2, Some(&source.id));
+    let new_result = DeliveryId(format!("{}/1/2", lead.id));
+    let new_key = settlement(&new_result);
+    assert!(
+        reg.set_chat_block_seen(&SetChatBlockSeenParams {
+            id: lead.id.clone(),
+            key: source.clone(),
+            seen: true,
+            lead_receipt: Some(new_result.clone()),
+        })
+        .is_err()
+    );
+    let after = state(
+        &reg,
+        &lead.id,
+        vec![source.clone(), old_key.clone(), new_key],
+    );
+    assert_eq!(after.read, [old_key]);
+    let lane = after.lead.unwrap();
+    assert_eq!(lane.replies.len(), 1);
+    assert_eq!(lane.replies[0].reply.id, new_result);
+    assert!(!lane.replies[0].seen);
+    let source_only = state(&reg, &lead.id, vec![source]);
+    assert!(source_only.lead.unwrap().replies.is_empty());
 }
 
 #[test]
