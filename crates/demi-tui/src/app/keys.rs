@@ -6,7 +6,7 @@ use super::{
     App, AtState, AttachAtQuit, Confirmation, ConfirmationKind, DirectorCreateDialog,
     ExternalEditorTarget, Focus, HISTORY, InputOwner, LEADER_TIMEOUT, Listing, NO_AGENT_SELECTED,
     NO_THINKING_LEVELS, PAGE_ROWS, PendingPicker, PickerIntent, PickerKind, Submission,
-    UNKNOWN_LEADER_KEY, is_slash_command_prefix, model_query_from_draft, owner_queued,
+    UNKNOWN_LEADER_KEY, is_slash_command_prefix, may_dequeue, model_query_from_draft,
 };
 use crate::editor::{Outcome, SubmitKind};
 use crate::files;
@@ -395,7 +395,7 @@ impl App {
                         .agents
                         .iter()
                         .find(|a| a.id == id)
-                        .is_some_and(|a| a.queued.iter().any(owner_queued)) =>
+                        .is_some_and(|a| a.queued.iter().any(may_dequeue)) =>
                 {
                     self.notice(
                         Severity::Info,

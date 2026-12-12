@@ -8432,6 +8432,19 @@ fn agent_layout_maps_header_widgets_and_input_across_the_full_width() {
 }
 
 #[test]
+fn unattributed_native_rows_are_visible_without_promising_an_owner_receipt() {
+    let mut app = app();
+    app.agents[0].queued =
+        vec![serde_json::from_value(json!({"text":"unconfirmed","followUp":true})).unwrap()];
+    let rendered = screen(&mut app, 100, 26);
+    assert!(
+        rendered.contains("Follow-up (sender unknown): unconfirmed"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("edit your queued messages"));
+}
+
+#[test]
 fn queue_widgets_and_extension_status_render_around_the_input_like_pi() {
     let mut app = app();
     app.agents[0] = agent(

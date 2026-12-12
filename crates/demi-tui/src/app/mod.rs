@@ -2661,9 +2661,9 @@ fn input_border(focus: Focus, editor: &Editor) -> Style {
     }
 }
 
-/// A queued message the owner sent (or one Demi can't attribute), which
-/// alt+↑ gives back; what agents and Demi queued stays queued.
-fn owner_queued(queued: &QueuedMessage) -> bool {
+/// Native/legacy rows can be eligible for Alt+↑ too. A preview is not
+/// a receipt: only the adapter can confirm which text to give back.
+fn may_dequeue(queued: &QueuedMessage) -> bool {
     matches!(queued.origin, None | Some(Origin::Human))
 }
 
@@ -2678,16 +2678,24 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
             .flat_map(|w| w.lines.iter().map(|l| Line::from(plain_text(l))))
     };
     let mut above: Vec<Line<'static>> = widget_lines(WidgetPlacement::AboveEditor).collect();
-    // The owner's own queued messages, one line each as in Pi; what agents,
-    // the director or Demi queued folds into one count line.
-    for queued in agent.queued.iter().filter(|q| owner_queued(q)) {
+    // Keep provisional/native text visible without promising it is the
+    // owner's. Other agents' and Demi's messages fold into counts.
+    for queued in agent.queued.iter().filter(|q| may_dequeue(q)) {
         let kind = if queued.follow_up {
             "Follow-up"
         } else {
             "Steering"
         };
         let text = plain_text(queued.text.lines().next().unwrap_or_default());
-        above.push(Line::styled(format!("{kind}: {text}"), theme::MUTED));
+        let sender = if queued.origin.is_none() {
+            " (sender unknown)"
+        } else {
+            ""
+        };
+        above.push(Line::styled(
+            format!("{kind}{sender}: {text}"),
+            theme::MUTED,
+        ));
     }
     let count = |origin| {
         agent
@@ -2713,7 +2721,7 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
             theme::MUTED,
         ));
     }
-    if agent.queued.iter().any(owner_queued) {
+    if agent.queued.iter().any(|q| q.origin == Some(Origin::Human)) {
         above.push(Line::styled(
             "↳ alt+↑ to edit your queued messages",
             theme::MUTED,
