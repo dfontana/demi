@@ -5,10 +5,13 @@
 use std::collections::HashSet;
 
 use demi_protocol::chat::{
-    ChatBlockKey, ChatBlockKind, ChatLeadState, ChatState, ChatStateParams, MAX_CHAT_KEYS,
-    MAX_CHAT_RECENT_LEAD_REPLIES, SetChatBlockSeenParams, SetChatPresentationParams,
+    ChatBlockKey, ChatBlockKind, ChatBlockState, ChatLeadLink, ChatLeadState, ChatState,
+    ChatStateParams, MAX_CHAT_KEYS, MAX_CHAT_RECENT_LEAD_REPLIES, SetChatBlockSeenParams,
+    SetChatPresentationParams,
 };
+use demi_protocol::delivery::TurnStatus;
 use demi_protocol::ids::{AgentId, DeliveryId};
+use demi_protocol::project::LeadReplyHistoryItem;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::Registry;
@@ -78,6 +81,23 @@ impl LeadBlock {
             return block_state(c, lead, assistant);
         }
         Ok(value)
+    }
+
+    /// The caller has verified that `reply` belongs to this block in the
+    /// current lane. Apply the same eligibility at projection and commit.
+    fn passive_text<'a>(
+        &self,
+        reply: &'a LeadReplyHistoryItem,
+        fold: Option<bool>,
+    ) -> Option<&'a str> {
+        let result = &reply.reply.result;
+        (self.assistant.is_some()
+            && !reply.seen
+            && fold != Some(false)
+            && result.status == TurnStatus::Done
+            && result.error.is_none()
+            && !result.truncated)
+            .then_some(result.text.as_str())
     }
 }
 
@@ -175,34 +195,44 @@ impl Registry {
                 .optional()?
                 .unwrap_or(false);
             let root = live_root(tx, &p.id)?;
-            let mut read = Vec::new();
-            let mut unread = Vec::new();
             let mut requested = HashSet::new();
-            let mut deliveries = HashSet::new();
-            let mut replies = Vec::new();
+            let mut blocks = Vec::new();
             for key in &p.keys {
                 if !requested.insert(key) {
                     continue;
                 }
-                let value = if let Some(block) = resolve_lead_block(tx, &p.id, key)? {
-                    if let Some(root) = &root
-                        && deliveries.insert(block.id())
-                    {
-                        replies.extend(exact_reply(tx, root, &p.id, &block.id())?);
-                    }
-                    block.seen(tx, &p.id)?
+                let (seen, link) = if let Some(block) = resolve_lead_block(tx, &p.id, key)? {
+                    let fold = block.seen(tx, &p.id)?;
+                    let link = if let Some(root) = &root {
+                        exact_reply(tx, root, &p.id, &block.id())?.map(|reply| ChatLeadLink {
+                            passive_text: if key.kind == ChatBlockKind::Assistant {
+                                block.passive_text(&reply, fold).map(str::to_owned)
+                            } else {
+                                None
+                            },
+                            id: reply.reply.id,
+                            turn: reply.reply.result.turn,
+                        })
+                    } else {
+                        None
+                    };
+                    (fold, link)
                 } else {
-                    block_state(tx, &p.id, key)?
+                    (block_state(tx, &p.id, key)?, None)
                 };
-                match value {
-                    Some(true) => read.push(key.clone()),
-                    Some(false) => unread.push(key.clone()),
-                    None => {}
-                }
+                blocks.push(ChatBlockState {
+                    key: key.clone(),
+                    seen,
+                    link,
+                });
             }
             let lead = if let Some(root_id) = root {
-                replies.sort_by_key(|item| std::cmp::Reverse(item.reply.result.turn));
                 Some(ChatLeadState {
+                    through_turn: tx.query_row(
+                        "SELECT COALESCE(MAX(turn), 0) FROM turn_results WHERE worker_id=?1",
+                        [&p.id.0],
+                        |r| r.get(0),
+                    )?,
                     recent: bounded_replies(
                         tx,
                         &root_id,
@@ -211,15 +241,13 @@ impl Registry {
                         MAX_CHAT_RECENT_LEAD_REPLIES,
                     )?,
                     root_id,
-                    replies,
                 })
             } else {
                 None
             };
             Ok(ChatState {
                 all_activity,
-                read,
-                unread,
+                blocks,
                 lead,
             })
         })
@@ -259,9 +287,9 @@ impl Registry {
         })
     }
 
-    /// Set exact durable fold state and, when linked to a current lead result,
-    /// its owner receipt atomically. Missing receipt IDs are inferred only
-    /// from a unique assistant source ID or an exact settlement key.
+    /// Set exact durable fold state and its expected lead receipt atomically.
+    /// An absent receipt is an expectation too, not permission to adopt one
+    /// that appeared since the owner read the block.
     pub(crate) fn set_chat_block_seen(&self, p: &SetChatBlockSeenParams) -> Result<bool> {
         p.key.validate()?;
         if let Some(receipt) = &p.lead_receipt
@@ -278,16 +306,14 @@ impl Registry {
             }
             let root = live_root(tx, &p.id)?;
             let block = resolve_lead_block(tx, &p.id, &p.key)?;
-            if let Some(explicit) = &p.lead_receipt {
-                let Some(root) = root.as_ref() else {
-                    return Err("lead receipt is unavailable in the selected agent's live lane".into());
-                };
-                if !receipt_in_lane(tx, root, &p.id, explicit)? {
-                    return Err("lead receipt is unavailable in the selected agent's live lane".into());
-                }
-                if !block.as_ref().is_some_and(|block| block.settlement.id == explicit.0) {
-                    return Err("lead receipt does not match the chat block key".into());
-                }
+            let receipt = if let (Some(root), Some(block)) = (&root, &block) {
+                let id = block.id();
+                receipt_in_lane(tx, root, &p.id, &id)?.then_some(id)
+            } else {
+                None
+            };
+            if p.lead_receipt != receipt {
+                return Err("expected lead receipt does not match the current chat block".into());
             }
 
             let key = block.as_ref().map_or(&p.key, |block| &block.settlement);
@@ -299,38 +325,34 @@ impl Registry {
                  WHERE chat_blocks.seen <> excluded.seen",
                 params![p.id.0, kind_text(key.kind), key.id, p.seen],
             )? == 1;
-            if let Some(block) = block {
-                if let Some(assistant) = &block.assistant {
-                    // An earlier write before source resolution is subsumed
-                    // by this canonical write; do not leave a stale alias.
-                    tx.execute(
-                        "DELETE FROM chat_blocks WHERE agent_id=?1 AND kind='assistant' AND block_id=?2",
-                        params![p.id.0, assistant.id],
-                    )?;
-                }
-                if let Some(root) = &root
-                    && receipt_in_lane(tx, root, &p.id, &block.id())?
-                {
-                    changed |= mark_seen(tx, &block.id(), p.seen)?;
-                }
+            if let Some(assistant) = block.and_then(|block| block.assistant) {
+                // An earlier write before source resolution is subsumed
+                // by this canonical write; do not leave a stale alias.
+                tx.execute(
+                    "DELETE FROM chat_blocks WHERE agent_id=?1 AND kind='assistant' AND block_id=?2",
+                    params![p.id.0, assistant.id],
+                )?;
+            }
+            if let Some(id) = &receipt {
+                changed |= mark_seen(tx, id, p.seen)?;
             }
             Ok(changed)
         })
     }
 }
 
-/// A delayed passive receipt cannot override an explicit unread choice.
-/// The caller has already checked exact live lead membership.
-pub(super) fn explicit_unread_receipt(
+/// Re-resolve the assistant source at receipt time, not from a prior page.
+/// The caller has already fetched this reply in the exact live lead lane.
+pub(super) fn can_passively_read(
     c: &Connection,
     lead: &AgentId,
-    delivery: &DeliveryId,
+    reply: &LeadReplyHistoryItem,
 ) -> rusqlite::Result<bool> {
-    let key = settlement_key(delivery.clone());
+    let key = settlement_key(reply.reply.id.clone());
     let Some(block) = resolve_lead_block(c, lead, &key)? else {
         return Ok(false);
     };
-    Ok(block.seen(c, lead)? == Some(false))
+    Ok(block.passive_text(reply, block.seen(c, lead)?).is_some())
 }
 
 #[cfg(test)]

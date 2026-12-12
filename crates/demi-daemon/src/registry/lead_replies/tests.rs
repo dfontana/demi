@@ -1,10 +1,30 @@
 use super::*;
 use crate::daemon::test_support::{director_record, record as worker, settle, temp_registry};
 use crate::registry::AgentRecord;
+use demi_adapters::driver::Settlement;
 use demi_protocol::chat::{
     ChatBlockKey, ChatBlockKind, ChatState, ChatStateParams, SetChatBlockSeenParams,
 };
 use demi_protocol::delivery::TurnStatus::{Aborted, Done, Error, Interrupted, RateLimited};
+use demi_protocol::ids::Timestamp;
+
+fn settle_from_assistant(reg: &Registry, worker: &AgentRecord, seq: u64, text: &str) {
+    reg.settle(
+        worker,
+        1,
+        seq,
+        Timestamp(seq),
+        Settlement {
+            source_message_id: Some(format!("assistant-{seq}")),
+            status: Done,
+            text: text.into(),
+            error: None,
+            usage: None,
+        },
+        None,
+    )
+    .unwrap();
+}
 
 fn root(reg: &Registry, name: &str) -> AgentRecord {
     let root = director_record(AgentId(name.into()));
@@ -78,7 +98,7 @@ fn history_paginates_all_replies_and_sets_exact_receipts_idempotently() {
     let peer = root(&reg, "P");
     let beacon = child(&reg, &peer, "Beacon");
     for seq in 1..=MAX_LEAD_REPLY_BATCH as u64 + 2 {
-        settle(&reg, &atlas, seq, Done, "response");
+        settle_from_assistant(&reg, &atlas, seq, "response");
     }
     settle(&reg, &beacon, 1, Done, "foreign response");
 
@@ -203,7 +223,7 @@ fn new_and_chat_reads_are_scoped_and_never_claimed() {
     let fixture = child(&reg, &atlas, "fixture");
     let peer = root(&reg, "P");
     let beacon = child(&reg, &peer, "Beacon");
-    settle(&reg, &atlas, 1, Done, "one");
+    settle_from_assistant(&reg, &atlas, 1, "one");
     for (seq, status) in [(2, Error), (3, Aborted), (4, RateLimited), (5, Interrupted)] {
         settle(&reg, &atlas, seq, status, "not a completed reply");
     }
@@ -211,7 +231,7 @@ fn new_and_chat_reads_are_scoped_and_never_claimed() {
     stale_fixture.parent_id = Some(director.id.clone());
     settle(&reg, &stale_fixture, 1, Done, "not an immediate lead");
     settle(&reg, &atlas, 6, Done, " \n\t");
-    settle(&reg, &atlas, 7, Done, "seven");
+    settle_from_assistant(&reg, &atlas, 7, "seven");
     settle(&reg, &beacon, 1, Done, "peer's reply");
 
     assert_eq!(
@@ -359,7 +379,7 @@ fn replaced_roots_and_removed_leads_cannot_inherit_read_receipts_or_cursors() {
     let before = reg.chat_state(&stale).unwrap();
     let lane = before.lead.as_ref().unwrap();
     assert_eq!(lane.root_id, next.id);
-    assert!(lane.replies.is_empty());
+    assert!(before.blocks[0].link.is_none());
     assert!(lane.recent.is_empty());
     assert!(
         history(&reg, &next, &atlas, None)

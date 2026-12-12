@@ -206,8 +206,12 @@ fn reaping_a_child_removes_its_fact_route_and_edge_but_not_the_parents_fold() {
             keys: vec![fold.clone()]
         })
         .unwrap()
-        .read,
-        [fold]
+        .blocks,
+        [demi_protocol::chat::ChatBlockState {
+            key: fold,
+            seen: Some(true),
+            link: None,
+        }]
     );
 }
 

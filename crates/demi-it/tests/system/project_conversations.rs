@@ -122,16 +122,20 @@ fn chat_state(owner: &mut Client, id: &str, key: &Value) -> Value {
     owner.ok("chat.state", json!({"id":id,"keys":[key]}))
 }
 
+fn block_seen(state: &Value, key: &Value) -> Option<bool> {
+    state["blocks"]
+        .as_array()?
+        .iter()
+        .find(|block| &block["key"] == key)?["seen"]
+        .as_bool()
+}
+
 fn block_is_read(state: &Value, key: &Value) -> bool {
-    state["read"]
-        .as_array()
-        .is_some_and(|keys| keys.iter().any(|candidate| candidate == key))
+    block_seen(state, key) == Some(true)
 }
 
 fn block_is_unread(state: &Value, key: &Value) -> bool {
-    state["unread"]
-        .as_array()
-        .is_some_and(|keys| keys.iter().any(|candidate| candidate == key))
+    block_seen(state, key) == Some(false)
 }
 
 fn wait_block_read(owner: &mut Client, id: &str, key: &Value, read: bool) {
@@ -428,14 +432,15 @@ fn exact_new_requires_focused_lead_reply_and_survives_focus_or_overlay() {
     let rendered = await_message(&mut owner, &lead, "agent_message_chunk", reply);
     let key = block_key("assistant", rendered["messageId"].as_str().unwrap());
     let state = chat_state(&mut owner, &lead, &key);
-    let matched = state["lead"]["replies"].as_array().unwrap();
+    assert_eq!(state["lead"]["throughTurn"], 1);
+    let matched = state["blocks"].as_array().unwrap();
     assert_eq!(matched.len(), 1);
-    assert!(matched[0]["id"].is_string());
-    assert_eq!(matched[0]["seen"], false);
-    assert_eq!(
-        matched[0]["result"]["sourceMessageId"],
-        rendered["messageId"]
-    );
+    assert_eq!(matched[0]["key"], key);
+    assert!(matched[0]["seen"].is_null());
+    let link = &matched[0]["link"];
+    assert!(link["id"].is_string());
+    assert_eq!(link["turn"], 1);
+    assert_eq!(link["passiveText"], reply);
 
     let mut tui = open_tui(&world);
     show(&mut tui, "New · General");

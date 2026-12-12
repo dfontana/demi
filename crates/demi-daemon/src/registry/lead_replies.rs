@@ -179,11 +179,9 @@ impl Registry {
             require_lane(tx, &p.root_id, &p.lead_id)?;
             let mut changed = false;
             for id in &p.ids {
-                if !receipt_in_lane(tx, &p.root_id, &p.lead_id, id)? {
-                    return Err("lead reply ID is unavailable in this lane".into());
-                }
-                // Passive attention never overrides a deliberate unread fold.
-                if !super::chat::explicit_unread_receipt(tx, &p.lead_id, id)? {
+                let reply = exact_reply(tx, &p.root_id, &p.lead_id, id)?
+                    .ok_or("lead reply ID is unavailable in this lane")?;
+                if super::chat::can_passively_read(tx, &p.lead_id, &reply)? {
                     changed |= mark_seen(tx, id, true)?;
                 }
             }

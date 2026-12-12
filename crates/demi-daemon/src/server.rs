@@ -1943,11 +1943,29 @@ mod tests {
         server.await.unwrap();
     }
 
+    fn settle_chat_reply(d: &Daemon, lead: &crate::registry::AgentRecord, text: &str) {
+        d.reg
+            .settle(
+                lead,
+                1,
+                1,
+                demi_protocol::ids::Timestamp(1),
+                demi_adapters::driver::Settlement {
+                    source_message_id: Some("assistant-source".into()),
+                    status: demi_protocol::delivery::TurnStatus::Done,
+                    text: text.into(),
+                    error: None,
+                    usage: None,
+                },
+                None,
+            )
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn lead_reply_transport_exposes_only_non_consuming_owner_attention() {
-        use crate::daemon::test_support::{director_record, record, scratch_daemon, settle};
+        use crate::daemon::test_support::{director_record, record, scratch_daemon};
         use demi_protocol::agent::RunStatus;
-        use demi_protocol::delivery::TurnStatus;
 
         let (temp, d) = scratch_daemon();
         let root = director_record("root".into());
@@ -1960,7 +1978,7 @@ mod tests {
         for agent in [&root, &lead] {
             d.reg.insert_agent(agent).unwrap();
         }
-        settle(&d.reg, &lead, 1, TurnStatus::Done, "display me");
+        settle_chat_reply(&d, &lead, "display me");
         let pending = d.reg.pending_deliveries().unwrap();
 
         for kind in ["cli", "tui", "bridge", "mcp"] {
@@ -2059,7 +2077,10 @@ mod tests {
             let state = rpc(
                 &mut watcher,
                 json!({"jsonrpc":"2.0", "id":3, "method":rpc_method::CHAT_STATE,
-                    "params":{"id":lead.id, "keys":[{"kind":"settlement", "id":pending[0].id}]}}),
+                "params":{"id":lead.id, "keys":[
+                    {"kind":"settlement", "id":pending[0].id},
+                    {"kind":"assistant", "id":"assistant-source"}
+                ]}}),
             )
             .await
             .result
@@ -2067,13 +2088,25 @@ mod tests {
             let state: chat::ChatState = serde_json::from_value(state).unwrap();
             let lane = state.lead.unwrap();
             assert_eq!(lane.root_id, root.id);
-            let [item] = lane.replies.as_slice() else {
-                panic!("expected a single exact match, got {:?}", lane.replies);
+            assert_eq!(lane.through_turn, 1);
+            let [settlement, assistant] = state.blocks.as_slice() else {
+                panic!("expected both exact keys, got {:?}", state.blocks);
             };
-            assert_eq!(item.reply.id, pending[0].id);
-            assert_eq!(item.reply.result.text, "display me");
-            assert_eq!(item.reply.result.id, lead.id);
-            assert_eq!(item.seen, seen);
+            assert_eq!(settlement.key.kind, chat::ChatBlockKind::Settlement);
+            assert_eq!(settlement.key.id, pending[0].id.0);
+            assert_eq!(assistant.key.kind, chat::ChatBlockKind::Assistant);
+            assert_eq!(assistant.key.id, "assistant-source");
+            for (block, passive_text) in [
+                (settlement, None),
+                (assistant, (!seen).then_some("display me")),
+            ] {
+                assert_eq!(block.seen, None);
+                let link = block.link.as_ref().unwrap();
+                assert_eq!(link.id, pending[0].id);
+                assert_eq!(link.turn, 1);
+                assert_eq!(link.passive_text.as_deref(), passive_text);
+            }
+            assert_eq!(lane.recent[0].seen, seen);
             // The independent writer acknowledges the reply only after the
             // second non-consuming read. A refused batch does not invalidate.
             if round == 1 {
@@ -2159,7 +2192,7 @@ mod tests {
                 "params":{"id":agent, "key":key, "leadReceipt":delivery_id, "seen":seen}
             })
         };
-        for (id, seen, field) in [(3, true, "read"), (7, false, "unread")] {
+        for (id, seen) in [(3, true), (7, false)] {
             let response = rpc(&mut client, set_seen(id, &lead.id, seen)).await;
             assert_eq!(response.result.unwrap(), json!({}));
             assert_eq!(hints.try_recv().unwrap(), expected_hint);
@@ -2173,9 +2206,12 @@ mod tests {
             .await
             .result
             .unwrap();
-            assert_eq!(state[field], json!([key]));
-            assert_eq!(state["lead"]["replies"][0]["id"], json!(delivery_id));
-            assert_eq!(state["lead"]["replies"][0]["seen"], json!(seen));
+            assert_eq!(
+                state["blocks"],
+                json!([{
+                    "key":key, "seen":seen, "link":{"id":delivery_id, "turn":1}
+                }])
+            );
             let retry = rpc(&mut client, set_seen(id + 3, &lead.id, seen)).await;
             assert_eq!(retry.result.unwrap(), json!({}));
             assert_eq!(hints.try_recv(), Err(TryRecvError::Empty));
@@ -2196,8 +2232,7 @@ mod tests {
 
     #[tokio::test]
     async fn quiet_chat_rpc_notifies_only_actual_changes_and_guards_automatic_receipts() {
-        use crate::daemon::test_support::{director_record, record, scratch_daemon, settle};
-        use demi_protocol::delivery::TurnStatus;
+        use crate::daemon::test_support::{director_record, record, scratch_daemon};
         use tokio::sync::broadcast::error::TryRecvError;
 
         let (temp, d) = scratch_daemon();
@@ -2207,7 +2242,7 @@ mod tests {
         lead.spec.parent_id = lead.parent_id.clone();
         d.reg.insert_agent(&root).unwrap();
         d.reg.insert_agent(&lead).unwrap();
-        settle(&d.reg, &lead, 1, TurnStatus::Done, "chat result");
+        settle_chat_reply(&d, &lead, "chat result");
         let delivery = d.reg.pending_deliveries().unwrap()[0].id.clone();
 
         let (server, mut client) = connected_rpc(d.clone(), temp.path().join("chat.sock")).await;
@@ -2286,10 +2321,13 @@ mod tests {
         .result
         .unwrap();
         assert_eq!(state["allActivity"], json!(true));
-        assert_eq!(state["read"], json!([]));
         assert_eq!(
-            state["unread"],
-            json!([{"kind":"settlement", "id":delivery.0}])
+            state["blocks"],
+            json!([{
+                "key":{"kind":"settlement", "id":delivery.0},
+                "seen":false,
+                "link":{"id":delivery.0, "turn":1}
+            }])
         );
         assert_eq!(state["lead"]["recent"][0]["seen"], json!(false));
         assert_eq!(d.reg.pending_deliveries().unwrap().len(), 1);

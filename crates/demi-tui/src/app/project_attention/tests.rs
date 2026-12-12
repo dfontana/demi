@@ -4,7 +4,9 @@ use crate::worker::{ChatStateRequest, Work};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton::Left, MouseEventKind};
 use demi_protocol::acp::{ContentChunk, MessageId, TextContent};
 use demi_protocol::agent::AgentRow;
-use demi_protocol::chat::{ChatBlockKind, ChatLeadState, ChatState, SetChatBlockSeenParams};
+use demi_protocol::chat::{
+    ChatBlockKind, ChatBlockState, ChatLeadLink, ChatLeadState, ChatState, SetChatBlockSeenParams,
+};
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::Timestamp;
 use demi_protocol::project::{LeadReply, LeadReplyHistoryItem};
@@ -141,42 +143,59 @@ fn chat_request(app: &mut App) -> ChatStateRequest {
     }
 }
 
+fn answer(request: &ChatStateRequest, replies: Vec<LeadReply>) -> ChatState {
+    let blocks = request
+        .params
+        .keys
+        .iter()
+        .map(|key| {
+            let reply = replies.iter().find(|reply| match key.kind {
+                ChatBlockKind::Assistant => {
+                    reply.result.source_message_id.as_ref() == Some(&key.id)
+                }
+                ChatBlockKind::Settlement => key.id == reply.id.0,
+                _ => false,
+            });
+            ChatBlockState {
+                key: key.clone(),
+                seen: None,
+                link: reply.map(|reply| ChatLeadLink {
+                    id: reply.id.clone(),
+                    turn: reply.result.turn,
+                    passive_text: (key.kind == ChatBlockKind::Assistant && !reply.result.truncated)
+                        .then(|| reply.result.text.clone()),
+                }),
+            }
+        })
+        .collect();
+    let lead = (request.params.id == "lead".into()).then(|| ChatLeadState {
+        root_id: "root".into(),
+        through_turn: replies
+            .iter()
+            .map(|r| r.result.turn)
+            .max()
+            .unwrap_or_default(),
+        recent: replies
+            .into_iter()
+            .map(|reply| LeadReplyHistoryItem { reply, seen: false })
+            .collect(),
+    });
+    ChatState {
+        all_activity: false,
+        blocks,
+        lead,
+    }
+}
+
 fn chat_baseline(
     app: &mut App,
     request: ChatStateRequest,
     replies: Vec<LeadReply>,
     all_activity: bool,
 ) {
-    let lead = (app.selected.as_ref() == Some(&"lead".into())).then(|| {
-        let recent: Vec<_> = replies
-            .into_iter()
-            .map(|reply| LeadReplyHistoryItem { reply, seen: false })
-            .collect();
-        ChatLeadState {
-            root_id: "root".into(),
-            replies: recent
-                .iter()
-                .filter(|entry| {
-                    request.params.keys.iter().any(|key| {
-                        (key.kind == ChatBlockKind::Assistant
-                            && entry.reply.result.source_message_id.as_deref() == Some(&key.id))
-                            || (key.kind == ChatBlockKind::Settlement && key.id == entry.reply.id.0)
-                    })
-                })
-                .cloned()
-                .collect(),
-            recent,
-        }
-    });
-    app.chat_state_loaded(
-        request,
-        Ok(ChatState {
-            all_activity,
-            read: vec![],
-            unread: vec![],
-            lead,
-        }),
-    );
+    let mut state = answer(&request, replies);
+    state.all_activity = all_activity;
+    app.chat_state_loaded(request, Ok(state));
 }
 
 fn load_unseen(app: &mut App, replies: Vec<LeadReply>) {
@@ -377,23 +396,18 @@ fn recent_page_alone_is_not_unique_source_evidence() {
     let mut app = rich_app("lead");
     with_entries(&mut app, vec![entry("message", "Short answer")]);
     let request = chat_request(&mut app);
-    app.chat_state_loaded(
-        request,
-        Ok(ChatState {
-            all_activity: false,
-            read: vec![],
-            unread: vec![],
-            lead: Some(ChatLeadState {
-                root_id: "root".into(),
-                // A reused source could have another result outside this page.
-                replies: vec![],
-                recent: vec![LeadReplyHistoryItem {
-                    reply: reply(35, "recent-only", Some("message"), "Short answer", false),
-                    seen: false,
-                }],
-            }),
-        }),
+    let mut state = answer(
+        &request,
+        vec![reply(
+            35,
+            "recent-only",
+            Some("message"),
+            "Short answer",
+            false,
+        )],
     );
+    state.blocks[0].link = None; // Another settlement may exist outside the recent page.
+    app.chat_state_loaded(request, Ok(state));
     assert!(draw(&mut app, 80, 24).contains("Short answer"));
     assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
     select_latest(&mut app);
@@ -429,73 +443,76 @@ fn a_failed_read_and_an_earlier_visit_do_not_confirm_the_current_message() {
 }
 
 #[test]
-fn a_mixed_query_cannot_turn_a_settlement_match_into_a_unique_assistant_match() {
-    let mut app = rich_app("lead");
-    with_entries(&mut app, vec![entry("message", "Complete answer")]);
-    let mut request = chat_request(&mut app);
-    request.params.keys.push(demi_protocol::chat::ChatBlockKey {
-        kind: ChatBlockKind::Settlement,
-        id: "settlement".into(),
-    });
-    chat_baseline(
-        &mut app,
-        request,
-        vec![reply(
-            1,
-            "settlement",
-            Some("message"),
-            "Complete answer",
-            false,
-        )],
-        false,
-    );
-    draw(&mut app, 80, 24);
-    assert!(app.project_attention.rendered.is_none());
-    select_latest(&mut app);
-    assert!(explicit(&mut app).lead_receipt.is_none());
+fn mixed_query_uses_only_the_proof_returned_for_each_exact_key() {
+    for linked in [false, true] {
+        let mut app = rich_app("lead");
+        with_entries(&mut app, vec![entry("message", "Complete answer")]);
+        let mut request = chat_request(&mut app);
+        request.params.keys.push(demi_protocol::chat::ChatBlockKey {
+            kind: ChatBlockKind::Settlement,
+            id: "settlement".into(),
+        });
+        let mut state = answer(
+            &request,
+            vec![reply(
+                1,
+                "settlement",
+                Some("message"),
+                "Complete answer",
+                false,
+            )],
+        );
+        if !linked {
+            state.blocks[0].link = None;
+        }
+        app.chat_state_loaded(request, Ok(state));
+        draw(&mut app, 80, 24);
+        assert_eq!(app.project_attention.rendered.is_some(), linked);
+        select_latest(&mut app);
+        assert_eq!(
+            explicit(&mut app).lead_receipt,
+            linked.then(|| "settlement".into())
+        );
+    }
 }
 
 #[test]
-fn recent_snapshot_can_update_seen_or_disprove_an_unrequested_exact_link() {
+fn changed_snapshot_invalidates_an_unrequested_page_even_if_recent_is_identical() {
     let exact = reply(1, "settlement", Some("message"), "Complete answer", false);
-    let reuse = reply(2, "reuse", Some("message"), "Other answer", false);
-    for (recent, expected_receipt) in [(exact.clone(), Some("settlement".into())), (reuse, None)] {
-        let mut app = rich_app("lead");
-        let mut entries = (0..demi_protocol::chat::MAX_CHAT_KEYS)
-            .map(|n| entry(&format!("earlier-{n:02}"), "Previous answer"))
-            .collect::<Vec<_>>();
-        entries.push(entry("message", "Complete answer"));
-        with_entries(&mut app, entries);
-        for _ in 0..2 {
-            let request = chat_request(&mut app);
-            chat_baseline(&mut app, request, vec![exact.clone()], false);
-        }
-        app.refresh_chat();
+    let mut app = rich_app("lead");
+    let mut entries = (0..demi_protocol::chat::MAX_CHAT_KEYS)
+        .map(|n| entry(&format!("earlier-{n:02}"), "Previous answer"))
+        .collect::<Vec<_>>();
+    entries.push(entry("message", "Complete answer"));
+    with_entries(&mut app, entries);
+    for _ in 0..2 {
         let request = chat_request(&mut app);
-        assert!(!request.params.keys.iter().any(|key| key.id == "message"));
-        draw(&mut app, 80, 24);
-        assert!(app.project_attention.rendered.is_some());
-        app.chat_state_loaded(
-            request,
-            Ok(ChatState {
-                all_activity: false,
-                read: vec![],
-                unread: vec![],
-                lead: Some(ChatLeadState {
-                    root_id: "root".into(),
-                    replies: vec![],
-                    recent: vec![LeadReplyHistoryItem {
-                        reply: recent,
-                        seen: true,
-                    }],
-                }),
-            }),
-        );
-        draw(&mut app, 80, 24);
-        assert!(app.project_attention.rendered.is_none());
-        select_latest(&mut app);
-        assert_eq!(explicit(&mut app).lead_receipt, expected_receipt);
+        chat_baseline(&mut app, request, vec![exact.clone()], false);
     }
+    draw(&mut app, 80, 24);
+    assert!(app.project_attention.rendered.is_some());
+    app.refresh_chat();
+    let request = chat_request(&mut app);
+    assert!(!request.params.keys.iter().any(|key| key.id == "message"));
+    let mut state = answer(&request, vec![exact.clone()]);
+    state.lead.as_mut().unwrap().through_turn = 99;
+    app.chat_state_loaded(request, Ok(state));
+    draw(&mut app, 80, 24);
+    assert!(app.project_attention.rendered.is_none());
+    select_latest(&mut app);
+    assert!(
+        app.pending_heading().is_some(),
+        "no stale explicit intent either"
+    );
+
+    let request = chat_request(&mut app);
+    assert_eq!(request.params.keys[0].id, "message");
+    let mut state = answer(&request, vec![exact]);
+    state.lead.as_mut().unwrap().through_turn = 99;
+    state.blocks[0].link = None;
+    app.chat_state_loaded(request, Ok(state));
+    draw(&mut app, 80, 24);
+    assert!(explicit(&mut app).lead_receipt.is_none());
 }
 
 #[test]
@@ -508,27 +525,39 @@ fn chat_read_revokes_old_tail_paint_when_unique_source_link_disappears() {
     let request = chat_request(&mut app);
     draw(&mut app, 80, 24);
     assert!(app.project_attention.rendered.is_some());
-    app.chat_state_loaded(
-        request,
-        Ok(ChatState {
-            all_activity: false,
-            read: vec![],
-            unread: vec![],
-            lead: Some(ChatLeadState {
-                root_id: "root".into(),
-                // The read lost its uniqueness proof although the old result
-                // still appears on the bounded page and the paint hasn't changed.
-                replies: vec![],
-                recent: vec![LeadReplyHistoryItem {
-                    reply: exact,
-                    seen: false,
-                }],
-            }),
-        }),
-    );
+    let mut state = answer(&request, vec![exact]);
+    state.blocks[0].link = None;
+    app.chat_state_loaded(request, Ok(state));
     assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
     draw(&mut app, 80, 24);
     assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
+}
+
+#[test]
+fn failed_or_incomplete_refresh_preserves_no_authority_from_the_previous_frame() {
+    for failed in [true, false] {
+        let mut app = rich_app("lead");
+        with_entries(&mut app, vec![entry("message", "Complete answer")]);
+        let exact = reply(1, "settlement", Some("message"), "Complete answer", false);
+        load_unseen(&mut app, vec![exact.clone()]);
+        app.refresh_chat();
+        let request = chat_request(&mut app);
+        draw(&mut app, 80, 24);
+        assert!(app.project_attention.rendered.is_some());
+        let mut state = answer(&request, vec![exact]);
+        state.blocks.clear();
+        let result = if failed {
+            Err("not available".into())
+        } else {
+            Ok(state)
+        };
+        app.chat_state_loaded(request, result);
+        assert!(app.project_attention.rendered.is_none());
+        select_latest(&mut app);
+        assert!(app.pending_heading().is_some());
+        key(&mut app, KeyCode::Enter);
+        assert_no_chat_write(&mut app);
+    }
 }
 
 #[test]
@@ -848,17 +877,10 @@ fn reaped_child_keeps_its_fold_but_cannot_reuse_stale_marker_paint() {
         }],
     );
     let request = chat_request(&mut app);
-    let read = request.params.keys.clone();
-    assert_eq!(read[0].kind, ChatBlockKind::ChildTool);
-    app.chat_state_loaded(
-        request,
-        Ok(ChatState {
-            all_activity: false,
-            read,
-            unread: vec![],
-            lead: None,
-        }),
-    );
+    let mut state = answer(&request, vec![]);
+    assert_eq!(state.blocks[0].key.kind, ChatBlockKind::ChildTool);
+    state.blocks[0].seen = Some(true);
+    app.chat_state_loaded(request, Ok(state));
     let marker = painted_marker(&mut app, 0, "Read");
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     app.apply_snapshot(Ok(Snapshot {

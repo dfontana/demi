@@ -5,7 +5,7 @@ use demi_adapters::driver::Settlement;
 use demi_protocol::chat::{
     ChatBlockKind, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
 };
-use demi_protocol::delivery::TurnStatus;
+use demi_protocol::delivery::RESULT_TEXT_CAP;
 use demi_protocol::ids::Timestamp;
 use demi_protocol::project::{LeadRepliesParams, SeeLeadRepliesParams};
 
@@ -24,22 +24,19 @@ fn child(reg: &Registry, parent: &AgentRecord, id: &str) -> AgentRecord {
     child
 }
 
+fn result(seq: u64, source: Option<&str>) -> Settlement {
+    Settlement {
+        source_message_id: source.map(str::to_owned),
+        text: format!("reply {seq}"),
+        status: TurnStatus::Done,
+        error: None,
+        usage: None,
+    }
+}
+
 fn settle(reg: &Registry, worker: &AgentRecord, seq: u64, source: Option<&str>) {
-    reg.settle(
-        worker,
-        1,
-        seq,
-        Timestamp(seq),
-        Settlement {
-            source_message_id: source.map(str::to_owned),
-            text: format!("reply {seq}"),
-            status: TurnStatus::Done,
-            error: None,
-            usage: None,
-        },
-        None,
-    )
-    .unwrap();
+    reg.settle(worker, 1, seq, Timestamp(seq), result(seq, source), None)
+        .unwrap();
 }
 
 fn assistant(id: &str) -> ChatBlockKey {
@@ -64,11 +61,21 @@ fn state(reg: &Registry, id: &AgentId, keys: Vec<ChatBlockKey>) -> ChatState {
     .unwrap()
 }
 
+fn folded(state: &ChatState, seen: bool) -> Vec<ChatBlockKey> {
+    state
+        .blocks
+        .iter()
+        .filter(|block| block.seen == Some(seen))
+        .map(|block| block.key.clone())
+        .collect()
+}
+
 #[test]
 fn state_distinguishes_never_touched_from_explicit_unread_and_persists_alias_receipt() {
     let (dir, reg) = temp_registry();
     let director = root(&reg, "director");
     let lead = child(&reg, &director, "lead");
+    assert_eq!(state(&reg, &lead.id, vec![]).lead.unwrap().through_turn, 0);
     settle(&reg, &lead, 1, Some("assistant-message"));
     let delivery = reg.pending_deliveries().unwrap()[0].id.clone();
     let assistant = assistant("assistant-message");
@@ -81,27 +88,54 @@ fn state_distinguishes_never_touched_from_explicit_unread_and_persists_alias_rec
     let initial = state(
         &reg,
         &lead.id,
-        vec![assistant.clone(), settlement.clone(), untouched.clone()],
+        vec![
+            assistant.clone(),
+            settlement.clone(),
+            untouched.clone(),
+            assistant.clone(),
+            settlement.clone(),
+        ],
     );
     assert!(!initial.all_activity);
-    assert!(initial.read.is_empty());
-    assert!(
-        initial.unread.is_empty(),
-        "never-touched is neither read nor unread"
-    );
     let lead_state = initial.lead.unwrap();
     assert_eq!(lead_state.root_id, director.id);
-    assert_eq!(lead_state.replies.len(), 1);
+    assert_eq!(lead_state.through_turn, 1);
     assert_eq!(lead_state.recent.len(), 1);
-    assert_eq!(lead_state.replies[0].reply.id, delivery);
-    assert!(!lead_state.replies[0].seen);
+    assert_eq!(
+        initial.blocks,
+        [
+            ChatBlockState {
+                key: assistant.clone(),
+                seen: None,
+                link: Some(ChatLeadLink {
+                    id: delivery.clone(),
+                    turn: 1,
+                    passive_text: Some("reply 1".into()),
+                }),
+            },
+            ChatBlockState {
+                key: settlement.clone(),
+                seen: None,
+                link: Some(ChatLeadLink {
+                    id: delivery.clone(),
+                    turn: 1,
+                    passive_text: None,
+                }),
+            },
+            ChatBlockState {
+                key: untouched,
+                seen: None,
+                link: None,
+            },
+        ]
+    );
 
     assert!(
         reg.set_chat_block_seen(&SetChatBlockSeenParams {
             id: lead.id.clone(),
             key: assistant.clone(),
             seen: true,
-            lead_receipt: None,
+            lead_receipt: Some(delivery.clone()),
         })
         .unwrap()
     );
@@ -124,11 +158,9 @@ fn state_distinguishes_never_touched_from_explicit_unread_and_persists_alias_rec
         .unwrap();
     assert_eq!(stored, [("settlement".into(), delivery.0.clone())]);
     let read = state(&reg, &lead.id, vec![assistant.clone(), settlement.clone()]);
-    assert_eq!(read.read, [assistant.clone(), settlement.clone()]);
-    assert!(read.unread.is_empty());
-    let lead_state = read.lead.unwrap();
-    assert!(lead_state.replies[0].seen);
-    assert!(lead_state.recent[0].seen);
+    assert_eq!(folded(&read, true), [assistant.clone(), settlement.clone()]);
+    assert_eq!(read.blocks[0].link.as_ref().unwrap().passive_text, None);
+    assert!(read.lead.unwrap().recent[0].seen);
     assert!(
         !reg.see_lead_replies(&SeeLeadRepliesParams {
             root_id: director.id.clone(),
@@ -144,16 +176,17 @@ fn state_distinguishes_never_touched_from_explicit_unread_and_persists_alias_rec
             id: lead.id.clone(),
             key: assistant.clone(),
             seen: false,
-            lead_receipt: None,
+            lead_receipt: Some(delivery.clone()),
         })
         .unwrap()
     );
     let unread = state(&reg, &lead.id, vec![assistant.clone(), settlement.clone()]);
-    assert!(unread.read.is_empty());
-    assert_eq!(unread.unread, [assistant.clone(), settlement.clone()]);
-    let lead_state = unread.lead.unwrap();
-    assert!(!lead_state.replies[0].seen);
-    assert!(!lead_state.recent[0].seen);
+    assert_eq!(
+        folded(&unread, false),
+        [assistant.clone(), settlement.clone()]
+    );
+    assert_eq!(unread.blocks[0].link.as_ref().unwrap().passive_text, None);
+    assert!(!unread.lead.unwrap().recent[0].seen);
     assert!(
         !reg.see_lead_replies(&SeeLeadRepliesParams {
             root_id: director.id.clone(),
@@ -192,7 +225,7 @@ fn state_distinguishes_never_touched_from_explicit_unread_and_persists_alias_rec
     let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
     let reopened = state(&reg, &lead.id, vec![assistant.clone(), settlement.clone()]);
     assert!(reopened.all_activity);
-    assert_eq!(reopened.unread, [assistant, settlement]);
+    assert_eq!(folded(&reopened, false), [assistant, settlement]);
     assert!(!reopened.lead.unwrap().recent[0].seen);
 }
 
@@ -224,7 +257,7 @@ fn state_rejects_unbounded_or_blank_keys() {
 }
 
 #[test]
-fn receipt_only_automatic_reads_do_not_fold_and_legacy_batch_still_works() {
+fn passive_receipts_are_idempotent_and_do_not_fold() {
     let (_dir, reg) = temp_registry();
     let director = root(&reg, "director");
     let lead = child(&reg, &director, "lead");
@@ -240,15 +273,11 @@ fn receipt_only_automatic_reads_do_not_fold_and_legacy_batch_still_works() {
         .unwrap()
     );
     let state = state(&reg, &lead.id, vec![assistant("assistant-message")]);
-    assert!(state.read.is_empty());
-    assert!(
-        state.unread.is_empty(),
-        "passive receipt is not an explicit fold"
-    );
+    assert_eq!(state.blocks[0].seen, None, "passive receipt is not a fold");
+    assert_eq!(state.blocks[0].link.as_ref().unwrap().passive_text, None);
     assert!(state.lead.unwrap().recent[0].seen);
 
-    // Without an explicit chat unread, the old automatic receipt path remains
-    // effective and keeps its existing idempotent return value.
+    // A repeated passive receipt does not change state.
     assert!(
         !reg.see_lead_replies(&SeeLeadRepliesParams {
             root_id: director.id.clone(),
@@ -290,11 +319,14 @@ fn assistant_unread_before_settlement_blocks_automatic_receipt_and_resolves_alia
         &lead.id,
         vec![alias.clone(), key.clone(), alias.clone()],
     );
-    assert_eq!(before.unread, [alias.clone(), key.clone()]);
-    let before = before.lead.unwrap();
-    assert_eq!(before.replies.len(), 1);
-    assert_eq!(before.replies[0].reply.id, delivery);
-    assert!(!before.replies[0].seen);
+    assert_eq!(folded(&before, false), [alias.clone(), key.clone()]);
+    assert!(
+        before.blocks.iter().all(|block| block
+            .link
+            .as_ref()
+            .is_some_and(|link| link.id == delivery && link.passive_text.is_none())),
+        "an explicit unread predating settlement blocks passive text on the alias"
+    );
 
     assert!(
         reg.set_chat_block_seen(&SetChatBlockSeenParams {
@@ -319,8 +351,8 @@ fn assistant_unread_before_settlement_blocks_automatic_receipt_and_resolves_alia
         "an exact receipt subsumes a pre-settlement local key"
     );
     let after = state(&reg, &lead.id, vec![key.clone(), alias.clone()]);
-    assert_eq!(after.read, [key, alias]);
-    assert!(after.lead.unwrap().replies[0].seen);
+    assert_eq!(folded(&after, true), [key, alias]);
+    assert!(after.lead.unwrap().recent[0].seen);
 }
 
 #[test]
@@ -337,7 +369,7 @@ fn retiring_a_director_preserves_local_folds_but_never_links_a_reused_source() {
             id: lead.id.clone(),
             key: source.clone(),
             seen: true,
-            lead_receipt: None,
+            lead_receipt: Some(old_result.clone()),
         })
         .unwrap()
     );
@@ -346,10 +378,12 @@ fn retiring_a_director_preserves_local_folds_but_never_links_a_reused_source() {
     reg.replace_director(&old.id, &next, None, None).unwrap();
     reg.remove_agent(&old.id).unwrap();
     let after = state(&reg, &lead.id, vec![source.clone(), old_key.clone()]);
-    assert_eq!(after.read, [source.clone(), old_key.clone()]);
+    assert_eq!(folded(&after, true), [source.clone(), old_key.clone()]);
+    assert!(after.blocks.iter().all(|block| block.link.is_none()));
     let lane = after.lead.unwrap();
     assert_eq!(lane.root_id, next.id);
-    assert!(lane.replies.is_empty() && lane.recent.is_empty());
+    assert_eq!(lane.through_turn, 1);
+    assert!(lane.recent.is_empty());
 
     // The old result is no longer a live lead reply, but its source still
     // disqualifies any assistant alias from inheriting a fold in the new lane.
@@ -368,15 +402,23 @@ fn retiring_a_director_preserves_local_folds_but_never_links_a_reused_source() {
     let after = state(
         &reg,
         &lead.id,
-        vec![source.clone(), old_key.clone(), new_key],
+        vec![source.clone(), old_key.clone(), new_key.clone()],
     );
-    assert_eq!(after.read, [old_key]);
-    let lane = after.lead.unwrap();
-    assert_eq!(lane.replies.len(), 1);
-    assert_eq!(lane.replies[0].reply.id, new_result);
-    assert!(!lane.replies[0].seen);
-    let source_only = state(&reg, &lead.id, vec![source]);
-    assert!(source_only.lead.unwrap().replies.is_empty());
+    assert_eq!(folded(&after, true), [old_key]);
+    assert_eq!(after.lead.unwrap().through_turn, 2);
+    assert!(after.blocks[..2].iter().all(|block| block.link.is_none()));
+    assert_eq!(
+        after.blocks[2],
+        ChatBlockState {
+            key: new_key,
+            seen: None,
+            link: Some(ChatLeadLink {
+                id: new_result,
+                turn: 2,
+                passive_text: None,
+            }),
+        }
+    );
 }
 
 #[test]
@@ -401,21 +443,12 @@ fn invalid_explicit_receipt_rolls_back_the_chat_block_change() {
         .id
         .clone();
 
-    for (key, id, error) in [
-        (
-            assistant("assistant-message"),
-            foreign_delivery,
-            "lead receipt is unavailable in the selected agent's live lane",
-        ),
-        (
-            assistant("other-message"),
-            own_delivery.clone(),
-            "lead receipt does not match the chat block key",
-        ),
+    for (key, receipt) in [
+        (assistant("assistant-message"), Some(foreign_delivery)),
+        (assistant("other-message"), Some(own_delivery.clone())),
         (
             settlement(&DeliveryId("other-delivery".into())),
-            own_delivery.clone(),
-            "lead receipt does not match the chat block key",
+            Some(own_delivery.clone()),
         ),
     ] {
         assert_eq!(
@@ -423,10 +456,10 @@ fn invalid_explicit_receipt_rolls_back_the_chat_block_change() {
                 id: lead.id.clone(),
                 key,
                 seen: true,
-                lead_receipt: Some(id),
+                lead_receipt: receipt,
             })
             .unwrap_err(),
-            error,
+            "expected lead receipt does not match the current chat block",
         );
     }
     let after = state(
@@ -434,9 +467,32 @@ fn invalid_explicit_receipt_rolls_back_the_chat_block_change() {
         &lead.id,
         vec![assistant("assistant-message"), settlement(&own_delivery)],
     );
-    assert!(after.read.is_empty());
-    assert!(after.unread.is_empty());
+    assert!(after.blocks.iter().all(|block| block.seen.is_none()));
     assert!(!after.lead.unwrap().recent[0].seen);
+}
+
+#[test]
+fn explicit_local_intent_cannot_adopt_a_new_lead_receipt() {
+    let (_dir, reg) = temp_registry();
+    let director = root(&reg, "director");
+    let lead = child(&reg, &director, "lead");
+    let key = assistant("assistant-message");
+    let painted = state(&reg, &lead.id, vec![key.clone()]);
+    assert!(painted.blocks[0].link.is_none());
+    settle(&reg, &lead, 1, Some(&key.id));
+    let current = state(&reg, &lead.id, vec![key.clone()]);
+    assert!(current.blocks[0].link.is_some());
+    assert!(
+        reg.set_chat_block_seen(&SetChatBlockSeenParams {
+            id: lead.id.clone(),
+            key: key.clone(),
+            seen: true,
+            lead_receipt: None,
+        })
+        .is_err()
+    );
+    assert_eq!(state(&reg, &lead.id, vec![key]), current);
+    assert_eq!(reg.new_lead_replies(&director.id).unwrap(), [lead.id]);
 }
 
 #[test]
@@ -449,14 +505,13 @@ fn exact_matches_and_recent_fallback_are_bounded_and_ambiguous_ids_do_not_link()
     }
     let page = state(&reg, &lead.id, vec![assistant("source-1")]);
     let lead_state = page.lead.unwrap();
-    assert_eq!(lead_state.replies.len(), 1);
     assert_eq!(
-        lead_state.replies[0]
-            .reply
-            .result
-            .source_message_id
-            .as_deref(),
-        Some("source-1")
+        page.blocks[0].link,
+        Some(ChatLeadLink {
+            id: DeliveryId(format!("{}/1/1", lead.id)),
+            turn: 1,
+            passive_text: Some("reply 1".into()),
+        })
     );
     assert_eq!(lead_state.recent.len(), MAX_CHAT_RECENT_LEAD_REPLIES);
     assert_eq!(
@@ -479,7 +534,7 @@ fn exact_matches_and_recent_fallback_are_bounded_and_ambiguous_ids_do_not_link()
     let duplicate = state(&reg, &lead.id, vec![assistant("duplicate")]);
     let lead_state = duplicate.lead.unwrap();
     assert!(
-        lead_state.replies.is_empty(),
+        duplicate.blocks[0].link.is_none(),
         "ambiguous source IDs are not linked"
     );
     assert_eq!(
@@ -507,8 +562,7 @@ fn exact_matches_and_recent_fallback_are_bounded_and_ambiguous_ids_do_not_link()
         "a hint cannot disambiguate a reused assistant source ID"
     );
     let failed_hint = state(&reg, &lead.id, vec![assistant("duplicate")]);
-    assert!(failed_hint.read.is_empty());
-    assert!(failed_hint.unread.is_empty());
+    assert_eq!(failed_hint.blocks[0].seen, None);
     assert!(
         failed_hint
             .lead
@@ -526,35 +580,165 @@ fn exact_matches_and_recent_fallback_are_bounded_and_ambiguous_ids_do_not_link()
         })
         .unwrap()
     );
-    let keys = duplicate_deliveries.iter().map(settlement).collect();
+    let unique = assistant("source-1");
+    let mut keys: Vec<_> = duplicate_deliveries.iter().map(settlement).collect();
+    keys.extend([assistant("duplicate"), unique.clone()]);
     let after = state(&reg, &lead.id, keys);
-    assert!(
-        after.read.is_empty(),
-        "ambiguous assistant has no settlement alias"
+    assert!(folded(&after, true).is_empty());
+    assert_eq!(
+        folded(&after, false),
+        [assistant("duplicate")],
+        "ambiguous assistant's explicit local fold never applies to settlement keys"
+    );
+    assert_eq!(after.blocks.len(), 4);
+    for (block, delivery) in after.blocks[..2].iter().zip(&duplicate_deliveries) {
+        let link = block.link.as_ref().unwrap();
+        assert_eq!(block.key, settlement(delivery));
+        assert_eq!(&link.id, delivery);
+        assert!(link.passive_text.is_none());
+    }
+    assert!(after.blocks[2].link.is_none());
+    assert_eq!(after.blocks[3].key, unique);
+    assert_eq!(
+        after.blocks[3]
+            .link
+            .as_ref()
+            .unwrap()
+            .passive_text
+            .as_deref(),
+        Some("reply 1")
     );
     assert!(
-        after.unread.is_empty(),
-        "ambiguous assistant has no settlement alias"
-    );
-    assert!(after.lead.unwrap().recent.iter().any(|item| !item.seen));
-    assert!(
-        reg.see_lead_replies(&SeeLeadRepliesParams {
+        !reg.see_lead_replies(&SeeLeadRepliesParams {
             root_id: director.id.clone(),
             lead_id: lead.id.clone(),
             ids: duplicate_deliveries,
         })
         .unwrap(),
-        "ambiguous alias must not suppress legacy receipts"
+        "ambiguous assistant must not grant a passive receipt"
     );
-    let after_automatic = state(&reg, &lead.id, vec![assistant("duplicate")]);
-    assert_eq!(after_automatic.unread, [assistant("duplicate")]);
-    assert!(
-        after_automatic
-            .lead
+}
+
+#[test]
+fn failed_reuse_revokes_old_proof_even_outside_the_lane_and_recent_page() {
+    let (_dir, reg) = temp_registry();
+    let director = root(&reg, "director");
+    let lead = child(&reg, &director, "lead");
+    let source = assistant("old-source");
+    settle(&reg, &lead, 1, Some(&source.id));
+    let delivery = DeliveryId(format!("{}/1/1", lead.id));
+    let exact = settlement(&delivery);
+    let newest = MAX_CHAT_RECENT_LEAD_REPLIES as u64 + 1;
+    for seq in 2..=newest {
+        settle(&reg, &lead, seq, Some(&format!("source-{seq}")));
+    }
+    let snapshot = || state(&reg, &lead.id, vec![source.clone(), exact.clone()]);
+    let before = snapshot();
+    let lane = before.lead.as_ref().unwrap();
+    assert_eq!(lane.through_turn, newest as u32);
+    assert!(lane.recent.iter().all(|item| item.reply.id != delivery));
+    assert_eq!(
+        before.blocks[0]
+            .link
+            .as_ref()
             .unwrap()
-            .recent
-            .iter()
-            .filter(|item| item.reply.result.source_message_id.as_deref() == Some("duplicate"))
-            .all(|item| item.seen)
+            .passive_text
+            .as_deref(),
+        Some("reply 1")
     );
+
+    let seq = newest + 1;
+    let failed = Settlement {
+        status: TurnStatus::Error,
+        error: Some("failed".into()),
+        ..result(seq, Some(&source.id))
+    };
+    reg.settle(&lead, 1, seq, Timestamp(seq), failed, None)
+        .unwrap();
+    let after = snapshot();
+    let after_lane = after.lead.as_ref().unwrap();
+    assert_eq!(after_lane.through_turn, seq as u32);
+    assert_eq!(
+        after_lane.recent, lane.recent,
+        "failed turns are not audit replies"
+    );
+    assert!(after.blocks[0].link.is_none());
+    assert_eq!(after.blocks[1], before.blocks[1]);
+    assert!(
+        !reg.see_lead_replies(&SeeLeadRepliesParams {
+            root_id: director.id.clone(),
+            lead_id: lead.id.clone(),
+            ids: vec![delivery.clone()],
+        })
+        .unwrap(),
+        "previously issued assistant proof cannot mark the old reply"
+    );
+    assert_eq!(snapshot(), after);
+    assert_eq!(
+        reg.new_lead_replies(&director.id).unwrap(),
+        [lead.id.clone()]
+    );
+
+    // The exact settlement remains explicitly readable even though its
+    // assistant source is no longer uniquely certified.
+    assert!(
+        reg.set_chat_block_seen(&SetChatBlockSeenParams {
+            id: lead.id.clone(),
+            key: exact.clone(),
+            seen: true,
+            lead_receipt: Some(delivery),
+        })
+        .unwrap()
+    );
+    let state = state(&reg, &lead.id, vec![source, exact.clone()]);
+    assert_eq!(folded(&state, true), [exact]);
+}
+
+#[test]
+fn source_less_truncated_or_erroneous_replies_never_supply_passive_proof() {
+    let (_dir, reg) = temp_registry();
+    let director = root(&reg, "director");
+    let lead = child(&reg, &director, "lead");
+    let truncated = Settlement {
+        text: "x".repeat(RESULT_TEXT_CAP + 1),
+        ..result(2, Some("truncated"))
+    };
+    let erroneous = Settlement {
+        error: Some("contradictory completed result".into()),
+        ..result(3, Some("error"))
+    };
+    for (seq, payload) in [(1, result(1, None)), (2, truncated), (3, erroneous)] {
+        reg.settle(&lead, 1, seq, Timestamp(seq), payload, None)
+            .unwrap();
+    }
+    let ids: Vec<_> = (1..=3)
+        .map(|seq| DeliveryId(format!("{}/1/{seq}", lead.id)))
+        .collect();
+    let keys: Vec<_> = ids
+        .iter()
+        .map(settlement)
+        .chain([
+            assistant("truncated"),
+            assistant("error"),
+            assistant("reply 1"),
+        ])
+        .collect();
+    let before = state(&reg, &lead.id, keys.clone());
+    assert_eq!(before.blocks.len(), 6);
+    assert!(before.blocks[..5].iter().all(|block| {
+        block
+            .link
+            .as_ref()
+            .is_some_and(|link| link.passive_text.is_none())
+    }));
+    assert!(before.blocks[5].link.is_none());
+    assert!(
+        !reg.see_lead_replies(&SeeLeadRepliesParams {
+            root_id: director.id.clone(),
+            lead_id: lead.id.clone(),
+            ids,
+        })
+        .unwrap()
+    );
+    assert_eq!(state(&reg, &lead.id, keys), before);
 }

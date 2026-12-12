@@ -58,8 +58,9 @@ pub struct LeadReplyHistoryPage {
     pub older_before: Option<DeliveryId>,
 }
 
-/// `project.seeLeadReplies` marks exactly these IDs, atomically and idempotently.
-/// A stale lane or an ID outside it is refused without marking anything.
+/// `project.seeLeadReplies` atomically and idempotently marks the listed IDs
+/// that still qualify for a passive read. A stale lane or an ID outside it is
+/// refused without marking anything. Ineligible receipts in the lane are no-ops.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SeeLeadRepliesParams {

@@ -62,9 +62,8 @@ pub struct SetChatPresentationParams {
     pub all_activity: bool,
 }
 
-/// Exact desired block state and, when uniquely linked, the lead receipt to
-/// update in the same transaction. Only a settlement key or a unique assistant
-/// source can establish the link to a current lead receipt.
+/// Exact desired block state and the expected current lead receipt. The write
+/// is refused if the receipt differs, including a link added since the read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetChatBlockSeenParams {
@@ -75,26 +74,52 @@ pub struct SetChatBlockSeenParams {
     pub lead_receipt: Option<DeliveryId>,
 }
 
-/// Durable owner-only Quiet Chat state. A key in neither `read` nor `unread`
-/// has never been explicitly touched by this API.
+/// Durable owner-only Quiet Chat state, with one answer per deduped requested key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatState {
     pub all_activity: bool,
-    pub read: Vec<ChatBlockKey>,
-    pub unread: Vec<ChatBlockKey>,
+    pub blocks: Vec<ChatBlockState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<ChatLeadState>,
 }
 
-/// Exact lead settlement matches for requested Assistant/Settlement keys, plus
-/// a bounded newest-first fallback page. The two lists may overlap.
+/// State of one exact requested block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatBlockState {
+    pub key: ChatBlockKey,
+    /// None means no explicit fold choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<bool>,
+    /// None means this key has no current lead receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<ChatLeadLink>,
+}
+
+/// Current lead lane with a bounded recent display fallback.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatLeadState {
     pub root_id: AgentId,
-    pub replies: Vec<LeadReplyHistoryItem>,
+    /// Latest settled turn, including failed turns and those outside this lane.
+    /// Zero means this agent has never settled a turn.
+    pub through_turn: u32,
+    /// Newest-first display fallback; never proof of a source or receipt.
     pub recent: Vec<LeadReplyHistoryItem>,
+}
+
+/// A current-lane receipt bound to the exact requested settlement or its
+/// unique assistant source. Both keys can independently link the same receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatLeadLink {
+    pub id: DeliveryId,
+    pub turn: u32,
+    /// Full text for validating a passive read against the painted assistant
+    /// block. Omitted for settlement keys or any ineligible assistant receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_text: Option<String>,
 }
 
 impl ChatBlockKey {

@@ -306,7 +306,7 @@ impl App {
         }
         let book = &self.project_attention;
         let Some(lead) = &book.lead else { return };
-        if self.chat.lead.as_ref() != Some(&lead.root) {
+        if self.chat.lead.as_ref().map(|lead| &lead.root_id) != Some(&lead.root) {
             return;
         }
         let inner = self.hit_rects.transcript_inner;
@@ -334,19 +334,13 @@ impl App {
                 let ContentBlock::Text(content) = &chunk.content else {
                     return None;
                 };
-                let entry = self.exact_assistant_reply(key)?;
-                let reply = &entry.reply;
-                if reply.result.id != lead.id
-                    || book
-                        .layout_only_through
-                        .get(&lead.id)
-                        .is_some_and(|turn| reply.result.turn <= *turn)
-                    || entry.seen
-                    || reply.result.truncated
-                    || reply.result.status != demi_protocol::delivery::TurnStatus::Done
-                    || reply.result.error.is_some()
-                    || book.auto_blocked.contains(&reply.id)
-                    || reply.result.text != content.text
+                let link = self.passive_link(key)?;
+                if book
+                    .layout_only_through
+                    .get(&lead.id)
+                    .is_some_and(|turn| link.turn <= *turn)
+                    || book.auto_blocked.contains(&link.id)
+                    || link.passive_text.as_ref()? != &content.text
                 {
                     return None;
                 }
@@ -380,7 +374,7 @@ impl App {
                 let raw = content.text.chars().filter(|ch| !ch.is_whitespace());
                 (displayed.chars().any(|ch| !ch.is_whitespace())
                     && displayed.chars().filter(|ch| !ch.is_whitespace()).eq(raw))
-                .then(|| reply.id.clone())
+                .then(|| link.id.clone())
             })
             .collect::<BTreeSet<_>>()
             .into_iter()
