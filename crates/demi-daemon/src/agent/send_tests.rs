@@ -72,12 +72,15 @@ async fn tree_actor_rechecks_live_eligibility_before_encoding_or_resetting_idle(
     let (reply, receipt) = oneshot::channel();
     let (skip, skipped) = oneshot::channel();
     w.actor
-        .command(Cmd::IfEligible {
+        .command(Cmd::Rpc {
             command: Box::new(Cmd::Interrupt { reply }),
-            skip,
+            require_eligible: true,
+            rejected: skip,
         })
         .await;
-    assert!(skipped.await.unwrap().contains("no active turn"));
+    assert!(
+        matches!(skipped.await.unwrap(), AdmissionRejection::Skipped(reason) if reason.contains("no active turn"))
+    );
     assert!(receipt.await.is_err());
     assert_eq!(w.actor.idle_since, Some(idle_since));
 
@@ -86,15 +89,18 @@ async fn tree_actor_rechecks_live_eligibility_before_encoding_or_resetting_idle(
     let (reply, receipt) = oneshot::channel();
     let (skip, skipped) = oneshot::channel();
     w.actor
-        .command(Cmd::IfEligible {
+        .command(Cmd::Rpc {
             command: Box::new(Cmd::Compact {
                 instructions: None,
                 reply,
             }),
-            skip,
+            require_eligible: true,
+            rejected: skip,
         })
         .await;
-    assert!(skipped.await.unwrap().contains("not live and idle"));
+    assert!(
+        matches!(skipped.await.unwrap(), AdmissionRejection::Skipped(reason) if reason.contains("not live and idle"))
+    );
     assert!(receipt.await.is_err());
 
     // A registered compact command owns its receipt before a native start
@@ -107,12 +113,15 @@ async fn tree_actor_rechecks_live_eligibility_before_encoding_or_resetting_idle(
     let (reply, receipt) = oneshot::channel();
     let (skip, skipped) = oneshot::channel();
     w.actor
-        .command(Cmd::IfEligible {
+        .command(Cmd::Rpc {
             command: Box::new(Cmd::Interrupt { reply }),
-            skip,
+            require_eligible: true,
+            rejected: skip,
         })
         .await;
-    assert!(skipped.await.unwrap().contains("compacting"));
+    assert!(
+        matches!(skipped.await.unwrap(), AdmissionRejection::Skipped(reason) if reason.contains("compacting"))
+    );
     assert!(receipt.await.is_err());
     assert!(w.encoded.lock().unwrap().is_empty());
     assert!(crate::journal::read_log(&w.journal, 0).unwrap().is_empty());
@@ -122,11 +131,8 @@ async fn tree_actor_rechecks_live_eligibility_before_encoding_or_resetting_idle(
 async fn runtime_distinguishes_actionable_dialogs_from_stale_wait_status() {
     let mut w = ConnectedActor::new("dialog-readiness");
     let a = &mut w.actor;
-    let interrupt = Cmd::Interrupt {
-        reply: oneshot::channel().0,
-    };
     a.status = RunStatus::WaitingInput;
-    assert!(a.tree_ineligibility(&interrupt).is_some());
+    assert!(!a.runtime().tree_interruptible());
     assert!(!a.runtime().holds_deliveries(false));
 
     // A dialog can open at Idle without a turn or a pending write.
@@ -135,7 +141,7 @@ async fn runtime_distinguishes_actionable_dialogs_from_stale_wait_status() {
         open_requests: true,
         ..Default::default()
     }));
-    assert_eq!(a.tree_ineligibility(&interrupt), None);
+    assert!(a.runtime().tree_interruptible());
     let runtime = a.runtime();
     assert!(runtime.holds_deliveries(false));
     assert!(!runtime.busy_for_notifications(false));
@@ -218,9 +224,10 @@ async fn tree_interrupt_returns_held_tail_but_never_invents_a_queue_receipt() {
     let (reply, receipt) = oneshot::channel();
     let (skip, skipped) = oneshot::channel();
     w.actor
-        .command(Cmd::IfEligible {
+        .command(Cmd::Rpc {
             command: Box::new(Cmd::Interrupt { reply }),
-            skip,
+            require_eligible: true,
+            rejected: skip,
         })
         .await;
     assert!(skipped.await.is_err());

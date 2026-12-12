@@ -79,15 +79,19 @@ async fn tree_park_rechecks_idle_evidence_and_never_aborts_active_work() {
         w.actor.status = status;
         let (skip, skipped) = oneshot::channel();
         w.actor
-            .command(Cmd::IfEligible {
+            .command(Cmd::Rpc {
                 command: Box::new(Cmd::Stop {
                     mode: StopMode::Park,
                     reply: oneshot::channel().0,
                 }),
-                skip,
+                require_eligible: true,
+                rejected: skip,
             })
             .await;
-        assert!(skipped.await.is_ok(), "{idle:?} {status:?}");
+        assert!(
+            matches!(skipped.await, Ok(AdmissionRejection::Skipped(_))),
+            "{idle:?} {status:?}"
+        );
         w.assert_not_stopping();
         assert!(w.encoded.lock().unwrap().is_empty());
     }
@@ -95,12 +99,13 @@ async fn tree_park_rechecks_idle_evidence_and_never_aborts_active_work() {
     let (reply, receipt) = oneshot::channel();
     let (skip, skipped) = oneshot::channel();
     w.actor
-        .command(Cmd::IfEligible {
+        .command(Cmd::Rpc {
             command: Box::new(Cmd::Stop {
                 mode: StopMode::Park,
                 reply,
             }),
-            skip,
+            require_eligible: true,
+            rejected: skip,
         })
         .await;
     assert!(skipped.await.is_err());
@@ -143,6 +148,56 @@ async fn tree_park_rechecks_idle_evidence_and_never_aborts_active_work() {
 }
 
 #[tokio::test]
+async fn panel_intent_blocks_idle_park_but_not_kill_or_its_writer_proof() {
+    let mut w = World::new().await;
+    let d = w.actor.d.clone();
+    let id = w.actor.id.clone();
+    assert!(
+        d.reg
+            .begin_panel_intent(&id, w.actor.launch, "panel")
+            .unwrap()
+    );
+    w.elapsed();
+    w.check().await;
+    w.assert_not_stopping();
+
+    let (rejected, rejection) = oneshot::channel();
+    w.actor
+        .command(Cmd::Rpc {
+            command: Box::new(Cmd::Stop {
+                mode: StopMode::Park,
+                reply: oneshot::channel().0,
+            }),
+            require_eligible: true,
+            rejected,
+        })
+        .await;
+    assert_eq!(
+        rejection.await.unwrap(),
+        AdmissionRejection::Skipped("panel job in progress or outcome unknown")
+    );
+    w.assert_not_stopping();
+
+    let (reply, mut receipt) = oneshot::channel();
+    w.actor
+        .command(Cmd::Stop {
+            mode: StopMode::Kill,
+            reply,
+        })
+        .await;
+    assert_eq!(
+        w.actor.record().unwrap().stop_intent.unwrap().mode,
+        StopMode::Kill
+    );
+    assert_eq!(w.read_stdin().await, "");
+    assert!(matches!(
+        receipt.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(d.reg.panel_intent().unwrap().unwrap().2, "panel");
+}
+
+#[tokio::test]
 async fn tree_unpark_declines_a_parked_session_with_pending_external_delivery() {
     let mut w = World::new().await;
     w.actor.conn = None;
@@ -166,14 +221,17 @@ async fn tree_unpark_declines_a_parked_session_with_pending_external_delivery() 
 
     let (skip, skipped) = oneshot::channel();
     w.actor
-        .command(Cmd::IfEligible {
+        .command(Cmd::Rpc {
             command: Box::new(Cmd::Unpark {
                 reply: oneshot::channel().0,
             }),
-            skip,
+            require_eligible: true,
+            rejected: skip,
         })
         .await;
-    assert!(skipped.await.unwrap().contains("pending external delivery"));
+    assert!(
+        matches!(skipped.await.unwrap(), AdmissionRejection::Skipped(reason) if reason.contains("pending external delivery"))
+    );
     assert!(w.actor.d.reg.has_pending_delivery(&id).unwrap());
     assert!(w.actor.d.reg.queue().unwrap().is_empty());
     assert_eq!(
@@ -474,7 +532,12 @@ async fn actor_blockers_reset_confirmed_idle() {
 #[tokio::test]
 async fn actor_does_not_auto_park_over_a_manual_stop() {
     let mut w = World::new().await;
-    w.actor.stop(StopMode::Park, None, None, false).await;
+    w.actor
+        .command(Cmd::Stop {
+            mode: StopMode::Park,
+            reply: oneshot::channel().0,
+        })
+        .await;
     w.elapsed();
     w.check().await;
     assert!(w.actor.idle_since.is_none());

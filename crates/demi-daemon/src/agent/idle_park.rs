@@ -138,7 +138,8 @@ impl Actor {
             Instant::now(),
             self.d.cfg.idle_park_after(),
         );
-        if due {
+        // The timer doesn't pass through Cmd::Stop's admission gate.
+        if due && !self.panel_fenced() {
             let info = AutoPark {
                 idle_minutes: self.d.cfg.idle_park_minutes,
                 at: now(),

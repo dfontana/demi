@@ -1,0 +1,384 @@
+//! Actor-time command admission. Server caller authority, launch reservation,
+//! and the receipts for admitted operations are separate decisions.
+
+use super::{Actor, AttachBeginError, Cmd, DIRECTOR_ATTACH_REFUSAL, reply_error};
+use crate::attach::Lease;
+use crate::registry::AgentRecord;
+use demi_adapters::driver::Idle;
+use demi_protocol::agent::{Lifecycle, Role, RunStatus};
+use demi_protocol::attach::LeaseState;
+use demi_protocol::control::AgentCommand;
+use demi_protocol::daemon::StopMode;
+use std::sync::atomic::Ordering;
+use tokio::sync::oneshot;
+
+pub(super) const ATTACH_LEASE_REFUSAL: &str = "attach lease owns the session";
+const PANEL_REFUSAL: &str = "panel job in progress or outcome unknown";
+const PANEL_STOP_REFUSAL: &str =
+    "panel job in progress or outcome unknown; settle or stop its writer";
+
+#[derive(Clone, Copy)]
+pub(super) enum AttachGate {
+    Allow,
+    // While a default attach waits, answer native dialogs or interrupt them
+    // and the active turn. Neither operation may cross the stdin cutoff.
+    WhileWaiting,
+    Refuse(&'static str),
+    BuiltinCommands,
+    PanelUnavailable,
+}
+
+#[derive(Clone, Copy)]
+enum PanelGate {
+    Allow,
+    Refuse(&'static str),
+    Repair,
+}
+
+#[derive(Clone, Copy)]
+enum TreeCheck {
+    Resume,
+    Interrupt,
+    Compact,
+    Park,
+    Unpark,
+}
+
+#[derive(Clone, Copy)]
+enum TreeGate {
+    Unsupported,
+    Optional(TreeCheck),
+    Required(TreeCheck),
+}
+
+pub(super) struct Policy {
+    pub(super) attach: AttachGate,
+    panel: PanelGate,
+    tree: TreeGate,
+    passive: bool,
+}
+
+impl Policy {
+    fn new(attach: AttachGate, panel: PanelGate, tree: TreeGate) -> Self {
+        Self {
+            attach,
+            panel,
+            tree,
+            passive: false,
+        }
+    }
+
+    fn passive(mut self) -> Self {
+        self.passive = true;
+        self
+    }
+}
+
+impl Cmd {
+    /// Every operation declares both fences and its guarded lifecycle access
+    /// here. In particular, plain Park is not idle Tree Park, and plain
+    /// repair Resume cannot use the Tree path.
+    pub(super) fn policy(&self) -> Policy {
+        use TreeGate::{Optional, Required, Unsupported};
+        let lease = AttachGate::Refuse(ATTACH_LEASE_REFUSAL);
+        let fenced = PanelGate::Refuse(PANEL_REFUSAL);
+        let settle_writer = PanelGate::Refuse(PANEL_STOP_REFUSAL);
+        use AttachGate::{Allow, WhileWaiting};
+        let panel_ok = PanelGate::Allow;
+        match self {
+            // A trusted launch reservation is executed before either fence.
+            Self::Admitted(_) => Policy::new(Allow, panel_ok, Unsupported),
+            // Panel dispatch itself considers the fence according to query kind.
+            Self::Panel { .. } => {
+                Policy::new(AttachGate::PanelUnavailable, panel_ok, Unsupported).passive()
+            }
+            Self::Transcript { .. } => Policy::new(Allow, panel_ok, Unsupported).passive(),
+            Self::AttachBegin { .. } => Policy::new(Allow, settle_writer, Unsupported),
+            Self::AttachEnd { .. } | Self::AttachRelease { .. } => {
+                Policy::new(Allow, panel_ok, Unsupported)
+            }
+            Self::Commands { .. } => {
+                Policy::new(AttachGate::BuiltinCommands, panel_ok, Unsupported)
+            }
+            Self::Models { .. } | Self::Remove { .. } => Policy::new(lease, panel_ok, Unsupported),
+            Self::Stop {
+                mode: StopMode::Kill,
+                ..
+            } => Policy::new(lease, panel_ok, Unsupported),
+            Self::Stop {
+                mode: StopMode::Park,
+                ..
+            } => Policy::new(lease, settle_writer, Optional(TreeCheck::Park)),
+            Self::Resume { repair: true, .. } => Policy::new(lease, PanelGate::Repair, Unsupported),
+            Self::Resume { repair: false, .. } => {
+                Policy::new(lease, fenced, Optional(TreeCheck::Resume))
+            }
+            Self::Unpark { .. } => Policy::new(lease, fenced, Required(TreeCheck::Unpark)),
+            Self::Interrupt { .. } => {
+                Policy::new(WhileWaiting, fenced, Optional(TreeCheck::Interrupt))
+            }
+            Self::Compact { .. } => Policy::new(lease, fenced, Optional(TreeCheck::Compact)),
+            Self::Respond { .. } => Policy::new(WhileWaiting, fenced, Unsupported),
+            Self::RetireDirector { .. } => Policy::new(
+                AttachGate::Refuse(DIRECTOR_ATTACH_REFUSAL),
+                fenced,
+                Unsupported,
+            ),
+            Self::Send { .. }
+            | Self::Dequeue { .. }
+            | Self::Configure { .. }
+            | Self::Control { .. }
+            | Self::Deliver { .. } => Policy::new(lease, fenced, Unsupported),
+            Self::Rpc { .. } => unreachable!("unwrap the RPC envelope before command admission"),
+        }
+    }
+
+    /// Consume only commands answered by the lease gate. Bypasses retain
+    /// their sender and payload for ordinary command handling.
+    pub(super) fn admit_attach(
+        self,
+        gate: AttachGate,
+        lease: Option<&Lease>,
+        attach_closed: bool,
+        rejected: &mut Option<oneshot::Sender<AdmissionRejection>>,
+        builtin_commands: impl FnOnce() -> Vec<AgentCommand>,
+    ) -> Option<Self> {
+        let Some(lease) = lease.filter(|lease| lease.active()) else {
+            return Some(self);
+        };
+        match gate {
+            AttachGate::Allow => return Some(self),
+            AttachGate::WhileWaiting
+                if !attach_closed && lease.status.state == LeaseState::Releasing =>
+            {
+                return Some(self);
+            }
+            AttachGate::WhileWaiting => self.reject(ATTACH_LEASE_REFUSAL, rejected),
+            AttachGate::Refuse(reason) => self.reject(reason, rejected),
+            AttachGate::BuiltinCommands => {
+                let Self::Commands { reply } = self else {
+                    unreachable!()
+                };
+                let _ = reply.send(Ok(builtin_commands()));
+            }
+            AttachGate::PanelUnavailable => {
+                let Self::Panel { query, .. } = self else {
+                    unreachable!()
+                };
+                query.reply.send(crate::panel::refused(
+                    demi_protocol::panel::PanelRefusal::Unavailable,
+                ));
+            }
+        }
+        None
+    }
+
+    fn reject(
+        self,
+        reason: &'static str,
+        rejected: &mut Option<oneshot::Sender<AdmissionRejection>>,
+    ) {
+        // Attach Begin already has a typed no-admission reply and its own RPC code.
+        if let Self::AttachBegin { reply, .. } = self {
+            let _ = reply.send(Err(AttachBeginError::NotAdmitted(reason.into())));
+            return;
+        }
+        if let Some(rejected) = rejected.take() {
+            // The caller sees proof only if it receives this value, never on
+            // receipt failure or if a handler returns a matching string.
+            let _ = rejected.send(AdmissionRejection::Refused(reason));
+            return;
+        }
+        // In-daemon raw commands use their existing replies. These arms route
+        // a decision to differently typed replies; policy is above.
+        match self {
+            Self::Send { reply, .. } => reply_error(reply, reason),
+            Self::Interrupt { reply } | Self::Dequeue { reply } => reply_error(reply, reason),
+            Self::Deliver { reply, .. }
+            | Self::RetireDirector { reply }
+            | Self::Respond { reply, .. }
+            | Self::Resume { reply, .. }
+            | Self::Stop { reply, .. } => reply_error(reply, reason),
+            Self::Remove { reply, .. } => reply_error(reply, reason),
+            Self::Unpark { reply } => reply_error(reply, reason),
+            Self::Compact { reply, .. } => reply_error(reply, reason),
+            Self::Configure { reply, .. } => reply_error(reply, reason),
+            Self::Models { reply } => reply_error(reply, reason),
+            Self::Control { reply, .. } => reply_error(reply, reason),
+            _ => unreachable!("no untyped refusal reply for this operation"),
+        }
+    }
+}
+
+/// Proof sent by the admission gates before an operation can take effect.
+/// Never sent from the admitted handler's receipt or transport paths.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AdmissionRejection {
+    Skipped(&'static str),
+    Refused(&'static str),
+}
+
+impl Actor {
+    pub(super) fn panel_fenced(&self) -> bool {
+        crate::panel::fenced(&self.d, &self.id).unwrap_or(true)
+    }
+
+    pub(super) async fn command(&mut self, envelope: Cmd) {
+        let (c, guarded, mut rejected) = match envelope {
+            Cmd::Rpc {
+                command,
+                require_eligible,
+                rejected,
+            } => (*command, require_eligible, Some(rejected)),
+            c => (c, false, None),
+        };
+        let policy = c.policy();
+        if guarded && let Some(reason) = self.tree_ineligibility(policy.tree) {
+            let _ = rejected
+                .expect("Tree operations enter through the RPC envelope")
+                .send(AdmissionRejection::Skipped(reason));
+            return;
+        }
+        if let Cmd::Admitted(intent) = c {
+            if let Err(e) = self
+                .execute_launch(intent, super::launch::LaunchPrompts::All)
+                .await
+            {
+                self.fail(e);
+            }
+            return;
+        }
+        // Even refused control work breaks continuous idleness; a Tree skip
+        // or passive transcript/panel traffic does not.
+        if !policy.passive {
+            self.idle_since = None;
+        }
+        let Some(c) = c.admit_attach(
+            policy.attach,
+            self.attach.lease.as_ref(),
+            self.attach.closed,
+            &mut rejected,
+            || self.d.cfg.harness.builtin_commands(),
+        ) else {
+            return;
+        };
+        let fenced = self.panel_fenced();
+        if fenced
+            && let Some(reason) = match policy.panel {
+                PanelGate::Allow => None,
+                PanelGate::Refuse(reason) => Some(reason),
+                PanelGate::Repair
+                    if self.conn.is_none()
+                        && crate::panel::repairable(&self.d, &self.id, self.launch) =>
+                {
+                    None
+                }
+                PanelGate::Repair => Some(PANEL_REFUSAL),
+            }
+        {
+            c.reject(reason, &mut rejected);
+            return;
+        }
+        if !guarded && matches!(policy.tree, TreeGate::Required(_)) {
+            c.reject("unpark requires Tree eligibility", &mut rejected);
+            return;
+        }
+        drop(rejected);
+        self.run_command(c, guarded, fenced).await;
+    }
+
+    fn tree_ineligibility(&self, gate: TreeGate) -> Option<&'static str> {
+        let check = match gate {
+            TreeGate::Optional(check) | TreeGate::Required(check) => check,
+            TreeGate::Unsupported => return Some("not a guarded Tree operation"),
+        };
+        let runtime = self.runtime();
+        if self.d.closing() || runtime.writer_in_transition() {
+            return Some("agent is stopping or changing writers");
+        }
+        let Ok(record) = self.record() else {
+            return Some("agent is no longer registered");
+        };
+        match check {
+            TreeCheck::Resume => {
+                return (self.conn.is_some() || !record.lifecycle.eligible_for_bulk_resume())
+                    .then_some(
+                        "agent is no longer interrupted or rate-limited with no live writer",
+                    );
+            }
+            TreeCheck::Unpark => return self.tree_unpark_ineligibility(&record),
+            _ => {}
+        }
+        if record.lifecycle != Lifecycle::Running
+            || self.conn.is_none()
+            || !self.rpc_live.load(Ordering::Relaxed)
+        {
+            return Some("agent has no live headless writer");
+        }
+        if runtime.compacting {
+            return Some("agent is compacting");
+        }
+        match check {
+            TreeCheck::Interrupt => (!runtime.tree_interruptible())
+                .then_some("agent has no active turn or native input"),
+            TreeCheck::Compact => (runtime.status != RunStatus::Idle
+                || runtime.compaction_queued
+                || !runtime.new_turn_barriers_clear())
+            .then_some("agent is not live and idle with input barriers clear"),
+            TreeCheck::Park => self.tree_park_ineligibility(&record),
+            TreeCheck::Resume | TreeCheck::Unpark => unreachable!(),
+        }
+    }
+
+    fn tree_park_ineligibility(&self, record: &AgentRecord) -> Option<&'static str> {
+        if record.role != Role::Worker {
+            Some("directors never park")
+        } else if self.panel_fenced() {
+            Some(PANEL_REFUSAL)
+        } else if !self.pending_prompts.is_empty() {
+            Some("agent has pending input")
+        } else {
+            match self.auto_park_idle() {
+                Some(Idle::Confirmed) => None,
+                Some(_) => Some("harness has not confirmed idle; wait for it to settle"),
+                None => Some("agent is not settled idle with input and delivery barriers clear"),
+            }
+        }
+    }
+
+    fn tree_unpark_ineligibility(&self, rec: &AgentRecord) -> Option<&'static str> {
+        if !matches!(rec.lifecycle, Lifecycle::Parked { .. })
+            || rec.role != Role::Worker
+            || self.conn.is_some()
+            || self.rpc_live.load(Ordering::Relaxed)
+        {
+            return Some("agent is not parked without a live writer");
+        }
+        // A native Park can cancel a first dispatch while it waits for
+        // admission. Send/Resume still owe spec.task at launch zero. Never
+        // advance that generation with an empty launch intent.
+        if self.launch == 0 {
+            return Some(if rec.spec.task.is_some() {
+                "agent has not launched its original task; use Send or Resume"
+            } else {
+                "agent has not launched a session; use Send or Resume"
+            });
+        }
+        if !matches!(self.d.reg.lease(&self.id), Ok(lease) if lease.as_ref().is_none_or(|lease| !lease.active()))
+            || !matches!(self.d.writer_busy(&self.id), Ok(false))
+        {
+            return Some("session writer or attach lease has not been proved clear");
+        }
+        if self.panel_fenced() {
+            return Some(PANEL_REFUSAL);
+        }
+        if !matches!(self.d.reg.open_requests(Some(&self.id)), Ok(requests) if requests.is_empty())
+            || !matches!(self.d.reg.has_pending_delivery(&self.id), Ok(false))
+        {
+            return Some(
+                "agent has open requests or pending external delivery, or they could not be checked",
+            );
+        }
+        None
+    }
+}

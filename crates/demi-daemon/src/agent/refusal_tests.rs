@@ -1,4 +1,6 @@
-//! The attach lease gate: which commands it answers, and with what.
+//! Admission gates: which commands they answer, in what order, and with what proof.
+use super::connected_actor::ConnectedActor;
+use super::policy::ATTACH_LEASE_REFUSAL;
 use super::*;
 use demi_protocol::acp::{CreateElicitationResponse, ElicitationAction};
 use demi_protocol::control::CommandAction;
@@ -33,6 +35,16 @@ fn leases() -> Vec<Option<Lease>> {
     ]
 }
 
+fn admit_attach(
+    command: Cmd,
+    lease: Option<&Lease>,
+    closed: bool,
+    builtin_commands: impl FnOnce() -> Vec<AgentCommand>,
+) -> Option<Cmd> {
+    let gate = command.policy().attach;
+    command.admit_attach(gate, lease, closed, &mut None, builtin_commands)
+}
+
 fn no_commands() -> Vec<AgentCommand> {
     panic!("builtin commands must only be requested for Commands under an active lease")
 }
@@ -65,17 +77,13 @@ fn check_cmd<T>(
                     .as_ref()
                     .is_some_and(|l| l.status.state == LeaseState::Releasing);
             let (tx, mut rx) = oneshot::channel();
-            let result = build(tx).refuse_during_attach(lease.as_ref(), closed, no_commands);
+            let result = admit_attach(build(tx), lease.as_ref(), closed, no_commands);
             if active && !(waiting && allowed_during_wait) {
                 assert!(result.is_none());
                 assert_error(&mut rx, expected);
                 let (tx, rx) = oneshot::channel();
                 drop(rx);
-                assert!(
-                    build(tx)
-                        .refuse_during_attach(lease.as_ref(), closed, no_commands)
-                        .is_none()
-                );
+                assert!(admit_attach(build(tx), lease.as_ref(), closed, no_commands).is_none());
             } else {
                 assert_preserved(result, &mut rx);
             }
@@ -120,11 +128,20 @@ fn respond(reply: oneshot::Sender<Result<()>>) -> Cmd {
 }
 
 #[test]
+fn cmd_interrupt_can_end_release_wait_only_before_close() {
+    check_cmd(|reply| Cmd::Interrupt { reply }, true, ATTACH_LEASE_REFUSAL);
+}
+
+#[test]
 fn cmd_respond_can_answer_release_wait_only_before_close() {
     check_cmd(respond, true, ATTACH_LEASE_REFUSAL);
     let (tx, mut rx) = oneshot::channel();
-    let command =
-        respond(tx).refuse_during_attach(Some(&lease(LeaseState::Releasing)), false, no_commands);
+    let command = admit_attach(
+        respond(tx),
+        Some(&lease(LeaseState::Releasing)),
+        false,
+        no_commands,
+    );
     let Some(Cmd::Respond {
         request_id,
         native_id,
@@ -158,11 +175,10 @@ fn cmd_commands_returns_builtins_only_while_lease_active() {
         for closed in [false, true] {
             let active = lease.as_ref().is_some_and(Lease::active);
             let (tx, mut rx) = oneshot::channel();
-            let command =
-                Cmd::Commands { reply: tx }.refuse_during_attach(lease.as_ref(), closed, || {
-                    assert!(active);
-                    builtins.clone()
-                });
+            let command = admit_attach(Cmd::Commands { reply: tx }, lease.as_ref(), closed, || {
+                assert!(active);
+                builtins.clone()
+            });
             if active {
                 assert!(command.is_none());
                 assert_eq!(rx.try_recv().unwrap().unwrap(), builtins);
@@ -170,9 +186,10 @@ fn cmd_commands_returns_builtins_only_while_lease_active() {
                 let (tx, rx) = oneshot::channel();
                 drop(rx);
                 assert!(
-                    Cmd::Commands { reply: tx }
-                        .refuse_during_attach(lease.as_ref(), closed, || builtins.clone(),)
-                        .is_none()
+                    admit_attach(Cmd::Commands { reply: tx }, lease.as_ref(), closed, || {
+                        builtins.clone()
+                    })
+                    .is_none()
                 );
             } else {
                 assert_preserved(command, &mut rx);
@@ -185,7 +202,7 @@ fn check_bypass<T>(build: impl Fn(oneshot::Sender<T>) -> Cmd) {
     for lease in leases() {
         for closed in [false, true] {
             let (tx, mut rx) = oneshot::channel();
-            let command = build(tx).refuse_during_attach(lease.as_ref(), closed, no_commands);
+            let command = admit_attach(build(tx), lease.as_ref(), closed, no_commands);
             assert_preserved(command, &mut rx);
         }
     }
@@ -198,4 +215,136 @@ fn cmd_transcript_bypasses_refusal() {
         limit: 10,
         reply,
     });
+}
+
+fn rpc_command(
+    command: Cmd,
+    require_eligible: bool,
+) -> (Cmd, oneshot::Receiver<AdmissionRejection>) {
+    let (rejected, rejection) = oneshot::channel();
+    (
+        Cmd::Rpc {
+            command: Box::new(command),
+            require_eligible,
+            rejected,
+        },
+        rejection,
+    )
+}
+
+#[tokio::test]
+async fn tree_skip_precedes_idle_reset_and_attach_precedes_the_panel_fence() {
+    let mut w = ConnectedActor::new("fenced");
+    let a = &mut w.actor;
+    a.attach.lease = Some(lease(LeaseState::Releasing));
+    assert!(
+        a.d.reg
+            .begin_panel_intent(&a.id, a.launch, "panel")
+            .unwrap()
+    );
+    a.status = RunStatus::Thinking;
+    let idle = Some(Instant::now());
+    a.idle_since = idle;
+
+    let (reply, receipt) = oneshot::channel();
+    let (cmd, rejected) = rpc_command(Cmd::Interrupt { reply }, true);
+    a.command(cmd).await;
+    assert_eq!(
+        rejected.await.unwrap(),
+        AdmissionRejection::Skipped("agent is stopping or changing writers")
+    );
+    assert!(receipt.await.is_err());
+    assert_eq!(a.idle_since, idle);
+
+    let (reply, page) = oneshot::channel();
+    a.command(Cmd::Transcript {
+        before: None,
+        limit: 6,
+        reply,
+    })
+    .await;
+    assert!(page.await.unwrap().is_some());
+    assert_eq!(a.idle_since, idle);
+
+    let (cmd, rejected) = rpc_command(
+        Cmd::Stop {
+            mode: StopMode::Kill,
+            reply: oneshot::channel().0,
+        },
+        false,
+    );
+    a.command(cmd).await;
+    assert_eq!(
+        rejected.await.unwrap(),
+        AdmissionRejection::Refused(ATTACH_LEASE_REFUSAL)
+    );
+    assert!(a.stopping.is_none());
+    assert_eq!(a.idle_since, None);
+
+    for (closed, reason) in [
+        (false, "panel job in progress or outcome unknown"),
+        (true, ATTACH_LEASE_REFUSAL),
+    ] {
+        a.attach.closed = closed;
+        let (reply, receipt) = oneshot::channel();
+        let (cmd, rejected) = rpc_command(Cmd::Interrupt { reply }, false);
+        a.command(cmd).await;
+        assert_eq!(rejected.await.unwrap(), AdmissionRejection::Refused(reason));
+        assert!(receipt.await.is_err());
+    }
+    assert!(w.encoded.lock().unwrap().is_empty());
+    assert!(crate::journal::read_log(&w.journal, 0).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn repair_may_cross_the_panel_gate_only_for_its_dormant_generation() {
+    for (live, matching_generation) in [(true, true), (false, false), (false, true)] {
+        let mut w = ConnectedActor::new("repair");
+        let a = &mut w.actor;
+        if !live {
+            a.conn = None;
+            a.rpc_live.store(false, Ordering::Relaxed);
+            a.d.reg
+                .set_lifecycle(&a.id, &Lifecycle::Interrupted { reason: None })
+                .unwrap();
+        }
+        let panel_launch = if matching_generation {
+            a.launch
+        } else {
+            a.launch + 1
+        };
+        assert!(
+            a.d.reg
+                .begin_panel_intent(&a.id, panel_launch, "panel")
+                .unwrap()
+        );
+        let (reply, receipt) = oneshot::channel();
+        let (cmd, rejected) = rpc_command(
+            Cmd::Resume {
+                repair: true,
+                reply,
+            },
+            false,
+        );
+        a.command(cmd).await;
+        if !live && matching_generation {
+            // Passing the gate isn't proof that the writer can be repaired.
+            // This fixture supplies no proof, so the handler still won't launch.
+            assert!(rejected.await.is_err());
+            assert_eq!(
+                receipt.await.unwrap().unwrap_err(),
+                "panel job lacks settlement or exact writer proof"
+            );
+        } else {
+            assert_eq!(
+                rejected.await.unwrap(),
+                AdmissionRejection::Refused("panel job in progress or outcome unknown")
+            );
+            assert!(receipt.await.is_err());
+        }
+        assert_eq!(a.d.reg.panel_intent().unwrap().unwrap().1, panel_launch);
+        assert!(a.d.reg.queue().unwrap().is_empty());
+        assert_eq!(a.d.reg.latest_launch(&a.id).unwrap().unwrap().n, 1);
+        assert!(w.encoded.lock().unwrap().is_empty());
+    }
 }

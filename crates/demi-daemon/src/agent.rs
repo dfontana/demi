@@ -9,6 +9,7 @@ mod idle_park;
 mod launch;
 mod lease;
 mod log;
+mod policy;
 #[cfg(test)]
 mod refusal_tests;
 mod ring;
@@ -20,6 +21,7 @@ mod stdio;
 mod stop;
 
 use control::PendingControl;
+pub use policy::AdmissionRejection;
 pub use ring::Ring;
 use stdio::{PipeEvent, Stdio, WriteTag};
 
@@ -32,8 +34,8 @@ use crate::admission::{LaunchIntent, Prompt};
 use crate::attach::Lease;
 use crate::history::Live;
 use demi_adapters::command::HarnessCommand;
-use demi_adapters::driver::{Driver, Idle};
-use demi_protocol::agent::{AutoPark, Lifecycle, Role, RunStatus};
+use demi_adapters::driver::Driver;
+use demi_protocol::agent::{AutoPark, Lifecycle, RunStatus};
 use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
@@ -73,7 +75,6 @@ const PI_EXITED_BEFORE_REPLY: &str = "Pi exited before replying";
 const AGENT_NOT_RUNNING: &str = "the agent is not running";
 const AGENT_STOPPING: &str = "the agent is stopping";
 const DELIVERY_ACK_REFUSAL: &str = "harness cannot acknowledge deliveries";
-const ATTACH_LEASE_REFUSAL: &str = "attach lease owns the session";
 const DIRECTOR_ATTACH_REFUSAL: &str =
     "director has an active attach lease; return it to Demi before replacing its session";
 
@@ -112,11 +113,12 @@ pub enum Cmd {
         query: Box<crate::panel::Query>,
     },
     Admitted(LaunchIntent),
-    /// Only owner Tree mutations may be wrapped. A skip is sent before any
-    /// effect; admitted work uses the mutation's receipt.
-    IfEligible {
+    /// RPC admission reports a proven rejection separately from the command's
+    /// existing receipt, which can fail or be lost even after a mutation.
+    Rpc {
         command: Box<Cmd>,
-        skip: oneshot::Sender<&'static str>,
+        require_eligible: bool,
+        rejected: oneshot::Sender<AdmissionRejection>,
     },
     /// Result push: completes only at a correlated harness receipt.
     Deliver {
@@ -200,54 +202,6 @@ pub enum Cmd {
         action: AgentControl,
         reply: oneshot::Sender<Result<AgentControlResult>>,
     },
-}
-
-impl Cmd {
-    /// Consume only commands answered by the active lease gate. Bypasses
-    /// retain their sender and payload for ordinary command handling.
-    fn refuse_during_attach(
-        self,
-        lease: Option<&Lease>,
-        attach_closed: bool,
-        builtin_commands: impl FnOnce() -> Vec<AgentCommand>,
-    ) -> Option<Self> {
-        let Some(lease) = lease.filter(|lease| lease.active()) else {
-            return Some(self);
-        };
-        let during_wait = !attach_closed && lease.status.state == LeaseState::Releasing;
-        let error = ATTACH_LEASE_REFUSAL;
-        match self {
-            c @ (Self::Admitted(_)
-            | Self::AttachBegin { .. }
-            | Self::AttachEnd { .. }
-            | Self::AttachRelease { .. }
-            | Self::Transcript { .. }) => return Some(c),
-            c @ (Self::Respond { .. } | Self::Interrupt { .. }) if during_wait => return Some(c),
-            Self::Panel { query, .. } => {
-                query.reply.send(crate::panel::refused(
-                    demi_protocol::panel::PanelRefusal::Unavailable,
-                ));
-            }
-            Self::Send { reply, .. } => reply_error(reply, error),
-            Self::Commands { reply } => {
-                let _ = reply.send(Ok(builtin_commands()));
-            }
-            Self::Remove { reply, .. } => reply_error(reply, error),
-            Self::Interrupt { reply } | Self::Dequeue { reply } => reply_error(reply, error),
-            Self::RetireDirector { reply } => reply_error(reply, DIRECTOR_ATTACH_REFUSAL),
-            Self::Deliver { reply, .. }
-            | Self::Respond { reply, .. }
-            | Self::Stop { reply, .. }
-            | Self::Resume { reply, .. } => reply_error(reply, error),
-            Self::Unpark { reply } => reply_error(reply, error),
-            Self::Compact { reply, .. } => reply_error(reply, error),
-            Self::Configure { reply, .. } => reply_error(reply, error),
-            Self::Models { reply } => reply_error(reply, error),
-            Self::Control { reply, .. } => reply_error(reply, error),
-            Self::IfEligible { .. } => unreachable!("unwrapped before lease gate"),
-        }
-        None
-    }
 }
 
 /// How the actor begins.
@@ -882,156 +836,7 @@ impl Actor {
 
     // ---- commands -------------------------------------------------------
 
-    fn tree_ineligibility(&self, command: &Cmd) -> Option<&'static str> {
-        if !matches!(
-            command,
-            Cmd::Resume { repair: false, .. }
-                | Cmd::Interrupt { .. }
-                | Cmd::Compact { .. }
-                | Cmd::Stop {
-                    mode: StopMode::Park,
-                    ..
-                }
-                | Cmd::Unpark { .. }
-        ) {
-            return Some("not a guarded Tree operation");
-        }
-        let runtime = self.runtime();
-        if self.d.closing() || runtime.writer_in_transition() {
-            return Some("agent is stopping or changing writers");
-        }
-        let Ok(record) = self.record() else {
-            return Some("agent is no longer registered");
-        };
-        if matches!(command, Cmd::Resume { .. }) {
-            return (self.conn.is_some() || !record.lifecycle.eligible_for_bulk_resume())
-                .then_some("agent is no longer interrupted or rate-limited with no live writer");
-        }
-        if matches!(command, Cmd::Unpark { .. }) {
-            return self.tree_unpark_ineligibility(&record);
-        }
-        if record.lifecycle != Lifecycle::Running
-            || self.conn.is_none()
-            || !self.rpc_live.load(Ordering::Relaxed)
-        {
-            return Some("agent has no live headless writer");
-        }
-        if runtime.compacting {
-            return Some("agent is compacting");
-        }
-        match command {
-            Cmd::Interrupt { .. } => (!runtime.tree_interruptible())
-                .then_some("agent has no active turn or native input"),
-            Cmd::Compact { .. } => (runtime.status != RunStatus::Idle
-                || runtime.compaction_queued
-                || !runtime.new_turn_barriers_clear())
-            .then_some("agent is not live and idle with input barriers clear"),
-            Cmd::Stop {
-                mode: StopMode::Park,
-                ..
-            } => {
-                if record.role != Role::Worker {
-                    Some("directors never park")
-                } else if crate::panel::fenced(&self.d, &self.id).unwrap_or(true) {
-                    Some("panel job in progress or outcome unknown")
-                } else if !self.pending_prompts.is_empty() {
-                    Some("agent has pending input")
-                } else {
-                    match self.auto_park_idle() {
-                        Some(Idle::Confirmed) => None,
-                        Some(_) => Some("harness has not confirmed idle; wait for it to settle"),
-                        None => {
-                            Some("agent is not settled idle with input and delivery barriers clear")
-                        }
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    async fn command(&mut self, c: Cmd) {
-        let (c, guarded) = match c {
-            Cmd::IfEligible { command, skip } => {
-                if let Some(reason) = self.tree_ineligibility(&command) {
-                    let _ = skip.send(reason);
-                    return;
-                }
-                (*command, true)
-            }
-            c => (c, false),
-        };
-        if let Cmd::Admitted(intent) = c {
-            if let Err(e) = self
-                .execute_launch(intent, launch::LaunchPrompts::All)
-                .await
-            {
-                self.fail(e);
-            }
-            return;
-        }
-        // Control work (including future result-delivery commands) breaks
-        // continuous idleness. A passive transcript page does not.
-        if !matches!(&c, Cmd::Transcript { .. } | Cmd::Panel { .. }) {
-            self.idle_since = None;
-        }
-        // While a default attach waits, dialogs stay answerable and an
-        // interrupt ends the wait early, like `force`.
-        let Some(c) =
-            c.refuse_during_attach(self.attach.lease.as_ref(), self.attach.closed, || {
-                self.d.cfg.harness.builtin_commands()
-            })
-        else {
-            return;
-        };
-        // Serialize possible effects and competing writer lifecycle/control.
-        // Kill remains available, but only a positive writer proof releases an
-        // unknown effect. Reading a snapshot is not an interrupt or a send.
-        let fenced = crate::panel::fenced(&self.d, &self.id).unwrap_or(true);
-        let c = if fenced {
-            match c {
-                Cmd::Send { reply, .. } => {
-                    return reply_error(reply, "panel job in progress or outcome unknown");
-                }
-                Cmd::Interrupt { reply } | Cmd::Dequeue { reply } => {
-                    return reply_error(reply, "panel job in progress or outcome unknown");
-                }
-                c @ Cmd::Resume { repair: true, .. }
-                    if self.conn.is_none()
-                        && crate::panel::repairable(&self.d, &self.id, self.launch) =>
-                {
-                    c
-                }
-                Cmd::Unpark { reply } => {
-                    return reply_error(reply, "panel job in progress or outcome unknown");
-                }
-                Cmd::Deliver { reply, .. }
-                | Cmd::RetireDirector { reply }
-                | Cmd::Resume { reply, .. }
-                | Cmd::Respond { reply, .. } => {
-                    return reply_error(reply, "panel job in progress or outcome unknown");
-                }
-                Cmd::Configure { reply, .. } => {
-                    return reply_error(reply, "panel job in progress or outcome unknown");
-                }
-                Cmd::Compact { reply, .. } => {
-                    return reply_error(reply, "panel job in progress or outcome unknown");
-                }
-                Cmd::Control { reply, .. } => {
-                    return reply_error(reply, "panel job in progress or outcome unknown");
-                }
-                Cmd::AttachBegin { reply, .. } => {
-                    let _ = reply.send(Err(AttachBeginError::NotAdmitted(
-                        "panel job in progress or outcome unknown; settle or stop its writer"
-                            .into(),
-                    )));
-                    return;
-                }
-                c => c,
-            }
-        } else {
-            c
-        };
+    async fn run_command(&mut self, c: Cmd, guarded: bool, fenced: bool) {
         match c {
             Cmd::Panel { target, query } => {
                 let live = self.conn.is_some()
@@ -1043,7 +848,7 @@ impl Actor {
                 let panel_available = !fenced && !self.attach.awaiting_hydrate;
                 crate::panel::dispatch(&self.d, target, *query, self.launch, live, panel_available);
             }
-            Cmd::Admitted(_) | Cmd::IfEligible { .. } => unreachable!(),
+            Cmd::Admitted(_) | Cmd::Rpc { .. } => unreachable!(),
             Cmd::Deliver {
                 text,
                 provenance,
@@ -1115,12 +920,7 @@ impl Actor {
             }
             Cmd::Stop { mode, reply } => self.stop(mode, None, Some(reply), guarded).await,
             Cmd::Unpark { reply } => {
-                let result = if guarded {
-                    self.unpark().await
-                } else {
-                    Err("unpark requires Tree eligibility".into())
-                };
-                let _ = reply.send(result);
+                let _ = reply.send(self.unpark().await);
             }
             Cmd::RetireDirector { reply } => self.retire_director(reply).await,
             Cmd::Resume { repair, reply } => {

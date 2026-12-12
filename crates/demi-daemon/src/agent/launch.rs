@@ -9,7 +9,7 @@ use crate::util::{Result, ctx};
 use crate::{attach, guard, workspace};
 use demi_adapters::command::HarnessCommand;
 use demi_adapters::driver::Driver;
-use demi_protocol::agent::{Lifecycle, Role, RunStatus, WorkspaceReq};
+use demi_protocol::agent::{Lifecycle, RunStatus, WorkspaceReq};
 use demi_protocol::attach::LeaseState;
 use demi_protocol::daemon::{Disposition, UnparkResult};
 use demi_protocol::ids::Cursor;
@@ -184,42 +184,6 @@ impl Actor {
             return Err(error);
         }
         Ok(true)
-    }
-
-    pub(super) fn tree_unpark_ineligibility(&self, rec: &AgentRecord) -> Option<&'static str> {
-        if !matches!(rec.lifecycle, Lifecycle::Parked { .. })
-            || rec.role != Role::Worker
-            || self.conn.is_some()
-            || self.rpc_live.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Some("agent is not parked without a live writer");
-        }
-        // A native Park can cancel a first dispatch while it waits for
-        // admission. Send/Resume still owe spec.task at launch zero. Never
-        // advance that generation with an empty launch intent.
-        if self.launch == 0 {
-            return Some(if rec.spec.task.is_some() {
-                "agent has not launched its original task; use Send or Resume"
-            } else {
-                "agent has not launched a session; use Send or Resume"
-            });
-        }
-        if !matches!(self.d.reg.lease(&self.id), Ok(lease) if lease.as_ref().is_none_or(|lease| !lease.active()))
-            || !matches!(self.d.writer_busy(&self.id), Ok(false))
-        {
-            return Some("session writer or attach lease has not been proved clear");
-        }
-        if crate::panel::fenced(&self.d, &self.id).unwrap_or(true) {
-            return Some("panel job in progress or outcome unknown");
-        }
-        if !matches!(self.d.reg.open_requests(Some(&self.id)), Ok(requests) if requests.is_empty())
-            || !matches!(self.d.reg.has_pending_delivery(&self.id), Ok(false))
-        {
-            return Some(
-                "agent has open requests or pending external delivery, or they could not be checked",
-            );
-        }
-        None
     }
 
     pub(super) async fn unpark(&mut self) -> Result<UnparkResult> {

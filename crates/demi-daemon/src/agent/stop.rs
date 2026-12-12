@@ -60,16 +60,6 @@ impl Actor {
         guarded_park: bool,
     ) {
         if mode == StopMode::Park {
-            if crate::panel::fenced(&self.d, &self.id).unwrap_or(true) {
-                answer(
-                    reply,
-                    Err(
-                        "panel job in progress or outcome unknown; settle or stop its writer"
-                            .into(),
-                    ),
-                );
-                return;
-            }
             match self.record() {
                 Ok(record) if record.role == Role::Director => {
                     answer(

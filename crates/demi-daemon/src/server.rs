@@ -42,7 +42,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::agent::{AttachBeginError, AttachReleaseError, Cmd};
+use crate::agent::{AdmissionRejection, AttachBeginError, AttachReleaseError, Cmd};
 use crate::board_rpc;
 use crate::daemon::Daemon;
 use crate::registry::{AgentRecord, ChatWriteError, RequestState, WorkspaceRecord};
@@ -686,7 +686,10 @@ impl Refusal for String {
 impl Refusal for AttachBeginError {
     fn into_rpc(self) -> RpcError {
         match self {
-            Self::NotAdmitted(reason) => RpcError::new(RpcError::ATTACH_NOT_ADMITTED, reason),
+            Self::NotAdmitted(reason) => RpcError {
+                no_effect: Some(NoEffect::Refused),
+                ..RpcError::new(RpcError::ATTACH_NOT_ADMITTED, reason)
+            },
             Self::Unconfirmed(reason) => refused(reason),
         }
     }
@@ -694,14 +697,21 @@ impl Refusal for AttachBeginError {
 
 impl Refusal for AttachReleaseError {
     fn into_rpc(self) -> RpcError {
-        let code = match &self {
-            Self::NoActiveLease => RpcError::ATTACH_NO_ACTIVE_LEASE,
-            Self::TooLate => RpcError::ATTACH_TOO_LATE,
-            Self::SessionLocked { .. } => RpcError::ATTACH_SESSION_LOCKED,
-            Self::ZmxSessionLive { .. } => RpcError::ATTACH_ZMX_SESSION_LIVE,
-            Self::LeaseLost | Self::ProofUnavailable(_) => RpcError::REFUSED,
+        let (code, evidence) = match &self {
+            Self::NoActiveLease => (RpcError::ATTACH_NO_ACTIVE_LEASE, Some(NoEffect::Refused)),
+            Self::TooLate => (RpcError::ATTACH_TOO_LATE, Some(NoEffect::Refused)),
+            Self::SessionLocked { .. } => {
+                (RpcError::ATTACH_SESSION_LOCKED, Some(NoEffect::Refused))
+            }
+            Self::ZmxSessionLive { .. } => {
+                (RpcError::ATTACH_ZMX_SESSION_LIVE, Some(NoEffect::Refused))
+            }
+            Self::LeaseLost | Self::ProofUnavailable(_) => (RpcError::REFUSED, None),
         };
-        RpcError::new(code, self.to_string())
+        RpcError {
+            no_effect: evidence,
+            ..RpcError::new(code, self.to_string())
+        }
     }
 }
 
@@ -711,38 +721,38 @@ async fn ask<T, E: Refusal>(
     id: &AgentId,
     make: impl FnOnce(oneshot::Sender<std::result::Result<T, E>>) -> Cmd,
 ) -> std::result::Result<T, RpcError> {
-    let h = d
-        .handle(id)
-        .map_err(|e| no_effect(NoEffect::NotAttempted, e))?;
-    let (tx, rx) = oneshot::channel();
-    h.tx.send(make(tx))
-        .map_err(|_| no_effect(NoEffect::NotAttempted, "agent task ended"))?;
-    // The command entered the actor mailbox. A dropped reply may follow a write.
-    rx.await
-        .map_err(|_| refused("agent task ended"))?
-        .map_err(Refusal::into_rpc)
+    ask_eligible(d, id, false, make).await
 }
 
-/// Keep definite pre-effect skips separate from errors (including a lost
-/// actor reply after a write). Never infer a skip from a transport error.
-async fn ask_eligible<T>(
+async fn ask_eligible<T, E: Refusal>(
     d: &Arc<Daemon>,
     id: &AgentId,
     require_eligible: bool,
-    make: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Cmd,
+    make: impl FnOnce(oneshot::Sender<Result<T, E>>) -> Cmd,
 ) -> Result<T, RpcError> {
-    if !require_eligible {
-        return ask(d, id, make).await;
-    }
-    let (skip, skipped) = oneshot::channel();
-    let receipt = ask(d, id, |reply| Cmd::IfEligible {
+    let h = d
+        .handle(id)
+        .map_err(|e| no_effect(NoEffect::NotAttempted, e))?;
+    let (reply, receipt) = oneshot::channel();
+    let (rejected, rejection) = oneshot::channel();
+    h.tx.send(Cmd::Rpc {
         command: Box::new(make(reply)),
-        skip,
-    });
-    let (receipt, skipped) = tokio::join!(receipt, skipped);
-    match skipped {
-        Ok(reason) => Err(RpcError::new(RpcError::NOT_ELIGIBLE, reason)),
-        Err(_) => receipt,
+        require_eligible,
+        rejected,
+    })
+    .map_err(|_| no_effect(NoEffect::NotAttempted, "agent task ended"))?;
+
+    // Only a positive gate result can distinguish a rejection from a
+    // command whose existing receipt was lost after it entered the mailbox.
+    let (receipt, rejection) = tokio::join!(receipt, rejection);
+    match rejection {
+        Ok(AdmissionRejection::Skipped(reason)) => {
+            Err(RpcError::new(RpcError::NOT_ELIGIBLE, reason))
+        }
+        Ok(AdmissionRejection::Refused(reason)) => Err(no_effect(NoEffect::Refused, reason)),
+        Err(_) => receipt
+            .map_err(|_| refused("agent task ended"))?
+            .map_err(Refusal::into_rpc),
     }
 }
 
@@ -1842,17 +1852,35 @@ mod tests {
         for (id, outcome) in [
             (3, None),
             (4, Some(Err(closed.message.clone()))),
-            (5, Some(Ok(Disposition::Sent))),
+            (
+                5,
+                Some(Err("panel job in progress or outcome unknown".into())),
+            ),
+            (6, Some(Ok(Disposition::Sent))),
         ] {
             let expect_receipt = matches!(outcome, Some(Ok(_)));
+            let expected_message = outcome
+                .as_ref()
+                .and_then(|result| result.as_ref().err())
+                .unwrap_or(&closed.message)
+                .clone();
             let (response, ()) = tokio::join!(rpc(&mut client, send(id)), async {
                 let cmd = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
                     .await
                     .expect("expected to receive the input")
                     .unwrap();
-                let Cmd::Send { text, reply, .. } = cmd else {
+                let Cmd::Rpc {
+                    command,
+                    require_eligible: false,
+                    rejected,
+                } = cmd
+                else {
+                    panic!("expected ordinary actor RPC admission");
+                };
+                let Cmd::Send { text, reply, .. } = *command else {
                     panic!("expected a send command");
                 };
+                drop(rejected);
                 assert_eq!(text, "owner text");
                 if let Some(outcome) = outcome {
                     reply.send(outcome).unwrap();
@@ -1864,11 +1892,118 @@ mod tests {
             } else {
                 let error = response.error.unwrap();
                 assert_eq!(error.code, closed.code);
-                assert_eq!(error.message, closed.message);
+                assert_eq!(error.message, expected_message);
                 assert_eq!(error.no_effect(), None);
             }
         }
 
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn actor_panel_refusals_have_evidence_on_the_wire() {
+        use crate::daemon::test_support::{record, scratch_daemon};
+        use demi_protocol::agent::Lifecycle;
+
+        let (temp, d) = scratch_daemon();
+        let mut target = record("panel-target".into());
+        target.lifecycle = Lifecycle::Interrupted { reason: None };
+        d.reg.insert_agent(&target).unwrap();
+        d.reg.insert_launch(&target.id, 1).unwrap();
+        assert!(
+            d.reg
+                .begin_panel_intent(&target.id, 1, "pending-job")
+                .unwrap()
+        );
+        let mut attached = record("attached-target".into());
+        attached.lifecycle = Lifecycle::Attached;
+        d.reg.insert_agent(&attached).unwrap();
+        // The fixture has no zmx command, so the watcher cannot conclude
+        // the attached writer exited. The existing active lease stays intact.
+        let mut lease = crate::attach::Lease::new(&d.cfg, &attached, false);
+        lease.status.state = demi_protocol::attach::LeaseState::Attached;
+        d.reg.save_lease(&attached.id, &lease).unwrap();
+        let (server, mut client) = connected_rpc(d.clone(), temp.path().join("panel.sock")).await;
+        assert!(
+            rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":0, "method":rpc_method::HELLO,
+                "params":{"client":"tui", "protocolVersion":PROTOCOL_VERSION}}),
+            )
+            .await
+            .error
+            .is_none()
+        );
+
+        for (index, (method, params, code, message)) in [
+            (
+                rpc_method::AGENTS_SEND,
+                json!({"id":target.id, "text":"owner text"}),
+                RpcError::REFUSED,
+                "panel job in progress or outcome unknown",
+            ),
+            (
+                rpc_method::AGENTS_RESUME,
+                json!({"id":target.id}),
+                RpcError::REFUSED,
+                "panel job in progress or outcome unknown",
+            ),
+            // Eligible to resume, but the panel still refuses it. A Tree
+            // request cannot use the owner-only repair exception.
+            (
+                rpc_method::AGENTS_RESUME,
+                json!({"id":target.id, "repair":true, "requireEligible":true}),
+                RpcError::REFUSED,
+                "panel job in progress or outcome unknown",
+            ),
+            (
+                rpc_method::AGENTS_STOP,
+                json!({"id":target.id, "mode":"park"}),
+                RpcError::REFUSED,
+                "panel job in progress or outcome unknown; settle or stop its writer",
+            ),
+            (
+                rpc_method::ATTACH_BEGIN,
+                json!({"id":target.id}),
+                RpcError::ATTACH_NOT_ADMITTED,
+                "panel job in progress or outcome unknown; settle or stop its writer",
+            ),
+            (
+                rpc_method::ATTACH_RELEASE,
+                json!({"id":target.id}),
+                RpcError::ATTACH_NO_ACTIVE_LEASE,
+                "no active attach lease",
+            ),
+            (
+                rpc_method::AGENTS_SEND,
+                json!({"id":attached.id, "text":"owner text"}),
+                RpcError::REFUSED,
+                "attach lease owns the session",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let response = rpc(
+                &mut client,
+                json!({"jsonrpc":"2.0", "id":index + 1, "method":method, "params":params}),
+            )
+            .await;
+            let error = response.error.expect(method);
+            assert_eq!(error.code, code, "{method}");
+            assert_eq!(error.message, message, "{method}");
+            assert_eq!(error.no_effect, Some(NoEffect::Refused), "{method}");
+        }
+        assert_eq!(
+            d.reg.require_agent(&target.id).unwrap().lifecycle,
+            target.lifecycle
+        );
+        assert!(d.reg.held_prompts(&target.id).unwrap().is_empty());
+        assert!(d.reg.queue().unwrap().is_empty());
+        assert!(d.reg.lease(&target.id).unwrap().is_none());
+        assert!(d.reg.lease(&attached.id).unwrap().unwrap().active());
+        assert_eq!(d.reg.panel_intent().unwrap().unwrap().2, "pending-job");
         drop(client);
         server.await.unwrap();
     }
