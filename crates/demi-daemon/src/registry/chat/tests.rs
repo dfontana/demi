@@ -675,8 +675,8 @@ fn failed_reuse_revokes_old_proof_even_outside_the_lane_and_recent_page() {
     );
     assert_eq!(snapshot(), after);
     assert_eq!(
-        reg.new_lead_replies(&director.id).unwrap(),
-        [lead.id.clone()]
+        reg.new_lead_replies(&director.id).unwrap().as_slice(),
+        std::slice::from_ref(&lead.id)
     );
 
     // The exact settlement remains explicitly readable even though its
