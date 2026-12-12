@@ -23,7 +23,7 @@ use demi_protocol::daemon::{
     TuiPresence,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
-use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams, WaitResult};
+use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams};
 use demi_protocol::history::{RemoveParams, RemoveWorkspace, TranscriptParams};
 use demi_protocol::ids::{AgentId, Cursor};
 
@@ -44,7 +44,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::agent::{AttachBeginError, AttachReleaseError, Cmd};
 use crate::board_rpc;
 use crate::daemon::Daemon;
-use crate::registry::{AgentRecord, DeliveryState, RequestState, WorkspaceRecord};
+use crate::registry::{AgentRecord, RequestState, WorkspaceRecord};
 
 const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -72,9 +72,10 @@ fn ack_bridge(
     if !live_bridge {
         return Err(refused("only a live bridge may acknowledge claims"));
     }
-    if !crate::delivery::acknowledge_bridge_batch(pending, token) {
-        return Err(refused("unknown, stale or foreign bridge claim token"));
-    }
+    let batch = pending
+        .remove(token)
+        .ok_or_else(|| refused("unknown, stale or foreign bridge claim token"))?;
+    batch.accept();
     Ok(json!({}))
 }
 
@@ -150,7 +151,7 @@ fn response(id: Value, result: RpcResult) -> String {
 struct Out {
     text: String,
     panel: Option<crate::panel::WireFence>,
-    claim: Option<crate::delivery::Claim>,
+    claim: Option<crate::delivery::WaitClaim>,
 }
 impl From<String> for Out {
     fn from(text: String) -> Self {
@@ -193,7 +194,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 break;
             }
             if let Some(claim) = claim
-                && let Err(e) = claim.commit(DeliveryState::Claimed)
+                && let Err(e) = claim.commit()
             {
                 eprintln!("demid: wait claim: {e}");
             }
@@ -503,19 +504,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                         let message = match result {
                             Ok(claim) => Out {
                                 panel: None,
-                                text: response(
-                                    id,
-                                    ok(WaitResult {
-                                        rendered_results: demi_protocol::envelope::format_results(
-                                            &claim.deliveries,
-                                        ),
-                                        deliveries: claim.deliveries.clone(),
-                                        owner_message: claim.owner_message,
-                                        project_result: caller
-                                            .as_ref()
-                                            .and_then(|root| claim.project_result(root)),
-                                    }),
-                                ),
+                                text: response(id, ok(claim.result(caller.as_ref()))),
                                 claim: Some(claim),
                             },
                             Err(e) => response(id, Err(e)).into(),
@@ -543,6 +532,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
         t.abort();
     }
     drop(registration);
+    drop(bridge_rx);
     drop(bridge_acks);
     // Cancellation drops queued claims; disconnected waits never consume them.
     writer.abort();

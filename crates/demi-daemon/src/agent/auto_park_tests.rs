@@ -4,7 +4,6 @@ use super::*;
 use crate::agent::connected_actor::ConnectedActor;
 use crate::daemon::test_support::{FakeDriver, question, record, settle};
 use crate::journal::Journal;
-use crate::registry::DeliveryState;
 use demi_protocol::delivery::{TurnStatus, WaitParams};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
@@ -311,7 +310,7 @@ async fn actor_waits_for_reserved_results_and_pending_request_routes_before_park
     )
     .await
     .unwrap();
-    assert_eq!(claim.deliveries.len(), 1);
+    assert_eq!(claim.deliveries().len(), 1);
     for idle in [Idle::Confirmed, Idle::Unconfirmed] {
         w.idle(idle);
         w.elapsed();
@@ -319,8 +318,7 @@ async fn actor_waits_for_reserved_results_and_pending_request_routes_before_park
         w.assert_blocked();
         assert!(w.encoded.lock().unwrap().is_empty());
     }
-    claim.commit(DeliveryState::Claimed).unwrap();
-    drop(claim);
+    claim.commit().unwrap();
 
     let request = question("question", &child.id, 1);
     w.actor.d.reg.open_request(&request, 1).unwrap();

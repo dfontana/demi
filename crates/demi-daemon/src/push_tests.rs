@@ -596,7 +596,6 @@ async fn check_through_idle_settle(d: &Daemon, now: &mut Instant) {
 
 #[tokio::test]
 async fn ntfy_deep_work_and_unclaimed_result_block_idle_until_the_exact_owner_claim() {
-    use crate::registry::DeliveryState;
     use demi_protocol::delivery::WaitParams;
     use demi_protocol::ids::DeliveryId;
 
@@ -662,7 +661,7 @@ async fn ntfy_deep_work_and_unclaimed_result_block_idle_until_the_exact_owner_cl
     )
     .await
     .unwrap();
-    assert_eq!(claim.deliveries, [owed]);
+    assert_eq!(claim.deliveries(), [owed]);
     assert!(!claim.owner_message);
     assert!(d.reg.has_pending_delivery(&parent.id).unwrap());
     check_through_idle_settle(&d, &mut now).await;
@@ -671,8 +670,7 @@ async fn ntfy_deep_work_and_unclaimed_result_block_idle_until_the_exact_owner_cl
         "reservation alone does not release idle"
     );
 
-    claim.commit(DeliveryState::Claimed).unwrap();
-    drop(claim);
+    claim.commit().unwrap();
     assert!(!d.reg.has_pending_delivery(&parent.id).unwrap());
     // No row_changed or extra root turn: only the periodic check sees the
     // completed claim. The new candidate must honor the real debounce.
