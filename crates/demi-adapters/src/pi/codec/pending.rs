@@ -585,17 +585,18 @@ impl PendingPrompts {
             (p.origin.is_some() || p.text.as_ref().is_some_and(|t| texts.contains(t)))
                 && !matches.iter().any(|m| m.as_ref() == Some(id))
         });
+        // With no positional evidence, a transformed unmatched prompt
+        // could account for any literal in this lane, even an exact hit.
+        if unexplained {
+            return Vec::new();
+        }
         texts
             .into_iter()
             .zip(matches)
             .map(|(text, id)| Row {
                 text,
                 before_poll: false,
-                source: match id {
-                    Some(id) => Source::Prompt(id),
-                    None if unexplained => Source::Uncertain,
-                    None => Source::Native,
-                },
+                source: id.map_or(Source::Native, Source::Prompt),
             })
             .collect()
     }

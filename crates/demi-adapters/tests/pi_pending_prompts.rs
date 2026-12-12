@@ -490,6 +490,20 @@ fn clear_is_correlated_and_does_not_return_transformed_or_ambiguous_text_as_owne
 }
 
 #[test]
+fn a_partial_clear_without_a_snapshot_does_not_reassign_a_rewritten_prompt() {
+    let mut c = codec();
+    send(&mut c, "d1", "steer", "before rewrite", Some(Origin::Agent));
+    receipt(&mut c, "d1", "queued");
+    send(&mut c, "d2", "steer", "literal", Some(Origin::Human));
+    receipt(&mut c, "d2", "queued");
+    clearing(&mut c, "d3");
+    let out = clear(&mut c, "d3", true, &["literal"], &[]);
+    assert!(accepted(&out).is_empty(), "{out:?}");
+    assert!(cleared_owner(&out).is_empty(), "{out:?}");
+    assert!(matches!(out.last(), Some(Output::QueueClearFailed(_))));
+}
+
+#[test]
 fn failed_clear_does_not_cancel_or_return_live_rows() {
     let mut c = codec();
     send(&mut c, "d1", "steer", "same", Some(Origin::Agent));
