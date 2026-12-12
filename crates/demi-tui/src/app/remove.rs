@@ -299,6 +299,9 @@ impl App {
         };
         let ok = result.is_ok();
         let lines = match result {
+            Err(OperationError::NotAttempted(error)) => {
+                vec![format!("Delete {name} not attempted: {error}")]
+            }
             Err(OperationError::Refused(error)) => vec![format!("{name} was not deleted: {error}")],
             Err(OperationError::Unconfirmed(error)) => {
                 self.recovery(

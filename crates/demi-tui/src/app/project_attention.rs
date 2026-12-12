@@ -7,8 +7,7 @@ use demi_protocol::ids::{AgentId, DeliveryId};
 use demi_protocol::project::{MAX_LEAD_REPLY_BATCH, SeeLeadRepliesParams};
 use ratatui::layout::Rect;
 
-use super::board::safe_inline;
-use super::{App, Focus, Hydration, InputOwner, Link, message::Severity};
+use super::{App, Focus, Hydration, InputOwner, Link, OperationError, OperationResult};
 use crate::worker::Work;
 
 pub(super) const PROJECT_HISTORY_GAP: &str = "History incomplete";
@@ -31,7 +30,7 @@ pub(super) struct ProjectAttention {
     /// Layout actions don't rearm receipts for replies that were already
     /// known. A later settlement while this chat is away is still new.
     layout_only_through: BTreeMap<AgentId, u32>,
-    /// Do not retry a write whose outcome was uncertain.
+    /// A failed write does not re-arm a passive receipt for the same reply.
     auto_blocked: HashSet<DeliveryId>,
 }
 
@@ -183,23 +182,29 @@ impl App {
     pub(super) fn project_receipt_done(
         &mut self,
         params: SeeLeadRepliesParams,
-        result: Result<(), String>,
+        result: OperationResult<()>,
     ) {
         self.clear_passive_receipt();
         self.project_attention.due_roots.insert(params.root_id);
-        if result.is_ok() {
-            if self.transcript.agent.as_ref() == Some(&params.lead_id) {
+        match result {
+            Ok(()) if self.transcript.agent.as_ref() == Some(&params.lead_id) => {
                 self.confirm_passive_receipts(params.ids);
             }
-        } else if let Err(error) = result {
-            self.project_attention.auto_blocked.extend(params.ids);
-            self.notice(
-                Severity::Warning,
-                format!(
-                    "Seen receipt uncertain: {}. Not retried.",
-                    safe_inline(&error)
-                ),
-            );
+            Ok(()) => {}
+            Err(error) => {
+                self.project_attention.auto_blocked.extend(params.ids);
+                if !matches!(&error, OperationError::NotAttempted(_))
+                    && self.transcript.agent.as_ref() == Some(&params.lead_id)
+                {
+                    self.refresh_chat();
+                }
+                self.chat_operation_error(
+                    "seen receipt",
+                    params.lead_id,
+                    error,
+                    "Check the project’s New badge and the lead’s current reply.",
+                );
+            }
         }
         self.dirty = true;
     }

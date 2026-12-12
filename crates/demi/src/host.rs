@@ -14,7 +14,7 @@ use demi_protocol::control::{
     CompactResult, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    DirectorCreateParams, Disposition, EligibleParams, Empty, IdParams, InterruptResult,
+    DirectorCreateParams, Disposition, EligibleParams, Empty, IdParams, InterruptResult, NoEffect,
     Notification, RequestsListParams, ResumeParams, RpcError, SendMode, SpawnResult, StopMode,
     SubscribeParams, TREE_ELIGIBILITY_CAPABILITY, TREE_PARK_CAPABILITY,
     TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams, UnparkResult, method,
@@ -55,7 +55,9 @@ impl TuiHost {
 
     fn rpc<T>(&mut self, call: impl FnOnce(&mut Client) -> CallResult<T>) -> Result<T> {
         self.operation(call).map_err(|error| match error {
-            OperationError::Refused(error) | OperationError::Unconfirmed(error) => error,
+            OperationError::NotAttempted(error)
+            | OperationError::Refused(error)
+            | OperationError::Unconfirmed(error) => error,
         })
     }
 
@@ -64,12 +66,13 @@ impl TuiHost {
         call: impl FnOnce(&mut Client) -> CallResult<T>,
     ) -> OperationResult<T> {
         if self.client.is_none() {
-            let mut client = Client::connect_tui(&self.paths).map_err(OperationError::Refused)?;
+            let mut client =
+                Client::connect_tui(&self.paths).map_err(OperationError::NotAttempted)?;
             if let Some(presence) = &self.presence {
                 // The operation hasn't been attempted until presence is set.
                 client
                     .presence(presence.clone())
-                    .map_err(|error| OperationError::Refused(error.to_string()))?;
+                    .map_err(|error| OperationError::NotAttempted(error.to_string()))?;
             }
             self.client = Some(client);
         }
@@ -87,7 +90,7 @@ impl TuiHost {
 
 fn require_lead_replies(client: &Client) -> CallResult<()> {
     if !client.has_capability(project::CAPABILITY) {
-        return Err(CallError::message(
+        return Err(CallError::not_attempted(
             "Lead reply attention unavailable (daemon does not advertise project.lead-replies.v1)",
         ));
     }
@@ -96,46 +99,53 @@ fn require_lead_replies(client: &Client) -> CallResult<()> {
 
 fn require_quiet_chat(client: &Client) -> CallResult<()> {
     if !client.has_capability(chat::CAPABILITY) {
-        return Err(CallError::message(
+        return Err(CallError::not_attempted(
             "This daemon does not support durable Quiet Chat state",
         ));
     }
     Ok(())
 }
 
-/// The daemon's generic REFUSED includes the actor reply channel closing
-/// after dispatch. Only a typed pre-dispatch rejection proves no effect.
-fn operation_error(error: CallError) -> OperationError {
-    match error.code() {
-        Some(RpcError::INVALID_PARAMS | RpcError::METHOD_NOT_FOUND | RpcError::VERSION) => {
-            OperationError::Refused(error.into())
-        }
-        _ => OperationError::Unconfirmed(error.into()),
+/// Use positive evidence from the RPC boundary. Neither error text nor
+/// a generic daemon refusal tells us whether the actor ran the command.
+pub(super) fn operation_error(error: CallError) -> OperationError {
+    match error.no_effect() {
+        Some(NoEffect::NotAttempted) => OperationError::NotAttempted(error.into()),
+        Some(NoEffect::Refused) => OperationError::Refused(error.into()),
+        None => OperationError::Unconfirmed(error.into()),
     }
 }
 
 /// One-shot calls have no command-worker state or shared connection.
 struct TuiReceiptTransport(Paths);
 
+impl TuiReceiptTransport {
+    fn connect(&self) -> OperationResult<Client> {
+        Client::connect_tui(&self.0).map_err(OperationError::NotAttempted)
+    }
+}
+
 impl demi_tui::ReceiptTransport for TuiReceiptTransport {
     fn send(&self, id: AgentId, text: String, mode: SendMode) -> OperationResult<Disposition> {
-        let mut client = Client::connect_tui(&self.0).map_err(OperationError::Refused)?;
+        let mut client = self.connect()?;
         client.send(id, text, mode).map_err(operation_error)
     }
 
     fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult> {
-        let mut client = Client::connect_tui(&self.0).map_err(OperationError::Refused)?;
+        let mut client = self.connect()?;
         client.compact(id, instructions).map_err(operation_error)
     }
 
     fn tree_target(&self, operation: TreeOperation, id: AgentId) -> OperationResult<TreeReceipt> {
-        let mut client = Client::connect_tui(&self.0).map_err(OperationError::Refused)?;
+        let mut client = self.connect()?;
         let capability = match operation {
             TreeOperation::Park | TreeOperation::Unpark => TREE_PARK_CAPABILITY,
             _ => TREE_ELIGIBILITY_CAPABILITY,
         };
         if !client.has_capability(capability) {
-            return Err("Tree operations unavailable on this daemon".into());
+            return Err(OperationError::NotAttempted(
+                "Tree operations unavailable on this daemon".into(),
+            ));
         }
         fn guarded<T>(target: T) -> EligibleParams<T> {
             EligibleParams {
@@ -332,8 +342,8 @@ impl demi_tui::Host for TuiHost {
         })
     }
 
-    fn set_chat_block_seen(&mut self, params: SetChatBlockSeenParams) -> Result<()> {
-        self.rpc(|c| {
+    fn set_chat_block_seen(&mut self, params: SetChatBlockSeenParams) -> OperationResult<()> {
+        self.operation(|c| {
             require_quiet_chat(c)?;
             c.request::<_, demi_protocol::daemon::Empty>(
                 demi_protocol::daemon::method::CHAT_SET_BLOCK_SEEN,
@@ -344,8 +354,8 @@ impl demi_tui::Host for TuiHost {
         })
     }
 
-    fn set_chat_presentation(&mut self, params: SetChatPresentationParams) -> Result<()> {
-        self.rpc(|c| {
+    fn set_chat_presentation(&mut self, params: SetChatPresentationParams) -> OperationResult<()> {
+        self.operation(|c| {
             require_quiet_chat(c)?;
             c.request::<_, demi_protocol::daemon::Empty>(
                 demi_protocol::daemon::method::CHAT_SET_PRESENTATION,
@@ -356,8 +366,8 @@ impl demi_tui::Host for TuiHost {
         })
     }
 
-    fn see_lead_replies(&mut self, params: SeeLeadRepliesParams) -> Result<()> {
-        self.rpc(|c| {
+    fn see_lead_replies(&mut self, params: SeeLeadRepliesParams) -> OperationResult<()> {
+        self.operation(|c| {
             require_lead_replies(c)?;
             c.request::<_, demi_protocol::daemon::Empty>(
                 demi_protocol::daemon::method::PROJECT_SEE_LEAD_REPLIES,

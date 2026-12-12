@@ -3,6 +3,7 @@
 //! The UI never joins these threads: an unresponsive host must not trap
 //! terminal cleanup.
 use std::collections::{BTreeMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Arc, Mutex,
     mpsc::{self, Receiver, Sender, SyncSender},
@@ -148,7 +149,7 @@ pub(crate) enum Completion {
     },
     SawLeadReplies {
         params: SeeLeadRepliesParams,
-        result: Result<(), String>,
+        result: OperationResult<()>,
     },
     ChatState {
         request: ChatStateRequest,
@@ -156,11 +157,11 @@ pub(crate) enum Completion {
     },
     SetChatBlockSeen {
         params: SetChatBlockSeenParams,
-        result: Result<(), String>,
+        result: OperationResult<()>,
     },
     SetChatPresentation {
         params: SetChatPresentationParams,
-        result: Result<(), String>,
+        result: OperationResult<()>,
     },
     Hydrated {
         id: AgentId,
@@ -268,6 +269,23 @@ fn spawn_named(
         .map_err(|e| format!("start {purpose}: {e}"))
 }
 
+/// Report a lost receipt using the same completion as the call itself. The
+/// command worker retires after a panic instead of reusing the failed Host.
+fn run_operation<T>(
+    failed: &mut bool,
+    call: impl FnOnce() -> OperationResult<T>,
+) -> OperationResult<T> {
+    if *failed {
+        return Err(OperationError::NotAttempted("Host worker stopped".into()));
+    }
+    catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|_| {
+        *failed = true;
+        Err(OperationError::Unconfirmed(
+            "Host worker stopped without an operation receipt".into(),
+        ))
+    })
+}
+
 impl Worker {
     pub(crate) fn start(mut host: impl Host + Send + 'static) -> Result<Self, String> {
         let (commands, rx) = mpsc::sync_channel(1);
@@ -275,6 +293,7 @@ impl Worker {
         let receipt_transport = Arc::new(host.receipt_transport());
         let finished = tx.clone();
         spawn_named("demi-host", "host worker", move || {
+            let mut failed = false;
             while let Ok(work) = rx.recv() {
                 let reply = match work {
                     Work::Subscribe(since) => Completion::Subscribed(host.subscribe(since)),
@@ -282,7 +301,9 @@ impl Worker {
                     Work::DirectorCreate { name, repo_keys } => Completion::DirectorCreated {
                         requested_name: name.clone(),
                         requested_repo_keys: repo_keys.clone(),
-                        result: host.director_create(name, repo_keys),
+                        result: run_operation(&mut failed, || {
+                            host.director_create(name, repo_keys)
+                        }),
                     },
                     Work::DirectorRepos(generation) => {
                         Completion::DirectorRepos(generation, host.director_repos())
@@ -303,7 +324,9 @@ impl Worker {
                         root,
                     },
                     Work::SeeLeadReplies(params) => Completion::SawLeadReplies {
-                        result: host.see_lead_replies(params.clone()),
+                        result: run_operation(&mut failed, || {
+                            host.see_lead_replies(params.clone())
+                        }),
                         params,
                     },
                     Work::ChatState(request) => Completion::ChatState {
@@ -311,11 +334,15 @@ impl Worker {
                         request,
                     },
                     Work::SetChatBlockSeen(params) => Completion::SetChatBlockSeen {
-                        result: host.set_chat_block_seen(params.clone()),
+                        result: run_operation(&mut failed, || {
+                            host.set_chat_block_seen(params.clone())
+                        }),
                         params,
                     },
                     Work::SetChatPresentation(params) => Completion::SetChatPresentation {
-                        result: host.set_chat_presentation(params.clone()),
+                        result: run_operation(&mut failed, || {
+                            host.set_chat_presentation(params.clone())
+                        }),
                         params,
                     },
                     Work::Hydrate { id, visit, before } => {
@@ -331,15 +358,15 @@ impl Worker {
                         unreachable!("receipt work does not enter the command mailbox")
                     }
                     Work::Interrupt(id) => Completion::Interrupted {
-                        result: host.interrupt(&id),
+                        result: run_operation(&mut failed, || host.interrupt(&id)),
                         id,
                     },
                     Work::Dequeue(id) => Completion::Dequeued {
-                        result: host.dequeue(&id),
+                        result: run_operation(&mut failed, || host.dequeue(&id)),
                         id,
                     },
                     Work::Stop { id, mode, before } => Completion::Stopped {
-                        result: host.stop(&id, mode),
+                        result: run_operation(&mut failed, || host.stop(&id, mode)),
                         id,
                         mode,
                         before,
@@ -347,13 +374,14 @@ impl Worker {
                     Work::Resume { ids, repair } => Completion::Resumed(
                         ids.into_iter()
                             .map(|id| {
-                                let result = host.resume(&id, repair);
+                                let result =
+                                    run_operation(&mut failed, || host.resume(&id, repair));
                                 (id, result)
                             })
                             .collect(),
                     ),
                     Work::Remove { id, choice } => Completion::Removed {
-                        result: host.remove(&id, choice.workspace()),
+                        result: run_operation(&mut failed, || host.remove(&id, choice.workspace())),
                         id,
                         choice,
                     },
@@ -362,7 +390,7 @@ impl Worker {
                         response,
                         revision,
                     } => {
-                        let result = host.respond(&id, response);
+                        let result = run_operation(&mut failed, || host.respond(&id, response));
                         Completion::Responded {
                             id,
                             revision,
@@ -395,7 +423,7 @@ impl Worker {
                         thinking,
                         revision,
                     } => Completion::Configured {
-                        result: host.configure(&id, model, thinking),
+                        result: run_operation(&mut failed, || host.configure(&id, model, thinking)),
                         id,
                         revision,
                     },
@@ -419,7 +447,7 @@ impl Worker {
                         action,
                         revision,
                     } => Completion::Controlled {
-                        result: host.control(&id, action.clone()),
+                        result: run_operation(&mut failed, || host.control(&id, action.clone())),
                         id,
                         action,
                         revision,
@@ -430,6 +458,13 @@ impl Worker {
                         presence,
                     },
                 };
+                if failed {
+                    // Close admission before delivering the last reply,
+                    // which frees the UI to send the next command.
+                    drop(rx);
+                    let _ = tx.send(reply);
+                    return;
+                }
                 if tx.send(reply).is_err() {
                     break;
                 }
@@ -454,10 +489,11 @@ impl Worker {
         let transport = Arc::clone(&self.receipt_transport);
         let finished = self.finished.clone();
         spawn_named("demi-receipt", "receipt worker", move || {
-            let _ = finished.send(complete(call(transport.as_ref())));
+            let result = run_operation(&mut false, || call(transport.as_ref()));
+            let _ = finished.send(complete(result));
         })
         .err()
-        .map(|error| reply(Err(OperationError::Refused(error))))
+        .map(|error| reply(Err(OperationError::NotAttempted(error))))
     }
 
     /// Resume keeps the CLI's admission order. Interrupt and Compact use
@@ -505,7 +541,7 @@ impl Worker {
                 .lock()
                 .unwrap()
                 .drain(..)
-                .map(|id| (id, Err(error.clone().into())))
+                .map(|id| (id, Err(OperationError::NotAttempted(error.clone()))))
                 .collect()
         }
     }

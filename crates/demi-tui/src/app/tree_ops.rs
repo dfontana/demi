@@ -85,6 +85,7 @@ pub(super) struct TreeRun {
     receipts: usize,
     queued: usize,
     skipped: usize,
+    not_attempted: usize,
     refused: usize,
     unconfirmed: usize,
     returned: usize,
@@ -231,6 +232,7 @@ impl App {
             receipts: 0,
             queued: 0,
             skipped: job.size - job.targets.len(),
+            not_attempted: 0,
             refused: 0,
             unconfirmed: 0,
             returned: 0,
@@ -295,6 +297,7 @@ impl App {
                 };
                 let origin = RecoveryOrigin::Mutation(verb, id.clone());
                 match &error {
+                    OperationError::NotAttempted(_) => run.not_attempted += 1,
                     OperationError::Refused(_) => run.refused += 1,
                     OperationError::Unconfirmed(_) => run.unconfirmed += 1,
                 }
@@ -313,6 +316,12 @@ impl App {
         }
         if let Some((title, origin, error)) = issue {
             match error {
+                OperationError::NotAttempted(reason) => self.operation_issue(
+                    origin,
+                    Severity::Error,
+                    format!("{title} not attempted"),
+                    reason,
+                ),
                 OperationError::Refused(reason) => self.operation_issue(
                     origin,
                     Severity::Error,
@@ -352,11 +361,18 @@ impl App {
             if run.queued != 0 && run.scope == TreeScope::Subtree {
                 summary.push_str(&format!(", {} queued for capacity", run.queued));
             }
+            if run.not_attempted != 0 {
+                summary.push_str(&format!(", {} not attempted", run.not_attempted));
+            }
+            let failed = run.not_attempted + run.refused + run.unconfirmed;
             if run.refused + run.unconfirmed != 0 {
                 summary.push_str(&format!(
-                    ", {} refused, {} not confirmed; see Issue details",
+                    ", {} refused, {} not confirmed",
                     run.refused, run.unconfirmed
                 ));
+            }
+            if failed != 0 {
+                summary.push_str("; see Issue details");
             }
             if run.returned != 0 {
                 summary.push_str(&format!(
@@ -377,10 +393,7 @@ impl App {
                     TreeScope::WakeSelected => format!(": {reason}"),
                 });
             }
-            let severity = match (
-                run.receipts + run.queued,
-                run.refused + run.unconfirmed + run.held_queue_warnings,
-            ) {
+            let severity = match (run.receipts + run.queued, failed + run.held_queue_warnings) {
                 (_, 0) => Severity::Info,
                 (0, _) => Severity::Error,
                 _ => Severity::Warning,

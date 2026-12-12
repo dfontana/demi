@@ -15,7 +15,8 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
 use super::board::safe_inline;
-use super::{App, Focus, Hydration, Link, message::Severity};
+use super::message::{RecoveryOrigin, Severity};
+use super::{App, Focus, Hydration, Link, OperationError, OperationResult};
 use crate::worker::{ChatStateRequest, Work};
 
 const INDEXED: ItemId = 1 << 63;
@@ -46,7 +47,7 @@ pub(super) struct Chat {
     pub(super) all_activity: bool,
     explicit: Option<ChatBlockIntent>,
     presentation: Option<SetChatPresentationParams>,
-    presentation_uncertain: bool,
+    presentation_needs_refresh: bool,
     writing: bool,
     painted: Option<(ItemId, SetChatBlockSeenParams)>,
     indicators: Vec<PaintedChatIndicator>,
@@ -316,11 +317,8 @@ impl App {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        if self.chat.presentation_uncertain {
-            self.notice(
-                Severity::Info,
-                "Chat presentation is uncertain; refreshing state",
-            );
+        if self.chat.presentation_needs_refresh {
+            self.notice(Severity::Info, "Refreshing chat presentation");
             self.refresh_chat();
             return;
         }
@@ -663,7 +661,7 @@ impl App {
         let first = !self.chat.ready;
         self.apply_chat_presentation(state.all_activity);
         self.chat.ready = true;
-        self.chat.presentation_uncertain = false;
+        self.chat.presentation_needs_refresh = false;
 
         // Page boundaries are not identity boundaries. Recheck older pages
         // when the daemon reports a new lane or settlement, even when no
@@ -702,7 +700,7 @@ impl App {
     pub(super) fn chat_seen_done(
         &mut self,
         params: SetChatBlockSeenParams,
-        result: Result<(), String>,
+        result: OperationResult<()>,
     ) {
         self.chat.writing = false;
         if let Some(delivery) = &params.lead_receipt {
@@ -710,6 +708,7 @@ impl App {
         }
         if self.selected.as_ref() == Some(&params.id)
             && self.transcript.agent.as_ref() == Some(&params.id)
+            && !matches!(&result, Err(OperationError::NotAttempted(_)))
         {
             if result.is_ok() {
                 // Preserve the painted heading if it is still the selection.
@@ -734,17 +733,18 @@ impl App {
                 }
                 self.install_chat_blocks();
             } else if let Some(state) = self.chat.states.get_mut(&params.key) {
+                // A refusal can mean the painted link is stale even though
+                // this command definitely did not change it.
                 *state = FoldState::Uncertain(state.seen());
             }
             self.refresh_chat();
         }
         if let Err(error) = result {
-            self.notice(
-                Severity::Warning,
-                format!(
-                    "Read state uncertain: {}. Not retried.",
-                    safe_inline(&error)
-                ),
+            self.chat_operation_error(
+                "read state",
+                params.id,
+                error,
+                "Check the block’s current read state before changing it again.",
             );
         }
         self.invalidate_project_hits();
@@ -754,26 +754,60 @@ impl App {
     pub(super) fn chat_presentation_done(
         &mut self,
         params: SetChatPresentationParams,
-        result: Result<(), String>,
+        result: OperationResult<()>,
     ) {
         self.chat.writing = false;
         if self.selected.as_ref() == Some(&params.id)
             && self.transcript.agent.as_ref() == Some(&params.id)
+            && !matches!(&result, Err(OperationError::NotAttempted(_)))
         {
             if result.is_ok() {
                 self.apply_chat_presentation(params.all_activity);
             } else {
-                self.chat.presentation_uncertain = true;
+                self.chat.presentation_needs_refresh = true;
             }
             self.refresh_chat();
         }
         if let Err(error) = result {
-            self.notice(
-                Severity::Warning,
-                format!("Chat view uncertain: {}. Not retried.", safe_inline(&error)),
+            self.chat_operation_error(
+                "chat view",
+                params.id,
+                error,
+                "Check the current chat view before switching again.",
             );
         }
         self.dirty = true;
+    }
+
+    pub(super) fn chat_operation_error(
+        &mut self,
+        operation: &'static str,
+        id: AgentId,
+        error: OperationError,
+        check: &str,
+    ) {
+        let name = safe_inline(&self.agent_name(&id));
+        let mut title = format!("{operation} update for {name}");
+        title[..1].make_ascii_uppercase();
+        match error {
+            OperationError::NotAttempted(reason) => self.notice(
+                Severity::Warning,
+                format!("{title} not attempted: {}", safe_inline(&reason)),
+            ),
+            OperationError::Refused(reason) => self.notice(
+                Severity::Warning,
+                format!("{title} refused: {}", safe_inline(&reason)),
+            ),
+            OperationError::Unconfirmed(reason) => self.recovery(
+                RecoveryOrigin::Mutation(operation, id),
+                Severity::Warning,
+                format!("{title} not confirmed"),
+                format!(
+                    "{title} was not confirmed: {}. {check} Demi did not retry.",
+                    safe_inline(&reason)
+                ),
+            ),
+        }
     }
 
     fn apply_chat_presentation(&mut self, all_activity: bool) {

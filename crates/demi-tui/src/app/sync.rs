@@ -984,7 +984,11 @@ impl App {
                     if pending_command {
                         self.finish_mutation();
                     }
-                    let (TrySendError::Full(work) | TrySendError::Disconnected(work)) = error;
+                    let (work, reason) = match error {
+                        TrySendError::Full(work) => (work, "Host worker mailbox full"),
+                        TrySendError::Disconnected(work) => (work, "Host worker unavailable"),
+                    };
+                    let not_attempted = || Err(OperationError::NotAttempted(reason.into()));
                     if matches!(work, Work::Action(_)) {
                         self.action = None;
                     }
@@ -1008,18 +1012,16 @@ impl App {
                             self.chat_state_loaded(request, Err("Host worker unavailable".into()))
                         }
                         Work::SetChatBlockSeen(params) => {
-                            self.chat_seen_done(params, Err("Host worker unavailable".into()))
+                            self.chat_seen_done(params, not_attempted())
                         }
-                        Work::SetChatPresentation(params) => self
-                            .chat_presentation_done(params, Err("Host worker unavailable".into())),
+                        Work::SetChatPresentation(params) => {
+                            self.chat_presentation_done(params, not_attempted())
+                        }
                         Work::OpenPanel { generation, .. } | Work::Panel { generation, .. } => {
                             self.panel_not_dispatched(generation);
                         }
                         Work::SeeLeadReplies(params) => {
-                            self.project_receipt_done(
-                                params,
-                                Err("Host worker unavailable".into()),
-                            );
+                            self.project_receipt_done(params, not_attempted())
                         }
                         Work::ArtifactsList(generation) => {
                             self.artifacts
@@ -1193,13 +1195,23 @@ impl App {
                     Err(OperationError::Unconfirmed(error)) if attach => {
                         self.attach_recovery(id, Severity::Error, "handback not confirmed", error);
                     }
+                    Err(OperationError::NotAttempted(error)) if attach => self.operation_issue(
+                        RecoveryOrigin::Attach(id),
+                        Severity::Error,
+                        format!("Attach to {name} not attempted"),
+                        error,
+                    ),
                     Err(OperationError::Refused(error)) if attach => self.operation_issue(
                         RecoveryOrigin::Attach(id),
                         Severity::Error,
                         format!("Attach to {name} failed"),
                         error,
                     ),
-                    Err(OperationError::Refused(error) | OperationError::Unconfirmed(error)) => {
+                    Err(
+                        OperationError::NotAttempted(error)
+                        | OperationError::Refused(error)
+                        | OperationError::Unconfirmed(error),
+                    ) => {
                         self.notice(
                             Severity::Error,
                             format!("Review for {name} failed: {error}"),
@@ -1233,6 +1245,12 @@ impl App {
         let mut title = verb.to_owned();
         title[..1].make_ascii_uppercase();
         match error {
+            OperationError::NotAttempted(error) => {
+                self.notice(
+                    Severity::Error,
+                    format!("{title} {name} not attempted: {error}"),
+                );
+            }
             OperationError::Refused(error) => {
                 self.notice(Severity::Error, format!("{title} {name} refused: {error}"));
             }
@@ -1273,7 +1291,7 @@ impl App {
                         self.sync_editor_agent();
                         self.notice(Severity::Info, format!("Created director {}", created.name));
                     }
-                    Err(OperationError::Refused(error)) => {
+                    Err(OperationError::NotAttempted(error) | OperationError::Refused(error)) => {
                         self.director_create = Some(DirectorCreateDialog {
                             name: requested_name,
                             checked: requested_repo_keys.into_iter().collect(),
@@ -1347,6 +1365,9 @@ impl App {
                             self.notice(Severity::Info, format!("Message queued for {name}"));
                         }
                     }
+                    Err(OperationError::NotAttempted(error)) => {
+                        self.notice(Severity::Error, format!("Send to {name} not attempted: {error}"));
+                    }
                     Err(OperationError::Refused(error)) => {
                         self.notice(Severity::Error, format!("Send to {name} refused: {error}"));
                     }
@@ -1401,6 +1422,9 @@ impl App {
                 }
                 match result {
                     Ok(()) => {}
+                    Err(OperationError::NotAttempted(error)) => {
+                        self.inbox_issue(&id, format!("Answer not attempted: {error}"));
+                    }
                     Err(OperationError::Refused(error)) => {
                         self.inbox_issue(&id, format!("Answer refused: {error}"));
                     }
@@ -1638,10 +1662,15 @@ impl App {
         let succeeded = results.iter().filter(|(_, result)| result.is_ok()).count();
         let mut failed = Vec::new();
         let mut uncertain = Vec::new();
+        let mut not_attempted = false;
         for (id, result) in &results {
             let name = self.agent_name(id);
             match result {
                 Ok(()) => {}
+                Err(OperationError::NotAttempted(error)) => {
+                    not_attempted = true;
+                    failed.push(format!("{name}: not attempted: {error}"));
+                }
                 Err(OperationError::Refused(error)) => failed.push(format!("{name}: {error}")),
                 Err(OperationError::Unconfirmed(error)) => {
                     failed.push(format!("{name}: not confirmed"));
@@ -1649,9 +1678,20 @@ impl App {
                 }
             }
         }
+        let label = match (not_attempted, uncertain.is_empty()) {
+            (true, _) => "incomplete",
+            (false, true) => "refused",
+            (false, false) => "not confirmed or refused",
+        };
         match results.as_slice() {
             [(id, Ok(()))] => {
                 self.notice(Severity::Info, format!("Resumed {}", self.agent_name(id)))
+            }
+            [(id, Err(OperationError::NotAttempted(error)))] => {
+                self.notice(
+                    Severity::Error,
+                    format!("Resume {} not attempted: {error}", self.agent_name(id)),
+                );
             }
             [(id, Err(OperationError::Refused(error)))] => {
                 self.notice(
@@ -1670,11 +1710,6 @@ impl App {
                 } else {
                     Severity::Warning
                 };
-                let label = if uncertain.is_empty() {
-                    "refused"
-                } else {
-                    "not confirmed or refused"
-                };
                 self.notice(
                     severity,
                     format!(
@@ -1689,7 +1724,7 @@ impl App {
             let name = self.agent_name(&id);
             let batch_detail = if results.len() > 1 {
                 format!(
-                    " Resumed {succeeded} of {} agents; not confirmed or refused: {}.",
+                    " Resumed {succeeded} of {} agents; {label}: {}.",
                     results.len(),
                     failed.join("; ")
                 )
@@ -1752,7 +1787,12 @@ impl App {
                         error,
                         "Check the requested output before trying again.",
                     ),
-                    (_, OperationError::Refused(error) | OperationError::Unconfirmed(error)) => {
+                    (
+                        _,
+                        OperationError::NotAttempted(error)
+                        | OperationError::Refused(error)
+                        | OperationError::Unconfirmed(error),
+                    ) => {
                         self.notice(
                             Severity::Error,
                             format!("Session command for {name} failed: {error}"),

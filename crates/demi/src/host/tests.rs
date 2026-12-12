@@ -12,7 +12,7 @@ fn pre_dispatch_rejection_is_known_but_generic_daemon_refusal_is_not() {
     let text = "identical error text";
     assert_eq!(
         operation_error(CallError::rpc(RpcError::INVALID_PARAMS, text)),
-        OperationError::Refused(text.into()),
+        OperationError::NotAttempted(text.into()),
     );
     assert_eq!(
         operation_error(CallError::rpc(RpcError::REFUSED, text)),
@@ -22,6 +22,86 @@ fn pre_dispatch_rejection_is_known_but_generic_daemon_refusal_is_not() {
         operation_error(CallError::message(text)),
         OperationError::Unconfirmed(text.into()),
     );
+}
+
+#[test]
+fn chat_writes_keep_admission_evidence_and_never_replay_a_lost_reply() {
+    let tmp = socket_test_dir();
+    let paths = Paths {
+        runtime: tmp.path().join("rt"),
+        state: tmp.path().join("state"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir(&paths.runtime).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let peer =
+        std::thread::spawn(move || {
+            for attempt in 0..7 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut read = || {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    serde_json::from_str::<Value>(&line).unwrap()
+                };
+                let hello = read();
+                assert_eq!(hello["method"], "hello");
+                let caps = if attempt == 0 {
+                    vec![]
+                } else {
+                    vec![chat::CAPABILITY]
+                };
+                writeln!(stream, "{}", json!({"jsonrpc":"2.0","id":hello["id"],"result":{
+                "daemonVersion":"fixture","protocolVersion":PROTOCOL_VERSION,"capabilities":caps
+            }})).unwrap();
+                if attempt > 0 {
+                    let request = read();
+                    assert_eq!(request["method"], method::CHAT_SET_PRESENTATION);
+                    // Every attempt is an explicit call with a new target, not
+                    // an implicit retry of the previous write on reconnect.
+                    assert_eq!(request["params"]["id"], format!("chat-{attempt}"));
+                    let error = json!({"code":RpcError::REFUSED,"message":"same error"});
+                    let mut reply = json!({"jsonrpc":"2.0","id":request["id"]});
+                    match attempt {
+                        1..=3 => {
+                            reply["error"] = error;
+                            if attempt == 1 {
+                                reply["error"]["noEffect"] = json!("not_attempted");
+                            }
+                            if attempt == 2 {
+                                reply["error"]["noEffect"] = json!("refused");
+                            }
+                        }
+                        4 => continue, // lost reply after receiving the write
+                        5 => reply["result"] = json!("not an acknowledgment"),
+                        _ => reply["result"] = json!({}),
+                    };
+                    writeln!(stream, "{reply}").unwrap();
+                }
+                assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+            }
+        });
+    let mut host = TuiHost::new(paths);
+    let mut write = |n| {
+        host.set_chat_presentation(SetChatPresentationParams {
+            id: AgentId(format!("chat-{n}")),
+            all_activity: true,
+        })
+    };
+    use OperationError::*;
+    assert!(matches!(write(0), Err(NotAttempted(_))));
+    assert_eq!(write(1), Err(NotAttempted("same error".into())));
+    assert_eq!(write(2), Err(Refused("same error".into())));
+    assert_eq!(write(3), Err(Unconfirmed("same error".into())));
+    assert!(matches!(write(4), Err(Unconfirmed(_))));
+    assert!(matches!(write(5), Err(Unconfirmed(_))));
+    write(6).unwrap();
+    drop(host);
+    peer.join().unwrap();
 }
 
 #[test]

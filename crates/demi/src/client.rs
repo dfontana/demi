@@ -17,7 +17,8 @@ use demi_daemon::paths::Paths;
 use demi_daemon::util::{Result, ctx};
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::daemon::{
-    ClientKind, DaemonInfo, DesktopEnvironment, Hello, NotificationSettings, RpcError, method,
+    ClientKind, DaemonInfo, DesktopEnvironment, Hello, NoEffect, NotificationSettings, RpcError,
+    method,
 };
 use demi_protocol::env;
 use demi_protocol::ids::AgentId;
@@ -59,26 +60,48 @@ pub(crate) type CallResult<T> = std::result::Result<T, CallError>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CallError {
     code: Option<i64>,
+    no_effect: Option<NoEffect>,
     message: String,
 }
 
 impl CallError {
+    /// Local and transport errors conservatively lack no-effect proof.
     pub(crate) fn message(message: impl Into<String>) -> Self {
         Self {
             code: None,
+            no_effect: None,
             message: message.into(),
         }
     }
 
-    pub(crate) fn rpc(code: i64, message: impl Into<String>) -> Self {
+    pub(crate) fn not_attempted(message: impl Into<String>) -> Self {
         Self {
-            code: Some(code),
-            message: message.into(),
+            no_effect: Some(NoEffect::NotAttempted),
+            ..Self::message(message)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rpc(code: i64, message: impl Into<String>) -> Self {
+        Self::from(RpcError::new(code, message))
+    }
+
+    pub(crate) fn no_effect(&self) -> Option<NoEffect> {
+        self.no_effect
     }
 
     pub(crate) fn code(&self) -> Option<i64> {
         self.code
+    }
+}
+
+impl From<RpcError> for CallError {
+    fn from(error: RpcError) -> Self {
+        Self {
+            code: Some(error.code),
+            no_effect: error.no_effect(),
+            message: error.message,
+        }
     }
 }
 
@@ -349,19 +372,22 @@ impl Client {
         reply_timeout: Duration,
     ) -> std::result::Result<Value, CallError> {
         if self.poisoned {
-            return Err("demid connection is unusable after a transport failure".into());
+            return Err(CallError::not_attempted(
+                "demid connection is unusable after a transport failure",
+            ));
         }
         self.next = self
             .next
             .checked_add(1)
-            .ok_or_else(|| "demid RPC request id exhausted".to_owned())?;
+            .ok_or_else(|| CallError::not_attempted("demid RPC request id exhausted"))?;
         let id = self.next;
         // Start the deadline before serialization too, so a large request
         // cannot silently make the nominal transport bound meaningless.
         let started = Instant::now();
         let deadline = started + send_timeout;
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let mut bytes = serde_json::to_vec(&req).map_err(ctx("encode request"))?;
+        let mut bytes = serde_json::to_vec(&req)
+            .map_err(|error| CallError::not_attempted(format!("encode request: {error}")))?;
         bytes.push(b'\n');
         if let Err(error) = write_until(&mut self.reader.get_mut().socket, &bytes, deadline) {
             return Err(self
@@ -399,7 +425,7 @@ impl Client {
             }
             if let Some(e) = v.get("error") {
                 let e: RpcError = serde_json::from_value(e.clone()).map_err(ctx("bad error"))?;
-                return Err(CallError::rpc(e.code, e.message));
+                return Err(e.into());
             }
             return Ok(v["result"].clone());
         }

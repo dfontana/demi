@@ -212,8 +212,9 @@ impl Job {
     }
 }
 
-impl ActionJob for Job {
-    fn prepare(&mut self) -> demi_tui::OperationResult<ForegroundAction> {
+impl Job {
+    /// No viewer command has started during setup.
+    fn prepare_viewer(&mut self) -> Result<ForegroundAction> {
         let mut slot = self.slot.lock().map_err(|_| "Review state unavailable")?;
         if let Some(current) = &*slot
             && current.is_live()?
@@ -231,7 +232,7 @@ impl ActionJob for Job {
             }
             self.review_target(true)?;
             self.resuming = true;
-            return current.foreground(false).map_err(Into::into);
+            return current.foreground(false);
         }
         let target = self
             .review_target(false)?
@@ -251,16 +252,28 @@ impl ActionJob for Job {
         *slot = Some(session);
         Ok(foreground)
     }
+}
+
+impl ActionJob for Job {
+    fn prepare(&mut self) -> demi_tui::OperationResult<ForegroundAction> {
+        self.prepare_viewer()
+            .map_err(demi_tui::OperationError::NotAttempted)
+    }
 
     fn finish(&mut self, result: Result<()>) -> demi_tui::OperationResult<ActionOutput> {
-        let mut slot = self.slot.lock().map_err(|_| "Review state unavailable")?;
-        let session = slot.as_mut().ok_or("Review state unavailable")?;
+        use demi_tui::OperationError::{Refused, Unconfirmed};
+
+        let unavailable = || Unconfirmed("Review state unavailable".into());
+        let mut slot = self.slot.lock().map_err(|_| unavailable())?;
+        let session = slot.as_mut().ok_or_else(unavailable)?;
         let live = session.is_live();
         if self.resuming && result.is_err() && matches!(live, Ok(false)) {
-            return Err("Review viewer is no longer available; no new viewer was started".into());
+            return Err(Refused(
+                "Review viewer is no longer available; no new viewer was started".into(),
+            ));
         }
-        result?;
-        let status = if live? {
+        result.map_err(Unconfirmed)?;
+        let status = if live.map_err(Unconfirmed)? {
             "Review detached; space e resumes"
         } else {
             "Review viewer ended"

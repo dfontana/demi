@@ -95,22 +95,28 @@ pub enum ActionOutput {
     Review(String, ReviewNotes),
 }
 
-/// Distinguishes a known call failure from a write whose result could not be
-/// verified. The embedding host retains this evidence before formatting text.
+/// Evidence about the intended operation, not the transport error text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OperationError {
+    /// The intended command was not submitted for execution.
+    NotAttempted(String),
+    /// A rejection that is known not to have applied the operation.
     Refused(String),
+    /// The operation might have applied, possibly only in part.
     Unconfirmed(String),
 }
 
+/// `Ok` carries the operation's receipt, not merely local admission.
 pub type OperationResult<T> = Result<T, OperationError>;
 
+#[cfg(test)]
 impl From<String> for OperationError {
     fn from(error: String) -> Self {
         Self::Refused(error)
     }
 }
 
+#[cfg(test)]
 impl From<&str> for OperationError {
     fn from(error: &str) -> Self {
         Self::Refused(error.into())
@@ -151,14 +157,20 @@ pub trait Host {
     fn chat_state(&mut self, _: ChatStateParams) -> Result<ChatState, String> {
         Err("Quiet Chat state unavailable".into())
     }
-    fn set_chat_block_seen(&mut self, _: SetChatBlockSeenParams) -> Result<(), String> {
-        Err("Quiet Chat state unavailable".into())
+    fn set_chat_block_seen(&mut self, _: SetChatBlockSeenParams) -> OperationResult<()> {
+        Err(OperationError::NotAttempted(
+            "Quiet Chat state unavailable".into(),
+        ))
     }
-    fn set_chat_presentation(&mut self, _: SetChatPresentationParams) -> Result<(), String> {
-        Err("Quiet Chat state unavailable".into())
+    fn set_chat_presentation(&mut self, _: SetChatPresentationParams) -> OperationResult<()> {
+        Err(OperationError::NotAttempted(
+            "Quiet Chat state unavailable".into(),
+        ))
     }
-    fn see_lead_replies(&mut self, _: SeeLeadRepliesParams) -> Result<(), String> {
-        Err("Project replies unavailable".into())
+    fn see_lead_replies(&mut self, _: SeeLeadRepliesParams) -> OperationResult<()> {
+        Err(OperationError::NotAttempted(
+            "Project replies unavailable".into(),
+        ))
     }
     /// The newest transcript page, or the page before `before`.
     fn transcript(
@@ -255,7 +267,9 @@ pub trait ReceiptTransport: Send + Sync + 'static {
     fn send(&self, id: AgentId, text: String, mode: SendMode) -> OperationResult<Disposition>;
     fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult>;
     fn tree_target(&self, _: TreeOperation, _: AgentId) -> OperationResult<TreeReceipt> {
-        Err("Tree operations unavailable".into())
+        Err(OperationError::NotAttempted(
+            "Tree operations unavailable".into(),
+        ))
     }
 }
 

@@ -1,6 +1,7 @@
 use super::*;
 use crate::app::host::Snapshot;
-use crate::worker::{ChatStateRequest, Work};
+use crate::app::message::{RecoveryOrigin, Severity};
+use crate::worker::{ChatStateRequest, Work, Worker};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton::Left, MouseEventKind};
 use demi_protocol::acp::{ContentChunk, MessageId, TextContent};
 use demi_protocol::agent::AgentRow;
@@ -15,6 +16,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Position;
 use serde_json::json;
+use std::sync::mpsc;
 
 fn row(id: &str, parent: Option<&str>) -> AgentRow {
     serde_json::from_value(json!({
@@ -1098,6 +1100,141 @@ fn unfinished_assistant_is_not_folded_before_its_exact_settlement_exists() {
 }
 
 #[test]
+fn stale_refusal_refreshes_the_link_but_does_not_replay_the_read_choice() {
+    let mut app = rich_app("lead");
+    app.editor.set_text("keep this draft");
+    with_entries(&mut app, vec![entry("message", "Complete answer")]);
+    load_unseen(
+        &mut app,
+        vec![reply(1, "old", Some("message"), "Complete answer", false)],
+    );
+    select_latest(&mut app);
+    let old = explicit(&mut app);
+    assert_eq!(old.lead_receipt, Some("old".into()));
+    app.chat_seen_done(
+        old,
+        Err(OperationError::Refused("stale lead receipt".into())),
+    );
+    assert!(app.notice_text().contains("refused: stale lead receipt"));
+    assert!(app.issue_origins().next().is_none());
+    assert!(app.lead_has_new(&"root".into(), &"lead".into()));
+    draw(&mut app, 80, 24);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.notice_text().contains("Refreshing message read state"));
+    let request = chat_request(&mut app);
+    chat_baseline(
+        &mut app,
+        request,
+        vec![reply(2, "new", Some("message"), "Complete answer", false)],
+        false,
+    );
+    draw(&mut app, 80, 24);
+    assert_no_chat_write(&mut app);
+    assert_eq!(explicit(&mut app).lead_receipt, Some("new".into()));
+    assert_eq!(app.editor.text(), "keep this draft");
+}
+
+#[test]
+fn passive_receipt_failure_never_rearms_the_attempted_reply() {
+    for unconfirmed in [false, true] {
+        let mut app = rich_app("lead");
+        let replies = vec![reply(
+            1,
+            "answer",
+            Some("message"),
+            "Complete answer",
+            false,
+        )];
+        with_entries(&mut app, vec![entry("message", "Complete answer")]);
+        load_unseen(&mut app, replies.clone());
+        draw(&mut app, 80, 24);
+        let submitted = receipt(&mut app);
+        let result = if unconfirmed {
+            Err(OperationError::Unconfirmed("connection closed".into()))
+        } else {
+            Err(OperationError::Refused("stale receipt".into()))
+        };
+        app.project_receipt_done(submitted, result);
+        assert!(app.lead_has_new(&"root".into(), &"lead".into()));
+        assert!(app.notice_text().contains(if unconfirmed {
+            "not confirmed"
+        } else {
+            "refused"
+        }));
+        assert_eq!(
+            app.issue_origins().next().cloned(),
+            unconfirmed.then(|| RecoveryOrigin::Mutation("seen receipt", "lead".into()))
+        );
+        let request = chat_request(&mut app);
+        chat_baseline(&mut app, request, replies, false);
+        draw(&mut app, 80, 24);
+        assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
+    }
+}
+
+#[test]
+fn chat_mailbox_rejection_is_not_attempted_for_any_of_the_three_writes() {
+    for full in [false, true] {
+        for operation in ["read state", "chat view", "seen receipt"] {
+            let mut app = rich_app("lead");
+            app.editor.set_text("keep this draft");
+            with_entries(&mut app, vec![entry("message", "Complete answer")]);
+            load_unseen(
+                &mut app,
+                vec![reply(
+                    1,
+                    "answer",
+                    Some("message"),
+                    "Complete answer",
+                    false,
+                )],
+            );
+            app.link.reported_presence = Some(app.presence());
+            app.commands_due = false;
+            draw(&mut app, 80, 24);
+            match operation {
+                "read state" => {
+                    select_latest(&mut app);
+                    key(&mut app, KeyCode::Enter);
+                }
+                "chat view" => key(&mut app, KeyCode::Char('v')),
+                "seen receipt" => {}
+                _ => unreachable!(),
+            }
+            let (commands, receiver) = mpsc::sync_channel(1);
+            let _receiver = if full {
+                commands.send(Work::Snapshot).unwrap();
+                Some(receiver)
+            } else {
+                drop(receiver);
+                None
+            };
+            let (_replies_tx, replies) = mpsc::sync_channel(1);
+            app.pump(&Worker::command_channels(commands, replies));
+            let notice = app.notice_text().to_lowercase();
+            assert!(
+                notice.contains(&format!("{operation} update for lead not attempted")),
+                "{notice}"
+            );
+            assert!(app.issue_origins().next().is_none());
+            assert!(app.lead_has_new(&"root".into(), &"lead".into()));
+            assert!(!app.chat_layout_write_pending());
+            assert!(!app.chat_all_activity());
+            assert_eq!(app.editor.text(), "keep this draft");
+            draw(&mut app, 80, 24);
+            assert!(!matches!(
+                app.project_work(),
+                Some(
+                    Work::SetChatBlockSeen(_)
+                        | Work::SetChatPresentation(_)
+                        | Work::SeeLeadReplies(_)
+                )
+            ));
+        }
+    }
+}
+
+#[test]
 fn modal_or_lost_focus_wins_and_uncertain_explicit_write_is_not_retried() {
     let mut app = rich_app("lead");
     with_entries(&mut app, vec![entry("message", "Complete answer")]);
@@ -1127,7 +1264,14 @@ fn modal_or_lost_focus_wins_and_uncertain_explicit_write_is_not_retried() {
     app.help = false;
     draw(&mut app, 80, 24);
     let params = explicit(&mut app);
-    app.chat_seen_done(params, Err("lost acknowledgment".into()));
+    app.chat_seen_done(
+        params,
+        Err(OperationError::Unconfirmed("lost acknowledgment".into())),
+    );
+    assert_eq!(
+        app.issue_origins().next(),
+        Some(&RecoveryOrigin::Mutation("read state", "lead".into()))
+    );
     let request = chat_request(&mut app);
     chat_baseline(
         &mut app,

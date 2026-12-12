@@ -104,7 +104,7 @@ fn issue_summary<'a>(origins: impl Iterator<Item = (&'a RecoveryOrigin, bool)>) 
                 "Read the model picker failure in Issue details.",
             ),
             RecoveryOrigin::Mutation(..) if !needs_check => {
-                ("operation refused", "Read the refusal in Issue details.")
+                ("operation issue", "Read the explanation in Issue details.")
             }
             RecoveryOrigin::Mutation(..) => (
                 "operation not confirmed",

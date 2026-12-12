@@ -4830,6 +4830,7 @@ fn async_pending_send_survives_subscribe_in_flight_and_cannot_be_duplicated() {
 fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
     for error in [
         None,
+        Some(OperationError::NotAttempted("worker unavailable".into())),
         Some(OperationError::Refused("definite refusal".into())),
         Some(OperationError::Unconfirmed(
             "ambiguous transport failure".into(),
@@ -4866,6 +4867,75 @@ fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
         }
         assert_eq!(rx.try_iter().filter(|e| *e == "send").count(), 1);
     }
+}
+
+#[test]
+fn failed_command_worker_releases_only_the_receipted_command() {
+    let (events, event_rx) = mpsc::channel();
+    drop(event_rx); // Resume panics in the host after admission.
+    let worker = Worker::start(FakeHost {
+        events,
+        subscribe_gate: None,
+        send_gate: Default::default(),
+        send_error: None,
+    })
+    .unwrap();
+    let mut app = app();
+    app.editor.set_text("untouched");
+    assert!(app.queue(Work::Resume {
+        ids: vec!["agent-a".into(), "agent-b".into()],
+        repair: false,
+    }));
+    app.pump(&worker);
+    let completion = worker.replies.recv_timeout(Duration::from_secs(1)).unwrap();
+    let Completion::Resumed(results) = &completion else {
+        panic!("expected matching completion for the abandoned operation");
+    };
+    assert!(matches!(results.as_slice(), [
+        (a, Err(OperationError::Unconfirmed(_))),
+        (b, Err(OperationError::NotAttempted(_))),
+    ] if a.0 == "agent-a" && b.0 == "agent-b"));
+    assert!(matches!(
+        worker.commands.try_send(Work::Snapshot),
+        Err(mpsc::TrySendError::Disconnected(_))
+    ));
+    app.complete(completion);
+    assert!(!app.mutation_pending);
+    assert_eq!(app.editor.text(), "untouched");
+    assert_eq!(
+        app.issue_origins().collect::<Vec<_>>(),
+        vec![&message::RecoveryOrigin::Mutation(
+            "resume",
+            "agent-a".into()
+        )]
+    );
+}
+
+#[test]
+fn failed_one_shot_worker_keeps_the_originating_draft_and_names_the_check() {
+    let (events, rx) = mpsc::channel();
+    let (release_send, send_gate) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events,
+        subscribe_gate: None,
+        send_gate: FakeReceiptGate::new(std::sync::Mutex::new(Some(send_gate))),
+        send_error: None,
+    })
+    .unwrap();
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.paste("originating draft");
+    app.key(code(CrosstermKeyCode::Enter));
+    app.pump(&worker);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "send");
+    drop(release_send); // Send panics in the receipt worker after admission.
+    pump_until(&mut app, &worker, |a| !a.mutation_pending);
+    assert_eq!(app.editor.text(), "originating draft");
+    assert_eq!(
+        app.issue_origins().next(),
+        Some(&message::RecoveryOrigin::Send("agent-a".into()))
+    );
+    assert!(!rx.try_iter().any(|e| e == "send"), "did not replay");
 }
 
 #[test]

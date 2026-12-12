@@ -35,7 +35,7 @@ impl Client {
         label: &str,
     ) -> CallResult<R> {
         let params = serde_json::to_value(params)
-            .map_err(|error| CallError::message(format!("encode {method}: {error}")))?;
+            .map_err(|error| CallError::not_attempted(format!("encode {method}: {error}")))?;
         let reply = self.call(method, params)?;
         serde_json::from_value(reply)
             .map_err(|error| CallError::message(format!("{label}: {error}")))
@@ -95,7 +95,7 @@ impl Client {
         params: DirectorCreateParams,
     ) -> CallResult<SpawnResult> {
         if !self.has_capability("director.threads.v1") {
-            return Err(CallError::message(
+            return Err(CallError::not_attempted(
                 "Director threads unavailable (daemon does not advertise director.threads.v1)",
             ));
         }
@@ -145,7 +145,7 @@ impl Client {
         call: &demi_protocol::panel::PanelCall,
     ) -> CallResult<demi_protocol::panel::PanelReply> {
         if !self.has_capability(demi_protocol::panel::CAPABILITY) {
-            return Err(CallError::message("Native panels unavailable"));
+            return Err(CallError::not_attempted("Native panels unavailable"));
         }
         let reply: demi_protocol::panel::PanelReply =
             self.request(method::PANEL_CALL, call, "decode panel response")?;

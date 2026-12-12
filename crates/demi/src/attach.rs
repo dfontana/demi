@@ -238,23 +238,9 @@ impl TuiAttach {
 
 impl demi_tui::ActionJob for TuiAttach {
     fn prepare(&mut self) -> OperationResult<demi_tui::ForegroundAction> {
-        let mut client = Client::connect(&self.paths).map_err(OperationError::Refused)?;
-        let (lease_id, result) = begin(&mut client, &self.id, false).map_err(|error| {
-            // A generic daemon refusal can also arrive after lease intent
-            // was committed. Without a lease-correlated end, don't imply
-            // that this agent is ready to resume.
-            let code = error.code();
-            let detail = error.into();
-            match code {
-                Some(
-                    RpcError::INVALID_PARAMS
-                    | RpcError::METHOD_NOT_FOUND
-                    | RpcError::VERSION
-                    | RpcError::ATTACH_NOT_ADMITTED,
-                ) => OperationError::Refused(detail),
-                _ => OperationError::Unconfirmed(detail),
-            }
-        })?;
+        let mut client = Client::connect(&self.paths).map_err(OperationError::NotAttempted)?;
+        let (lease_id, result) =
+            begin(&mut client, &self.id, false).map_err(crate::host::operation_error)?;
         self.lease = Some((client, lease_id));
         match result {
             Ok(result) => Ok(Box::new(move || execute(&result))),
