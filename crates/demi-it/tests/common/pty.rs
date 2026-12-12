@@ -904,11 +904,25 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 json!({"items": [], "next": null})
             }
             "chat.state" if mode == "spinner" => {
+                use demi_protocol::chat::{ChatBlockState, ChatState, ChatStateParams};
+
+                let query: ChatStateParams = serde_json::from_value(params).unwrap();
                 let state = shared.state.lock().unwrap();
                 // Alternate the painted presentation at startup, after Send
                 // and after Interrupt so the PTY can await every refresh.
-                let all = !state.released || state.interrupt_released;
-                json!({"allActivity":all,"read":[],"unread":[],"lead":null})
+                json!(ChatState {
+                    all_activity: !state.released || state.interrupt_released,
+                    blocks: query
+                        .keys
+                        .into_iter()
+                        .map(|key| ChatBlockState {
+                            key,
+                            seen: None,
+                            link: None,
+                        })
+                        .collect(),
+                    lead: None,
+                })
             }
             "project.newLeadReplies" if mode == "spinner" => json!(["lead"]),
             "agents.commands" => {
