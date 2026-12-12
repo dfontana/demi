@@ -11,7 +11,10 @@ fn persisted_director_state(w: &World) -> Vec<Value> {
         "launches",
         "requests",
         "request_routes",
-        "deliveries",
+        "turn_results",
+        "result_routes",
+        "result_sources",
+        "lead_reply_attention",
     ]
     .into_iter()
     .map(|table| sql(w, &format!("SELECT * FROM {table} ORDER BY rowid")))

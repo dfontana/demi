@@ -1,7 +1,6 @@
 //! Durable owner Quiet Chat presentation, exact transcript-key receipts and
-//! bounded lead settlement lookup. These rows never participate in delivery
-//! claims or the legacy unseen index except for the explicit-unread guard on
-//! automatic `project.seeLeadReplies` receipts.
+//! bounded lead settlement lookup. Folds are local to a chat. Only an exact
+//! lead link can change owner attention; no read choice claims a delivery.
 
 use std::collections::HashSet;
 

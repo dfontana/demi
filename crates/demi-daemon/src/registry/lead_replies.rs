@@ -36,6 +36,15 @@ fn require_lane(
     Ok(())
 }
 
+// Start with the partial unseen index once, not the entire root's
+// settlement history once per child. CROSS JOIN fixes this loop order.
+const NEW_LEADS: &str = "SELECT DISTINCT child.id FROM lead_reply_attention a
+    CROSS JOIN result_sources s ON s.result_id=a.result_id
+    JOIN turn_results r ON r.id=s.result_id
+    JOIN agents child ON child.id=r.worker_id
+    WHERE a.seen=0 AND s.root_id=?1 AND s.parent_id=?1
+      AND child.parent_id=?1 AND child.role=?2 ORDER BY child.id";
+
 const REPLY_ROWS: &str = "SELECT id, payload, seen FROM lead_reply_rows
     WHERE root_id=?1 AND lead_id=?2";
 
@@ -113,12 +122,7 @@ impl Registry {
             if !root_exists {
                 return Err("project director is unavailable".into());
             }
-            let mut q = tx.prepare(
-                "SELECT child.id FROM agents child WHERE child.parent_id=?1 AND child.role=?2
-                 AND EXISTS (SELECT 1 FROM lead_reply_rows v
-                             WHERE v.root_id=?1 AND v.lead_id=child.id AND v.seen=0)
-                 ORDER BY child.id",
-            )?;
+            let mut q = tx.prepare(NEW_LEADS)?;
             Ok(q.query_map(params![root.0, to_json(&Role::Worker)], |r| {
                 r.get::<_, String>(0).map(AgentId)
             })?

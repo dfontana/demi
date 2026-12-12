@@ -149,6 +149,33 @@ fn history_paginates_all_replies_and_sets_exact_receipts_idempotently() {
 }
 
 #[test]
+fn new_refresh_does_not_walk_seen_history() {
+    let (_dir, reg) = temp_registry();
+    let director = root(&reg, "D");
+    let lead = child(&reg, &director, "Atlas");
+    // Use SQLite work rather than wall-clock timing or plan-description strings.
+    let steps = || {
+        reg.with(|c| {
+            c.execute("UPDATE lead_reply_attention SET seen=1", [])?;
+            let mut stmt = c.prepare(NEW_LEADS)?;
+            assert!(!stmt.exists(params![director.id.0, to_json(&Role::Worker)])?);
+            Ok(stmt.get_status(rusqlite::StatementStatus::VmStep))
+        })
+        .unwrap()
+    };
+    settle(&reg, &lead, 1, Done, "reply");
+    let first = steps();
+    for seq in 2..=128 {
+        settle(&reg, &lead, seq, Done, "reply");
+    }
+    let later = steps();
+    assert!(
+        later <= first * 2,
+        "New refresh grew from {first} to {later} steps"
+    );
+}
+
+#[test]
 fn new_and_chat_reads_are_scoped_and_never_claimed() {
     let (dir, reg) = temp_registry();
     let director = root(&reg, "D");

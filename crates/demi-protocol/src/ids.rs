@@ -38,7 +38,7 @@ string_id!(
     RequestId
 );
 string_id!(
-    /// A result-delivery row id assigned by demid (DESIGN §5 Result delivery).
+    /// Stable identity of one settled turn (agent/launch/sequence), not a delivery attempt or claim token.
     DeliveryId
 );
 

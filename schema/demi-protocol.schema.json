@@ -3277,7 +3277,7 @@
       ]
     },
     "DeliveryId": {
-      "description": "A result-delivery row id assigned by demid (DESIGN §5 Result delivery).",
+      "description": "Stable identity of one settled turn (agent/launch/sequence), not a delivery attempt or claim token.",
       "type": "string"
     },
     "AgentResult": {
@@ -3870,7 +3870,7 @@
       ]
     },
     "Delivery": {
-      "description": "One settled worker turn on its way to the worker's parent (a `deliveries`\nrow). Rendered to the parent as\n`<agent-result id=\"<workerId>\" name=\"<workerName>\" turn=\"<turn>\" status=\"<status>\">`,\nplus `prompted_by=\"owner\" prompt=\"<excerpt>\"` for an owner-prompted turn,\nthen the text on its own lines and `</agent-result>` (DESIGN §5 Push).\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
+      "description": "One settled turn projected with its current route. Rendered to the parent as\n`<agent-result id=\"<workerId>\" name=\"<workerName>\" turn=\"<turn>\" status=\"<status>\">`,\nplus `prompted_by=\"owner\" prompt=\"<excerpt>\"` for an owner-prompted turn,\nthen the text on its own lines and `</agent-result>` (DESIGN §5 Push).\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
       "type": "object",
       "properties": {
         "id": {
@@ -3883,7 +3883,7 @@
           "type": "string"
         },
         "parentId": {
-          "description": "The worker's parent; null for a human-dispatched worker.",
+          "description": "Current destination; null for a turn available only to the owner.",
           "anyOf": [
             {
               "$ref": "#/$defs/AgentId"

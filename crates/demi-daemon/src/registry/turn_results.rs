@@ -11,10 +11,12 @@ pub(super) const DDL: &str = "
 CREATE TABLE IF NOT EXISTS turn_results(
   id TEXT PRIMARY KEY NOT NULL,
   launch_n INTEGER NOT NULL, settle_seq INTEGER NOT NULL,
+  -- Project identity once on insert. Reading an edge, badge or route must
+  -- not ask SQLite to parse the full result JSON on each lookup.
+  worker_id TEXT GENERATED ALWAYS AS (json_extract(payload, '$.id')) STORED NOT NULL,
+  turn INTEGER GENERATED ALWAYS AS (json_extract(payload, '$.turn')) STORED NOT NULL,
+  source_message_id TEXT GENERATED ALWAYS AS (json_extract(payload, '$.sourceMessageId')) STORED,
   payload TEXT NOT NULL, full_text TEXT,
-  worker_id TEXT GENERATED ALWAYS AS (json_extract(payload, '$.id')) NOT NULL,
-  turn INTEGER GENERATED ALWAYS AS (json_extract(payload, '$.turn')) NOT NULL,
-  source_message_id TEXT GENERATED ALWAYS AS (json_extract(payload, '$.sourceMessageId')),
   UNIQUE(worker_id, turn), UNIQUE(worker_id, launch_n, settle_seq));
 CREATE INDEX IF NOT EXISTS turn_results_source ON turn_results(worker_id, source_message_id)
   WHERE source_message_id IS NOT NULL;
@@ -149,12 +151,14 @@ impl Registry {
 
     /// The pump plans against addressed pending routes only. It does not
     /// decode turn payloads for covered waits, reservations or absent listeners.
+    /// Preserve arrival order within each parent while using the routed index.
     pub(crate) fn pending_push_routes(&self) -> Result<Vec<PushRoute>> {
         self.with(|c| {
             let mut st = c.prepare(
                 "SELECT route.result_id, route.parent_id, r.worker_id FROM result_routes route
                  JOIN turn_results r ON r.id=route.result_id
-                 WHERE route.state=?1 AND route.parent_id IS NOT NULL ORDER BY route.rowid",
+                 WHERE route.state=?1 AND route.parent_id IS NOT NULL
+                 ORDER BY route.parent_id, route.rowid",
             )?;
             st.query_map([DeliveryState::Pending], |r| {
                 Ok(PushRoute {

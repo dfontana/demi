@@ -140,8 +140,7 @@ pub struct AgentResult {
     pub settled_at: Timestamp,
 }
 
-/// One settled worker turn on its way to the worker's parent (a `deliveries`
-/// row). Rendered to the parent as
+/// One settled turn projected with its current route. Rendered to the parent as
 /// `<agent-result id="<workerId>" name="<workerName>" turn="<turn>" status="<status>">`,
 /// plus `prompted_by="owner" prompt="<excerpt>"` for an owner-prompted turn,
 /// then the text on its own lines and `</agent-result>` (DESIGN §5 Push).
@@ -152,7 +151,7 @@ pub struct Delivery {
     pub id: DeliveryId,
     pub worker_id: AgentId,
     pub worker_name: String,
-    /// The worker's parent; null for a human-dispatched worker.
+    /// Current destination; null for a turn available only to the owner.
     pub parent_id: Option<AgentId>,
     pub turn: u32,
     pub status: TurnStatus,

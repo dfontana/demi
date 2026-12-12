@@ -63,8 +63,8 @@ pub struct SetChatPresentationParams {
 }
 
 /// Exact desired block state and, when uniquely linked, the lead receipt to
-/// update in the same transaction. A missing receipt is inferred only when an
-/// Assistant key maps to exactly one current lead settlement.
+/// update in the same transaction. Only a settlement key or a unique assistant
+/// source can establish the link to a current lead receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetChatBlockSeenParams {
