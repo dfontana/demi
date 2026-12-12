@@ -234,6 +234,44 @@ fn missing_poll_evidence_never_acks_a_matching_result_or_returns_it_as_owner_inp
 }
 
 #[test]
+fn a_native_run_opener_cannot_credit_a_queue_that_survived_an_abort() {
+    for colliding_steer in [false, true] {
+        let mut c = codec();
+        output(&mut c, json!({"type":"agent_start"}));
+        user(&mut c, "first run");
+        send(&mut c, "d1", "followUp", RESULT_BODY, Some(Origin::Demi));
+        snapshot(&mut c, &[], &[RESULT_BODY]);
+        receipt(&mut c, "d1", "queued");
+        if colliding_steer {
+            send(&mut c, "d2", "steer", RESULT_BODY, Some(Origin::Human));
+            snapshot(&mut c, &[RESULT_BODY], &[RESULT_BODY]);
+            receipt(&mut c, "d2", "queued");
+        }
+        output(&mut c, json!({"type":"agent_settled","aborted":true}));
+        output(&mut c, json!({"type":"agent_start"}));
+        output(&mut c, json!({"type":"turn_start"}));
+        // The public queue can lose a row to the opening message even
+        // though this new run has not yet polled the old queue.
+        let remaining = if colliding_steer {
+            &[RESULT_BODY][..]
+        } else {
+            &[]
+        };
+        snapshot(&mut c, &[], remaining);
+        let out = user(&mut c, RESULT_BODY);
+        assert!(accepted(&out).is_empty(), "{out:?}");
+        assert_eq!(user_origin(&out), None);
+        if colliding_steer {
+            // A later consumed steer can displace the follow-up's projection.
+            snapshot(&mut c, &[], &[]);
+            let out = user(&mut c, RESULT_BODY);
+            assert!(accepted(&out).is_empty(), "{out:?}");
+            assert_eq!(user_origin(&out), None);
+        }
+    }
+}
+
+#[test]
 fn an_unidentified_run_opener_cannot_ack_a_queued_result() {
     let mut c = codec();
     let body = RESULT_BODY;

@@ -297,24 +297,32 @@ impl PendingPrompts {
     }
 
     fn removal(&mut self, row: Row, steering: bool) -> Removal {
-        if !row.before_poll {
-            // Pi publishes a run's triggering user message before polling.
-            // A follow-up queued while that run was preparing cannot be it.
-            let mut uncertain = self.phase == Phase::Opening;
-            // When both lanes have the same text, Pi's public projection
-            // always removes steering first. A steer arriving after the
-            // poll may instead have displaced an already-drained follow-up.
-            if steering {
-                for other in self.queue[1].iter_mut().filter(|r| r.text == row.text) {
-                    other.source = Source::Uncertain;
-                    uncertain = true;
-                }
-            }
-            if uncertain {
-                return Removal::Uncertain;
+        // Pi publishes the opening user before polling, even when the row
+        // survived an earlier, aborted run. Later, its public projection
+        // always removes equal steering text first; a late steer may instead
+        // have displaced an already-drained follow-up.
+        let late_collision = steering
+            && !row.before_poll
+            && self.queue[1].iter().any(|other| other.text == row.text);
+        if self.phase != Phase::Opening && !late_collision {
+            return Removal::One(row);
+        }
+        // A displaced message can displace another equal row on the next
+        // poll. Keep the ambiguity local to this text, not the whole queue.
+        for other in self
+            .queue
+            .iter_mut()
+            .flatten()
+            .filter(|r| r.text == row.text)
+        {
+            other.source = Source::Uncertain;
+        }
+        for p in self.prompts.values_mut() {
+            if p.location == Location::Observed && p.text.as_deref() == Some(&row.text) {
+                p.location = Location::Uncertain;
             }
         }
-        Removal::One(row)
+        Removal::Uncertain
     }
 
     fn preview(&self) -> Vec<QueuedMessage> {
