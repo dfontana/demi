@@ -1442,7 +1442,7 @@ impl Registry {
             }
             tx.execute(
                 "DELETE FROM lead_reply_attention WHERE result_id IN
-                 (SELECT id FROM turn_results WHERE source_root_id=?1 AND source_parent_id=?1)", [&id.0],
+                 (SELECT id FROM turn_results WHERE source_root_id=?1 AND source_root_id=source_parent_id)", [&id.0],
             )?;
             tx.execute("DELETE FROM chat_presentations WHERE agent_id = ?1", [&id.0])?;
             tx.execute("DELETE FROM chat_blocks WHERE agent_id = ?1", [&id.0])?;
