@@ -2,7 +2,7 @@ use super::help::LeaderMenu;
 use super::test_support::*;
 use super::*;
 use crate::editor::{self, Mode, Outcome};
-use crate::worker::Completion;
+use crate::worker::{Completion, Receipt, ReceiptId};
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
@@ -420,6 +420,13 @@ fn catalog_completion_does_not_replace_an_unrelated_notice() {
     assert!(app.pending.is_none() && app.popup.deferred_slash.is_none());
 }
 
+fn dispatch_queued_send(app: &mut App) -> (ReceiptId, Submission) {
+    let Some(Work::Send(submission)) = app.pending.take() else {
+        panic!("no Send queued");
+    };
+    (app.register_send(&submission), submission)
+}
+
 #[test]
 fn repeated_enter_cannot_resend_after_an_unconfirmed_receipt() {
     let mut app = app();
@@ -427,18 +434,16 @@ fn repeated_enter_cannot_resend_after_an_unconfirmed_receipt() {
     app.editor.set_text("Check the build.");
     let enter = code(CrosstermKeyCode::Enter);
     app.key(enter);
-    let Some(Work::Send(submitted)) = app.pending.take() else {
-        panic!("send queued")
-    };
+    let (key, submitted) = dispatch_queued_send(&mut app);
     app.key(repeat(CrosstermKeyCode::Enter));
-    assert!(app.pending.is_none() && app.mutation_pending);
-    app.complete(Completion::Sent {
+    assert!(app.pending.is_none() && app.mutation_pending());
+    app.complete_receipt(Receipt::Sent {
         id: submitted.id,
-        revision: submitted.revision,
+        key,
         result: Err(OperationError::Unconfirmed("lost receipt".into())),
     });
     app.key(repeat(CrosstermKeyCode::Enter));
-    assert!(app.pending.is_none() && !app.mutation_pending);
+    assert!(app.pending.is_none() && !app.mutation_pending());
     assert_eq!(app.editor.text(), "Check the build.");
     app.key(KeyEvent::new_with_kind(
         CrosstermKeyCode::Enter,
@@ -486,7 +491,7 @@ fn escape_cancels_only_the_current_deferred_slash_even_with_modal_input() {
         id: "agent-a".into(),
         result: Ok(commands(&[("compact", "compact")])),
     });
-    assert!(app.pending.is_none() && !app.mutation_pending);
+    assert!(app.pending.is_none() && !app.mutation_pending());
     assert_eq!(app.editor.text(), "/compact");
     assert_eq!(app.editor_revision, revision);
 }
@@ -770,11 +775,11 @@ fn compaction_receipt_does_not_complete_another_wait_or_clear_new_drafts() {
     let a = AgentId::from("agent-a");
     let b = AgentId::from("agent-b");
     app.focus = Focus::Input;
-    let revision = app.editor_revision;
+    let key = app.receipt_key();
     app.compacting.insert(
         a.clone(),
         sync::CompactionWait {
-            revision: Some(revision),
+            owner: sync::CompactionOwner::Slash(key),
             observed_start: false,
         },
     );
@@ -792,32 +797,32 @@ fn compaction_receipt_does_not_complete_another_wait_or_clear_new_drafts() {
     assert_eq!(app.editor.text(), "new A draft");
     app.selected = Some(b.clone());
     app.sync_editor_agent();
+    let other_key = app.receipt_key();
     app.compacting.insert(
         b.clone(),
         sync::CompactionWait {
-            revision: Some(app.editor_revision),
+            owner: sync::CompactionOwner::Slash(other_key),
             observed_start: false,
         },
     );
     app.paste("new B draft");
-    let (commands, rx) = mpsc::sync_channel(1);
-    let (tx, replies) = mpsc::sync_channel(1);
-    let worker = Worker::command_channels(commands, replies);
-    app.busy = true;
-    app.mutation_pending = true;
+    app.command_lane = sync::CommandLane::Background;
     let reply = demi_protocol::control::CompactResult {
         tokens_before: Some(12),
         estimated_tokens_after: Some(2),
     };
-    tx.try_send(Completion::Compacted {
+    app.complete_receipt(Receipt::Compacted {
         id: a.clone(),
-        revision,
+        key: other_key,
+        result: Ok(reply.clone()),
+    });
+    assert!(app.compacting.contains_key(&a));
+    app.complete_receipt(Receipt::Compacted {
+        id: a.clone(),
+        key,
         result: Ok(reply),
-    })
-    .unwrap();
-    app.pump(&worker);
-    assert!(app.busy && app.mutation_pending);
-    assert!(rx.try_recv().is_err());
+    });
+    assert_eq!(app.command_lane, sync::CommandLane::Background);
     assert!(!app.compacting.contains_key(&a));
     assert!(app.compacting.contains_key(&b));
     assert_eq!(app.selected, Some(b));
@@ -841,9 +846,10 @@ fn successful_send_and_inbox_response_clear_only_matching_progress() {
         sent.operation_progress()[0].owner,
         sync::ProgressOwner::Send("agent-a".into())
     );
-    sent.complete(Completion::Sent {
-        id: "agent-a".into(),
-        revision: 0,
+    let (key, submission) = dispatch_queued_send(&mut sent);
+    sent.complete_receipt(Receipt::Sent {
+        id: submission.id,
+        key,
         result: Ok(Disposition::Sent),
     });
     assert_eq!(
@@ -855,7 +861,7 @@ fn successful_send_and_inbox_response_clear_only_matching_progress() {
         sent.editor.text().is_empty(),
         "send success still clears its draft"
     );
-    assert!(!sent.mutation_pending);
+    assert!(!sent.mutation_pending());
     assert!(sent.operation_progress().is_empty());
 
     let mut answered = app();
@@ -868,7 +874,12 @@ fn successful_send_and_inbox_response_clear_only_matching_progress() {
         answered.operation_progress()[0].owner,
         sync::ProgressOwner::Answer("agent-a".into(), "A".into())
     );
+    assert!(matches!(
+        answered.pending.take(),
+        Some(Work::Respond { .. })
+    ));
     answered.complete(Completion::Responded {
+        agent: "agent-a".into(),
         id: "A".into(),
         revision,
         result: Ok(()),
@@ -879,7 +890,7 @@ fn successful_send_and_inbox_response_clear_only_matching_progress() {
         "no success-only acknowledgement remains"
     );
     assert!(answered.inbox.editor.text().is_empty());
-    assert!(!answered.mutation_pending);
+    assert!(!answered.mutation_pending());
 
     let mut newer_status = app();
     newer_status.editor.set_text("prompt");
@@ -890,9 +901,10 @@ fn successful_send_and_inbox_response_clear_only_matching_progress() {
         0,
     ));
     newer_status.notice(message::Severity::Info, "A newer actionable status");
-    newer_status.complete(Completion::Sent {
-        id: "agent-a".into(),
-        revision: 0,
+    let (key, submission) = dispatch_queued_send(&mut newer_status);
+    newer_status.complete_receipt(Receipt::Sent {
+        id: submission.id,
+        key,
         result: Ok(Disposition::Sent),
     });
     assert_eq!(newer_status.notice_text(), "A newer actionable status");
@@ -903,6 +915,7 @@ fn successful_send_and_inbox_response_clear_only_matching_progress() {
     failed_answer.answer_inbox(false);
     let revision = failed_answer.inbox.revision;
     failed_answer.complete(Completion::Responded {
+        agent: "agent-a".into(),
         id: "A".into(),
         revision,
         result: Err("answer refused".into()),
@@ -920,18 +933,16 @@ fn accepted_send_clears_its_draft_without_undoing_an_earlier_esc() {
     app.focus = Focus::Input;
     app.paste("first message");
     app.key(code(CrosstermKeyCode::Enter));
-    let Some(Work::Send(Submission { revision, text, .. })) = app.pending.take() else {
-        panic!("Enter did not queue the draft")
-    };
+    let (receipt_key, Submission { text, .. }) = dispatch_queued_send(&mut app);
     assert_eq!(text, "first message");
 
     // Esc while the send is still in flight: the input leaves Insert mode.
     app.key(code(CrosstermKeyCode::Esc));
     assert!(!app.editor.is_inserting());
 
-    app.complete(Completion::Sent {
+    app.complete_receipt(Receipt::Sent {
         id: "agent-a".into(),
-        revision,
+        key: receipt_key,
         result: Ok(Disposition::Sent),
     });
     assert!(
@@ -963,17 +974,15 @@ fn typing_after_enter_survives_the_accepted_reply_of_the_earlier_send() {
     app.focus = Focus::Input;
     app.paste("first message");
     app.key(code(CrosstermKeyCode::Enter));
-    let Some(Work::Send(Submission { revision, text, .. })) = app.pending.take() else {
-        panic!("Enter did not queue the draft")
-    };
+    let (receipt_key, Submission { text, .. }) = dispatch_queued_send(&mut app);
 
     app.key(code(CrosstermKeyCode::Esc));
     app.key(key('i'));
     type_text(&mut app, " second message");
 
-    app.complete(Completion::Sent {
+    app.complete_receipt(Receipt::Sent {
         id: "agent-a".into(),
-        revision,
+        key: receipt_key,
         result: Ok(Disposition::Sent),
     });
     assert_eq!(text, "first message", "only the queued text was sent");
@@ -1016,6 +1025,7 @@ fn accepted_inbox_answer_clears_its_form_without_undoing_an_earlier_esc() {
         .expect("the answer form shows its Normal badge");
 
     app.complete(Completion::Responded {
+        agent: "agent-a".into(),
         id: "A".into(),
         revision,
         result: Ok(()),
@@ -1067,9 +1077,10 @@ fn spinner_send_failure_and_connection_loss_preserve_unconfirmed_recovery() {
         None,
         "an optimistic send is not confirmed work"
     );
-    app.complete(Completion::Sent {
-        id: "agent-a".into(),
-        revision: 0,
+    let (key, submitted) = dispatch_queued_send(&mut app);
+    app.complete_receipt(Receipt::Sent {
+        id: submitted.id,
+        key,
         result: Err(OperationError::Unconfirmed("send receipt lost".into())),
     });
     assert_eq!(app.footer_activity(), None);
@@ -1140,7 +1151,7 @@ fn spinner_ticks_at_fixed_intervals_and_is_inert_when_idle_or_snapshot_stale() {
     // remains live and a pending RPC delays the replacement snapshot.
     let (tx, rx) = mpsc::channel();
     app.link.feed = Some(rx);
-    app.mutation_pending = true;
+    app.command_lane = sync::CommandLane::Owner;
     app.dirty = false;
     tx.send(Feed::Note(Notification::Lagged)).unwrap();
     app.drain_feed();
@@ -1243,6 +1254,7 @@ fn inbox_custom_successor_never_overrides_a_manual_request_switch() {
             type_text(&mut app, "custom draft");
         }
         app.complete(Completion::Responded {
+            agent: choices.agent_id.clone(),
             id,
             revision,
             result: Ok(()),
@@ -1516,7 +1528,7 @@ fn inbox_interrupt_targets_request_agent_and_cancel_is_unambiguous() {
     assert!(
         matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b"))
     );
-    app.mutation_pending = false;
+    app.command_lane = sync::CommandLane::Idle;
     let revision = app.inbox.revision;
     type_text(&mut app, "[]x");
     assert_eq!(app.inbox.editor.text(), "default-B[]x");
@@ -1528,6 +1540,7 @@ fn inbox_interrupt_targets_request_agent_and_cancel_is_unambiguous() {
         id,
         response,
         revision: sent_revision,
+        ..
     }) = app.pending
     else {
         panic!("no cancel")
@@ -1613,9 +1626,15 @@ fn prompt_stash_is_scoped_to_the_agent_even_through_undo_and_late_send() {
     app.key(stash_key());
     assert_eq!(app.editor.text(), "unsent A\n");
     assert!(app.editor.is_inserting());
-    app.complete(Completion::Sent {
+    let key = app.register_send(&Submission::new(
+        "agent-a".into(),
+        "unsent A\n".into(),
+        SendMode::Auto,
+        before,
+    ));
+    app.complete_receipt(Receipt::Sent {
         id: "agent-a".into(),
-        revision: before,
+        key,
         result: Ok(Disposition::Sent),
     });
     assert_eq!(app.editor.text(), "unsent A\n");
@@ -1738,7 +1757,12 @@ fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
 fn pushed_selection_change_keeps_late_send_and_queue_results_with_their_agent() {
     let mut app = app();
     app.editor.set_text("sent from a");
-    let revision = app.editor_revision;
+    let key = app.register_send(&Submission::new(
+        "agent-a".into(),
+        app.editor.text(),
+        SendMode::Auto,
+        app.editor_revision,
+    ));
     app.notify(Notification::RowRemoved(demi_protocol::daemon::IdParams {
         id: "agent-a".into(),
     }));
@@ -1748,9 +1772,9 @@ fn pushed_selection_change_keeps_late_send_and_queue_results_with_their_agent() 
     app.focus = Focus::Input;
     app.paste("draft for b");
 
-    app.complete(Completion::Sent {
+    app.complete_receipt(Receipt::Sent {
         id: "agent-a".into(),
-        revision,
+        key,
         result: Ok(Disposition::Sent),
     });
     assert_eq!(app.editor.text(), "draft for b");
@@ -1885,7 +1909,7 @@ fn up_in_a_wrapped_draft_moves_a_visual_row_even_with_history() {
     app.editor_revision += 1;
     app.key(code(CrosstermKeyCode::Enter));
     assert!(matches!(app.pending.take(), Some(Work::Send(_))));
-    app.mutation_pending = false;
+    app.command_lane = sync::CommandLane::Idle;
     app.editor = Editor::new("abcdefghij");
     let mut terminal = Terminal::new(TestBackend::new(12, 20)).unwrap();
 
@@ -1930,14 +1954,14 @@ fn paste_never_sends_or_dispatches_editor_commands_in_any_mode() {
         app.paste("%diINJECTED\r\n\u{1b}q");
         let pasted = "%diINJECTED\n\u{1b}q";
         assert_eq!(app.editor.text().replacen(pasted, "", 1), "PRIVATE DRAFT");
-        assert!(!app.mutation_pending);
+        assert!(!app.mutation_pending());
         assert!(!app.quit);
         app.inbox.requests = vec![text_request("A", "agent-a")];
         app.open_inbox();
         app.key(code(CrosstermKeyCode::Enter));
         app.paste("[]x\r\n");
         assert!(app.inbox.editor.text().ends_with("[]x\n"));
-        assert!(!app.mutation_pending);
+        assert!(!app.mutation_pending());
     }
 }
 
@@ -2077,7 +2101,7 @@ fn named_peer_director_launch_uses_host_worker_and_focuses_the_created_root() {
         app.pending,
         Some(Work::DirectorCreate { ref name, ref repo_keys }) if name == "research" && repo_keys.is_empty()
     ));
-    assert!(app.mutation_pending);
+    assert!(app.mutation_pending());
     assert!(app.director_create.is_none());
 
     let (events, received) = mpsc::channel();
@@ -2089,7 +2113,7 @@ fn named_peer_director_launch_uses_host_worker_and_focuses_the_created_root() {
     })
     .unwrap();
     app.pump(&worker);
-    pump_until(&mut app, &worker, |app| !app.mutation_pending);
+    pump_until(&mut app, &worker, |app| !app.mutation_pending());
 
     assert_eq!(
         received.recv_timeout(Duration::from_secs(1)).unwrap(),
@@ -2157,7 +2181,7 @@ fn leader_missing_selection_and_pending_actions_keep_their_errors() {
         let mut app = app();
         app.agents[0].lifecycle = Lifecycle::Interrupted { reason: None };
         app.pending = Some(Work::Interrupt("agent-b".into()));
-        app.mutation_pending = true;
+        app.command_lane = sync::CommandLane::Owner;
         app.key(key(' '));
         match menu {
             LeaderMenu::Operations => {
@@ -2302,6 +2326,16 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
     app.sync_editor_agent();
     app.editor.set_text("unrelated draft");
     app.pump(&worker);
+    app.complete_receipt(Receipt::TreeTarget {
+        batch: ReceiptId(0),
+        id: "child".into(),
+        result: Ok(TreeReceipt::InterruptRequested(
+            demi_protocol::daemon::InterruptResult {
+                cleared: vec!["stale reply must not be restored".into()],
+                held_queue_warning: None,
+            },
+        )),
+    });
     assert!(app.tree_interrupt_pending(&"child".into()));
     let work = |target: &str| {
         Work::Send(Submission::new(
@@ -2321,9 +2355,9 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
     );
     // The acceptance above only probes the queue; don't dispatch this Send.
     app.pending.take();
-    app.finish_mutation();
+    app.clear_mutation_progress();
     pump_until(&mut app, &worker, |a| {
-        !a.mutation_pending && a.tree_run.is_none()
+        !a.mutation_pending() && a.tree_run.is_none()
     });
     assert_eq!(app.editor.text(), "unrelated draft");
     assert!(
@@ -2912,7 +2946,7 @@ fn expired_operations_key_is_not_a_late_kill_chord_before_the_next_tick() {
     // Deliberately do not give the event loop an expiry tick first.
     assert!(app.key(key('k')).is_none());
     assert!(app.leader.is_none() && !app.kill_armed() && app.quit_confirmation.is_none());
-    assert!(app.pending.is_none() && !app.mutation_pending && app.action.is_none());
+    assert!(app.pending.is_none() && !app.mutation_pending() && app.action.is_none());
     assert!(
         app.editor.cursor_offset() < second_line,
         "k must move up in the editor rather than vanish"
@@ -3103,7 +3137,7 @@ fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scrol
         serde_json::to_value(response).unwrap()["response"]["content"]["answer"],
         "option-40"
     );
-    app.mutation_pending = false;
+    app.command_lane = sync::CommandLane::Idle;
     app.key(code(CrosstermKeyCode::Esc));
     for _ in 0..40 {
         app.key(key('j'));
@@ -4314,6 +4348,7 @@ fn answering_the_last_request_returns_to_the_prior_pane() {
     app.key(key('i'));
     let revision = app.inbox.revision;
     app.complete(Completion::Responded {
+        agent: "agent-a".into(),
         id: "A".into(),
         revision,
         result: Ok(()),
@@ -4321,6 +4356,7 @@ fn answering_the_last_request_returns_to_the_prior_pane() {
     assert_eq!(app.focus, Focus::Inbox, "another request is still open");
     app.inbox.requests.retain(|r| r.id != "A".into());
     app.complete(Completion::Responded {
+        agent: "agent-b".into(),
         id: "B".into(),
         revision,
         result: Ok(()),
@@ -4821,7 +4857,7 @@ fn async_pending_send_survives_subscribe_in_flight_and_cannot_be_duplicated() {
         "duplicate queued while send in flight"
     );
     release_send.send(()).unwrap();
-    pump_until(&mut app, &worker, |a| !a.mutation_pending);
+    pump_until(&mut app, &worker, |a| !a.mutation_pending());
     assert_eq!(app.editor.text(), "original new draft");
     assert!(!rx.try_iter().any(|e| e == "send"));
 }
@@ -4848,7 +4884,7 @@ fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
         app.focus = Focus::Input;
         app.paste("draft");
         app.key(code(CrosstermKeyCode::Enter));
-        pump_until(&mut app, &worker, |a| !a.mutation_pending);
+        pump_until(&mut app, &worker, |a| !a.mutation_pending());
         assert_eq!(
             app.editor.text(),
             if error.is_some() { "draft" } else { "" }
@@ -4867,6 +4903,159 @@ fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
         }
         assert_eq!(rx.try_iter().filter(|e| *e == "send").count(), 1);
     }
+}
+
+#[test]
+fn wrong_send_receipt_cannot_consume_a_draft_or_release_another_send() {
+    let (events, rx) = mpsc::channel();
+    let (release_send, send_gate) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events,
+        subscribe_gate: None,
+        send_gate: FakeReceiptGate::new(std::sync::Mutex::new(Some(send_gate))),
+        send_error: None,
+    })
+    .unwrap();
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.paste("agent A draft");
+    let revision = app.editor_revision;
+    app.key(code(CrosstermKeyCode::Enter));
+    app.pump(&worker);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "send");
+    app.selected = Some("agent-b".into());
+    app.sync_editor_agent();
+    app.paste("agent B draft");
+    let key = app.send_wait.as_ref().unwrap().key;
+    app.complete_receipt(Receipt::Sent {
+        id: "agent-b".into(),
+        key,
+        result: Ok(Disposition::Sent),
+    });
+    assert_eq!(app.editor.text(), "agent B draft");
+    assert!(app.mutation_pending());
+    app.complete_receipt(Receipt::Sent {
+        id: "agent-a".into(),
+        key: ReceiptId(0),
+        result: Ok(Disposition::Sent),
+    });
+    assert!(app.mutation_pending(), "right target alone is not enough");
+    release_send.send(()).unwrap();
+    pump_until(&mut app, &worker, |app| !app.mutation_pending());
+    app.selected = Some("agent-a".into());
+    app.sync_editor_agent();
+    assert!(app.editor.text().is_empty());
+    assert_eq!(app.editor_revision, revision + 1);
+}
+
+#[test]
+fn send_receipt_does_not_reclassify_a_slash_after_the_catalog_changes() {
+    let id = AgentId::from("agent-a");
+    let text = "/review  this plan\nwith context";
+    for recognized_at_admission in [false, true] {
+        let mut app = app();
+        app.focus = Focus::Input;
+        let known = commands(&[("review", "prompt")]);
+        app.commands.insert(
+            id.clone(),
+            if recognized_at_admission {
+                known.clone()
+            } else {
+                Vec::new()
+            },
+        );
+        app.paste(text);
+        app.key(code(CrosstermKeyCode::Enter));
+        assert_eq!(
+            app.editor.text(),
+            if recognized_at_admission { "" } else { text }
+        );
+        assert_eq!(app.history[&id], [text]);
+        app.commands.insert(
+            id.clone(),
+            if recognized_at_admission {
+                Vec::new()
+            } else {
+                known
+            },
+        );
+        let (key, submission) = dispatch_queued_send(&mut app);
+        assert_eq!(submission.text, text);
+        if recognized_at_admission {
+            app.paste("next draft");
+        }
+        app.complete_receipt(Receipt::Sent {
+            key,
+            id: id.clone(),
+            result: Ok(Disposition::Sent),
+        });
+        assert_eq!(
+            app.editor.text(),
+            if recognized_at_admission {
+                "next draft"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
+#[test]
+fn read_worker_panic_does_not_release_an_independent_send() {
+    let (events, rx) = mpsc::channel();
+    let (release_read, subscribe_gate) = mpsc::channel();
+    let (release_send, send_gate) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events,
+        subscribe_gate: Some(subscribe_gate),
+        send_gate: FakeReceiptGate::new(std::sync::Mutex::new(Some(send_gate))),
+        send_error: None,
+    })
+    .unwrap();
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.paste("agent A draft");
+    app.key(code(CrosstermKeyCode::Enter));
+    app.pump(&worker);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "send");
+    app.pump(&worker);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        "subscribe"
+    );
+    drop(release_read);
+    pump_until(&mut app, &worker, |app| {
+        app.command_lane == sync::CommandLane::Closed
+    });
+    assert!(app.mutation_pending());
+    assert_eq!(app.editor.text(), "agent A draft");
+    assert!(app.issue_origins().next().is_none());
+    release_send.send(()).unwrap();
+    pump_until(&mut app, &worker, |app| !app.mutation_pending());
+    assert!(app.editor.text().is_empty());
+    assert!(rx.try_recv().is_err(), "neither a read nor a Send replayed");
+}
+
+#[test]
+fn lost_background_reply_does_not_leave_queued_work_permanently_fenced() {
+    let (commands, rx) = mpsc::sync_channel(1);
+    let (tx, replies) = mpsc::sync_channel(1);
+    let worker = Worker::command_channels(commands, replies);
+    let mut app = app();
+    app.pump(&worker);
+    assert!(matches!(rx.try_recv(), Ok(Work::Subscribe(_))));
+    app.editor.set_text("keep this draft");
+    assert!(app.queue(Work::Interrupt("agent-a".into())));
+    drop(tx);
+    drop(rx);
+    app.pump(&worker);
+    assert!(!app.mutation_pending());
+    assert!(
+        app.issue_origins().next().is_none(),
+        "no handoff, no uncertainty"
+    );
+    assert_eq!(app.editor.text(), "keep this draft");
+    assert!(app.notice_text().contains("not started"));
 }
 
 #[test]
@@ -4900,7 +5089,7 @@ fn failed_command_worker_releases_only_the_receipted_command() {
         Err(mpsc::TrySendError::Disconnected(_))
     ));
     app.complete(completion);
-    assert!(!app.mutation_pending);
+    assert!(!app.mutation_pending());
     assert_eq!(app.editor.text(), "untouched");
     assert_eq!(
         app.issue_origins().collect::<Vec<_>>(),
@@ -4929,7 +5118,7 @@ fn failed_one_shot_worker_keeps_the_originating_draft_and_names_the_check() {
     app.pump(&worker);
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "send");
     drop(release_send); // Send panics in the receipt worker after admission.
-    pump_until(&mut app, &worker, |a| !a.mutation_pending);
+    pump_until(&mut app, &worker, |a| !a.mutation_pending());
     assert_eq!(app.editor.text(), "originating draft");
     assert_eq!(
         app.issue_origins().next(),
@@ -4999,10 +5188,20 @@ fn waiting_attach_and_inbox_reply_have_independent_progress_and_recovery() {
             .any(|p| p.text == "Attach to agent-a: waiting for turn")
     );
 
-    app.pending.take().expect("answer was queued");
+    let Some(Work::Respond {
+        agent,
+        id,
+        revision: sent_revision,
+        ..
+    }) = app.pending.take()
+    else {
+        panic!("answer was queued");
+    };
+    assert_eq!(sent_revision, revision);
     app.inbox.requests.clear(); // a push arrived before the answer receipt
     app.complete(Completion::Responded {
-        id: "req-b".into(),
+        agent,
+        id,
         revision,
         result: Err(OperationError::Unconfirmed("reply was lost".into())),
     });
@@ -5050,7 +5249,6 @@ fn a_refused_session_control_keeps_its_input_draft() {
     app.complete(Completion::Controlled {
         id: "agent-a".into(),
         action: AgentControl::SessionStats,
-        revision: 3,
         result: Err("Pi refused control".into()),
     });
     assert_eq!(app.editor.text(), "/session");
@@ -5064,20 +5262,27 @@ fn successful_session_name_control_reports_agent_and_clears_its_draft() {
     app.focus = Focus::Input;
     app.editor.set_text("/session");
     app.editor_revision = 3;
-    app.mutation_pending = true;
+    assert!(app.queue(Work::Control {
+        id: "agent-a".into(),
+        action: AgentControl::SetSessionName {
+            name: "daily".into()
+        },
+        revision: 3,
+    }));
+    assert!(app.editor.text().is_empty(), "consumed on admission");
+    app.pending.take();
     app.complete(Completion::Controlled {
         id: "agent-a".into(),
         action: AgentControl::SetSessionName {
             name: "daily".into(),
         },
-        revision: 3,
         result: Ok(AgentControlResult::SessionName {
             name: Some("daily".into()),
         }),
     });
     assert_eq!(app.editor.text(), "");
     assert_eq!(app.notice_text(), "Updated agent-a's session name to daily");
-    assert!(!app.mutation_pending);
+    assert!(!app.mutation_pending());
 }
 
 #[test]
@@ -5091,6 +5296,7 @@ fn old_inbox_completion_does_not_clear_another_request_or_new_draft() {
     app.paste("B draft");
     let draft = app.inbox.editor.text();
     app.complete(Completion::Responded {
+        agent: "agent-a".into(),
         id: "A".into(),
         revision,
         result: Ok(()),
@@ -5099,6 +5305,7 @@ fn old_inbox_completion_does_not_clear_another_request_or_new_draft() {
     let revision = app.inbox.revision;
     app.paste(" edited");
     app.complete(Completion::Responded {
+        agent: "agent-b".into(),
         id: "B".into(),
         revision,
         result: Ok(()),
@@ -6725,7 +6932,7 @@ fn rate_limited_no_op_stop_messages_do_not_leak_reset_metadata() {
             (StopMode::Park, "Park", Lifecycle::Running),
         ] {
             let mut app = app();
-            app.mutation_pending = true;
+            app.command_lane = sync::CommandLane::Owner;
             app.complete(Completion::Stopped {
                 id: "agent-a".into(),
                 mode,
@@ -6736,7 +6943,7 @@ fn rate_limited_no_op_stop_messages_do_not_leak_reset_metadata() {
                 app.notice_text(),
                 format!("{verb} agent-a changed nothing: it is rate-limited")
             );
-            assert!(!app.mutation_pending);
+            assert!(!app.mutation_pending());
         }
     }
 }
@@ -6794,7 +7001,7 @@ fn stop_completion_distinguishes_transitions_from_noops_and_refusals() {
         ),
     ] {
         let mut app = app();
-        app.mutation_pending = true;
+        app.command_lane = sync::CommandLane::Owner;
         app.dirty = false;
         app.complete(Completion::Stopped {
             id: "agent-a".into(),
@@ -6803,7 +7010,7 @@ fn stop_completion_distinguishes_transitions_from_noops_and_refusals() {
             result,
         });
         assert_eq!(app.notice_text(), expected);
-        assert!(!app.mutation_pending);
+        assert!(!app.mutation_pending());
         assert!(app.dirty);
     }
 }
@@ -6827,13 +7034,13 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     app.key(key('k'));
     screen(&mut app, 40, 12);
     app.key(key('y'));
-    pump_until(&mut app, &worker, |a| !a.mutation_pending);
+    pump_until(&mut app, &worker, |a| !a.mutation_pending());
     assert_eq!(
         app.notice_text(),
         "Kill agent-a changed nothing: it is stopped"
     );
     app.agents[0].lifecycle = Lifecycle::Running;
-    app.mutation_pending = true;
+    app.command_lane = sync::CommandLane::Owner;
     app.key(key(' '));
     app.key(key('o'));
     app.key(key('p'));
@@ -6841,7 +7048,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
         app.notice_text(),
         "Another action is in progress; try again"
     );
-    app.mutation_pending = false;
+    app.command_lane = sync::CommandLane::Idle;
     assert_eq!(rx.try_iter().filter(|e| *e == "stop").count(), 1);
     assert!(!rx.try_iter().any(|e| e == "interrupt"));
 
@@ -6873,7 +7080,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     assert!(matches!(&app.pending, Some(Work::Tree(job))
         if job.operation == TreeOperation::Resume && job.size == 6 && job.targets.iter().map(|(id, _)| id.0.as_str()).eq(["agent-d", "agent-b", "agent-c", "agent-a"])));
     pump_until(&mut app, &worker, |a| {
-        !a.mutation_pending && a.tree_run.is_none()
+        !a.mutation_pending() && a.tree_run.is_none()
     });
     assert_eq!(
         app.notice_text(),
@@ -7232,14 +7439,14 @@ fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
             })
         ));
         assert_eq!(app.focus, focus, "shift+tab no longer moves focus");
-        app.mutation_pending = false;
+        app.command_lane = sync::CommandLane::Idle;
     }
 
     let models: ModelsResult = serde_json::from_value(json!({"models":[],
         "thinkingLevels":["off","low","high"],"thinking":"high"}))
     .unwrap();
     // The Models completion releases the load before it queues Configure.
-    app.mutation_pending = true;
+    app.command_lane = sync::CommandLane::Owner;
     app.complete(Completion::Models {
         id: "agent-a".into(),
         kind: PickerKind::Thinking,
@@ -7263,10 +7470,9 @@ fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
         "wraps after the last level"
     );
     assert_eq!(revision, None);
-    app.mutation_pending = false;
+    app.command_lane = sync::CommandLane::Idle;
     app.complete(Completion::Configured {
         id: "agent-a".into(),
-        revision: None,
         result: Ok(serde_json::from_value(json!({"thinking":"off"})).unwrap()),
     });
     assert_eq!(app.editor.text(), "draft");
@@ -7360,13 +7566,14 @@ fn in_flight_model_typeahead_fuzzy_ranks_id_token_prefix_and_no_match_enter_is_s
     else {
         panic!("space starts scoped model discovery");
     };
+    app.command_lane = sync::CommandLane::Owner;
     app.key(key('s'));
     app.key(code(CrosstermKeyCode::Enter));
     assert!(
         app.pending.is_none(),
         "Enter waits for the picker, not configure"
     );
-    assert!(app.mutation_pending);
+    assert!(app.mutation_pending());
     app.complete(Completion::Models {
         id,
         kind: PickerKind::Model,
@@ -7515,6 +7722,7 @@ fn model_picker_accepts_pasted_typeahead_before_reply_and_query_submission_seeds
     else {
         panic!("space starts scoped model discovery");
     };
+    app.command_lane = sync::CommandLane::Owner;
     app.paste("sol");
     app.key(code(CrosstermKeyCode::Enter));
     app.complete(Completion::Models {
@@ -7628,13 +7836,12 @@ fn model_picker_rows_payloads_and_switching_progress_have_distinct_labels() {
 fn configure_refusal_remains_readable_after_notice_expires() {
     let mut app = slash_app();
     let id = AgentId::from("agent-a");
-    let revision = open_picker(&mut app, "model", picker_models());
+    open_picker(&mut app, "model", picker_models());
     app.key(code(CrosstermKeyCode::Enter));
     assert!(matches!(app.pending.take(), Some(Work::Configure { .. })));
     app.paste("new draft");
     app.complete(Completion::Configured {
         id,
-        revision: Some(revision),
         result: Err(OperationError::Refused(format!(
             "{}\nmodel failure tail",
             "provider detail ".repeat(30),
@@ -7653,7 +7860,7 @@ fn configure_refusal_remains_readable_after_notice_expires() {
     }
     let bottom = screen(&mut app, 48, 16);
     assert!(bottom.contains("model failure tail"), "{bottom}");
-    assert!(app.pending.is_none() && !app.mutation_pending);
+    assert!(app.pending.is_none() && !app.mutation_pending());
 }
 
 #[test]
@@ -7741,7 +7948,7 @@ fn picker_refuses_its_empty_list_even_when_the_other_kind_has_options() {
         open_picker(&mut app, name, models);
         assert!(app.popup.picker.is_none());
         assert!(app.pending.is_none());
-        assert!(!app.mutation_pending);
+        assert!(!app.mutation_pending());
         assert!(
             app.notice_text().starts_with(status),
             "{}",
@@ -7770,7 +7977,7 @@ fn picker_configure_completion_never_restores_or_edits_the_draft() {
     for name in ["model", "thinking"] {
         for (changed, success) in [(false, true), (true, true), (false, false), (true, false)] {
             let mut app = slash_app();
-            let revision = open_picker(&mut app, name, picker_models());
+            open_picker(&mut app, name, picker_models());
             app.key(code(CrosstermKeyCode::Enter));
             app.pending.take();
             assert!(app.editor.text().is_empty());
@@ -7780,7 +7987,6 @@ fn picker_configure_completion_never_restores_or_edits_the_draft() {
             let draft = app.editor.text();
             app.complete(Completion::Configured {
                 id: "agent-a".into(),
-                revision: Some(revision),
                 result: if success {
                     Ok(serde_json::from_value(json!({})).unwrap())
                 } else {
@@ -7909,6 +8115,7 @@ fn typing_thinking_with_an_argument_straight_through_applies_it() {
     let Some(Work::Models { revision, .. }) = app.pending.take() else {
         panic!("space opens the picker");
     };
+    app.command_lane = sync::CommandLane::Owner;
     type_text(&mut app, "high");
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none(), "one action at a time");
@@ -7939,6 +8146,7 @@ fn escape_abandons_thinking_picker_and_its_deferred_submission() {
         else {
             panic!("space requests thinking levels");
         };
+        app.command_lane = sync::CommandLane::Owner;
         type_text(&mut app, args);
         if !args.is_empty() {
             app.key(code(CrosstermKeyCode::Enter));
@@ -7988,7 +8196,7 @@ fn enter_prefers_the_exact_command_and_never_guesses_between_prefixes() {
         ),
         "exact /copy wins over a dynamic /copy-diff listed first"
     );
-    app.mutation_pending = false;
+    app.command_lane = sync::CommandLane::Idle;
 
     app.editor.set_text("/co");
     app.editor_revision += 1;
@@ -8025,13 +8233,13 @@ fn forwarded_slash_command_with_arguments_is_consumed_only_if_queued() {
     app.commands
         .insert("agent-a".into(), commands(&[("review", "prompt")]));
     type_text(&mut app, "/review keep the plan");
-    app.mutation_pending = true;
+    app.command_lane = sync::CommandLane::Owner;
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none());
     assert_eq!(app.editor.text(), "/review keep the plan");
     assert!(app.notice_text().contains("in progress"));
 
-    app.mutation_pending = false;
+    app.command_lane = sync::CommandLane::Idle;
     app.key(code(CrosstermKeyCode::Enter));
     assert!(
         matches!(app.pending.take(), Some(Work::Send(Submission { text, .. })) if text == "/review keep the plan")
@@ -8116,7 +8324,7 @@ fn up_recalls_messages_sent_to_this_agent_and_down_returns_to_empty() {
         app.editor_revision += 1;
         app.key(code(CrosstermKeyCode::Enter));
         assert!(matches!(app.pending.take(), Some(Work::Send(_))));
-        app.mutation_pending = false;
+        app.command_lane = sync::CommandLane::Idle;
         app.editor = Editor::default();
     }
     app.key(code(CrosstermKeyCode::Up));
@@ -9179,7 +9387,7 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
         panic!("f queues a removal");
     };
     assert_eq!(choice.workspace(), RemoveWorkspace::ForgetKeepDir);
-    assert!(app.mutation_pending);
+    assert!(app.mutation_pending());
     app.key(key('k'));
     assert!(
         matches!(&app.pending, Some(Work::Remove { choice, .. }) if *choice == RemoveChoice::Forget),
@@ -9192,8 +9400,9 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
         workspace_forgotten: forgotten,
     };
 
+    app.pending.take();
     app.removed(&"solo".into(), RemoveChoice::Forget, Ok(result(true)));
-    assert!(!app.mutation_pending);
+    assert!(!app.mutation_pending());
     let text = screen(&mut app, 120, 30);
     assert!(text.contains("Deleted solo."), "{text}");
     assert!(text.contains("directory kept at /ws/solo"), "{text}");

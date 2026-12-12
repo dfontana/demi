@@ -313,9 +313,10 @@ impl App {
 
     pub(super) fn accept_confirmation(&mut self) {
         self.refresh_confirmation();
+        let mutation_pending = self.mutation_pending();
         if let Some(confirm) = self.quit_confirmation.take_if(|confirm| {
             !confirm.accept.is_empty()
-                && (!self.mutation_pending || matches!(confirm.kind, ConfirmationKind::Quit(_)))
+                && (!mutation_pending || matches!(confirm.kind, ConfirmationKind::Quit(_)))
         }) {
             match confirm.kind {
                 ConfirmationKind::Quit(_) => self.quit = true,
@@ -430,7 +431,7 @@ impl App {
             && key.code == CrosstermKeyCode::Char('c')
         {
             if let Some(id) = self.interrupt_target().cloned() {
-                if !self.mutation_pending {
+                if !self.mutation_pending() {
                     self.interrupt_during_attach = self.action.as_ref().is_some_and(|a| a.attach);
                 }
                 self.queue(Work::Interrupt(id));
@@ -604,7 +605,7 @@ impl App {
     }
 
     pub(super) fn open_director_create(&mut self) {
-        if self.mutation_pending {
+        if self.mutation_pending() {
             self.notice(
                 Severity::Warning,
                 "Another action is in progress; try again",
@@ -629,7 +630,7 @@ impl App {
                 if name.is_empty() {
                     dialog.issue = Some((Severity::Error, "A director name is required".into()));
                     self.director_create = Some(dialog);
-                } else if self.mutation_pending {
+                } else if self.mutation_pending() {
                     dialog.issue = Some((
                         Severity::Warning,
                         "Another action is in progress; try again".into(),
@@ -1152,7 +1153,7 @@ impl App {
                     Submission::new(id, self.editor.text(), mode, self.editor_revision);
                 if submission.text.trim().is_empty() {
                     self.notice(Severity::Warning, "Message is empty");
-                } else if self.mutation_pending
+                } else if self.mutation_pending()
                     && let Some(pending) = &mut self.popup.pending_picker
                     && pending.agent == submission.id
                 {
@@ -1210,14 +1211,6 @@ impl App {
         true
     }
 
-    pub(super) fn is_native_panel(&self, id: &AgentId, name: &str) -> bool {
-        self.commands.get(id).is_some_and(|commands| {
-            commands
-                .iter()
-                .any(|command| command.name == name && command.action == CommandAction::NativePanel)
-        })
-    }
-
     pub(super) fn submit_input(&mut self, submission: Submission) {
         let text = &submission.text;
         let id = &submission.id;
@@ -1229,20 +1222,32 @@ impl App {
             self.dirty = true;
             return;
         }
-        if let Some((name, args)) = slash_parts(text)
-            && self.is_native_panel(id, name)
-        {
-            if self.composer_owns_input() {
-                self.begin_panel(id.clone(), name, args);
+        let slash = if let Some((name, arguments)) = slash_parts(text) {
+            let Some(commands) = self.commands.get(id) else {
+                self.popup.deferred_slash = Some(submission);
+                self.commands_due = true;
+                self.dirty = true;
+                return;
+            };
+            let mut matches = commands.iter().filter(|command| command.name == name);
+            let first = matches.next();
+            // A reserved native route wins even if a host lists the same
+            // name earlier as an ordinary prompt or another command.
+            let native = |command: &&AgentCommand| command.action == CommandAction::NativePanel;
+            let command = first
+                .filter(native)
+                .or_else(|| matches.find(native))
+                .or(first);
+            if command.is_some_and(|command| command.action == CommandAction::NativePanel) {
+                if self.composer_owns_input() {
+                    self.begin_panel(id.clone(), name, arguments);
+                }
+                return;
             }
-            return;
-        }
-        if slash_parts(text).is_some() && !self.commands.contains_key(id) {
-            self.popup.deferred_slash = Some(submission);
-            self.commands_due = true;
-            self.dirty = true;
-            return;
-        }
+            command.map(|command| (command.clone(), arguments.to_owned()))
+        } else {
+            None
+        };
         let history = self.history.entry(id.clone()).or_default();
         if history.last() != Some(text) {
             history.push(text.clone());
@@ -1251,14 +1256,7 @@ impl App {
             }
         }
         self.history_pos = None;
-        if let Some((name, arguments)) = slash_parts(text)
-            && let Some(command) = self
-                .commands
-                .get(id)
-                .and_then(|commands| commands.iter().find(|command| command.name == name))
-                .cloned()
-        {
-            let arguments = arguments.to_owned();
+        if let Some((command, arguments)) = slash {
             self.run_slash_command(submission, command, &arguments);
             return;
         }
@@ -1267,7 +1265,7 @@ impl App {
 
     fn run_slash_command(
         &mut self,
-        submission: Submission,
+        mut submission: Submission,
         command: AgentCommand,
         arguments: &str,
     ) {
@@ -1275,6 +1273,7 @@ impl App {
         match command.action {
             CommandAction::NativePanel => self.begin_panel(submission.id, &command.name, arguments),
             CommandAction::Prompt => {
+                submission.consume = super::ConsumeDraft::OnAdmission;
                 self.queue(Work::Send(submission));
             }
             CommandAction::AttachOnly => {

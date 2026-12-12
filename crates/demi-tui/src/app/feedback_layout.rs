@@ -71,7 +71,7 @@ impl PaneFeedback {
         // Ctrl+C targets the pane's agent, not the agent whose attach is
         // waiting. Don't advertise a shortcut blocked by an overlay or work.
         if pane_owns_input
-            && !app.mutation_pending
+            && !app.mutation_pending()
             && app.action.as_ref().and_then(|action| action.attach_phase())
                 == Some(AttachPhase::Waiting)
             && let Some(target) = app.interrupt_target()

@@ -6,10 +6,10 @@ use demi_protocol::ids::AgentId;
 use super::board::safe_inline;
 use super::host::{OperationError, OperationResult, TreeOperation, TreeReceipt};
 use super::message::{RecoveryOrigin, Severity};
-use super::sync::CompactionWait;
+use super::sync::{CompactionOwner, CompactionWait};
 use super::tree::{resume_order, row_forest};
 use super::{App, Confirmation, ConfirmationKind};
-use crate::worker::{Work, Worker};
+use crate::worker::{ReceiptId, Work, Worker};
 
 impl TreeOperation {
     pub(super) fn label(self) -> &'static str {
@@ -78,6 +78,7 @@ impl TreeJob {
 }
 
 pub(super) struct TreeRun {
+    key: ReceiptId,
     scope: TreeScope,
     operation: TreeOperation,
     label: String,
@@ -199,8 +200,8 @@ impl App {
         self.queue_lifecycle(Work::Tree(job), progress);
     }
 
-    pub(super) fn dispatch_tree(&mut self, worker: &Worker, job: TreeJob) {
-        self.finish_mutation();
+    pub(super) fn dispatch_tree(&mut self, worker: &Worker, mut job: TreeJob) {
+        self.clear_mutation_progress();
         if !self.link.connected {
             self.notice(
                 Severity::Warning,
@@ -212,19 +213,30 @@ impl App {
             return;
         }
         let operation = job.operation;
+        let key = self.receipt_key();
         if operation == TreeOperation::Compact {
-            // Fence every exact target before launching any one-shot receipt.
+            // This batch cannot replace another operation's fence.
+            job.targets
+                .retain(|(id, _)| !self.compacting.contains_key(id));
             for (id, _) in &job.targets {
                 self.compacting.insert(
                     id.clone(),
                     CompactionWait {
-                        revision: None,
+                        owner: CompactionOwner::Tree(key),
                         observed_start: false,
                     },
                 );
             }
         }
+        if job.targets.is_empty() {
+            self.notice(
+                Severity::Info,
+                format!("{}: {} skipped", job.label(), job.size),
+            );
+            return;
+        }
         self.tree_run = Some(TreeRun {
+            key,
             scope: job.scope,
             operation,
             label: job.label(),
@@ -241,8 +253,8 @@ impl App {
             remaining: job.targets.iter().cloned().collect(),
         });
         let targets = job.targets.into_iter().map(|(id, _)| id).collect();
-        for (id, result) in worker.spawn_tree(operation, targets) {
-            self.tree_target_done(id, result);
+        for receipt in worker.spawn_tree(key, operation, targets) {
+            self.complete_receipt(receipt);
         }
     }
 
@@ -258,16 +270,18 @@ impl App {
         })
     }
 
-    pub(super) fn tree_target_done(&mut self, id: AgentId, result: OperationResult<TreeReceipt>) {
-        let Some(run) = &mut self.tree_run else {
+    pub(super) fn tree_target_done(
+        &mut self,
+        batch: ReceiptId,
+        id: AgentId,
+        result: OperationResult<TreeReceipt>,
+    ) {
+        let Some(run) = self.tree_run.as_mut().filter(|run| run.key == batch) else {
             return;
         };
         let Some(name) = run.remaining.remove(&id) else {
             return;
         };
-        if run.operation == TreeOperation::Compact {
-            self.compacting.remove(&id);
-        }
         let mut issue = None;
         let mut cleared = Vec::new();
         let mut held_tail = None;
@@ -305,6 +319,9 @@ impl App {
             }
         }
         let finished = run.remaining.is_empty();
+        if run.operation == TreeOperation::Compact {
+            self.release_compaction(&id, CompactionOwner::Tree(batch));
+        }
         self.restore_queue(&id, cleared);
         if let Some(reason) = held_tail {
             self.operation_issue(

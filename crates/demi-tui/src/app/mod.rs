@@ -485,12 +485,21 @@ impl TranscriptContext {
     }
 }
 
+/// Draft policy for text sent to Pi. The catalog is consulted before queueing,
+/// never again during dispatch or receipt handling.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConsumeDraft {
+    OnConfirmation,
+    OnAdmission,
+}
+
 /// The originating draft and delivery mode travel together through deferred submission and send.
 pub(crate) struct Submission {
     pub(crate) id: AgentId,
     pub(crate) text: String,
     pub(crate) mode: SendMode,
     pub(crate) revision: u64,
+    consume: ConsumeDraft,
 }
 
 impl Submission {
@@ -500,6 +509,7 @@ impl Submission {
             text,
             mode,
             revision,
+            consume: ConsumeDraft::OnConfirmation,
         }
     }
 }
@@ -1023,8 +1033,9 @@ struct App {
     link: LinkState,
     editor_revision: u64,
     pending: Option<Work>,
-    busy: bool,
-    mutation_pending: bool,
+    command_lane: sync::CommandLane,
+    send_wait: Option<sync::SendWait>,
+    next_receipt: u64,
     mutation_progress: Option<sync::Progress>,
     compacting: std::collections::BTreeMap<AgentId, sync::CompactionWait>,
     tree_run: Option<tree_ops::TreeRun>,
@@ -1102,8 +1113,9 @@ impl Default for App {
             link,
             editor_revision: 0,
             pending: None,
-            busy: false,
-            mutation_pending: false,
+            command_lane: Default::default(),
+            send_wait: None,
+            next_receipt: 0,
             mutation_progress: None,
             compacting: Default::default(),
             tree_run: None,
@@ -1271,11 +1283,13 @@ impl App {
         let presence = self.presence();
         // Terminal handoff must not wait for telemetry behind an RPC. A
         // later pump reconciles the desired state if this try did not fit.
-        if worker
-            .commands
-            .try_send(Work::Presence(presence.clone()))
-            .is_ok()
+        if self.command_lane == sync::CommandLane::Idle
+            && worker
+                .commands
+                .try_send(Work::Presence(presence.clone()))
+                .is_ok()
         {
+            self.command_lane = sync::CommandLane::Background;
             self.link.reported_presence = Some(presence);
         }
     }
@@ -1798,6 +1812,7 @@ impl App {
 
     fn draw_quit_confirmation(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         self.refresh_confirmation();
+        let mutation_pending = self.mutation_pending();
         let Some(confirm) = &mut self.quit_confirmation else {
             return;
         };
@@ -1829,7 +1844,7 @@ impl App {
                     format!("Kill {} now?", board::safe_inline(name)),
                     "Ends its process.".to_owned(),
                 ];
-                if self.mutation_pending {
+                if mutation_pending {
                     text.push("Waiting for pending command.".to_owned());
                     ("", text) // No painted accept target until the slot is free.
                 } else {
@@ -1846,7 +1861,7 @@ impl App {
                     ),
                     "Aborts active work; does not stop agents.".to_owned(),
                 ];
-                if self.mutation_pending {
+                if mutation_pending {
                     text.push("Waiting for pending command.".to_owned());
                     ("", text)
                 } else {
@@ -2925,7 +2940,7 @@ mod tests {
             "models": [], "thinkingLevels": [], "thinking": null
         }))
         .unwrap();
-        app.mutation_pending = true;
+        app.command_lane = sync::CommandLane::Owner;
         app.complete(Completion::Models {
             id: "agent".into(),
             kind: PickerKind::Thinking,
@@ -2933,7 +2948,7 @@ mod tests {
             cycle: true,
             result: Ok(models),
         });
-        assert!(!app.mutation_pending);
+        assert!(!app.mutation_pending());
         assert_eq!(app.notice_text(), "No thinking levels are available");
         assert!(app.pending.is_none());
         assert!(app.popup.picker.is_none());

@@ -366,6 +366,7 @@ fn held_answer_key_cannot_submit_or_cancel_the_acknowledged_custom_successor() {
     app.inbox.requests = vec![successor.clone()];
     app.clamp_inbox();
     app.complete(Completion::Responded {
+        agent: choices.agent_id.clone(),
         id,
         revision,
         result: Ok(()),

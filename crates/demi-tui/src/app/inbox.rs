@@ -372,6 +372,7 @@ impl App {
                     !cancel && form.custom_choice == Some(self.inbox.choice_index)
                 };
                 if self.queue(Work::Respond {
+                    agent: agent_id.clone(),
                     id: request_id.clone(),
                     response,
                     revision: self.inbox.revision,

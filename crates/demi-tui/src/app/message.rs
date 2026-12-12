@@ -647,7 +647,7 @@ mod tests {
     #[test]
     fn uncertain_send_retains_its_reader_and_check_at_exact_notice_expiry() {
         use crate::app::{Focus, OperationError};
-        use crate::worker::{Completion, Work};
+        use crate::worker::{Receipt, Work};
 
         let id = AgentId::from("agent-a");
         let mut app = App {
@@ -674,9 +674,10 @@ mod tests {
         assert_eq!(submitted.id, id);
         assert_eq!(submitted.text, draft);
         press(&mut app, KeyCode::Esc);
-        app.complete(Completion::Sent {
+        let key = app.register_send(&submitted);
+        app.complete_receipt(Receipt::Sent {
             id: submitted.id,
-            revision: submitted.revision,
+            key,
             result: Err(OperationError::Unconfirmed("receipt lost".into())),
         });
         let deadline = app.message.notice.as_ref().unwrap().until;
@@ -740,7 +741,7 @@ mod tests {
         );
         assert_eq!(app.editor.text(), draft);
         assert_eq!(app.selected, Some(id));
-        assert!(app.pending.is_none() && app.action.is_none() && !app.mutation_pending);
+        assert!(app.pending.is_none() && app.action.is_none() && !app.mutation_pending());
     }
 
     #[test]
@@ -875,7 +876,7 @@ mod tests {
         assert_eq!(app.message.issues.len(), 2);
         assert_eq!(app.message.issues[0].summary, "Error: First send");
         assert_eq!(app.message.issues[1].summary, "Error: Second send");
-        assert!(!app.mutation_pending && app.pending.is_none());
+        assert!(!app.mutation_pending() && app.pending.is_none());
         press(&mut app, KeyCode::Esc);
         assert_eq!(app.recovery_reminders().count(), 2);
     }

@@ -1,13 +1,15 @@
 use super::host::{ActionOutput, OperationError, OperationResult, Snapshot, Subscription};
 use super::message::{RecoveryOrigin, Severity};
-use super::text::{session_summary, slash_parts};
+use super::text::session_summary;
 use super::tree::lifecycle_name;
 use super::{
-    AgentDraft, App, AttachPhase, DirectorCreateDialog, Focus, Foreground, Hydration, Link,
-    NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerIntent, PickerKind, RECONNECT,
+    AgentDraft, App, AttachPhase, ConsumeDraft, DirectorCreateDialog, Focus, Foreground, Hydration,
+    Link, NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerIntent, PickerKind, RECONNECT,
     clipboard_unavailable, disconnected_status, model_query_from_draft,
 };
-use crate::worker::{ActionEvent, Completion, Feed, Work, Worker, spawn_action, spawn_feed};
+use crate::worker::{
+    ActionEvent, Completion, Feed, Receipt, ReceiptId, Work, Worker, spawn_action, spawn_feed,
+};
 use demi_protocol::agent::{Lifecycle, Role, RunStatus};
 use demi_protocol::attach::LeaseState;
 use demi_protocol::control::{AgentControl, AgentControlResult, ModelsResult};
@@ -21,9 +23,31 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::mpsc::{TryRecvError, TrySendError};
 use std::time::Instant;
 
+/// Only an admitted command on the command mailbox owns this lane. Detached
+/// receipt threads never release it, and disconnect means no future commands.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommandLane {
+    #[default]
+    Idle,
+    Background,
+    Owner,
+    Closed,
+}
+
+pub(super) struct SendWait {
+    pub key: ReceiptId,
+    pub id: AgentId,
+    pub clear_revision: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompactionOwner {
+    Slash(ReceiptId),
+    Tree(ReceiptId),
+}
+
 pub(super) struct CompactionWait {
-    /// Only a single /compact consumes a composer revision.
-    pub revision: Option<u64>,
+    pub owner: CompactionOwner,
     pub observed_start: bool,
 }
 
@@ -57,7 +81,7 @@ impl App {
         progress.extend(
             self.compacting
                 .iter()
-                .filter(|(_, wait)| wait.revision.is_some())
+                .filter(|(_, wait)| matches!(wait.owner, CompactionOwner::Slash(_)))
                 .map(|(id, _)| Progress {
                     owner: ProgressOwner::Pane,
                     text: format!("Compacting {}…", self.agent_name(id)),
@@ -97,10 +121,9 @@ impl App {
                 };
                 (ProgressOwner::Send(submission.id.clone()), text)
             }
-            Work::Respond { id, .. } => {
-                let agent = self.request_agent(id)?.clone();
-                let text = format!("Answering {}’s request…", name(&agent));
-                (ProgressOwner::Answer(agent, id.clone()), text)
+            Work::Respond { agent, id, .. } => {
+                let text = format!("Answering {}’s request…", name(agent));
+                (ProgressOwner::Answer(agent.clone(), id.clone()), text)
             }
             Work::DirectorCreate { name, .. } => (
                 ProgressOwner::Dialog(ProgressDialog::DirectorCreate),
@@ -179,14 +202,6 @@ impl App {
         Some(Progress { owner, text })
     }
 
-    fn request_agent(&self, id: &RequestId) -> Option<&AgentId> {
-        self.inbox
-            .requests
-            .iter()
-            .find(|r| &r.id == id)
-            .map(|r| &r.agent_id)
-    }
-
     pub(super) fn pending_submission_notice(&mut self) {
         let text = match self.mutation_progress.as_ref() {
             Some(Progress {
@@ -210,12 +225,36 @@ impl App {
         self.notice(Severity::Warning, text);
     }
 
-    // The owner mutation slot also bounds Send to one outstanding receipt
-    // globally. Detached compaction is separately bounded per target.
-    pub(super) fn finish_mutation(&mut self) {
-        self.mutation_pending = false;
+    // The queued intent, admitted RPC, or Send receipt can own the global
+    // mutation slot; progress is only presentation. Compact and Tree release
+    // the slot before waiting on their own exact target fences.
+    pub(super) fn mutation_pending(&self) -> bool {
+        self.pending.is_some()
+            || self.command_lane == CommandLane::Owner
+            || self.send_wait.is_some()
+    }
+
+    pub(super) fn clear_mutation_progress(&mut self) {
         self.dirty = true;
         self.mutation_progress = None;
+    }
+
+    pub(super) fn receipt_key(&mut self) -> ReceiptId {
+        self.next_receipt += 1;
+        ReceiptId(self.next_receipt)
+    }
+
+    pub(super) fn release_compaction(&mut self, id: &AgentId, owner: CompactionOwner) -> bool {
+        if self
+            .compacting
+            .get(id)
+            .is_some_and(|wait| wait.owner == owner)
+        {
+            self.compacting.remove(id);
+            true
+        } else {
+            false
+        }
     }
 
     pub(super) fn older_history_pending(&self) -> bool {
@@ -768,7 +807,7 @@ impl App {
     }
 
     pub(super) fn queue(&mut self, work: Work) -> bool {
-        if self.mutation_pending {
+        if self.mutation_pending() {
             self.pending_submission_notice();
             return false;
         }
@@ -778,6 +817,10 @@ impl App {
                 .any(|row| &row.id == id && row.status == RunStatus::Compacting)
         };
         match &work {
+            Work::Tree(_) if self.tree_run.is_some() => {
+                self.notice(Severity::Info, "A Tree operation is still in progress");
+                return false;
+            }
             // A cleared queue receipt can restore the submitted text before a
             // concurrent Send's receipt consumes its draft. Serialize only
             // same-agent input and queue operations for Tree interrupt.
@@ -829,27 +872,20 @@ impl App {
                 revision: Some(revision),
                 ..
             } => Some((id, *revision)),
-            Work::Send(submission)
-                if slash_parts(&submission.text).is_some_and(|(name, _)| {
-                    self.commands
-                        .get(&submission.id)
-                        .is_some_and(|commands| commands.iter().any(|command| command.name == name))
-                }) =>
-            {
+            Work::Send(submission) if submission.consume == ConsumeDraft::OnAdmission => {
                 Some((&submission.id, submission.revision))
             }
             _ => None,
         };
         if let Some((id, revision)) = slash_draft {
-            // Admission consumes a slash command, not completion. The
-            // advanced revision makes any later reply harmless to new text.
+            // Recognized commands consume at admission; no receipt can
+            // clear their drafts again.
             self.clear_sent_draft(id, revision);
             self.popup.picker = None;
             self.reset_popup_choice();
             self.dirty = true;
         }
         self.pending = Some(work);
-        self.mutation_pending = true;
         self.dirty = true;
         true
     }
@@ -873,15 +909,15 @@ impl App {
         if let Some(foreground) = self.action_event() {
             return Some(foreground);
         }
-        if let Ok(reply) = worker.replies.try_recv() {
-            if !matches!(
-                reply,
-                Completion::Sent { .. } | Completion::Compacted { .. } | Completion::TreeTarget(..)
-            ) {
-                self.busy = false;
+        match worker.replies.try_recv() {
+            Ok(reply) => self.complete(reply),
+            Err(TryRecvError::Disconnected) if self.command_lane != CommandLane::Closed => {
+                self.command_worker_closed();
             }
-            self.dirty = true;
-            self.complete(reply);
+            Err(_) => {}
+        }
+        if let Ok(receipt) = worker.receipts.try_recv() {
+            self.complete_receipt(receipt);
         }
         if self.transcript.agent != self.selected {
             self.save_chat_context();
@@ -891,16 +927,21 @@ impl App {
             self.transcript.hydrate_due = self.selected.is_some() && self.link.state == Link::Up;
         }
         self.check_older_step();
-        if self.busy {
+        if matches!(
+            self.command_lane,
+            CommandLane::Background | CommandLane::Owner
+        ) {
             return None;
         }
         let pending_command = self.pending.is_some();
         let work = if let Some(work) = self.pending.take() {
             Some(work)
-        } else if !self.mutation_pending
+        } else if !self.mutation_pending()
             && let Some(action) = self.action.as_mut().and_then(|a| a.request.take())
         {
             Some(Work::Action(action))
+        } else if self.command_lane == CommandLane::Closed {
+            None
         } else if let Some(dialog) = self.director_create.as_mut()
             && std::mem::take(&mut dialog.repo_due)
             && let Some(generation) = dialog.repo_request
@@ -924,7 +965,7 @@ impl App {
             Some(Work::Presence(self.presence()))
         } else if std::mem::take(&mut self.link.lists_due) {
             Some(Work::Snapshot)
-        } else if !self.mutation_pending
+        } else if !self.mutation_pending()
             && let Some(work) = self.panel_work()
         {
             Some(work)
@@ -951,7 +992,7 @@ impl App {
                 visit: self.chat.visit,
                 before: self.transcript.older,
             })
-        } else if !self.mutation_pending {
+        } else if !self.mutation_pending() {
             // This lane also writes presentation and read attention; don't
             // stage those effects while a Send holds the mutation slot.
             self.project_work()
@@ -966,9 +1007,18 @@ impl App {
                 Work::Hydrate { before, .. } => *before,
                 _ => None,
             };
-            match worker.commands.try_send(work) {
+            let sent = if self.command_lane == CommandLane::Closed {
+                Err(TrySendError::Disconnected(work))
+            } else {
+                worker.commands.try_send(work)
+            };
+            match sent {
                 Ok(()) => {
-                    self.busy = true;
+                    self.command_lane = if pending_command {
+                        CommandLane::Owner
+                    } else {
+                        CommandLane::Background
+                    };
                     self.dirty |= action;
                     if older.is_some() {
                         self.transcript.older_fetch = older;
@@ -982,15 +1032,17 @@ impl App {
                     // A browsing request can fail while a Send receipt is
                     // outstanding. Only a failed queued mutation owns the slot.
                     if pending_command {
-                        self.finish_mutation();
+                        self.clear_mutation_progress();
                     }
                     let (work, reason) = match error {
                         TrySendError::Full(work) => (work, "Host worker mailbox full"),
                         TrySendError::Disconnected(work) => (work, "Host worker unavailable"),
                     };
                     let not_attempted = || Err(OperationError::NotAttempted(reason.into()));
-                    if matches!(work, Work::Action(_)) {
-                        self.action = None;
+                    match &work {
+                        Work::Models { .. } => self.popup.pending_picker = None,
+                        Work::Interrupt(_) => self.interrupt_during_attach = false,
+                        _ => {}
                     }
                     if matches!(work, Work::Commands(_)) {
                         self.commands_due = true;
@@ -999,6 +1051,7 @@ impl App {
                         self.board.retry_due();
                     }
                     match work {
+                        Work::Action(_) => self.action_setup_failed(reason.into()),
                         Work::Hydrate {
                             before: Some(_), ..
                         } => {
@@ -1020,6 +1073,11 @@ impl App {
                         Work::OpenPanel { generation, .. } | Work::Panel { generation, .. } => {
                             self.panel_not_dispatched(generation);
                         }
+                        Work::Remove { id, choice } => self.removed(
+                            &id,
+                            choice,
+                            Err(OperationError::NotAttempted(reason.into())),
+                        ),
                         Work::SeeLeadReplies(params) => {
                             self.project_receipt_done(params, not_attempted())
                         }
@@ -1042,44 +1100,76 @@ impl App {
         None
     }
 
+    fn command_worker_closed(&mut self) {
+        let lane = std::mem::replace(&mut self.command_lane, CommandLane::Closed);
+        // Mutating Host calls are guarded in the worker and send their typed
+        // receipt before retiring it. The owner-slot Models read can lose its
+        // reply here, but cannot have applied a configuration change.
+        if lane == CommandLane::Owner {
+            self.clear_mutation_progress();
+            self.popup.pending_picker = None;
+            self.interrupt_during_attach = false;
+        }
+        // Setup only constructs a job; an action whose thread started has a
+        // separate result channel and is not affected by command closure.
+        let lost_action_setup = self
+            .action
+            .as_ref()
+            .is_some_and(|action| action.request.is_none() && action.events.is_none());
+        self.panel_worker_closed();
+        self.cancel_older_step();
+        self.transcript.older_fetch = None;
+        self.link.snapshot_inflight = false;
+        if lost_action_setup {
+            self.action_setup_failed("Host worker stopped during action setup".into());
+        } else if lane != CommandLane::Idle {
+            self.notice(
+                Severity::Error,
+                "Host worker stopped without a command reply",
+            );
+        }
+    }
+
+    pub(super) fn register_send(&mut self, submission: &super::Submission) -> ReceiptId {
+        let key = self.receipt_key();
+        self.send_wait = Some(SendWait {
+            key,
+            id: submission.id.clone(),
+            clear_revision: (submission.consume == ConsumeDraft::OnConfirmation)
+                .then_some(submission.revision),
+        });
+        key
+    }
+
     /// Split receipt waits at dispatch, not after taking the command mailbox.
     fn dispatch_receipt(&mut self, worker: &Worker, work: Work) -> Option<Work> {
         let failed = match work {
             Work::Send(submission) => {
                 let id = submission.id.clone();
-                let revision = submission.revision;
+                let key = self.register_send(&submission);
                 worker.spawn_receipt(
                     move |transport| {
                         transport.send(submission.id, submission.text, submission.mode)
                     },
-                    move |result| Completion::Sent {
-                        id,
-                        revision,
-                        result,
-                    },
+                    move |result| Receipt::Sent { key, id, result },
                 )
             }
             Work::Compact {
-                id,
-                instructions,
-                revision,
+                id, instructions, ..
             } => {
-                self.finish_mutation();
+                self.clear_mutation_progress();
+                let key = self.receipt_key();
                 self.compacting.insert(
                     id.clone(),
                     CompactionWait {
-                        revision: Some(revision),
+                        owner: CompactionOwner::Slash(key),
                         observed_start: false,
                     },
                 );
                 let target = id.clone();
                 worker.spawn_receipt(
                     move |transport| transport.compact(target, instructions),
-                    move |result| Completion::Compacted {
-                        id,
-                        revision,
-                        result,
-                    },
+                    move |result| Receipt::Compacted { key, id, result },
                 )
             }
             Work::Tree(job) => {
@@ -1088,8 +1178,8 @@ impl App {
             }
             work => return Some(work),
         };
-        if let Some(reply) = failed {
-            self.complete(reply);
+        if let Some(receipt) = failed {
+            self.complete_receipt(receipt);
         }
         None
     }
@@ -1265,6 +1355,9 @@ impl App {
 
     #[allow(clippy::too_many_lines)]
     pub(super) fn complete(&mut self, reply: Completion) {
+        // This channel has one producer and at most one admitted command.
+        self.command_lane = CommandLane::Idle;
+        self.dirty = true;
         self.sync_editor_agent();
         match reply {
             Completion::Subscribed(result) => self.subscribed(result),
@@ -1283,7 +1376,7 @@ impl App {
                 requested_repo_keys,
                 result,
             } => {
-                self.finish_mutation();
+                self.clear_mutation_progress();
                 match result {
                     Ok(created) => {
                         self.pending_root_focus = Some(created.id.clone());
@@ -1351,47 +1444,13 @@ impl App {
                 }
             }
             Completion::Hydrated { .. } => {}
-            Completion::Sent {
-                id,
-                revision,
-                result,
-            } => {
-                self.finish_mutation();
-                let name = self.agent_name(&id);
-                match result {
-                    Ok(disposition) => {
-                        self.clear_sent_draft(&id, revision);
-                        if disposition == Disposition::Queued {
-                            self.notice(Severity::Info, format!("Message queued for {name}"));
-                        }
-                    }
-                    Err(OperationError::NotAttempted(error)) => {
-                        self.notice(Severity::Error, format!("Send to {name} not attempted: {error}"));
-                    }
-                    Err(OperationError::Refused(error)) => {
-                        self.notice(Severity::Error, format!("Send to {name} refused: {error}"));
-                    }
-                    Err(OperationError::Unconfirmed(error)) => self.recovery(
-                        RecoveryOrigin::Send(id),
-                        Severity::Error,
-                        format!("Send to {name} not confirmed"),
-                        format!("Send to {name} was not confirmed: {error}. It may have arrived. Check {name}’s transcript and queue before sending again. Demi did not retry."),
-                    ),
-                }
-            }
             Completion::Responded {
+                agent,
                 id,
                 revision,
                 result,
             } => {
-                let agent = match self.mutation_progress.as_ref() {
-                    Some(Progress {
-                        owner: ProgressOwner::Answer(agent, request),
-                        ..
-                    }) if request == &id => Some(agent.clone()),
-                    _ => self.request_agent(&id).cloned(),
-                };
-                self.finish_mutation();
+                self.clear_mutation_progress();
                 if result.is_ok()
                     && self.inbox.request.as_ref() == Some(&id)
                     && revision == self.inbox.revision
@@ -1429,27 +1488,18 @@ impl App {
                         self.inbox_issue(&id, format!("Answer refused: {error}"));
                     }
                     Err(OperationError::Unconfirmed(error)) => {
-                        if let Some(agent) = agent {
-                            let name = self.agent_name(&agent);
-                            self.recovery(
-                                RecoveryOrigin::Answer(agent, id.clone()),
-                                Severity::Error,
-                                format!("Answer to {name} not confirmed"),
-                                format!("Answer to {name}’s request {id} was not confirmed: {error}. Inspect that request’s current state before answering again. Demi did not retry."),
-                            );
-                        } else {
-                            // Only a detached synthetic completion can lack
-                            // its captured request origin.
-                            self.notice(
-                                Severity::Error,
-                                format!("Answer for request {id} not confirmed: {error}"),
-                            );
-                        }
+                        let name = self.agent_name(&agent);
+                        self.recovery(
+                            RecoveryOrigin::Answer(agent, id.clone()),
+                            Severity::Error,
+                            format!("Answer to {name} not confirmed"),
+                            format!("Answer to {name}’s request {id} was not confirmed: {error}. Inspect that request’s current state before answering again. Demi did not retry."),
+                        );
                     }
                 }
             }
             Completion::Dequeued { id, result } => {
-                self.finish_mutation();
+                self.clear_mutation_progress();
                 let name = self.agent_name(&id);
                 let result = result.map(|cleared| self.restore_queue(&id, cleared));
                 match result {
@@ -1472,7 +1522,7 @@ impl App {
                 before,
                 result,
             } => {
-                self.finish_mutation();
+                self.clear_mutation_progress();
                 let name = self.agent_name(&id);
                 let (verb, label) = match mode {
                     StopMode::Park => ("park", "Park"),
@@ -1507,7 +1557,6 @@ impl App {
             }
             Completion::Removed { id, choice, result } => self.removed(&id, choice, result),
             Completion::Resumed(results) => self.on_resumed(results),
-            Completion::TreeTarget(id, result) => self.tree_target_done(id, result),
             Completion::Panel {
                 generation,
                 disconnect,
@@ -1546,50 +1595,11 @@ impl App {
                 }
                 self.dirty = true;
             }
-            Completion::Compacted {
-                id,
-                revision,
-                result,
-            } => {
-                if self.compacting.get(&id).and_then(|wait| wait.revision) != Some(revision) {
-                    return;
-                }
-                self.compacting.remove(&id);
+            Completion::Configured { id, result } => {
+                self.clear_mutation_progress();
                 let name = self.agent_name(&id);
                 match result {
                     Ok(r) => {
-                        self.clear_sent_draft(&id, revision);
-                        let before = r
-                            .tokens_before
-                            .map_or_else(|| "?".into(), |n| n.to_string());
-                        let after = r
-                            .estimated_tokens_after
-                            .map_or_else(|| "?".into(), |n| n.to_string());
-                        self.notice(
-                            Severity::Info,
-                            format!("Compacted {name} ({before} tokens before; ~{after} after)"),
-                        );
-                    }
-                    Err(error) => self.mutation_error(
-                        "compact",
-                        id,
-                        error,
-                        "Inspect the transcript and session stats before compacting again.",
-                    ),
-                }
-            }
-            Completion::Configured {
-                id,
-                revision,
-                result,
-            } => {
-                self.finish_mutation();
-                let name = self.agent_name(&id);
-                match result {
-                    Ok(r) => {
-                        if let Some(revision) = revision {
-                            self.clear_sent_draft(&id, revision);
-                        }
                         let model = r
                             .model
                             .map_or_else(|| "model unchanged".into(), |m| format!("model {m}"));
@@ -1622,12 +1632,7 @@ impl App {
                 cycle,
                 result,
             } => self.on_models(id, kind, revision, cycle, result),
-            Completion::Controlled {
-                id,
-                action,
-                revision,
-                result,
-            } => self.on_controlled(id, action, revision, result),
+            Completion::Controlled { id, action, result } => self.on_controlled(id, action, result),
             Completion::Presence { presence, result } => {
                 self.link.reported_presence = Some(presence);
                 if let Err(error) = result {
@@ -1640,25 +1645,99 @@ impl App {
                         pending.events = Some(events);
                     }
                 }
-                Err(error) => {
-                    if let Some(pending) = self.action.take().filter(|a| a.attach) {
-                        let name = self.agent_name(&pending.agent);
-                        self.operation_issue(
-                            RecoveryOrigin::Attach(pending.agent),
-                            Severity::Error,
-                            format!("Attach to {name} failed"),
-                            error,
-                        );
-                    } else {
-                        self.notice(Severity::Error, format!("Review failed: {error}"));
-                    }
-                }
+                Err(error) => self.action_setup_failed(error),
             },
         }
     }
 
+    fn action_setup_failed(&mut self, error: String) {
+        let Some(action) = self.action.take() else {
+            return;
+        };
+        let name = self.agent_name(&action.agent);
+        if action.attach {
+            self.operation_issue(
+                RecoveryOrigin::Attach(action.agent),
+                Severity::Error,
+                format!("Attach to {name} not attempted"),
+                error,
+            );
+        } else {
+            self.notice(
+                Severity::Error,
+                format!("Review for {name} not started: {error}"),
+            );
+        }
+    }
+
+    pub(super) fn complete_receipt(&mut self, receipt: Receipt) {
+        self.sync_editor_agent();
+        match receipt {
+            Receipt::Sent { key, id, result } => {
+                let Some(wait) = self
+                    .send_wait
+                    .take_if(|wait| wait.key == key && wait.id == id)
+                else {
+                    return;
+                };
+                self.clear_mutation_progress();
+                let name = self.agent_name(&id);
+                match result {
+                    Ok(disposition) => {
+                        if let Some(revision) = wait.clear_revision {
+                            self.clear_sent_draft(&id, revision);
+                        }
+                        if disposition == Disposition::Queued {
+                            self.notice(Severity::Info, format!("Message queued for {name}"));
+                        }
+                    }
+                    Err(OperationError::NotAttempted(error)) => {
+                        self.notice(Severity::Error, format!("Send to {name} not attempted: {error}"));
+                    }
+                    Err(OperationError::Refused(error)) => {
+                        self.notice(Severity::Error, format!("Send to {name} refused: {error}"));
+                    }
+                    Err(OperationError::Unconfirmed(error)) => self.recovery(
+                        RecoveryOrigin::Send(id),
+                        Severity::Error,
+                        format!("Send to {name} not confirmed"),
+                        format!("Send to {name} was not confirmed: {error}. It may have arrived. Check {name}’s transcript and queue before sending again. Demi did not retry."),
+                    ),
+                }
+            }
+            Receipt::Compacted { key, id, result } => {
+                if !self.release_compaction(&id, CompactionOwner::Slash(key)) {
+                    return;
+                }
+                self.dirty = true;
+                let name = self.agent_name(&id);
+                match result {
+                    Ok(r) => {
+                        let before = r
+                            .tokens_before
+                            .map_or_else(|| "?".into(), |n| n.to_string());
+                        let after = r
+                            .estimated_tokens_after
+                            .map_or_else(|| "?".into(), |n| n.to_string());
+                        self.notice(
+                            Severity::Info,
+                            format!("Compacted {name} ({before} tokens before; ~{after} after)"),
+                        );
+                    }
+                    Err(error) => self.mutation_error(
+                        "compact",
+                        id,
+                        error,
+                        "Inspect the transcript and session stats before compacting again.",
+                    ),
+                }
+            }
+            Receipt::TreeTarget { batch, id, result } => self.tree_target_done(batch, id, result),
+        }
+    }
+
     fn on_resumed(&mut self, results: Vec<(AgentId, OperationResult<()>)>) {
-        self.finish_mutation();
+        self.clear_mutation_progress();
         let succeeded = results.iter().filter(|(_, result)| result.is_ok()).count();
         let mut failed = Vec::new();
         let mut uncertain = Vec::new();
@@ -1741,7 +1820,7 @@ impl App {
     }
 
     fn on_interrupted(&mut self, id: AgentId, result: OperationResult<Vec<String>>) {
-        self.finish_mutation();
+        self.clear_mutation_progress();
         let during_attach = std::mem::take(&mut self.interrupt_during_attach);
         let name = self.agent_name(&id);
         let result = result.map(|cleared| self.restore_queue(&id, cleared));
@@ -1766,10 +1845,9 @@ impl App {
         &mut self,
         id: AgentId,
         action: AgentControl,
-        revision: u64,
         result: OperationResult<AgentControlResult>,
     ) {
-        self.finish_mutation();
+        self.clear_mutation_progress();
         let name = self.agent_name(&id);
         let value = match result {
             Ok(value) => value,
@@ -1825,9 +1903,6 @@ impl App {
                 Ok(format!("{name}: no assistant response to copy"))
             }
         };
-        if result.is_ok() {
-            self.clear_sent_draft(&id, revision);
-        }
         self.report(result);
     }
 
@@ -1839,7 +1914,7 @@ impl App {
         cycle: bool,
         result: Result<ModelsResult, String>,
     ) {
-        self.finish_mutation();
+        self.clear_mutation_progress();
         if cycle {
             if !matches!(self.focus, Focus::Board | Focus::Artifacts) {
                 self.apply_next_thinking(id, result);

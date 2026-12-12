@@ -217,6 +217,7 @@ impl App {
 
     /// The dialog owns every key while open. Returns whether it was open.
     pub(super) fn route_remove_dialog(&mut self, key: KeyEvent) -> bool {
+        let mutation_pending = self.mutation_pending();
         let Some(dialog) = self.remove.as_mut() else {
             return false;
         };
@@ -255,7 +256,7 @@ impl App {
                     *note = Some(format!("{} is unavailable: {why}", choice.key()));
                     return true;
                 }
-                if self.mutation_pending {
+                if mutation_pending {
                     *note = Some("Another action is in progress; try again".into());
                     return true;
                 }
@@ -292,7 +293,7 @@ impl App {
         choice: RemoveChoice,
         result: OperationResult<RemoveResult>,
     ) {
-        self.finish_mutation();
+        self.clear_mutation_progress();
         let name = match &self.remove {
             Some(d) if &d.id == id => d.name.clone(),
             _ => self.agent_name(id),

@@ -84,6 +84,7 @@ pub(crate) enum Work {
         choice: RemoveChoice,
     },
     Respond {
+        agent: AgentId,
         id: RequestId,
         response: InteractionResponse,
         revision: u64,
@@ -169,11 +170,6 @@ pub(crate) enum Completion {
         before: Option<TranscriptPosition>,
         result: Result<TranscriptPage, String>,
     },
-    Sent {
-        id: AgentId,
-        revision: u64,
-        result: OperationResult<demi_protocol::daemon::Disposition>,
-    },
     /// The agent and texts taken back from its queue without interrupting it.
     Dequeued {
         id: AgentId,
@@ -185,6 +181,7 @@ pub(crate) enum Completion {
         result: OperationResult<Vec<String>>,
     },
     Responded {
+        agent: AgentId,
         id: RequestId,
         revision: u64,
         result: OperationResult<()>,
@@ -197,7 +194,6 @@ pub(crate) enum Completion {
         result: OperationResult<Lifecycle>,
     },
     Resumed(Vec<(AgentId, OperationResult<()>)>),
-    TreeTarget(AgentId, OperationResult<TreeReceipt>),
     Removed {
         id: AgentId,
         choice: RemoveChoice,
@@ -213,14 +209,8 @@ pub(crate) enum Completion {
         disconnect: Option<Box<dyn FnOnce() + Send>>,
         result: Result<demi_protocol::panel::PanelReply, String>,
     },
-    Compacted {
-        id: AgentId,
-        revision: u64,
-        result: OperationResult<CompactResult>,
-    },
     Configured {
         id: AgentId,
-        revision: Option<u64>,
         result: OperationResult<ConfigureResult>,
     },
     Models {
@@ -233,13 +223,34 @@ pub(crate) enum Completion {
     Controlled {
         id: AgentId,
         action: AgentControl,
-        revision: u64,
         result: OperationResult<AgentControlResult>,
     },
     Action(Result<Box<dyn ActionJob>, String>),
     Presence {
         presence: TuiPresenceParams,
         result: Result<(), String>,
+    },
+}
+
+/// Local to one App, independent of draft revisions (which a retry can reuse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReceiptId(pub(crate) u64);
+
+pub(crate) enum Receipt {
+    Sent {
+        key: ReceiptId,
+        id: AgentId,
+        result: OperationResult<demi_protocol::daemon::Disposition>,
+    },
+    Compacted {
+        key: ReceiptId,
+        id: AgentId,
+        result: OperationResult<CompactResult>,
+    },
+    TreeTarget {
+        batch: ReceiptId,
+        id: AgentId,
+        result: OperationResult<TreeReceipt>,
     },
 }
 
@@ -252,7 +263,8 @@ pub(crate) enum ActionEvent {
 pub(crate) struct Worker {
     pub(crate) commands: SyncSender<Work>,
     pub(crate) replies: Receiver<Completion>,
-    finished: SyncSender<Completion>,
+    pub(crate) receipts: Receiver<Receipt>,
+    finished: SyncSender<Receipt>,
     receipt_transport: Arc<dyn ReceiptTransport>,
 }
 
@@ -281,7 +293,7 @@ fn run_operation<T>(
     catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|_| {
         *failed = true;
         Err(OperationError::Unconfirmed(
-            "Host worker stopped without an operation receipt".into(),
+            "Host operation ended without a receipt".into(),
         ))
     })
 }
@@ -291,7 +303,7 @@ impl Worker {
         let (commands, rx) = mpsc::sync_channel(1);
         let (tx, replies) = mpsc::sync_channel(1);
         let receipt_transport = Arc::new(host.receipt_transport());
-        let finished = tx.clone();
+        let (finished, receipts) = mpsc::sync_channel(1);
         spawn_named("demi-host", "host worker", move || {
             let mut failed = false;
             while let Ok(work) = rx.recv() {
@@ -386,12 +398,14 @@ impl Worker {
                         choice,
                     },
                     Work::Respond {
+                        agent,
                         id,
                         response,
                         revision,
                     } => {
                         let result = run_operation(&mut failed, || host.respond(&id, response));
                         Completion::Responded {
+                            agent,
                             id,
                             revision,
                             result,
@@ -421,11 +435,10 @@ impl Worker {
                         id,
                         model,
                         thinking,
-                        revision,
+                        ..
                     } => Completion::Configured {
                         result: run_operation(&mut failed, || host.configure(&id, model, thinking)),
                         id,
-                        revision,
                     },
                     Work::Models {
                         id,
@@ -442,15 +455,10 @@ impl Worker {
                         revision,
                         cycle,
                     },
-                    Work::Control {
-                        id,
-                        action,
-                        revision,
-                    } => Completion::Controlled {
+                    Work::Control { id, action, .. } => Completion::Controlled {
                         result: run_operation(&mut failed, || host.control(&id, action.clone())),
                         id,
                         action,
-                        revision,
                     },
                     Work::Action(action) => Completion::Action(host.action(action)),
                     Work::Presence(presence) => Completion::Presence {
@@ -473,6 +481,7 @@ impl Worker {
         Ok(Self {
             commands,
             replies,
+            receipts,
             finished,
             receipt_transport,
         })
@@ -483,8 +492,8 @@ impl Worker {
     pub(crate) fn spawn_receipt<T>(
         &self,
         call: impl FnOnce(&dyn ReceiptTransport) -> OperationResult<T> + Send + 'static,
-        reply: impl FnOnce(OperationResult<T>) -> Completion + Clone + Send + 'static,
-    ) -> Option<Completion> {
+        reply: impl FnOnce(OperationResult<T>) -> Receipt + Clone + Send + 'static,
+    ) -> Option<Receipt> {
         let complete = reply.clone();
         let transport = Arc::clone(&self.receipt_transport);
         let finished = self.finished.clone();
@@ -501,9 +510,10 @@ impl Worker {
     /// sessions are not bounded by max_running, so don't spawn a thread per ID.
     pub(crate) fn spawn_tree(
         &self,
+        batch: ReceiptId,
         operation: TreeOperation,
         ids: Vec<AgentId>,
-    ) -> Vec<(AgentId, OperationResult<TreeReceipt>)> {
+    ) -> Vec<Receipt> {
         let lanes = match operation {
             TreeOperation::Resume => 1,
             TreeOperation::Interrupt
@@ -524,8 +534,14 @@ impl Worker {
                     let Some(id) = targets.lock().unwrap().pop_front() else {
                         break;
                     };
-                    let result = transport.tree_target(operation, id.clone());
-                    if finished.send(Completion::TreeTarget(id, result)).is_err() {
+                    // Each target gets a fresh connection. A panic for one
+                    // target cannot orphan its receipt or the rest of this lane.
+                    let result =
+                        run_operation(&mut false, || transport.tree_target(operation, id.clone()));
+                    if finished
+                        .send(Receipt::TreeTarget { batch, id, result })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -541,7 +557,11 @@ impl Worker {
                 .lock()
                 .unwrap()
                 .drain(..)
-                .map(|id| (id, Err(OperationError::NotAttempted(error.clone()))))
+                .map(|id| Receipt::TreeTarget {
+                    batch,
+                    id,
+                    result: Err(OperationError::NotAttempted(error.clone())),
+                })
                 .collect()
         }
     }
@@ -551,10 +571,11 @@ impl Worker {
         commands: SyncSender<Work>,
         replies: Receiver<Completion>,
     ) -> Self {
-        let (finished, _) = mpsc::sync_channel(1);
+        let (finished, receipts) = mpsc::sync_channel(1);
         Self {
             commands,
             replies,
+            receipts,
             finished,
             receipt_transport: Arc::new(NoReceiptTransport),
         }
@@ -645,4 +666,64 @@ pub(crate) fn spawn_listing(
         let _ = tx.send(files::list(&source));
     })?;
     Ok(listing)
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct PanickingTree;
+
+    impl ReceiptTransport for PanickingTree {
+        fn send(
+            &self,
+            _: AgentId,
+            _: String,
+            _: demi_protocol::daemon::SendMode,
+        ) -> OperationResult<demi_protocol::daemon::Disposition> {
+            unreachable!()
+        }
+
+        fn compact(&self, _: AgentId, _: Option<String>) -> OperationResult<CompactResult> {
+            unreachable!()
+        }
+
+        fn tree_target(&self, _: TreeOperation, id: AgentId) -> OperationResult<TreeReceipt> {
+            assert_ne!(id.0, "panic", "lost Tree transport");
+            Ok(TreeReceipt::Applied)
+        }
+    }
+
+    #[test]
+    fn tree_panic_yields_one_uncertain_receipt_and_later_targets_still_complete() {
+        let (commands, _) = mpsc::sync_channel(1);
+        let (_, replies) = mpsc::sync_channel(1);
+        let (finished, receipts) = mpsc::sync_channel(1);
+        let worker = Worker {
+            commands,
+            replies,
+            receipts,
+            finished,
+            receipt_transport: Arc::new(PanickingTree),
+        };
+        let targets = vec!["panic".into(), "healthy".into()];
+        let batch = ReceiptId(1);
+        assert!(
+            worker
+                .spawn_tree(batch, TreeOperation::Resume, targets)
+                .is_empty()
+        );
+        assert!(matches!(
+            worker.receipts.recv_timeout(Duration::from_secs(1)),
+            Ok(Receipt::TreeTarget { batch: key, id, result: Err(OperationError::Unconfirmed(_)) })
+                if key == batch && id.0 == "panic"
+        ));
+        assert!(matches!(
+            worker.receipts.recv_timeout(Duration::from_secs(1)),
+            Ok(Receipt::TreeTarget { batch: key, id, result: Ok(TreeReceipt::Applied) })
+                if key == batch && id.0 == "healthy"
+        ));
+        assert!(worker.receipts.try_recv().is_err());
+    }
 }

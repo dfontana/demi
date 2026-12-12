@@ -68,6 +68,7 @@ fn request_thinking(app: &mut App) -> Completion {
     else {
         panic!("/thinking followed by a space should request choices");
     };
+    app.command_lane = super::sync::CommandLane::Owner;
     Completion::Models {
         id,
         kind,
@@ -155,6 +156,21 @@ fn inline_native_panel_owns_paste_and_blocks_the_pane_until_closed() {
     assert_eq!(app.editor.text(), draft);
     app.paste(" composer again");
     assert!(app.editor.text().contains("composer again"));
+}
+
+#[test]
+fn reserved_native_panel_wins_over_a_same_name_prompt() {
+    let mut app = chat();
+    app.commands.insert("agent".into(), serde_json::from_value(json!([
+        {"name":"panel", "description":"ordinary prompt", "source":"builtin", "action":"prompt"},
+        {"name":"panel", "description":"reserved panel", "source":"extension", "action":"native_panel"}
+    ])).unwrap());
+    app.paste("/panel");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.panels.active());
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "/panel");
+    assert!(app.history.is_empty());
 }
 
 #[test]

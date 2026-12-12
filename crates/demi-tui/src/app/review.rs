@@ -27,7 +27,7 @@ impl App {
                     "{name}’s draft unchanged; selection or workspace changed; notes remain in tuicr"
                 ),
             )
-        } else if self.mutation_pending || !self.editor.text().is_empty() {
+        } else if self.mutation_pending() || !self.editor.text().is_empty() {
             (
                 Severity::Warning,
                 format!("{name}’s draft unchanged; new notes remain in tuicr"),

@@ -313,11 +313,15 @@ impl App {
             );
             return;
         }
-        if self.mutation_pending {
+        if self.mutation_pending() {
             self.notice(
                 Severity::Warning,
                 "Another action is in progress; panel not opened.",
             );
+            return;
+        }
+        if self.command_lane == super::sync::CommandLane::Closed {
+            self.notice(Severity::Error, "Host worker unavailable; panel not opened");
             return;
         }
         self.clear_leader();
@@ -454,6 +458,22 @@ impl App {
         s.loading = true;
         Some(work)
     }
+    pub(super) fn panel_worker_closed(&mut self) {
+        let generation = self.panels.generation;
+        if self
+            .panels
+            .sheet
+            .as_ref()
+            .is_some_and(|sheet| sheet.loading || sheet.effect_possible)
+        {
+            // Only an admitted Apply or evidence from an earlier job can
+            // make the result uncertain; an unsent plan cannot.
+            self.panel_reply(generation, None, Err("Host worker stopped".into()));
+        } else {
+            self.panel_not_dispatched(generation);
+        }
+    }
+
     pub(super) fn panel_not_dispatched(&mut self, generation: u64) {
         if generation == self.panels.generation
             && let Some(s) = self.panels.sheet.as_mut()
