@@ -957,6 +957,25 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 if matches!(mode.as_str(), "pending" | "spinner" | "feedback-recovery") {
                     wait_flag(&shared, |state| state.released);
                 }
+                if mode == "send-outcomes" {
+                    let sent = shared
+                        .state
+                        .lock()
+                        .unwrap()
+                        .routed_params("agents.send")
+                        .count();
+                    if sent <= 3 {
+                        let mut error = json!({"code":demi_protocol::daemon::RpcError::REFUSED, "message":"same reason"});
+                        if sent == 1 {
+                            error["noEffect"] = json!("not_attempted");
+                        }
+                        if sent == 2 {
+                            error["noEffect"] = json!("refused");
+                        }
+                        let _ = send_json(&shared, &stream, json!({"id":id,"error":error}));
+                        continue;
+                    }
+                }
                 if mode == "feedback-recovery" {
                     // The write reached the peer, but it never acknowledges it.
                     let _ = stream.shutdown(std::net::Shutdown::Both);

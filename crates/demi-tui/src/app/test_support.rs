@@ -77,12 +77,16 @@ impl ReceiptTransport for FakeReceiptTransport {
         _: AgentId,
         _: Option<String>,
     ) -> OperationResult<demi_protocol::control::CompactResult> {
-        Err("compaction is unavailable".into())
+        Err(OperationError::NotAttempted(
+            "compaction is unavailable".into(),
+        ))
     }
 
     fn tree_target(&self, operation: TreeOperation, id: AgentId) -> OperationResult<TreeReceipt> {
         match operation {
-            TreeOperation::Resume if id.0 == "agent-b" => Err("the agent is running".into()),
+            TreeOperation::Resume if id.0 == "agent-b" => {
+                Err(OperationError::Refused("the agent is running".into()))
+            }
             TreeOperation::Resume => Ok(TreeReceipt::Applied),
             TreeOperation::Interrupt if id.0 == "child" => Ok(TreeReceipt::InterruptRequested(
                 demi_protocol::daemon::InterruptResult {
@@ -94,7 +98,9 @@ impl ReceiptTransport for FakeReceiptTransport {
                 "transport closed after write".into(),
             )),
             TreeOperation::Interrupt => Ok(TreeReceipt::Skipped("now idle".into())),
-            _ => Err("unexpected test operation".into()),
+            _ => Err(OperationError::NotAttempted(
+                "unexpected test operation".into(),
+            )),
         }
     }
 }
@@ -197,7 +203,7 @@ impl Host for FakeHost {
     fn resume(&mut self, id: &AgentId, _repair: bool) -> OperationResult<()> {
         self.events.send("resume").unwrap();
         if id.0 == "agent-b" {
-            Err("the agent is running".into())
+            Err(OperationError::Refused("the agent is running".into()))
         } else {
             Ok(())
         }
@@ -208,7 +214,9 @@ impl Host for FakeHost {
         _: demi_protocol::history::RemoveWorkspace,
     ) -> OperationResult<demi_protocol::history::RemoveResult> {
         self.events.send("remove").unwrap();
-        Err("removal is unavailable".into())
+        Err(OperationError::NotAttempted(
+            "removal is unavailable".into(),
+        ))
     }
     fn respond(&mut self, _: &RequestId, _: InteractionResponse) -> OperationResult<()> {
         Ok(())
@@ -222,7 +230,9 @@ impl Host for FakeHost {
         _: Option<String>,
         _: Option<String>,
     ) -> OperationResult<ConfigureResult> {
-        Err("model configuration is unavailable".into())
+        Err(OperationError::NotAttempted(
+            "model configuration is unavailable".into(),
+        ))
     }
     fn models(&mut self, _: &AgentId) -> Result<ModelsResult, String> {
         Err("model discovery is unavailable".into())
@@ -231,7 +241,9 @@ impl Host for FakeHost {
         Err("scoped model discovery is unavailable".into())
     }
     fn control(&mut self, _: &AgentId, _: AgentControl) -> OperationResult<AgentControlResult> {
-        Err("session control is unavailable".into())
+        Err(OperationError::NotAttempted(
+            "session control is unavailable".into(),
+        ))
     }
     fn presence(&mut self, _: TuiPresenceParams) -> Result<(), String> {
         Ok(())

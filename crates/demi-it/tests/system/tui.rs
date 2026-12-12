@@ -866,6 +866,33 @@ fn pending_send_keeps_new_draft_and_never_duplicates() {
 }
 
 #[test]
+fn send_outcomes_keep_the_draft_and_do_not_guess_from_error_text() {
+    let (world, peer, mut terminal) = adversarial_world("send-outcomes", 24, 105);
+    terminal.key(b"ikeep this draft");
+    for (index, outcome) in ["not attempted", "refused", "not confirmed"]
+        .iter()
+        .enumerate()
+    {
+        terminal.key(b"\r");
+        wait_shown(&mut terminal, &format!("Send to w1 {outcome}"));
+        assert!(terminal.shown("keep this draft"), "{}", terminal.screen());
+        assert_eq!(peer.sent().len(), index + 1);
+    }
+    // A fresh owner submission after inspecting the state succeeds. No
+    // stalled or uncertain request is itself replayed.
+    terminal.key(b"\r");
+    terminal.wait_for("a real receipt clears the matching draft", WAIT, |t| {
+        peer.sent().len() == 4 && !t.shown("keep this draft")
+    });
+    assert!(
+        peer.sent()
+            .iter()
+            .all(|s| s["id"] == "w1" && s["text"] == "keep this draft")
+    );
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
 fn lost_send_receipt_keeps_a_check_after_reconnect() {
     let (world, peer, mut terminal) = adversarial_world("feedback-recovery", 12, 40);
     terminal.key(b"iprivate owner draft\r");
