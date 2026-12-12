@@ -3143,8 +3143,8 @@ fn tui_parks_kills_with_confirmation_repairs_and_resumes_tree() {
     wait_for_world(&world, "w3", "running", Duration::from_secs(10));
     wait_shown(&mut terminal, "Resumed w3");
     terminal.send(b" r");
-    wait_shown(&mut terminal, "Resume w3 not confirmed");
-    assert!(terminal.shown("Check: resume w3"));
+    wait_shown(&mut terminal, "Resume w3 refused: the agent is running");
+    assert!(!terminal.shown("Check: resume w3"));
     let id = world.row("w3")["id"].as_str().unwrap().to_owned();
     kill_pid(pi_pid(&world, &id, 2), Signal::SIGKILL);
     wait_for_world(&world, "w3", "interrupted", Duration::from_secs(10));
