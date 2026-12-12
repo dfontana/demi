@@ -43,6 +43,16 @@ pub(crate) struct PendingResultRoute {
     pub worker: AgentId,
 }
 
+/// The same sequence advances new results and invalidates chat links.
+/// Even a failed turn or one from an older lane can reuse an assistant ID.
+pub(super) fn settled_through(c: &rusqlite::Connection, worker: &AgentId) -> rusqlite::Result<u32> {
+    c.query_row(
+        "SELECT COALESCE(MAX(turn), 0) FROM turn_results WHERE worker_id=?1",
+        [&worker.0],
+        |r| r.get(0),
+    )
+}
+
 fn decode_delivery(r: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
     let a: AgentResult = from_json(&r.get::<_, String>(2)?)?;
     Ok(Delivery {
@@ -73,13 +83,10 @@ impl Registry {
         s: demi_adapters::driver::Settlement,
         owner_prompt: Option<String>,
     ) -> Result<()> {
-        self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            let turn: u32 = tx.query_row(
-                "SELECT COALESCE(MAX(turn), 0) + 1 FROM turn_results WHERE worker_id=?1",
-                [&a.id.0],
-                |r| r.get(0),
-            )?;
+        self.with_tx(|tx| {
+            let turn = settled_through(tx, &a.id)?
+                .checked_add(1)
+                .ok_or("settled turn limit reached")?;
             let truncated = s.text.len() > RESULT_TEXT_CAP;
             let text = if truncated {
                 s.text[..s.text.floor_char_boundary(RESULT_TEXT_CAP)].to_owned()
@@ -101,7 +108,7 @@ impl Registry {
                 settled_at: at,
             };
             let id = format!("{}/{launch}/{seq}", a.id);
-            let edge = result_sources::resolve(&tx, a.parent_id.as_ref(), &result, &s.text)?;
+            let edge = result_sources::resolve(tx, a.parent_id.as_ref(), &result, &s.text)?;
             let inserted = tx.execute(
                 "INSERT INTO turn_results(id,launch_n,settle_seq,payload,full_text,source_root_id,source_parent_id)
                  VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO NOTHING",
@@ -128,7 +135,7 @@ impl Registry {
                     tx.execute("INSERT INTO lead_reply_attention(result_id) VALUES (?1)", [id])?;
                 }
             }
-            tx.commit()
+            Ok(())
         })
     }
 

@@ -228,11 +228,7 @@ impl Registry {
             }
             let lead = if let Some(root_id) = root {
                 Some(ChatLeadState {
-                    through_turn: tx.query_row(
-                        "SELECT COALESCE(MAX(turn), 0) FROM turn_results WHERE worker_id=?1",
-                        [&p.id.0],
-                        |r| r.get(0),
-                    )?,
+                    through_turn: super::turn_results::settled_through(tx, &p.id)?,
                     recent: bounded_replies(
                         tx,
                         &root_id,
