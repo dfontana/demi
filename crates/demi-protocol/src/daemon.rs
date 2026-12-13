@@ -42,6 +42,9 @@ pub struct Hello {
     /// Opt-in launch fence, present only in a panel-capable headless bridge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panel_launch: Option<u32>,
+    /// This bridge decodes typed project coordination claims.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    pub bridge_coordination: bool,
     /// The calling agent (`DEMI_AGENT_ID`), sent by the bridge, `demi mcp`,
     /// or an inherited `demi` CLI so demid can attribute calls.
     /// Absent for human clients without a Demi agent environment.

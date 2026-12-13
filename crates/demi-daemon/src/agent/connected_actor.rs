@@ -15,9 +15,12 @@ pub(super) struct ConnectedActor {
 
 impl ConnectedActor {
     pub fn new(id: &str) -> Self {
+        Self::for_agent(record(id.into()))
+    }
+
+    pub fn for_agent(mut agent: AgentRecord) -> Self {
         let (temp, d) = scratch_daemon();
-        let id = AgentId(id.into());
-        let mut agent = record(id.clone());
+        let id = agent.id.clone();
         agent.lifecycle = Lifecycle::Running;
         d.reg.insert_agent(&agent).unwrap();
         d.reg.insert_launch(&id, 1).unwrap();

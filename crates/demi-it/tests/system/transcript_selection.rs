@@ -12,7 +12,7 @@ fn transcript_drag_pty_child() {
 fn transcript_drag_sgr_pty_copies_without_desktop_and_idle_loop_expires_toast() {
     let dir = tempfile::tempdir().unwrap();
     let script = r#"
-import errno, fcntl, os, pathlib, pty, select, signal, struct, sys, termios, time
+import errno, fcntl, os, pathlib, pty, re, select, signal, struct, sys, termios, time
 exe, path = sys.argv[1:]
 pid, fd = pty.fork()
 if pid == 0:
@@ -37,8 +37,12 @@ def until(predicate, timeout=5):
         assert time.monotonic() < end, repr(bytes(data))
         read_for(.03)
 try:
-    until(lambda: b'wrapword' in data)
-    os.write(fd, b'\x1b[<0;2;4M\x1b[<32;60;16M')
+    # App chrome can add rows above the transcript. Locate the actual first
+    # cell from the cursor placement in this initial paint, not the header.
+    first_row = re.compile(rb'\x1b\[(\d+);2H(?:\x1b\[[0-9;]+m)*first wrapword')
+    until(lambda: first_row.search(data) is not None)
+    row = int(first_row.search(data)[1])
+    os.write(fd, f'\x1b[<0;2;{row}M\x1b[<32;60;16M'.encode())
     read_for(.15)
     assert not pathlib.Path(path).exists(), 'copied before release'
     os.write(fd, b'\x1b[<0;60;16m')
@@ -48,15 +52,9 @@ try:
     before = len(data)
     read_for(2.25)
     assert len(data) > before, 'idle event loop did not repaint the expired toast'
-    os.write(fd, b'idraft after copy')
-    read_for(.1)
-    os.write(fd, b'\x1b')
-    read_for(.1)
-    os.write(fd, b'\x1b')
-    read_for(.1)
-    os.write(fd, b'q')
-    until(lambda: b'Esc Cancel' in data)
-    os.write(fd, b'\x1b[113;1:3uq')
+    os.write(fd, b'idraft after copy\x1b[27u\x1b[27u q')
+    until(lambda: b'Quit Demi?' in data and b'Enter quit TUI' in data)
+    os.write(fd, b'\r')
     end = time.monotonic() + 5
     while True:
         read_for(.03)

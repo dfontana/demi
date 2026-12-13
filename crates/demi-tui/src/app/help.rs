@@ -1,53 +1,105 @@
-use std::time::Instant;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use demi_render::theme;
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Stylize;
+use demi_protocol::agent::Lifecycle;
+use demi_protocol::ids::{AgentId, RequestId, WorkspaceId};
+use demi_render::{theme, wrap};
+use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 
-use super::{LEADER_POPUP_WIDTH, TreeOperation};
+use super::{App, Focus, TreeOperation, board};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeaderMenu {
     Root,
-    Operations,
+    Chat,
+    Project,
     Boards,
+    Agent,
     Tree,
 }
 
-#[derive(Clone, Copy)]
+/// The scope shown at Space, not whatever recipient happens to be selected
+/// when the last letter arrives. Exclude regularly changing usage/progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LeaderAnchor {
+    focus: Focus,
+    agent: Option<AgentId>,
+    row: Option<TargetRow>,
+    request: Option<RequestId>,
+    desk: Option<String>,
+    authority: Option<String>,
+    online: bool,
+    watch_ready: bool,
+    snapshot_inflight: bool,
+    boundary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetRow {
+    name: String,
+    parent: Option<AgentId>,
+    project: Option<AgentId>,
+    workspace: Option<WorkspaceId>,
+    lifecycle: Lifecycle,
+}
+
 pub(super) struct LeaderState {
     pub(super) menu: LeaderMenu,
-    pub(super) deadline: Instant,
+    pub(super) anchor: LeaderAnchor,
+    pub(super) notice: Option<String>,
     pub(super) scroll: u16,
+    pub(super) hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AgentAction {
+    Attach,
+    Resume,
+    Compact,
+    Park,
+    Wake,
+    Kill,
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeaderAction {
     Open(LeaderMenu),
-    Attach,
-    Review,
-    NewDirector,
     Directors,
-    Projects,
+    Desk,
     Inbox,
-    Park,
-    Wake,
-    Kill,
-    Delete,
-    Resume,
+    Updates,
+    Issues,
+    ToggleActivity,
+    Quit,
+    Identity,
+    Active,
+    Model,
+    Thinking,
+    Mcp,
+    Stash,
+    Notice,
+    Latest,
+    LookAtLead,
+    NewTopic,
+    WorkDirectly,
+    HandBack,
+    CheckHandler,
+    SetAside,
+    SetAsideList,
+    Artifacts,
+    Review,
+    Workspace,
+    Agent(AgentAction),
     Tree(TreeOperation),
     Board,
     RepoBoards,
-    Issues,
-    Artifacts,
 }
 
-struct LeaderBinding {
-    key: char,
-    action: LeaderAction,
+#[derive(Clone, Copy)]
+pub(super) struct LeaderBinding {
+    pub(super) key: char,
+    pub(super) action: LeaderAction,
     label: &'static str,
 }
 
@@ -60,201 +112,535 @@ impl LeaderBinding {
 impl LeaderMenu {
     fn title(self) -> &'static str {
         match self {
-            Self::Root => " Leader ",
-            Self::Operations => " Space o · Operations ",
-            Self::Boards => " Space b · Boards ",
-            Self::Tree => " Space t · Tree ",
+            Self::Root => "Space · Leader",
+            Self::Chat => "Space c · Chat",
+            Self::Project => "Space p · Project",
+            Self::Boards => "Space b · Boards",
+            Self::Agent => "Space o · Agent",
+            Self::Tree => "Space t · Tree",
         }
     }
 
-    // Display and dispatch share the same entries. The separate help overlay
-    // documents direct keys, not the actions discoverable here.
-    fn bindings(self) -> &'static [LeaderBinding] {
-        use LeaderAction as Action;
-        use LeaderBinding as Binding;
+    pub(super) fn prefix(self) -> &'static str {
+        match self {
+            Self::Root => "Space",
+            Self::Chat => "c",
+            Self::Project => "p",
+            Self::Boards => "b",
+            Self::Agent => "o",
+            Self::Tree => "t",
+        }
+    }
 
-        const ROOT: &[Binding] = &[
-            Binding::new('o', Action::Open(LeaderMenu::Operations), "Operations"),
-            Binding::new('b', Action::Open(LeaderMenu::Boards), "Boards"),
-            Binding::new('t', Action::Open(LeaderMenu::Tree), "Tree"),
-            Binding::new('a', Action::Artifacts, "Artifacts"),
-            Binding::new('e', Action::Review, "external review"),
-            Binding::new('n', Action::NewDirector, "new root"),
-            Binding::new('i', Action::Inbox, "inbox"),
-            Binding::new('r', Action::Resume, "resume"),
-            Binding::new('l', Action::Issues, "Issue details"),
-            Binding::new('g', Action::Directors, "Directors"),
-            Binding::new('w', Action::Projects, "Projects"),
+    // The same table drives the visible commands and keyboard dispatch.
+    pub(super) fn bindings(self) -> &'static [LeaderBinding] {
+        use AgentAction as One;
+        use LeaderAction as Action;
+        use LeaderBinding as B;
+
+        const ROOT: &[LeaderBinding] = &[
+            B::new('w', Action::Desk, "Project desk"),
+            B::new('g', Action::Directors, "Directors"),
+            B::new('i', Action::Inbox, "Inbox"),
+            B::new('u', Action::Updates, "Updates"),
+            B::new('l', Action::Issues, "Issues"),
+            B::new('v', Action::ToggleActivity, "Show All"),
+            B::new('c', Action::Open(LeaderMenu::Chat), "Chat ›"),
+            B::new('p', Action::Open(LeaderMenu::Project), "Project ›"),
+            B::new('b', Action::Open(LeaderMenu::Boards), "Boards ›"),
+            B::new('o', Action::Open(LeaderMenu::Agent), "Agent ›"),
+            B::new('t', Action::Open(LeaderMenu::Tree), "Tree ›"),
+            B::new('q', Action::Quit, "Quit TUI…"),
         ];
-        const OPERATIONS: &[Binding] = &[
-            Binding::new('a', Action::Attach, "Attach"),
-            Binding::new('p', Action::Park, "Park"),
-            Binding::new('P', Action::Wake, "Wake"),
-            Binding::new('k', Action::Kill, "Kill"),
-            Binding::new('d', Action::Delete, "Delete"),
+        const CHAT: &[LeaderBinding] = &[
+            B::new('u', Action::Identity, "Identity & usage"),
+            B::new('a', Action::Active, "Who’s active"),
+            B::new('m', Action::Model, "Model"),
+            B::new('t', Action::Thinking, "Thinking"),
+            B::new('p', Action::Mcp, "MCP panel"),
+            B::new('s', Action::Stash, "Stash / restore"),
+            B::new('n', Action::Notice, "Last notice"),
+            B::new('l', Action::Latest, "Jump to latest"),
         ];
-        const BOARDS: &[Binding] = &[
-            Binding::new('a', Action::Board, "Agent boards"),
-            Binding::new('r', Action::RepoBoards, "Repo boards"),
+        const PROJECT: &[LeaderBinding] = &[
+            B::new('l', Action::LookAtLead, "Look at lead"),
+            B::new('n', Action::NewTopic, "New topic"),
+            B::new('d', Action::WorkDirectly, "Work directly…"),
+            B::new('h', Action::HandBack, "Hand back…"),
+            B::new('c', Action::CheckHandler, "Handler status"),
+            B::new('s', Action::SetAside, "Set aside…"),
+            B::new('f', Action::SetAsideList, "Set aside list"),
+            B::new('a', Action::Artifacts, "Artifacts"),
+            B::new('e', Action::Review, "External review"),
+            B::new('w', Action::Workspace, "Workspace"),
         ];
-        const TREE: &[Binding] = &[
-            Binding::new('r', Action::Tree(TreeOperation::Resume), "Resume tree"),
-            Binding::new(
-                'x',
-                Action::Tree(TreeOperation::Interrupt),
-                "Interrupt tree",
-            ),
-            Binding::new('c', Action::Tree(TreeOperation::Compact), "Compact tree"),
-            Binding::new('P', Action::Tree(TreeOperation::Park), "Park tree"),
-            Binding::new('p', Action::Tree(TreeOperation::Unpark), "Unpark tree"),
+        const BOARDS: &[LeaderBinding] = &[
+            B::new('a', Action::Board, "Agent board"),
+            B::new('r', Action::RepoBoards, "Repo boards"),
+        ];
+        const AGENT: &[LeaderBinding] = &[
+            B::new('a', Action::Agent(One::Attach), "Attach to Pi…"),
+            B::new('r', Action::Agent(One::Resume), "Resume…"),
+            B::new('c', Action::Agent(One::Compact), "Compact"),
+            B::new('p', Action::Agent(One::Park), "Park"),
+            B::new('w', Action::Agent(One::Wake), "Wake"),
+            B::new('k', Action::Agent(One::Kill), "Kill…"),
+            B::new('d', Action::Agent(One::Delete), "Delete…"),
+        ];
+        const TREE: &[LeaderBinding] = &[
+            B::new('x', Action::Tree(TreeOperation::Interrupt), "Interrupt…"),
+            B::new('r', Action::Tree(TreeOperation::Resume), "Resume eligible"),
+            B::new('c', Action::Tree(TreeOperation::Compact), "Compact idle"),
+            B::new('p', Action::Tree(TreeOperation::Park), "Park idle"),
+            B::new('w', Action::Tree(TreeOperation::Unpark), "Wake parked"),
         ];
         match self {
             Self::Root => ROOT,
-            Self::Operations => OPERATIONS,
+            Self::Chat => CHAT,
+            Self::Project => PROJECT,
             Self::Boards => BOARDS,
+            Self::Agent => AGENT,
             Self::Tree => TREE,
         }
     }
+}
 
-    pub(super) fn accepts(self, key: KeyEvent) -> bool {
-        // Report a retired or unknown uppercase root binding as unknown.
-        // No lowercase binding can match a shifted event.
-        key.kind == KeyEventKind::Press
-            && (key.modifiers.is_empty()
-                || (self == Self::Root
-                    && key.modifiers == KeyModifiers::SHIFT
-                    && matches!(key.code, KeyCode::Char('A'..='Z')))
-                || (matches!(self, Self::Operations | Self::Tree)
-                    && key.modifiers == KeyModifiers::SHIFT
-                    && matches!(key.code, KeyCode::Char('p' | 'P'))))
+impl App {
+    pub(super) fn leader_anchor(&self) -> LeaderAnchor {
+        let row = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.agents.iter().find(|row| &row.id == id));
+        LeaderAnchor {
+            focus: self.focus,
+            agent: self.selected.clone(),
+            row: row.map(|row| TargetRow {
+                name: row.name.clone(),
+                parent: row.parent_id.clone(),
+                project: row.workspace_project_lead.clone(),
+                workspace: row.workspace_id.clone(),
+                lifecycle: row.lifecycle.clone(),
+            }),
+            request: if self.focus == Focus::Inbox {
+                self.key_inbox_request().map(|r| r.id.clone())
+            } else {
+                None
+            },
+            desk: self.key_desk_scope().map(|(token, _)| token),
+            authority: self.key_direct_scope().map(|(token, _)| token),
+            online: self.link.connected,
+            watch_ready: self.link.state == super::Link::Up,
+            snapshot_inflight: self.link.snapshot_inflight,
+            boundary: self.global_shortcuts_available(),
+        }
     }
 
-    pub(super) fn action(self, key: KeyEvent) -> Option<LeaderAction> {
-        // A CSI-u Shift+p may report the base key, unlike literal P.
-        let code = if matches!(self, Self::Operations | Self::Tree)
-            && key.code == KeyCode::Char('p')
-            && key.modifiers == KeyModifiers::SHIFT
-        {
-            KeyCode::Char('P')
-        } else {
-            key.code
+    fn leader_scope_label(&self, menu: LeaderMenu, width: usize) -> String {
+        let reserve = match menu {
+            LeaderMenu::Tree => " + descendants".len(),
+            LeaderMenu::Agent => " · one agent".len(),
+            _ => "To ".len(),
         };
-        self.bindings()
-            .iter()
-            .find(|binding| code == KeyCode::Char(binding.key))
-            .map(|binding| binding.action)
+        let name = self
+            .selected
+            .as_ref()
+            .map(|id| self.key_agent_label(id, width.saturating_sub(reserve)));
+        if self.focus == Focus::Inbox {
+            return "Inbox".into();
+        }
+        if matches!(self.focus, Focus::Board | Focus::Artifacts) {
+            return self.help_context().0.into();
+        }
+        let desk = self
+            .key_desk_scope()
+            .map(|(_, label)| board::safe_inline(&label));
+        match (menu, name) {
+            (LeaderMenu::Project, _) => {
+                let Some(lead) = self.key_project_target() else {
+                    return "Choose a project".into();
+                };
+                let Some(handler) = self.key_project_handler_label(&lead) else {
+                    return self.key_agent_label(&lead, width);
+                };
+                let suffix = format!(" · {}", board::safe_inline(handler));
+                let reserve = Line::raw(suffix.as_str()).width();
+                if width <= reserve {
+                    self.key_agent_label(&lead, width)
+                } else {
+                    format!("{}{suffix}", self.key_agent_label(&lead, width - reserve))
+                }
+            }
+            (LeaderMenu::Tree, Some(name)) => format!("{name} + descendants"),
+            (LeaderMenu::Agent, Some(name)) => format!("{name} · one agent"),
+            (LeaderMenu::Chat, Some(name)) => format!("To {name}"),
+            (_, Some(name)) => desk.unwrap_or_else(|| format!("To {name}")),
+            _ => "No recipient".into(),
+        }
+    }
+
+    pub(super) fn draw_current_leader(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let Some(leader) = &self.leader else {
+            return;
+        };
+        let menu = leader.menu;
+        let width = usize::from(area.width);
+        if width == 0 || area.height < 3 {
+            return;
+        }
+        let stale = leader.anchor != self.leader_anchor();
+        let mut lines = Vec::new();
+        if stale {
+            lines.push(Line::styled(
+                "Context changed · no action taken",
+                theme::ATTENTION,
+            ));
+        } else {
+            if let Some(hint) = &leader.hint {
+                lines.push(Line::styled(hint.clone(), theme::ATTENTION));
+            }
+            let bindings: Vec<_> = menu
+                .bindings()
+                .iter()
+                .copied()
+                .filter(|binding| self.leader_action_visible(binding.action))
+                .collect();
+            if menu == LeaderMenu::Root && width >= 36 {
+                let split = bindings.partition_point(|b| {
+                    !matches!(b.action, LeaderAction::Open(_) | LeaderAction::Quit)
+                });
+                lines.push(two_columns(
+                    Line::styled(" Go & view", theme::MUTED),
+                    Line::styled(" Commands", theme::MUTED),
+                    width,
+                ));
+                extend_columns(
+                    &mut lines,
+                    &bindings[..split],
+                    &bindings[split..],
+                    width,
+                    |b| self.leader_binding_line(b),
+                );
+            } else if (width >= 64 && bindings.len() >= 5) || (width >= 40 && bindings.len() >= 8) {
+                let (left, right) = bindings.split_at(bindings.len().div_ceil(2));
+                extend_columns(&mut lines, left, right, width, |b| {
+                    self.leader_binding_line(b)
+                });
+            } else {
+                lines.extend(bindings.iter().map(|&b| self.leader_binding_line(b)));
+            }
+        }
+        let footer = if menu == LeaderMenu::Root || stale {
+            "Esc cancel · ? Keys"
+        } else {
+            "⌫ back · Esc cancel · ? Keys"
+        };
+        let composer_top = self.hit_rects.input_rect.y.saturating_sub(area.y);
+        let fit_above_input = composer_top > 0 && usize::from(composer_top) >= lines.len() + 3;
+        let height_room = if fit_above_input {
+            composer_top
+        } else {
+            area.height.saturating_sub(1).max(3).min(area.height)
+        };
+        let region = Rect {
+            height: height_room,
+            ..area
+        };
+        let label_width = width.saturating_sub(menu.title().chars().count() + 2);
+        let heading = panel_heading(
+            menu.title(),
+            self.leader_scope_label(menu, label_width),
+            width,
+        );
+        let used = draw_help_panel(frame, region, heading, lines, footer, leader.scroll, false);
+        self.hit_rects.leader = used.1;
+        if let Some(leader) = &mut self.leader {
+            leader.scroll = used.0;
+        }
+    }
+
+    fn leader_binding_line(&self, binding: LeaderBinding) -> Line<'static> {
+        use LeaderAction as A;
+        let enabled = self.leader_action_available(binding.action);
+        let label = match binding.action {
+            A::Latest if self.topic_id().is_some() => "Jump to latest in topic".into(),
+            A::ToggleActivity if self.chat_all_activity() => "Show Quiet".into(),
+            A::Artifacts if self.key_artifacts_target() != self.key_project_target() => {
+                self.key_artifacts_target().map_or_else(
+                    || binding.label.to_owned(),
+                    |id| format!("Artifacts · {}", self.agent_label(&id, 20)),
+                )
+            }
+            A::Board => self.key_board_target().map_or_else(
+                || binding.label.to_owned(),
+                |id| format!("Agent board · {}", self.agent_label(&id, 20)),
+            ),
+            A::Inbox if !self.inbox.requests.is_empty() => {
+                format!("Inbox {}", self.inbox.requests.len())
+            }
+            A::Issues if self.issue_categories().count() > 0 => {
+                format!("Issues {}", self.issue_categories().count())
+            }
+            A::CheckHandler => self
+                .key_project_status_label()
+                .unwrap_or(binding.label)
+                .into(),
+            A::Updates => match self.key_update_count() {
+                Some(n) if n > 0 => format!("Updates {n}"),
+                _ => binding.label.to_owned(),
+            },
+            _ => binding.label.to_owned(),
+        };
+        let accent = if !enabled {
+            theme::MUTED
+        } else if matches!(
+            binding.action,
+            A::Agent(AgentAction::Kill | AgentAction::Delete)
+        ) {
+            theme::ATTENTION
+        } else {
+            theme::ACCENT
+        };
+        Line::from(vec![
+            Span::styled(format!(" {}  ", binding.key), accent),
+            if enabled {
+                Span::raw(label)
+            } else {
+                Span::styled(label, theme::MUTED)
+            },
+        ])
+    }
+
+    fn help_context(&self) -> (&'static str, &'static [(&'static str, &'static str)]) {
+        if self.key_desk_is_open() {
+            return (
+                "Project Desk",
+                &[
+                    ("j k · ↑↓", "Select a row"),
+                    ("Enter", "Open selected row"),
+                    ("Esc", "Back"),
+                ],
+            );
+        }
+        match self.focus {
+            Focus::Transcript if self.topic_id().is_some() => (
+                "Topic",
+                &[
+                    ("i", "Write in topic"),
+                    ("j k · ↑↓", "Scroll"),
+                    ("p", "Load older exchanges"),
+                    ("r", "Refresh history"),
+                    ("Space c l", "Jump to latest in topic"),
+                    ("Esc", "Project overview"),
+                ],
+            ),
+            Focus::Transcript => (
+                "Transcript",
+                &[
+                    ("i", "Write to recipient"),
+                    ("j k · ↑↓", "Scroll"),
+                    (", .", "Step through blocks"),
+                    ("Enter", "Read / fold or expand"),
+                    ("Drag", "Select and copy"),
+                    ("Space c l", "Jump to latest"),
+                    ("Space v", "Show Quiet / All"),
+                    ("Ctrl+c", "Interrupt named agent"),
+                ],
+            ),
+            Focus::Input => (
+                "Composer",
+                &[
+                    ("i", "Enter Insert"),
+                    ("v", "Editor Select"),
+                    ("Ctrl+g", "Edit in $EDITOR"),
+                    ("Ctrl+j", "Newline"),
+                    ("Enter", "Send · auto"),
+                    ("Alt+Enter", "Follow-up"),
+                    ("Alt+↑", "Recall your queue"),
+                    ("Alt+⇧+s", "Stash / restore"),
+                    ("Alt+Ctrl+s", "Same stash"),
+                    ("/ · @", "Commands / paths"),
+                    ("Tab", "Complete / or @ when shown"),
+                    ("Esc", "Leave current layer"),
+                ],
+            ),
+            Focus::Directors | Focus::Projects => (
+                "Chat navigation",
+                &[
+                    ("Enter", "Open focused switcher"),
+                    ("Space g n", "New director"),
+                    ("Space w", "Project desk"),
+                    ("i", "Write to recipient"),
+                    ("Esc", "Back to transcript"),
+                ],
+            ),
+            Focus::Inbox if self.inbox.detail_open => (
+                "Inbox request",
+                &[
+                    ("↑↓", "Choose an answer"),
+                    ("PgUp / PgDn", "Scroll question"),
+                    ("Alt+←/→", "Change request"),
+                    ("Ctrl+x", "Decline request"),
+                    ("Enter", "Reveal hidden selection first"),
+                    ("Esc", "Back to Inbox"),
+                ],
+            ),
+            Focus::Inbox => (
+                "Inbox",
+                &[
+                    ("j k · ↑↓", "Select a request"),
+                    ("Enter", "Reveal or open request"),
+                    ("Alt+←/→", "Change request"),
+                    ("Esc", "Back to transcript"),
+                ],
+            ),
+            Focus::Board => (
+                "Boards",
+                &[
+                    ("j k · ↑↓", "Select or scroll"),
+                    ("Enter", "Open selected thread"),
+                    ("Ctrl+r", "Refresh"),
+                    ("Esc", "Back"),
+                ],
+            ),
+            Focus::Artifacts => (
+                "Artifacts",
+                &[
+                    ("j k · ↑↓", "Select or scroll"),
+                    ("Ctrl+r", "Refresh"),
+                    ("Esc", "Back"),
+                ],
+            ),
+        }
+    }
+
+    pub(super) fn draw_current_help(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let (context, keys) = self.help_context();
+        let mut entries = keys.to_vec();
+        if !self.key_desk_is_open() && !matches!(self.focus, Focus::Board | Focus::Artifacts) {
+            entries.extend([("Tab / Shift+Tab", "Next / previous focus")]);
+        }
+        entries.push(("Space", "Open commands ›"));
+        let lines = entries
+            .into_iter()
+            .map(|(key, what)| {
+                Line::from(vec![
+                    Span::styled(format!(" {key:<16} "), theme::ACCENT),
+                    Span::raw(what),
+                ])
+            })
+            .collect();
+        let title = format!("? · {context}");
+        let width = usize::from(area.width);
+        let label_width = width.saturating_sub(title.chars().count() + 2);
+        let heading = panel_heading(
+            &title,
+            self.leader_scope_label(LeaderMenu::Root, label_width),
+            width,
+        );
+        let (scroll, hit) = draw_help_panel(
+            frame,
+            area,
+            heading,
+            lines,
+            "Esc back · Space commands",
+            self.help_scroll,
+            true,
+        );
+        self.help_scroll = scroll;
+        self.hit_rects.help = hit;
     }
 }
 
-const HELP: &[(&str, &[(&str, &str)])] = &[
-    (
-        "Anywhere (outside typing or Board)",
-        &[
-            ("tab", "next pane"),
-            ("esc", "back"),
-            ("space", "leader key"),
-            ("shift+tab", "cycle thinking level"),
-            ("i", "type a message"),
-            ("?", "this help"),
-            ("ctrl+c", "interrupt agent"),
-        ],
-    ),
-    (
-        "Normal mode",
-        &[("q", "confirm quit"), ("m", "read the current notice")],
-    ),
-    (
-        "Transcript",
-        &[
-            ("j/k, ↑/↓", "scroll"),
-            (",/.", "prev/next message or tool"),
-            ("v", "Quiet / All"),
-            ("enter", "mark selected message read/unread; expand tools"),
-        ],
-    ),
-    (
-        "Chat header",
-        &[
-            ("enter", "open focused chooser"),
-            ("j/k, ↑/↓", "select a chat in the chooser"),
-            ("←/→", "collapse/expand a Projects branch"),
-        ],
-    ),
-    (
-        "Message",
-        &[
-            ("ctrl+j", "new line"),
-            ("ctrl+g", "edit in $EDITOR"),
-            ("alt+shift+s, alt+ctrl+s", "stash / restore prompt"),
-            ("/", "slash commands: ↑/↓ choose, tab complete"),
-            ("@", "paths: ↑/↓ choose, tab insert"),
-        ],
-    ),
-    (
-        "Board",
-        &[
-            ("j/k, ↑/↓", "select or scroll"),
-            ("ctrl+r", "refresh from first page"),
-        ],
-    ),
-    (
-        "Inbox",
-        &[
-            ("j/k, ↑/↓", "select request or choice"),
-            ("alt+←/→", "prev/next request"),
-        ],
-    ),
-];
+fn extend_columns(
+    lines: &mut Vec<Line<'static>>,
+    left: &[LeaderBinding],
+    right: &[LeaderBinding],
+    width: usize,
+    render: impl Fn(LeaderBinding) -> Line<'static>,
+) {
+    for row in 0..left.len().max(right.len()) {
+        let column = |bindings: &[LeaderBinding]| {
+            bindings.get(row).copied().map(&render).unwrap_or_default()
+        };
+        lines.push(two_columns(column(left), column(right), width));
+    }
+}
 
-/// Draws only the active leader menu in a floating pane.
-pub(super) fn draw_leader(
+fn two_columns(left: Line<'static>, right: Line<'static>, width: usize) -> Line<'static> {
+    let middle = width / 2;
+    let left = wrap::truncate(left, middle);
+    let gap = Span::raw(" ".repeat(middle.saturating_sub(left.width())));
+    Line::from(
+        left.spans
+            .into_iter()
+            .chain([gap])
+            .chain(wrap::truncate(right, width - middle).spans)
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn panel_heading(title: &str, scope: String, width: usize) -> Line<'static> {
+    let mut title = wrap::truncate(Line::styled(title.to_owned(), theme::ACCENT), width);
+    let room = width.saturating_sub(title.width() + 2);
+    if room > 0 && !scope.is_empty() {
+        let scope = wrap::truncate(Line::styled(scope, theme::MUTED), room);
+        let gap = width.saturating_sub(title.width() + scope.width());
+        title.spans.push(Span::raw(" ".repeat(gap)));
+        title.spans.extend(scope.spans);
+    }
+    title
+}
+
+fn draw_help_panel(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
-    leader: LeaderState,
+    heading: Line<'static>,
+    lines: Vec<Line<'static>>,
+    footer: &'static str,
+    scroll: u16,
+    center: bool,
 ) -> (u16, Rect) {
-    let width = LEADER_POPUP_WIDTH.min(area.width);
-    let block = Block::bordered().title(leader.menu.title());
-    let rows = |columns| {
-        leader.menu.bindings().chunks(columns).map(|row| {
-            let mut spans = Vec::new();
-            for (column, binding) in row.iter().enumerate() {
-                spans.push(Span::styled(format!(" {} ", binding.key), theme::ACCENT));
-                spans.push(if column == 0 && row.len() == 2 {
-                    Span::raw(format!("{:<9}", binding.label))
-                } else {
-                    Span::raw(binding.label)
-                });
-            }
-            Line::from(spans)
-        })
-    };
-    let inner_width = usize::from(width.saturating_sub(2));
-    let mut lines: Vec<_> = rows(2).collect();
-    if lines.iter().any(|line| line.width() > inner_width) {
-        lines = rows(1)
-            .flat_map(|line| demi_render::wrap::wrap_line_indent(line, inner_width.max(1), None))
-            .collect();
-    }
-    let height = (lines.len() as u16 + 2).min(area.height);
-    if width < 3 || height < 3 {
+    if area.width == 0 || area.height < 3 {
         return (0, Rect::default());
     }
-    let popup = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + area.height.saturating_sub(height + 1),
-        width,
-        height,
+    let width = usize::from(area.width);
+    let lines: Vec<_> = lines
+        .into_iter()
+        .flat_map(|line| wrap::wrap_line_indent(line, width, None))
+        .collect();
+    let separator = u16::from(area.height >= 5);
+    let height = (lines.len() + 2 + usize::from(separator)).min(area.height.into()) as u16;
+    let above = if center {
+        (area.height - height) / 2
+    } else {
+        area.height - height
+    };
+    let popup = Rect::new(area.x, area.y + above, area.width, height);
+    let inner = Rect::new(
+        popup.x,
+        popup.y + 1 + separator,
+        popup.width,
+        popup.height - 2 - separator,
     );
-    let max_scroll = (lines.len() as u16).saturating_sub(height - 2);
-    let scroll = leader.scroll.min(max_scroll);
     frame.render_widget(Clear, popup);
     frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .style(theme::MUTED)
-            .scroll((scroll, 0)),
-        popup,
+        Paragraph::new(heading),
+        Rect::new(popup.x, popup.y, popup.width, 1),
     );
+    if separator > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::styled("─".repeat(width), theme::MUTED)),
+            Rect::new(popup.x, popup.y + 1, popup.width, 1),
+        );
+    }
+    let legend = wrap::truncate(Line::styled(footer, theme::MUTED), width);
+    frame.render_widget(
+        Paragraph::new(legend),
+        Rect::new(popup.x, inner.bottom(), popup.width, 1),
+    );
+    let max_scroll = lines.len().saturating_sub(usize::from(inner.height)) as u16;
+    let scroll = scroll.min(max_scroll);
+    frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
     (
         scroll,
         if max_scroll > 0 {
@@ -265,94 +651,8 @@ pub(super) fn draw_leader(
     )
 }
 
-/// Returns the used offset and the wheel hit area (empty for the static layout).
-pub(super) fn draw_help(frame: &mut ratatui::Frame<'_>, area: Rect, scroll: u16) -> (u16, Rect) {
-    // Two columns sized to their entries when they fit the terminal;
-    // otherwise one scrolling column, so no entry is ever clipped.
-    let mut lines = [Vec::new(), Vec::new()];
-    for (i, (section, keys)) in HELP.iter().enumerate() {
-        // Anywhere and Transcript left; header, message, Board and Inbox right.
-        let column = usize::from(i >= 2);
-        lines[column].push(Line::from(*section).bold());
-        for (key, what) in *keys {
-            lines[column].push(Line::from(vec![
-                Span::styled(format!("  {key}  "), theme::ACCENT),
-                Span::raw(*what),
-            ]));
-        }
-    }
-    let column_width = |lines: &[Line<'_>]| lines.iter().map(Line::width).max().unwrap_or(0);
-    let mut widths = [column_width(&lines[0]), column_width(&lines[1])];
-    // Borders plus one column of gap between the two columns. When the
-    // columns don't fit side by side, each takes half and wraps.
-    if widths[0] + widths[1] + 3 > area.width as usize {
-        let half = (area.width as usize).saturating_sub(3) / 2;
-        widths = [half, half];
-        for (column, width) in lines.iter_mut().zip(widths) {
-            *column = std::mem::take(column)
-                .into_iter()
-                .flat_map(|line| {
-                    // A wrapped description continues under itself.
-                    let indent = (line.spans.len() > 1).then(|| line.spans[0].width());
-                    demi_render::wrap::wrap_line_indent(line, width.max(1), indent)
-                })
-                .collect();
-        }
-    }
-    let width = widths[0] + widths[1] + 3;
-    let height = lines[0].len().max(lines[1].len()) + 2;
-    if width > area.width as usize || height > area.height as usize {
-        let modal = Rect::new(area.x, area.y, area.width, area.height);
-        let block = Block::bordered().title(" Keys · j/k scroll ");
-        let inner = block.inner(modal);
-        let mut lines = Vec::new();
-        for (section, keys) in HELP {
-            lines.push(Line::from(*section).bold());
-            for (key, what) in *keys {
-                let key = Span::styled(format!(" {key} "), theme::ACCENT);
-                // Too long for one row: the description goes on its own.
-                if key.width() + Span::raw(*what).width() > inner.width as usize {
-                    lines.push(Line::from(key));
-                    lines.push(Line::from(format!("     {what}")));
-                } else {
-                    lines.push(Line::from(vec![key, Span::raw(*what)]));
-                }
-            }
-        }
-        // Wrap here rather than in the paragraph, so the scroll limit counts
-        // the rows actually drawn and the last entries stay reachable.
-        let lines: Vec<_> = lines
-            .into_iter()
-            .flat_map(|line| {
-                demi_render::wrap::wrap_line_indent(line, (inner.width as usize).max(1), None)
-            })
-            .collect();
-        let scroll = scroll.min((lines.len() as u16).saturating_sub(inner.height));
-        frame.render_widget(Clear, modal);
-        frame.render_widget(
-            Paragraph::new(lines).block(block).scroll((scroll, 0)),
-            modal,
-        );
-        return (scroll, modal);
-    }
-    let (width, height) = (width as u16, height as u16);
-    let modal = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    );
-    let block = Block::bordered().title(" Keys ");
-    let inner = block.inner(modal);
-    frame.render_widget(Clear, modal);
-    frame.render_widget(block, modal);
-    let columns = Layout::horizontal([
-        Constraint::Length(widths[0] as u16 + 1),
-        Constraint::Length(widths[1] as u16),
-    ])
-    .split(inner);
-    for (area, lines) in columns.iter().zip(lines) {
-        frame.render_widget(Paragraph::new(lines), *area);
-    }
-    (0, Rect::default())
+pub(super) fn help_key_press(key: KeyEvent) -> bool {
+    key.kind == KeyEventKind::Press
+        && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+        && key.code == KeyCode::Char('?')
 }

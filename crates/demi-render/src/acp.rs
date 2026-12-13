@@ -212,40 +212,62 @@ fn body(u: &SessionUpdate) -> ItemBody {
 
 /// Trust typed metadata on the normalized row, never a name or ID in the text.
 pub(crate) fn project_activity(entry: &TranscriptEntry) -> Option<Activity> {
-    match &entry.update {
-        SessionUpdate::UserMessageChunk(c) => {
-            let key = c
-                .message_id
-                .as_ref()
-                .and_then(|id| ChatBlockKey::from_transcript(ChatBlockKind::User, id.to_string()));
-            let project = key.as_ref().and_then(|_| {
-                let meta = DemiMeta::read(c.meta.as_ref());
-                meta.project_result.filter(|_| {
-                    meta.origin == Some(Origin::Demi)
-                        && matches!(&c.content, ContentBlock::Text(t) if !t.text.trim().is_empty())
-                })
-            });
-            Some(Activity::Source { key, project })
-        }
-        SessionUpdate::AgentMessageChunk(c) => {
-            let reply = DemiMeta::read(c.meta.as_ref())
-                .project_reply_to
-                .filter(|ctx| {
-                    ChatBlockKey::valid_transcript_id(&ctx.source_id)
-                        && c.message_id
-                            .as_ref()
-                            .is_some_and(|id| ChatBlockKey::valid_transcript_id(&id.0))
-                        && matches!(&c.content, ContentBlock::Text(t) if !t.text.trim().is_empty())
-                });
-            Some(reply.map_or(Activity::Agent, Activity::Reply))
-        }
+    let (chunk, kind) = match &entry.update {
+        SessionUpdate::UserMessageChunk(c) => (c, ChatBlockKind::User),
+        SessionUpdate::AgentMessageChunk(c) => (c, ChatBlockKind::Assistant),
         SessionUpdate::ToolCall(t) => {
             let key =
                 ChatBlockKey::from_transcript(ChatBlockKind::ChildTool, t.tool_call_id.to_string());
             let project = key.as_ref().and_then(|_| verified_wait_project(t));
-            Some(Activity::Source { key, project })
+            return Some(Activity::Source {
+                key,
+                project,
+                notice: None,
+                topic_candidate: false,
+            });
         }
-        _ => None,
+        _ => return None,
+    };
+    let key = chunk
+        .message_id
+        .as_ref()
+        .and_then(|id| ChatBlockKey::from_transcript(kind, id.to_string()));
+    let plain = key.is_some()
+        && matches!(&chunk.content, ContentBlock::Text(t) if !t.text.trim().is_empty());
+    let meta = if plain {
+        DemiMeta::read(chunk.meta.as_ref())
+    } else {
+        DemiMeta::default()
+    };
+    if kind == ChatBlockKind::User {
+        let is_notice = meta.coordination_notice.is_some();
+        let notice = meta.coordination_notice.filter(|_| {
+            meta.origin == Some(Origin::Demi)
+                && meta.project_result.is_none()
+                && meta.project_reply_to.is_none()
+                && meta.topic_origin.is_none()
+        });
+        Some(Activity::Source {
+            key,
+            project: meta
+                .project_result
+                .filter(|_| meta.origin == Some(Origin::Demi) && !is_notice),
+            notice,
+            topic_candidate: plain
+                && meta.origin == Some(Origin::Human)
+                && meta.project_reply_to.is_none()
+                && !is_notice,
+        })
+    } else {
+        Some(Activity::Agent {
+            key,
+            topic_candidate: plain
+                && meta.project_result.is_none()
+                && meta.project_reply_to.is_none(),
+            reply: meta
+                .project_reply_to
+                .filter(|ctx| ChatBlockKey::valid_transcript_id(&ctx.source_id)),
+        })
     }
 }
 

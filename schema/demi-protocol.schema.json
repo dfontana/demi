@@ -72,7 +72,7 @@
     "agents.send": {
       "constant": "AGENTS_SEND",
       "params": {
-        "$ref": "#/$defs/SendParams"
+        "$ref": "#/$defs/AuthorityParams"
       },
       "result": {
         "$ref": "#/$defs/Disposition"
@@ -136,7 +136,7 @@
     "requests.respond": {
       "constant": "REQUESTS_RESPOND",
       "params": {
-        "$ref": "#/$defs/RespondParams"
+        "$ref": "#/$defs/AuthorityParams2"
       },
       "result": {
         "$ref": "#/$defs/Empty"
@@ -2412,6 +2412,17 @@
             }
           ]
         },
+        "projectAuthority": {
+          "description": "Current branch coordination, present only for a verified project.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectAuthority"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "depth": {
           "type": "integer",
           "format": "uint8",
@@ -2581,6 +2592,39 @@
           "type": "string",
           "const": "director"
         }
+      ]
+    },
+    "ProjectAuthority": {
+      "type": "object",
+      "properties": {
+        "leadId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "directorId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "handler": {
+          "$ref": "#/$defs/ProjectHandler"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "leadId",
+        "directorId",
+        "revision",
+        "handler"
+      ]
+    },
+    "ProjectHandler": {
+      "type": "string",
+      "enum": [
+        "director",
+        "owner"
       ]
     },
     "HarnessId": {
@@ -2904,7 +2948,9 @@
       "type": "string",
       "enum": [
         "deliveries",
-        "requests"
+        "requests",
+        "handback",
+        "owner_decision"
       ]
     },
     "ModelScopeQuery": {
@@ -3104,6 +3150,10 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "bridgeCoordination": {
+          "description": "This bridge decodes typed project coordination claims.",
+          "type": "boolean"
         },
         "agentId": {
           "description": "The calling agent (`DEMI_AGENT_ID`), sent by the bridge, `demi mcp`,\nor an inherited `demi` CLI so demid can attribute calls.\nAbsent for human clients without a Demi agent environment.",
@@ -3457,6 +3507,26 @@
         }
       ]
     },
+    "Disposition": {
+      "description": "What a `send` did.",
+      "oneOf": [
+        {
+          "description": "Handed to the running harness.",
+          "type": "string",
+          "const": "sent"
+        },
+        {
+          "description": "The harness was relaunched first (it was parked, stopped or\ninterrupted).",
+          "type": "string",
+          "const": "relaunched"
+        },
+        {
+          "description": "A relaunch and its prompt are durably waiting for capacity.",
+          "type": "string",
+          "const": "queued"
+        }
+      ]
+    },
     "AgentDetail": {
       "type": "object",
       "properties": {
@@ -3727,7 +3797,8 @@
         }
       }
     },
-    "SendParams": {
+    "AuthorityParams": {
+      "description": "Existing Send and Respond wire params with an optional owner review fence.",
       "type": "object",
       "properties": {
         "id": {
@@ -3745,6 +3816,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Origin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "authority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthorityFence"
             },
             {
               "type": "null"
@@ -3773,24 +3854,22 @@
         }
       ]
     },
-    "Disposition": {
-      "description": "What a `send` did.",
-      "oneOf": [
-        {
-          "description": "Handed to the running harness.",
-          "type": "string",
-          "const": "sent"
+    "AuthorityFence": {
+      "type": "object",
+      "properties": {
+        "leadId": {
+          "$ref": "#/$defs/AgentId"
         },
-        {
-          "description": "The harness was relaunched first (it was parked, stopped or\ninterrupted).",
-          "type": "string",
-          "const": "relaunched"
-        },
-        {
-          "description": "A relaunch and its prompt are durably waiting for capacity.",
-          "type": "string",
-          "const": "queued"
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         }
+      },
+      "additionalProperties": false,
+      "required": [
+        "leadId",
+        "revision"
       ]
     },
     "ResultParams": {
@@ -4125,7 +4204,8 @@
         }
       }
     },
-    "RespondParams": {
+    "AuthorityParams2": {
+      "description": "Existing Send and Respond wire params with an optional owner review fence.",
       "type": "object",
       "properties": {
         "requestId": {
@@ -4133,6 +4213,16 @@
         },
         "response": {
           "$ref": "#/$defs/InteractionResponse"
+        },
+        "authority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthorityFence"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

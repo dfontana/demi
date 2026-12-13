@@ -123,6 +123,7 @@ fn respond(reply: oneshot::Sender<Result<()>>) -> Cmd {
         response: InteractionResponse::Elicitation(CreateElicitationResponse::new(
             ElicitationAction::Cancel,
         )),
+        outcome: None,
         reply,
     }
 }
@@ -147,6 +148,7 @@ fn cmd_respond_can_answer_release_wait_only_before_close() {
         native_id,
         response,
         reply,
+        ..
     }) = command
     else {
         panic!("response must be passed through intact");

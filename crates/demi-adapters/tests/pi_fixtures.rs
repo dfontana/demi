@@ -27,6 +27,9 @@ fn normalized(d: &Decoded) -> Value {
         Decoded::Response(r) => {
             json!({"response": {"id": r.id, "command": r.command, "success": r.success}})
         }
+        Decoded::TopicReply(witness) => json!({"topicReply": {
+            "link": witness.link, "openingId": witness.opening_id, "messageId": witness.message_id
+        }}),
         Decoded::Consumed(id) => json!({"consumed": id}),
         Decoded::TurnEnded => json!({"turnEnded": true}),
         Decoded::Cleared(id) => json!({"cleared": id}),

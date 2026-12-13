@@ -1,6 +1,12 @@
 mod artifacts;
 mod board;
+mod chat_details;
 mod chat_header;
+mod chat_identity;
+mod composer_chrome;
+mod desk;
+mod direct;
+mod draft_shelf;
 mod feedback_layout;
 mod general;
 mod help;
@@ -8,9 +14,14 @@ mod history_step;
 mod host;
 mod inbox;
 mod issue_export;
+mod key_integrations;
 mod keys;
+#[cfg(test)]
+mod leader_tests;
 mod message;
 mod mouse;
+mod operations;
+mod outbox;
 mod panel;
 mod project_attention;
 mod remove;
@@ -20,10 +31,12 @@ mod text;
 mod tree;
 mod tree_ops;
 
+pub(crate) use direct::{ReadAuthority, TransferCommand};
 pub use host::{
-    ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    InputReporter, OperationError, OperationResult, PreparedAction, ReceiptTransport, ReviewNotes,
-    Snapshot, Subscription, TreeOperation, TreeReceipt,
+    ActionJob, ActionOutput, BoardRead, BoardReadResult, DeskRead, DeskReadResult, DeskWrite,
+    DeskWriteResult, ForegroundAction, Host, HostAction, InputReporter, OperationError,
+    OperationResult, PreparedAction, ReceiptTransport, ReviewNotes, Snapshot, Subscription,
+    TreeOperation, TreeReceipt,
 };
 pub(crate) use remove::RemoveChoice;
 pub use tree::resume_all_order;
@@ -32,14 +45,13 @@ pub(crate) use tree_ops::TreeJob;
 use artifacts::Artifacts;
 use board::BoardState;
 use feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
-use help::{LeaderState, draw_help, draw_leader};
+use help::{LeaderAnchor, LeaderState};
 use inbox::RequestForm;
 #[cfg(test)]
 use inbox::{request_message, response_for};
-use text::{compact, plain_text};
+use text::plain_text;
 #[cfg(test)]
 use tree::status_glyph;
-use tree::status_label;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
@@ -71,7 +83,7 @@ use nix::time::{ClockId, clock_gettime};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
@@ -108,13 +120,8 @@ fn deliberate_input(event: &Event) -> bool {
         _ => false,
     }
 }
-const LEADER_TIMEOUT: Duration = Duration::from_secs(15);
-const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
-const MAIL_PULSE_INTERVAL: Duration = Duration::from_millis(650);
+const SWEEP_INTERVAL: Duration = Duration::from_millis(90);
 const COPY_TOAST_DURATION: Duration = Duration::from_secs(2);
-// A legacy terminal reports autorepeat as ordinary presses. Prefer a real
-// release, but let legacy users confirm after a quiet interval.
-const LEGACY_QUIT_QUIET: Duration = Duration::from_millis(750);
 /// The toast a mouse-selection copy shows.
 const COPY_TOAST: &str = "Copied!";
 /// The status after `y` copies a row.
@@ -124,12 +131,6 @@ const COPIED_STATUS: &str = "Copied to clipboard";
 fn clipboard_unavailable(error: impl std::fmt::Display) -> String {
     format!("Clipboard unavailable: {error}")
 }
-const SPINNER_FRAMES: [&str; 4] = ["◰", "◳", "◲", "◱"];
-const SPINNER_IDLE: &str = "□";
-const SPINNER_RUNNING_STYLE: Style = Style::new()
-    .fg(Color::Rgb(144, 122, 169)) // Rosé Pine Dawn iris, shown as the inverted background
-    .bg(Color::Black)
-    .add_modifier(Modifier::BOLD.union(Modifier::REVERSED));
 const MCP_STATUS_KEY: &str = "mcp";
 /// How soon a lost subscription is retried.
 const RECONNECT: Duration = Duration::from_millis(500);
@@ -139,7 +140,7 @@ const NOTES_PER_TURN: usize = 4096;
 const HISTORY: usize = 100;
 /// Rows either completion popup shows at once.
 const POPUP_ROWS: usize = 8;
-const AGENT_HEADER_HEIGHT: u16 = 2;
+const AGENT_HEADER_MIN: u16 = 2;
 
 fn workspace_header_label(agent: &AgentRow) -> Option<String> {
     match (&agent.workspace_id, &agent.jj_workspace) {
@@ -156,15 +157,12 @@ fn has_header_location(agent: &AgentRow) -> bool {
             || !agent.cwd.as_os_str().is_empty())
 }
 const EDITOR_MAX_CONTENT_ROWS: u16 = 5;
-const EDITOR_MIN_HEIGHT: u16 = 3;
+const EDITOR_MIN_HEIGHT: u16 = 2;
 const PICKER_WIDTH_PERCENT: u16 = 76;
 const PICKER_HEIGHT_PERCENT: u16 = 70;
-const INBOX_PROMPT_HEIGHT_PERCENT: u16 = 40;
-const LEADER_POPUP_WIDTH: u16 = 62;
 const PAGE_ROWS: usize = 10;
 const WHEEL_ROWS: usize = 3;
 /// Shown while a slash input waits for the agent's command catalog.
-const UNKNOWN_LEADER_KEY: &str = "Unknown leader key";
 const NO_AGENT_SELECTED: &str = "No agent selected";
 const NO_THINKING_LEVELS: &str = "No thinking levels are available";
 
@@ -485,21 +483,22 @@ impl TranscriptContext {
     }
 }
 
-/// Draft policy for text sent to Pi. The catalog is consulted before queueing,
-/// never again during dispatch or receipt handling.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConsumeDraft {
-    OnConfirmation,
-    OnAdmission,
-}
-
 /// The originating draft and delivery mode travel together through deferred submission and send.
+#[derive(Clone)]
 pub(crate) struct Submission {
     pub(crate) id: AgentId,
     pub(crate) text: String,
     pub(crate) mode: SendMode,
     pub(crate) revision: u64,
-    consume: ConsumeDraft,
+    pub(crate) authority: Option<demi_protocol::authority::AuthorityFence>,
+    authority_checked: bool,
+    held_review: Option<outbox::HeldWitness>,
+    topic: Option<(
+        demi_protocol::topics::TopicScope,
+        demi_protocol::topics::TopicId,
+        String,
+    )>,
+    catalogued_prompt: bool,
 }
 
 impl Submission {
@@ -509,7 +508,11 @@ impl Submission {
             text,
             mode,
             revision,
-            consume: ConsumeDraft::OnConfirmation,
+            authority: None,
+            authority_checked: false,
+            held_review: None,
+            catalogued_prompt: false,
+            topic: None,
         }
     }
 }
@@ -529,6 +532,7 @@ enum Focus {
 enum InputOwner {
     Confirmation,
     Message,
+    Direct,
     DirectorCreate,
     Remove,
     ChatPicker,
@@ -536,6 +540,7 @@ enum InputOwner {
     Help,
     Leader,
     Panel,
+    Desk,
     Pane,
 }
 
@@ -572,6 +577,8 @@ struct Picker {
     index: usize,
     unfiltered_index: usize,
     revision: u64,
+    /// Menu search stays local; slash search is part of the editor draft.
+    leader_scope: Option<LeaderAnchor>,
 }
 
 impl Picker {
@@ -636,6 +643,7 @@ impl Picker {
             index,
             unfiltered_index,
             revision,
+            leader_scope: None,
         }
     }
 
@@ -738,8 +746,9 @@ enum AtState {
 #[derive(Default)]
 struct InboxState {
     requests: Vec<InteractionRequest>,
-    /// The selected request as a form; see `refresh_form`.
+    /// The selected request as a form; rebuilt when its source changes.
     form: Option<Arc<RequestForm>>,
+    forms: inbox::FormsState,
     editor: Editor,
     index: usize,
     request: Option<RequestId>,
@@ -819,6 +828,8 @@ struct PendingPicker {
 enum PickerIntent {
     /// Follow the live `/model` query while the composer still owns input.
     Model,
+    /// A chooser from Space c m never writes the draft as the owner filters.
+    LeaderModel(LeaderAnchor),
     /// Open choices only for the exact draft that requested them.
     Thinking,
     /// Enter during the thinking load: run the unchanged submission instead.
@@ -827,7 +838,10 @@ enum PickerIntent {
 
 impl PendingPicker {
     fn kind(&self) -> PickerKind {
-        if matches!(self.intent, PickerIntent::Model) {
+        if matches!(
+            self.intent,
+            PickerIntent::Model | PickerIntent::LeaderModel(_)
+        ) {
             PickerKind::Model
         } else {
             PickerKind::Thinking
@@ -843,6 +857,7 @@ struct PopupState {
     deferred_slash: Option<Submission>,
     picker: Option<Picker>,
     pending_picker: Option<PendingPicker>,
+    pending_thinking_cycle: Option<(AgentId, LeaderAnchor)>,
     /// The highlighted row of the slash-command popup, and whether the
     /// owner chose it (↑/↓, wheel or click) rather than it being the default.
     slash_index: usize,
@@ -931,21 +946,10 @@ fn selection_endpoint(rect: Rect, rows: usize, x: u16, y: u16) -> (usize, usize)
     (row, usize::from(x.saturating_sub(rect.x)))
 }
 
-#[derive(PartialEq, Eq)]
-struct AttachAtQuit {
-    id: AgentId,
-    name: String,
-    phase: AttachPhase,
-}
-
 enum ConfirmationKind {
-    Quit(Option<AttachAtQuit>),
-    Kill {
-        id: AgentId,
-        name: String,
-        lifecycle: demi_protocol::agent::Lifecycle,
-    },
-    InterruptTree(tree_ops::TreeJob),
+    Quit(operations::ExitPlan),
+    Agent(operations::AgentPlan),
+    Tree(tree_ops::TreeJob),
 }
 
 struct Confirmation {
@@ -954,24 +958,19 @@ struct Confirmation {
     accept: Rect,
     cancel: Rect,
     pressed_accept: bool,
-    last_q: Option<Instant>,
+    quit_disarmed: bool,
 }
 
 impl Confirmation {
-    fn new(kind: ConfirmationKind, last_q: Option<Instant>) -> Self {
+    fn new(kind: ConfirmationKind) -> Self {
         Self {
             kind,
             area: Rect::default(),
             accept: Rect::default(),
             cancel: Rect::default(),
             pressed_accept: false,
-            last_q,
+            quit_disarmed: false,
         }
-    }
-
-    fn press_q(&mut self, now: Instant, repeat: bool) -> bool {
-        let previous = self.last_q.replace(now);
-        !repeat && previous.is_none_or(|at| now.saturating_duration_since(at) >= LEGACY_QUIT_QUIET)
     }
 
     fn clear_hits(&mut self) {
@@ -1003,7 +1002,9 @@ struct App {
     prior_focus: Focus,
     editor: Editor,
     inbox: InboxState,
+    direct: direct::DirectWork,
     chat_header: chat_header::ChatHeader,
+    desk: desk::Desk,
     project_attention: project_attention::ProjectAttention,
     chat: general::Chat,
     board: BoardState,
@@ -1035,14 +1036,16 @@ struct App {
     pending: Option<Work>,
     command_lane: sync::CommandLane,
     send_wait: Option<sync::SendWait>,
+    outbox: outbox::Outbox,
     next_receipt: u64,
     mutation_progress: Option<sync::Progress>,
     compacting: std::collections::BTreeMap<AgentId, sync::CompactionWait>,
     tree_run: Option<tree_ops::TreeRun>,
-    spinner_frame: usize,
-    spinner_next_tick: Option<Instant>,
-    mail_pulse_frame: bool,
-    mail_pulse_next_tick: Option<Instant>,
+    queued_operations: Vec<operations::AgentPlan>,
+    composer_chrome: composer_chrome::ComposerChrome,
+    sweep_frame: usize,
+    sweep_next_tick: Option<Instant>,
+    reduce_motion: bool,
     action: Option<PendingAction>,
     interrupt_during_attach: bool,
     dirty: bool,
@@ -1089,7 +1092,9 @@ impl Default for App {
             prior_focus: Focus::Transcript,
             editor: Editor::default(),
             inbox,
+            direct: direct::DirectWork::default(),
             chat_header: chat_header::ChatHeader::default(),
+            desk: desk::Desk::default(),
             project_attention: project_attention::ProjectAttention::default(),
             chat: general::Chat::default(),
             board: BoardState::default(),
@@ -1115,14 +1120,16 @@ impl Default for App {
             pending: None,
             command_lane: Default::default(),
             send_wait: None,
+            outbox: Default::default(),
             next_receipt: 0,
             mutation_progress: None,
             compacting: Default::default(),
             tree_run: None,
-            spinner_frame: 0,
-            spinner_next_tick: None,
-            mail_pulse_frame: false,
-            mail_pulse_next_tick: None,
+            queued_operations: Vec::new(),
+            composer_chrome: composer_chrome::ComposerChrome::default(),
+            sweep_frame: 0,
+            sweep_next_tick: None,
+            reduce_motion: std::env::var("DEMI_REDUCE_MOTION").is_ok_and(|value| value == "1"),
             action: None,
             interrupt_during_attach: false,
             dirty: true,
@@ -1167,13 +1174,19 @@ impl App {
     /// Foreground-to-background paint order. The panel is painted in the
     /// underlying chat pane, but unlike slash/path completion it is modal.
     fn input_owner(&self) -> InputOwner {
-        if self.quit_confirmation.is_some() {
+        if self.quit_confirmation.is_some() || self.outbox.review_open() {
             InputOwner::Confirmation
         } else if self.message_reader_visible() {
             InputOwner::Message
+        } else if self.direct_has_dialog() {
+            InputOwner::Direct
         } else if self.director_create.is_some() {
             InputOwner::DirectorCreate
-        } else if self.remove.is_some() {
+        } else if self
+            .remove
+            .as_ref()
+            .is_some_and(remove::RemoveDialog::is_visible)
+        {
             InputOwner::Remove
         } else if self.chat_header.is_open() {
             InputOwner::ChatPicker
@@ -1185,6 +1198,8 @@ impl App {
             InputOwner::Leader
         } else if self.panels.active() {
             InputOwner::Panel
+        } else if self.desk_is_open() {
+            InputOwner::Desk
         } else {
             InputOwner::Pane
         }
@@ -1214,6 +1229,9 @@ impl App {
             && self.editor_agent == self.selected
             && match &pending.intent {
                 PickerIntent::Model => model_query_from_draft(&self.editor.text()).is_some(),
+                PickerIntent::LeaderModel(scope) => {
+                    self.leader_anchor() == *scope && pending.revision == self.editor_revision
+                }
                 PickerIntent::Thinking => pending.revision == self.editor_revision,
                 PickerIntent::Submit(draft) => draft.revision == self.editor_revision,
             }
@@ -1222,6 +1240,7 @@ impl App {
     fn dismiss_pickers(&mut self) {
         self.popup.picker = None;
         self.popup.pending_picker = None;
+        self.popup.pending_thinking_cycle = None;
     }
 
     fn reconcile_pending_picker(&mut self) {
@@ -1229,6 +1248,9 @@ impl App {
             && match pending.intent {
                 PickerIntent::Model => {
                     !self.can_show_picker() || !self.picker_draft_is_current(pending)
+                }
+                PickerIntent::LeaderModel(_) => {
+                    !self.can_show_leader_model() || !self.picker_draft_is_current(pending)
                 }
                 PickerIntent::Thinking => !self.can_show_picker(),
                 PickerIntent::Submit(_) => false,
@@ -1312,6 +1334,15 @@ impl App {
         let original = self.external_editor_target(target).0.text();
         match self.run_external_editor(&original, worker) {
             Ok(text) => {
+                if matches!(target, ExternalEditorTarget::Input)
+                    && self.bound_topic().is_none()
+                    && text == original
+                    && self.current_draft_send_pending()
+                {
+                    // Returning unchanged is neither a fresh draft nor consent
+                    // to retry a possibly delivered submission.
+                    return;
+                }
                 let (editor, revision) = self.external_editor_target(target);
                 editor.set_text(&text);
                 // A successful editor invocation invalidates pending work even
@@ -1369,55 +1400,20 @@ impl App {
         self.inbox.bell_enabled && self.visible && self.selected.as_ref() != Some(agent)
     }
 
-    /// Only confirmed work in the selected director's tree animates. Local
-    /// mutations keep their separate status text, and stale rows never count.
-    fn footer_activity(&self) -> Option<usize> {
-        if self.link.state != Link::Up
-            || !self.link.connected
-            || self.link.lists_due
-            || self.link.snapshot_inflight
+    fn tick_sweep(&mut self, now: Instant) -> bool {
+        if self.reduce_motion
+            || !self.visible
+            || self.composer_chrome.ink == 0
+            || self.composer_chrome.recipient != self.selected
+            || self.confirmed_composer_activity().is_none()
         {
-            return None;
+            self.sweep_next_tick = None;
+            return std::mem::take(&mut self.sweep_frame) != 0;
         }
-        self.director_tree_activity()
-    }
-
-    /// Advance the compact footer spinner from a supplied monotonic instant.
-    /// Returns true only when a visible frame changed; idle calls are inert.
-    fn tick_spinner(&mut self, now: Instant) -> bool {
-        if self.footer_activity().is_none() {
-            self.spinner_next_tick = None;
-            self.spinner_frame = 0;
+        if !periodic_tick_due(&mut self.sweep_next_tick, now, SWEEP_INTERVAL) {
             return false;
         }
-        if !periodic_tick_due(&mut self.spinner_next_tick, now, SPINNER_INTERVAL) {
-            return false;
-        }
-        self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
-        true
-    }
-
-    fn mail_pulse_active(&self) -> bool {
-        !self.inbox.requests.is_empty()
-            && self.link.state == Link::Up
-            && self.link.connected
-            && !self.link.lists_due
-            && !self.link.snapshot_inflight
-    }
-
-    /// Pulse the inbox glyph independently of the work throbber. Requests only
-    /// animate after a fresh snapshot, so disconnected/stale rows do not imply
-    /// that the saved request state is current.
-    fn tick_mail_pulse(&mut self, now: Instant) -> bool {
-        if !self.mail_pulse_active() {
-            self.mail_pulse_next_tick = None;
-            let changed = std::mem::replace(&mut self.mail_pulse_frame, false);
-            return changed;
-        }
-        if !periodic_tick_due(&mut self.mail_pulse_next_tick, now, MAIL_PULSE_INTERVAL) {
-            return false;
-        }
-        self.mail_pulse_frame = !self.mail_pulse_frame;
+        self.sweep_frame = composer_chrome::resize_rule(self.sweep_frame, self.composer_chrome.ink);
         true
     }
 
@@ -1429,18 +1425,8 @@ impl App {
         false
     }
 
-    fn mail_style(&self) -> Style {
-        if !self.inbox.requests.is_empty() && self.mail_pulse_frame {
-            theme::MAIL_FLASH
-        } else {
-            theme::FOOTER_BADGE
-        }
-    }
-
     fn tick_visual_deadlines(&mut self, now: Instant) {
-        self.dirty |= self.expire_leader(now);
-        self.dirty |= self.tick_spinner(now);
-        self.dirty |= self.tick_mail_pulse(now);
+        self.dirty |= self.tick_sweep(now);
         self.dirty |= self.expire_copy_toast(now);
         self.dirty |= self.expire_message(now);
     }
@@ -1453,7 +1439,16 @@ impl App {
         self.transcript_drag = None;
         self.chat_header.clear_buttons();
         self.chat_header.clear_picker_hits();
+        self.invalidate_desk_paint();
+        self.invalidate_topic_paint();
+        self.composer_chrome = Default::default();
+        self.sweep_next_tick = None;
+        self.sweep_frame = 0;
         self.message.invalidate_hits();
+        self.outbox.invalidate_paint();
+        if let Some(dialog) = &mut self.remove {
+            dialog.clear_hits();
+        }
         if let Some(confirm) = &mut self.quit_confirmation {
             confirm.clear_hits();
         }
@@ -1484,6 +1479,7 @@ impl App {
                 repaint_all(terminal).map_err(|e| format!("redraw after host action: {e}"))?;
             }
             self.drain_feed();
+            self.observe_outbox_review();
             self.update_title(terminal.backend_mut())?;
             if std::mem::take(&mut self.inbox.bell) {
                 let backend = terminal.backend_mut();
@@ -1551,7 +1547,8 @@ impl App {
                             self.mouse(mouse.kind, mouse.column, mouse.row);
                         }
                     }
-                    Event::Paste(text) => self.paste(&text),
+                    Event::Paste(text) if !text.is_empty() => self.paste(&text),
+                    Event::Paste(_) => {}
                     Event::Resize(_, _) => self.terminal_resized(),
                     Event::FocusGained => self.project_terminal_focus(true),
                     Event::FocusLost => self.project_terminal_focus(false),
@@ -1671,17 +1668,23 @@ impl App {
         let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
         self.hit_rects = HitRects::default();
+        self.direct_clear_composer_paint();
         self.clear_project_paint();
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
         self.chat_header.clear_buttons();
+        self.chat_header.tags.observe(&self.agents);
+        self.composer_chrome = Default::default();
+        if self.draw_outbox_review(frame, area) {
+            return;
+        }
         if self.message.issues_open() && self.message_reader_visible() {
             // Issues owns the whole screen, including hints. No underlying
             // editor cursor, stale transcript hits or ordinary chat footer.
             self.discard_indicator_drag();
             self.discard_indicator_intent();
             self.draw_message(frame, area);
-            self.draw_quit_confirmation(frame, body);
+            self.draw_quit_confirmation(frame, area);
             return;
         }
         let notice_area = match self.focus {
@@ -1690,109 +1693,34 @@ impl App {
                 self.draw_artifacts(frame, body);
                 body
             }
+            Focus::Inbox => {
+                let feedback = PaneFeedback::collect(self, false, self.inbox.detail_open);
+                self.draw_inbox_pane(frame, area, &feedback)
+            }
             _ => self.draw_agent(frame, body),
         };
-        // The throbber and the inbox glyph lead the footer at every width.
-        let (glyph, workers, style) = match self.footer_activity() {
-            Some(workers) => (
-                SPINNER_FRAMES[self.spinner_frame],
-                workers,
-                SPINNER_RUNNING_STYLE,
-            ),
-            None => (SPINNER_IDLE, 0, theme::FOOTER_BADGE),
-        };
-        let width = usize::from(footer.width);
-        let count = workers.to_string();
-        // Keep space for the distinct Inbox glyph even at tiny widths.
-        let badge = if count.len() + 3 <= width {
-            format!("{glyph}{count}")
-        } else {
-            glyph.to_owned()
-        };
-        let indicator = Span::styled(badge, style);
-        let gap = usize::from(width >= 3);
-        // Drop padding as a pair before losing either glyph or a count that
-        // fits. The gap between the badges isn't part of either badge.
-        let padded = width >= indicator.width() + gap + 5;
-        let indicator = if padded {
-            Span::styled(format!(" {} ", indicator.content), indicator.style)
-        } else {
-            indicator
-        };
-        let mut lead = vec![indicator];
-        if gap > 0 {
-            lead.push(Span::raw(" "));
+        if self.focus != Focus::Inbox {
+            self.draw_shell_footer(frame, footer);
         }
-        let inbox_badge = if padded { " ◆ " } else { "◆" };
-        lead.push(Span::styled(inbox_badge, self.mail_style()));
-        let typing = match self.focus {
-            Focus::Input => self.editor.is_inserting(),
-            Focus::Inbox => self.inbox_editor_active() && self.inbox.editor.is_inserting(),
-            _ => false,
-        };
-        let mut hints = Vec::new();
-        if !typing && !self.chat_header.is_open() {
-            hints.push("? help");
-        }
-        if self.global_shortcuts_available() && !self.chat_header.is_open() {
-            hints.push("q quit");
-        }
-        if self.focus == Focus::Transcript
-            && !self.chat_header.is_open()
-            && self.chat_transcript_selected()
-        {
-            hints.push(if self.chat_all_activity() {
-                "v quiet"
-            } else {
-                "v all"
-            });
-        }
-        if !hints.is_empty() {
-            lead.push(Span::styled(
-                format!(" {}", hints.join(" · ")),
-                theme::MUTED,
-            ));
-        }
-        if let Some(raw) = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.agents.iter().find(|row| &row.id == id))
-            .and_then(|row| row.extension_status.get(MCP_STATUS_KEY))
-        {
-            let mcp = Span::styled(board::safe_inline(&plain_text(raw)), theme::MUTED);
-            let left_width: usize = lead.iter().map(Span::width).sum();
-            let mcp_width = mcp.width();
-            let room = width.saturating_sub(left_width + mcp_width);
-            if room >= 2 && !mcp.content.trim().is_empty() {
-                lead.extend([Span::raw(" ".repeat(room)), mcp]);
-            }
-        }
-        frame.render_widget(Paragraph::new(Line::from(lead)), footer);
         self.draw_notice(frame, notice_area);
         // The reader replaces the other overlays, except for confirmation.
         if self.message_reader_visible() {
             self.discard_indicator_drag();
             self.discard_indicator_intent();
             self.draw_message(frame, body);
-            self.draw_quit_confirmation(frame, body);
+            self.draw_quit_confirmation(frame, area);
             return;
         }
         if self.help {
-            (self.help_scroll, self.hit_rects.help) = draw_help(frame, area, self.help_scroll);
+            self.draw_current_help(frame, area);
         }
         if self.popup.picker.is_some() {
             self.draw_picker(frame, area);
-        } else if let Some(leader) = &mut self.leader
-            && !self.help
-        {
-            (leader.scroll, self.hit_rects.leader) = draw_leader(frame, area, *leader);
+        } else if !self.help {
+            self.draw_current_leader(frame, area);
         }
         let transcript = self.hit_rects.transcript_inner;
-        let below_header = self
-            .chat_header
-            .height()
-            .unwrap_or(AGENT_HEADER_HEIGHT)
-            .min(body.height);
+        let below_header = self.chat_header.height().unwrap_or(0).min(body.height);
         let chooser = if transcript.height >= 3 {
             transcript
         } else {
@@ -1806,155 +1734,18 @@ impl App {
             )
         };
         self.draw_chat_picker(frame, chooser);
+        self.draw_chat_detail(frame, chooser);
         self.draw_remove(frame, area);
         self.draw_director_create(frame, area);
-        self.draw_quit_confirmation(frame, body);
-        self.capture_project_frame(frame);
-    }
-
-    fn draw_quit_confirmation(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        self.refresh_confirmation();
-        let mutation_pending = self.mutation_pending();
-        let Some(confirm) = &mut self.quit_confirmation else {
-            return;
-        };
-        let (button, text) = match &confirm.kind {
-            ConfirmationKind::Quit(attach) => {
-                let mut text = vec!["Quit Demi TUI?".to_owned()];
-                if let Some(attach) = attach {
-                    let name = board::safe_inline(&attach.name);
-                    let (phase, consequence) = match attach.phase {
-                        AttachPhase::Queued => ("queued locally", "Quit drops the unsent request."),
-                        AttachPhase::Waiting => (
-                            "handoff unconfirmed",
-                            "Quit doesn't cancel an accepted handoff.",
-                        ),
-                        AttachPhase::Ready => (
-                            "ready; handback unconfirmed",
-                            "Quit doesn't release the lease.",
-                        ),
-                    };
-                    text.push(format!("Attach to {name}: {phase}."));
-                    text.push(consequence.to_owned());
-                } else {
-                    text.push("Doesn't stop agents.".to_owned());
-                }
-                ("q quit", text)
-            }
-            ConfirmationKind::Kill { name, .. } => {
-                let mut text = vec![
-                    format!("Kill {} now?", board::safe_inline(name)),
-                    "Ends its process.".to_owned(),
-                ];
-                if mutation_pending {
-                    text.push("Waiting for pending command.".to_owned());
-                    ("", text) // No painted accept target until the slot is free.
-                } else {
-                    ("y Kill", text)
-                }
-            }
-            ConfirmationKind::InterruptTree(job) => {
-                let mut text = vec![
-                    format!("{}?", job.label()),
-                    format!(
-                        "{} of {} agents: selection + descendants.",
-                        job.targets.len(),
-                        job.size
-                    ),
-                    "Aborts active work; does not stop agents.".to_owned(),
-                ];
-                if mutation_pending {
-                    text.push("Waiting for pending command.".to_owned());
-                    ("", text)
-                } else {
-                    ("Enter Interrupt", text)
-                }
-            }
-        };
-        const CANCEL: &str = "Esc Cancel";
-        let cancel_offset = if button.is_empty() {
-            0
-        } else {
-            button.len() as u16 + 2
-        };
-        let buttons_width = cancel_offset + CANCEL.len() as u16;
-        let width = area.width.min(56);
-        let wrap = |width: u16| {
-            text.iter()
-                .flat_map(|line| {
-                    demi_render::wrap::wrap_line(Line::raw(line.clone()), width.into())
-                })
-                .collect::<Vec<_>>()
-        };
-        // Try a bordered dialog first, then spend the border's cells on the
-        // actual action and target. A partial dialog never has an accept hit.
-        let mut bordered = width >= buttons_width + 2;
-        let mut lines = wrap(width.saturating_sub(2 * u16::from(bordered)));
-        if bordered && lines.len() + 3 > usize::from(area.height) {
-            bordered = false;
-            lines = wrap(width);
-        }
-        let fits = width >= buttons_width && lines.len() < usize::from(area.height);
-        if !fits {
-            bordered = false;
-            lines = vec![Line::raw(if width >= 23 {
-                "Resize or Esc to cancel"
-            } else if width >= 12 {
-                "Resize / Esc"
-            } else {
-                "Esc"
-            })];
-        }
-        let height = area
-            .height
-            .min((lines.len() + 1 + 2 * usize::from(bordered)) as u16);
-        let modal = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
+        let direct_pane = Rect::new(
+            area.x,
+            area.y + below_header,
+            area.width,
+            area.height - below_header,
         );
-        frame.render_widget(Clear, modal);
-        let inner = if bordered {
-            let block = Block::bordered().border_style(theme::ACCENT);
-            let inner = block.inner(modal);
-            frame.render_widget(block, modal);
-            inner
-        } else {
-            modal
-        };
-        frame.render_widget(Paragraph::new(lines).centered(), inner);
-        let (accept, cancel) = if fits {
-            let x = inner.x + (inner.width - buttons_width) / 2;
-            let y = inner.bottom() - 1;
-            (
-                Rect::new(x, y, button.len() as u16, 1),
-                Rect::new(x + cancel_offset, y, CANCEL.len() as u16, 1),
-            )
-        } else {
-            (Rect::default(), Rect::default())
-        };
-        if confirm.area != modal || confirm.accept != accept || confirm.cancel != cancel {
-            confirm.pressed_accept = false;
-        }
-        confirm.area = modal;
-        confirm.accept = accept;
-        confirm.cancel = cancel;
-        if fits {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    button,
-                    theme::HIGHLIGHT_BOLD
-                        .remove_modifier(Modifier::REVERSED)
-                        .bg(Color::Blue),
-                )),
-                accept,
-            );
-            frame.render_widget(
-                Paragraph::new(Span::styled(CANCEL, theme::FOOTER_BADGE)),
-                cancel,
-            );
-        }
+        self.draw_direct(frame, direct_pane);
+        self.draw_quit_confirmation(frame, area);
+        self.capture_project_frame(frame);
     }
 
     fn draw_director_create(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -2075,10 +1866,6 @@ impl App {
             .and_then(|id| self.agents.iter().find(|a| &a.id == id))
             .cloned()
         else {
-            if self.focus == Focus::Inbox {
-                let feedback = PaneFeedback::collect(self, false, self.inbox.detail_open);
-                return self.draw_inbox_pane(frame, area, &feedback);
-            }
             let block = Block::bordered().title(" Demi ");
             let mut inner = block.inner(area);
             frame.render_widget(block, area);
@@ -2090,61 +1877,52 @@ impl App {
             );
             return notice;
         };
-        self.configure_chat(&agent);
+        self.configure_chat(&agent, usize::from(area.width.saturating_sub(2)));
         self.editor
-            .set_viewport_width(editor::content_width(area.width));
+            .set_viewport_width(editor::composer_content_width(area.width));
         let desired_editor_height =
-            editor::desired_height(&self.editor, area.width, EDITOR_MAX_CONTENT_ROWS);
-        let inbox = self.focus == Focus::Inbox;
-        let input_visible = area.width >= 3 && area.height >= if inbox { 6 } else { 3 };
-        let feedback = PaneFeedback::collect(self, input_visible, inbox && self.inbox.detail_open);
-        if inbox {
-            // Favor the active request over the separate chat draft when only
-            // a few rows fit. Neither control borrows the other's progress.
-            let pane_min =
-                (4 + feedback.pane.len().min(2) as u16).min(area.height.saturating_sub(2));
-            let editor_height = if input_visible {
-                desired_editor_height.min(area.height.saturating_sub(pane_min))
-            } else {
-                0
-            };
-            let pane_height = area.height - editor_height;
-            let pane = take_rows(&mut area, pane_height);
-            let notice = self.draw_inbox_pane(frame, pane, &feedback);
-            self.draw_composer(frame, area, &agent, &feedback);
-            return notice;
+            editor::composer_desired_height(&self.editor, area.width, EDITOR_MAX_CONTENT_ROWS);
+        let input_visible = area.width >= 3 && area.height >= 3;
+        let mut feedback = PaneFeedback::collect(self, input_visible, false);
+        if input_visible {
+            self.outbox_composer_hint(&mut feedback);
         }
 
-        // On short screens drop metadata and the editor's bottom border
-        // before losing the recipient, operation, or editable line.
+        // On a short terminal keep the address, operation text and one draft
+        // row. Metadata and the workspace line use only remaining space.
         let feedback_min = feedback.pane.len().min(2) as u16;
-        let header_min = if area.height >= AGENT_HEADER_HEIGHT + EDITOR_MIN_HEIGHT + feedback_min {
-            AGENT_HEADER_HEIGHT
-        } else {
-            1
-        };
-        let editor_min = if area.height < header_min + 2 + feedback_min
+        let viewport_min = if self.panels.active() { 3 } else { 2 };
+        let editor_min = if area.height < AGENT_HEADER_MIN + EDITOR_MIN_HEIGHT + feedback_min
             && feedback.input.is_none()
             && feedback.scoped_picker.is_none()
         {
             1
-        } else if area.height < header_min + EDITOR_MIN_HEIGHT + feedback_min {
-            2
         } else {
             EDITOR_MIN_HEIGHT
         };
-        let viewport_min = if self.panels.active() { 3 } else { 2 };
-        let show_location = has_header_location(&agent)
-            && area.height
-                >= AGENT_HEADER_HEIGHT
-                    + 1
-                    + 3
-                    + desired_editor_height
-                    + feedback.pane.len().min(usize::from(area.height)) as u16
-                    + u16::from(feedback.show_notice);
-        let header = take_rows(&mut area, header_min + u16::from(show_location));
+        let essential = editor_min + feedback_min + viewport_min + u16::from(feedback.show_notice);
+        let available = area.height.saturating_sub(essential);
+        let wanted = self.chat_header_metadata_rows(&agent, area.width);
+        let location = u16::from(
+            has_header_location(&agent)
+                && available >= wanted + desired_editor_height.saturating_sub(editor_min) + 3,
+        );
+        let rule = u16::from(available > wanted + location && area.height >= 20);
+        let header_height = (wanted + location + rule).min(available).max(
+            if area.height >= AGENT_HEADER_MIN + editor_min + feedback_min {
+                AGENT_HEADER_MIN
+            } else {
+                1
+            },
+        );
+        let header = take_rows(&mut area, header_height);
         if !header.is_empty() {
             self.draw_agent_header(frame, header, &agent);
+        }
+        if self.desk_is_open() {
+            let notice = feedback.draw_strip(frame, &mut area, 3);
+            self.draw_project_desk(frame, area);
+            return notice;
         }
         let protected_transcript = if self.panels.active() || area.height >= 8 {
             viewport_min
@@ -2152,7 +1930,7 @@ impl App {
             0
         };
         let notice = feedback.draw_strip(frame, &mut area, editor_min + protected_transcript);
-        let room_for_transcript = if show_location { 3 } else { viewport_min };
+        let room_for_transcript = viewport_min;
         let editor_height = desired_editor_height.min(
             area.height
                 .saturating_sub(room_for_transcript)
@@ -2169,7 +1947,9 @@ impl App {
         let transcript = take_rows(&mut area, transcript_height);
         let above_area = take_rows(&mut area, above_height);
         let input = take_rows(&mut area, editor_height);
-        self.draw_transcript(frame, transcript);
+        if !self.draw_topic_transcript(frame, transcript) {
+            self.draw_transcript(frame, transcript);
+        }
         let skip = above.len().saturating_sub(usize::from(above_height));
         frame.render_widget(Paragraph::new(above[skip..].to_vec()), above_area);
         frame.render_widget(Paragraph::new(below), area);
@@ -2191,36 +1971,25 @@ impl App {
             return;
         }
         self.hit_rects.input_rect = area;
-        let cursor = editor::draw(
-            &self.editor,
-            area,
-            frame.buffer_mut(),
-            input_border(self.focus, &self.editor),
-        );
+        if self.topic_id().is_none() {
+            self.direct_paint_composer(&agent.id);
+        }
+        let border = input_border(self.focus, &self.editor);
+        let cursor = editor::draw_composer(&self.editor, area, frame.buffer_mut(), border);
         let active = self.composer_owns_input();
         let completion = if active {
             if let Some(cursor) = cursor {
                 frame.set_cursor_position(cursor);
             }
-            self.draw_slash_popup(frame, area, feedback.scoped_picker.as_ref())
+            if self.topic_id().is_none() {
+                self.draw_slash_popup(frame, area, feedback.scoped_picker.as_ref())
+            } else {
+                None
+            }
         } else {
             None
         };
-        if area.height >= 2 {
-            if let Some(label) = feedback.input.clone().or(completion) {
-                let strip = Rect::new(
-                    area.x.saturating_add(1),
-                    area.y,
-                    area.width.saturating_sub(2),
-                    1,
-                );
-                draw_feedback_rows(frame, strip, &[label]);
-            } else if self.prompt_stashes.contains_key(&agent.id) && area.width >= 13 {
-                frame
-                    .buffer_mut()
-                    .set_string(area.x + 1, area.y, " ● stashed ", theme::ACCENT);
-            }
-        }
+        self.draw_composer_rule(frame, area, agent, feedback, completion, border);
     }
 
     /// Commands matching a `/prefix` draft, or paths matching an `@` query,
@@ -2354,64 +2123,7 @@ impl App {
     }
 
     fn draw_agent_header(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, agent: &AgentRow) {
-        let usage = agent.usage.as_ref();
-        let cost = usage
-            .and_then(|u| u.cost_usd)
-            .map_or_else(|| "—".into(), |c| format!("${c:.4}"));
-        let ctx = usage.and_then(|u| u.context.as_ref());
-        let percent = ctx
-            .and_then(|c| c.percent)
-            .map_or_else(|| "—".into(), |p| format!("{p:.0}%"));
-        let tokens = usage.map_or_else(
-            || "tokens —".into(),
-            |u| format!("↓{} ↑{}", compact(u.input), compact(u.output)),
-        );
-        let model = model_label(agent);
-        let diff = agent.diffstat.map_or_else(
-            || "diff —".into(),
-            |d| format!("diff {} files +{} -{}", d.files, d.added, d.removed),
-        );
-        // The director has no project directory or workspace of its own.
-        let director = agent.role == Role::Director;
-        let address = [
-            Span::styled("to ", theme::MUTED),
-            Span::styled(board::safe_inline(&agent.name), theme::ACCENT),
-        ];
-        // Cache counters remain in usage telemetry; omit them here so the
-        // worker's diff and workspace warnings are not crowded off this row.
-        let mut second = vec![Span::styled(
-            format!("{} · {percent} · {cost} · {tokens}", status_label(agent)),
-            theme::MUTED,
-        )];
-        let mode = if self.chat_all_activity() {
-            "All"
-        } else {
-            "Quiet"
-        };
-        if !director {
-            second.push(Span::raw(format!(" · {diff}")));
-        }
-        if agent.workspace_stale {
-            second.push(Span::styled(" · stale", theme::ATTENTION));
-        }
-        let mode = Span::styled(format!("{mode} · "), theme::ACCENT);
-        if director
-            || second.iter().map(Span::width).sum::<usize>() + mode.width()
-                <= usize::from(area.width)
-        {
-            second.insert(0, mode);
-        }
-        let model = Span::raw(format!(" · {model}"));
-        let mut lines = self.chat_header_lines(area, agent, address, model, second);
-        if area.height > AGENT_HEADER_HEIGHT && has_header_location(agent) {
-            let workspace = workspace_header_label(agent);
-            lines.push(chat_header::location_line(
-                workspace.as_deref(),
-                &agent.cwd,
-                self.popup.home.as_deref(),
-                usize::from(area.width),
-            ));
-        }
+        let lines = self.chat_header_lines(area, agent);
         frame.render_widget(Paragraph::new(lines), area);
     }
 
@@ -2599,16 +2311,6 @@ fn model_query_from_draft(text: &str) -> Option<String> {
     (name == "model").then(|| arguments.chars().filter(|ch| !ch.is_control()).collect())
 }
 
-/// The model and thinking level in Pi's own `--model` notation,
-/// `provider/id:<thinking>`, so a bare level never reads as something else.
-fn model_label(agent: &AgentRow) -> String {
-    let model = agent.model.as_deref().unwrap_or("default model");
-    match agent.thinking.as_deref() {
-        Some(thinking) => format!("{model}:{thinking}"),
-        None => model.to_owned(),
-    }
-}
-
 fn external_edit(text: &str) -> Result<String, String> {
     let editor =
         std::env::var("EDITOR").map_err(|_| "Set $EDITOR to edit this input".to_owned())?;
@@ -2762,6 +2464,8 @@ mod modal_tests;
 #[cfg(test)]
 #[path = "regressions.rs"]
 mod regressions;
+#[cfg(test)]
+mod shell_tests;
 #[cfg(any(test, feature = "integration-test-support"))]
 pub(crate) mod test_support;
 
@@ -2950,14 +2654,24 @@ mod tests {
 
     #[test]
     fn empty_thinking_cycle_reports_status() {
-        let mut app = App::default();
+        let mut app = test_support::app();
+        for ch in [' ', 'c', 't'] {
+            app.key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char(ch),
+                crossterm::event::KeyModifiers::NONE,
+            ));
+        }
+        assert!(matches!(
+            app.pending.take(),
+            Some(Work::Models { cycle: true, .. })
+        ));
         let models: ModelsResult = serde_json::from_value(json!({
             "models": [], "thinkingLevels": [], "thinking": null
         }))
         .unwrap();
         app.command_lane = sync::CommandLane::Owner;
         app.complete(Completion::Models {
-            id: "agent".into(),
+            id: "agent-a".into(),
             kind: PickerKind::Thinking,
             revision: None,
             cycle: true,

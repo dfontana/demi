@@ -375,7 +375,7 @@ class JsonRpcBridgeClient implements BridgeClient {
       connection = new RpcConnection({
         socketPath: this.options.socketPath,
         hello: { client: "bridge", protocolVersion: PROTOCOL_VERSION, agentId: this.options.agentId,
-          panelLaunch: validPanelLaunch(panelLaunch) ? panelLaunch : undefined },
+          panelLaunch: validPanelLaunch(panelLaunch) ? panelLaunch : undefined, bridgeCoordination: true },
         source: "daemon",
         log: (message) => this.log(message),
         ready: () => {
@@ -496,7 +496,7 @@ function decodeNotification(record: RpcRecord): Notification | undefined {
   }
   if (record.method === notification.BRIDGE_CLAIM && isRecord(record.params)) {
     const { kind, token, text } = record.params;
-    if ((kind === "deliveries" || kind === "requests") && typeof token === "string" && typeof text === "string") {
+    if ((kind === "deliveries" || kind === "requests" || kind === "handback" || kind === "owner_decision") && typeof token === "string" && typeof text === "string") {
       return { method: notification.BRIDGE_CLAIM, params: { kind, token, text } };
     }
   }

@@ -6,6 +6,7 @@ use demi_protocol::artifact::{
     ArtifactListParams, ArtifactListResult, ArtifactRemoveParams, ArtifactRemoveResult,
 };
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams, AttachStatus};
+use demi_protocol::authority::{AUTHORITY_CAPABILITY, AuthorityFence, AuthorityParams};
 use demi_protocol::cache::{CacheListResult, CachePruneParams, CachePruneResult};
 use demi_protocol::control::{
     AgentCommand, AgentControlParams, AgentControlResult, CompactParams, CompactResult,
@@ -194,6 +195,37 @@ impl Client {
         self.request(method::AGENTS_SEND, &params, "decode send result")
     }
 
+    /// Native CLI send with an optional fence from the exact resolved row.
+    /// Older daemons receive the unchanged SendParams shape. A caller that
+    /// already has a fence must never silently drop it on a legacy daemon.
+    pub(crate) fn send_cli(
+        &mut self,
+        id: AgentId,
+        text: String,
+        mode: SendMode,
+        authority: Option<AuthorityFence>,
+    ) -> CallResult<Disposition> {
+        let target = SendParams {
+            id,
+            text,
+            mode,
+            origin: None,
+        };
+        if self.has_capability(AUTHORITY_CAPABILITY) {
+            self.request(
+                method::AGENTS_SEND,
+                &AuthorityParams { target, authority },
+                "decode send result",
+            )
+        } else if authority.is_some() {
+            Err(CallError::not_attempted(
+                "daemon does not advertise project authority fencing; refresh before sending",
+            ))
+        } else {
+            self.request(method::AGENTS_SEND, &target, "decode send result")
+        }
+    }
+
     pub(crate) fn stop(&mut self, id: AgentId, mode: StopMode) -> CallResult<Empty> {
         let params = StopParams { id, mode };
         self.request(method::AGENTS_STOP, &params, "decode stop result")
@@ -262,6 +294,33 @@ impl Client {
             response,
         };
         self.request(method::REQUESTS_RESPOND, &params, "decode response")
+    }
+
+    /// Native CLI Answer Once with a fence observed on the request's exact
+    /// target row. The original TUI `respond` API remains unchanged.
+    pub(crate) fn respond_cli(
+        &mut self,
+        request_id: RequestId,
+        response: InteractionResponse,
+        authority: Option<AuthorityFence>,
+    ) -> CallResult<Empty> {
+        let target = RespondParams {
+            request_id,
+            response,
+        };
+        if self.has_capability(AUTHORITY_CAPABILITY) {
+            self.request(
+                method::REQUESTS_RESPOND,
+                &AuthorityParams { target, authority },
+                "decode response",
+            )
+        } else if authority.is_some() {
+            Err(CallError::not_attempted(
+                "daemon does not advertise project authority fencing; refresh before answering",
+            ))
+        } else {
+            self.request(method::REQUESTS_RESPOND, &target, "decode response")
+        }
     }
 
     pub(crate) fn subscribe(&mut self, params: SubscribeParams) -> CallResult<Empty> {
@@ -347,5 +406,190 @@ impl Client {
             },
             "invalid attach.end response",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::thread::{self, JoinHandle};
+
+    use demi_protocol::acp::{CreateElicitationResponse, ElicitationAction};
+    use demi_protocol::ids::RequestId;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn fake_client(
+        reply: std::result::Result<Value, Value>,
+        authority_capability: bool,
+    ) -> (Client, JoinHandle<Value>) {
+        let (client_socket, mut server_socket) = UnixStream::pair().unwrap();
+        let server_reader = server_socket.try_clone().unwrap();
+        let server = thread::spawn(move || {
+            let mut reader = BufReader::new(server_reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let mut reply = match reply {
+                Ok(result) => json!({"result": result}),
+                Err(error) => json!({"error": error}),
+            };
+            reply["jsonrpc"] = json!("2.0");
+            reply["id"] = request["id"].clone();
+            server_socket
+                .write_all(format!("{reply}\n").as_bytes())
+                .unwrap();
+            request
+        });
+        let mut client = Client::from_stream(client_socket, super::super::RpcTimeouts::default());
+        if authority_capability {
+            client.capabilities.push(AUTHORITY_CAPABILITY.to_owned());
+        }
+        (client, server)
+    }
+
+    #[test]
+    fn cli_send_keeps_resolved_target_and_attaches_exact_authority_fence() {
+        let (mut client, server) = fake_client(Ok(json!("sent")), true);
+        assert_eq!(
+            client
+                .send_cli(
+                    AgentId::from("worker-1"),
+                    "hello".to_owned(),
+                    SendMode::Auto,
+                    Some(AuthorityFence {
+                        lead_id: AgentId::from("lead-1"),
+                        revision: 12,
+                    }),
+                )
+                .unwrap(),
+            Disposition::Sent
+        );
+        let request = server.join().unwrap();
+        assert_eq!(request["method"], method::AGENTS_SEND);
+        assert_eq!(request["params"]["id"], "worker-1");
+        assert_eq!(
+            request["params"]["authority"],
+            json!({"leadId":"lead-1", "revision":12})
+        );
+        assert_eq!(request["params"]["text"], "hello");
+        assert!(request["params"].get("origin").is_none());
+    }
+
+    #[test]
+    fn cli_send_refuses_a_stale_fence_without_retrying_unfenced() {
+        let (mut client, server) = fake_client(
+            Err(
+                json!({"code": -32001, "message": "project authority changed; refresh before acting"}),
+            ),
+            true,
+        );
+        let error = client
+            .send_cli(
+                AgentId::from("worker-1"),
+                "hello".to_owned(),
+                SendMode::Auto,
+                Some(AuthorityFence {
+                    lead_id: AgentId::from("lead-1"),
+                    revision: 12,
+                }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("project authority changed"));
+        let request = server.join().unwrap();
+        assert_eq!(request["method"], method::AGENTS_SEND);
+        assert_eq!(
+            request["params"]["authority"],
+            json!({"leadId":"lead-1", "revision":12})
+        );
+    }
+
+    #[test]
+    fn cli_send_without_capability_uses_legacy_flat_params() {
+        let (mut client, server) = fake_client(Ok(json!("sent")), false);
+        client
+            .send_cli(
+                AgentId::from("worker-1"),
+                "hello".to_owned(),
+                SendMode::Auto,
+                None,
+            )
+            .unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(request["method"], method::AGENTS_SEND);
+        assert_eq!(
+            request["params"],
+            json!({"id":"worker-1", "text":"hello", "mode":"auto"})
+        );
+    }
+
+    #[test]
+    fn cli_send_never_drops_a_supplied_fence_for_a_legacy_daemon() {
+        let (client_socket, server_socket) = UnixStream::pair().unwrap();
+        let mut client = Client::from_stream(client_socket, super::super::RpcTimeouts::default());
+        let error = client
+            .send_cli(
+                AgentId::from("worker-1"),
+                "hello".to_owned(),
+                SendMode::Auto,
+                Some(AuthorityFence {
+                    lead_id: AgentId::from("lead-1"),
+                    revision: 12,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(client.next, 0, "fenced send must not be downgraded");
+        assert!(
+            error
+                .to_string()
+                .contains("does not advertise project authority")
+        );
+        drop(server_socket);
+    }
+
+    #[test]
+    fn cli_response_keeps_answer_once_request_and_attaches_observed_fence() {
+        let (mut client, server) = fake_client(Ok(json!({})), true);
+        let response = InteractionResponse::Elicitation(CreateElicitationResponse::new(
+            ElicitationAction::Cancel,
+        ));
+        let expected_response = serde_json::to_value(&response).unwrap();
+        client
+            .respond_cli(
+                RequestId::from("request-1"),
+                response,
+                Some(AuthorityFence {
+                    lead_id: AgentId::from("lead-1"),
+                    revision: 13,
+                }),
+            )
+            .unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(request["method"], method::REQUESTS_RESPOND);
+        assert_eq!(request["params"]["requestId"], "request-1");
+        assert_eq!(
+            request["params"]["authority"],
+            json!({"leadId":"lead-1", "revision":13})
+        );
+        assert_eq!(request["params"]["response"], expected_response);
+    }
+
+    #[test]
+    fn cli_response_without_capability_keeps_legacy_flat_params() {
+        let (mut client, server) = fake_client(Ok(json!({})), false);
+        let response = InteractionResponse::Elicitation(CreateElicitationResponse::new(
+            ElicitationAction::Cancel,
+        ));
+        let expected_response = serde_json::to_value(&response).unwrap();
+        client
+            .respond_cli(RequestId::from("request-1"), response, None)
+            .unwrap();
+        let request = server.join().unwrap();
+        assert_eq!(request["method"], method::REQUESTS_RESPOND);
+        assert_eq!(request["params"]["requestId"], "request-1");
+        assert!(request["params"].get("authority").is_none());
+        assert_eq!(request["params"]["response"], expected_response);
     }
 }

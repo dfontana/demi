@@ -211,9 +211,11 @@ fn colocated_workspace_lifecycle() {
         fs::read_to_string(plan.path.join("a.txt")).unwrap(),
         "one\ntwo\n"
     );
+    // Git lists the canonical path, even when a short TMPDIR aliases it.
+    let opened_path = plan.path.canonicalize().unwrap();
     let worktrees = sb.sh(&repo, "git", &["worktree", "list"]);
     assert!(
-        worktrees.contains(plan.path.to_str().unwrap()),
+        worktrees.contains(opened_path.to_str().unwrap()),
         "{worktrees}"
     );
 
@@ -257,7 +259,7 @@ fn colocated_workspace_lifecycle() {
     assert_eq!(kept, "unsaved\n");
     let worktrees = sb.sh(&repo, "git", &["worktree", "list"]);
     assert!(
-        !worktrees.contains(plan.path.to_str().unwrap()),
+        !worktrees.contains(opened_path.to_str().unwrap()),
         "{worktrees}"
     );
     let names = sb.sh(&repo, "jj", &["workspace", "list"]);

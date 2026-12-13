@@ -8,6 +8,9 @@ use std::sync::Arc;
 use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::agent::{Lifecycle, Role, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
+use demi_protocol::authority::{
+    self, AuthorityParams, ConfirmedOutcome, HandbackParams, ProjectAuthorityParams, TakeParams,
+};
 use demi_protocol::cache::CachePruneParams;
 use demi_protocol::chat::{
     self, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
@@ -43,13 +46,24 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::agent::{AdmissionRejection, AttachBeginError, AttachReleaseError, Cmd};
+use crate::authority::{Action, Permit};
 use crate::board_rpc;
 use crate::daemon::Daemon;
-use crate::registry::{AgentRecord, ChatWriteError, RequestState, WorkspaceRecord};
+use crate::registry::{
+    AgentRecord, ChatWriteError, RequestState, Transfer, TxError, WorkspaceRecord,
+};
+
+#[path = "topics_rpc.rs"]
+mod topics_rpc;
 
 const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
 type RpcResult = std::result::Result<Value, RpcError>;
+
+mod authority_rpc;
+#[cfg(test)]
+mod authority_tests;
+use authority_rpc::*;
 
 fn refused(e: impl Into<String>) -> RpcError {
     RpcError::new(RpcError::REFUSED, e)
@@ -66,6 +80,13 @@ fn chat_write_error(error: ChatWriteError) -> RpcError {
     match error {
         ChatWriteError::Refused(reason) => no_effect(NoEffect::Refused, reason),
         ChatWriteError::Sql(_) => refused(error.to_string()),
+    }
+}
+
+fn transfer_write_error(error: TxError) -> RpcError {
+    match error {
+        TxError::Refused(reason) => no_effect(NoEffect::Refused, reason),
+        TxError::Sql(error) => refused(format!("registry: {error}")),
     }
 }
 
@@ -167,6 +188,7 @@ struct Out {
     text: String,
     panel: Option<crate::panel::WireFence>,
     claim: Option<crate::delivery::WaitClaim>,
+    permits: Vec<Permit>,
 }
 impl From<String> for Out {
     fn from(text: String) -> Self {
@@ -174,6 +196,7 @@ impl From<String> for Out {
             text,
             claim: None,
             panel: None,
+            permits: Vec::new(),
         }
     }
 }
@@ -186,6 +209,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             mut text,
             claim,
             mut panel,
+            permits: _permits,
         }) = rx.recv().await
         {
             text.push('\n');
@@ -256,7 +280,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 if apply { admitted_job=q.wire.job.clone(); }
                 panel_queries.insert(q.wire.token.clone(),q.reply);
                 let push=line(&Notification::BridgePanel(q.wire));
-                if out.try_send(Out{text:push,claim:None,panel:q.fence}).is_err() {break}
+                if out.try_send(Out{text:push,claim:None,panel:q.fence,permits:Vec::new()}).is_err() {break}
                 continue;
             }
             Some(query) = async { model_rx.as_mut()?.recv().await } => {
@@ -270,14 +294,22 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 continue;
             }
             // Before a bridge hello or after the superseded receiver drains, only read RPCs.
-            Some(batch) = async { bridge_rx.as_mut()?.recv().await } => {
+            Some(mut batch) = async { bridge_rx.as_mut()?.recv().await } => {
+                if !registration.as_ref().is_some_and(crate::delivery::BridgeRegistration::current) { break; }
                 let token = loop {
                     let candidate = crate::util::ulid();
                     if !bridge_acks.contains_key(&candidate) {
                         break candidate;
                     }
                 };
-                let claim = batch.claim(token.clone());
+                let claim = match batch.admit(&d, token.clone()) {
+                    Ok(Some(claim)) => claim,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        eprintln!("demid: bridge offer admission: {e}");
+                        continue;
+                    }
+                };
                 let push = json!({"jsonrpc":"2.0", "method":notification::BRIDGE_CLAIM, "params":claim});
                 bridge_acks.insert(token, batch);
                 if out.send(push.to_string().into()).await.is_err() { break }
@@ -325,7 +357,11 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                                 ClientKind::Bridge => {
                                     if let Some(agent) = &caller_id {
                                         let (guard, rx, scope_rx) =
-                                            crate::delivery::bridge(d.clone(), agent.clone());
+                                            crate::delivery::register_bridge(
+                                                d.clone(),
+                                                agent.clone(),
+                                                h.bridge_coordination,
+                                            );
                                         if let Some((guard, rx)) =
                                             crate::panel::Hub::register(&d, agent, h.panel_launch)
                                         {
@@ -485,8 +521,15 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 reply(&out, id, result).await;
             }
             rpc_method::BRIDGE_ACK => {
-                let result = params::<BridgeAckParams>(req.params)
-                    .and_then(|p| ack_bridge(registration.is_some(), &mut bridge_acks, &p.token));
+                let result = params::<BridgeAckParams>(req.params).and_then(|p| {
+                    ack_bridge(
+                        registration
+                            .as_ref()
+                            .is_some_and(crate::delivery::BridgeRegistration::current),
+                        &mut bridge_acks,
+                        &p.token,
+                    )
+                });
                 reply(&out, id, result).await;
             }
             rpc_method::BRIDGE_MODEL_SCOPE_REPLY => {
@@ -505,13 +548,22 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             }
             rpc_method::AGENTS_WAIT => {
                 if let Some(id) = id {
+                    let epochs = match crate::delivery::wait_epochs(&d, caller_id.as_ref()) {
+                        Ok(epochs) => epochs,
+                        Err(e) => {
+                            reply(&out, Some(id), Err(refused(e))).await;
+                            continue;
+                        }
+                    };
                     let (d, out, caller) = (d.clone(), out.clone(), caller_id.clone());
                     tasks.push(tokio::spawn(async move {
                         let result = match params::<WaitParams>(req.params) {
                             Ok(p) => match authorize_wait(&d, caller.as_ref(), &p) {
-                                Ok(()) => crate::delivery::wait(d, caller.clone(), p)
-                                    .await
-                                    .map_err(refused),
+                                Ok(()) => {
+                                    crate::delivery::wait_admitted(d, caller.clone(), p, epochs)
+                                        .await
+                                        .map_err(refused)
+                                }
                                 Err(e) => Err(e),
                             },
                             Err(e) => Err(e),
@@ -521,6 +573,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                                 panel: None,
                                 text: response(id, ok(claim.result(caller.as_ref()))),
                                 claim: Some(claim),
+                                permits: Vec::new(),
                             },
                             Err(e) => response(id, Err(e)).into(),
                         };
@@ -533,10 +586,38 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             _ => {
                 let (d, out, caller_id, caller_kind) =
                     (d.clone(), out.clone(), caller_id.clone(), caller_kind);
-                tasks.push(tokio::spawn(async move {
+                let permits = match admit_rpc(
+                    &d,
+                    &req.method,
+                    &req.params,
+                    caller_id.as_ref(),
+                    caller_kind,
+                ) {
+                    Ok(permits) => permits,
+                    Err(e) => {
+                        reply(&out, id, Err(e)).await;
+                        continue;
+                    }
+                };
+                let mutating = authority_mutation(&req.method);
+                let task = tokio::spawn(async move {
                     let r = call(&d, &req.method, req.params, caller_id, caller_kind).await;
-                    reply(&out, id, r).await;
-                }));
+                    if let Some(id) = id {
+                        let _ = out
+                            .send(Out {
+                                text: response(id, r),
+                                permits,
+                                claim: None,
+                                panel: None,
+                            })
+                            .await;
+                    }
+                });
+                // An admitted mutation can already be in an actor queue.
+                // Cancelling only the socket future would drop its fence too early.
+                if !mutating {
+                    tasks.push(task);
+                }
             }
         }
         tasks.retain(|t| !t.is_finished());
@@ -800,6 +881,8 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
     ];
     if is_owner_client(Some(h.client), h.agent_id.as_ref()) {
         capabilities.push(chat::CAPABILITY.into());
+        capabilities.push(authority::AUTHORITY_CAPABILITY.into());
+        capabilities.push(demi_protocol::topics::TOPICS_CAPABILITY.into());
         capabilities.push(demi_protocol::daemon::TREE_ELIGIBILITY_CAPABILITY.into());
         capabilities.push(demi_protocol::daemon::TREE_PARK_CAPABILITY.into());
     }
@@ -848,6 +931,17 @@ fn visible_agent(
     {
         return Err(refused(format!("agent {target} is outside your tree")));
     }
+    if !d
+        .reg
+        .coordination
+        .can_read(&d.reg, caller_id, target)
+        .map_err(refused)?
+    {
+        return Err(no_effect(
+            NoEffect::Refused,
+            "the owner is handling this project directly",
+        ));
+    }
     Ok(record)
 }
 
@@ -866,7 +960,17 @@ fn visible_agents(
         .into_iter()
         .cloned()
         .collect();
-    Ok(agents.into_iter().filter(|a| ids.contains(&a.id)).collect())
+    let mut visible = Vec::new();
+    for a in agents.into_iter().filter(|a| ids.contains(&a.id)) {
+        if d.reg
+            .coordination
+            .can_read(&d.reg, Some(caller), &a.id)
+            .map_err(refused)?
+        {
+            visible.push(a);
+        }
+    }
+    Ok(visible)
 }
 
 fn authorize_self_or_descendant(
@@ -925,9 +1029,23 @@ fn authorize_wait(
     caller_id: Option<&AgentId>,
     p: &WaitParams,
 ) -> std::result::Result<(), RpcError> {
+    let mut visible = 0;
     for id in p.ids.iter().flatten() {
         agent(d, id)?;
         authorize_target(d, caller_id, id, "wait on", false)?;
+        if d.reg
+            .coordination
+            .can_read(&d.reg, caller_id, id)
+            .map_err(refused)?
+        {
+            visible += 1;
+        }
+    }
+    if visible == 0 && p.ids.as_ref().is_some_and(|ids| !ids.is_empty()) {
+        return Err(no_effect(
+            NoEffect::Refused,
+            "the owner is handling the selected projects directly",
+        ));
     }
     Ok(())
 }
@@ -1238,7 +1356,54 @@ async fn call(
             "lead reply attention is owner-only",
         ));
     }
+    let owner = is_owner_client(caller_kind, caller_id.as_ref());
+    let topic = |p| topics_rpc::dispatch(d, method, p, owner);
     match method {
+        rpc_method::PROJECT_AUTHORITY => {
+            require_authority_owner(caller_kind, caller_id.as_ref())?;
+            let p: ProjectAuthorityParams = params(p)?;
+            if let Some(operation) = &p.operation_id {
+                validate_operation_id(operation)?;
+            }
+            ok(d.reg
+                .authority_status(&p.lead_id, p.operation_id.as_deref())
+                .map_err(refused)?)
+        }
+        rpc_method::PROJECT_TAKE => {
+            require_authority_owner(caller_kind, caller_id.as_ref())?;
+            let p: TakeParams = params(p)?;
+            validate_operation_id(&p.operation_id)?;
+            ok(d.reg
+                .coordination
+                .transfer(d, Transfer::Take(&p))
+                .await
+                .map_err(transfer_write_error)?)
+        }
+        rpc_method::PROJECT_HANDBACK => {
+            require_authority_owner(caller_kind, caller_id.as_ref())?;
+            let p: HandbackParams = params(p)?;
+            validate_operation_id(&p.operation_id)?;
+            if p.note.trim().is_empty()
+                || p.note.len() > authority::MAX_RETURN_NOTE_BYTES
+                || p.note.contains('\0')
+            {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "handback needs a nonblank next instruction at most 4096 UTF-8 bytes",
+                ));
+            }
+            ok(d.reg
+                .coordination
+                .transfer(d, Transfer::Handback(&p))
+                .await
+                .map_err(transfer_write_error)?)
+        }
+        rpc_method::PROJECT_TOPICS => topic(p).await,
+        rpc_method::PROJECT_TOPIC_CREATE => topic(p).await,
+        rpc_method::PROJECT_TOPIC_HISTORY => topic(p).await,
+        rpc_method::PROJECT_TOPIC_SEND => topic(p).await,
+        rpc_method::PROJECT_UPDATE_CHECKPOINTS => topic(p).await,
+        rpc_method::PROJECT_ACK_UPDATES => topic(p).await,
         rpc_method::PROJECT_NEW_LEAD_REPLIES => {
             let p: NewLeadRepliesParams = params(p)?;
             ok(d.reg.new_lead_replies(&p.root_id).map_err(refused)?)
@@ -1454,7 +1619,12 @@ async fn call(
         rpc_method::AGENTS_RESULT => {
             let p: ResultParams = params(p)?;
             visible_agent(d, caller_id.as_ref(), &p.id)?;
-            ok(d.reg.result(&p.id, p.full).map_err(refused)?)
+            let result = if caller_id.is_some() {
+                d.reg.result_visible(&p.id, p.full, caller_id.as_ref())
+            } else {
+                d.reg.result(&p.id, p.full)
+            };
+            ok(result.map_err(refused)?)
         }
         rpc_method::AGENTS_COMMANDS => {
             let p: IdParams = params(p)?;
@@ -1693,6 +1863,18 @@ async fn call(
                 (None, Some(agent_id)) => (Some(agent_id), p.subtree, false),
                 (None, None) => (None, false, false),
             };
+            if let (Some(caller), Some(root)) = (&caller_id, &root)
+                && !d
+                    .reg
+                    .coordination
+                    .can_read(&d.reg, Some(caller), root)
+                    .map_err(refused)?
+            {
+                return Err(no_effect(
+                    NoEffect::Refused,
+                    "the owner is handling this project directly",
+                ));
+            }
             let requests = if let Some(root) = root {
                 let ids: Vec<_> = if subtree {
                     d.reg
@@ -1715,7 +1897,13 @@ async fn call(
                 };
                 let mut requests = Vec::new();
                 for id in ids {
-                    requests.extend(d.reg.open_requests(Some(&id)).map_err(refused)?);
+                    if d.reg
+                        .coordination
+                        .can_read(&d.reg, caller_id.as_ref(), &id)
+                        .map_err(refused)?
+                    {
+                        requests.extend(d.reg.open_requests(Some(&id)).map_err(refused)?);
+                    }
                 }
                 requests.sort_by(|a, b| {
                     a.created_at
@@ -1754,11 +1942,17 @@ async fn call(
             if state != RequestState::Open {
                 return Err(refused(format!("request is {state}")));
             }
+            let outcome = if is_owner_client(caller_kind, caller_id.as_ref()) {
+                confirmed_outcome(&req, &p.response)
+            } else {
+                None
+            };
             let (request_id, native_id, response) = (p.request_id, req.native_id, p.response);
             ask(d, &req.agent_id, |reply| Cmd::Respond {
                 request_id,
                 native_id,
                 response,
+                outcome,
                 reply,
             })
             .await?;
@@ -2365,12 +2559,10 @@ mod tests {
             )
             .await;
             assert!(response.error.is_none());
-            assert!(
-                !response.result.unwrap()["capabilities"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!(chat::CAPABILITY))
-            );
+            let hello = response.result.unwrap();
+            let caps = hello["capabilities"].as_array().unwrap();
+            assert!(!caps.contains(&json!(chat::CAPABILITY)));
+            assert!(!caps.contains(&json!(demi_protocol::topics::TOPICS_CAPABILITY)));
             for method in [
                 rpc_method::CHAT_STATE,
                 rpc_method::CHAT_SET_PRESENTATION,
@@ -2378,6 +2570,12 @@ mod tests {
                 rpc_method::PROJECT_NEW_LEAD_REPLIES,
                 rpc_method::PROJECT_SEE_LEAD_REPLIES,
                 rpc_method::PROJECT_LEAD_REPLY_HISTORY,
+                rpc_method::PROJECT_TOPICS,
+                rpc_method::PROJECT_TOPIC_CREATE,
+                rpc_method::PROJECT_TOPIC_HISTORY,
+                rpc_method::PROJECT_TOPIC_SEND,
+                rpc_method::PROJECT_UPDATE_CHECKPOINTS,
+                rpc_method::PROJECT_ACK_UPDATES,
             ] {
                 let response = rpc(
                     &mut client,
@@ -2419,6 +2617,54 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&json!(chat::CAPABILITY))
+        );
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(demi_protocol::topics::TOPICS_CAPABILITY))
+        );
+        let scope = json!({"directorId":root.id,"leadId":lead.id});
+        let topic = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0","id":10,"method":rpc_method::PROJECT_TOPIC_CREATE,
+            "params":{"scope":scope,"title":"Release timing"}}),
+        )
+        .await
+        .result
+        .unwrap();
+        let listed = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0","id":11,"method":rpc_method::PROJECT_TOPICS,
+            "params":scope}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(listed, json!([topic]));
+        let updates = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0","id":12,"method":rpc_method::PROJECT_UPDATE_CHECKPOINTS,
+            "params":{"directorId":root.id}}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(updates[0]["latest"], json!(pending[0].id));
+        let observed = json!([{"leadId":lead.id,"deliveryId":pending[0].id}]);
+        let ack = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0","id":13,"method":rpc_method::PROJECT_ACK_UPDATES,
+            "params":{"directorId":root.id,"observed":observed}}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(ack, observed);
+        assert_eq!(d.reg.pending_deliveries().unwrap(), pending);
+        assert_eq!(
+            d.reg.new_lead_replies(&root.id).unwrap(),
+            std::slice::from_ref(&lead.id)
         );
         let (watch_server, mut watcher) =
             connected_rpc(d.clone(), temp.path().join("watch.sock")).await;

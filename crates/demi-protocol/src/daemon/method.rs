@@ -6,8 +6,9 @@
 use super::*;
 #[cfg(feature = "codegen")]
 use crate::{
-    agent::*, artifact::*, attach::*, board::*, cache::*, chat::*, control::*, delivery::*,
-    history::*, ids::AgentId, interaction::*, mcp::*, panel::*, project::*, workspace::*,
+    agent::*, artifact::*, attach::*, authority::*, board::*, cache::*, chat::*, control::*,
+    delivery::*, history::*, ids::AgentId, interaction::*, mcp::*, panel::*, project::*, topics::*,
+    workspace::*,
 };
 
 macro_rules! methods {
@@ -46,9 +47,18 @@ methods! {
     DIRECTOR_NEW: "director.new", Empty => SpawnResult;
     DIRECTOR_CREATE: "director.create", DirectorCreateParams => SpawnResult;
     DIRECTOR_REPOS: "director.repos", Empty => Vec<DirectorRepo>;
+    PROJECT_AUTHORITY: "project.authority", ProjectAuthorityParams => ProjectAuthorityResult;
+    PROJECT_TAKE: "project.take", TakeParams => TransferReceipt;
+    PROJECT_HANDBACK: "project.handback", HandbackParams => TransferReceipt;
     PROJECT_NEW_LEAD_REPLIES: "project.newLeadReplies", NewLeadRepliesParams => Vec<AgentId>;
     PROJECT_SEE_LEAD_REPLIES: "project.seeLeadReplies", SeeLeadRepliesParams => Empty;
     PROJECT_LEAD_REPLY_HISTORY: "project.leadReplyHistory", LeadRepliesParams => LeadReplyHistoryPage;
+    PROJECT_TOPICS: "project.topics", TopicScope => Vec<ProjectTopic>;
+    PROJECT_TOPIC_CREATE: "project.topicCreate", TopicCreateParams => ProjectTopic;
+    PROJECT_TOPIC_HISTORY: "project.topicHistory", TopicHistoryParams => TopicHistoryPage;
+    PROJECT_TOPIC_SEND: "project.topicSend", TopicSendParams => Disposition;
+    PROJECT_UPDATE_CHECKPOINTS: "project.updateCheckpoints", ProjectUpdatesParams => Vec<ProjectUpdate>;
+    PROJECT_ACK_UPDATES: "project.ackUpdates", AckUpdatesParams => Vec<ObservedUpdate>;
     CHAT_STATE: "chat.state", ChatStateParams => ChatState;
     CHAT_SET_PRESENTATION: "chat.setPresentation", SetChatPresentationParams => Empty;
     CHAT_SET_BLOCK_SEEN: "chat.setBlockSeen", SetChatBlockSeenParams => Empty;
@@ -56,7 +66,7 @@ methods! {
     AGENTS_GET: "agents.get", IdParams => AgentDetail;
     AGENTS_RESOLVE: "agents.resolve", ResolveParams => AgentRow;
     AGENTS_SPAWN: "agents.spawn", SpawnSpec => SpawnResult;
-    AGENTS_SEND: "agents.send", SendParams => Disposition;
+    AGENTS_SEND: "agents.send", AuthorityParams<SendParams> => Disposition;
     AGENTS_RESULT: "agents.result", ResultParams => Option<AgentResult>;
     AGENTS_WAIT: "agents.wait", WaitParams => WaitResult;
     AGENTS_COMMANDS: "agents.commands", IdParams => Vec<AgentCommand>;
@@ -84,7 +94,7 @@ methods! {
     TRANSCRIPT_GET: "transcript.get", TranscriptParams => TranscriptPage;
     EVENTS_SUBSCRIBE: "events.subscribe", SubscribeParams => Empty;
     REQUESTS_LIST: "requests.list", RequestsListParams => Vec<InteractionRequest>;
-    REQUESTS_RESPOND: "requests.respond", RespondParams => Empty;
+    REQUESTS_RESPOND: "requests.respond", AuthorityParams<RespondParams> => Empty;
     PANEL_CALL: "panel.call", PanelCall => PanelReply;
     BRIDGE_PANEL_REPLY: "bridge.panelReply", BridgePanelReply => Empty;
     BRIDGE_PANEL_SETTLE: "bridge.panelSettle", BridgePanelSettle => Empty;

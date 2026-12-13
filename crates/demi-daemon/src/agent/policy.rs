@@ -87,7 +87,7 @@ impl Cmd {
         let panel_ok = PanelGate::Allow;
         match self {
             // A trusted launch reservation is executed before either fence.
-            Self::Admitted(_) => Policy::new(Allow, panel_ok, Unsupported),
+            Self::Admitted { .. } => Policy::new(Allow, panel_ok, Unsupported),
             // Panel dispatch itself considers the fence according to query kind.
             Self::Panel { .. } => {
                 Policy::new(AttachGate::PanelUnavailable, panel_ok, Unsupported).passive()
@@ -125,6 +125,7 @@ impl Cmd {
                 Unsupported,
             ),
             Self::Send { .. }
+            | Self::SendTopic { .. }
             | Self::Dequeue { .. }
             | Self::Configure { .. }
             | Self::Control { .. }
@@ -193,6 +194,9 @@ impl Cmd {
         // a decision to differently typed replies; policy is above.
         match self {
             Self::Send { reply, .. } => reply_error(reply, reason),
+            Self::SendTopic { reply, .. } => {
+                let _ = reply.send(Err(super::topics::TopicSendError::Refused(reason.into())));
+            }
             Self::Interrupt { reply } | Self::Dequeue { reply } => reply_error(reply, reason),
             Self::Deliver { reply, .. }
             | Self::RetireDirector { reply }
@@ -248,7 +252,8 @@ impl Actor {
                 .send(AdmissionRejection::Skipped(reason));
             return;
         }
-        if let Cmd::Admitted(intent) = c {
+        if let Cmd::Admitted { intent, boundary } = c {
+            self.launch_coordination = boundary;
             if let Err(e) = self
                 .execute_launch(intent, super::launch::LaunchPrompts::All)
                 .await
@@ -291,6 +296,29 @@ impl Actor {
         if !guarded && matches!(policy.tree, TreeGate::Required(_)) {
             c.reject("unpark requires Tree eligibility", &mut rejected);
             return;
+        }
+        if matches!(
+            c,
+            Cmd::Send {
+                origin: demi_protocol::meta::Origin::Human,
+                ..
+            }
+        ) {
+            match self.d.reg.owner_decision_pending(&self.id) {
+                Ok(false) => {}
+                Ok(true) => {
+                    c.reject(
+                        "resolve the outstanding owner decision before sending",
+                        &mut rejected,
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("demid: {}: cannot verify project decisions: {e}", self.id);
+                    c.reject("cannot verify outstanding project decisions", &mut rejected);
+                    return;
+                }
+            }
         }
         // Plain lifecycle commands don't go through the Tree check. Give
         // their known early refusals proof here, after both writer fences.

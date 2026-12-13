@@ -705,6 +705,7 @@ impl Daemon {
         match self.reg.primary_director()? {
             None => self.spawn_director(None).await,
             Some(director) => {
+                let _coordination = self.reg.coordination.replace(&self.reg, &director.id)?;
                 // Check before stopping the old session: an occupied name
                 // must not interrupt a usable director.
                 self.check_director_name(Some(&director.id))?;
@@ -1021,10 +1022,14 @@ impl Daemon {
         Ok(())
     }
 
-    /// Caller holds the repository lock. Verify a registered source before a
-    /// pin or workspace add can snapshot it. A managed path with no matching
-    /// registration is not an external source fallback.
-    pub(crate) async fn verify_creation_source(&self, source: &Path) -> Result<()> {
+    /// Caller holds the repository lock. Verify and fence the effective
+    /// source before a pin or workspace add can snapshot it. A managed path
+    /// with no matching registration is not an external source fallback.
+    pub(crate) async fn admit_creation_source(
+        &self,
+        source: &Path,
+        caller: Option<&AgentId>,
+    ) -> Result<Vec<crate::authority::Permit>> {
         // A jj location is canonical, while a workspace record retains the
         // configured path spelling. Match either, but validate ownership and
         // jj identity using the original recorded path.
@@ -1045,11 +1050,42 @@ impl Daemon {
             };
             crate::workspace::validate_owned_path(&self.cfg.paths.workspaces(), &plan, ws.owned)
                 .map_err(|e| format!("source workspace path: {e}"))?;
+            if let Some(caller) = caller {
+                let caller = self.reg.require_agent(caller)?;
+                if caller.role == Role::Director {
+                    self.can_join_workspace(Some(&caller), &ws)?;
+                }
+            }
+            // Durable lineage matters even if the creator is gone or the
+            // workspace currently has no registered writer. Also fence
+            // aliases in other branches that are actually using this checkout.
+            let mut users: std::collections::BTreeSet<_> = ws
+                .creator_id
+                .iter()
+                .chain(&ws.project_lead_id)
+                .cloned()
+                .collect();
+            users.extend(
+                self.reg
+                    .agents()?
+                    .into_iter()
+                    .filter_map(|a| (a.workspace_id.as_ref() == Some(&ws.id)).then_some(a.id)),
+            );
+            let mut permits = Vec::new();
+            for target in users {
+                permits.push(self.reg.coordination.admit(
+                    &self.reg,
+                    caller,
+                    &target,
+                    crate::authority::Action::Mutate,
+                )?);
+            }
             let jj = self.cfg.jj.clone();
-            return tokio::task::spawn_blocking(move || jj.verify_workspace(&plan))
+            tokio::task::spawn_blocking(move || jj.verify_workspace(&plan))
                 .await
                 .map_err(ctx("source workspace verification task"))?
-                .map_err(|e| format!("source workspace verification: {e}"));
+                .map_err(|e| format!("source workspace verification: {e}"))?;
+            return Ok(permits);
         }
         let actual = std::fs::canonicalize(source).map_err(ctx("source workspace path"))?;
         let managed_root = crate::util::canonicalize_or_keep(&self.cfg.paths.workspaces());
@@ -1059,7 +1095,7 @@ impl Daemon {
                 source.display()
             ));
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     async fn plan_isolated_workspace(
@@ -1067,6 +1103,7 @@ impl Daemon {
         rec: &mut AgentRecord,
         parent_workspace: Option<&WorkspaceRecord>,
         requested_base: Option<&str>,
+        source_permits: &mut Vec<crate::authority::Permit>,
     ) -> Result<(WorkspaceRecord, tokio::sync::OwnedMutexGuard<()>)> {
         let (jj, cwd) = (self.cfg.jj.clone(), rec.spec.cwd.clone());
         let (cwd_root, cwd_store) = tokio::task::spawn_blocking(move || jj.location(&cwd))
@@ -1083,31 +1120,14 @@ impl Daemon {
             None => rec.id.clone(),
         };
         let parent_in_store = parent_workspace.filter(|parent| parent.repo_root == cwd_store);
-        if parent_in_store.is_none() {
-            match rec.spec.origin {
-                Some(Origin::Agent) => self.reject_cwd_only_membership(&rec.spec.cwd)?,
-                Some(Origin::Director) => {
-                    // A director may explicitly source an isolated workspace
-                    // from its own tree, but cwd alone cannot cross into a
-                    // peer's managed workspace. Owners remain global.
-                    let source_workspace = self.reg.workspaces()?.into_iter().find(|workspace| {
-                        std::fs::canonicalize(&workspace.path).is_ok_and(|path| path == cwd_root)
-                    });
-                    if let Some(workspace) = source_workspace {
-                        let caller_id = rec
-                            .parent_id
-                            .as_ref()
-                            .ok_or("director-created workspace has no caller identity")?;
-                        let caller = self.reg.require_agent(caller_id)?;
-                        self.can_join_workspace(Some(&caller), &workspace)?;
-                    }
-                }
-                _ => {}
-            }
+        if parent_in_store.is_none() && rec.spec.origin == Some(Origin::Agent) {
+            self.reject_cwd_only_membership(&rec.spec.cwd)?;
         }
         let source_root = parent_in_store.map_or(cwd_root, |parent| parent.path.clone());
         let repo_lock = self.repo_lock(&cwd_store).await;
-        self.verify_creation_source(&source_root).await?;
+        *source_permits = self
+            .admit_creation_source(&source_root, rec.parent_id.as_ref())
+            .await?;
         let base_request = requested_base.unwrap_or(if parent_in_store.is_some() {
             "@"
         } else {
@@ -1163,6 +1183,7 @@ impl Daemon {
         &self,
         rec: &mut AgentRecord,
         caller: Option<&AgentRecord>,
+        source_permits: &mut Vec<crate::authority::Permit>,
     ) -> Result<(
         Option<WorkspaceRecord>,
         Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -1185,7 +1206,12 @@ impl Daemon {
         match rec.spec.workspace.clone() {
             Some(WorkspaceReq::Isolated { base }) => {
                 let (workspace, repo_lock) = self
-                    .plan_isolated_workspace(rec, parent_workspace.as_ref(), base.as_deref())
+                    .plan_isolated_workspace(
+                        rec,
+                        parent_workspace.as_ref(),
+                        base.as_deref(),
+                        source_permits,
+                    )
                     .await?;
                 Ok((Some(workspace), Some(repo_lock)))
             }
@@ -1415,8 +1441,12 @@ impl Daemon {
             spec: spec.clone(),
             created_at: now(),
         };
-        let (planned_workspace, _placement_repo_lock) =
-            self.resolve_placement(&mut rec, parent.as_ref()).await?;
+        // Keep any source project's permit through pinning and durable
+        // admission, including when capacity defers the workspace creation.
+        let mut source_permits = Vec::new();
+        let (planned_workspace, _placement_repo_lock) = self
+            .resolve_placement(&mut rec, parent.as_ref(), &mut source_permits)
+            .await?;
         // Isolated placement pins its canonical writer store at dispatch time,
         // before any queue decision. Other modes use their selected workspace
         // (if any); shared unmanaged work does not consume a writer slot.
@@ -1491,6 +1521,7 @@ impl Daemon {
     /// Reconcile previous processes without adopting their pipes or reducing
     /// their journal into live state. Query-only history still reads it.
     async fn reconcile(self: &Arc<Self>) -> Result<()> {
+        self.reg.reconcile_return_notes()?;
         let rows = self.reg.agents()?;
         // After a hard daemon crash, guards receive EOF at once but can still
         // be reaping. Give them one shared cleanup window before admitting
@@ -2452,7 +2483,10 @@ mod tests {
         spec.parent_id = None;
         agent.spec = spec;
         agent.cwd = "/unused".into();
-        let error = d.resolve_placement(&mut agent, None).await.unwrap_err();
+        let error = d
+            .resolve_placement(&mut agent, None, &mut Vec::new())
+            .await
+            .unwrap_err();
         assert!(
             error.contains("unknown workspace missing-workspace"),
             "{error}"

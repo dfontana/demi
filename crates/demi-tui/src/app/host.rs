@@ -1,5 +1,9 @@
 use demi_protocol::agent::{AgentRow, Lifecycle};
 use demi_protocol::artifact::ArtifactListResult;
+use demi_protocol::authority::{
+    AuthorityFence, HandbackParams, ProjectAuthorityParams, ProjectAuthorityResult, TakeParams,
+    TransferReceipt,
+};
 use demi_protocol::board::{
     BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
     RepoBoard, RepoThreadParams, RepoThreadSummary, RepoThreadsParams,
@@ -17,7 +21,11 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
-use demi_protocol::project::SeeLeadRepliesParams;
+use demi_protocol::project::{LeadRepliesParams, LeadReplyHistoryPage, SeeLeadRepliesParams};
+use demi_protocol::topics::{
+    AckUpdatesParams, ObservedUpdate, ProjectTopic, ProjectUpdate, ProjectUpdatesParams,
+    TopicCreateParams, TopicHistoryPage, TopicHistoryParams, TopicScope, TopicSendParams,
+};
 use std::collections::BTreeMap;
 
 /// Agent rows and the open inbox, fetched once per subscription; pushed
@@ -30,6 +38,7 @@ pub struct Snapshot {
     pub primary_director_id: Option<AgentId>,
     pub requests: Vec<InteractionRequest>,
     pub notification_settings: NotificationSettings,
+    pub project_authority_available: bool,
 }
 
 /// On-demand read-only board operations. They deliberately stay outside the
@@ -50,6 +59,35 @@ pub enum BoardReadResult {
     Repos(Vec<RepoBoard>),
     RepoThreads(BoardPage<RepoThreadSummary>),
     RepoThread(Box<BoardThreadPage<RepoThreadSummary>>),
+}
+
+#[derive(Debug, Clone)]
+pub enum DeskRead {
+    Updates(ProjectUpdatesParams),
+    Excerpt {
+        params: LeadRepliesParams,
+        id: demi_protocol::ids::DeliveryId,
+    },
+    Topics(TopicScope),
+    History(TopicHistoryParams),
+}
+
+pub enum DeskReadResult {
+    Updates(Vec<ProjectUpdate>),
+    Excerpt(LeadReplyHistoryPage),
+    Topics(Vec<ProjectTopic>),
+    History(TopicHistoryPage),
+}
+
+#[derive(Debug, Clone)]
+pub enum DeskWrite {
+    Acknowledge(AckUpdatesParams),
+    Create(TopicCreateParams),
+}
+
+pub enum DeskWriteResult {
+    Acknowledged(Vec<ObservedUpdate>),
+    Created(ProjectTopic),
 }
 
 /// Presence sender tied to a usable subscription. Only the input tick (or a
@@ -144,6 +182,12 @@ pub trait Host {
     fn director_repos(&mut self) -> Result<Vec<DirectorRepo>, String> {
         Err("Director repository choices unavailable".into())
     }
+    fn project_authority(
+        &mut self,
+        _: ProjectAuthorityParams,
+    ) -> Result<ProjectAuthorityResult, String> {
+        Err("Project authority unavailable".into())
+    }
     /// Fetch the bounded owner list on demand; the app filters it to the current subtree.
     fn artifacts_list(&mut self) -> Result<ArtifactListResult, String> {
         Err("Artifacts unavailable".into())
@@ -153,6 +197,14 @@ pub trait Host {
     /// Non-claiming durable New status for a director's project leads.
     fn new_lead_replies(&mut self, _: &AgentId) -> Result<Vec<AgentId>, String> {
         Err("Project replies unavailable".into())
+    }
+    fn desk_read(&mut self, _: DeskRead) -> Result<DeskReadResult, String> {
+        Err("Project Desk data unavailable".into())
+    }
+    fn desk_write(&mut self, _: DeskWrite) -> OperationResult<DeskWriteResult> {
+        Err(OperationError::NotAttempted(
+            "Project Desk mutations unavailable".into(),
+        ))
     }
     fn chat_state(&mut self, _: ChatStateParams) -> Result<ChatState, String> {
         Err("Quiet Chat state unavailable".into())
@@ -193,6 +245,17 @@ pub trait Host {
     fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace)
     -> OperationResult<RemoveResult>;
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> OperationResult<()>;
+    fn respond_with_authority(
+        &mut self,
+        id: &RequestId,
+        response: InteractionResponse,
+        authority: Option<AuthorityFence>,
+    ) -> OperationResult<()> {
+        if authority.is_some() {
+            return Err(authority_unavailable());
+        }
+        self.respond(id, response)
+    }
     /// Invalidate precisely the command connection that opened the view, even
     /// if its worker is blocked awaiting Apply. Never start another call.
     fn panel_disconnect(&self) -> Option<Box<dyn FnOnce() + Send>> {
@@ -271,13 +334,40 @@ pub enum TreeReceipt {
 /// Each call uses a fresh connection. No calls or retries on the command
 /// worker's connection, which remains available for browsing.
 pub trait ReceiptTransport: Send + Sync + 'static {
+    fn topic_send(&self, _: TopicSendParams) -> OperationResult<Disposition> {
+        Err(OperationError::NotAttempted(
+            "Topic send unavailable".into(),
+        ))
+    }
     fn send(&self, id: AgentId, text: String, mode: SendMode) -> OperationResult<Disposition>;
+    fn send_with_authority(
+        &self,
+        id: AgentId,
+        text: String,
+        mode: SendMode,
+        authority: Option<AuthorityFence>,
+    ) -> OperationResult<Disposition> {
+        if authority.is_some() {
+            return Err(authority_unavailable());
+        }
+        self.send(id, text, mode)
+    }
+    fn project_take(&self, _: TakeParams) -> OperationResult<TransferReceipt> {
+        Err(authority_unavailable())
+    }
+    fn project_handback(&self, _: HandbackParams) -> OperationResult<TransferReceipt> {
+        Err(authority_unavailable())
+    }
     fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult>;
     fn tree_target(&self, _: TreeOperation, _: AgentId) -> OperationResult<TreeReceipt> {
         Err(OperationError::NotAttempted(
             "Tree operations unavailable".into(),
         ))
     }
+}
+
+fn authority_unavailable() -> OperationError {
+    OperationError::NotAttempted("Project authority unavailable".into())
 }
 
 pub type ForegroundAction = Box<dyn FnOnce() -> Result<(), String> + Send>;

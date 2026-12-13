@@ -17,6 +17,7 @@ mod cli_typed;
 mod client_timeouts;
 mod compaction;
 mod daemon;
+mod desk_authority;
 mod history;
 mod hydration;
 mod jj;

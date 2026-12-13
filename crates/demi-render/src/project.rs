@@ -5,9 +5,12 @@ use crate::model::{ItemBody, ItemId, Tool, ToolOut};
 use crate::selection::{CopyRow, Row};
 use crate::theme;
 use crate::wrap::{wrap_rows, wrap_rows_indent};
-use demi_protocol::chat::ChatBlockKey;
+use demi_protocol::chat::{ChatBlockKey, ChatBlockKind, ChatTopicLink};
 use demi_protocol::ids::AgentId;
-use demi_protocol::meta::{ProjectReplyContext, ProjectResultProvenance};
+use demi_protocol::meta::{
+    CoordinationNotice, CoordinationNoticeKind, ProjectReplyContext, ProjectResultProvenance,
+};
+use demi_protocol::topics::TopicLink;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
@@ -25,6 +28,13 @@ pub(crate) struct Scope {
     pub director: String,
     pub leads: HashMap<AgentId, String>,
     pub raw: bool,
+}
+
+/// A presentation-only control. Opening it does not change any receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GeneralLink {
+    Topic(TopicLink),
+    Updates { director: AgentId },
 }
 
 fn own_child(parent: &AgentId, project: &ProjectResultProvenance) -> bool {
@@ -51,16 +61,33 @@ pub(crate) enum Activity {
         // so they cannot be selected as ordinary assistant chat blocks.
         key: Option<ChatBlockKey>,
         project: Option<ProjectResultProvenance>,
+        notice: Option<CoordinationNotice>,
+        topic_candidate: bool,
     },
-    Reply(ProjectReplyContext),
-    /// An actual agent-authored transcript message without a proven reply edge.
-    Agent,
+    Agent {
+        key: Option<ChatBlockKey>,
+        reply: Option<ProjectReplyContext>,
+        topic_candidate: bool,
+    },
 }
 
 impl Activity {
-    pub fn source_key(&self) -> Option<&ChatBlockKey> {
+    fn key(&self) -> Option<&ChatBlockKey> {
         match self {
-            Self::Source { key, .. } => key.as_ref(),
+            Self::Source { key, .. } | Self::Agent { key, .. } => key.as_ref(),
+        }
+    }
+
+    fn topic_key(&self) -> Option<&ChatBlockKey> {
+        match self {
+            Self::Source {
+                topic_candidate: true,
+                ..
+            }
+            | Self::Agent {
+                topic_candidate: true,
+                ..
+            } => self.key(),
             _ => None,
         }
     }
@@ -81,33 +108,96 @@ pub(crate) enum Projection {
     Agent {
         label: String,
     },
+    Link {
+        label: String,
+        target: GeneralLink,
+    },
+    /// A status caption for an intact coordination source, not a link or a receipt.
+    CoordinationNotice {
+        lead: String,
+        kind: CoordinationNoticeKind,
+    },
+    /// A verified topic reply whose earlier opening already provides the same route.
+    LinkedReply,
+}
+
+struct TopicRows {
+    link: TopicLink,
+    opening: Option<ItemId>,
+    reply: Option<ItemId>,
+    ambiguous: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct SourceIndex {
     duplicate_keys: HashSet<ItemId>,
-    // Reply context carries an untyped source ID. Either domain can conflict.
+    // Reply context carries an untyped source ID. Either source domain can conflict.
     by_id: HashMap<String, Option<ItemId>>,
+    topic_operations: HashMap<String, TopicRows>,
 }
 
 impl SourceIndex {
-    pub fn new(activities: &HashMap<ItemId, Activity>) -> Self {
+    pub fn new(
+        activities: &HashMap<ItemId, Activity>,
+        topic_links: &HashMap<ChatBlockKey, ChatTopicLink>,
+    ) -> Self {
         let mut index = Self::default();
         let mut first = HashMap::new();
         for (&id, activity) in activities {
-            let Some(key) = activity.source_key() else {
+            let Some(key) = activity.key() else {
                 continue;
             };
-            index
-                .by_id
-                .entry(key.id.clone())
-                .and_modify(|source| *source = None)
-                .or_insert(Some(id));
+            if matches!(activity, Activity::Source { .. }) {
+                index
+                    .by_id
+                    .entry(key.id.clone())
+                    .and_modify(|source| *source = None)
+                    .or_insert(Some(id));
+            }
             if let Some(other) = first.insert(key, id) {
                 index.duplicate_keys.extend([other, id]);
             }
+            if activity.topic_key().is_some()
+                && let Some(claim) = topic_links.get(key)
+                && claim.key == *key
+            {
+                let link = &claim.link;
+                let rows = index
+                    .topic_operations
+                    .entry(link.operation_id.clone())
+                    .or_insert_with(|| TopicRows {
+                        link: link.clone(),
+                        opening: None,
+                        reply: None,
+                        ambiguous: false,
+                    });
+                let slot = if key.kind == ChatBlockKind::User {
+                    &mut rows.opening
+                } else {
+                    &mut rows.reply
+                };
+                rows.ambiguous |= slot.replace(id).is_some() || rows.link != *link;
+            }
         }
         index
+    }
+
+    fn topic(&self, scope: &Scope, id: ItemId, link: &TopicLink) -> Option<bool> {
+        let rows = self.topic_operations.get(&link.operation_id)?;
+        if rows.ambiguous
+            || rows.opening.zip(rows.reply).is_some_and(|(a, b)| a >= b)
+            || [rows.opening, rows.reply]
+                .into_iter()
+                .flatten()
+                .any(|row| self.duplicate_keys.contains(&row))
+            || link.scope.director_id != scope.root
+            || link.scope.lead_id == scope.root
+            // A retired branch has no live Topic route; leave the archive visible.
+            || !scope.leads.contains_key(&link.scope.lead_id)
+        {
+            return None;
+        }
+        Some(rows.opening.is_some_and(|opening| opening < id))
     }
 
     pub fn source<'a>(
@@ -119,6 +209,7 @@ impl SourceIndex {
         let Some(Activity::Source {
             key: Some(key),
             project: Some(project),
+            ..
         }) = activity
         else {
             return None;
@@ -150,6 +241,7 @@ pub(crate) struct Groups<'a> {
     rails: HashMap<ItemId, Style>,
     index: &'a SourceIndex,
     activities: &'a HashMap<ItemId, Activity>,
+    coordination_labels: &'a HashMap<AgentId, String>,
 }
 
 impl<'a> Groups<'a> {
@@ -158,11 +250,13 @@ impl<'a> Groups<'a> {
         items: impl Iterator<Item = ItemId>,
         index: &'a SourceIndex,
         activities: &'a HashMap<ItemId, Activity>,
+        coordination_labels: &'a HashMap<AgentId, String>,
     ) -> Self {
         let mut groups = Self {
             rails: HashMap::new(),
             index,
             activities,
+            coordination_labels,
         };
         if let Some(scope) = scope {
             let mut next = FOAM;
@@ -181,15 +275,65 @@ impl<'a> Groups<'a> {
         scope: Option<&Scope>,
         id: ItemId,
         activity: Option<&Activity>,
+        conversation: bool,
+        topic_links: &HashMap<ChatBlockKey, ChatTopicLink>,
     ) -> Projection {
         let (Some(scope), Some(activity)) = (scope, activity) else {
             return Projection::Native;
         };
+        if conversation
+            && !scope.raw
+            && let Activity::Source {
+                key: Some(key),
+                notice: Some(notice),
+                ..
+            } = activity
+            && key.kind == ChatBlockKind::User
+            && !self.index.duplicate_keys.contains(&id)
+            && notice.director_id == scope.root
+            && notice.lead_id != scope.root
+            && scope.leads.contains_key(&notice.lead_id)
+            && let Some(lead) = self.coordination_labels.get(&notice.lead_id)
+        {
+            return Projection::CoordinationNotice {
+                lead: display_name(lead, &notice.lead_id.0),
+                kind: notice.kind,
+            };
+        }
+        if conversation
+            && !scope.raw
+            && let Some(key) = activity.topic_key()
+            && let Some(claim) = topic_links.get(key).filter(|claim| &claim.key == key)
+            && let Some(already_linked) = self.index.topic(scope, id, &claim.link)
+        {
+            return if already_linked {
+                Projection::LinkedReply
+            } else {
+                Projection::Link {
+                    label: format!(
+                        "Enter Topic · {} / {}",
+                        scope.child_label(&claim.link.scope.lead_id),
+                        display_name(&claim.title, "Discussion")
+                    ),
+                    target: GeneralLink::Topic(claim.link.clone()),
+                }
+            };
+        }
         match activity {
-            Activity::Agent => Projection::Agent {
-                label: display_name(&scope.director, "Demi"),
-            },
             Activity::Source { project, .. } => match (self.rails.get(&id), project) {
+                (Some(_), Some(project))
+                    if conversation && !scope.raw && scope.leads.contains_key(&project.lead_id) =>
+                {
+                    Projection::Link {
+                        label: format!(
+                            "Enter Updates · {} progress",
+                            scope.child_label(&project.lead_id)
+                        ),
+                        target: GeneralLink::Updates {
+                            director: scope.root.clone(),
+                        },
+                    }
+                }
                 (Some(&rail), Some(project)) => Projection::Source {
                     label: scope.child_label(&project.lead_id),
                     rail,
@@ -197,9 +341,12 @@ impl<'a> Groups<'a> {
                 },
                 _ => Projection::Native,
             },
-            Activity::Reply(ctx) => {
+            Activity::Agent { reply, .. } => {
+                // A project-origin witness does not say whether the director's
+                // answer contains a decision, risk, or response to a real owner.
                 let mut label = display_name(&scope.director, "Demi");
-                if own_child(&scope.root, &ctx.project)
+                if let Some(ctx) = reply
+                    && own_child(&scope.root, &ctx.project)
                     && self.index.reply_matches(id, ctx, self.activities)
                 {
                     label = format!("{label} · re {}", scope.child_label(&ctx.project.lead_id));
@@ -338,7 +485,23 @@ pub(crate) fn rows(
     let (label, style) = match projection {
         Projection::Source { label, rail, .. } => (label, *rail),
         Projection::Agent { label } => (label, DIRECT_RAIL),
-        Projection::Native => unreachable!("native rows use the normal layout"),
+        Projection::Link { label, .. } => {
+            let mut row = Row::from(crate::wrap::truncate(
+                Line::from(Span::styled(label.clone(), theme::ACCENT)),
+                width,
+            ));
+            row.copy = CopyRow::default();
+            return RenderedRows {
+                rows: vec![row],
+                body: 1..1,
+                heading: 0,
+                gutter: None,
+            };
+        }
+        Projection::CoordinationNotice { lead, kind } => {
+            return coordination_rows(lead, *kind, width);
+        }
+        Projection::Native | Projection::LinkedReply => unreachable!("not a correspondence row"),
     };
     let indent = rail_indent(width);
     let inner = width - indent;
@@ -414,6 +577,50 @@ pub(crate) fn rows(
         rendered.heading = 1;
     }
     rendered
+}
+
+fn coordination_rows(lead: &str, kind: CoordinationNoticeKind, width: usize) -> RenderedRows {
+    let (full, short) = match kind {
+        CoordinationNoticeKind::AnsweredOnce => {
+            ("Answered once · Space v for details", "Answered · Space v")
+        }
+        CoordinationNoticeKind::Handback => {
+            ("Handed back · Space v for note", "Returned · Space v")
+        }
+    };
+    let status = if Line::raw(full).width() <= width {
+        full
+    } else {
+        short
+    };
+    let lead = Span::styled(lead.to_owned(), theme::STRONG);
+    let status = Span::styled(status, theme::MUTED);
+    let inline = Line::from(vec![
+        lead.clone(),
+        Span::styled(" · ", theme::MUTED),
+        status.clone(),
+    ]);
+    let lines = if inline.width() <= width {
+        vec![inline]
+    } else {
+        // Keep the status and key cue intact at phone widths even for a long lead name.
+        vec![Line::from(lead), Line::from(status)]
+    };
+    let rows: Vec<_> = lines
+        .into_iter()
+        .map(|line| {
+            let mut row = Row::from(crate::wrap::truncate(line, width));
+            row.copy = CopyRow::default();
+            row
+        })
+        .collect();
+    let end = rows.len();
+    RenderedRows {
+        rows,
+        body: end..end,
+        heading: 0,
+        gutter: None,
+    }
 }
 
 pub(crate) fn rail_indent(width: usize) -> usize {

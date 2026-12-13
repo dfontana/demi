@@ -89,7 +89,13 @@ impl Actor {
                 let _repo_lock = self.d.repo_lock(&workspace.repo_root).await;
                 workspace::validate_create_path(&self.d.cfg.paths.workspaces(), &plan)
                     .map_err(|e| format!("workspace path: {e}"))?;
-                self.d.verify_creation_source(&source).await?;
+                // `jj workspace add` can snapshot its command checkout,
+                // even with a pinned base. Capacity may have deferred this
+                // effect until after a transfer, so re-admit the exact source.
+                let _source_permits = self
+                    .d
+                    .admit_creation_source(&source, rec.parent_id.as_ref())
+                    .await?;
                 let jj = self.d.cfg.jj.clone();
                 match tokio::task::spawn_blocking(move || jj.create_from(&plan, &source, &pin))
                     .await

@@ -1,0 +1,52 @@
+//! Owner-only Desk RPCs; not part of the native bridge's tool catalogue.
+
+use demi_protocol::daemon::method::*;
+use demi_protocol::topics::*;
+
+use super::*;
+use crate::agent::topics::TopicSendError;
+
+impl Refusal for TopicSendError {
+    fn into_rpc(self) -> RpcError {
+        match self {
+            Self::Refused(reason) => no_effect(NoEffect::Refused, reason),
+            Self::Unconfirmed(reason) => refused(reason),
+        }
+    }
+}
+
+pub(super) async fn dispatch(
+    d: &Arc<Daemon>,
+    method: &str,
+    input: Value,
+    owner: bool,
+) -> RpcResult {
+    if !owner {
+        return Err(no_effect(NoEffect::Refused, "Project Desk is owner-only"));
+    }
+    match method {
+        PROJECT_TOPICS => ok(d.reg.project_topics(params(input)?).map_err(refused)?),
+        PROJECT_TOPIC_CREATE => {
+            let topic = d.reg.create_topic(params(input)?).map_err(refused)?;
+            d.publish_replayed_row(&topic.scope.director_id);
+            ok(topic)
+        }
+        PROJECT_TOPIC_HISTORY => ok(d.reg.topic_history(params(input)?).map_err(refused)?),
+        PROJECT_TOPIC_SEND => {
+            let p: TopicSendParams = params(input)?;
+            let director = p.scope.director_id.clone();
+            ok(ask(d, &director, |reply| Cmd::SendTopic { params: p, reply }).await?)
+        }
+        PROJECT_UPDATE_CHECKPOINTS => ok(d.reg.project_updates(params(input)?).map_err(refused)?),
+        PROJECT_ACK_UPDATES => {
+            let p: AckUpdatesParams = params(input)?;
+            let director = p.director_id.clone();
+            let receipt = d.reg.acknowledge_updates(p).map_err(refused)?;
+            if !receipt.is_empty() {
+                d.publish_replayed_row(&director);
+            }
+            ok(receipt)
+        }
+        _ => unreachable!("topic methods are checked at dispatch"),
+    }
+}

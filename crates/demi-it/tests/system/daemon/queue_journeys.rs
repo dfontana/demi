@@ -138,16 +138,18 @@ fn tree_interrupt_warns_the_director_about_omitted_messages() {
     let (w, mut owner, id, abort) = partial_clear_world(true);
     let mut tui = TuiPty::spawn(&w, 26, 132, &[("TERM", "xterm-256color")]);
     let show = |tui: &mut TuiPty, text: &str| tui.wait_for(text, super::WAIT, |t| t.shown(text));
-    show(&mut tui, "to director ·");
-    tui.key(b" tx");
-    show(&mut tui, "Interrupt tree at director?");
-    show(&mut tui, "1 of 2 agents");
+    show(&mut tui, "To director  ");
+    tui.send(b" tx");
+    show(&mut tui, "Interrupt tree at director");
+    show(&mut tui, "1 candidate(s), 1 skipped");
+    show(&mut tui, "Enter interrupt");
+    assert_eq!(owner.row(&id)["queued"].as_array().unwrap().len(), 2);
     tui.key(b"\r");
     show(
         &mut tui,
         "Interrupt tree at director: 1 of 2 requested, 1 skipped",
     );
-    tui.key(b"m");
+    tui.key(b" cn");
     show(&mut tui, "queued message(s) returned to their drafts");
     show(&mut tui, "unknown senders omitted");
     tui.key(ESC);

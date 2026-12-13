@@ -142,6 +142,7 @@ impl Recovery {
 struct Notice {
     severity: Severity,
     text: String,
+    detail: Option<String>,
     until: Instant,
 }
 
@@ -200,6 +201,7 @@ impl Feedback {
             self.notice = Some(Notice {
                 severity,
                 text,
+                detail: None,
                 until: now + LIFETIME,
             });
             self.preview = Rect::default();
@@ -224,15 +226,30 @@ impl Feedback {
         self.notice.is_some()
     }
 
-    pub(super) fn open(&mut self) -> bool {
-        let Some(notice) = &self.notice else {
-            return false;
-        };
+    pub(super) fn notice_snapshot(&self, now: Instant) -> Option<String> {
+        let notice = self.notice.as_ref().filter(|notice| now < notice.until)?;
+        let mut text = format!("{}{}", notice.severity.prefix(), notice.text);
+        if let Some(detail) = &notice.detail {
+            text.push_str("\n\n");
+            text.push_str(detail);
+        }
+        Some(text)
+    }
+
+    pub(super) fn open_notice_snapshot(&mut self, text: String) {
         self.preview = Rect::default();
         self.overlay = Some(Reader {
-            view: ReaderView::Notice(format!("{}{}", notice.severity.prefix(), notice.text)),
+            view: ReaderView::Notice(text),
             body: ReaderBody::default(),
         });
+    }
+
+    #[cfg(test)]
+    pub(super) fn open(&mut self) -> bool {
+        let Some(text) = self.notice_snapshot(Instant::now()) else {
+            return false;
+        };
+        self.open_notice_snapshot(text);
         true
     }
 
@@ -295,6 +312,14 @@ impl App {
     pub(super) fn notice(&mut self, severity: Severity, text: impl Into<String>) {
         self.message.replace(severity, &text.into(), Instant::now());
         self.dirty = true;
+    }
+
+    /// A compact banner with a scrollable receipt in the existing notice reader.
+    pub(super) fn notice_detail(&mut self, severity: Severity, summary: String, detail: String) {
+        self.notice(severity, summary);
+        if let Some(notice) = &mut self.message.notice {
+            notice.detail = Some(message_text(&detail));
+        }
     }
 
     #[cfg(test)]
@@ -1096,7 +1121,9 @@ mod tests {
         let mut app = App::default();
         app.message.replace(Severity::Error, "Old failure", start);
         assert!(!app.expire_message(start + Duration::from_millis(9_999)));
-        press(&mut app, KeyCode::Char('m'));
+        for ch in [' ', 'c', 'n'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
         assert_eq!(snapshot(&app), "Error: Old failure");
         assert!(app.expire_message(start + LIFETIME));
         assert!(!app.notice_visible());
@@ -1105,12 +1132,88 @@ mod tests {
             .replace(Severity::Warning, "New warning", start + LIFETIME);
         assert_eq!(snapshot(&app), "Error: Old failure");
         press(&mut app, KeyCode::Esc);
-        press(&mut app, KeyCode::Char('m'));
+        for ch in [' ', 'c', 'n'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
         assert_eq!(snapshot(&app), "Warning: New warning");
         press(&mut app, KeyCode::Esc);
         assert!(app.expire_message(start + Duration::from_secs(30)));
-        press(&mut app, KeyCode::Char('m'));
+        for ch in [' ', 'c', 'n'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
         assert!(!app.message.is_open() && !app.message.available());
+    }
+
+    #[test]
+    fn last_notice_freezes_full_text_at_space_even_across_expiry_and_replacement() {
+        for replacement in [false, true] {
+            let mut app = App::default();
+            app.notice_detail(Severity::Warning, "First".into(), "Full receipt".into());
+            let deadline = app.message.notice.as_ref().unwrap().until;
+            press(&mut app, KeyCode::Char(' '));
+            if replacement {
+                app.message.replace(Severity::Info, "Second", deadline);
+            } else {
+                app.tick_visual_deadlines(deadline);
+                assert!(!app.message.available());
+            }
+            press(&mut app, KeyCode::Char('c'));
+            press(&mut app, KeyCode::Backspace);
+            press(&mut app, KeyCode::Char('c'));
+            press(&mut app, KeyCode::Char('n'));
+            assert_eq!(snapshot(&app), "Warning: First\n\nFull receipt");
+            press(&mut app, KeyCode::Esc);
+            if replacement {
+                assert_eq!(
+                    app.notice_text(),
+                    "Second",
+                    "reader didn't replace the new banner"
+                );
+                for ch in [' ', 'c', 'n'] {
+                    press(&mut app, KeyCode::Char(ch));
+                }
+                assert_eq!(snapshot(&app), "Second");
+            }
+        }
+    }
+
+    #[test]
+    fn last_notice_started_stale_does_not_pick_up_a_later_completion() {
+        use crate::app::help::LeaderAction;
+
+        let mut app = App::default();
+        let now = Instant::now();
+        // Expired but not yet cleared by the visual timer.
+        app.message
+            .replace(Severity::Error, "Expired", now - LIFETIME);
+        press(&mut app, KeyCode::Char(' '));
+        app.notice(Severity::Info, "Arrived afterwards");
+        press(&mut app, KeyCode::Char('c'));
+        assert!(!app.leader_action_available(LeaderAction::Notice));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(!app.message.is_open());
+        assert_eq!(
+            app.leader.as_ref().unwrap().hint.as_deref(),
+            Some("Command unavailable here")
+        );
+        press(&mut app, KeyCode::Esc);
+        for ch in [' ', 'c', 'n'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(snapshot(&app), "Arrived afterwards");
+    }
+
+    #[test]
+    fn last_notice_snapshot_does_not_bypass_the_leader_scope_guard() {
+        let mut app = App::default();
+        app.notice(Severity::Info, "Frozen");
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('c'));
+        app.focus = super::super::Focus::Inbox;
+        press(&mut app, KeyCode::Char('n'));
+        assert!(!app.message.is_open());
+        assert!(app.leader.is_none());
+        assert!(app.notice_text().contains("Context changed"));
     }
 
     #[test]
@@ -1163,7 +1266,9 @@ mod tests {
                 .collect::<String>()
         };
         assert!(render(&mut app).contains(banner));
-        press(&mut app, KeyCode::Char('m'));
+        for ch in [' ', 'c', 'n'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
         assert_eq!(snapshot(&app), banner);
         app.dirty = false;
         app.tick_visual_deadlines(deadline - Duration::from_millis(1));
@@ -1184,7 +1289,9 @@ mod tests {
             "the reader owns an immutable snapshot"
         );
         assert!(render(&mut app).contains(banner));
-        press(&mut app, KeyCode::Char('q'));
+        for ch in [' ', 'q'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
         assert!(!app.quit && app.quit_confirmation.is_none());
         assert_eq!(snapshot(&app), banner);
 
@@ -1198,9 +1305,11 @@ mod tests {
             restored.contains("Check: send to agent-a") && restored.contains(draft),
             "{restored}"
         );
-        press(&mut app, KeyCode::Char('m'));
+        for ch in [' ', 'c', 'n'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
         assert!(!app.message.is_open(), "an expired Notice cannot reopen");
-        press(&mut app, KeyCode::Esc); // reset the editor's ordinary `m` prefix
+        press(&mut app, KeyCode::Esc); // cancel the unavailable Chat command
         press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Char('l'));
         let issues = render(&mut app);
@@ -1265,7 +1374,9 @@ mod tests {
         let clipboard = Clipboard::default();
         app.clipboard = Box::new(clipboard.clone());
         app.notice(Severity::Info, "one 界\nline two");
-        press(&mut app, KeyCode::Char('m'));
+        for ch in [' ', 'c', 'n'] {
+            press(&mut app, KeyCode::Char(ch));
+        }
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let inner = app.message.overlay.as_ref().unwrap().body.inner;

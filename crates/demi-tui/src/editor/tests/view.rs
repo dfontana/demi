@@ -41,7 +41,7 @@ fn trailing_terminator_does_not_add_a_visual_row() {
     let visual_rows = rows(&editor, 40);
     assert_eq!(visual_rows.len(), 1);
     assert_eq!(visual_rows[0].text, "plain");
-    assert_eq!(view::desired_height(&editor, 40, 10), 3);
+    assert_eq!(view::composer_desired_height(&editor, 40, 10), 2);
     let area = Rect::new(0, 0, 43, 3);
     let (buffer, _) = render(&editor, area);
     assert_eq!(body_line(&buffer, area, 1), "plain");
@@ -120,8 +120,8 @@ fn wrapped_spans_preserve_grapheme_and_crlf_offsets() {
             (3, 25, 0, ""),
         ]
     );
-    for (cap, height) in [(0, 3), (1, 3), (3, 5), (5, 7), (6, 8), (u16::MAX, 8)] {
-        assert_eq!(view::desired_height(&editor, 8, cap), height);
+    for (cap, height) in [(0, 2), (1, 2), (3, 4), (5, 6), (6, 7), (u16::MAX, 7)] {
+        assert_eq!(view::composer_desired_height(&editor, 6, cap), height);
     }
 
     let narrow = Editor::new("界\t👩‍👩‍👧‍👦e\u{301}");
@@ -221,32 +221,39 @@ fn tiny_and_zero_sized_rectangles_are_safe() {
         assert_eq!(buffer.area, area);
     }
 
-    assert_eq!(view::desired_height(&editor, 0, 0), 3);
+    assert_eq!(view::composer_desired_height(&editor, 0, 0), 2);
 }
 
 #[test]
-fn content_width_and_height_account_for_borders_and_the_cursor_column() {
+fn open_composer_width_and_height_reserve_only_the_cursor_and_top_rule() {
     for (width, expected) in [
         (0, 0),
         (1, 0),
-        (2, 0),
-        (3, 0),
-        (4, 1),
-        (7, 4),
-        (u16::MAX, 65_532),
+        (2, 1),
+        (3, 2),
+        (4, 3),
+        (7, 6),
+        (u16::MAX, 65_534),
     ] {
-        assert_eq!(view::content_width(width), expected);
+        assert_eq!(view::composer_content_width(width), expected);
     }
-
     let editor = Editor::new("abcd");
-    for (width, expected) in [(0, 6), (3, 6), (4, 6), (5, 4), (6, 4), (7, 3)] {
+    for (width, expected) in [(0, 5), (2, 5), (3, 3), (4, 3), (5, 2), (7, 2)] {
         assert_eq!(
-            view::desired_height(&editor, width, 10),
+            view::composer_desired_height(&editor, width, 10),
             expected,
             "width {width}"
         );
-        assert_eq!(view::desired_height(&editor, width, 0), 3);
+        assert_eq!(view::composer_desired_height(&editor, width, 0), 2);
     }
+    let area = Rect::new(4, 7, 5, 2);
+    let mut buffer = Buffer::empty(area);
+    let cursor = view::draw_composer(&editor, area, &mut buffer, Style::new().fg(Color::Blue));
+    assert_eq!(buffer[(4, 8)].symbol(), "a");
+    assert_eq!(buffer[(7, 8)].symbol(), "d");
+    assert_eq!(buffer[(8, 8)].symbol(), " ");
+    assert_eq!(buffer[(4, 7)].symbol(), "─");
+    assert_eq!(cursor, Some(Position::new(8, 8)));
 }
 
 #[test]

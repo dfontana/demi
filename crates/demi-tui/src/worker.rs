@@ -11,6 +11,7 @@ use std::sync::{
 
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::artifact::ArtifactListResult;
+use demi_protocol::authority::{AuthorityFence, ProjectAuthorityResult, TransferReceipt};
 use demi_protocol::chat::{
     ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
 };
@@ -26,9 +27,10 @@ use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::project::SeeLeadRepliesParams;
 
 use crate::app::{
-    ActionJob, ActionOutput, BoardRead, BoardReadResult, ForegroundAction, Host, HostAction,
-    OperationError, OperationResult, PickerKind, PreparedAction, ReceiptTransport, RemoveChoice,
-    Snapshot, Submission, Subscription, TreeJob, TreeOperation, TreeReceipt,
+    ActionJob, ActionOutput, BoardRead, BoardReadResult, DeskRead, DeskReadResult, DeskWrite,
+    DeskWriteResult, ForegroundAction, Host, HostAction, OperationError, OperationResult,
+    PickerKind, PreparedAction, ReadAuthority, ReceiptTransport, RemoveChoice, Snapshot,
+    Submission, Subscription, TransferCommand, TreeJob, TreeOperation, TreeReceipt,
 };
 use crate::files::{self, Entry, Source};
 
@@ -44,6 +46,12 @@ pub(crate) struct ChatStateRequest {
 pub(crate) enum Work {
     Subscribe(BTreeMap<AgentId, Cursor>),
     Snapshot,
+    ProjectAuthority(ReadAuthority),
+    ProjectTransfer {
+        lead: AgentId,
+        operation_id: String,
+        command: TransferCommand,
+    },
     DirectorCreate {
         name: String,
         repo_keys: Vec<String>,
@@ -54,6 +62,8 @@ pub(crate) enum Work {
         generation: u64,
         request: BoardRead,
     },
+    DeskRead(DeskRead),
+    DeskWrite(DeskWrite),
     NewLeadReplies(AgentId),
     SeeLeadReplies(SeeLeadRepliesParams),
     ChatState(ChatStateRequest),
@@ -90,6 +100,7 @@ pub(crate) enum Work {
         id: RequestId,
         response: InteractionResponse,
         revision: u64,
+        authority: Option<AuthorityFence>,
     },
     Commands(AgentId),
     OpenPanel {
@@ -131,6 +142,7 @@ pub(crate) enum Work {
 pub(crate) enum Completion {
     Subscribed(Result<Box<dyn Subscription>, String>),
     Snapshot(Result<Snapshot, String>),
+    ProjectAuthority(ReadAuthority, Result<Box<ProjectAuthorityResult>, String>),
     DirectorRepos(
         u64,
         Result<Vec<demi_protocol::daemon::DirectorRepo>, String>,
@@ -146,6 +158,8 @@ pub(crate) enum Completion {
         request: BoardRead,
         result: Result<BoardReadResult, String>,
     },
+    DeskRead(DeskRead, Result<DeskReadResult, String>),
+    DeskWrite(DeskWrite, OperationResult<DeskWriteResult>),
     NewLeadReplies {
         root: AgentId,
         result: Result<Vec<AgentId>, String>,
@@ -239,6 +253,11 @@ pub(crate) enum Completion {
 pub(crate) struct ReceiptId(pub(crate) u64);
 
 pub(crate) enum Receipt {
+    ProjectTransfer {
+        lead: AgentId,
+        operation_id: String,
+        result: OperationResult<TransferReceipt>,
+    },
     Sent {
         key: ReceiptId,
         id: AgentId,
@@ -312,6 +331,10 @@ impl Worker {
                 let reply = match work {
                     Work::Subscribe(since) => Completion::Subscribed(host.subscribe(since)),
                     Work::Snapshot => Completion::Snapshot(host.snapshot()),
+                    Work::ProjectAuthority(request) => {
+                        let result = host.project_authority(request.params.clone()).map(Box::new);
+                        Completion::ProjectAuthority(request, result)
+                    }
                     Work::DirectorCreate { name, repo_keys } => Completion::DirectorCreated {
                         requested_name: name.clone(),
                         requested_repo_keys: repo_keys.clone(),
@@ -333,6 +356,15 @@ impl Worker {
                         result: host.board_read(request.clone()),
                         request,
                     },
+                    Work::DeskRead(request) => {
+                        let result = host.desk_read(request.clone());
+                        Completion::DeskRead(request, result)
+                    }
+                    Work::DeskWrite(request) => {
+                        let result =
+                            run_operation(&mut failed, || host.desk_write(request.clone()));
+                        Completion::DeskWrite(request, result)
+                    }
                     Work::NewLeadReplies(root) => Completion::NewLeadReplies {
                         result: host.new_lead_replies(&root),
                         root,
@@ -368,7 +400,10 @@ impl Worker {
                             result,
                         }
                     }
-                    Work::Send(_) | Work::Compact { .. } | Work::Tree(_) => {
+                    Work::Send(_)
+                    | Work::Compact { .. }
+                    | Work::Tree(_)
+                    | Work::ProjectTransfer { .. } => {
                         unreachable!("receipt work does not enter the command mailbox")
                     }
                     Work::Interrupt(id) => Completion::Interrupted {
@@ -404,8 +439,11 @@ impl Worker {
                         id,
                         response,
                         revision,
+                        authority,
                     } => {
-                        let result = run_operation(&mut failed, || host.respond(&id, response));
+                        let result = run_operation(&mut failed, || {
+                            host.respond_with_authority(&id, response, authority)
+                        });
                         Completion::Responded {
                             agent,
                             id,
@@ -423,12 +461,15 @@ impl Worker {
                         result: host.open_panel(&id, &invocation),
                         disconnect: host.panel_disconnect(),
                     },
-                    Work::Panel { generation, call } => Completion::Panel {
-                        generation,
-
-                        disconnect: None,
-                        result: host.panel(call),
-                    },
+                    Work::Panel { generation, call } => {
+                        let opening = matches!(call.op, demi_protocol::panel::PanelOp::Open { .. });
+                        let result = host.panel(call);
+                        Completion::Panel {
+                            generation,
+                            disconnect: opening.then(|| host.panel_disconnect()).flatten(),
+                            result,
+                        }
+                    }
                     Work::Commands(id) => Completion::Commands {
                         result: host.commands(&id),
                         id,

@@ -1,0 +1,195 @@
+==== director working 54x28 ====
+ Demi ▾   General ▾                          ◆ Inbox 1
+To Demi  openai/gpt-6.3-astra:high               Quiet
+ctx 42k/200k · 21%  $3.4217 · thinking
+──────────────────────────────────────────────────────
+ Can we show the preview at noon?
+
+ I'll check with the migration leads.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Demi thinking · 2 workers ───────────────────────────
+Which readers still use total?
+ INSERT   Enter send  Alt+↵ follow-up  Esc normal
+==== usage details 54x28 ====
+ Demi ▾   General ▾                          ◆ Inbox 1
+To Demi  openai/gpt-6.3-astra:high               Quiet
+ctx 42k/200k · 21%  $3.4217 · thinking
+──────────────────────────────────────────────────────
+ Identity & session usage
+ ────────────────────────────────────────────────────
+ Recipient     Demi #C8SY5
+ Agent ID      root
+ Model         openai/gpt-6.3-astra:high
+ State         thinking
+
+ Context       42,000 / 200,000
+ Available     158,000
+ Session USD   $3.4217
+ Input         84,102
+ Output        5,234
+ Cache read    17,834
+ Cache write   872
+ Pi · 09:06 UTC · session totals only
+
+ Workspace     —
+ Directory     /tmp
+
+
+ Esc back · view only
+ Demi thinking · 2 workers ───────────────────────────
+Which readers still use total?
+Esc back
+==== active tree 40x22 ====
+ Demi ▾   General ▾            ◆ Inbox 1
+To Demi  openai/gpt-6.3-astra:high Quiet
+ctx 42k/200k · 21%  $3.4217 · thinking
+────────────────────────────────────────
+ Demi / Activity
+ ──────────────────────────────────────
+ 2 workers active · this director only
+
+ › Demi                      thinking
+     atlas-cs…east…-review #3ZK1W  tool
+     atl…west…iew #1AN1E  waiting input
+       Vale                        tool
+
+
+
+
+
+
+ Esc back · view only
+ Demi thinking · 2 workers ─────────────
+Which readers still use total?
+Esc back
+==== worker draft 40x22 ====
+ Demi ▾   atlas-c…west…-review #1AN1E ▾
+To atlas-csv-co…west…ation-review #1AN1E
+openai/gpt-6.2-sol:xhigh           Quiet
+ctx —/— · —  — · ws stale · waiting
+ws:demi-atlas-west@ · …es/long-west-name
+─────────────────────────────  ◆ Inbox 1
+ The west fixture still reads total.
+
+
+
+
+
+
+
+
+
+
+ at…w #1AN1E · Demi thinking +2 ────────
+Keep the legacy total field in the
+examples.
+Keep the next version separate.
+ INSERT   Enter send  Esc normal
+==== worker tall 40x40 ====
+ Demi ▾   atlas-c…west…-review #1AN1E ▾
+To atlas-csv-co…west…ation-review #1AN1E
+openai/gpt-6.2-sol:xhigh           Quiet
+ctx —/— · —  — · ws stale · waiting
+ws:demi-atlas-west@ · …es/long-west-name
+─────────────────────────────  ◆ Inbox 1
+ The west fixture still reads total.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ at…w #1AN1E · Demi thinking +2 ────────
+Keep the legacy total field in the
+examples.
+Keep the next version separate.
+ INSERT   Enter send  Esc normal
+==== worker desktop 120x24 ====
+ Demi ▾   atlas-csv-compatibility-west-migration-review ▾                                                      ◆ Inbox 1
+To atlas-csv-compatibility-west-migration-review  openai/gpt-6.2-sol:xhigh                                         Quiet
+ctx —/— · —  — · waiting input · workspace stale
+ws:demi-atlas-west@ · /examples/repositories/atlas/workspaces/long-west-name
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ The west fixture still reads total.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ atlas-…west…eview #1AN1E waiting input · Demi thinking +2 ─────────────────────────────────────────────────────────────
+Keep the legacy total field in the examples.
+Keep the next version separate.
+ INSERT   Enter send  Alt+↵ follow-up  Esc normal
+==== offline, send uncertain 80x24 ====
+ Demi ▾   atlas-csv-compatibility-west-migration-review ▾   ! Offline  ◆ Inbox 1
+To atlas-csv-compatibility-west-migration-review  openai/gpt-6.2-sol:xhigh Quiet
+ctx —/— · —  — · stale · workspace stale
+ws:demi-atlas-west@ · /examples/repositories/atlas/workspaces/long-west-name
+────────────────────────────────────────────────────────────────────────────────
+                                                     Warning: Send not confirmed
+Offline · reconnecting
+ The west fixture still reads total.
+
+
+
+
+
+
+
+
+
+
+
+
+ Check: send to atlas-csv-compatibility-west-migration-review ──────────────────
+Keep the legacy total field in the examples.
+Keep the next version separate.
+ INSERT   Offline · draft kept  Space l Check

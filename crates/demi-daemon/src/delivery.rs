@@ -13,12 +13,12 @@ use demi_protocol::delivery::{
 use demi_protocol::envelope;
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
 use demi_protocol::interaction::RoutedRequest;
-use demi_protocol::meta::ProjectResultProvenance;
+use demi_protocol::meta::{CoordinationNotice, CoordinationNoticeKind, ProjectResultProvenance};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::Cmd;
 use crate::daemon::Daemon;
-use crate::registry::{DeliveryState, PendingResultRoute, RoutePlan};
+use crate::registry::{DeliveryState, PendingResultRoute, RequestState, RoutePlan};
 use crate::util::Result;
 
 #[derive(Default)]
@@ -49,7 +49,7 @@ impl State {
     }
 
     /// Plan against the same unreserved metadata under the router guard.
-    /// Wait takes what its scope covers; push skips what any wait covers.
+    /// Push only yields to waits eligible to claim the exact result.
     fn available_routes(
         &self,
         d: &Daemon,
@@ -61,12 +61,17 @@ impl State {
             .filter(|route| !self.reserved.contains(&route.id)))
     }
 
-    fn reserve(&mut self, d: &Arc<Daemon>, batch: Batch) -> Reservation {
+    fn reserve(&mut self, d: &Arc<Daemon>, batch: Batch, mut permits: RoutePermits) -> Reservation {
         self.reserved.extend(batch.delivery_ids().cloned());
         self.reserved_requests.extend(batch.request_ids().cloned());
+        // Loading result rows rechecks pending state and destination. A
+        // permit for a selected ID that did not survive must not be offered.
+        let ids: HashSet<_> = batch.delivery_ids().collect();
+        permits.deliveries.retain(|id, _| ids.contains(id));
         Reservation {
             d: Arc::downgrade(d),
             batch,
+            permits,
         }
     }
 }
@@ -95,6 +100,7 @@ impl Router {
 struct Scope {
     caller: Option<AgentId>,
     ids: Option<Vec<AgentId>>,
+    project_epochs: HashMap<AgentId, u64>,
 }
 
 #[derive(Default)]
@@ -164,12 +170,19 @@ impl Batch {
     }
 }
 
+#[derive(Default)]
+struct RoutePermits {
+    deliveries: HashMap<DeliveryId, crate::authority::Permit>,
+    requests: HashMap<RequestId, crate::authority::Permit>,
+}
+
 /// Holds typed rows from selection under the router lock through their
 /// transport-specific receipt. Drop releases them even without a receipt.
 struct Reservation {
     // A queued bridge batch must not keep its own router alive via the channel.
     d: Weak<Daemon>,
     batch: Batch,
+    permits: RoutePermits,
 }
 
 impl Reservation {
@@ -201,18 +214,34 @@ impl Reservation {
         }
     }
 
-    /// The bridge acknowledges each kind separately. Divide ownership of
-    /// the reserved rows without re-reserving or cloning them.
+    /// The bridge acknowledges each kind separately. Move each reserved
+    /// row and its permit into the claim that will actually write it.
     fn split_for_bridge(mut self) -> impl Iterator<Item = Self> {
         let requests =
             (!self.batch.deliveries.is_empty() && !self.batch.requests.is_empty()).then(|| Self {
                 d: self.d.clone(),
+                permits: RoutePermits {
+                    requests: std::mem::take(&mut self.permits.requests),
+                    ..RoutePermits::default()
+                },
                 batch: Batch {
                     requests: std::mem::take(&mut self.batch.requests),
                     ..Batch::default()
                 },
             });
         std::iter::once(self).chain(requests)
+    }
+
+    fn retain_live_requests(&mut self, d: &Daemon, requests: Vec<RoutedRequest>) {
+        let live: HashSet<_> = requests.iter().map(|row| &row.request.id).collect();
+        {
+            let mut s = d.deliveries.state.lock().unwrap();
+            for id in self.batch.request_ids().filter(|id| !live.contains(*id)) {
+                s.reserved_requests.remove(id);
+            }
+        }
+        self.permits.requests.retain(|id, _| live.contains(id));
+        self.batch.requests = requests;
     }
 }
 
@@ -271,14 +300,92 @@ impl WaitClaim {
 
 /// One kind of reserved rows, carried directly to the bridge connection.
 /// Dropping an unacknowledged batch retries it with the parent's push backoff.
+pub(crate) fn live_requests(d: &Daemon, requests: &[RoutedRequest]) -> Result<Vec<RoutedRequest>> {
+    let mut live = Vec::new();
+    for routed in requests {
+        match d.reg.request(&routed.request.id)? {
+            Some((request, RequestState::Open)) if request.agent_id == routed.request.agent_id => {
+                live.push(RoutedRequest {
+                    request,
+                    agent_name: routed.agent_name.clone(),
+                });
+            }
+            // The answer still may fail and return to Open. Do not commit a
+            // delivery with this undecided route removed from the batch.
+            Some((_, RequestState::Answering)) => return Err("request decision in flight".into()),
+            _ => {}
+        }
+    }
+    Ok(live)
+}
+
 pub struct BridgeBatch {
     reservation: Reservation,
     parent: AgentId,
     accepted: bool,
+    return_note: Option<(crate::registry::ReturnNote, crate::authority::Permit)>,
+    offer: Option<String>,
 }
 
 impl BridgeBatch {
-    pub(crate) fn claim(&self, token: String) -> BridgeClaim {
+    /// Persist an exact lease-bound may-write marker. A bridge disconnect
+    /// cannot prove an already staged native follow-up will not arrive.
+    fn record_admission(&mut self, d: &Daemon, token: &str) -> Result<()> {
+        let permits = &self.reservation.permits;
+        let leads: std::collections::BTreeSet<_> = permits
+            .deliveries
+            .values()
+            .chain(permits.requests.values())
+            .chain(self.return_note.iter().map(|(_, permit)| permit))
+            .flat_map(|permit| permit.leads())
+            .cloned()
+            .collect();
+        if leads.is_empty() {
+            return Ok(());
+        }
+        let lease = d
+            .reg
+            .lease(&self.parent)?
+            .filter(|lease| lease.status.state == LeaseState::Attached)
+            .ok_or("the attached delivery recipient changed before admission")?;
+        d.reg.record_bridge_offer(
+            token,
+            &lease.status.lease_id,
+            &leads.into_iter().collect::<Vec<_>>(),
+        )?;
+        self.offer = Some(token.into());
+        Ok(())
+    }
+
+    /// Use the same surviving request rows for formatting, fencing, and
+    /// acknowledgement. The canonical Inbox still wins if a request closes
+    /// after its notice has already been offered.
+    pub(crate) fn admit(&mut self, d: &Daemon, token: String) -> Result<Option<BridgeClaim>> {
+        if !self.reservation.batch.requests.is_empty() {
+            let Ok(requests) = live_requests(d, &self.reservation.batch.requests) else {
+                return Ok(None);
+            };
+            self.reservation.retain_live_requests(d, requests);
+            if self.reservation.batch.requests.is_empty() {
+                return Ok(None);
+            }
+        }
+        self.record_admission(d, &token)?;
+        Ok(Some(self.claim(token)))
+    }
+
+    fn claim(&self, token: String) -> BridgeClaim {
+        if let Some((note, _)) = &self.return_note {
+            return BridgeClaim {
+                kind: if note.decision {
+                    BridgeClaimKind::OwnerDecision
+                } else {
+                    BridgeClaimKind::Handback
+                },
+                token,
+                text: note.text.clone(),
+            };
+        }
         let batch = &self.reservation.batch;
         let (kind, text) = if batch.requests.is_empty() {
             (
@@ -296,14 +403,32 @@ impl BridgeBatch {
 
     pub(crate) fn accept(mut self) {
         self.accepted = true;
-        self.reservation.finish_push(&self.parent, true);
+        if let Some(token) = &self.offer
+            && let Some(d) = self.reservation.d.upgrade()
+            && let Err(e) = d.reg.finish_bridge_offer(token)
+        {
+            eprintln!("demid: bridge offer receipt: {e}");
+        }
+        if let Some((note, _)) = &self.return_note {
+            if let Some(d) = self.reservation.d.upgrade() {
+                finish_note(&d, note, true);
+            }
+        } else {
+            self.reservation.finish_push(&self.parent, true);
+        }
     }
 }
 
 impl Drop for BridgeBatch {
     fn drop(&mut self) {
         if !self.accepted {
-            self.reservation.finish_push(&self.parent, false);
+            if let Some((note, _)) = &self.return_note {
+                if let Some(d) = self.reservation.d.upgrade() {
+                    finish_note(&d, note, false);
+                }
+            } else {
+                self.reservation.finish_push(&self.parent, false);
+            }
         }
     }
 }
@@ -328,6 +453,7 @@ pub(crate) const MAX_SCOPE_QUERIES: usize = 8;
 
 struct BridgeChannels {
     id: u64,
+    coordination: bool,
     pushes: mpsc::UnboundedSender<BridgeBatch>,
     model_queries: mpsc::Sender<ScopeQuery>,
 }
@@ -336,6 +462,18 @@ pub struct BridgeRegistration {
     d: Arc<Daemon>,
     agent: AgentId,
     id: u64,
+}
+impl BridgeRegistration {
+    pub(crate) fn current(&self) -> bool {
+        self.d
+            .deliveries
+            .state
+            .lock()
+            .unwrap()
+            .bridges
+            .get(&self.agent)
+            .is_some_and(|bridge| bridge.id == self.id)
+    }
 }
 impl Drop for BridgeRegistration {
     fn drop(&mut self) {
@@ -349,7 +487,23 @@ impl Drop for BridgeRegistration {
     }
 }
 
-fn covers(d: &Daemon, scope: &Scope, worker: &AgentId) -> Result<bool> {
+fn covers_worker(d: &Daemon, scope: &Scope, worker: &AgentId) -> Result<bool> {
+    if let Some(caller) = &scope.caller
+        && let Some(project) = d.reg.authority(worker)?
+        && !d
+            .reg
+            .authority(caller)?
+            .is_some_and(|a| a.lead_id == project.lead_id)
+        && (project.handler == demi_protocol::authority::ProjectHandler::Owner
+            || scope
+                .project_epochs
+                .get(&project.lead_id)
+                .copied()
+                .unwrap_or(0)
+                != project.revision)
+    {
+        return Ok(false);
+    }
     if let Some(ids) = &scope.ids {
         return Ok(ids.contains(worker));
     }
@@ -362,7 +516,35 @@ fn covers(d: &Daemon, scope: &Scope, worker: &AgentId) -> Result<bool> {
     d.reg.in_subtree(caller, worker, false)
 }
 
+fn covers_result(d: &Daemon, scope: &Scope, route: &PendingResultRoute) -> Result<bool> {
+    if let (Some(caller), Some(lead)) = (&scope.caller, &route.private_lead)
+        && !d.reg.authority(caller)?.is_some_and(|a| &a.lead_id == lead)
+    {
+        return Ok(false);
+    }
+    covers_worker(d, scope, &route.worker)
+}
+
+#[cfg(test)]
 pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Result<WaitClaim> {
+    let epochs = wait_epochs(&d, caller.as_ref())?;
+    wait_admitted(d, caller, p, epochs).await
+}
+
+pub(crate) fn wait_epochs(d: &Daemon, caller: Option<&AgentId>) -> Result<HashMap<AgentId, u64>> {
+    if caller.is_some() {
+        d.reg.project_epochs()
+    } else {
+        Ok(HashMap::new())
+    }
+}
+
+pub(crate) async fn wait_admitted(
+    d: Arc<Daemon>,
+    caller: Option<AgentId>,
+    p: WaitParams,
+    project_epochs: HashMap<AgentId, u64>,
+) -> Result<WaitClaim> {
     let ms = p.timeout_ms.unwrap_or(MAX_WAIT_MS);
     if ms > MAX_WAIT_MS {
         return Err(format!("timeoutMs must be at most {MAX_WAIT_MS}"));
@@ -381,6 +563,7 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
             Scope {
                 caller: caller.clone(),
                 ids: p.ids,
+                project_epochs,
             },
         );
         WaitRegistration { d: d.clone(), id }
@@ -397,10 +580,35 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
     loop {
         {
             let mut s = d.deliveries.state.lock().unwrap();
+            let scope = &s.waits[&registration.id];
+            if let Some(selected) = &scope.ids
+                && !selected.is_empty()
+            {
+                let mut eligible = false;
+                for worker in selected {
+                    if covers_worker(&d, scope, worker)? {
+                        eligible = true;
+                        break;
+                    }
+                }
+                if !eligible {
+                    return Err(
+                        "the selected project authority changed; start a new wait if needed".into(),
+                    );
+                }
+            }
             let mut ids = Vec::new();
+            let mut permits = RoutePermits::default();
             for route in s.available_routes(&d, RoutePlan::Wait)? {
-                if covers(&d, &s.waits[&registration.id], &route.worker)? {
-                    ids.push(route.id);
+                if !covers_result(&d, scope, &route)? {
+                    continue;
+                }
+                if let Ok(permit) = route_permit(&d, caller.as_ref(), &route.worker) {
+                    // Recheck the epoch and scope acquired before creating the claim.
+                    if covers_result(&d, scope, &route)? {
+                        ids.push(route.id.clone());
+                        permits.deliveries.insert(route.id, permit);
+                    }
                 }
             }
             let deliveries = d.reg.load_pending_deliveries(&ids, None)?;
@@ -412,6 +620,7 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
                         deliveries,
                         ..Batch::default()
                     },
+                    permits,
                 );
                 return Ok(WaitClaim {
                     reservation,
@@ -424,9 +633,22 @@ pub async fn wait(d: Arc<Daemon>, caller: Option<AgentId>, p: WaitParams) -> Res
     }
 }
 
+#[cfg(test)]
 pub fn bridge(
     d: Arc<Daemon>,
     agent: AgentId,
+) -> (
+    BridgeRegistration,
+    mpsc::UnboundedReceiver<BridgeBatch>,
+    mpsc::Receiver<ScopeQuery>,
+) {
+    register_bridge(d, agent, true)
+}
+
+pub(crate) fn register_bridge(
+    d: Arc<Daemon>,
+    agent: AgentId,
+    coordination: bool,
 ) -> (
     BridgeRegistration,
     mpsc::UnboundedReceiver<BridgeBatch>,
@@ -441,6 +663,7 @@ pub fn bridge(
         agent.clone(),
         BridgeChannels {
             id,
+            coordination,
             pushes: tx,
             model_queries,
         },
@@ -587,6 +810,8 @@ fn push_batch(parent: AgentId, target: PushTarget, reservation: Reservation) {
                     reservation,
                     parent: parent.clone(),
                     accepted: false,
+                    return_note: None,
+                    offer: None,
                 });
             }
         }
@@ -601,8 +826,11 @@ fn push_batch(parent: AgentId, target: PushTarget, reservation: Reservation) {
                     Ok(h)
                         if h.tx
                             .send(Cmd::Deliver {
-                                text: envelope::format_batch(&batch.deliveries, &batch.requests),
-                                provenance: batch.project_result(&d, &parent),
+                                text: envelope::format_results(&batch.deliveries),
+                                requests: batch.requests.clone(),
+                                source: batch
+                                    .project_result(&d, &parent)
+                                    .map(crate::agent::DeliverySource::ProjectResult),
                                 reply,
                             })
                             .is_ok() =>
@@ -619,47 +847,167 @@ fn push_batch(parent: AgentId, target: PushTarget, reservation: Reservation) {
     }
 }
 
+fn route_permit(
+    d: &Daemon,
+    recipient: Option<&AgentId>,
+    source: &AgentId,
+) -> Result<crate::authority::Permit> {
+    let permit =
+        d.reg
+            .coordination
+            .admit(&d.reg, recipient, source, crate::authority::Action::Read)?;
+    if let Some(recipient) = recipient {
+        for lead in permit.leads() {
+            if d.reg.unresolved_bridge_offer(lead, recipient)? {
+                return Err("a prior bridge delivery has not been confirmed".into());
+            }
+        }
+    }
+    Ok(permit)
+}
+
+fn finish_note(d: &Daemon, note: &crate::registry::ReturnNote, acknowledged: bool) {
+    if let Err(e) = d.reg.finish_return_note(note, acknowledged) {
+        eprintln!("demid: handback note receipt: {e}");
+    }
+    d.publish_replayed_row(&note.lead);
+}
+
+fn pump_return_notes(d: &Arc<Daemon>) -> Result<()> {
+    for note in d.reg.queued_returns()? {
+        // Reserve the exact lead-to-director boundary from staging through
+        // receipt. The registry changes queued -> attempting before any IO.
+        let Ok(permit) = route_permit(d, Some(&note.director), &note.lead) else {
+            continue;
+        };
+        let target = {
+            let s = d.deliveries.state.lock().unwrap();
+            match push_target(d, &s, &note.director)? {
+                Some(PushTarget::Bridge(_))
+                    if !s
+                        .bridges
+                        .get(&note.director)
+                        .is_some_and(|b| b.coordination) =>
+                {
+                    // A surviving older extension cannot decode this claim.
+                    // Do not admit or consume the durable note. It is still
+                    // queued; reattach with the matching bridge or retake.
+                    None
+                }
+                target => target,
+            }
+        };
+        let Some(target) = target else {
+            continue;
+        };
+        if !d.reg.begin_return_note(&note)? {
+            continue;
+        }
+        match target {
+            PushTarget::Bridge(tx) => {
+                let parent = note.director.clone();
+                let _ = tx.send(BridgeBatch {
+                    reservation: Reservation {
+                        d: Arc::downgrade(d),
+                        batch: Batch::default(),
+                        permits: RoutePermits::default(),
+                    },
+                    parent,
+                    accepted: false,
+                    return_note: Some((note, permit)),
+                    offer: None,
+                });
+            }
+            PushTarget::Headless => {
+                let d = d.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let (reply, rx) = oneshot::channel();
+                    let accepted = match d.handle(&note.director) {
+                        Ok(h)
+                            if h.tx
+                                .send(Cmd::Deliver {
+                                    text: note.text.clone(),
+                                    requests: Vec::new(),
+                                    source: Some(crate::agent::DeliverySource::Coordination(
+                                        CoordinationNotice {
+                                            director_id: note.director.clone(),
+                                            lead_id: note.lead.clone(),
+                                            kind: if note.decision {
+                                                CoordinationNoticeKind::AnsweredOnce
+                                            } else {
+                                                CoordinationNoticeKind::Handback
+                                            },
+                                        },
+                                    )),
+                                    reply,
+                                })
+                                .is_ok() =>
+                        {
+                            matches!(rx.await, Ok(Ok(())))
+                        }
+                        _ => false,
+                    };
+                    finish_note(&d, &note, accepted);
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pump(d: &Arc<Daemon>) -> Result<()> {
     // Reservations outlive the state guard; dropping one reacquires the lock.
     let mut pushes = Vec::new();
     let mut s = d.deliveries.state.lock().unwrap();
-    let mut groups: HashMap<AgentId, (Vec<DeliveryId>, Vec<RoutedRequest>)> = HashMap::new();
+    type Group = (Vec<DeliveryId>, Vec<RoutedRequest>, RoutePermits);
+    let mut groups: HashMap<AgentId, Group> = HashMap::new();
     'route: for route in s.available_routes(d, RoutePlan::Push)? {
-        let Some(parent) = route.parent else { continue };
         for scope in s.waits.values() {
-            if covers(d, scope, &route.worker)? {
+            if covers_result(d, scope, &route)? {
                 continue 'route;
             }
         }
-        groups.entry(parent).or_default().0.push(route.id);
-    }
-    for (parent, request) in d.reg.pending_request_routes()? {
-        if !s.reserved_requests.contains(&request.request.id) {
-            groups.entry(parent).or_default().1.push(request);
+        let Some(parent) = route.parent else { continue };
+        if let Ok(permit) = route_permit(d, Some(&parent), &route.worker) {
+            let group = groups.entry(parent).or_default();
+            group.0.push(route.id.clone());
+            group.2.deliveries.insert(route.id, permit);
         }
     }
-    let result = groups
-        .into_iter()
-        .try_for_each(|(parent, (ids, requests))| {
-            if let Some(target) = push_target(d, &s, &parent)? {
-                let deliveries = d.reg.load_pending_deliveries(&ids, Some(&parent))?;
-                if !deliveries.is_empty() || !requests.is_empty() {
-                    let batch = Batch {
-                        deliveries,
-                        requests,
-                    };
-                    pushes.push((parent, target, s.reserve(d, batch)));
+    for (parent, request) in d.reg.pending_request_routes()? {
+        if !s.reserved_requests.contains(&request.request.id)
+            && let Ok(permit) = route_permit(d, Some(&parent), &request.request.agent_id)
+        {
+            let group = groups.entry(parent).or_default();
+            group.2.requests.insert(request.request.id.clone(), permit);
+            group.1.push(request);
+        }
+    }
+    let result: Result<()> =
+        groups
+            .into_iter()
+            .try_for_each(|(parent, (ids, requests, permits))| {
+                if let Some(target) = push_target(d, &s, &parent)? {
+                    let deliveries = d.reg.load_pending_deliveries(&ids, Some(&parent))?;
+                    if !deliveries.is_empty() || !requests.is_empty() {
+                        let batch = Batch {
+                            deliveries,
+                            requests,
+                        };
+                        pushes.push((parent, target, s.reserve(d, batch, permits)));
+                    }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
     // Even on a lookup error, send any reservations already staged. A
     // refused bridge send may drop the batch immediately, outside the lock.
     drop(s);
     for (parent, target, reservation) in pushes {
         push_batch(parent, target, reservation);
     }
-    result
+    result?;
+    pump_return_notes(d)
 }
 
 #[cfg(test)]

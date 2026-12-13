@@ -19,6 +19,7 @@ mod send_tests;
 mod stale;
 mod stdio;
 mod stop;
+pub(crate) mod topics;
 
 use control::PendingControl;
 pub use policy::AdmissionRejection;
@@ -46,7 +47,7 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, Timestamp};
 use demi_protocol::interaction::InteractionResponse;
-use demi_protocol::meta::{Origin, ProjectResultProvenance};
+use demi_protocol::meta::{CoordinationNotice, Origin, ProjectResultProvenance};
 use demi_protocol::transcript::Transcript;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
@@ -107,12 +108,20 @@ pub(crate) enum AttachReleaseError {
     ProofUnavailable(String),
 }
 
+pub enum DeliverySource {
+    ProjectResult(ProjectResultProvenance),
+    Coordination(CoordinationNotice),
+}
+
 pub enum Cmd {
     Panel {
         target: crate::panel::Target,
         query: Box<crate::panel::Query>,
     },
-    Admitted(LaunchIntent),
+    Admitted {
+        intent: LaunchIntent,
+        boundary: Option<crate::authority::Permit>,
+    },
     /// RPC admission reports a proven rejection separately from the command's
     /// existing receipt, which can fail or be lost even after a mutation.
     Rpc {
@@ -120,10 +129,11 @@ pub enum Cmd {
         require_eligible: bool,
         rejected: oneshot::Sender<AdmissionRejection>,
     },
-    /// Result push: completes only at a correlated harness receipt.
+    /// Push: completes only at a correlated harness receipt.
     Deliver {
         text: String,
-        provenance: Option<ProjectResultProvenance>,
+        requests: Vec<demi_protocol::interaction::RoutedRequest>,
+        source: Option<DeliverySource>,
         reply: oneshot::Sender<Result<()>>,
     },
     AttachBegin {
@@ -139,6 +149,11 @@ pub enum Cmd {
         mode: SendMode,
         origin: Origin,
         reply: oneshot::Sender<Result<Disposition>>,
+    },
+    /// Scoped owner text sent to this exact director, not to its lead.
+    SendTopic {
+        params: demi_protocol::topics::TopicSendParams,
+        reply: topics::SendReply,
     },
     /// Replies with the texts cleared from the harness's queue.
     Interrupt {
@@ -156,6 +171,7 @@ pub enum Cmd {
         request_id: demi_protocol::ids::RequestId,
         native_id: String,
         response: InteractionResponse,
+        outcome: Option<demi_protocol::authority::ConfirmedOutcome>,
         reply: oneshot::Sender<Result<()>>,
     },
     Stop {
@@ -167,9 +183,7 @@ pub enum Cmd {
         reply: oneshot::Sender<Result<UnparkResult>>,
     },
     /// Retire an idle director before replacing its session.
-    RetireDirector {
-        reply: oneshot::Sender<Result<()>>,
-    },
+    RetireDirector { reply: oneshot::Sender<Result<()>> },
     Resume {
         repair: bool,
         reply: oneshot::Sender<Result<()>>,
@@ -245,6 +259,23 @@ impl Handle {
     pub(crate) fn notification_restored(&self) -> bool {
         self.notification_restored.load(Ordering::Relaxed)
     }
+
+    #[cfg(test)]
+    pub(crate) fn stub_live_writer() -> (Self, mpsc::UnboundedReceiver<Cmd>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                tx,
+                ring: Arc::default(),
+                notification_busy: Arc::default(),
+                notification_restored: Arc::default(),
+                delivery_hold: Arc::default(),
+                rpc_live: Arc::new(AtomicBool::new(true)),
+                done: watch::channel(false).1,
+            },
+            rx,
+        )
+    }
 }
 
 pub fn start(d: Arc<Daemon>, id: AgentId, boot: Boot) -> Handle {
@@ -281,6 +312,7 @@ struct Clearing {
 
 struct AnswerReceipt {
     request_id: demi_protocol::ids::RequestId,
+    outcome: Option<demi_protocol::authority::ConfirmedOutcome>,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -397,6 +429,7 @@ struct Actor {
     awaiting_input: bool,
     /// Prompt ids whose execution might not yet be reflected in run_status.
     pending_prompts: HashSet<String>,
+    launch_coordination: Option<crate::authority::Permit>,
     checking_idle: bool,
     /// Starts only after a fresh harness idle confirmation; never restored
     /// across daemon restarts.
@@ -483,6 +516,7 @@ impl RuntimeFacts<'_> {
                 matches!(
                     p,
                     PendingControl::Prompt { .. }
+                        | PendingControl::Topic(_)
                         | PendingControl::SendPreflight { .. }
                         | PendingControl::CompactionPrompt(_)
                 )
@@ -627,6 +661,7 @@ impl Actor {
             tick_for: None,
             awaiting_input: false,
             pending_prompts: HashSet::new(),
+            launch_coordination: None,
             checking_idle: false,
             idle_since: None,
             removed: false,
@@ -708,6 +743,12 @@ impl Actor {
             let stop_due = self.stopping.as_ref().map(|s| s.deadline);
             // Push must not confuse a prompt awaiting its receipt (or a
             // queued command) with an idle director/tree.
+            if self.launch_coordination.is_some()
+                && (self.conn.is_none()
+                    || (!self.runtime().input_or_driver_busy() && !self.receipts.outstanding()))
+            {
+                self.launch_coordination = None;
+            }
             let runtime = self.runtime();
             self.notification_busy.store(
                 runtime.busy_for_notifications(!rx.is_empty()),
@@ -848,12 +889,34 @@ impl Actor {
                 let panel_available = !fenced && !self.attach.awaiting_hydrate;
                 crate::panel::dispatch(&self.d, target, *query, self.launch, live, panel_available);
             }
-            Cmd::Admitted(_) | Cmd::Rpc { .. } => unreachable!(),
+            Cmd::Admitted { .. } | Cmd::Rpc { .. } => unreachable!(),
             Cmd::Deliver {
-                text,
-                provenance,
+                mut text,
+                requests,
+                source,
                 reply,
-            } => self.deliver(text, provenance, reply).await,
+            } => {
+                if !requests.is_empty() {
+                    let requests = match crate::delivery::live_requests(&self.d, &requests) {
+                        Ok(requests) => requests,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
+                            return;
+                        }
+                    };
+                    if !requests.is_empty() {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&demi_protocol::envelope::format_requests(&requests));
+                    }
+                    if text.is_empty() {
+                        let _ = reply.send(Err("all requests in this offer have closed".into()));
+                        return;
+                    }
+                }
+                self.deliver(text, source, reply).await;
+            }
             Cmd::AttachBegin { force, reply } => self.attach_begin(force, reply).await,
             Cmd::AttachEnd { lease_id, reply } => {
                 // Detach is NOT release; observe the interactive exit now
@@ -876,6 +939,7 @@ impl Actor {
                 origin,
                 reply,
             } => self.send(Prompt { text, mode, origin }, reply).await,
+            Cmd::SendTopic { params, reply } => self.send_topic(params, reply).await,
             Cmd::Interrupt { reply } => {
                 if let Err(e) = self.interrupt(Some(reply), guarded).await {
                     eprintln!("demid: {}: interrupt: {e}", self.id);
@@ -889,6 +953,7 @@ impl Actor {
                 request_id,
                 native_id,
                 response,
+                outcome,
                 reply,
             } => {
                 let claimed = match self.d.reg.claim_request_answer(&request_id) {
@@ -901,9 +966,14 @@ impl Actor {
                 if !claimed {
                     let _ = reply.send(Err("already answered".into()));
                 } else {
-                    self.receipts
-                        .answers
-                        .insert(native_id.clone(), AnswerReceipt { request_id, reply });
+                    self.receipts.answers.insert(
+                        native_id.clone(),
+                        AnswerReceipt {
+                            request_id,
+                            outcome,
+                            reply,
+                        },
+                    );
                     let result = self
                         .write_tagged(
                             HarnessCommand::Respond {

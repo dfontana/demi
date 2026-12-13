@@ -1,12 +1,11 @@
-use super::help::{LeaderAction, LeaderMenu, LeaderState};
+use super::help::{LeaderAction, LeaderMenu, LeaderState, help_key_press};
 use super::host::HostAction;
 use super::message::Severity;
 use super::text::{slash_parts, unquote_path};
 use super::{
-    App, AtState, AttachAtQuit, Confirmation, ConfirmationKind, DirectorCreateDialog,
-    ExternalEditorTarget, Focus, HISTORY, InputOwner, LEADER_TIMEOUT, Listing, NO_AGENT_SELECTED,
-    NO_THINKING_LEVELS, PAGE_ROWS, PendingPicker, PickerIntent, PickerKind, Submission,
-    UNKNOWN_LEADER_KEY, is_slash_command_prefix, may_dequeue, model_query_from_draft,
+    App, AtState, DirectorCreateDialog, ExternalEditorTarget, Focus, HISTORY, InputOwner, Listing,
+    NO_AGENT_SELECTED, NO_THINKING_LEVELS, PAGE_ROWS, PendingPicker, PickerIntent, PickerKind,
+    Submission, is_slash_command_prefix, may_dequeue, model_query_from_draft,
 };
 use crate::editor::{Outcome, SubmitKind};
 use crate::files;
@@ -17,9 +16,8 @@ use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::Role;
 use demi_protocol::control::{AgentCommand, AgentControl, CommandAction, ModelsResult};
-use demi_protocol::daemon::{SendMode, StopMode};
+use demi_protocol::daemon::SendMode;
 use demi_protocol::ids::AgentId;
-use std::collections::hash_map::Entry as MapEntry;
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
@@ -38,8 +36,6 @@ impl App {
         key: KeyEvent,
         worker: Option<&Worker>,
     ) -> Option<HostAction> {
-        let now = Instant::now();
-        self.expire_leader(now);
         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             && (key.code != CrosstermKeyCode::Char(',') || !key.modifiers.is_empty())
         {
@@ -53,13 +49,23 @@ impl App {
         let owner = self.input_owner();
         if key.kind == KeyEventKind::Release {
             self.message.key_released(key);
+            if key.code == CrosstermKeyCode::Enter {
+                self.inbox_enter_released();
+            }
         }
-        // Confirmation needs raw releases to distinguish a held q from two presses.
         if owner == InputOwner::Confirmation {
-            self.confirmation_key(key);
+            if self.outbox.review_open() {
+                self.outbox_key(key);
+            } else {
+                self.confirmation_key(key);
+            }
             return None;
         }
         let key = input_key(key)?;
+        let review_enter = key.kind == KeyEventKind::Press && key.code == CrosstermKeyCode::Enter;
+        let before_request = review_enter
+            .then(|| self.inbox_detail_id().cloned())
+            .flatten();
         if owner != InputOwner::Panel {
             self.transcript_drag = None;
         }
@@ -71,7 +77,10 @@ impl App {
                 self.panel_key(key);
             }
             InputOwner::Message => {
-                self.message_key(key, worker, now);
+                self.message_key(key, worker, Instant::now());
+            }
+            InputOwner::Direct => {
+                self.handle_direct_key(key);
             }
             InputOwner::DirectorCreate => self.director_create_key(key),
             InputOwner::Remove => {
@@ -82,82 +91,119 @@ impl App {
             }
             InputOwner::Picker => self.picker_key(key),
             InputOwner::Help => self.help_key(key),
-            InputOwner::Leader | InputOwner::Pane => {
-                return self.pane_key(key, worker, now, owner == InputOwner::Leader);
+            InputOwner::Desk => {
+                if !self.try_open_leader(key) && !self.try_open_context_help(key) {
+                    self.handle_project_key(key);
+                }
             }
+            InputOwner::Leader => return self.leader_key(key),
+            InputOwner::Pane => self.pane_key(key, worker),
             InputOwner::Confirmation => unreachable!(),
+        }
+        if review_enter
+            && self
+                .inbox_detail_id()
+                .is_some_and(|id| Some(id) != before_request.as_ref())
+        {
+            self.inbox_review_enter(Instant::now());
         }
         None
     }
 
-    fn pane_key(
-        &mut self,
-        key: KeyEvent,
-        worker: Option<&Worker>,
-        now: Instant,
-        leader: bool,
-    ) -> Option<HostAction> {
-        if !leader && matches!(self.focus, Focus::Board | Focus::Artifacts) {
-            if !self.route_global_shortcut(key) {
-                match self.focus {
-                    Focus::Board => self.board_key(key),
-                    Focus::Artifacts => self.artifacts_key(key),
-                    _ => unreachable!(),
-                }
-            }
-            return None;
+    fn pane_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
+        if self.try_open_leader(key) {
+            return;
         }
-        // Esc cancels the whole visible chord, not the editor underneath it.
-        if leader && key.code == CrosstermKeyCode::Esc && is_shortcut_press(key) {
-            self.clear_leader();
-            return None;
+        if self.try_open_context_help(key) {
+            return;
         }
-        if self.route_cancel_input_wait(key)
-            || self.route_alt_up(key)
-            || self.route_interrupt_key(key)
-            || self.route_prompt_stash(key)
-        {
-            return None;
+        if self.active_topic_key(key) {
+            return;
         }
-
-        if leader {
-            return self.leader_key(key, now);
-        }
-        if self.route_global_shortcut(key) {
-            return None;
-        }
-
-        // Space is reserved at a fresh Normal-mode boundary only. Do not
-        // fall back to a leader if an editor in Select mode ignores Space.
-        if key.code == CrosstermKeyCode::Char(' ')
-            && is_shortcut_press(key)
-            && self.global_shortcuts_available()
-        {
-            self.open_leader(LeaderMenu::Root, now);
-            return None;
-        }
-
         let focus = self.focus;
+        if !matches!(focus, Focus::Board | Focus::Artifacts)
+            && (self.route_cancel_input_wait(key)
+                || self.route_alt_up(key)
+                || self.route_interrupt_key(key)
+                || self.route_prompt_stash(key))
+        {
+            return;
+        }
         match focus {
             Focus::Inbox => self.inbox_key(key, worker),
             Focus::Input => self.input_key(key, worker),
-            Focus::Board | Focus::Artifacts => unreachable!("read-only pane already handled"),
+            Focus::Board => self.board_key(key),
+            Focus::Artifacts => self.artifacts_key(key),
             _ if self.shared_key(key) => {}
-            Focus::Transcript => self.transcript_key(key),
+            Focus::Transcript => {
+                if !self.handle_direct_context_key(key) {
+                    self.transcript_key(key);
+                }
+            }
             Focus::Directors | Focus::Projects => self.chat_header_key(key),
         }
         if self.focus != focus {
             self.cancel_chat_intent();
         }
-        None
     }
 
-    fn leader_key(&mut self, key: KeyEvent, now: Instant) -> Option<HostAction> {
+    pub(super) fn try_open_context_help(&mut self, key: KeyEvent) -> bool {
+        if help_key_press(key) && self.global_shortcuts_available() {
+            self.help = true;
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Space starts a chord at a fresh Normal boundary only. The owning
+    /// pane, form, picker or editor gets all other Space events unchanged.
+    pub(super) fn try_open_leader(&mut self, key: KeyEvent) -> bool {
+        if key.code != CrosstermKeyCode::Char(' ')
+            || !key.modifiers.is_empty()
+            || !self.global_shortcuts_available()
+        {
+            return false;
+        }
+        if key.kind == KeyEventKind::Press {
+            self.open_leader(LeaderMenu::Root);
+        }
+        true
+    }
+
+    fn leader_key(&mut self, key: KeyEvent) -> Option<HostAction> {
+        use CrosstermKeyCode as K;
+        if key.code == K::Esc && is_shortcut_press(key) {
+            self.cancel_leader();
+            return None;
+        }
+        if key.kind == KeyEventKind::Press {
+            // Check push data before the action, not only what happened to
+            // be on screen when Space was pressed. Never re-route this key
+            // to a new target, another modal, or the editor if scope drifted.
+            if !self.drain_feed()
+                || self
+                    .leader
+                    .as_ref()
+                    .is_some_and(|leader| leader.anchor != self.leader_anchor())
+                || self.input_owner() != InputOwner::Leader
+            {
+                self.cancel_leader();
+                self.notice(Severity::Warning, "Context changed; command cancelled");
+                return None;
+            }
+            if help_key_press(key) {
+                self.help = true;
+                self.dirty = true;
+                return None;
+            }
+        }
         let leader = self.leader.as_mut()?;
+        let menu = leader.menu;
         if !self.hit_rects.leader.is_empty() && key.modifiers.is_empty() {
             let delta = match key.code {
-                CrosstermKeyCode::Up => -1,
-                CrosstermKeyCode::Down => 1,
+                K::Up => -1,
+                K::Down => 1,
                 _ => 0,
             };
             if delta != 0 {
@@ -166,185 +212,107 @@ impl App {
                 return None;
             }
         }
-        let menu = leader.menu;
-        if !menu.accepts(key) {
+        if key.kind != KeyEventKind::Press {
             return None;
         }
-        match menu.action(key) {
-            Some(LeaderAction::Open(next)) => self.open_leader(next, now),
-            action => {
-                self.clear_leader();
-                if let Some(action) = action {
-                    return self.leader_action(action);
+        if key.code == K::Backspace && key.modifiers.is_empty() {
+            if menu == LeaderMenu::Project {
+                self.key_leave_project_command_target();
+                let anchor = self.leader_anchor();
+                if let Some(leader) = &mut self.leader {
+                    leader.anchor = anchor;
                 }
-                self.notice(Severity::Warning, UNKNOWN_LEADER_KEY);
             }
+            if menu != LeaderMenu::Root {
+                self.open_leader(LeaderMenu::Root);
+            }
+            return None;
+        }
+        let action = menu
+            .bindings()
+            .iter()
+            .find(|binding| is_shortcut_press(key) && key.code == K::Char(binding.key))
+            .map(|binding| binding.action);
+        if let Some(action) = action.filter(|&a| self.leader_action_visible(a)) {
+            if self.leader_action_available(action) {
+                match action {
+                    LeaderAction::Open(LeaderMenu::Project) => {
+                        if self.key_project_target().is_some() {
+                            self.finish_project_command_target();
+                        } else {
+                            self.clear_leader();
+                            self.key_open_project_target();
+                        }
+                    }
+                    LeaderAction::Open(next) => self.open_leader(next),
+                    LeaderAction::Notice => {
+                        let notice = self.leader.as_mut().and_then(|leader| leader.notice.take());
+                        self.clear_leader();
+                        if let Some(notice) = notice {
+                            self.message.open_notice_snapshot(notice);
+                            self.copied_until = None;
+                        }
+                    }
+                    _ => {
+                        self.clear_leader();
+                        // Project commands consume the explicit chooser scope
+                        // only AFTER the destination captured its exact lead.
+                        let result = self.leader_action(action);
+                        if menu == LeaderMenu::Project {
+                            self.key_leave_project_command_target();
+                        }
+                        return result;
+                    }
+                }
+                return None;
+            }
+            self.leader_hint("Command unavailable here".into());
+        } else {
+            let bad = match key.code {
+                K::Char(ch) if !ch.is_control() => format!("{ch}"),
+                other => format!("{other}"),
+            };
+            self.leader_hint(format!("No command for {} {bad}", menu.prefix()));
         }
         None
     }
 
+    fn leader_hint(&mut self, hint: String) {
+        if let Some(leader) = &mut self.leader {
+            leader.hint = Some(hint);
+            leader.scroll = 0;
+            self.dirty = true;
+        }
+    }
+
     pub(super) fn global_shortcuts_available(&self) -> bool {
+        if self.key_desk_is_open() {
+            return !self.key_desk_topic_entry_active();
+        }
         match self.focus {
             Focus::Input => self.editor.accepts_global_shortcuts(),
             Focus::Inbox => {
                 self.inbox.awaiting_custom_step.is_none()
-                    && (!self.inbox_editor_active() || self.inbox.editor.accepts_global_shortcuts())
+                    && !self.key_inbox_uses_space()
+                    && !self.inbox_editor_active()
             }
             _ => true,
         }
     }
 
-    fn route_global_shortcut(&mut self, key: KeyEvent) -> bool {
-        if !self.global_shortcuts_available() || !key.modifiers.is_empty() {
-            return false;
-        }
-        // Consume repeats without opening an overlay or falling back to the editor.
-        match key.code {
-            CrosstermKeyCode::Char('q') => {
-                if is_shortcut_press(key) {
-                    self.quit_confirmation = Some(Confirmation::new(
-                        ConfirmationKind::Quit(self.attach_at_quit()),
-                        Some(Instant::now()),
-                    ));
-                    self.dirty = true;
-                }
-            }
-            CrosstermKeyCode::Char('m') if self.message.available() => {
-                if is_shortcut_press(key)
-                    && !self.expire_message(Instant::now())
-                    && self.message.open()
-                {
-                    self.copied_until = None;
-                    self.dirty = true;
-                }
-            }
-            _ => return false,
-        }
-        true
-    }
-
-    fn attach_at_quit(&self) -> Option<AttachAtQuit> {
-        let action = self.action.as_ref()?;
-        Some(AttachAtQuit {
-            id: action.agent.clone(),
-            name: self.agent_name(&action.agent),
-            phase: action.attach_phase()?,
-        })
-    }
-
-    pub(super) fn refresh_confirmation(&mut self) {
-        let Some(confirm) = &self.quit_confirmation else {
-            return;
-        };
-        match &confirm.kind {
-            ConfirmationKind::Quit(previous) => {
-                let current = self.attach_at_quit();
-                if *previous != current {
-                    let last_q = confirm.last_q;
-                    self.quit_confirmation =
-                        Some(Confirmation::new(ConfirmationKind::Quit(current), last_q));
-                    self.dirty = true;
-                }
-            }
-            ConfirmationKind::Kill {
-                id,
-                name,
-                lifecycle,
-            } => {
-                if !self.link.connected
-                    || self.selected.as_ref() != Some(id)
-                    || !self.agents.iter().any(|row| {
-                        &row.id == id && &row.name == name && &row.lifecycle == lifecycle
-                    })
-                {
-                    self.quit_confirmation = None;
-                    self.dirty = true;
-                }
-            }
-            ConfirmationKind::InterruptTree(job) => {
-                if !self.link.connected
-                    || self.selected.as_ref() != Some(&job.root)
-                    || !self
-                        .agents
-                        .iter()
-                        .any(|row| row.id == job.root && row.name == job.name)
-                {
-                    self.quit_confirmation = None;
-                    self.dirty = true;
-                }
-            }
-        }
-    }
-
-    fn confirmation_key(&mut self, key: KeyEvent) {
-        self.refresh_confirmation();
-        let Some(confirm) = &mut self.quit_confirmation else {
-            return;
-        };
-        if !key.modifiers.is_empty() {
-            return;
-        }
-        if key.kind == KeyEventKind::Press {
-            confirm.pressed_accept = false;
-            if matches!(
-                key.code,
-                CrosstermKeyCode::Esc | CrosstermKeyCode::Char('n')
-            ) {
-                self.cancel_confirmation();
-                return;
-            }
-        }
-        let visible = !confirm.accept.is_empty();
-        let accept = match (&confirm.kind, key.code, key.kind) {
-            (ConfirmationKind::Quit(_), CrosstermKeyCode::Char('q'), KeyEventKind::Release) => {
-                confirm.last_q = None;
-                false
-            }
-            (ConfirmationKind::Quit(_), CrosstermKeyCode::Char('q'), kind) => {
-                confirm.press_q(Instant::now(), kind == KeyEventKind::Repeat) && visible
-            }
-            (ConfirmationKind::Kill { .. }, CrosstermKeyCode::Char('y'), KeyEventKind::Press)
-            | (ConfirmationKind::InterruptTree(_), CrosstermKeyCode::Enter, KeyEventKind::Press) => {
-                visible
-            }
-            _ => false,
-        };
-        if accept {
-            self.accept_confirmation();
-        }
-    }
-
-    pub(super) fn accept_confirmation(&mut self) {
-        self.refresh_confirmation();
-        let mutation_pending = self.mutation_pending();
-        if let Some(confirm) = self.quit_confirmation.take_if(|confirm| {
-            !confirm.accept.is_empty()
-                && (!mutation_pending || matches!(confirm.kind, ConfirmationKind::Quit(_)))
-        }) {
-            match confirm.kind {
-                ConfirmationKind::Quit(_) => self.quit = true,
-                ConfirmationKind::Kill { id, name, .. } => {
-                    let work = self.stop_work(id, StopMode::Kill);
-                    self.queue_lifecycle(work, format!("Killing {name}…"));
-                }
-                ConfirmationKind::InterruptTree(job) => self.queue_tree(job),
-            }
-            self.dirty = true;
-        }
-    }
-
-    pub(super) fn cancel_confirmation(&mut self) {
-        if let Some(Confirmation {
-            kind: ConfirmationKind::Kill { name, .. },
-            ..
-        }) = self.quit_confirmation.take()
-        {
-            self.notice(Severity::Info, format!("Kill {name} cancelled"));
-        }
-        self.dirty = true;
-    }
-
     fn route_cancel_input_wait(&mut self, key: KeyEvent) -> bool {
+        if key.code == CrosstermKeyCode::Esc
+            && is_shortcut_press(key)
+            && self
+                .popup
+                .pending_picker
+                .as_ref()
+                .is_some_and(|p| matches!(p.intent, PickerIntent::LeaderModel(_)))
+        {
+            self.popup.pending_picker = None;
+            self.notice(Severity::Info, "Picker closed; draft retained");
+            return true;
+        }
         if self.focus != Focus::Input
             || key.code != CrosstermKeyCode::Esc
             || !key.modifiers.is_empty()
@@ -391,6 +359,10 @@ impl App {
             && key.code == CrosstermKeyCode::Up
             && !matches!(self.focus, Focus::Inbox | Focus::Board)
         {
+            if self.topic_id().is_some() {
+                self.notice(Severity::Info, "Review the director’s queue in General");
+                return true;
+            }
             match self.selected.clone() {
                 // Nothing of the owner's queued: clearing would only requeue the rest.
                 Some(id)
@@ -419,11 +391,7 @@ impl App {
     pub(super) fn interrupt_target(&self) -> Option<&AgentId> {
         match self.focus {
             Focus::Board => None,
-            Focus::Inbox => self
-                .inbox
-                .requests
-                .get(self.inbox.index)
-                .map(|r| &r.agent_id),
+            Focus::Inbox => self.key_inbox_request().map(|r| &r.agent_id),
             _ => self.selected.as_ref(),
         }
     }
@@ -448,11 +416,22 @@ impl App {
 
     fn help_key(&mut self, key: KeyEvent) {
         match key.code {
-            CrosstermKeyCode::Esc | CrosstermKeyCode::Enter | CrosstermKeyCode::Char('?' | 'q') => {
+            CrosstermKeyCode::Esc | CrosstermKeyCode::Char('?')
+                if key.kind == KeyEventKind::Press =>
+            {
                 self.help = false;
                 self.help_scroll = 0;
+                if key.code == CrosstermKeyCode::Esc {
+                    self.cancel_leader();
+                }
             }
-            // The narrow overlay is one scrolling column.
+            CrosstermKeyCode::Char(' ') if is_shortcut_press(key) => {
+                self.help = false;
+                self.help_scroll = 0;
+                if self.leader.is_none() {
+                    self.try_open_leader(key);
+                }
+            }
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
                 self.help_scroll = self.help_scroll.saturating_add(1);
             }
@@ -464,7 +443,7 @@ impl App {
     }
 
     fn picker_key(&mut self, key: KeyEvent) {
-        if self.model_picker_query_key(key) {
+        if self.cancel_drifted_leader_model() || self.model_picker_query_key(key) {
             return;
         }
         let Some(picker) = self.popup.picker.as_mut() else {
@@ -506,7 +485,7 @@ impl App {
                         id: picker.agent,
                         model,
                         thinking,
-                        revision: Some(picker.revision),
+                        revision: picker.leader_scope.is_none().then_some(picker.revision),
                     },
                     status,
                 );
@@ -544,6 +523,11 @@ impl App {
         let Some(picker) = self.popup.picker.as_mut() else {
             return;
         };
+        if picker.leader_scope.is_some() {
+            picker.set_query(query);
+            self.dirty = true;
+            return;
+        }
         let draft = format!("/model {query}");
         picker.set_query(query);
         if self.editor.text() != draft {
@@ -555,6 +539,9 @@ impl App {
     }
 
     pub(super) fn paste_model_picker_query(&mut self, text: &str) {
+        if self.cancel_drifted_leader_model() {
+            return;
+        }
         let Some(picker) = self
             .popup
             .picker
@@ -570,40 +557,58 @@ impl App {
     }
 
     pub(super) fn shared_key(&mut self, key: KeyEvent) -> bool {
-        match key.code {
-            CrosstermKeyCode::Tab => self.cycle_focus(),
-            CrosstermKeyCode::BackTab => self.cycle_thinking(),
-            CrosstermKeyCode::Char('?') => self.help = true,
-            CrosstermKeyCode::Char('i') => self.focus_input(),
+        use CrosstermKeyCode as K;
+        match (key.code, key.modifiers) {
+            (K::Tab, KeyModifiers::NONE) => self.cycle_focus(false),
+            (K::BackTab, KeyModifiers::NONE | KeyModifiers::SHIFT)
+            | (K::Tab, KeyModifiers::SHIFT) => self.cycle_focus(true),
+            (K::Char('i'), KeyModifiers::NONE) => self.focus_input(),
             _ => return false,
         }
         true
     }
 
-    fn open_leader(&mut self, menu: LeaderMenu, now: Instant) {
+    fn open_leader(&mut self, menu: LeaderMenu) {
+        let (anchor, notice) = self.leader.take().map_or_else(
+            || {
+                let notice = self.message.notice_snapshot(Instant::now());
+                (self.leader_anchor(), notice)
+            },
+            |leader| (leader.anchor, leader.notice),
+        );
         self.leader = Some(LeaderState {
             menu,
-            deadline: now + LEADER_TIMEOUT,
+            anchor,
+            notice,
             scroll: 0,
+            hint: None,
         });
         self.hit_rects.leader = Default::default();
+        self.cancel_chat_intent();
         self.dirty = true;
+    }
+
+    pub(super) fn finish_project_command_target(&mut self) {
+        if self.key_project_target().is_some() {
+            self.open_leader(LeaderMenu::Project);
+        }
+    }
+
+    fn cancel_leader(&mut self) {
+        if self
+            .leader
+            .as_ref()
+            .is_some_and(|leader| leader.menu == LeaderMenu::Project)
+        {
+            self.key_leave_project_command_target();
+        }
+        self.clear_leader();
     }
 
     pub(super) fn clear_leader(&mut self) {
-        self.leader = None;
-        self.hit_rects.leader = Default::default();
-        self.dirty = true;
-    }
-
-    /// Expire a pending leader prefix. The event loop calls this while idle,
-    /// and key handling checks it too so the first post-timeout key is normal.
-    pub(super) fn expire_leader(&mut self, now: Instant) -> bool {
-        if self.leader.is_some_and(|leader| now >= leader.deadline) {
-            self.clear_leader();
-            true
-        } else {
-            false
+        if self.leader.take().is_some() {
+            self.hit_rects.leader = Default::default();
+            self.dirty = true;
         }
     }
 
@@ -703,130 +708,136 @@ impl App {
         self.dirty = true;
     }
 
+    pub(super) fn has_addressed_chat(&self) -> bool {
+        matches!(
+            self.focus,
+            Focus::Transcript | Focus::Input | Focus::Directors | Focus::Projects
+        ) && self
+            .selected
+            .as_ref()
+            .is_some_and(|id| self.agents.iter().any(|row| &row.id == id))
+            && !self.panels.active()
+            && !self.key_desk_is_open()
+    }
+
+    pub(super) fn leader_action_visible(&self, action: LeaderAction) -> bool {
+        use LeaderAction as A;
+        // An agent hidden behind a read-only reader or Inbox is not an
+        // actionable recipient, even if its ID is still stored in `selected`.
+        if matches!(self.focus, Focus::Board | Focus::Artifacts | Focus::Inbox) {
+            return matches!(
+                action,
+                A::Desk
+                    | A::Directors
+                    | A::Inbox
+                    | A::Updates
+                    | A::Issues
+                    | A::Quit
+                    | A::Open(LeaderMenu::Boards | LeaderMenu::Chat)
+                    | A::RepoBoards
+                    | A::Notice
+            );
+        }
+        match action {
+            A::WorkDirectly | A::SetAside if self.key_owner_handles_project() => false,
+            A::HandBack => self.key_owner_handles_project(),
+            A::CheckHandler => self.key_project_status_label().is_some(),
+            A::Open(LeaderMenu::Agent | LeaderMenu::Tree) if self.key_desk_is_open() => false,
+            _ => true,
+        }
+    }
+
+    pub(super) fn leader_action_available(&self, action: LeaderAction) -> bool {
+        use LeaderAction as A;
+        let addressed = self.has_addressed_chat();
+        let current = self.link.connected
+            && !self.link.snapshot_inflight
+            && (!self.authoritative_snapshot_received || self.link.state == super::Link::Up);
+        match action {
+            A::Open(LeaderMenu::Agent | LeaderMenu::Tree) | A::Latest => addressed,
+            A::Board => self.key_board_target().is_some(),
+            A::Open(LeaderMenu::Project) => {
+                self.key_project_target().is_some() || self.has_projects_control()
+            }
+            A::Directors | A::Issues | A::Quit | A::RepoBoards | A::Open(_) => true,
+            A::Inbox => self.focus != Focus::Inbox,
+            A::Notice => self
+                .leader
+                .as_ref()
+                .is_some_and(|leader| leader.notice.is_some()),
+            A::ToggleActivity => self.focus == Focus::Transcript && self.chat_transcript_selected(),
+            A::Identity | A::Active => addressed && self.key_integrated_action_available(action),
+            A::Model | A::Thinking => addressed && current && !self.mutation_pending(),
+            A::Mcp => {
+                addressed && current && self.key_chat_controls_visible() && self.key_mcp_available()
+            }
+            A::Stash => {
+                addressed && self.key_chat_controls_visible() && self.editor_agent == self.selected
+            }
+            A::Desk
+            | A::Updates
+            | A::LookAtLead
+            | A::NewTopic
+            | A::WorkDirectly
+            | A::HandBack
+            | A::CheckHandler
+            | A::SetAside
+            | A::SetAsideList
+            | A::Workspace => self.key_integrated_action_available(action),
+            A::Artifacts | A::Review => self.key_project_reader_available(action),
+            A::Agent(operation) => {
+                addressed && current && self.key_agent_action_available(operation)
+            }
+            A::Tree(_) => addressed && current,
+        }
+    }
+
     fn leader_action(&mut self, action: LeaderAction) -> Option<HostAction> {
-        match (action, self.selected.clone()) {
-            (
-                LeaderAction::Attach
-                | LeaderAction::Review
-                | LeaderAction::Park
-                | LeaderAction::Kill
-                | LeaderAction::Resume,
-                None,
-            ) => {
-                self.notice(Severity::Warning, NO_AGENT_SELECTED);
-                None
-            }
-            (LeaderAction::Attach, Some(id)) => Some(HostAction::Attach(id)),
-            (LeaderAction::Review, Some(id)) => {
-                let workspace = self
-                    .agents
-                    .iter()
-                    .find(|row| {
-                        row.id == id
-                            && row.workspace_project_lead.as_ref() == Some(&id)
-                            && row.workspace_creator.as_ref() == Some(&id)
-                    })
-                    .and_then(|row| row.workspace_id.clone());
-                if let Some(workspace) = workspace {
-                    Some(HostAction::Review(id, workspace))
-                } else {
-                    self.notice(
-                        Severity::Warning,
-                        "Select the original managed project lead",
-                    );
-                    None
-                }
-            }
-            (LeaderAction::NewDirector, _) => {
-                self.open_director_create();
-                None
-            }
-            (LeaderAction::Directors | LeaderAction::Projects, _) => {
-                if self.global_shortcuts_available() {
-                    self.open_chat_shortcut(action == LeaderAction::Directors);
-                }
-                None
-            }
-            (LeaderAction::Park, Some(id)) => {
-                let status = format!("Parking {}…", self.agent_name(&id));
-                let work = self.stop_work(id, StopMode::Park);
-                self.queue_lifecycle(work, status);
-                None
-            }
-            (LeaderAction::Wake, _) => {
-                self.invoke_wake();
-                None
-            }
-            (LeaderAction::Kill, Some(id)) => {
-                if !self.link.connected {
-                    self.notice(Severity::Warning, "Cannot kill while offline");
-                } else if let Some(row) = self.agents.iter().find(|row| row.id == id) {
-                    self.quit_confirmation = Some(Confirmation::new(
-                        ConfirmationKind::Kill {
-                            id,
-                            name: row.name.clone(),
-                            lifecycle: row.lifecycle.clone(),
-                        },
-                        None,
-                    ));
-                    self.dirty = true;
-                } else {
-                    self.notice(
-                        Severity::Warning,
-                        "The selected agent is no longer available",
-                    );
-                }
-                None
-            }
-            (LeaderAction::Delete, _) => {
-                self.open_remove();
-                None
-            }
-            (LeaderAction::Resume, Some(id)) => {
-                let status = format!("Resuming {}…", self.agent_name(&id));
-                self.queue_lifecycle(
-                    Work::Resume {
-                        ids: vec![id],
-                        repair: true,
-                    },
-                    status,
-                );
-                None
-            }
-            (LeaderAction::Artifacts, _) => {
-                self.open_artifacts();
-                None
-            }
-            (LeaderAction::Board, _) => {
-                self.open_board();
-                None
-            }
-            (LeaderAction::RepoBoards, _) => {
-                self.transcript_drag = None;
-                self.board.open_repos();
-                self.dismiss_pickers();
-                self.focus = Focus::Board;
-                self.dirty = true;
-                None
-            }
-            (LeaderAction::Issues, _) => {
-                if self.global_shortcuts_available() {
-                    self.open_issues();
-                }
-                None
-            }
-            (LeaderAction::Inbox, _) => {
+        use LeaderAction as A;
+        match action {
+            A::Directors => self.open_director_picker(),
+            A::Inbox => {
                 if self.focus != Focus::Inbox {
                     self.open_inbox();
                 }
-                None
             }
-            (LeaderAction::Tree(operation), _) => {
-                self.invoke_tree(operation);
-                None
+            A::Issues => self.open_issues(),
+            A::ToggleActivity => self.toggle_chat(),
+            A::Quit => self.key_open_exit(),
+            A::Latest => {
+                if !self.jump_topic_to_latest() {
+                    self.rearm_project_tail();
+                    self.transcript.view.focused = None;
+                    self.transcript.view.scroll = self.transcript.previous_max;
+                    self.dirty = true;
+                }
             }
-            (LeaderAction::Open(_), _) => unreachable!("submenu handled before action dispatch"),
+            A::Model => self.open_leader_model_picker(),
+            A::Thinking => self.cycle_thinking(),
+            A::Mcp => self.key_open_mcp(),
+            A::Stash => self.key_open_stash(),
+            A::Board => self.key_open_agent_board(),
+            A::RepoBoards => self.key_open_repo_boards(),
+            A::Artifacts | A::Review => return self.key_project_reader(action),
+            A::Agent(operation) => self.key_agent_action(operation),
+            A::Tree(operation) => self.invoke_tree(operation),
+            A::Desk
+            | A::Updates
+            | A::Identity
+            | A::Active
+            | A::LookAtLead
+            | A::NewTopic
+            | A::WorkDirectly
+            | A::HandBack
+            | A::CheckHandler
+            | A::SetAside
+            | A::SetAsideList
+            | A::Workspace => {
+                self.key_integrated_action(action);
+            }
+            A::Open(_) | A::Notice => unreachable!("handled with the leader state"),
         }
+        None
     }
 
     fn board_key(&mut self, key: KeyEvent) {
@@ -867,39 +878,6 @@ impl App {
         }
     }
 
-    pub(super) fn open_board(&mut self) {
-        let Some(row) = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.agents.iter().find(|row| &row.id == id))
-        else {
-            self.notice(Severity::Warning, NO_AGENT_SELECTED);
-            return;
-        };
-        self.transcript_drag = None;
-        self.board.open(row.id.clone(), row.name.clone());
-        self.dismiss_pickers();
-        self.focus = Focus::Board;
-        self.dirty = true;
-    }
-
-    #[cfg(test)]
-    pub(super) fn kill_armed(&self) -> bool {
-        matches!(
-            self.quit_confirmation.as_ref().map(|confirm| &confirm.kind),
-            Some(ConfirmationKind::Kill { .. })
-        )
-    }
-
-    fn stop_work(&self, id: AgentId, mode: StopMode) -> Work {
-        let before = self
-            .agents
-            .iter()
-            .find(|a| a.id == id)
-            .map(|a| a.lifecycle.clone());
-        Work::Stop { id, mode, before }
-    }
-
     fn transcript_key(&mut self, key: KeyEvent) {
         match key.code {
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
@@ -914,7 +892,6 @@ impl App {
                 self.dirty = true;
             }
             CrosstermKeyCode::Char(',') if is_shortcut_press(key) => self.previous_block(),
-            CrosstermKeyCode::Char('v') if is_shortcut_press(key) => self.toggle_chat(),
             CrosstermKeyCode::Enter if is_shortcut_press(key) => self.enter_chat_block(),
             CrosstermKeyCode::Char('i') => self.focus_input(),
             _ => {}
@@ -932,44 +909,26 @@ impl App {
         {
             return false;
         }
-        // The stash shortcut takes precedence over a pending leader and
-        // must not reach a pending command in the inbox editor.
-        self.clear_leader();
-        if self.focus != Focus::Input || key.kind != KeyEventKind::Press {
-            return true;
+        // Modifier alias for the immediate operation from the composer;
+        // frontmost modals (including a leader prefix) own their keys first.
+        if self.focus == Focus::Input && key.kind == KeyEventKind::Press {
+            self.key_stash_current_prompt();
         }
-        let Some(id) = self.editor_agent.clone() else {
-            self.notice(Severity::Warning, NO_AGENT_SELECTED);
-            return true;
-        };
-        match self.prompt_stashes.entry(id) {
-            MapEntry::Occupied(stash) if self.editor.text().is_empty() => {
-                self.editor.restore_prompt(stash.remove());
-            }
-            MapEntry::Occupied(_) => {
-                self.notice(
-                    Severity::Warning,
-                    "Empty the editor to restore the stash; both drafts kept",
-                );
-                return true;
-            }
-            MapEntry::Vacant(slot) => {
-                let Some(prompt) = self.editor.stash_prompt() else {
-                    self.notice(Severity::Info, "Nothing to stash");
-                    return true;
-                };
-                slot.insert(prompt);
-            }
-        }
-        self.editor_revision += 1;
-        self.history_pos = None;
-        self.reset_popup_choice();
-        self.dirty = true;
         true
     }
 
     pub(super) fn input_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {
+        if self.topic_input_key(event, worker) {
+            return;
+        }
         self.popup.path_tab_wait = None;
+        if event.kind == KeyEventKind::Press
+            && event.code == CrosstermKeyCode::Enter
+            && !event.modifiers.contains(KeyModifiers::SHIFT)
+            && self.inspect_unconfirmed_chat()
+        {
+            return;
+        }
         if self.route_input_history(event) {
             return;
         }
@@ -980,14 +939,16 @@ impl App {
         {
             return;
         }
-        self.input_editor_key(event, worker);
+        if !matches!(
+            event.code,
+            CrosstermKeyCode::Tab | CrosstermKeyCode::BackTab
+        ) || !self.shared_key(event)
+        {
+            self.input_editor_key(event, worker);
+        }
     }
 
     fn route_input_history(&mut self, event: KeyEvent) -> bool {
-        if event.code == CrosstermKeyCode::BackTab {
-            self.cycle_thinking();
-            return true;
-        }
         event.modifiers.is_empty()
             && matches!(event.code, CrosstermKeyCode::Up | CrosstermKeyCode::Down)
             && self.recall_history(event.code == CrosstermKeyCode::Up)
@@ -1012,7 +973,7 @@ impl App {
         let matches = match state {
             AtState::Ready(matches) if !matches.is_empty() => matches,
             // Nothing to choose yet: Enter sends the text as typed.
-            _ if event.code == CrosstermKeyCode::Tab => {
+            _ if event.code == CrosstermKeyCode::Tab && event.modifiers.is_empty() => {
                 self.popup.path_tab_wait = self
                     .selected
                     .clone()
@@ -1166,7 +1127,9 @@ impl App {
                         {
                             // Enter before choices are visible cannot select one.
                         }
-                        PickerIntent::Model => self.submit_input(submission),
+                        PickerIntent::Model | PickerIntent::LeaderModel(_) => {
+                            self.submit_input(submission)
+                        }
                         _ => pending.intent = PickerIntent::Submit(submission),
                     }
                 } else {
@@ -1214,7 +1177,19 @@ impl App {
         true
     }
 
-    pub(super) fn submit_input(&mut self, submission: Submission) {
+    pub(super) fn submit_input(&mut self, mut submission: Submission) {
+        if self.block_unconfirmed_submission(&submission) {
+            return;
+        }
+        let Some(current) = self.direct_send_fence(&submission.id) else {
+            return;
+        };
+        if submission.authority_checked && submission.authority != current {
+            self.notice(Severity::Warning, "Project authority changed; draft kept");
+            return;
+        }
+        submission.authority = current;
+        submission.authority_checked = true;
         let text = &submission.text;
         let id = &submission.id;
         if text.trim_start().starts_with('!') {
@@ -1279,7 +1254,7 @@ impl App {
         match command.action {
             CommandAction::NativePanel => self.begin_panel(submission.id, &command.name, arguments),
             CommandAction::Prompt => {
-                submission.consume = super::ConsumeDraft::OnAdmission;
+                submission.catalogued_prompt = true;
                 self.queue(Work::Send(submission));
             }
             CommandAction::AttachOnly => {
@@ -1386,25 +1361,40 @@ impl App {
         }
     }
 
-    /// Tab visits each visible header control independently, then Inbox and Input.
-    fn cycle_focus(&mut self) {
-        self.focus = match self.focus {
-            Focus::Transcript if self.has_directors_control() => Focus::Directors,
-            Focus::Transcript | Focus::Directors if self.has_projects_control() => Focus::Projects,
-            Focus::Transcript | Focus::Directors | Focus::Projects
-                if !self.inbox.requests.is_empty() =>
-            {
-                self.open_inbox();
+    /// Both directions use the same list; hidden controls are skipped.
+    fn cycle_focus(&mut self, backwards: bool) {
+        if matches!(self.focus, Focus::Board | Focus::Artifacts) {
+            return;
+        }
+        let ring = [
+            (Focus::Transcript, true),
+            (Focus::Directors, self.has_directors_control()),
+            (Focus::Projects, self.has_projects_control()),
+            (Focus::Inbox, !self.inbox.requests.is_empty()),
+            (Focus::Input, true),
+        ];
+        let i = ring
+            .iter()
+            .position(|&(focus, _)| focus == self.focus)
+            .unwrap_or(0);
+        for step in 1..ring.len() {
+            let index = (i + if backwards { ring.len() - step } else { step }) % ring.len();
+            let (focus, available) = ring[index];
+            if available {
+                if focus == Focus::Inbox {
+                    self.open_inbox();
+                } else {
+                    self.focus = focus;
+                }
+                self.dirty = true;
                 return;
             }
-            Focus::Transcript | Focus::Directors | Focus::Projects | Focus::Inbox => Focus::Input,
-            Focus::Input | Focus::Board | Focus::Artifacts => Focus::Transcript,
-        };
+        }
     }
 
     /// Focus the input ready to type, as `i` promises: an input left in
     /// Normal or Select mode is put back in Insert, as Helix's `i` would.
-    fn focus_input(&mut self) {
+    pub(super) fn focus_input(&mut self) {
         self.focus = Focus::Input;
         if !self.editor.is_inserting() {
             self.editor.handle_key(KeyEvent::new(
@@ -1448,22 +1438,79 @@ impl App {
         true
     }
 
-    /// Shift+tab, as in Pi: move the selected agent to its next thinking level.
+    pub(super) fn can_show_leader_model(&self) -> bool {
+        self.has_addressed_chat()
+            && self.global_shortcuts_available()
+            && self.input_owner() == InputOwner::Pane
+            && self.action.is_none()
+    }
+
+    fn open_leader_model_picker(&mut self) {
+        if !self.can_show_leader_model() {
+            return;
+        }
+        let Some(agent) = self.selected.clone() else {
+            return;
+        };
+        let pending = PendingPicker {
+            agent: agent.clone(),
+            revision: self.editor_revision,
+            intent: PickerIntent::LeaderModel(self.leader_anchor()),
+        };
+        if self.queue(Work::Models {
+            id: agent,
+            kind: PickerKind::Model,
+            revision: Some(pending.revision),
+            cycle: false,
+        }) {
+            self.popup.pending_picker = Some(pending);
+        }
+    }
+
+    /// Do not apply a model from a search opened for a changed scope. This
+    /// press continues to belong to the picker, not the composer underneath.
+    fn cancel_drifted_leader_model(&mut self) -> bool {
+        if self
+            .popup
+            .picker
+            .as_ref()
+            .is_none_or(|p| p.leader_scope.is_none())
+        {
+            return false;
+        }
+        if self.drain_feed()
+            && self.popup.picker.as_ref().is_some_and(|p| {
+                p.leader_scope
+                    .as_ref()
+                    .is_some_and(|scope| self.leader_anchor() == *scope)
+                    && self.editor_revision == p.revision
+            })
+        {
+            return false;
+        }
+        self.popup.picker = None;
+        self.notice(
+            Severity::Warning,
+            "Context changed; picker closed and draft retained",
+        );
+        true
+    }
+
+    /// Space c t: move the addressed agent to its next thinking level.
     fn cycle_thinking(&mut self) {
         let Some(id) = self.selected.clone() else {
             self.notice(Severity::Warning, NO_AGENT_SELECTED);
             return;
         };
-        let status = format!("Cycling {}'s thinking level…", self.agent_name(&id));
-        self.queue_lifecycle(
-            Work::Models {
-                id,
-                kind: PickerKind::Thinking,
-                revision: None,
-                cycle: true,
-            },
-            status,
-        );
+        let scope = self.leader_anchor();
+        if self.queue(Work::Models {
+            id: id.clone(),
+            kind: PickerKind::Thinking,
+            revision: None,
+            cycle: true,
+        }) {
+            self.popup.pending_thinking_cycle = Some((id, scope));
+        }
     }
 
     pub(super) fn apply_next_thinking(

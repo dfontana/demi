@@ -13,6 +13,7 @@ pub use agent_client_protocol_schema::v1 as acp;
 pub mod agent;
 pub mod artifact;
 pub mod attach;
+pub mod authority;
 pub mod board;
 pub mod cache;
 pub mod chat;
@@ -32,6 +33,7 @@ pub mod panel;
 pub mod project;
 #[cfg(feature = "codegen")]
 pub mod schema;
+pub mod topics;
 pub mod transcript;
 #[cfg(feature = "codegen")]
 pub mod ts;

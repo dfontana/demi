@@ -1,0 +1,513 @@
+//! Responsive chrome witnesses built from normalized protocol rows only.
+
+use super::host::{DeskRead, DeskReadResult};
+use super::test_support::row;
+use super::*;
+use crate::worker::Completion;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
+use demi_protocol::agent::RunStatus;
+use demi_protocol::authority::{ProjectAuthority, ProjectHandler};
+use demi_protocol::ids::Timestamp;
+use demi_protocol::topics::{ProjectTopic, ProjectUpdate, ProjectUpdatesParams, TopicScope};
+use demi_render::model::{Item, ItemBody};
+use ratatui::backend::TestBackend;
+use ratatui::style::{Color, Modifier};
+use serde_json::json;
+
+fn fixture() -> App {
+    let mut director = row("root");
+    director.role = Role::Director;
+    director.name = "Demi".into();
+    director.model = Some("openai/gpt-6.3-astra".into());
+    director.thinking = Some("high".into());
+    director.status = RunStatus::Thinking;
+    director.usage = serde_json::from_value(json!({
+        "input":84102,"output":5234,"cacheRead":17834,"cacheWrite":872,
+        "costUsd":3.4217,"at":32760000,"context":{"window":200000,"used":42000,"percent":21.0}
+    }))
+    .unwrap();
+    director
+        .extension_status
+        .insert("mcp".into(), "MCP 2 on".into());
+    let mut west = row("west");
+    west.name = "atlas-csv-compatibility-west-migration-review".into();
+    west.parent_id = Some(director.id.clone());
+    west.depth = 1;
+    west.status = RunStatus::WaitingInput;
+    west.model = Some("openai/gpt-6.2-sol".into());
+    west.thinking = Some("xhigh".into());
+    west.workspace_stale = true;
+    west.jj_workspace = Some("demi-atlas-west".into());
+    west.workspace_id = Some("workspace-west".into());
+    west.cwd = "/examples/repositories/atlas/workspaces/long-west-name".into();
+    let mut east = west.clone();
+    east.id = "east".into();
+    east.name = "atlas-csv-compatibility-east-migration-review".into();
+    east.status = RunStatus::Tool;
+    let mut leaf = row("vale");
+    leaf.name = "Vale".into();
+    leaf.parent_id = Some(west.id.clone());
+    leaf.depth = 2;
+    leaf.status = RunStatus::Tool;
+    let mut app = App {
+        agents: vec![director, west, east, leaf],
+        selected: Some("root".into()),
+        editor_agent: Some("root".into()),
+        focus: Focus::Input,
+        link: LinkState {
+            connected: true,
+            state: Link::Up,
+            ..LinkState::default()
+        },
+        reduce_motion: false,
+        ..App::default()
+    };
+    app.inbox.requests.push(serde_json::from_value(json!({
+        "id":"rq-1", "agentId":"west", "createdAt":1, "nativeId":"r1",
+        "body":{"kind":"elicitation","request":{"mode":"form","sessionId":"s","message":"Keep both versions?","requestedSchema":{"type":"object","properties":{}}}}
+    })).unwrap());
+    app.editor.set_text("Which readers still use total?");
+    app.transcript.agent = app.selected.clone();
+    app.transcript.hydration = Hydration::Ready(None);
+    app.transcript.view = TranscriptView::new(vec![
+        Item {
+            id: 0,
+            rev: 0,
+            body: ItemBody::User("Can we show the preview at noon?".into()),
+        },
+        Item {
+            id: 1,
+            rev: 0,
+            body: ItemBody::Assistant("I'll check with the migration leads.".into()),
+        },
+    ]);
+    app
+}
+
+fn paint(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn screen(app: &mut App, width: u16, height: u16) -> String {
+    let buffer = paint(app, width, height);
+    (0..height)
+        .map(|y| {
+            let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+            format!("{}\n", row.trim_end())
+        })
+        .collect()
+}
+
+const SIZES: [(u16, u16); 5] = [(40, 22), (40, 40), (54, 28), (80, 24), (120, 24)];
+
+fn press(app: &mut App, code: KeyCode) {
+    app.key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn phone_fixture(handler: ProjectHandler) -> (App, TopicScope) {
+    let mut app = fixture();
+    app.agents[0].name = "director".into();
+    app.agents[0].status = RunStatus::Idle;
+    app.agents[1].name = "Atlas".into();
+    app.agents[1].usage = app.agents[0].usage.clone();
+    app.agents[1].workspace_stale = false;
+    let scope = TopicScope {
+        director_id: "root".into(),
+        lead_id: "west".into(),
+    };
+    for index in [1, 2, 3] {
+        app.agents[index].project_authority = Some(ProjectAuthority {
+            lead_id: if index == 2 {
+                "east".into()
+            } else {
+                scope.lead_id.clone()
+            },
+            director_id: scope.director_id.clone(),
+            handler,
+            revision: 7,
+        });
+    }
+    app.direct_snapshot(true);
+    app.command_lane = sync::CommandLane::Owner;
+    app.complete(Completion::DeskRead(
+        DeskRead::Updates(ProjectUpdatesParams {
+            director_id: scope.director_id.clone(),
+        }),
+        Ok(DeskReadResult::Updates(vec![ProjectUpdate {
+            scope: scope.clone(),
+            latest: "reply-1".into(),
+            turn: 1,
+            settled_at: Timestamp(10),
+            checkpoint: None,
+        }])),
+    ));
+    app.focus = Focus::Transcript;
+    (app, scope)
+}
+
+fn select_lead(app: &mut App, scope: &TopicScope) {
+    app.selected = Some(scope.lead_id.clone());
+    app.sync_editor_agent();
+    app.transcript.agent = app.selected.clone();
+}
+
+fn click_text(app: &mut App, text: &str, label: &str) {
+    use unicode_width::UnicodeWidthStr;
+    // Click the last cell as well as validating the text is complete: the
+    // logical hit should extend beyond the first character of the badge.
+    let (y, x) = text
+        .lines()
+        .enumerate()
+        .find_map(|(y, line)| {
+            let offset = line.find(label)?;
+            Some((y, line[..offset].width() + label.width() - 1))
+        })
+        .unwrap_or_else(|| panic!("No hit for {label}:\n{text}"));
+    app.mouse(MouseEventKind::Down(MouseButton::Left), x as u16, y as u16);
+}
+
+#[test]
+fn phone_header_keeps_mode_exact_address_metrics_and_distinct_count_hits() {
+    for (width, height) in SIZES {
+        let (mut app, _) = phone_fixture(ProjectHandler::Director);
+        let quiet = screen(&mut app, width, height);
+        for label in [
+            "Quiet",
+            "General",
+            "To director  openai/gpt-6.3-astra:high",
+            "ctx 42k/200k · 21%",
+            "$3.4217",
+            "Inbox 1",
+            "Updates 1",
+        ] {
+            assert!(
+                quiet.contains(label),
+                "{width}×{height} missing {label}:\n{quiet}"
+            );
+        }
+        press(&mut app, KeyCode::Char(' '));
+        let commands = screen(&mut app, width, height);
+        assert!(commands.contains("Show All"), "{commands}");
+        press(&mut app, KeyCode::Char('v'));
+        let Some(Work::SetChatPresentation(view)) = app.chat_work() else {
+            panic!("Space v did not request a view change");
+        };
+        app.chat_presentation_done(view, Ok(()));
+        let all = screen(&mut app, width, height);
+        assert!(all.contains("All") && !all.contains("Quiet"), "{all}");
+        assert_eq!(
+            all.matches("To director  openai/gpt-6.3-astra:high")
+                .count(),
+            1
+        );
+        click_text(&mut app, &all, "Inbox 1");
+        assert_eq!(app.focus, Focus::Inbox);
+
+        let (mut app, _) = phone_fixture(ProjectHandler::Director);
+        app.inbox.requests.clear();
+        let no_inbox = screen(&mut app, width, height);
+        assert!(!no_inbox.contains("Inbox"), "{no_inbox}");
+        click_text(&mut app, &no_inbox, "Updates 1");
+        assert!(app.desk_is_open());
+        assert!(screen(&mut app, width, height).contains("Progress · 1"));
+    }
+}
+
+#[test]
+fn phone_waiting_request_hint_matches_the_transcript_route() {
+    for handler in [ProjectHandler::Owner, ProjectHandler::Director] {
+        for (width, height) in SIZES {
+            let (mut app, scope) = phone_fixture(handler);
+            select_lead(&mut app, &scope);
+            let waiting = screen(&mut app, width, height);
+            let label = match handler {
+                ProjectHandler::Owner => "You handling",
+                ProjectHandler::Director => "Director handling",
+            };
+            for expectation in [
+                label,
+                "Inbox 1",
+                "Updates 1",
+                "Quiet",
+                "To Atlas  openai/gpt-6.2-sol:xhigh",
+            ] {
+                assert!(
+                    waiting.contains(expectation),
+                    "{width}×{height} missing {expectation}:\n{waiting}"
+                );
+            }
+            let footer = waiting.lines().last().unwrap();
+            assert!(
+                footer.contains(if width <= 54 {
+                    "Enter request"
+                } else {
+                    "Enter open request"
+                }),
+                "{footer}"
+            );
+            if handler == ProjectHandler::Director {
+                assert!(footer.contains("View only"), "{footer}");
+                if width >= 54 {
+                    assert!(footer.contains("Space p d direct"), "{footer}");
+                }
+            }
+            let request = app.inbox.requests[0].id.clone();
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.focus, Focus::Inbox);
+            assert_eq!(app.inbox.request, Some(request));
+            assert!(app.pending.is_none(), "opening does not answer the request");
+
+            let (mut app, scope) = phone_fixture(handler);
+            select_lead(&mut app, &scope);
+            let header = screen(&mut app, width, height);
+            click_text(&mut app, &header, label);
+            assert!(app.input_owner() == InputOwner::Direct);
+        }
+    }
+
+    let (mut app, scope) = phone_fixture(ProjectHandler::Director);
+    select_lead(&mut app, &scope);
+    app.transcript.view.set_chat_blocks([(1, false)].into());
+    screen(&mut app, 54, 28);
+    press(&mut app, KeyCode::Char('.'));
+    assert_eq!(app.transcript.view.focused, Some(1));
+    let focused = screen(&mut app, 54, 28);
+    assert!(!focused.lines().last().unwrap().contains("Enter request"));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.focus, Focus::Transcript);
+    app.focus = Focus::Input;
+    let input = screen(&mut app, 54, 28);
+    assert!(!input.lines().last().unwrap().contains("Enter request"));
+}
+
+#[test]
+fn phone_topic_draft_uses_subject_without_repeating_the_director_or_idle() {
+    let (mut app, scope) = phone_fixture(ProjectHandler::Director);
+    app.agents[2].status = RunStatus::Idle;
+    app.agents[3].status = RunStatus::Idle;
+    let topic = ProjectTopic {
+        id: "topic-1".into(),
+        scope,
+        title: "CSV fix".into(),
+    };
+    app.complete(Completion::DeskRead(
+        DeskRead::Topics(topic.scope.clone()),
+        Ok(DeskReadResult::Topics(vec![topic.clone()])),
+    ));
+    assert!(app.open_topic_link(&topic.scope, &topic.id));
+    for (width, height) in SIZES {
+        let screen = screen(&mut app, width, height);
+        let rule = screen
+            .lines()
+            .nth(usize::from(app.hit_rects.input_rect.y))
+            .unwrap();
+        assert!(rule.contains("Topic · CSV fix"), "{rule}");
+        assert!(
+            !rule.contains("director") && !rule.contains("idle"),
+            "{rule}"
+        );
+        assert!(screen.contains("Atlas / CSV fix") && screen.contains("Director handling"));
+        assert!(screen.contains("To director  openai/gpt-6.3-astra:high"));
+    }
+}
+
+#[test]
+fn handler_for_a_retained_command_scope_never_labels_a_different_chat() {
+    let (mut app, scope) = phone_fixture(ProjectHandler::Director);
+    select_lead(&mut app, &scope);
+    app.agents[2].name = "Mirror".into();
+    app.agents[2].project_authority.as_mut().unwrap().handler = ProjectHandler::Owner;
+    app.open_project_command_target();
+    let chooser = screen(&mut app, 40, 22);
+    let (y, x) = chooser
+        .lines()
+        .enumerate()
+        .find_map(|(y, line)| Some((y, line.find("Mirror")?)))
+        .unwrap();
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.mouse(kind, x as u16, y as u16);
+    }
+    screen(&mut app, 40, 22);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.desk_project_target(), Some("east".into()));
+    app.clear_leader(); // Keep the retained scope, without the command overlay.
+    let screen = screen(&mut app, 40, 22);
+    assert!(
+        screen.contains("Atlas ▾") && screen.contains("To Atlas"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("You handling") && !screen.contains("Director handling"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("Space p d") && !screen.contains("Space p h"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn pending_labels_share_the_sweep_only_with_confirmed_work() {
+    let mut app = fixture();
+    app.agents.truncate(1);
+    let id: AgentId = "root".into();
+    app.agents[0].status = RunStatus::Idle;
+    assert!(app.queue(Work::Send(Submission::new(
+        id.clone(),
+        "hold text".into(),
+        SendMode::Auto,
+        0
+    ))));
+    let sweep_and_label = |app: &mut App, label: &str, moving: bool| {
+        let buffer = paint(app, 54, 28);
+        let y = app.hit_rects.input_rect.y;
+        let rule: String = (0..54).map(|x| buffer[(x, y)].symbol()).collect();
+        let ink = (0..54)
+            .filter(|x| {
+                let cell = &buffer[(*x, y)];
+                cell.symbol() == "─"
+                    && cell.fg == Color::LightCyan
+                    && cell.modifier.contains(Modifier::BOLD)
+            })
+            .count();
+        assert!(rule.contains(label), "{rule}");
+        assert_eq!(ink, if moving { 3 } else { 0 }, "{rule}");
+    };
+    sweep_and_label(&mut app, "Sending to Demi…", false);
+    app.agents[0].status = RunStatus::Tool;
+    sweep_and_label(&mut app, "Sending to Demi…", true);
+    app.reduce_motion = true;
+    sweep_and_label(&mut app, "Sending to Demi…", false);
+    app.reduce_motion = false;
+    app.link.snapshot_inflight = true;
+    sweep_and_label(&mut app, "Sending to Demi…", false);
+    app.link.snapshot_inflight = false;
+    app.pending = None;
+    let _ = app.queue(Work::Interrupt(id.clone()));
+    let interrupting = screen(&mut app, 54, 28);
+    assert!(
+        interrupting.contains("Interrupting Demi…"),
+        "{interrupting}"
+    );
+    assert!(app.composer_chrome.ink > 0);
+    app.recovery(
+        message::RecoveryOrigin::Send(id),
+        message::Severity::Warning,
+        "Send not confirmed",
+        "Socket closed",
+    );
+    assert!(screen(&mut app, 54, 28).contains("Send not confirmed"));
+    assert_eq!(app.composer_chrome.ink, 0);
+}
+
+#[test]
+fn responsive_shell_snapshot() {
+    let mut app = fixture();
+    let mut frames = String::new();
+    let mut snapshot = |label: &str, app: &mut App, width, height| {
+        frames.push_str(&format!(
+            "==== {label} {width}x{height} ====\n{}",
+            screen(app, width, height)
+        ));
+    };
+    snapshot("director working", &mut app, 54, 28);
+    assert_eq!(app.hit_rects.transcript_inner.height, 21);
+    app.open_identity_usage();
+    assert!(app.input_owner() == InputOwner::ChatPicker);
+    snapshot("usage details", &mut app, 54, 28);
+    app.route_chat_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.open_active_tree();
+    snapshot("active tree", &mut app, 40, 22);
+    app.route_chat_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.selected = Some("west".into());
+    app.sync_editor_agent();
+    app.transcript.agent = app.selected.clone();
+    app.transcript.hydration = Hydration::Ready(None);
+    app.transcript.view = TranscriptView::new(vec![Item {
+        id: 0,
+        rev: 0,
+        body: ItemBody::Assistant("The west fixture still reads total.".into()),
+    }]);
+    app.editor
+        .set_text("Keep the legacy total field in the examples.\nKeep the next version separate.");
+    snapshot("worker draft", &mut app, 40, 22);
+    snapshot("worker tall", &mut app, 40, 40);
+    snapshot("worker desktop", &mut app, 120, 24);
+    app.lost("Disconnected: test; reconnecting…".into());
+    app.recovery(
+        message::RecoveryOrigin::Send("west".into()),
+        message::Severity::Warning,
+        "Send not confirmed",
+        "Socket closed",
+    );
+    snapshot("offline, send uncertain", &mut app, 80, 24);
+    let expected = include_str!("snapshots/project-shell.txt");
+    assert!(
+        expected == frames,
+        "OFFLINE SHELL SNAPSHOTS\n{frames}END SHELL SNAPSHOTS"
+    );
+}
+
+#[test]
+fn details_are_view_only_pinned_to_recipient_and_resize_invalidates_clicks() {
+    let mut app = fixture();
+    let draft = app.editor.text();
+    let chat = screen(&mut app, 54, 28);
+    assert!(chat.contains("To Demi") && chat.contains("$3.4217"));
+    app.mouse(MouseEventKind::Down(MouseButton::Left), 3, 1);
+    assert!(app.chat_header.detail.is_some());
+    app.paste("not part of draft");
+    let usage = screen(&mut app, 40, 22);
+    for expected in [
+        "Identity & session usage",
+        "200,000",
+        "$3.4217",
+        "84,102",
+        "17,834",
+    ] {
+        assert!(usage.contains(expected), "missing {expected}\n{usage}");
+    }
+    app.terminal_resized();
+    app.mouse(MouseEventKind::Down(MouseButton::Left), 53, 27);
+    assert!(
+        app.chat_header.detail.is_some(),
+        "invalidated overlay can't take a stale click"
+    );
+    app.selected = Some("west".into());
+    let changed = screen(&mut app, 40, 22);
+    assert!(changed.contains("Recipient changed") && !changed.contains("$3.4217"));
+    app.route_chat_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Transcript);
+    assert_eq!(app.editor.text(), draft);
+}
+
+#[test]
+fn exact_project_workspace_is_not_a_recipient_change() {
+    let mut app = fixture();
+    let draft = app.editor.text();
+    app.open_workspace_identity(&"vale".into());
+    assert!(
+        app.chat_header.detail.is_none(),
+        "a non-lead is not a Desk workspace target"
+    );
+    app.open_workspace_identity(&"west".into());
+    let workspace = screen(&mut app, 54, 28);
+    assert!(
+        workspace.contains("Workspace · view only") && workspace.contains("ws:demi-atlas-west@"),
+        "{workspace}"
+    );
+    assert_eq!(
+        workspace.matches("$3.4217").count(),
+        1,
+        "director cost only appears in chrome"
+    );
+    assert_eq!(app.selected, Some("root".into()));
+    app.route_chat_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.focus, Focus::Input);
+    assert_eq!(app.editor.text(), draft);
+}

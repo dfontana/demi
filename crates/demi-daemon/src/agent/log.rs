@@ -156,7 +156,11 @@ impl Actor {
                         Ok(()) => self
                             .d
                             .reg
-                            .finish_request_answer(&receipt.request_id, true)
+                            .finish_request_answer_with_outcome(
+                                &receipt.request_id,
+                                true,
+                                receipt.outcome.as_ref(),
+                            )
                             .inspect(|()| self.d.publish_row(&self.id)),
                         Err(error) => {
                             self.rollback_answer(&receipt.request_id);
@@ -249,6 +253,7 @@ impl Actor {
                     self.d.push.run_started(&self.d, &self.id, generation);
                 }
                 let mut display = Display::default();
+                let mut topic_reply = None;
                 for output in decoded {
                     let effect = match display.observe(output) {
                         Observed::Event(event) => {
@@ -288,17 +293,19 @@ impl Actor {
                             }
                         }
                         o @ (Output::Accepted { .. } | Output::Control { .. }) => receipts.push(o),
+                        Output::TopicReply(witness) => topic_reply = Some(witness),
                         Output::Settled(settlement) => {
                             let owner_prompt = self.owner_prompt.take();
                             // Persist before advancing the launch cursor.
                             let result = self.record().and_then(|a| {
-                                self.d.reg.settle(
+                                self.d.reg.settle_with_topic(
                                     &a,
                                     self.launch,
                                     r.seq,
                                     r.at,
                                     settlement,
                                     owner_prompt,
+                                    topic_reply.take().as_ref(),
                                 )
                             });
                             if let Err(error) = result {
@@ -497,6 +504,9 @@ impl Actor {
         let mut row = false;
         let r = match &event {
             AgentEvent::Update(u) => {
+                if live {
+                    self.observe_topic_opening(cursor, u);
+                }
                 self.transcript.apply(at, u);
                 Ok(())
             }

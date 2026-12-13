@@ -37,6 +37,14 @@ export function registerAckedPush(pi: ExtensionAPI, client: BridgeClient): void 
     const customType = results.length
       ? requests.length ? MIXED_PUSH_TYPE : "demi-results"
       : "demi-requests";
+    for (const claim of live) {
+      if (claim.kind === "handback") send("demi-handback", [claim]);
+      if (claim.kind === "owner_decision") send("demi-owner-decision", [claim]);
+    }
+    if (claims.length) send(customType, claims);
+  }
+
+  function send(customType: string, claims: Claim[]) {
     const batch = `${namespace}:${++next}`;
     sent.set(batch, { customType, claims });
     try {

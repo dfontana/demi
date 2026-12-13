@@ -2,23 +2,31 @@
 //! filter and selection are entirely local. Only a typed decision crosses RPC.
 #[cfg(test)]
 mod tests;
+use super::draft_shelf::DraftShelf;
 use super::message::{RecoveryOrigin, Severity};
-use super::{App, POPUP_ROWS, Work, draw_popup};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use demi_protocol::{ids::AgentId, panel::*};
+use super::{App, Focus, POPUP_ROWS, Work};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use demi_protocol::{
+    agent::{HarnessId, Lifecycle},
+    ids::AgentId,
+    panel::*,
+};
 use demi_render::theme;
 use ratatui::{
     Frame,
     layout::{Position, Rect},
     text::{Line, Span},
+    widgets::{Clear, Paragraph},
 };
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Default)]
 pub(super) struct Panels {
     generation: u64,
     sheet: Option<Sheet>,
+    pub(super) draft_shelf: Option<DraftShelf>,
     release: Option<PanelCall>,
 }
 impl Panels {
@@ -31,10 +39,14 @@ impl Panels {
         if let Some(s) = &mut self.sheet {
             s.visible = None;
             s.rows_hit = Rect::default();
+            s.cancel_shown = false;
+        }
+        if let Some(shelf) = &mut self.draft_shelf {
+            shelf.reset_review();
         }
     }
     pub(super) fn active(&self) -> bool {
-        self.sheet.is_some()
+        self.sheet.is_some() || self.draft_shelf.is_some()
     }
 }
 #[derive(Default)]
@@ -77,11 +89,15 @@ struct Shown {
 struct Sheet {
     id: AgentId,
     invocation: String,
-    editor_rev: u64,
+    /// A slash-opened panel belongs to that draft; the menu opens the
+    /// selected writer independently of the contents or revision of its draft.
+    editor_rev: Option<u64>,
+    menu_open: bool,
     preparing: Option<Choice>,
     refresh_after_apply: bool,
     visible: Option<Shown>,
     rows_hit: Rect,
+    cancel_shown: bool,
     view: Option<PanelView>,
     layer: Layer,
     selected: Option<String>,
@@ -89,6 +105,7 @@ struct Sheet {
     next: Option<PanelOp>,
     loading: bool,
     sent_apply: bool,
+    sent_cancel: bool,
     effect_possible: bool,
     disconnect: Option<Box<dyn FnOnce() + Send>>,
     due: Instant,
@@ -304,7 +321,109 @@ fn add_caption(
     true
 }
 
+/// Dock a full-width, borderless view above the composer. The labelled rule
+/// is the only chrome; use the measured body rows as the mouse hit map.
+pub(super) fn draw_chat_popup(
+    frame: &mut Frame<'_>,
+    input: Rect,
+    top: u16,
+    title: &str,
+    mut lines: Vec<Line<'static>>,
+) -> Option<Rect> {
+    let height = (lines.len() as u16 + 1).min(input.y.saturating_sub(top));
+    if height < 2 || input.width == 0 {
+        return None;
+    }
+    let area = Rect::new(input.x, input.y - height, input.width, height);
+    let width = usize::from(area.width);
+    let mut heading = Line::styled(brief_label(title, width), theme::ACCENT);
+    heading.push_span(Span::styled(
+        "─".repeat(width.saturating_sub(heading.width())),
+        theme::MUTED,
+    ));
+    lines.insert(0, heading);
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines), area);
+    Some(area)
+}
+
+fn brief_label(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let mut room = width.saturating_sub(1);
+    let mut out = String::new();
+    for g in text.graphemes(true) {
+        if g.width() > room {
+            break;
+        }
+        out.push_str(g);
+        room -= g.width();
+    }
+    if width > 0 {
+        out.push('…');
+    }
+    out
+}
+
 impl App {
+    /// Resolve only a native offer for the exact /mcp invocation on the
+    /// selected writer, without interpreting the draft or dispatching a slash
+    /// command. The daemon and bridge verify the offered route on this lane.
+    pub(super) fn open_mcp_manager(&mut self) {
+        if !self.popup_chat_available() {
+            self.notice(Severity::Info, "Open a chat to inspect its MCP panel");
+            return;
+        }
+        let Some(row) = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.agents.iter().find(|row| &row.id == id))
+        else {
+            self.notice(Severity::Info, "Select a chat first");
+            return;
+        };
+        let id = row.id.clone();
+        let unavailable = if row.harness != HarnessId::Pi {
+            Some("Native MCP panels require a Pi writer. No command sent.")
+        } else if row.lifecycle != Lifecycle::Running {
+            Some("No live headless Pi writer. No command sent.")
+        } else if !self.command_worker_open() || !self.link.connected {
+            Some("Connection unavailable. No command sent.")
+        } else {
+            None
+        };
+        if unavailable.is_none() && self.mutation_pending() {
+            self.notice(
+                Severity::Warning,
+                "Another action is in progress; panel not opened.",
+            );
+            return;
+        }
+        self.mount_panel(id, "mcp", true);
+        if let Some(notice) = unavailable
+            && let Some(s) = &mut self.panels.sheet
+        {
+            s.next = None;
+            s.notice = notice.into();
+            s.blocked = true;
+        }
+    }
+
+    pub(super) fn popup_chat_available(&self) -> bool {
+        matches!(self.focus, Focus::Input | Focus::Transcript) && !self.desk_is_open()
+    }
+
+    /// Both chat popups use the same modal owner above the composer.
+    pub(super) fn begin_chat_popup(&mut self) {
+        self.dismiss_panel();
+        self.clear_leader();
+        self.quit_confirmation = None;
+        self.message.close();
+        self.transcript_drag = None;
+        self.dirty = true;
+    }
+
     pub(super) fn begin_panel(&mut self, id: AgentId, invocation: &str, args: &str) {
         if !args.is_empty() {
             self.notice(
@@ -324,35 +443,45 @@ impl App {
             self.notice(Severity::Error, "Host worker unavailable; panel not opened");
             return;
         }
-        self.clear_leader();
-        self.quit_confirmation = None;
-        self.message.close();
-        self.transcript_drag = None;
+        self.mount_panel(id, invocation, false);
+    }
+
+    fn mount_panel(&mut self, id: AgentId, invocation: &str, menu_open: bool) {
+        self.begin_chat_popup();
         self.panels.generation = self.panels.generation.wrapping_add(1);
         self.panels.sheet = Some(Sheet {
             id,
             invocation: invocation.into(),
-            editor_rev: self.editor_revision,
+            editor_rev: (!menu_open).then_some(self.editor_revision),
+            menu_open,
             preparing: None,
             refresh_after_apply: false,
             visible: None,
             rows_hit: Rect::default(),
+            cancel_shown: false,
             view: None,
-            layer: Layer::Filter,
+            layer: if menu_open {
+                Layer::List
+            } else {
+                Layer::Filter
+            },
             selected: None,
             query: String::new(),
-            next: None,
+            next: menu_open.then_some(PanelOp::Catalog),
             loading: false,
             sent_apply: false,
+            sent_cancel: false,
             effect_possible: false,
             disconnect: None,
             due: Instant::now(),
             notice: "Opening native panel…".into(),
             blocked: false,
         });
-        self.dirty = true;
     }
     pub(super) fn dismiss_panel(&mut self) {
+        if self.panels.draft_shelf.take().is_some() {
+            self.dirty = true;
+        }
         if let Some(mut s) = self.panels.sheet.take() {
             if s.loading
                 && s.sent_apply
@@ -391,12 +520,14 @@ impl App {
         }
     }
     pub(super) fn check_panel_target(&mut self) {
+        self.check_draft_shelf_target();
         if self.panels.sheet.as_ref().is_some_and(|s| {
             self.selected.as_ref() != Some(&s.id)
-                || self.editor_revision != s.editor_rev
-                || self.agents.iter().all(|a| {
-                    a.id != s.id || !matches!(a.lifecycle, demi_protocol::agent::Lifecycle::Running)
-                })
+                || s.editor_rev.is_some_and(|rev| self.editor_revision != rev)
+                || self
+                    .agents
+                    .iter()
+                    .all(|a| a.id != s.id || (!s.blocked && a.lifecycle != Lifecycle::Running))
         }) {
             self.dismiss_panel();
         }
@@ -425,6 +556,7 @@ impl App {
         let generation = self.panels.generation;
         let work = if let Some(op) = s.next.take() {
             s.sent_apply = matches!(op, PanelOp::Apply { .. });
+            s.sent_cancel = matches!(op, PanelOp::CancelJob { .. });
             if s.sent_apply {
                 s.preparing = None;
             }
@@ -450,6 +582,8 @@ impl App {
                     },
                 },
             }
+        } else if s.menu_open {
+            return None;
         } else {
             Work::OpenPanel {
                 generation,
@@ -485,6 +619,7 @@ impl App {
             // Don't invent a possible Apply effect from an unsent request.
             s.loading = false;
             s.sent_apply = false;
+            s.sent_cancel = false;
             s.next = None;
             s.preparing = None;
             s.blocked = true;
@@ -510,8 +645,20 @@ impl App {
             s.disconnect = disconnect;
         }
         s.loading = false;
+        s.sent_cancel = false;
         s.due = Instant::now() + Duration::from_secs(1);
         match result {
+            Ok(PanelReply::Catalog { routes }) if s.menu_open && s.view.is_none() => {
+                let mut matches = routes.into_iter().filter(|r| r.invocation == s.invocation);
+                if let Some(route) = matches.next().and_then(|r| r.route)
+                    && matches.next().is_none()
+                {
+                    s.issue(PanelOp::Open { route });
+                } else {
+                    s.notice = "No native /mcp route for this session.".into();
+                    s.blocked = true;
+                }
+            }
             Ok(PanelReply::View { view }) => {
                 if s.view.is_none() {
                     s.notice.clear();
@@ -519,6 +666,7 @@ impl App {
                 if let Some(j) = &view.job {
                     s.effect_possible = !j.phase.terminal() || j.phase == PanelPhase::Unknown;
                 }
+                s.cancel_shown = false;
                 s.refresh_after_apply = false;
                 s.view = Some(view);
                 s.select(0);
@@ -541,6 +689,7 @@ impl App {
                 }
             }
             Ok(PanelReply::Job { job }) => {
+                s.cancel_shown = false;
                 s.refresh_after_apply = true;
                 s.effect_possible = !job.phase.terminal() || job.phase == PanelPhase::Unknown;
                 if let Some(v) = &mut s.view {
@@ -578,6 +727,7 @@ impl App {
                         PanelRefusal::Stale => "Stale panel or plan",
                         PanelRefusal::Busy => "Writer or panel job busy",
                         PanelRefusal::Unknown => "Panel result unavailable",
+                        PanelRefusal::Unavailable if s.menu_open => "Native /mcp route unavailable",
                         PanelRefusal::Unavailable => "Panel unavailable; attach with space o a",
                         PanelRefusal::Invalid => "Invalid panel",
                         PanelRefusal::Unsupported => "Unsupported panel",
@@ -591,6 +741,8 @@ impl App {
                 s.effect_possible |= s.sent_apply;
                 s.notice = if s.effect_possible {
                     "Outcome unknown; close and inspect before another decision"
+                } else if s.menu_open {
+                    "Native /mcp route unavailable"
                 } else {
                     "Panel unavailable; close and reopen or attach"
                 }
@@ -603,6 +755,9 @@ impl App {
         self.dirty = true;
     }
     pub(super) fn panel_paste(&mut self, text: &str) -> bool {
+        if self.panels.draft_shelf.is_some() {
+            return true;
+        }
         let Some(s) = self.panels.sheet.as_mut() else {
             return false;
         };
@@ -613,6 +768,9 @@ impl App {
         true
     }
     pub(super) fn panel_mouse(&mut self, wheel: Option<isize>, at: Position) -> bool {
+        if self.panels.draft_shelf.is_some() {
+            return self.draft_shelf_mouse(wheel, at);
+        }
         let Some(s) = self.panels.sheet.as_mut() else {
             return false;
         };
@@ -628,6 +786,10 @@ impl App {
     }
 
     pub(super) fn panel_key(&mut self, key: KeyEvent) -> bool {
+        if self.panels.draft_shelf.is_some() {
+            self.draft_shelf_key(key);
+            return true;
+        }
         let Some(s) = self.panels.sheet.as_mut() else {
             return false;
         };
@@ -678,7 +840,7 @@ impl App {
                 s.choose(Gesture::Key(c))
             }
             KeyCode::Char('r') => s.issue(PanelOp::Read { instance }),
-            KeyCode::Char('c') => {
+            KeyCode::Char('c') if s.cancel_shown && key.kind == KeyEventKind::Press => {
                 if let Some(j) = s
                     .view
                     .as_ref()
@@ -689,6 +851,7 @@ impl App {
                         instance,
                         job: j.job.clone(),
                     });
+                    s.cancel_shown = false;
                 }
             }
             KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
@@ -709,33 +872,45 @@ impl App {
         true
     }
     pub(super) fn draw_panel(&mut self, f: &mut Frame<'_>, input: Rect, transcript_top: u16) {
-        use unicode_segmentation::UnicodeSegmentation;
-
+        if self.panels.draft_shelf.is_some() {
+            self.draw_draft_shelf(f, input, transcript_top);
+            return;
+        }
+        let width = usize::from(input.width);
+        let target_label = self.panels.sheet.as_ref().filter(|s| s.menu_open).map(|s| {
+            // Reserve title cells for list controls even with long names.
+            self.agent_label(&s.id, width.saturating_sub(22).max(4))
+        });
         let Some(s) = self.panels.sheet.as_mut() else {
             return;
         };
         s.visible = None;
         s.rows_hit = Rect::default();
+        s.cancel_shown = false;
         let mut rows_start = 0;
         let mut rows_height = 0;
-        let width = usize::from(input.width.saturating_sub(2));
-        let height = usize::from(input.y.saturating_sub(transcript_top).saturating_sub(2));
+        let height = usize::from(input.y.saturating_sub(transcript_top).saturating_sub(1));
         if width == 0 || height == 0 {
             return;
         }
 
         let editing = matches!(s.layer, Layer::Filter);
-        let mut title = format!(
-            " {} ",
-            s.view.as_ref().map_or(s.invocation.as_str(), |v| &v.title)
-        );
-        let controls: &[&str] = if s.blocked || s.preparing.is_some() || (s.loading && s.sent_apply)
-        {
-            &["esc close"]
+        let mut title = if let Some(name) = target_label {
+            format!("/{} · {} ", s.invocation, name)
+        } else {
+            format!(
+                "{} ",
+                s.view.as_ref().map_or(s.invocation.as_str(), |v| &v.title)
+            )
+        };
+        // The shell footer owns Esc; the header describes only the active
+        // sub-control and never repeats the global command footer.
+        let controls: &[&str] = if s.blocked || s.deciding() || s.view.is_none() {
+            &[]
         } else if editing {
             &["↓/Enter browse", "type to filter"]
         } else {
-            &["↑/↓ choose", "/ filter", "r refresh", "esc close"]
+            &["↑/↓ choose", "/ filter", "r refresh"]
         };
         for control in controls {
             if title.width() + 3 + control.width() <= width {
@@ -767,51 +942,86 @@ impl App {
             }
         }
         if let Some(v) = &s.view {
-            let status = if !s.notice.is_empty() {
-                Some(Line::styled(
-                    s.notice.clone(),
-                    if s.blocked {
-                        theme::ATTENTION
-                    } else {
-                        theme::MUTED
-                    },
-                ))
-            } else {
-                v.job.as_ref().map(|j| {
-                    Line::styled(
-                        format!(
-                            "{:?}{}",
-                            j.phase,
-                            if j.can_cancel {
-                                " · c Cancel operation"
-                            } else {
-                                ""
-                            }
-                        ),
-                        match j.phase {
-                            PanelPhase::Succeeded => theme::OK,
-                            PanelPhase::Failed => theme::ERROR,
-                            PanelPhase::Partial
-                            | PanelPhase::Unknown
-                            | PanelPhase::WaitingForBrowser => theme::ATTENTION,
-                            PanelPhase::Pending | PanelPhase::Working => theme::RUNNING,
-                            PanelPhase::NoChange | PanelPhase::Cancelled => theme::MUTED,
-                        },
-                    )
-                })
-            };
+            use demi_render::wrap::wrap_line;
             let slots = height.saturating_sub(lines.len());
-            let max_hints = slots
-                .saturating_sub(1 + usize::from(status.is_some()))
-                .min(3);
+            let mut cancel_line = None;
+            let mut status = if !s.notice.is_empty() {
+                wrap_line(
+                    Line::styled(
+                        s.notice.clone(),
+                        if s.blocked {
+                            theme::ATTENTION
+                        } else {
+                            theme::MUTED
+                        },
+                    ),
+                    width,
+                )
+            } else if let Some(j) = &v.job {
+                let (caption, style) = match j.phase {
+                    PanelPhase::Pending => ("Operation pending", theme::RUNNING),
+                    PanelPhase::Working => ("Operation running", theme::RUNNING),
+                    PanelPhase::WaitingForBrowser => ("Waiting for browser", theme::ATTENTION),
+                    PanelPhase::Succeeded => ("Operation succeeded", theme::OK),
+                    PanelPhase::NoChange => ("No change", theme::MUTED),
+                    PanelPhase::Failed => ("Operation failed", theme::ERROR),
+                    PanelPhase::Partial => ("Partial change · inspect state", theme::ATTENTION),
+                    PanelPhase::Unknown => ("Outcome unknown · do not repeat", theme::ATTENTION),
+                    PanelPhase::Cancelled => ("Operation cancelled", theme::MUTED),
+                };
+                let with_cancel = format!("{caption} · c: Cancel operation");
+                let can_cancel = j.can_cancel
+                    && !j.phase.terminal()
+                    && !editing
+                    && !s.blocked
+                    && !s.deciding()
+                    && !s.sent_cancel
+                    && !s.refresh_after_apply
+                    && s.next.is_none();
+                let inline_cancel = can_cancel && with_cancel.width() <= width;
+                let mut status = wrap_line(
+                    Line::styled(
+                        if inline_cancel {
+                            with_cancel
+                        } else {
+                            caption.into()
+                        },
+                        style,
+                    ),
+                    width,
+                );
+                if inline_cancel {
+                    cancel_line = Some(0);
+                } else if can_cancel && "c: Cancel operation".width() <= width {
+                    cancel_line = Some(status.len());
+                    status.push(Line::styled("c: Cancel operation", theme::ACCENT));
+                }
+                if !j.phase.terminal() && slots > 2 {
+                    status.extend(wrap_line(
+                        Line::styled("Closing does not cancel the job.", theme::MUTED),
+                        width,
+                    ));
+                }
+                status
+            } else {
+                Vec::new()
+            };
+            if status.is_empty() && s.loading && s.sent_apply {
+                status = wrap_line(
+                    Line::styled("Waiting for panel reply…", theme::RUNNING),
+                    width,
+                );
+            }
+            status.truncate(slots);
+            let max_hints = slots.saturating_sub(1 + status.len()).min(3);
             let mut bindings = vec![];
-            let hints = if editing || s.blocked {
+            let hints = if editing || s.blocked || s.possible_effect() || s.refresh_after_apply {
                 vec![]
             } else {
                 s.hints(v, width, max_hints, &mut bindings)
             };
             let rows = s.matches();
-            let row_slots = slots.saturating_sub(usize::from(status.is_some()) + hints.len());
+            let row_slots = slots.saturating_sub(status.len() + hints.len());
             // Leave one transcript line above the popup when we can do so
             // without losing the filter, status, action hints or last result.
             let room = (row_slots - usize::from(row_slots > 1)).min(POPUP_ROWS);
@@ -820,7 +1030,7 @@ impl App {
                 .position(|r| Some(&r.id) == s.selected.as_ref())
                 .unwrap_or_default();
             if rows.is_empty() && room > 0 {
-                lines.push(Line::styled("  No matching rows", theme::MUTED));
+                lines.push(Line::styled("No matching rows", theme::MUTED));
             }
             rows_start = lines.len() as u16;
             for r in rows
@@ -828,7 +1038,7 @@ impl App {
                 .skip((ix + 1).saturating_sub(room))
                 .take(room)
             {
-                let mut line = Line::from(Span::styled(format!(" {} ", r.label), theme::ACCENT));
+                let mut line = Line::from(Span::styled(format!("{} ", r.label), theme::ACCENT));
                 for text in [r.state.as_ref(), r.group.as_ref()].into_iter().flatten() {
                     line.push_span(Span::styled(format!("· {text} "), theme::MUTED));
                 }
@@ -838,11 +1048,8 @@ impl App {
                 lines.push(line);
                 rows_height += 1;
             }
-            if let Some(status) = status
-                && lines.len() < height
-            {
-                lines.push(status);
-            }
+            s.cancel_shown = cancel_line.is_some_and(|line| line < status.len());
+            lines.extend(status);
             lines.extend(hints);
             if room > 0 && width > 2 && !editing {
                 s.visible = Some(Shown {
@@ -852,18 +1059,47 @@ impl App {
                 });
             }
         } else if lines.len() < height {
-            lines.push(Line::styled(s.notice.clone(), theme::MUTED));
+            use demi_render::wrap::wrap_line;
+            let attach_review = s.menu_open
+                && s.blocked
+                && self.link.connected
+                && self.agents.iter().any(|row| {
+                    row.id == s.id
+                        && row.harness == HarnessId::Pi
+                        && row.lifecycle == Lifecycle::Running
+                });
+            let compact = "Unavailable · Esc, Space o a";
+            if attach_review && height <= 2 && compact.width() <= width {
+                lines.push(Line::styled(compact, theme::ATTENTION));
+            } else {
+                lines.extend(wrap_line(
+                    Line::styled(s.notice.clone(), theme::MUTED),
+                    width,
+                ));
+            }
+            if attach_review && height > 2 {
+                lines.extend(wrap_line(
+                    Line::styled(
+                        "Esc back, then Space o a to review Pi attach.",
+                        theme::ACCENT,
+                    ),
+                    width,
+                ));
+                lines.extend(wrap_line(
+                    Line::styled(
+                        "Attaching lets Pi take control of this writer.",
+                        theme::MUTED,
+                    ),
+                    width,
+                ));
+            }
+            lines.truncate(height);
         }
 
-        if let Some((area, _)) = draw_popup(f, input, transcript_top, &title, (0, lines)) {
-            s.rows_hit = Rect::new(
-                area.x + 1,
-                area.y + 1 + rows_start,
-                width as u16,
-                rows_height,
-            );
+        if let Some(area) = draw_chat_popup(f, input, transcript_top, &title, lines) {
+            s.rows_hit = Rect::new(area.x, area.y + 1 + rows_start, area.width, rows_height);
             if let Some(col) = cursor_column {
-                f.set_cursor_position((area.x + 1 + col, area.y + 1));
+                f.set_cursor_position((area.x + col, area.y + 1));
             }
         }
     }

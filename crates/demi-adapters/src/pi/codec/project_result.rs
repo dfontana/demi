@@ -8,7 +8,7 @@
 //! Queued sends, overlap and unrecognized sequences stay raw.
 
 use demi_protocol::ids::AgentId;
-use demi_protocol::meta::{DemiMeta, Origin, ProjectResultProvenance};
+use demi_protocol::meta::{CoordinationNotice, DemiMeta, Origin, ProjectResultProvenance};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -205,12 +205,16 @@ pub(super) struct ProjectPrompt {
     id: String,
     text: String,
     provenance: Option<ProjectResultProvenance>,
+    topic: Option<demi_protocol::topics::TopicLink>,
+    notice: Option<CoordinationNotice>,
     phase: Phase,
     system: Option<u64>,
 }
 
 pub(super) struct ProjectOpening {
     pub(super) provenance: Option<ProjectResultProvenance>,
+    pub(super) topic: Option<demi_protocol::topics::TopicLink>,
+    pub(super) notice: Option<CoordinationNotice>,
     pub(super) system: Option<u64>,
 }
 
@@ -242,8 +246,10 @@ impl ProjectPrompt {
         attempt: u32,
     ) -> Option<Self> {
         let meta: DemiMeta = serde_json::from_value(r["_meta"]["demi"].clone()).ok()?;
+        let topic = meta.topic_origin;
         if !r["images"].is_null()
-            || !matches!(r["streamingBehavior"].as_str(), Some("steer" | "followUp"))
+            || (topic.is_none()
+                && !matches!(r["streamingBehavior"].as_str(), Some("steer" | "followUp")))
         {
             return None;
         }
@@ -256,10 +262,33 @@ impl ProjectPrompt {
         {
             return None;
         }
+        if let Some(link) = &topic
+            && (provenance.is_some()
+                || meta.origin != Some(Origin::Human)
+                || &link.scope.director_id != root
+                || &link.scope.lead_id == root
+                || !r["streamingBehavior"].is_null())
+        {
+            return None;
+        }
+        let notice = meta.coordination_notice;
+        if let Some(notice) = &notice
+            && (provenance.is_some()
+                || topic.is_some()
+                || meta.project_reply_to.is_some()
+                || meta.origin != Some(Origin::Demi)
+                || &notice.director_id != root
+                || &notice.lead_id == root
+                || r["streamingBehavior"] != "followUp")
+        {
+            return None;
+        }
         Some(Self {
             id: id.to_owned(),
             text: text.to_owned(),
             provenance,
+            topic,
+            notice,
             phase: Phase::Prepared(attempt),
             system: None,
         })
@@ -324,6 +353,8 @@ impl ProjectPrompt {
             {
                 return Some(ProjectOpening {
                     provenance: pending.provenance,
+                    topic: pending.topic,
+                    notice: pending.notice,
                     system: pending.system,
                 });
             }

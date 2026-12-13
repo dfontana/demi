@@ -8,11 +8,10 @@ use demi_protocol::ids::AgentId;
 use demi_render::theme;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use super::{
-    App, Focus, Link, NO_AGENT_SELECTED, board::safe_inline, message::Severity, scroll_into_view,
-    tree::row_forest,
+    App, Focus, Link, board::safe_inline, message::Severity, scroll_into_view, tree::row_forest,
 };
 use crate::worker::Work;
 
@@ -20,6 +19,7 @@ use crate::worker::Work;
 struct ArtifactScope {
     root: AgentId,
     parents: HashMap<AgentId, Option<AgentId>>,
+    verified_subtree: bool,
 }
 
 impl ArtifactScope {
@@ -29,6 +29,7 @@ impl ArtifactScope {
         let mut scope = Self {
             root: root.clone(),
             parents: HashMap::from([(root.clone(), selected.parent_id.clone())]),
+            verified_subtree: false,
         };
         // A uniquely registered selection always identifies its own receipts.
         // To include others, verify its lineage without the chat chooser's
@@ -42,6 +43,7 @@ impl ArtifactScope {
         if !verified {
             return Some(scope);
         }
+        scope.verified_subtree = true;
         let mut pending = vec![selected];
         // With unique rows and verified lineage, a descendant cannot reach
         // the selected row by two paths or join a cycle.
@@ -63,6 +65,9 @@ impl ArtifactScope {
 #[derive(Default)]
 pub(super) struct Artifacts {
     scope: Option<ArtifactScope>,
+    /// Native project reads may target a lead without changing the chat.
+    origin: Option<AgentId>,
+    return_focus: Option<Focus>,
     generation: u64,
     due: bool,
     result: Option<Result<ArtifactListResult, String>>,
@@ -104,9 +109,13 @@ impl Artifacts {
 
     fn receipts(&self) -> &[ArtifactReceipt] {
         match &self.result {
-            Some(Ok(result)) if result.status != ArtifactStatus::Off => &result.receipts,
+            Some(Ok(result)) if result.status == ArtifactStatus::Ready => &result.receipts,
             _ => &[],
         }
+    }
+
+    fn selected_receipt(&self) -> Option<&ArtifactReceipt> {
+        self.receipts().get(self.index)
     }
 
     fn selected_url(&self) -> Option<&str> {
@@ -139,7 +148,7 @@ impl Artifacts {
                     self.index + 1,
                     result.receipts.len(),
                     self.selected_url()
-                        .map_or_else(|| "No URL available".into(), safe_inline),
+                        .map_or("No URL", |_| "URL ready · Enter/y copies"),
                 ),
             },
         };
@@ -156,12 +165,20 @@ impl App {
             && !self.link.snapshot_inflight
     }
 
-    fn artifact_scope(&self) -> Option<ArtifactScope> {
-        ArtifactScope::from_rows(self.selected.as_ref()?, &self.agents)
+    fn artifact_scope(&self, root: &AgentId) -> Option<ArtifactScope> {
+        ArtifactScope::from_rows(root, &self.agents)
     }
 
     pub(super) fn check_artifacts_topology(&mut self) {
-        if self.focus == Focus::Artifacts && self.artifacts.scope != self.artifact_scope() {
+        if self.focus != Focus::Artifacts {
+            return;
+        }
+        let current = self
+            .artifacts
+            .scope
+            .as_ref()
+            .and_then(|scope| self.artifact_scope(&scope.root));
+        if self.artifacts.scope != current {
             self.invalidate_artifacts();
         }
     }
@@ -170,13 +187,15 @@ impl App {
         if self.focus != Focus::Artifacts {
             return false;
         }
-        if !self.artifact_tree_current()
-            || !self
-                .artifacts
-                .scope
-                .as_ref()
-                .is_some_and(|scope| self.selected.as_ref() == Some(&scope.root))
-        {
+        if !self.artifact_tree_current() {
+            self.close_artifacts();
+            self.notice(
+                Severity::Warning,
+                "Artifact snapshot is offline or stale; reconnect and reopen with Space p a",
+            );
+            return false;
+        }
+        if self.artifacts.scope.is_none() || self.artifacts.origin != self.selected {
             self.invalidate_artifacts();
             return false;
         }
@@ -188,41 +207,53 @@ impl App {
             self.close_artifacts();
             self.notice(
                 Severity::Warning,
-                "Artifact scope changed; reopen with Space a",
+                "Artifact scope changed; reopen the exact scope with Space p a",
             );
         }
     }
 
+    #[cfg(test)]
     pub(super) fn open_artifacts(&mut self) {
-        let selected = self.selected.clone();
-        if !self.drain_feed() || !self.artifact_tree_current() || self.selected != selected {
+        if let Some(root) = self.selected.clone() {
+            self.open_project_artifacts(&root);
+        }
+    }
+
+    pub(super) fn open_project_artifacts(&mut self, root: &AgentId) -> bool {
+        let before = self.leader_anchor();
+        if !self.drain_feed() || !self.artifact_tree_current() || self.leader_anchor() != before {
             self.notice(Severity::Warning, "Artifact tree is not current; try again");
-            return;
+            return false;
         }
-        if self.selected.is_none() {
-            self.notice(Severity::Warning, NO_AGENT_SELECTED);
-            return;
-        }
-        let Some(scope) = self.artifact_scope() else {
+        let Some(scope) = self.artifact_scope(root) else {
             self.notice(
                 Severity::Warning,
-                "Could not verify the selected artifact subtree",
+                "Could not verify the exact project artifact scope",
             );
-            return;
+            return false;
         };
+        let return_focus = self.focus;
         self.transcript_drag = None;
         self.dismiss_pickers();
         self.artifacts.scope = Some(scope);
+        self.artifacts.origin = self.selected.clone();
+        self.artifacts.return_focus = Some(return_focus);
         self.artifacts.refresh();
         self.focus = Focus::Artifacts;
         self.dirty = true;
+        true
     }
 
     pub(super) fn close_artifacts(&mut self) {
         self.artifacts.scope = None;
+        self.artifacts.origin = None;
         self.artifacts.due = false;
         self.artifacts.result = None;
-        self.focus = Focus::Transcript;
+        self.focus = self
+            .artifacts
+            .return_focus
+            .take()
+            .unwrap_or(Focus::Transcript);
         self.dirty = true;
     }
 
@@ -248,8 +279,13 @@ impl App {
             (KeyCode::Enter | KeyCode::Char('y'), KeyModifiers::NONE)
                 if key.kind == KeyEventKind::Press =>
             {
-                if let Some(url) = self.artifacts.selected_url() {
-                    self.yank(url.to_owned());
+                if let Some(url) = self.artifacts.selected_url().map(str::to_owned) {
+                    match self.clipboard.set_text(url) {
+                        Ok(()) => self.notice(Severity::Info, "Artifact URL sent to clipboard"),
+                        Err(error) => {
+                            self.notice(Severity::Error, super::clipboard_unavailable(error))
+                        }
+                    }
                 } else {
                     self.notice(Severity::Warning, "No artifact URL to copy");
                 }
@@ -260,36 +296,168 @@ impl App {
     }
 
     pub(super) fn draw_artifacts(&mut self, frame: &mut ratatui::Frame<'_>, body: Rect) {
-        let name = self
-            .artifacts
-            .scope
-            .as_ref()
-            .map(|scope| self.agent_name(&scope.root))
-            .unwrap_or_default();
-        let block = Block::bordered().title(format!(" Artifacts · {} ", safe_inline(&name)));
-        let inner = block.inner(body);
-        frame.render_widget(block, body);
-        if inner.is_empty() {
+        let scope = self.artifacts.scope.as_ref();
+
+        if body.is_empty() {
             return;
         }
-        let summary = Rect::new(inner.x, inner.y, inner.width, 1);
-        frame.render_widget(Paragraph::new(self.artifacts.summary()), summary);
-        if inner.height < 2 {
+        let title = scope.map_or_else(
+            || "Artifacts".to_owned(),
+            |scope| {
+                let label =
+                    self.agent_label(&scope.root, usize::from(body.width).saturating_sub(12));
+                format!("Artifacts · {label}")
+            },
+        );
+        frame.render_widget(
+            Paragraph::new(Line::styled(title, theme::ACCENT)),
+            Rect::new(body.x, body.y, body.width, 1),
+        );
+        if body.height < 2 {
             return;
         }
-        let hints = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
         frame.render_widget(
             Paragraph::new(Line::styled(
-                "Enter copy URL · Ctrl+r refresh · Esc close",
+                "─".repeat(usize::from(body.width)),
                 theme::MUTED,
             )),
-            hints,
+            Rect::new(body.x, body.y + 1, body.width, 1),
         );
-        let rows = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 2);
+        if body.height < 3 {
+            return;
+        }
+
+        let mut content = Rect::new(
+            body.x,
+            body.y + 2,
+            body.width,
+            body.height.saturating_sub(2),
+        );
+        let footer_rows = usize::from(content.height > 1);
+        let footer_y = content.bottom().saturating_sub(footer_rows as u16);
+        let offline = !self.artifact_tree_current();
+        let status = if offline {
+            Line::styled("Offline · cached links cannot be copied", theme::MUTED)
+        } else {
+            self.artifacts.summary()
+        };
+        frame.render_widget(
+            Paragraph::new(status),
+            Rect::new(content.x, content.y, content.width, 1),
+        );
+        content.y = content.y.saturating_add(1);
+        content.height = content.height.saturating_sub(1 + footer_rows as u16);
+        let content_bottom = footer_y;
+
+        let scope_lines = scope.map(|scope| {
+            let branch = if scope.verified_subtree {
+                format!(
+                    "subtree · {} agent{}",
+                    scope.parents.len(),
+                    if scope.parents.len() == 1 { "" } else { "s" }
+                )
+            } else {
+                "selected only".to_owned()
+            };
+            let name_budget = usize::from(content.width)
+                .saturating_sub("Scope: ".len() + " · ".len() + branch.len());
+            vec![
+                Line::styled(
+                    format!(
+                        "Scope: {} · {branch}",
+                        self.agent_label(&scope.root, name_budget)
+                    ),
+                    theme::MUTED,
+                ),
+                Line::styled(
+                    format!("Root ID: {}", safe_inline(&scope.root.0)),
+                    theme::MUTED,
+                ),
+            ]
+        });
+        if let Some(lines) = scope_lines
+            && usize::from(content_bottom.saturating_sub(content.y)) > lines.len() + 1
+        {
+            for line in lines {
+                frame.render_widget(
+                    Paragraph::new(line),
+                    Rect::new(content.x, content.y, content.width, 1),
+                );
+                content.y = content.y.saturating_add(1);
+            }
+        }
+
+        let details = self.artifacts.selected_receipt().map(|receipt| {
+            vec![
+                Line::styled(
+                    format!("Selected · {}", safe_inline(&receipt.title)),
+                    theme::ACCENT,
+                ),
+                Line::raw(format!(
+                    "Creator: {}",
+                    self.agent_label(
+                        &receipt.creator,
+                        usize::from(content.width).saturating_sub("Creator: ".len())
+                    )
+                )),
+                Line::raw(format!("Creator ID: {}", safe_inline(&receipt.creator.0))),
+                Line::raw(format!(
+                    "Key: {}",
+                    clip_artifact_text(
+                        &safe_inline(&receipt.key),
+                        usize::from(content.width).saturating_sub("Key: ".len())
+                    )
+                )),
+                Line::styled(
+                    format!("Revision time (Unix ms): {}", receipt.updated_at_ms),
+                    theme::MUTED,
+                ),
+            ]
+        });
+        // Keep at least one publication row. On a short terminal, scope and list
+        // outrank these optional details; enlarge the pane to inspect the revision.
+        if let Some(details) = details
+            && body.height >= 20
+            && usize::from(content_bottom.saturating_sub(content.y))
+                >= details.len() + self.artifacts.receipts().len().clamp(1, 3)
+        {
+            for line in details {
+                frame.render_widget(
+                    Paragraph::new(line),
+                    Rect::new(content.x, content.y, content.width, 1),
+                );
+                content.y = content.y.saturating_add(1);
+            }
+        }
+
+        if footer_rows > 0 {
+            let hint = artifact_hint(
+                usize::from(body.width),
+                self.artifacts.selected_url().is_some() && !offline,
+                !self.artifacts.receipts().is_empty(),
+            );
+            frame.render_widget(
+                Paragraph::new(Line::styled(hint, theme::MUTED)),
+                Rect::new(body.x, body.bottom() - 1, body.width, 1),
+            );
+        }
+        let rows = Rect::new(
+            content.x,
+            content.y,
+            content.width,
+            content_bottom.saturating_sub(content.y),
+        );
         self.hit_rects.artifact_rows = rows;
         let state = &mut self.artifacts;
         scroll_into_view(&mut state.scroll, state.index, usize::from(rows.height));
         let state = &self.artifacts;
+        let creator_width = usize::from(rows.width)
+            .min(12)
+            .min(usize::from(rows.width) / 4);
+        let key_width = usize::from(rows.width)
+            .min(10)
+            .min(usize::from(rows.width) / 4);
+        let title_width = usize::from(rows.width).saturating_sub(creator_width + key_width + 6);
         let lines: Vec<_> = state
             .receipts()
             .iter()
@@ -299,12 +467,11 @@ impl App {
             .map(|(index, receipt)| {
                 let selected = state.index == index;
                 let marker = if selected { ">" } else { " " };
-                let text = format!(
-                    "{marker} {} · {}  [{}]",
-                    safe_inline(&self.agent_name(&receipt.creator)),
-                    safe_inline(&receipt.title),
-                    safe_inline(&receipt.key)
-                );
+                let creator = self.agent_label(&receipt.creator, creator_width);
+                let title = clip_artifact_text(&safe_inline(&receipt.title), title_width);
+                let key =
+                    clip_artifact_text(&safe_inline(&receipt.key), key_width.saturating_sub(2));
+                let text = format!("{marker} {creator} · {title}  [{key}]");
                 if selected {
                     Line::styled(text, theme::ACCENT)
                 } else {
@@ -313,6 +480,56 @@ impl App {
             })
             .collect();
         frame.render_widget(Paragraph::new(lines), rows);
+    }
+}
+
+fn clip_artifact_text(text: &str, width: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+
+    if width == 0 {
+        return String::new();
+    }
+    let mut output = String::new();
+    let mut used = 0;
+    let mut shortened = false;
+    for grapheme in text.graphemes(true) {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if used + grapheme_width > width {
+            shortened = true;
+            break;
+        }
+        output.push_str(grapheme);
+        used += grapheme_width;
+    }
+    if shortened {
+        while used + 1 > width {
+            let Some(last) = output.graphemes(true).next_back() else {
+                break;
+            };
+            used -= UnicodeWidthStr::width(last);
+            output.truncate(output.len() - last.len());
+        }
+        output.push('…');
+    }
+    output
+}
+
+fn artifact_hint(width: usize, copyable: bool, has_rows: bool) -> &'static str {
+    if width >= 54 {
+        if copyable {
+            "Enter/y copy URL · Ctrl+r refresh · Esc close"
+        } else if has_rows {
+            "↑/↓ select · Ctrl+r refresh · Esc close"
+        } else {
+            "Ctrl+r refresh · Esc close"
+        }
+    } else if copyable {
+        "↵/y copy URL ^R refresh Esc close"
+    } else if has_rows {
+        "↑↓ select ^R refresh Esc close"
+    } else {
+        "^R refresh Esc close"
     }
 }
 
@@ -358,5 +575,140 @@ mod tests {
         for missing in ["duplicate", "missing"] {
             assert!(ArtifactScope::from_rows(&missing.into(), &rows).is_none());
         }
+    }
+
+    #[test]
+    fn project_scope_opens_from_general_and_returns_without_retargeting() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use demi_protocol::artifact::{ArtifactListResult, ArtifactReceipt, ArtifactStatus};
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::{cell::RefCell, rc::Rc};
+
+        #[derive(Clone, Default)]
+        struct Clipboard(Rc<RefCell<Vec<String>>>);
+        impl crate::clipboard::TextClipboard for Clipboard {
+            fn set_text(&mut self, text: String) -> Result<(), String> {
+                self.0.borrow_mut().push(text);
+                Ok(())
+            }
+        }
+
+        let mut app = crate::app::test_support::app();
+        app.authoritative_snapshot_received = true;
+        app.link.state = Link::Up;
+        app.focus = super::super::Focus::Projects;
+        let project = AgentId::from("project-lead");
+        app.agents.push(row("project-lead"));
+        let clipboard = Clipboard::default();
+        app.clipboard = Box::new(clipboard.clone());
+
+        assert!(app.open_project_artifacts(&project));
+        assert_eq!(app.selected, Some(AgentId::from("agent-a")));
+        assert_eq!(
+            app.artifacts.scope.as_ref().map(|scope| &scope.root),
+            Some(&project)
+        );
+        let Some(Work::ArtifactsList(generation)) = app.artifacts.take_due() else {
+            panic!("project scope opens one read-only owner-list request");
+        };
+        let receipt = |creator: &str, url: &str| ArtifactReceipt {
+            creator: AgentId::from(creator),
+            key: "review".into(),
+            title: "CSV preview".into(),
+            entry: "index.html".into(),
+            updated_at_ms: 1_700_000_000_123,
+            url: Some(url.into()),
+        };
+        app.artifacts.complete(
+            generation,
+            Ok(ArtifactListResult {
+                status: ArtifactStatus::Ready,
+                catalog_url: None,
+                receipts: vec![
+                    receipt("agent-a", "http://wrong.invalid/"),
+                    receipt("project-lead", "http://owner.invalid/review/"),
+                ],
+            }),
+        );
+        assert_eq!(app.artifacts.receipts().len(), 1);
+        let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
+        terminal
+            .draw(|frame| app.draw_artifacts(frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let display = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "Artifacts · project-lead",
+            "Root ID: project-lead",
+            "Creator ID: project-lead",
+            "Revision time (Unix ms): 1700000000123",
+        ] {
+            assert!(display.contains(expected), "{expected}: {display}");
+        }
+        assert!(
+            !display.contains("┌") && !display.contains("╭"),
+            "{display}"
+        );
+
+        app.artifacts_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            &*clipboard.0.borrow(),
+            &["http://owner.invalid/review/".to_owned()]
+        );
+        assert_eq!(app.selected, Some(AgentId::from("agent-a")));
+        assert_eq!(app.notice_text(), "Artifact URL sent to clipboard");
+        app.artifacts_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, super::super::Focus::Projects);
+    }
+
+    #[test]
+    fn unavailable_artifacts_are_not_presented_as_copyable_receipts() {
+        use demi_protocol::artifact::{ArtifactListResult, ArtifactReceipt, ArtifactStatus};
+
+        let mut state = Artifacts {
+            scope: Some(ArtifactScope {
+                root: AgentId::from("lead"),
+                parents: HashMap::from([(AgentId::from("lead"), None)]),
+                verified_subtree: false,
+            }),
+            ..Default::default()
+        };
+        state.complete(
+            0,
+            Ok(ArtifactListResult {
+                status: ArtifactStatus::Unavailable,
+                catalog_url: None,
+                receipts: vec![ArtifactReceipt {
+                    creator: AgentId::from("lead"),
+                    key: "review".into(),
+                    title: "stale".into(),
+                    entry: "index.html".into(),
+                    updated_at_ms: 1,
+                    url: Some("http://old.invalid/".into()),
+                }],
+            }),
+        );
+        assert!(state.receipts().is_empty());
+        assert!(state.selected_url().is_none());
+        assert!(state.summary().spans[0].content.contains("unavailable"));
+    }
+
+    #[test]
+    fn artifact_footer_stays_inside_phone_width_and_reports_copy_availability() {
+        use unicode_width::UnicodeWidthStr;
+
+        for width in [40, 54, 80, 120] {
+            let hint = artifact_hint(width, true, true);
+            assert!(UnicodeWidthStr::width(hint) <= width, "{width}: {hint}");
+        }
+        assert!(artifact_hint(40, true, true).contains("copy URL"));
+        assert!(!artifact_hint(40, false, false).contains("copy URL"));
     }
 }

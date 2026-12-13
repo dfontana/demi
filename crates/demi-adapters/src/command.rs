@@ -1,7 +1,7 @@
 //! Commands the daemon sends to an agent, independent of harness.
 
 use demi_protocol::interaction::InteractionResponse;
-use demi_protocol::meta::{Origin, ProjectResultProvenance};
+use demi_protocol::meta::{CoordinationNotice, Origin, ProjectResultProvenance};
 
 pub use demi_protocol::daemon::SendMode;
 
@@ -17,6 +17,16 @@ pub enum HarnessCommand {
     DeliverProjectResult {
         text: String,
         provenance: ProjectResultProvenance,
+    },
+    /// The existing daemon return-note follow-up, with display-only evidence.
+    DeliverCoordinationNotice {
+        text: String,
+        notice: CoordinationNotice,
+    },
+    /// Owner topic prompt in the current director session (not a new context).
+    SendTopic {
+        text: String,
+        link: demi_protocol::topics::TopicLink,
     },
     /// Cancel open dialogs, clear queued messages and abort the turn;
     Interrupt,

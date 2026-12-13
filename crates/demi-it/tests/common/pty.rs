@@ -265,11 +265,11 @@ impl TuiPty {
     }
 
     pub fn confirm_quit(&mut self) {
-        self.send(b"q");
+        self.send(b" q");
         self.wait_for("quit confirmation", Duration::from_secs(8), |t| {
-            t.shown("Quit Demi TUI?") && t.shown("Esc Cancel")
+            t.shown("Quit Demi?") && t.shown("Enter quit TUI")
         });
-        self.send(b"\x1b[113;1:3uq"); // report q release, then press again
+        self.send(b"\r");
     }
 
     pub fn quit(&mut self) -> portable_pty::ExitStatus {
@@ -349,18 +349,16 @@ impl TuiPty {
         let Some((y, x)) = self.cursor_cell() else {
             return false;
         };
-        if y + 3 != self.rows || x as usize != 1 + expected.width() {
+        // This journey has no held/queued rows below the one-line draft.
+        // The borderless composer begins at column zero and the mode lives
+        // in the shell footer, not the editor's old bottom border.
+        if y == 0 || y + 2 != self.rows || x as usize != expected.width() {
             return false;
         }
         let rows = self.screen_rows();
-        let mode = rows[y as usize + 1].trim_end();
-        mode.starts_with('╰')
-            && mode.ends_with(" INSERT ╯")
-            && rows[y as usize]
-                .trim_end()
-                .strip_prefix('│')
-                .and_then(|s| s.strip_suffix('│'))
-                .is_some_and(|s| s.trim_end() == expected)
+        rows[y as usize - 1].contains("────")
+            && rows[y as usize + 1].split_whitespace().next() == Some("INSERT")
+            && rows[y as usize].trim_end() == expected
     }
 
     pub fn syntax_colors_differ(&self, code: &str, left: usize, right: usize) -> bool {
@@ -824,6 +822,15 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
 
         let result = match method {
             "events.subscribe" => {
+                if mode == "send-feed-gap" {
+                    let state = shared.state.lock().unwrap();
+                    if !state.subscribers.is_empty() && !state.released {
+                        // Only the push link is unavailable. All reads and
+                        // detached agents.send connections are still reachable.
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                }
                 subscribed = true;
                 let mut replay = None;
                 {
@@ -849,6 +856,10 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                         demi_protocol::chat::CAPABILITY,
                         demi_protocol::project::CAPABILITY,
                     ]
+                } else if mode == "feedback-panel-late" {
+                    // This fixture serves the exact parent-board read while
+                    // its command catalog is gated; do not change old peers.
+                    vec!["boards.v1"]
                 } else if mode == "compact-input" {
                     vec![demi_protocol::daemon::TUI_SETTLED_INPUT_CAPABILITY]
                 } else if mode == "tree-before-park" {
@@ -921,6 +932,7 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                             link: None,
                         })
                         .collect(),
+                    topic_links: Vec::new(),
                     lead: None,
                 })
             }
@@ -933,6 +945,8 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 } else if mode == "feedback-panel-late" {
                     wait_flag(&shared, |state| state.released);
                     json!([{"name":"panel","source":"extension","action":"native_panel"}])
+                } else if mode == "send-slash-gap" {
+                    json!([{"name":"skill:review","source":"skill","action":"prompt"}])
                 } else {
                     json!([])
                 }
@@ -952,8 +966,17 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 json!({"tokensBefore":10,"estimatedTokensAfter":2})
             }
             "agents.send" => {
-                shared.state.lock().unwrap().record("agents.send", &params);
+                let lose_first_slash_receipt = {
+                    let mut state = shared.state.lock().unwrap();
+                    state.record("agents.send", &params);
+                    mode == "send-slash-gap" && state.routed_params("agents.send").count() == 1
+                };
                 shared.changed.notify_all();
+                if lose_first_slash_receipt {
+                    wait_flag(&shared, |state| state.released);
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
                 if matches!(mode.as_str(), "pending" | "spinner" | "feedback-recovery") {
                     wait_flag(&shared, |state| state.released);
                 }
@@ -1115,6 +1138,19 @@ fn peer_rows(state: &PeerState) -> Value {
                 })
                 .collect(),
         );
+    }
+    if state.mode == "send-feed-gap" {
+        let reconnecting = state
+            .calls
+            .iter()
+            .filter(|call| *call == "events.subscribe")
+            .count()
+            > 1;
+        return json!([{
+            "id":"w1","name":"w1","role":"director","depth":0,"harness":"pi","cwd":state.root,
+            "lifecycle":{"state":"running"},"status":"idle","openRequests":0,
+            "held":usize::from(reconnecting)
+        }]);
     }
     let ids: &[&str] = if state.mode == "help-mouse" {
         &["w1", "w2", "w3"]

@@ -1,11 +1,13 @@
 //! The owner picks artifacts from one project subtree through the real TUI.
 
-use std::fs;
-use std::net::{Ipv4Addr, TcpListener};
+use std::{collections::HashSet, fs};
 
 use serde_json::{Value, json};
 
-use crate::{common, pty};
+use crate::{
+    artifacts::{Shelf, open_unrooted_desk_chat, selected_receipt_shown},
+    common, pty,
+};
 use common::{WAIT, World};
 use pty::TuiPty;
 
@@ -25,7 +27,11 @@ fn publish(world: &World, creator: &str, key: &str, title: &str) {
         .join(creator)
         .join(key);
     fs::create_dir(&stage).unwrap();
-    fs::write(stage.join("report.md"), "# Review notes\n").unwrap();
+    fs::write(
+        stage.join("report.md"),
+        format!("# Review notes for {creator}/{key}\n"),
+    )
+    .unwrap();
     world.agent_client(creator).ok(
         "artifacts.publish",
         json!({"key": key, "title": title, "entry":"report.md", "files": ["report.md"]}),
@@ -42,36 +48,11 @@ fn owner_list(world: &World, creator: Option<&str>) -> Vec<Value> {
     data["receipts"].as_array().unwrap().clone()
 }
 
-fn choose_chat(terminal: &mut TuiPty, name: &str) {
-    terminal.send(b" w");
-    let project_row = format!("{name} · idle");
-    terminal.wait_for("project chooser", WAIT, |t| {
-        t.shown("Projects") && t.shown(&project_row)
-    });
-    let (row, col) = terminal
-        .screen_rows()
-        .iter()
-        .enumerate()
-        .find_map(|(y, row)| {
-            row.find(&project_row)
-                .map(|at| (y + 1, row[..at].chars().count() + 1))
-        })
-        .expect("project row");
-    terminal.send(format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").as_bytes());
-    terminal.wait_for("selected project chat", WAIT, |t| {
-        t.shown(&format!("to {name} ·"))
-    });
-}
-
 #[test]
 fn owner_picks_descendant_receipts_and_reopens_after_leaf_removal() {
     let mut world = World::socket_only();
-    let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    world.config(format!(
-        "[artifacts]\nport = {}\n",
-        reservation.local_addr().unwrap().port()
-    ));
-    drop(reservation);
+    let shelf = Shelf::ephemeral();
+    shelf.config(&world);
     world.start_daemon(&[]);
 
     let lead = spawn(&world, "review-lead", None);
@@ -88,25 +69,48 @@ fn owner_picks_descendant_receipts_and_reopens_after_leaf_removal() {
         .iter()
         .filter(|receipt| receipt["creator"] != outside)
         .collect();
+    assert_eq!(project_receipts.len(), 3);
+    let mut links = HashSet::new();
+    for receipt in &all {
+        let url = shelf.path(receipt["url"].as_str().unwrap());
+        assert!(links.insert(url), "same link issued to distinct creators");
+        let creator = receipt["creator"].as_str().unwrap();
+        let key = receipt["key"].as_str().unwrap();
+        let payload = url.replacen("/r/", "/b/", 1);
+        assert_ne!(url, payload);
+        assert!(
+            shelf
+                .get(&format!("{payload}report.md"), 200)
+                .contains(&format!("Review notes for {creator}/{key}"))
+        );
+    }
 
     let mut terminal = TuiPty::spawn(&world, 28, 120, &[("TERM", "xterm-256color")]);
-    terminal.wait_for("director chat", WAIT, |t| t.shown("to director ·"));
-    choose_chat(&mut terminal, "review-lead");
-    terminal.send(b" a");
-    terminal.wait_for("subtree picker with all three generations", WAIT, |t| {
-        t.shown("Artifacts · review-lead")
-            && t.shown("review-lead · Review summary  [report]")
-            && t.shown("review-child · Review summary  [report]")
-            && t.shown("review-leaf · Review summary  [report]")
-            && t.shown("1/3 ·")
-    });
-    assert!(!terminal.shown("other-project · Review summary"));
-    assert!(terminal.shown(project_receipts[0]["url"].as_str().unwrap()));
+    open_unrooted_desk_chat(&mut terminal, "review-lead");
+    terminal.send(b" pa");
+    terminal.wait_for(
+        "subtree picker with all three generations and exact first receipt",
+        WAIT,
+        |t| {
+            t.shown("Artifacts · review-lead")
+                && t.shown("Scope: review-lead · subtree · 3 agents")
+                && t.shown(&format!("Root ID: {lead}"))
+                && t.shown("review-lead · Review summary  [report]")
+                && t.shown("review-child · Review summary  [report]")
+                && t.shown("review-leaf · Review summary  [report]")
+                && t.shown("1/3 · URL ready")
+                && selected_receipt_shown(t, project_receipts[0])
+        },
+    );
+    assert!(!terminal.shown("other-proje")); // name may be clipped in the picker
     terminal.send(b"j");
-    terminal.wait_for("URL follows keyboard selection", WAIT, |t| {
-        t.shown("2/3 ·") && t.shown(project_receipts[1]["url"].as_str().unwrap())
-    });
-    // Don't press Enter/y: the production copy action writes to the OS clipboard.
+    terminal.wait_for(
+        "exact second receipt follows keyboard selection",
+        WAIT,
+        |t| t.shown("2/3 · URL ready") && selected_receipt_shown(t, project_receipts[1]),
+    );
+    // Receipt identity and the corresponding served URLs were checked without
+    // Enter/y, which would also overwrite the real desktop clipboard.
 
     publish(&world, &leaf, "update", "Fresh leaf notes");
     terminal.send(b"\x12");
@@ -118,11 +122,19 @@ fn owner_picks_descendant_receipts_and_reopens_after_leaf_removal() {
     terminal.wait_for("reaped descendant invalidates the open scope", WAIT, |t| {
         t.shown("Artifact scope changed") && !t.shown("Artifacts · review-lead")
     });
-    terminal.send(b" a");
+    let surviving = owner_list(&world, None);
+    assert_eq!(surviving.len(), 3);
+    assert!(surviving.iter().all(|r| r["creator"] != leaf));
+    let first_surviving = surviving.iter().find(|r| r["creator"] != outside).unwrap();
+    terminal.send(b" pa");
     terminal.wait_for("fresh list has only the surviving subtree", WAIT, |t| {
-        t.shown("Artifacts · review-lead") && t.shown("1/2 ·")
+        t.shown("Artifacts · review-lead")
+            && t.shown("Scope: review-lead · subtree · 2 agents")
+            && t.shown(&format!("Root ID: {lead}"))
+            && t.shown("1/2 · URL ready")
+            && selected_receipt_shown(t, first_surviving)
     });
     assert!(!terminal.shown("review-leaf ·"));
-    assert!(!terminal.shown("other-project · Review summary"));
+    assert!(!terminal.shown("other-proje"));
     terminal.quit();
 }

@@ -32,6 +32,9 @@ pub enum ControlResponse {
     Prompt {
         handled: bool,
     },
+    /// Only explicit dispositions for a known topic prompt. A startup
+    /// failure/malformed response must not masquerade as native refusal.
+    TopicPrompt(TopicPromptReceipt),
     Commands(Vec<AgentCommand>),
     Models(Vec<ModelInfo>),
     ThinkingLevels(Vec<String>),
@@ -47,6 +50,13 @@ pub enum ControlResponse {
     SessionNamed,
     Exported(String),
     AssistantText(Option<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopicPromptReceipt {
+    Started,
+    Queued,
+    Refused(String),
 }
 
 pub trait Harness: Debug + Send + Sync {
@@ -128,6 +138,8 @@ pub enum Output {
     Probed,
     /// One model turn ended mid-run: a cheap point to refresh usage/context.
     TurnEnded,
+    /// A manifest-proven binding, emitted immediately before its settlement.
+    TopicReply(TopicReplyWitness),
     /// The answer to `HarnessCommand::Hydrate`. Never submit these entries to the harness.
     Hydrated(Result<Vec<TranscriptEntry>, String>),
     /// What a queue clear (interrupt or dequeue) took out of the harness's
@@ -151,6 +163,13 @@ pub enum Output {
         request_id: String,
         result: Result<ControlResponse, String>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicReplyWitness {
+    pub link: demi_protocol::topics::TopicLink,
+    pub opening_id: String,
+    pub message_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

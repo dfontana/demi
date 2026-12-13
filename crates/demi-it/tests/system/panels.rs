@@ -135,6 +135,12 @@ fn shown(tui: &mut TuiPty, text: &str) {
     tui.wait_for(text, Duration::from_secs(8), |tui| tui.shown(text));
 }
 
+fn director_general(tui: &mut TuiPty) {
+    tui.wait_for("director General", Duration::from_secs(8), |t| {
+        t.shown("General") && t.shown("To director  ")
+    });
+}
+
 fn world_with_stock_command(source: &str) -> (World, Client, String) {
     let mut world = World::sandbox();
     let entry = world.path("synthetic.ts");
@@ -201,9 +207,13 @@ fn owner_journey(narrow: bool, toggle: bool) {
     );
     let (rows, columns) = if narrow { (14, 58) } else { (28, 100) };
     let mut tui = TuiPty::spawn(&world, rows, columns, &[("TERM", "xterm-256color")]);
-    shown(&mut tui, "to director ·");
+    director_general(&mut tui);
     tui.send(b"i");
-    shown(&mut tui, "visible history row 32");
+    tui.wait_for(
+        "active composer below latest history",
+        Duration::from_secs(8),
+        |t| t.cursor_cell().is_some() && t.shown("visible history row 32"),
+    );
     let before = tui.screen_rows();
     tui.send(b"/inventory");
     shown(&mut tui, "Open native panel");
@@ -229,9 +239,10 @@ fn owner_journey(narrow: bool, toggle: bool) {
         "{}",
         tui.screen()
     );
+    assert!(lines[top].starts_with("Synthetic inventory · ↓/Enter browse"));
     assert!(
-        lines[top].starts_with("┌ Synthetic inventory"),
-        "{}",
+        lines[top].ends_with('─'),
+        "panel has a labelled rule: {}",
         tui.screen()
     );
     assert!(
@@ -244,18 +255,26 @@ fn owner_journey(narrow: bool, toggle: bool) {
     );
     assert_eq!(
         picker_border,
-        top + 4,
-        "same bottom anchor; filter + two rows + borders: {}",
+        top + 3,
+        "same bottom anchor; rule + filter + two rows: {}",
         tui.screen()
     );
-    assert!(lines[picker_border].contains("┘"));
-    assert!(lines[top].contains("↓/Enter browse"));
+    assert!(lines[picker_border].starts_with("Beta component"));
+    let composer_rule = picker[picker_border + 1].clone();
+    assert!(composer_rule.contains("director idle") && composer_rule.ends_with('─'));
+    assert_eq!(
+        lines[picker_border + 1],
+        composer_rule,
+        "panel moved the composer"
+    );
+    assert!(tui.shown("Esc panel close"));
     assert!(
         lines[..top]
             .iter()
-            .any(|line| line.contains("to director ·"))
+            .any(|line| line.starts_with("To director  "))
     );
-    assert!(!tui.shown("Agents ·") && !tui.shown("Threads"));
+    assert!(lines[..top].iter().any(|line| line.contains("General")));
+    assert!(!tui.shown("Project desk") && !tui.shown("Space · Leader"));
     assert!(tui.cursor_cell().is_some(), "filter is immediately active");
     if toggle {
         tui.key(b"RA ");
@@ -295,7 +314,7 @@ fn owner_journey(narrow: bool, toggle: bool) {
             .any(|op| op["kind"] == "cancelJob")));
         // The reply returns the panel to List. Wait for the owner-visible
         // cancellation before starting a new filter edit.
-        shown(&mut tui, "Cancelled");
+        shown(&mut tui, "Operation cancelled");
         // The enabled inventory now exceeds a viewport. Navigate to the
         // bottom without typing an action or losing the popup's anchor.
         tui.key(b"/\x7f\x7f\x7f\x7f\r");
@@ -317,7 +336,12 @@ fn owner_journey(narrow: bool, toggle: bool) {
                 tui.screen()
             );
         }
-        assert!(window[picker_border].contains("┘"));
+        assert_eq!(
+            window[picker_border + 1],
+            composer_rule,
+            "long panel moved the composer"
+        );
+        assert!(!window[picker_border].trim().is_empty());
         assert!(window.iter().filter(|l| l.contains("Extra item")).count() <= 8);
     } else {
         tui.key(b"CD"); // both are literal while filtering
@@ -336,7 +360,9 @@ fn owner_journey(narrow: bool, toggle: bool) {
         );
         tui.key(b"D");
         tui.wait_for("only unfinished row remains", Duration::from_secs(8), |t| {
-            t.shown("Alpha component") && !t.shown("Beta component") && t.shown("Succeeded")
+            t.shown("Alpha component")
+                && !t.shown("Beta component")
+                && t.shown("Operation succeeded")
         });
         shown(&mut tui, "C: Clear all");
         tui.key(b"C");
@@ -442,7 +468,7 @@ fn a_panel_action_finishes_during_an_active_turn_without_disturbing_its_queued_f
     let observed = Arc::new(Mutex::new(Vec::new()));
     let peer = start_bridge(bridge, observed.clone());
     let mut tui = TuiPty::spawn(&world, 28, 100, &[("TERM", "xterm-256color")]);
-    shown(&mut tui, "to director ·");
+    director_general(&mut tui);
     tui.send(b"i/inventory\r");
     shown(&mut tui, "Synthetic inventory");
     tui.send(b"beta\x1b[B");
@@ -479,7 +505,7 @@ fn never_offered_extension_keeps_stock_pi_route_on_an_old_bridge() {
     // the matching extension. The slash route cannot be promoted by name.
     let _legacy = world.agent_client(&director);
     let mut tui = TuiPty::spawn(&world, 28, 100, &[("TERM", "xterm-256color")]);
-    shown(&mut tui, "to director ·");
+    director_general(&mut tui);
     tui.send(b"i/inventory\r");
     shown(&mut tui, "Stock command was sent");
     assert_eq!(cli.idle(&director)["lifecycle"]["state"], "running");
@@ -495,7 +521,7 @@ fn discovered_native_selection_after_bridge_loss_is_not_sent_as_a_prompt() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let peer = start_bridge(bridge, observed.clone());
     let mut tui = TuiPty::spawn(&world, 28, 100, &[("TERM", "xterm-256color")]);
-    shown(&mut tui, "to director ·");
+    director_general(&mut tui);
     tui.send(b"i/invent");
     shown(&mut tui, "Open native panel");
     let _replacement = world.agent_client(&director);
@@ -522,7 +548,7 @@ fn unmatched_bridge_claim_does_not_reserve_an_ordinary_prompt_template() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let peer = start_bridge(bridge, observed.clone());
     let mut tui = TuiPty::spawn(&world, 28, 100, &[("TERM", "xterm-256color")]);
-    shown(&mut tui, "to director ·");
+    director_general(&mut tui);
     tui.send(b"i/inventory\r");
     shown(&mut tui, "Stock command was sent");
     tui.expect_signal_exit(nix::sys::signal::Signal::SIGTERM);

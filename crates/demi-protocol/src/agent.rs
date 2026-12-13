@@ -352,6 +352,9 @@ pub struct AgentRow {
     pub role: Role,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<AgentId>,
+    /// Current branch coordination, present only for a verified project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_authority: Option<crate::authority::ProjectAuthority>,
     pub depth: u8,
     pub harness: HarnessId,
     #[serde(default, skip_serializing_if = "Option::is_none")]

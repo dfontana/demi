@@ -14,51 +14,17 @@ use std::path::{Component, Path};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Preserve both ends of long agent names so common prefixes (like sibling
-/// task names) don't make all their address labels look the same.
-fn shorten_name(name: &str, width: usize) -> String {
-    if name.width() <= width {
-        return name.to_owned();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let head_budget = (width - 1).div_ceil(2);
-    let mut head = String::new();
-    let mut head_width = 0;
-    for part in name.graphemes(true) {
-        let width = part.width();
-        if head_width + width > head_budget {
-            break;
-        }
-        head_width += width;
-        head.push_str(part);
-    }
-    let tail_budget = width - 1 - head_width;
-    let mut start = name.len();
-    let mut used = 0;
-    for (index, part) in name.grapheme_indices(true).rev() {
-        if used + part.width() > tail_budget || index < head.len() {
-            break;
-        }
-        start = index;
-        used += part.width();
-    }
-    format!("{head}…{}", &name[start..])
+use super::chat_details::ChatDetail;
+use super::chat_identity::{AgentTags, shorten_name};
+
+#[derive(Clone, Copy)]
+enum Badge {
+    Inbox,
+    Updates,
+    Handler,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compact_names_keep_sibling_suffixes_and_graphemes() {
-        assert_eq!(shorten_name("same-long-prefix-alpha", 10), "same-…lpha");
-        assert_eq!(shorten_name("same-long-prefix-beta", 10), "same-…beta");
-        assert_eq!(shorten_name("本次森林🗻", 5), "本…🗻");
-        assert_eq!(shorten_name("abcdef", 1), "…");
-    }
-}
+type HeaderBadge = (Option<Badge>, String, Style);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
@@ -108,7 +74,7 @@ pub(super) fn location_line(
 
 // Preserve the former Agents tree palette: live rows style the run state;
 // non-live rows dim the name independently of the lifecycle's status color.
-fn project_status_style(agent: &AgentRow) -> Style {
+pub(super) fn project_status_style(agent: &AgentRow) -> Style {
     match &agent.lifecycle {
         Lifecycle::Running | Lifecycle::Starting => match agent.status {
             RunStatus::Idle => theme::MUTED,
@@ -143,67 +109,29 @@ impl Control {
 pub(super) struct ChatHeader {
     layout: Option<Rect>,
     buttons: [Rect; 2],
+    badges: [Rect; 3],
+    painted_handler: Option<AgentId>,
+    identity: Rect,
+    usage: Rect,
+    workspace: Rect,
+    painted_recipient: Option<AgentId>,
+    painted_root: Option<AgentId>,
     picker: Option<Picker>,
+    pub(super) tags: AgentTags,
+    pub(super) detail: Option<ChatDetail>,
 }
 
 struct Picker {
     origin: Option<AgentId>,
-    control: Control,
-    root: Option<AgentId>,
-    /// Snapshot by ID on entry: arrivals don't move the row under the cursor.
-    entries: Vec<Entry>,
-    visible: Vec<usize>,
+    // Snapshot by ID so arrivals cannot move the choice under the cursor.
+    entries: Vec<AgentId>,
     index: usize,
     scroll: usize,
     area: Rect,
     rows: Rect,
 }
 
-struct Entry {
-    id: AgentId,
-    root: Option<AgentId>,
-    level: usize,
-    expandable: bool,
-    expanded: bool,
-}
-
-impl Entry {
-    fn indent(&self, width: u16) -> usize {
-        self.level
-            .saturating_sub(usize::from(self.root.is_some()))
-            .min(6)
-            .min(usize::from(width) / 6)
-            * 2
-    }
-}
-
 impl Picker {
-    fn refresh_visible(&mut self) {
-        self.visible.clear();
-        let mut folded_level = None;
-        for (index, entry) in self.entries.iter().enumerate() {
-            if folded_level.is_some_and(|level| entry.level > level) {
-                continue;
-            }
-            self.visible.push(index);
-            folded_level = (entry.expandable && !entry.expanded).then_some(entry.level);
-        }
-    }
-
-    fn fold(&mut self, expand: bool) {
-        let Some(&index) = self.visible.get(self.index) else {
-            return;
-        };
-        let entry = &mut self.entries[index];
-        if entry.expandable && entry.expanded != expand {
-            entry.expanded = expand;
-            self.refresh_visible();
-            // The changed row remains visible at the same index. Stale mouse
-            // coordinates must not select a different row before redraw.
-            self.rows = Rect::default();
-        }
-    }
-
     // Like slash completion, each wheel report moves one choice, even when
     // the list fits. Pan by the same step when there is more content to show.
     fn wheel_step(&mut self, delta: isize) {
@@ -215,7 +143,7 @@ impl Picker {
         self.step(step);
         if self.index != previous {
             let max_scroll = self
-                .visible
+                .entries
                 .len()
                 .saturating_sub(usize::from(self.rows.height));
             self.scroll = self.scroll.saturating_add_signed(step).min(max_scroll);
@@ -226,13 +154,13 @@ impl Picker {
         self.index = self
             .index
             .saturating_add_signed(offset)
-            .min(self.visible.len().saturating_sub(1));
+            .min(self.entries.len().saturating_sub(1));
     }
 }
 
 impl ChatHeader {
     pub(super) fn is_open(&self) -> bool {
-        self.picker.is_some()
+        self.picker.is_some() || self.detail.is_some()
     }
 
     pub(super) fn height(&self) -> Option<u16> {
@@ -241,9 +169,24 @@ impl ChatHeader {
 
     pub(super) fn clear_buttons(&mut self) {
         self.buttons = [Rect::default(); 2];
+        self.badges = [Rect::default(); 3];
+        self.painted_handler = None;
+        self.identity = Rect::default();
+        self.usage = Rect::default();
+        self.workspace = Rect::default();
+        self.painted_recipient = None;
+        self.painted_root = None;
+        self.layout = None;
+    }
+
+    pub(super) fn inbox_painted(&self) -> bool {
+        !self.badges[Badge::Inbox as usize].is_empty()
     }
 
     pub(super) fn clear_picker_hits(&mut self) {
+        if let Some(detail) = &mut self.detail {
+            detail.clear_hits();
+        }
         if let Some(picker) = &mut self.picker {
             picker.area = Rect::default();
             picker.rows = Rect::default();
@@ -295,8 +238,8 @@ impl App {
         }
         match key.code {
             KeyCode::Enter => match self.focus {
-                Focus::Directors => self.open_chat_picker(Control::Root),
-                Focus::Projects => self.open_chat_picker(Control::Project),
+                Focus::Directors => self.open_director_picker(),
+                Focus::Projects => self.open_project_desk(),
                 _ => {}
             },
             KeyCode::Esc => self.focus = Focus::Transcript,
@@ -305,114 +248,42 @@ impl App {
         self.dirty = true;
     }
 
-    pub(super) fn open_chat_shortcut(&mut self, directors: bool) {
-        self.open_chat_picker(if directors {
-            Control::Root
-        } else {
-            Control::Project
-        });
-    }
-
-    fn open_chat_picker(&mut self, control: Control) {
-        if !self.has_projects_control()
-            || self.panels.active()
+    pub(super) fn open_director_picker(&mut self) {
+        if self.panels.active()
             || self.leader.is_some()
             || self.popup.pending_picker.is_some()
-            // The retained submission can open a native panel when Commands returns.
             || self.popup.deferred_slash.is_some()
         {
             return;
         }
         let root = self.chat_root();
-        match control {
-            Control::Root => self.refresh_directors_new_in_picker(),
-            Control::Project => {
-                if let Some(root) = &root {
-                    self.project_replies_changed(root.clone());
-                }
-            }
-        }
-        let (selected, mut entries): (_, Vec<_>) = match control {
-            Control::Root => (
-                root.clone(),
-                self.director_roots()
-                    .into_iter()
-                    .map(|row| Entry {
-                        id: row.id.clone(),
-                        root: Some(row.id.clone()),
-                        level: 0,
-                        expandable: false,
-                        expanded: false,
-                    })
-                    .collect(),
-            ),
-            Control::Project => {
-                let rows = self.chat_rows();
-                // Keep unrooted chats reachable even with directors present.
-                // List the current director's hierarchy first, then unrooted chats.
-                let scoped = rows
-                    .iter()
-                    .filter(|row| row.root.is_some() && row.root == root.as_ref());
-                let unrooted = rows.iter().filter(|row| row.root.is_none());
-                let entries = scoped
-                    .chain(unrooted)
-                    .map(|row| Entry {
-                        id: row.row.id.clone(),
-                        root: row.root.cloned(),
-                        level: row.level,
-                        expandable: false,
-                        expanded: false,
-                    })
-                    .collect();
-                (self.selected.clone(), entries)
-            }
-        };
-        if entries.is_empty() {
-            return;
-        }
-        if control == Control::Project {
-            for index in 0..entries.len().saturating_sub(1) {
-                let row = &entries[index];
-                // General opens the director's own chat; the projects below
-                // it are independent branches, not hidden by folding General.
-                if row.root.as_ref() != Some(&row.id) && entries[index + 1].level > row.level {
-                    entries[index].expandable = true;
-                }
-            }
-        }
-        let selected_index = entries
+        self.refresh_directors_new_in_picker();
+        let entries: Vec<_> = self
+            .director_roots()
+            .into_iter()
+            .map(|row| row.id.clone())
+            .collect();
+        let index = entries
             .iter()
-            .position(|row| Some(&row.id) == selected.as_ref());
+            .position(|id| Some(id) == root.as_ref())
+            .unwrap_or(0);
         self.transcript_drag = None;
-        let mut picker = Picker {
-            control,
-            root,
+        self.chat_header.picker = Some(Picker {
             origin: self.selected.clone(),
             entries,
-            visible: Vec::new(),
-            index: 0,
+            index,
             scroll: 0,
             area: Rect::default(),
             rows: Rect::default(),
-        };
-        picker.refresh_visible();
-        if let Some(index) = selected_index {
-            // If the current recipient is hidden, highlight its folded ancestor
-            // without changing the recipient or opening that branch.
-            picker.index = picker
-                .visible
-                .partition_point(|&visible| visible <= index)
-                .saturating_sub(1);
-        }
-        self.chat_header.picker = Some(picker);
+        });
         self.dirty = true;
     }
 
-    fn picker_agent(&self, entry: &Entry) -> Option<&AgentRow> {
+    fn picker_agent(&self, id: &AgentId) -> Option<&AgentRow> {
         self.agents
             .iter()
-            .find(|row| row.id == entry.id)
-            .filter(|_| self.director_root_for(&entry.id) == entry.root)
+            .find(|row| &row.id == id)
+            .filter(|_| self.director_root_for(id).as_ref() == Some(id))
     }
 
     fn leave_chat_picker(&mut self, picker: &Picker) {
@@ -424,7 +295,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn cancel_chat_picker(&mut self) {
+    pub(super) fn cancel_chat_picker(&mut self) {
         if let Some(picker) = self.chat_header.picker.take() {
             self.leave_chat_picker(&picker);
         }
@@ -434,28 +305,17 @@ impl App {
         let Some(picker) = self.chat_header.picker.take() else {
             return;
         };
-        let Some(entry) = picker
-            .visible
-            .get(picker.index)
-            .map(|&index| &picker.entries[index])
-        else {
+        let Some(id) = picker.entries.get(picker.index) else {
             return;
         };
-        let id = &entry.id;
-        if self.picker_agent(entry).is_none() {
+        if self.picker_agent(id).is_none() {
             self.leave_chat_picker(&picker);
             self.notice(
                 super::message::Severity::Warning,
-                "Chat is no longer available",
+                "Director is no longer available",
             );
         } else {
-            if picker.control == Control::Project {
-                // General deliberately selects the director, not whichever
-                // descendant the root switch would have restored.
-                self.selected = Some(id.clone());
-            } else {
-                self.select_director_thread(id);
-            }
+            self.select_director_thread(id);
             self.focus = Focus::Transcript;
             self.sync_editor_agent();
         }
@@ -463,16 +323,21 @@ impl App {
     }
 
     pub(super) fn route_chat_picker_key(&mut self, key: KeyEvent) -> bool {
+        if self.route_chat_detail_key(key) {
+            return true;
+        }
         let Some(picker) = &mut self.chat_header.picker else {
             return false;
         };
         if key.modifiers.is_empty() {
             match key.code {
+                KeyCode::Char('n') if key.kind == crossterm::event::KeyEventKind::Press => {
+                    self.cancel_chat_picker();
+                    self.open_director_create();
+                }
                 KeyCode::Esc => self.cancel_chat_picker(),
                 KeyCode::Up | KeyCode::Char('k') => picker.step(-1),
                 KeyCode::Down | KeyCode::Char('j') => picker.step(1),
-                KeyCode::Left => picker.fold(false),
-                KeyCode::Right => picker.fold(true),
                 KeyCode::Enter => self.choose_chat(),
                 _ => {}
             }
@@ -482,20 +347,16 @@ impl App {
     }
 
     pub(super) fn chat_header_mouse(&mut self, kind: MouseEventKind, at: Position) -> bool {
+        if self.chat_detail_mouse(kind, at) {
+            return true;
+        }
         if let Some(picker) = &mut self.chat_header.picker {
             match kind {
                 MouseEventKind::Down(MouseButton::Left) if picker.rows.contains(at) => {
                     let index = picker.scroll + usize::from(at.y - picker.rows.y);
-                    if let Some(&entry_index) = picker.visible.get(index) {
-                        let entry = &picker.entries[entry_index];
-                        let disclosure_x = 2 + entry.indent(picker.rows.width);
+                    if picker.entries.get(index).is_some() {
                         picker.index = index;
-                        if entry.expandable && usize::from(at.x - picker.rows.x) == disclosure_x {
-                            picker.fold(!entry.expanded);
-                            self.dirty = true;
-                        } else {
-                            self.choose_chat();
-                        }
+                        self.choose_chat();
                     }
                 }
                 MouseEventKind::Down(MouseButton::Left)
@@ -513,199 +374,463 @@ impl App {
             return true;
         }
         if kind != MouseEventKind::Down(MouseButton::Left)
-            || matches!(self.focus, Focus::Inbox | Focus::Board)
+            || matches!(self.focus, Focus::Inbox | Focus::Board | Focus::Artifacts)
+            || self.chat_header.painted_recipient != self.selected
+            || self.chat_header.painted_root != self.chat_root()
         {
             return false;
         }
-        for control in [Control::Root, Control::Project] {
-            if self.chat_header.buttons[control.index()].contains(at) {
-                self.open_chat_picker(control);
-                return true;
+        if self.chat_header.badges[Badge::Inbox as usize].contains(at) {
+            self.open_inbox();
+            self.dirty = true;
+        } else if self.chat_header.badges[Badge::Updates as usize].contains(at) {
+            self.open_project_updates();
+        } else if self.chat_header.badges[Badge::Handler as usize].contains(at) {
+            let target = self
+                .selected
+                .as_ref()
+                .and_then(|id| self.header_handler_target(id));
+            if target.is_some() && target == self.chat_header.painted_handler {
+                self.open_direct_details();
             }
+        } else if self.chat_header.workspace.contains(at) {
+            if let Some(id) = self.selected.clone() {
+                self.open_workspace_identity(&id);
+            }
+        } else if self.chat_header.identity.contains(at) || self.chat_header.usage.contains(at) {
+            self.open_identity_usage();
+        } else if self.chat_header.buttons[Control::Root.index()].contains(at) {
+            self.open_director_picker();
+        } else if self.chat_header.buttons[Control::Project.index()].contains(at) {
+            self.open_project_desk();
+        } else {
+            return false;
         }
-        false
+        true
     }
 
-    /// The two controls precede the address. At phone widths the address
-    /// can take row two; optional model/status text follows it, never precedes it.
-    pub(super) fn chat_header_lines(
+    /// Paint recipient before telemetry. Commit hit targets from the actual
+    /// lines, not from an untruncated or previous-width layout.
+    pub(super) fn chat_header_lines(&mut self, area: Rect, agent: &AgentRow) -> Vec<Line<'static>> {
+        self.chat_header.layout = Some(area);
+        self.chat_header.painted_recipient = Some(agent.id.clone());
+        self.chat_header.painted_root = self.chat_root();
+        let width = usize::from(area.width);
+        if width == 0 || area.height == 0 {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        let current = self.telemetry_current();
+        let mode = if self.chat_all_activity() {
+            "All"
+        } else {
+            "Quiet"
+        };
+        let model = super::chat_details::model_label(agent);
+        let address = self
+            .chat_header
+            .tags
+            .label(agent, &self.agents, width.saturating_sub(3));
+        let address_width = 3 + address.width();
+        let inline_model = area.height >= 3 && address_width + model.width() + 2 <= width;
+        // Short heights save the last metadata row for context/cost instead
+        // of separating the model from the address.
+        let split_model = !inline_model && area.height >= 4;
+        let model_end = if inline_model {
+            address_width + model.width() + 2
+        } else if split_model {
+            model.width()
+        } else {
+            address_width
+        };
+        let inline_mode = model_end + mode.width() < width;
+        let has_rule =
+            area.height > 3 + u16::from(split_model) + u16::from(super::has_header_location(agent));
+        let overflow = if area.height >= 2 {
+            let (nav, overflow) =
+                self.navigation_line(area, agent, (!inline_mode).then_some(mode), has_rule);
+            lines.push(nav);
+            overflow
+        } else {
+            Vec::new()
+        };
+
+        let mut address_line = vec![
+            Span::styled("To ", theme::MUTED),
+            Span::styled(address, theme::OWNER),
+        ];
+        if address_width <= width {
+            self.chat_header.identity =
+                Rect::new(area.x, area.y + lines.len() as u16, address_width as u16, 1);
+        }
+        if inline_model {
+            address_line.extend([Span::raw("  "), Span::raw(model.clone())]);
+        }
+        let mode_spans = || {
+            [
+                Span::raw(" ".repeat(width.saturating_sub(model_end + mode.width()))),
+                Span::styled(mode, theme::MUTED),
+            ]
+        };
+        if inline_mode && !split_model {
+            address_line.extend(mode_spans());
+        }
+        lines.push(wrap::truncate(Line::from(address_line), width));
+        if split_model {
+            let mut cells = vec![Span::raw(shorten_name(&model, width))];
+            if inline_mode {
+                cells.extend(mode_spans());
+            }
+            lines.push(Line::from(cells));
+        }
+        if lines.len() < usize::from(area.height) {
+            let usage = current.then_some(agent.usage.as_ref()).flatten();
+            let mut cells = vec![
+                Span::styled(super::chat_details::context_summary(usage), theme::MUTED),
+                Span::raw("  "),
+                Span::styled(super::chat_details::usd(usage), theme::ACCENT),
+            ];
+            let state = if !current {
+                "stale".into()
+            } else if width <= 44
+                && agent.status == RunStatus::WaitingInput
+                && agent.lifecycle == Lifecycle::Running
+            {
+                "waiting".into()
+            } else {
+                super::chat_details::session_status(agent)
+            };
+            let mut secondary = vec![(
+                state,
+                if current {
+                    project_status_style(agent)
+                } else {
+                    theme::ATTENTION
+                },
+            )];
+            if agent.workspace_stale {
+                secondary.push(("workspace stale".into(), theme::ATTENTION));
+            }
+            if let Some(diff) = agent
+                .diffstat
+                .filter(|_| current && agent.role != Role::Director)
+            {
+                secondary.push((
+                    format!(
+                        "diff {} files +{} -{}",
+                        diff.files, diff.added, diff.removed
+                    ),
+                    theme::MUTED,
+                ));
+            }
+            let mut used: usize = cells.iter().map(Span::width).sum();
+            if agent.workspace_stale
+                && used + " · ws stale".width() <= width
+                && used
+                    + 2
+                    + secondary
+                        .iter()
+                        .map(|(value, _)| value.width() + 3)
+                        .sum::<usize>()
+                    > width
+            {
+                cells.push(Span::styled(" · ws stale", theme::ATTENTION));
+                used += " · ws stale".width();
+                secondary.retain(|(value, _)| value != "workspace stale");
+            }
+            for (label, style) in secondary {
+                if used + 3 + label.width() <= width {
+                    used += 3 + label.width();
+                    cells.extend([
+                        Span::styled(" · ", theme::MUTED),
+                        Span::styled(label, style),
+                    ]);
+                }
+            }
+            if used <= width {
+                self.chat_header.usage =
+                    Rect::new(area.x, area.y + lines.len() as u16, used as u16, 1);
+            }
+            lines.push(wrap::truncate(Line::from(cells), width));
+        }
+        if lines.len() < usize::from(area.height) && super::has_header_location(agent) {
+            let workspace = super::workspace_header_label(agent);
+            let location = location_line(
+                workspace.as_deref(),
+                &agent.cwd,
+                self.popup.home.as_deref(),
+                width,
+            );
+            self.chat_header.workspace = Rect::new(
+                area.x,
+                area.y + lines.len() as u16,
+                location.width() as u16,
+                1,
+            );
+            lines.push(location);
+        }
+        if lines.len() < usize::from(area.height) {
+            let y = area.y + lines.len() as u16;
+            let mut rule = Vec::new();
+            let mut x = width
+                - overflow
+                    .iter()
+                    .map(|(_, label, _)| label.width() + 2)
+                    .sum::<usize>();
+            if x > 0 {
+                rule.push(Span::styled("─".repeat(x), theme::MUTED));
+            }
+            for badge in overflow {
+                self.append_header_badge(&mut rule, area.x, y, &mut x, badge);
+            }
+            lines.push(Line::from(rule));
+        }
+        lines
+    }
+
+    /// Number of rows wanted before an optional workspace line and rule.
+    pub(super) fn chat_header_metadata_rows(&self, agent: &AgentRow, width: u16) -> u16 {
+        let width = usize::from(width);
+        let name = self
+            .chat_header
+            .tags
+            .label(agent, &self.agents, width.saturating_sub(3));
+        if name.width() + super::chat_details::model_label(agent).width() + 5 <= width {
+            3
+        } else {
+            4
+        }
+    }
+
+    // A command chooser may retain a different lead while this header still
+    // shows the actual chat/topic. Never let that scope borrow its badge.
+    pub(super) fn header_handler_target(&self, id: &AgentId) -> Option<AgentId> {
+        if self.desk_is_open() {
+            return None;
+        }
+        let target = self.desk_project_target()?;
+        let visible = if let Some(topic) = self.active_topic() {
+            topic.lead.clone()
+        } else {
+            self.project_lead_for(&self.desk_root()?, id)?
+        };
+        (target == visible).then_some(target)
+    }
+
+    fn append_header_badge(
+        &mut self,
+        spans: &mut Vec<Span<'static>>,
+        start: u16,
+        y: u16,
+        x: &mut usize,
+        (badge, label, style): HeaderBadge,
+    ) {
+        let len = label.width();
+        if let Some(badge) = badge {
+            self.chat_header.badges[badge as usize] =
+                Rect::new(start + (*x + 2) as u16, y, len as u16, 1);
+        }
+        spans.extend([Span::raw("  "), Span::styled(label, style)]);
+        *x += len + 2;
+    }
+
+    fn navigation_line(
         &mut self,
         area: Rect,
         agent: &AgentRow,
-        mut address: [Span<'static>; 2],
-        model: Span<'static>,
-        mut status: Vec<Span<'static>>,
-    ) -> Vec<Line<'static>> {
-        self.chat_header.layout = Some(area);
-        let root = self.chat_root();
-        let director = root
-            .as_ref()
-            .and_then(|root| self.agents.iter().find(|row| &row.id == root))
-            .map_or("Directors", |row| row.name.as_str());
-        let project_row = root
-            .as_ref()
-            .and_then(|root| self.project_child(root, &agent.id));
-        let project = project_row.map_or(
-            if root.is_some() {
-                "General"
-            } else {
-                "Projects"
-            },
-            |row| row.name.as_str(),
-        );
+        mode: Option<&str>,
+        has_rule: bool,
+    ) -> (Line<'static>, Vec<HeaderBadge>) {
+        let width = usize::from(area.width);
+        let root = self.chat_header.painted_root.as_ref();
+        let director_row = root.and_then(|id| self.agents.iter().find(|row| &row.id == id));
+        let project_row = root.and_then(|id| self.project_child(id, &agent.id));
         let history_gap = project_row.is_some_and(|row| self.project_history_incomplete(&row.id));
-        let project_new = match (root.as_ref(), project_row) {
+        let project_new = match (root, project_row) {
             (Some(root), Some(lead)) => self.lead_has_new(root, &lead.id),
             (Some(root), None) if root == &agent.id => self.project_has_new(root),
             _ => false,
         };
-        let project = if project_new {
-            format!("New · {}", safe_inline(project))
+        // Desk has its own per-lead indicators. The chat-level badge can
+        // belong to a different lead than the Desk's displayed location.
+        let new_mark = if self.desk_is_open() || self.active_topic().is_some() {
+            ""
+        } else if history_gap {
+            "! "
+        } else if project_new && width >= 44 {
+            "New · "
+        } else if project_new {
+            "• "
         } else {
-            safe_inline(project)
+            ""
         };
-        let controls: Vec<_> = [
+        let location = self.desk_location_label().map(|label| safe_inline(&label));
+        let has_root = self.has_directors_control();
+        let has_project = self.has_projects_control();
+        let fallback = if root.is_some() { "General" } else { "Desk" };
+        let visible_width = |row: Option<&AgentRow>, fallback: &str| {
+            row.map_or(fallback.width(), |r| {
+                self.chat_header.tags.label(r, &self.agents, width).width()
+            })
+        };
+        let root_width = visible_width(director_row, "Directors") + 4;
+        let project_width = location.as_deref().map_or_else(
+            || visible_width(project_row, fallback),
+            UnicodeWidthStr::width,
+        ) + 4
+            + new_mark.width();
+        let nav_reserve = usize::from(has_root) * root_width.min(width / 2)
+            + usize::from(has_root && has_project)
+            + usize::from(has_project) * project_width;
+        let mut kept = Vec::new();
+        let mut badge_width = 0;
+        if let Some(mode) = mode.filter(|mode| width >= mode.width() + 6) {
+            kept.push((None, mode.to_owned(), theme::MUTED));
+            badge_width = mode.width() + 2;
+        }
+        let nav_reserve = nav_reserve.min(if has_rule { width } else { width * 2 / 3 });
+        let mut badges = Vec::new();
+        if !self.link.connected && self.link.problem.is_some() {
+            badges.push((None, "! Offline".into(), theme::ATTENTION));
+        }
+        let handler_target = self.header_handler_target(&agent.id);
+        if let Some(target) = &handler_target {
+            // Topics address the director, but the adjacent location is the
+            // topic's project. Ordinary chats use the recipient's own proof.
+            let id = if self.active_topic().is_some() {
+                target
+            } else {
+                &agent.id
+            };
+            if let Some(label) = self.direct_handler_label(id) {
+                badges.push((Some(Badge::Handler), label.to_owned(), theme::ATTENTION));
+            }
+        }
+        let updates = self.desk_update_count().filter(|count| *count > 0);
+        let update_label = updates.map(|count| format!("Updates {count}"));
+        let count = self.inbox.requests.len();
+        if count > 0 {
+            let label = format!("◆ Inbox {count}");
+            let crowded = update_label.as_ref().is_some_and(|updates| {
+                let other_width: usize = badges.iter().map(|(_, label, _)| label.width() + 2).sum();
+                other_width + label.width() + updates.width() + 4 > width
+            });
+            badges.push((
+                Some(Badge::Inbox),
+                if crowded {
+                    format!("Inbox {count}")
+                } else {
+                    label
+                },
+                theme::FOOTER_BADGE,
+            ));
+        }
+        if let Some(label) = update_label {
+            badges.push((Some(Badge::Updates), label, theme::ACCENT));
+        }
+        let mut overflow = Vec::new();
+        let mut overflow_width = 0;
+        for (badge, mut label, style) in badges {
+            let nav_room = width.saturating_sub(nav_reserve + badge_width);
+            let rule_room = if has_rule { width - overflow_width } else { 0 };
+            if label.width() + 2 > nav_room.max(rule_room)
+                && matches!(badge, Some(Badge::Updates))
+                && let Some(count) = updates
+            {
+                label = format!("Upd {count}");
+            }
+            let len = label.width() + 2;
+            if len <= nav_room {
+                badge_width += len;
+                kept.push((badge, label, style));
+            } else if len <= rule_room {
+                overflow_width += len;
+                overflow.push((badge, label, style));
+            }
+        }
+        let budget = width.saturating_sub(badge_width);
+        let mut pills = Vec::new();
+        let mut buttons = [Rect::default(); 2];
+        let mut x = 0;
+        for (control, available, row, fallback, prefix, style, focus) in [
             (
                 Control::Root,
-                safe_inline(director),
+                has_root,
+                director_row,
+                "Directors",
+                "",
                 theme::SELECTED,
                 Focus::Directors,
-                self.has_directors_control(),
             ),
             (
                 Control::Project,
-                project,
+                has_project,
+                project_row,
+                fallback,
+                new_mark,
                 PROJECT_PILL,
                 Focus::Projects,
-                self.has_projects_control(),
             ),
-        ]
-        .into_iter()
-        .filter(|(_, _, _, _, available)| *available)
-        .collect();
-        let width = usize::from(area.width);
-        let address_width: usize = address.iter().map(Span::width).sum();
-        let controls_width: usize = controls
-            .iter()
-            .map(|(_, name, _, _, _)| Span::raw(name).width() + 5)
-            .sum();
-        let first_width = controls_width + address_width + model.width();
-        let wrapped = area.height >= 2 && !controls.is_empty() && first_width > width;
-        let gap = super::project_attention::PROJECT_HISTORY_GAP;
-        if history_gap {
-            status.insert(0, Span::styled(format!("{gap} · "), theme::ATTENTION));
-        }
-        let mut compact_status = if history_gap {
-            vec![Span::styled(format!(" {gap}"), theme::ATTENTION)]
-        } else {
-            vec![Span::styled(
-                format!(" {}", super::status_label(agent)),
-                theme::MUTED,
-            )]
-        };
-        if agent.workspace_stale {
-            compact_status.push(Span::styled(" · stale", theme::ATTENTION));
-        }
-        let summary_width: usize = compact_status.iter().map(Span::width).sum();
-        // With a wrapped address, keep status up with the controls so the
-        // model name cannot push it out of view below.
-        let show_summary = wrapped && width >= 24 && controls.len() * 6 + summary_width <= width;
-        let budget = if show_summary {
-            width - summary_width
-        } else if wrapped {
-            width
-        } else {
-            width.saturating_sub(address_width)
-        };
-        let mut pills = Vec::new();
-        let mut x = 0;
-        let compact = budget < controls.len() * 6;
-        for (i, (control, name, style, focus, _)) in controls.iter().enumerate() {
-            let mark_gap = *control == Control::Project && history_gap && wrapped && !show_summary;
-            let style = if self.focus == *focus {
+        ] {
+            if !available {
+                continue;
+            }
+            let cap = if control == Control::Root && has_project {
+                root_width.min(budget / 2)
+            } else {
+                budget.saturating_sub(x)
+            };
+            let text = if cap < 6 + prefix.width() || budget < 12 {
+                let glyph = match (control, history_gap, project_new) {
+                    (Control::Root, _, _) => "D",
+                    (Control::Project, true, _) => "!",
+                    (Control::Project, false, true) => "•",
+                    _ => "P",
+                };
+                if cap >= 2 {
+                    format!("{glyph}▾")
+                } else if cap == 1 {
+                    glyph.into()
+                } else {
+                    continue;
+                }
+            } else {
+                let name_room = cap.saturating_sub(4 + prefix.width());
+                let name = if control == Control::Project
+                    && let Some(location) = &location
+                    && row.is_none_or(|agent| &agent.name != location)
+                {
+                    shorten_name(location, name_room)
+                } else if let Some(row) = row {
+                    self.chat_header.tags.label(row, &self.agents, name_room)
+                } else {
+                    shorten_name(fallback, name_room)
+                };
+                format!(" {prefix}{} ▾ ", shorten_name(&name, name_room))
+            };
+            let run_width = text.width();
+            let style = if self.focus == focus {
                 style.add_modifier(Modifier::UNDERLINED)
             } else {
-                *style
+                style
             };
-            let text = if compact {
-                // Retain both visibly focusable controls when even a padded
-                // ellipsis would not fit. Each still owns its own hit target.
-                let name = match (*control, project_new) {
-                    (Control::Root, _) => "D",
-                    (Control::Project, true) => "*",
-                    (Control::Project, false) => "P",
-                };
-                if budget >= controls.len() * 2 {
-                    if mark_gap {
-                        format!("{name}!")
-                    } else {
-                        format!("{name}▾")
-                    }
-                } else if mark_gap {
-                    "!".into()
-                } else {
-                    name.into()
-                }
-            } else {
-                let remaining = controls.len() - i - 1;
-                let mut name_width = budget.saturating_sub(x + remaining * 6 + 5);
-                if remaining > 0 && controls_width > budget {
-                    // Avoid letting a long director label consume the other pill.
-                    name_width = name_width.min(budget.saturating_sub(10) / 2);
-                }
-                let gap_mark = if mark_gap && name_width > 1 {
-                    "! "
-                } else if mark_gap && name_width == 1 {
-                    "!"
-                } else {
-                    ""
-                };
-                let name_width = name_width.saturating_sub(gap_mark.len());
-                let label = if name_width == 0 {
-                    String::new()
-                } else if *control == Control::Project && project_new && name_width < 4 {
-                    if name_width >= 3 {
-                        "New".into()
-                    } else {
-                        "*".into()
-                    }
-                } else {
-                    shorten_name(name, name_width)
-                };
-                format!(" {gap_mark}{label} ▾ ")
-            };
-            let pill = Span::styled(text, style);
-            let pill_width = pill.width();
-            self.chat_header.buttons[control.index()] =
-                Rect::new(area.x + x as u16, area.y, pill_width as u16, 1);
-            x += pill_width;
-            pills.push(pill);
-            if !compact {
-                pills.push(Span::raw(" "));
+            buttons[control.index()] = Rect::new(area.x + x as u16, area.y, run_width as u16, 1);
+            x += run_width;
+            pills.push(Span::styled(text, style));
+            if x < budget {
                 x += 1;
+                pills.push(Span::raw(" "));
             }
         }
-        let room = width.saturating_sub(if wrapped { 0 } else { x });
-        if address_width > room {
-            let name_room = room.saturating_sub(address[0].width());
-            address[1].content = shorten_name(address[1].content.as_ref(), name_room).into();
+        self.chat_header.buttons = buttons;
+        self.chat_header.painted_handler = handler_target;
+        let filler = budget.saturating_sub(x);
+        pills.push(Span::raw(" ".repeat(filler)));
+        x += filler;
+        for badge in kept {
+            self.append_header_badge(&mut pills, area.x, area.y, &mut x, badge);
         }
-        let mut address = Vec::from(address);
-        let address = if address_width <= room {
-            address.push(model);
-            Line::from(address)
-        } else {
-            wrap::truncate(Line::from(address), room)
-        };
-        if wrapped {
-            if show_summary {
-                pills.extend(compact_status);
-            }
-            vec![Line::from(pills), address]
-        } else {
-            pills.extend(address.spans);
-            vec![Line::from(pills), Line::from(status)]
-        }
+        (wrap::truncate(Line::from(pills), width), overflow)
     }
 
     pub(super) fn draw_chat_picker(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -724,27 +849,18 @@ impl App {
         let height = usize::from(inner.height);
         picker.scroll = picker
             .scroll
-            .min(picker.visible.len().saturating_sub(height));
+            .min(picker.entries.len().saturating_sub(height));
         if height > 0 {
             scroll_into_view(&mut picker.scroll, picker.index, height);
         }
         let picker = self.chat_header.picker.as_ref().expect("picker open");
-        let title = match (picker.control, picker.root.as_ref()) {
-            (Control::Root, _) => " Directors ".to_owned(),
-            (Control::Project, Some(root)) => {
-                format!(" Projects · {} ", safe_inline(&self.agent_name(root)))
-            }
-            (Control::Project, None) => " Projects ".to_owned(),
-        };
-        let lines: Vec<_> = picker
-            .visible
+        let mut lines: Vec<_> = picker
+            .entries
             .iter()
             .enumerate()
             .skip(picker.scroll)
             .take(height)
-            .map(|(index, &entry_index)| {
-                let entry = &picker.entries[entry_index];
-                let id = &entry.id;
+            .map(|(index, id)| {
                 let selected = index == picker.index;
                 let marker = if selected { "› " } else { "  " };
                 let selection_style = if selected {
@@ -752,27 +868,12 @@ impl App {
                 } else {
                     Style::default()
                 };
-                let line = if let Some(agent) = self.picker_agent(entry) {
-                    let (prefix, name) = match (picker.control, entry.root.as_ref()) {
-                        (Control::Project, Some(root)) if root == id => {
-                            ("D ".into(), "General".into())
-                        }
-                        (Control::Project, _) => {
-                            let indent = " ".repeat(entry.indent(inner.width));
-                            let disclosure = match (entry.expandable, entry.expanded) {
-                                (true, true) => '▾',
-                                (true, false) => '▸',
-                                _ => '·',
-                            };
-                            (format!("{indent}{disclosure} "), safe_inline(&agent.name))
-                        }
-                        (Control::Root, _) => (String::new(), safe_inline(&agent.name)),
-                    };
+                let line = if let Some(agent) = self.picker_agent(id) {
                     let live = matches!(agent.lifecycle, Lifecycle::Running | Lifecycle::Starting);
                     let status = if live {
-                        super::status_label(agent).to_owned()
+                        super::tree::status_label(agent).to_owned()
                     } else {
-                        super::tree::lifecycle_name(&agent.lifecycle)
+                        safe_inline(&super::tree::lifecycle_name(&agent.lifecycle))
                     };
                     let questions = self
                         .inbox
@@ -785,70 +886,33 @@ impl App {
                     } else {
                         String::new()
                     };
-                    let has_new = match picker.control {
-                        Control::Project => entry
-                            .root
-                            .as_ref()
-                            .is_some_and(|root| self.lead_has_new(root, id)),
-                        Control::Root => self.project_has_new(id),
-                    };
-                    let new_badge = if has_new { " New" } else { "" };
-                    let room = usize::from(inner.width).saturating_sub(
-                        marker.width() + prefix.width() + badge.width() + new_badge.width(),
-                    );
-                    let gap_badge = if picker.control == Control::Project
-                        && self.project_history_incomplete(id)
-                    {
-                        let full = format!(" · {}", super::project_attention::PROJECT_HISTORY_GAP);
-                        if room >= full.width() + name.width().min(8) {
-                            full
-                        } else {
-                            " !".into()
-                        }
-                    } else {
-                        String::new()
-                    };
-                    let room = room.saturating_sub(gap_badge.width());
-                    let status = if status.width() + 3 + name.width().min(16) <= room {
+                    let new_badge = if self.project_has_new(id) { " New" } else { "" };
+                    let room = usize::from(inner.width)
+                        .saturating_sub(marker.width() + badge.width() + new_badge.width());
+                    let display_name = safe_inline(&agent.name);
+                    let status = if status.width() + 3 + display_name.width().min(16) <= room {
                         format!(" · {status}")
                     } else {
                         String::new()
                     };
-                    let name = shorten_name(&name, room.saturating_sub(status.width()));
-                    if picker.control == Control::Project {
-                        let name_style = if selected || live {
-                            selection_style
-                        } else {
-                            theme::MUTED
-                        };
-                        Line::from(vec![
-                            Span::styled(format!("{marker}{prefix}{name}"), name_style),
-                            Span::styled(new_badge, theme::ATTENTION_BOLD),
-                            Span::styled(gap_badge, theme::ATTENTION),
-                            Span::styled(status, project_status_style(agent)),
-                            Span::styled(badge, theme::ATTENTION_BOLD),
-                        ])
-                    } else if has_new {
-                        Line::from(vec![
-                            Span::styled(
-                                format!("{marker}{prefix}{name}{status}{badge}"),
-                                selection_style,
-                            ),
-                            Span::styled(new_badge, theme::ATTENTION_BOLD),
-                        ])
-                    } else {
-                        Line::styled(
-                            format!("{marker}{prefix}{name}{status}{badge}"),
-                            selection_style,
-                        )
-                    }
+                    let name = self.agent_label(id, room.saturating_sub(status.width()));
+                    Line::from(vec![
+                        Span::styled(format!("{marker}{name}{status}{badge}"), selection_style),
+                        Span::styled(new_badge, theme::ATTENTION_BOLD),
+                    ])
                 } else {
                     Line::styled(format!("{marker}Unavailable"), selection_style)
                 };
                 wrap::truncate(line, usize::from(inner.width))
             })
             .collect();
+        if lines.is_empty() {
+            lines.push(Line::styled("No directors yet · n new", theme::MUTED));
+        }
         frame.render_widget(Clear, area);
-        frame.render_widget(Paragraph::new(lines).block(block.title(title)), area);
+        frame.render_widget(
+            Paragraph::new(lines).block(block.title(" Directors · n new · Esc back ")),
+            area,
+        );
     }
 }

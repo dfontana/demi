@@ -8,13 +8,14 @@ use demi_adapters::command::HarnessCommand;
 use demi_protocol::agent::{Lifecycle, RunStatus, StopReason};
 use demi_protocol::control::{CommandAction, CommandSource};
 use demi_protocol::daemon::{Disposition, InterruptResult, SendMode};
-use demi_protocol::meta::{Origin, ProjectResultProvenance};
+use demi_protocol::meta::Origin;
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 
 use super::stdio::{InputError, InputLine, Stdio};
 use super::{
-    AGENT_NOT_RUNNING, AGENT_STOPPING, Actor, Clearing, DELIVERY_ACK_REFUSAL, WriteTag, answer,
+    AGENT_NOT_RUNNING, AGENT_STOPPING, Actor, Clearing, DELIVERY_ACK_REFUSAL, DeliverySource,
+    WriteTag, answer,
 };
 use demi_protocol::control::AgentCommand;
 
@@ -88,7 +89,7 @@ impl Actor {
     pub(super) async fn deliver(
         &mut self,
         text: String,
-        provenance: Option<ProjectResultProvenance>,
+        source: Option<DeliverySource>,
         reply: oneshot::Sender<Result<()>>,
     ) {
         let ready = async {
@@ -118,8 +119,13 @@ impl Actor {
                 }
             }
             let codec = self.codec.as_mut().ok_or(AGENT_NOT_RUNNING)?;
-            let command = match provenance {
-                Some(provenance) => HarnessCommand::DeliverProjectResult { text, provenance },
+            let command = match source {
+                Some(DeliverySource::ProjectResult(provenance)) => {
+                    HarnessCommand::DeliverProjectResult { text, provenance }
+                }
+                Some(DeliverySource::Coordination(notice)) => {
+                    HarnessCommand::DeliverCoordinationNotice { text, notice }
+                }
                 None => HarnessCommand::Send {
                     text,
                     mode: SendMode::FollowUp,

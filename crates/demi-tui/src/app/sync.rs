@@ -3,7 +3,7 @@ use super::message::{RecoveryOrigin, Severity};
 use super::text::session_summary;
 use super::tree::lifecycle_name;
 use super::{
-    AgentDraft, App, AttachPhase, ConsumeDraft, DirectorCreateDialog, Focus, Foreground, Hydration,
+    AgentDraft, App, AttachPhase, DirectorCreateDialog, Focus, Foreground, Hydration, InputOwner,
     Link, NO_THINKING_LEVELS, NOTES_PER_TURN, Picker, PickerIntent, PickerKind, RECONNECT,
     clipboard_unavailable, disconnected_status, model_query_from_draft,
 };
@@ -16,7 +16,8 @@ use demi_protocol::control::{AgentControl, AgentControlResult, ModelsResult};
 use demi_protocol::daemon::{Disposition, InterruptResult, Notification, SendMode, StopMode};
 use demi_protocol::event::{AgentEvent, EventEnvelope};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
-use demi_protocol::ids::{AgentId, Cursor, RequestId};
+use demi_protocol::ids::{AgentId, Cursor, RequestId, WorkspaceId};
+use demi_protocol::topics::TopicId;
 use demi_protocol::transcript::Transcript;
 use demi_render::TranscriptView;
 use std::collections::{BTreeMap, HashSet};
@@ -34,10 +35,27 @@ pub(super) enum CommandLane {
     Closed,
 }
 
+#[derive(PartialEq, Eq)]
+struct RegistryAddress {
+    id: AgentId,
+    parent: Option<AgentId>,
+    role: Role,
+    workspace: Option<WorkspaceId>,
+    director: Option<AgentId>,
+    lead: Option<AgentId>,
+    topic: Option<TopicId>,
+}
+
 pub(super) struct SendWait {
     pub key: ReceiptId,
     pub id: AgentId,
     pub clear_revision: Option<u64>,
+    chat: Option<super::Submission>,
+    topic: Option<(
+        demi_protocol::topics::TopicScope,
+        demi_protocol::topics::TopicId,
+        String,
+    )>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -317,9 +335,14 @@ impl App {
     pub(super) fn apply_snapshot(&mut self, result: Result<Snapshot, String>) {
         match result {
             Ok(mut snapshot) => {
+                let before = self.registry_address();
+                self.direct_snapshot(snapshot.project_authority_available);
                 // Keep the established baseline out of the replacement/replay
                 // window, then account for the final request set once.
                 let known_requests = self.inbox.known_requests.take();
+                snapshot
+                    .requests
+                    .retain(|r| !self.inbox_request_retired(&r.id));
                 snapshot.requests.sort_by_key(|r| r.created_at);
                 self.dirty |= self.agents != snapshot.agents
                     || self.inbox.requests != snapshot.requests
@@ -341,7 +364,7 @@ impl App {
                 self.agents = snapshot.agents;
                 self.inbox.requests = snapshot.requests;
                 self.inbox.bell_enabled = snapshot.notification_settings.bell;
-                self.agents_changed();
+                self.agents_changed(before, false);
                 self.clamp_inbox();
                 self.link.snapshot_inflight = false;
                 for notification in std::mem::take(&mut self.link.snapshot_notifications) {
@@ -361,6 +384,7 @@ impl App {
 
     /// The subscription is gone: subscribe again from the last cursor.
     pub(super) fn lost(&mut self, status: String) {
+        self.direct_disconnected();
         self.invalidate_artifacts();
         self.dismiss_panel();
         self.cancel_chat_intent();
@@ -377,7 +401,62 @@ impl App {
         self.refresh_confirmation();
     }
 
-    fn agents_changed(&mut self) {
+    fn registry_address(&self) -> Option<RegistryAddress> {
+        let id = self.selected.as_ref()?;
+        let row = self.agents.iter().find(|row| &row.id == id)?;
+        let director = self.director_root_for(id);
+        let lead = director
+            .as_ref()
+            .and_then(|root| self.project_lead_for(root, id));
+        Some(RegistryAddress {
+            id: id.clone(),
+            parent: row.parent_id.clone(),
+            role: row.role,
+            workspace: row.workspace_id.clone(),
+            director,
+            lead,
+            topic: self.topic_id().cloned(),
+        })
+    }
+
+    /// A live registry repair is not intent to edit or send to its fallback.
+    /// Move the old editor through the normal scope-aware draft swap, but
+    /// invalidate proofs and disarm every return path before revealing it.
+    fn disarm_registry_retarget(&mut self) {
+        self.invalidate_artifacts();
+        let previous_focus = self.focus;
+        self.dismiss_project_desk();
+        if matches!(previous_focus, Focus::Inbox | Focus::Board) {
+            self.focus = previous_focus;
+        }
+        if self.focus == Focus::Input {
+            self.focus = Focus::Transcript;
+        }
+        if self.prior_focus == Focus::Input {
+            self.prior_focus = Focus::Transcript;
+        }
+        self.editor.finish_edit();
+        self.dismiss_panel();
+        self.dismiss_pickers();
+        self.popup.deferred_slash = None;
+        self.reset_popup_choice();
+        self.help = false;
+        self.clear_leader();
+        self.cancel_chat_picker();
+        self.chat_header.detail = None;
+        self.chat_header.clear_buttons();
+        self.cancel_chat_intent();
+        self.direct_clear_composer_paint();
+        self.hit_rects = Default::default();
+        self.composer_chrome = Default::default();
+        self.transcript_drag = None;
+        if let Some(confirm) = &mut self.quit_confirmation {
+            confirm.clear_hits();
+        }
+        self.dirty = true;
+    }
+
+    fn agents_changed(&mut self, before: Option<RegistryAddress>, wait_for_primary: bool) {
         let existing: HashSet<AgentId> = self.agents.iter().map(|agent| agent.id.clone()).collect();
         if self
             .inbox
@@ -385,7 +464,7 @@ impl App {
             .as_ref()
             .is_some_and(|(agent, _)| !existing.contains(agent))
         {
-            self.inbox.awaiting_custom_step = None;
+            self.end_custom_answer_wait();
         }
         self.root_selection
             .retain(|root, selected| existing.contains(root) && existing.contains(selected));
@@ -404,10 +483,11 @@ impl App {
             .pending_root_focus
             .as_ref()
             .is_some_and(|root| self.selected.as_ref() == Some(root));
-        if self
-            .selected
-            .as_ref()
-            .is_none_or(|id| !existing.contains(id))
+        if !wait_for_primary
+            && self
+                .selected
+                .as_ref()
+                .is_none_or(|id| !existing.contains(id))
             && !selected_pending_root
         {
             self.selected = self
@@ -417,6 +497,12 @@ impl App {
                 .or_else(|| self.agents.iter().find(|row| row.role == Role::Director))
                 .or_else(|| self.agents.first())
                 .map(|row| row.id.clone());
+        }
+        if before != self.registry_address()
+            || self.editor_agent != self.selected
+            || self.bound_topic() != self.topic_id()
+        {
+            self.disarm_registry_retarget();
         }
         self.sync_editor_agent();
         self.commands.retain(|id, _| existing.contains(id));
@@ -574,8 +660,28 @@ impl App {
             Notification::Event(e) => self.event(e),
             Notification::Row(row) => {
                 self.observe_compaction_start(&row.id, row.status);
+                if row.status == RunStatus::Idle
+                    && self
+                        .active_topic()
+                        .is_some_and(|topic| topic.director == row.id)
+                {
+                    self.refresh_active_topic(false);
+                }
                 if self.transcript.agent.as_ref() == Some(&row.id) {
                     self.refresh_chat();
+                }
+                // Updates checkpoint writes from another client invalidate
+                // the director row. It can be identical when only attention changed.
+                if row.role == Role::Director
+                    && row.parent_id.is_none()
+                    && self
+                        .selected
+                        .as_ref()
+                        .and_then(|id| self.director_root_for(id))
+                        .as_ref()
+                        == Some(&row.id)
+                {
+                    self.refresh_desk_updates(&row.id);
                 }
                 // Settlement and another owner's mark both publish the
                 // actual row. It can be identical, including on a running lead.
@@ -600,32 +706,29 @@ impl App {
                     });
                 let deselect_demoted_primary =
                     primary_demoted && self.selected.as_ref() == Some(&row.id);
+                let before = self.registry_address();
                 match self.agents.iter_mut().find(|r| r.id == row.id) {
                     Some(old) => *old = row,
                     None => self.agents.push(row),
                 }
-                self.agents_changed();
                 if primary_demoted {
                     self.link.lists_due = true;
                     if deselect_demoted_primary {
-                        // Do not keep accepting prompts for a root that has
-                        // just been replaced; the following snapshot selects its successor.
+                        // Wait for the snapshot to identify the new primary.
                         self.selected = None;
                     }
                 }
+                self.agents_changed(before, deselect_demoted_primary);
                 self.dirty = true;
             }
             Notification::RowRemoved(p) => {
+                let before = self.registry_address();
                 if self.selected.as_ref() == Some(&p.id) {
                     self.selected = self.director_root_for(&p.id).filter(|root| root != &p.id);
-                    // Don't leave typing active if a live update changes the recipient.
-                    if self.focus == Focus::Input {
-                        self.focus = Focus::Transcript;
-                    }
                 }
                 self.agents.retain(|r| r.id != p.id);
                 self.inbox.requests.retain(|r| r.agent_id != p.id);
-                self.agents_changed();
+                self.agents_changed(before, false);
                 self.clamp_inbox();
                 self.dirty = true;
             }
@@ -659,30 +762,26 @@ impl App {
                         .as_ref()
                         .is_some_and(|(agent, _)| *agent == e.agent_id) =>
             {
-                self.inbox.awaiting_custom_step = None;
-                if self.focus == Focus::Inbox && self.inbox.requests.is_empty() {
-                    self.focus = self.prior_focus;
-                    self.inbox.detail_open = false;
-                }
-                self.dirty = true;
+                self.end_custom_answer_wait();
             }
             AgentEvent::InteractionOpen(req)
-                if !self.inbox.requests.iter().any(|r| r.id == req.id) =>
+                if !self.inbox_request_retired(&req.id)
+                    && !self.inbox.requests.iter().any(|r| r.id == req.id) =>
             {
                 let at = self
                     .inbox
                     .requests
                     .partition_point(|r| r.created_at <= req.created_at);
                 self.inbox.requests.insert(at, req.clone());
+                self.invalidate_desk_paint();
                 self.clamp_inbox();
                 self.dirty = true;
             }
-            AgentEvent::InteractionClose { request_id, .. }
-                if self.inbox.requests.iter().any(|r| &r.id == request_id) =>
-            {
-                self.inbox.requests.retain(|r| &r.id != request_id);
-                self.clamp_inbox();
-                self.dirty = true;
+            AgentEvent::InteractionClose {
+                request_id,
+                outcome,
+            } => {
+                self.close_inbox_request(&e.agent_id, request_id, *outcome);
             }
             _ => {}
         }
@@ -842,10 +941,35 @@ impl App {
         }
     }
 
-    pub(super) fn queue(&mut self, work: Work) -> bool {
+    pub(super) fn queue(&mut self, mut work: Work) -> bool {
         if self.mutation_pending() {
             self.pending_submission_notice();
             return false;
+        }
+        if let Work::Send(submission) = &mut work
+            && submission.topic.is_none()
+        {
+            if submission.held_review.is_some() {
+                // The reviewed submission already passed the painted composer
+                // fence; the outbox (not the composer) owned the last frame.
+                if !self.direct_valid_send_fence(submission) {
+                    self.notice(Severity::Warning, "Project authority changed; draft kept");
+                    return false;
+                }
+            } else {
+                let Some(current) = self.direct_send_fence(&submission.id) else {
+                    return false;
+                };
+                if submission.authority_checked && submission.authority != current {
+                    self.notice(Severity::Warning, "Project authority changed; draft kept");
+                    return false;
+                }
+                submission.authority = current;
+                submission.authority_checked = true;
+            }
+            if !self.review_chat_send(submission) {
+                return false;
+            }
         }
         let observed_compacting = |id: &AgentId| {
             self.agents
@@ -908,14 +1032,11 @@ impl App {
                 revision: Some(revision),
                 ..
             } => Some((id, *revision)),
-            Work::Send(submission) if submission.consume == ConsumeDraft::OnAdmission => {
-                Some((&submission.id, submission.revision))
-            }
             _ => None,
         };
         if let Some((id, revision)) = slash_draft {
-            // Recognized commands consume at admission; no receipt can
-            // clear their drafts again.
+            // Session controls consume at admission. Chat prompts always
+            // keep their exact draft until a matching Send receipt.
             self.clear_sent_draft(id, revision);
             self.popup.picker = None;
             self.reset_popup_choice();
@@ -1001,6 +1122,8 @@ impl App {
             Some(Work::Presence(self.presence()))
         } else if std::mem::take(&mut self.link.lists_due) {
             Some(Work::Snapshot)
+        } else if let Some(work) = self.take_direct_read() {
+            Some(work)
         } else if !self.mutation_pending()
             && let Some(work) = self.panel_work()
         {
@@ -1031,11 +1154,14 @@ impl App {
         } else if !self.mutation_pending() {
             // This lane also writes presentation and read attention; don't
             // stage those effects while a Send holds the mutation slot.
-            self.project_work()
+            self.project_work().or_else(|| self.desk_work())
         } else {
             None
         };
         if let Some(work) = work {
+            if !self.allow_reviewed_dispatch(&work) {
+                return None;
+            }
             let work = self.dispatch_receipt(worker, work)?;
             let snapshot = matches!(&work, Work::Snapshot);
             let action = matches!(&work, Work::Action(_));
@@ -1096,6 +1222,9 @@ impl App {
                             self.command_errors.insert(id, reason.into());
                             self.dirty = true;
                         }
+                        Work::ProjectAuthority(request) => {
+                            self.direct_read_completed(request, Err(reason.into()));
+                        }
                         Work::Respond { agent, id, .. } => {
                             self.answer_failed(
                                 agent,
@@ -1130,6 +1259,11 @@ impl App {
                             choice,
                             Err(OperationError::NotAttempted(reason.into())),
                         ),
+                        Work::DeskRead(request) => self.desk_read_done(request, Err(reason.into())),
+                        Work::DeskWrite(request) => self.desk_write_done(
+                            request,
+                            Err(OperationError::NotAttempted(reason.into())),
+                        ),
                         Work::SeeLeadReplies(params) => {
                             self.project_receipt_done(params, not_attempted())
                         }
@@ -1154,6 +1288,7 @@ impl App {
 
     fn command_worker_closed(&mut self) {
         let lane = std::mem::replace(&mut self.command_lane, CommandLane::Closed);
+        self.queued_operations.clear();
         // Mutating Host calls are guarded in the worker and send their typed
         // receipt before retiring it. The owner-slot Models read can lose its
         // reply here, but cannot have applied a configuration change.
@@ -1170,6 +1305,7 @@ impl App {
         // These waits are owned by the command worker, not the editor or
         // the detached receipt lanes. Losing a read cannot submit the draft.
         self.commands_due = false;
+        self.direct_disconnected();
         let deferred_slash = self.popup.deferred_slash.take().is_some();
         self.panel_worker_closed();
         self.cancel_older_step();
@@ -1200,13 +1336,30 @@ impl App {
         }
     }
 
+    pub(super) fn current_draft_send_pending(&self) -> bool {
+        if self.current_topic_send_unconfirmed().is_some() || self.chat_draft_is_unconfirmed() {
+            return true;
+        }
+        let Some(agent) = &self.editor_agent else {
+            return false;
+        };
+        let topic = self.bound_topic();
+        let revision = self.editor_revision;
+        self.pending.as_ref().is_some_and(|work| matches!(work, Work::Send(submission)
+            if &submission.id == agent && submission.revision == revision && submission.topic.as_ref().map(|(_, id, _)| id) == topic))
+            || self.send_wait.as_ref().is_some_and(|wait| &wait.id == agent
+                && wait.clear_revision == Some(revision)
+                && wait.topic.as_ref().map(|(_, id, _)| id) == topic)
+    }
+
     pub(super) fn register_send(&mut self, submission: &super::Submission) -> ReceiptId {
         let key = self.receipt_key();
         self.send_wait = Some(SendWait {
             key,
             id: submission.id.clone(),
-            clear_revision: (submission.consume == ConsumeDraft::OnConfirmation)
-                .then_some(submission.revision),
+            clear_revision: Some(submission.revision),
+            chat: submission.topic.is_none().then(|| submission.clone()),
+            topic: submission.topic.clone(),
         });
         key
     }
@@ -1215,14 +1368,90 @@ impl App {
     fn dispatch_receipt(&mut self, worker: &Worker, work: Work) -> Option<Work> {
         let failed = match work {
             Work::Send(submission) => {
+                if submission.topic.is_none() {
+                    // Apply already-arrived Rows before starting the separate
+                    // transport, then re-check both the held and handler fences.
+                    let caught_up = self.drain_feed();
+                    if let Some(reason) = self.chat_send_dispatch_block(&submission, caught_up) {
+                        self.chat_send_not_attempted(&submission, reason);
+                        return None;
+                    }
+                    if !self.direct_valid_send_fence(&submission) {
+                        self.chat_send_not_attempted(
+                            &submission,
+                            "Project authority changed; draft kept",
+                        );
+                        return None;
+                    }
+                }
                 let id = submission.id.clone();
                 let key = self.register_send(&submission);
                 worker.spawn_receipt(
                     move |transport| {
-                        transport.send(submission.id, submission.text, submission.mode)
+                        if let Some((scope, topic_id, operation_id)) = submission.topic {
+                            transport.topic_send(demi_protocol::topics::TopicSendParams {
+                                scope,
+                                topic_id,
+                                operation_id,
+                                text: submission.text,
+                            })
+                        } else {
+                            transport.send_with_authority(
+                                submission.id,
+                                submission.text,
+                                submission.mode,
+                                submission.authority,
+                            )
+                        }
                     },
                     move |result| Receipt::Sent { key, id, result },
                 )
+            }
+            Work::ProjectTransfer {
+                lead,
+                operation_id,
+                command,
+            } => {
+                self.clear_mutation_progress();
+                if !self.direct_transfer_dispatchable(&lead, &operation_id) {
+                    self.direct_transfer_completed(
+                        lead,
+                        operation_id,
+                        Err(OperationError::NotAttempted(
+                            "Project authority changed before submission".into(),
+                        )),
+                    );
+                    return None;
+                }
+                worker.spawn_receipt(
+                    move |transport| match command {
+                        super::TransferCommand::Take(params) => transport.project_take(params),
+                        super::TransferCommand::Handback(params) => {
+                            transport.project_handback(params)
+                        }
+                    },
+                    move |result| Receipt::ProjectTransfer {
+                        lead,
+                        operation_id,
+                        result,
+                    },
+                )
+            }
+            Work::Respond {
+                ref agent,
+                ref id,
+                ref authority,
+                ..
+            } if self.direct_answer_fence(agent, id).as_ref() != Some(authority) => {
+                self.clear_mutation_progress();
+                self.answer_failed(
+                    agent.clone(),
+                    id.clone(),
+                    OperationError::NotAttempted(
+                        "Project authority changed before answering".into(),
+                    ),
+                );
+                return None;
             }
             Work::Compact {
                 id, instructions, ..
@@ -1267,6 +1496,7 @@ impl App {
                 self.link.lists_due = true;
                 self.link.connected = true;
                 self.link.problem = None;
+                self.refresh_visible_desk_updates();
                 if self.focus == Focus::Board {
                     self.board.refresh();
                 }
@@ -1317,8 +1547,18 @@ impl App {
                                 detail,
                             );
                         } else {
-                            self.notice(Severity::Info, format!("Attach to {name}: {detail}"));
+                            self.notice(
+                                Severity::Info,
+                                format!("Writer returned to Demi · {name}. No draft sent."),
+                            );
                         }
+                    }
+                    Ok(ActionOutput::Attach {
+                        state: LeaseState::Attached,
+                        command_failed: false,
+                        ..
+                    }) => {
+                        self.notice(Severity::Info, format!("Pi still owns {name}'s writer. Rejoin with Space o a; quit Pi there to give it back."));
                     }
                     Ok(ActionOutput::Attach {
                         state,
@@ -1432,6 +1672,9 @@ impl App {
         match reply {
             Completion::Subscribed(result) => self.subscribed(result),
             Completion::Snapshot(result) => self.apply_snapshot(result),
+            Completion::ProjectAuthority(request, result) => {
+                self.direct_read_completed(request, result.map(|state| *state))
+            }
             Completion::DirectorRepos(generation, result) => {
                 if let Some(dialog) = self.director_create.as_mut()
                     && dialog.repo_request == Some(generation)
@@ -1484,6 +1727,8 @@ impl App {
                 self.board.complete(generation, request, result);
                 self.dirty = true;
             }
+            Completion::DeskRead(request, result) => self.desk_read_done(request, result),
+            Completion::DeskWrite(request, result) => self.desk_write_done(request, result),
             Completion::NewLeadReplies { root, result } => self.project_new_loaded(root, result),
             Completion::SawLeadReplies { params, result } => {
                 self.project_receipt_done(params, result)
@@ -1521,30 +1766,9 @@ impl App {
                 result,
             } => {
                 self.clear_mutation_progress();
-                if let Err(error) = result {
-                    self.answer_failed(agent, id, error);
-                    return;
-                }
-                if self.inbox.request.as_ref() == Some(&id) && revision == self.inbox.revision {
-                    // Not `Editor::clear`, which also enters Insert mode: an
-                    // Esc pressed while this answer was in flight left it, and
-                    // a late reply must not undo it.
-                    self.inbox.editor.set_text("");
-                    self.inbox.revision += 1;
-                }
-                let expects_successor = self
-                    .inbox
-                    .awaiting_custom_step
-                    .as_ref()
-                    .is_some_and(|(owner, from)| *owner == agent && *from == id);
-                // Only a final answer closes the inbox. The next step of a
-                // custom answer may open after this response is acknowledged.
-                if !expects_successor
-                    && self.focus == Focus::Inbox
-                    && self.inbox.requests.iter().all(|r| r.id == id)
-                {
-                    self.focus = self.prior_focus;
-                    self.inbox.detail_open = false;
+                match result {
+                    Ok(()) => self.answer_succeeded(agent, id, revision),
+                    Err(error) => self.answer_failed(agent, id, error),
                 }
             }
             Completion::Dequeued { id, result } => {
@@ -1732,6 +1956,11 @@ impl App {
                     return;
                 };
                 self.clear_mutation_progress();
+                if let Some(topic) = wait.topic {
+                    self.complete_topic_send(topic, wait.clear_revision, result);
+                    self.dirty = true;
+                    return;
+                }
                 let name = self.agent_name(&id);
                 match result {
                     Ok(disposition) => {
@@ -1743,17 +1972,19 @@ impl App {
                         }
                     }
                     Err(OperationError::NotAttempted(error)) => {
-                        self.notice(Severity::Error, format!("Send to {name} not attempted: {error}"));
+                        self.notice(
+                            Severity::Error,
+                            format!("Send to {name} not attempted: {error}"),
+                        );
                     }
                     Err(OperationError::Refused(error)) => {
                         self.notice(Severity::Error, format!("Send to {name} refused: {error}"));
                     }
-                    Err(OperationError::Unconfirmed(error)) => self.recovery(
-                        RecoveryOrigin::Send(id),
-                        Severity::Error,
-                        format!("Send to {name} not confirmed"),
-                        format!("Send to {name} was not confirmed: {error}. It may have arrived. Check {name}’s transcript and queue before sending again. Demi did not retry."),
-                    ),
+                    Err(OperationError::Unconfirmed(error)) => {
+                        if let Some(submission) = wait.chat {
+                            self.chat_send_unconfirmed(submission, name, error);
+                        }
+                    }
                 }
             }
             Receipt::Compacted { key, id, result } => {
@@ -1784,6 +2015,11 @@ impl App {
                 }
             }
             Receipt::TreeTarget { batch, id, result } => self.tree_target_done(batch, id, result),
+            Receipt::ProjectTransfer {
+                lead,
+                operation_id,
+                result,
+            } => self.direct_transfer_completed(lead, operation_id, result),
         }
     }
 
@@ -1967,7 +2203,18 @@ impl App {
     ) {
         self.clear_mutation_progress();
         if cycle {
-            if !matches!(self.focus, Focus::Board | Focus::Artifacts) {
+            let caught_up = self.drain_feed();
+            if self
+                .popup
+                .pending_thinking_cycle
+                .take()
+                .is_some_and(|(agent, scope)| {
+                    caught_up
+                        && agent == id
+                        && self.input_owner() == InputOwner::Pane
+                        && self.leader_anchor() == scope
+                })
+            {
                 self.apply_next_thinking(id, result);
             }
             return;
@@ -1981,21 +2228,25 @@ impl App {
         if !self.picker_draft_is_current(&pending) {
             return;
         }
-        if let PickerIntent::Submit(submission) = pending.intent {
-            self.submit_input(submission);
-            return;
-        }
-        if !self.can_show_picker() {
-            return;
-        }
-        let query = if kind == PickerKind::Model {
+        let leader_scope = match pending.intent {
+            PickerIntent::Submit(submission) => {
+                self.submit_input(submission);
+                return;
+            }
+            PickerIntent::LeaderModel(scope) if self.can_show_leader_model() => Some(scope),
+            PickerIntent::LeaderModel(_) => return,
+            _ if self.can_show_picker() => None,
+            _ => return,
+        };
+        let query = if kind == PickerKind::Model && leader_scope.is_none() {
             model_query_from_draft(&self.editor.text()).unwrap_or_default()
         } else {
             String::new()
         };
         match result {
             Ok(models) => {
-                let picker = Picker::new(id, kind, models, query, self.editor_revision);
+                let mut picker = Picker::new(id, kind, models, query, self.editor_revision);
+                picker.leader_scope = leader_scope;
                 if picker.all_options.is_empty() {
                     match kind {
                         PickerKind::Model => self.operation_issue(
@@ -2026,8 +2277,13 @@ impl App {
     /// Switches the composer to the selected agent. Keep the whole editor
     /// with its draft so undo cannot pull another agent's text into this pane.
     pub(super) fn sync_editor_agent(&mut self) {
-        if self.editor_agent == self.selected {
+        let topic = self.topic_id().cloned();
+        if self.editor_agent == self.selected && self.bound_topic() == topic.as_ref() {
             return;
+        }
+        let agent_changed = self.editor_agent != self.selected;
+        if agent_changed {
+            self.desk_agent_changed();
         }
         if let Some(previous) = self.editor_agent.as_ref()
             && let Some(root) = self.director_root_for(previous)
@@ -2039,8 +2295,11 @@ impl App {
         self.dismiss_pickers();
 
         let was_unbound = self.editor_agent.is_none();
-        if let Some(previous) = self.editor_agent.take() {
-            self.editor.finish_edit();
+        self.editor.finish_edit();
+        let stored_topic = self.store_bound_topic_draft();
+        if let Some(previous) = self.editor_agent.take()
+            && !stored_topic
+        {
             self.drafts.insert(
                 previous,
                 AgentDraft {
@@ -2050,7 +2309,9 @@ impl App {
             );
         }
 
-        if let Some(next) = self.selected.clone() {
+        if let Some(topic) = self.topic_id().cloned() {
+            self.restore_target_topic_draft(topic);
+        } else if let Some(next) = self.selected.clone() {
             if let Some(draft) = self.drafts.remove(&next) {
                 self.editor = draft.editor;
                 self.editor_revision = draft.revision;
@@ -2062,11 +2323,14 @@ impl App {
             self.editor_revision = 0;
         }
         self.editor_agent = self.selected.clone();
+        if agent_changed {
+            self.refresh_visible_desk_updates();
+        }
         self.dirty = true;
     }
 
     fn clear_sent_draft(&mut self, id: &AgentId, revision: u64) {
-        if self.editor_agent.as_ref() == Some(id) {
+        if self.editor_agent.as_ref() == Some(id) && self.bound_topic().is_none() {
             if self.editor_revision == revision {
                 // Keep the mode: a late reply must not undo an Esc pressed
                 // while this send was in flight.
@@ -2118,12 +2382,13 @@ impl App {
             return 0;
         }
 
-        let (editor, revision) = if self.editor_agent.as_ref() == Some(id) {
-            (&mut self.editor, &mut self.editor_revision)
-        } else {
-            let draft = self.drafts.entry(id.clone()).or_default();
-            (&mut draft.editor, &mut draft.revision)
-        };
+        let (editor, revision) =
+            if self.editor_agent.as_ref() == Some(id) && self.bound_topic().is_none() {
+                (&mut self.editor, &mut self.editor_revision)
+            } else {
+                let draft = self.drafts.entry(id.clone()).or_default();
+                (&mut draft.editor, &mut draft.revision)
+            };
         // As in Pi: the queued messages first, then whatever was being typed.
         let draft = editor.text();
         let mut restored = cleared.join("\n\n");

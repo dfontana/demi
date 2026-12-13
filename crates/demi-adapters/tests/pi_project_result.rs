@@ -5,7 +5,10 @@ use demi_adapters::pi::{Decoded, PiCodec, hydrate_entries};
 use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::event::AgentEvent;
 use demi_protocol::ids::Timestamp;
-use demi_protocol::meta::{DemiMeta, Origin, ProjectReplyContext, ProjectResultProvenance};
+use demi_protocol::meta::{
+    CoordinationNotice, CoordinationNoticeKind, DemiMeta, Origin, ProjectReplyContext,
+    ProjectResultProvenance,
+};
 use demi_protocol::transcript::Transcript;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -162,6 +165,189 @@ fn project_result_is_a_journal_annotation_with_identical_pi_prompt_and_replay() 
         assert_eq!(users(&mut c, &records), expected);
         let unrelated = users(&mut c, &opening(&user(BODY, 5)));
         assert_eq!(unrelated, vec![(BODY.to_owned(), DemiMeta::default())]);
+    }
+}
+
+fn coordination(kind: CoordinationNoticeKind) -> (String, CoordinationNotice) {
+    let note = match kind {
+        CoordinationNoticeKind::AnsweredOnce => {
+            "The owner answered once. You still coordinate lead lead."
+        }
+        CoordinationNoticeKind::Handback => {
+            "Project handback confirmed. You coordinate lead lead again."
+        }
+    };
+    (
+        format!(
+            "{note}\n<project-decision request=\"req\" agent=\"lead\">Keep both</project-decision>"
+        ),
+        CoordinationNotice {
+            director_id: "root".into(),
+            lead_id: "lead".into(),
+            kind,
+        },
+    )
+}
+
+#[test]
+fn coordination_opening_and_journal_replay_keep_exact_text_and_distinct_kind() {
+    for kind in [
+        CoordinationNoticeKind::AnsweredOnce,
+        CoordinationNoticeKind::Handback,
+    ] {
+        let (text, notice) = coordination(kind);
+        let mut live = codec();
+        ready(&mut live);
+        let (line, id) = encode(
+            &mut live,
+            &HarnessCommand::DeliverCoordinationNotice {
+                text: text.clone(),
+                notice: notice.clone(),
+            },
+        );
+        let (plain, plain_id) = encode(
+            &mut codec(),
+            &HarnessCommand::Send {
+                text: text.clone(),
+                mode: SendMode::FollowUp,
+                origin: Origin::Demi,
+            },
+        );
+        let mut annotated: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(id, plain_id);
+        assert_eq!(
+            annotated["_meta"]["demi"]
+                .as_object_mut()
+                .unwrap()
+                .remove("coordinationNotice"),
+            Some(json!(notice))
+        );
+        assert_eq!(annotated, serde_json::from_str::<Value>(&plain).unwrap());
+
+        // Reopening from a complete journal uses the same launch evidence;
+        // it does not need a live outbox entry or a new prompt.
+        let mut replay = codec();
+        ready(&mut replay);
+        for mut c in [live, replay] {
+            c.decode_input(line.as_bytes(), Timestamp(1));
+            witnessed(&mut c, &id, "started", 1);
+            assert_eq!(
+                users(&mut c, &opening(&user(&text, 3))),
+                [(
+                    text.clone(),
+                    DemiMeta {
+                        origin: Some(Origin::Demi),
+                        coordination_notice: Some(notice.clone()),
+                        ..Default::default()
+                    }
+                )]
+            );
+            out(&mut c, &marker("settled", 1));
+            out(&mut c, &json!({"type":"agent_settled","aborted":false}));
+            let owner_id = submit(
+                &mut c,
+                &HarnessCommand::Send {
+                    text: text.clone(),
+                    mode: SendMode::FollowUp,
+                    origin: Origin::Human,
+                },
+            );
+            witnessed(&mut c, &owner_id, "started", 2);
+            assert_eq!(
+                users(&mut c, &opening(&user(&text, 4))),
+                [(
+                    text.clone(),
+                    DemiMeta {
+                        origin: Some(Origin::Human),
+                        ..Default::default()
+                    }
+                )]
+            );
+        }
+    }
+}
+
+#[test]
+fn coordination_opening_fails_open_on_missing_mismatched_or_conflicting_evidence() {
+    for kind in [
+        CoordinationNoticeKind::AnsweredOnce,
+        CoordinationNoticeKind::Handback,
+    ] {
+        let (text, notice) = coordination(kind);
+        let command = HarnessCommand::DeliverCoordinationNotice {
+            text: text.clone(),
+            notice: notice.clone(),
+        };
+        for case in [
+            "missing epoch",
+            "foreign director",
+            "unknown kind",
+            "wrong origin",
+            "project result conflict",
+            "competing identical prompt",
+            "wrong receipt",
+            "queued",
+            "rewrite",
+            "journal gap",
+            "new launch",
+        ] {
+            let mut c = codec();
+            if case != "missing epoch" {
+                ready(&mut c);
+            }
+            let (line, id) = encode(&mut c, &command);
+            let mut input: Value = serde_json::from_str(&line).unwrap();
+            let meta = &mut input["_meta"]["demi"];
+            match case {
+                "foreign director" => meta["coordinationNotice"]["directorId"] = json!("other"),
+                "unknown kind" => meta["coordinationNotice"]["kind"] = json!("other"),
+                "wrong origin" => meta["origin"] = json!("human"),
+                "project result conflict" => meta["projectResult"] = json!(lane()),
+                _ => {}
+            }
+            c.decode_input(input.to_string().as_bytes(), Timestamp(1));
+            if case == "competing identical prompt" {
+                submit(
+                    &mut c,
+                    &HarnessCommand::Send {
+                        text: text.clone(),
+                        mode: SendMode::FollowUp,
+                        origin: Origin::Human,
+                    },
+                );
+            }
+            witnessed(
+                &mut c,
+                if case == "wrong receipt" {
+                    "wrong-id"
+                } else {
+                    &id
+                },
+                if case == "queued" {
+                    "queued"
+                } else {
+                    "started"
+                },
+                1,
+            );
+            let raw = if case == "rewrite" {
+                format!("changed\n{text}")
+            } else {
+                text.clone()
+            };
+            let [start, turn, user_start, user_end] = opening(&user(&raw, 3));
+            users(&mut c, &[start, turn, user_start]);
+            if case == "journal gap" {
+                c.history_gap();
+            } else if case == "new launch" {
+                c = PiCodec::new("root".into(), 2, "session", "/repo");
+                ready(&mut c);
+            }
+            let [(observed, meta)] = users(&mut c, &[user_end]).try_into().unwrap();
+            assert_eq!(observed, raw, "{case}");
+            assert_eq!(meta.coordination_notice, None, "{case}");
+            assert_eq!(meta.project_result, None, "{case}");
+        }
     }
 }
 
@@ -462,7 +648,10 @@ fn history_gap_disables_project_proof_and_live_message_ids() {
 #[test]
 fn session_hydration_has_no_journal_proof() {
     let mut message = user(BODY, 3);
-    message["_meta"] = json!({"demi":{"origin":"demi","projectResult":lane()}});
+    let (_, notice) = coordination(CoordinationNoticeKind::Handback);
+    message["_meta"] = json!({"demi":{
+        "origin":"demi", "projectResult":lane(), "coordinationNotice":notice
+    }});
     let data = json!({"leafId":"ab12","entries":[{"type":"message","id":"ab12",
                       "parentId":null,"message":message}]});
     let entries =
@@ -473,7 +662,9 @@ fn session_hydration_has_no_journal_proof() {
     let SessionUpdate::UserMessageChunk(chunk) = &entry.update else {
         panic!("expected user")
     };
-    assert_eq!(DemiMeta::read(chunk.meta.as_ref()).project_result, None);
+    let meta = DemiMeta::read(chunk.meta.as_ref());
+    assert_eq!(meta.project_result, None);
+    assert_eq!(meta.coordination_notice, None);
 }
 
 fn apply(c: &mut PiCodec, transcript: &mut Transcript, record: &Value) {

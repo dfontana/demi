@@ -92,10 +92,10 @@ fn list(world: &World, creator: Option<&str>) -> Value {
     serde_json::from_str(&world.ok(&args)).unwrap()
 }
 
-struct Shelf(SocketAddrV4);
+pub(super) struct Shelf(SocketAddrV4);
 
 impl Shelf {
-    fn ephemeral() -> Self {
+    pub(super) fn ephemeral() -> Self {
         // Config requires a nonzero port. Release the OS reservation before
         // daemon startup; callers also assert viewer readiness after bind.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -105,11 +105,11 @@ impl Shelf {
         }
     }
 
-    fn config(&self, world: &World) {
+    pub(super) fn config(&self, world: &World) {
         world.config(format!("[artifacts]\nport = {}\n", self.0.port()));
     }
 
-    fn path<'a>(&self, url: &'a str) -> &'a str {
+    pub(super) fn path<'a>(&self, url: &'a str) -> &'a str {
         let path = url.strip_prefix(&format!("http://{}", self.0)).unwrap();
         assert!(
             path.starts_with('/'),
@@ -118,7 +118,7 @@ impl Shelf {
         path
     }
 
-    fn get(&self, path: &str, status: u16) -> String {
+    pub(super) fn get(&self, path: &str, status: u16) -> String {
         let (_, body) = self.request("GET", path, status);
         String::from_utf8(body).unwrap()
     }
@@ -163,32 +163,73 @@ fn write_markdown(stage: &Path, key: &str, body: &str) {
     fs::write(inputs.join("notes.md"), body).unwrap();
 }
 
-fn review_in_terminal(world: &World) {
+pub(super) fn open_unrooted_desk_chat(terminal: &mut TuiPty, name: &str) {
+    terminal.wait_for("director General with current idle telemetry", WAIT, |t| {
+        t.shown("General")
+            && t.shown("To director  ")
+            && t.screen_rows()
+                .iter()
+                .any(|row| row.starts_with("ctx ") && row.contains("· idle"))
+    });
+    terminal.send(b" ");
+    terminal.wait_for("leader advertises Project Desk", WAIT, |t| {
+        t.shown("Space · Leader") && t.shown("w  Project desk")
+    });
+    terminal.send(b"w");
+    let desk_row = |t: &TuiPty, marker: char| {
+        let prefix = format!("{marker} {name}  ");
+        t.screen_rows()
+            .windows(2)
+            .position(|rows| rows[0].starts_with(&prefix) && rows[1].trim() == "Unrooted chat")
+    };
+    terminal.wait_for("named unrooted chat on Project Desk", WAIT, |t| {
+        t.shown("Project desk") && desk_row(t, ' ').is_some()
+    });
+    let row = desk_row(terminal, ' ').expect("painted unrooted Desk row") + 1;
+    // The name starts after the selection marker and its spacer.
+    terminal.send(format!("\x1b[<0;3;{row}M\x1b[<0;3;{row}m").as_bytes());
+    terminal.wait_for(
+        "clicked row highlighted without changing recipient",
+        WAIT,
+        |t| desk_row(t, '›').is_some() && t.shown("To director  "),
+    );
+    terminal.send(b"\r");
+    terminal.wait_for("exact addressed chat after Desk selection", WAIT, |t| {
+        t.shown(&format!("To {name}  "))
+    });
+}
+
+pub(super) fn selected_receipt_shown(terminal: &TuiPty, receipt: &Value) -> bool {
+    terminal.shown(&format!(
+        "Selected · {}",
+        receipt["title"].as_str().unwrap()
+    )) && terminal.shown(&format!(
+        "Creator ID: {}",
+        receipt["creator"].as_str().unwrap()
+    )) && terminal.shown(&format!("Key: {}", receipt["key"].as_str().unwrap()))
+        && terminal.shown(&format!(
+            "Revision time (Unix ms): {}",
+            receipt["updated_at_ms"]
+        ))
+}
+
+fn review_in_terminal(world: &World, receipt: &Value) {
     let mut terminal = TuiPty::spawn(world, 28, 120, &[("TERM", "xterm-256color")]);
-    terminal.wait_for("director chat", WAIT, |t| t.shown("to director ·"));
-    terminal.send(b" w");
-    let reporter = "· reporter ·";
-    terminal.wait_for("reporter in project chooser", WAIT, |t| {
-        t.shown("Projects") && t.shown(reporter)
-    });
-    let (row, col) = terminal
-        .screen_rows()
-        .iter()
-        .enumerate()
-        .find_map(|(y, row)| {
-            row.find(reporter)
-                .map(|at| (y + 1, row[..at].chars().count() + 1))
-        })
-        .unwrap();
-    terminal.send(format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").as_bytes());
-    terminal.wait_for("reporter chat", WAIT, |t| t.shown("to reporter ·"));
-    terminal.send(b" a");
+    open_unrooted_desk_chat(&mut terminal, "reporter");
+    terminal.send(b" pa");
     terminal.wait_for("selected creator's current receipt", WAIT, |t| {
-        t.shown("Artifacts · reporter") && t.shown("Rollout reviewed  [rollout]")
+        t.shown("Artifacts · reporter")
+            && t.shown(&format!(
+                "Root ID: {}",
+                receipt["creator"].as_str().unwrap()
+            ))
+            && t.shown("Rollout reviewed  [rollout]")
+            && selected_receipt_shown(t, receipt)
     });
-    // The production Copy action also writes the local desktop clipboard
-    // (including on macOS); don't touch it in this isolated PTY journey.
-    assert!(terminal.shown("Enter copy URL"));
+    // Copy also writes the local desktop clipboard. Prove the exact rendered
+    // receipt here and fetch its URL separately; don't change the clipboard.
+    assert!(terminal.shown("1/1 · URL ready"));
+    assert!(terminal.shown("Enter/y copy URL"));
     terminal.quit();
 }
 
@@ -364,7 +405,7 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
             .contains("Reviewed rollout")
     );
     assert!(shelf.get(catalog, 200).contains("Rollout reviewed"));
-    review_in_terminal(&world);
+    review_in_terminal(&world, &updated["receipt"]);
 
     // The primary director cannot be reaped, but the owner can revoke its link.
     let director = world.row("director");

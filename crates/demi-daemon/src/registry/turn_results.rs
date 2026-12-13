@@ -41,6 +41,7 @@ pub(crate) struct PendingResultRoute {
     pub id: DeliveryId,
     pub parent: Option<AgentId>,
     pub worker: AgentId,
+    pub private_lead: Option<AgentId>,
 }
 
 /// The same sequence advances new results and invalidates chat links.
@@ -80,6 +81,7 @@ fn decode_delivery(r: &rusqlite::Row<'_>) -> rusqlite::Result<Delivery> {
 impl Registry {
     /// Idempotent even if demid dies before advancing last_seq. Old replay
     /// records never call this, so upgrading does not replay historical results.
+    #[cfg(test)]
     pub fn settle(
         &self,
         a: &AgentRecord,
@@ -88,6 +90,20 @@ impl Registry {
         at: Timestamp,
         s: demi_adapters::driver::Settlement,
         owner_prompt: Option<String>,
+    ) -> Result<()> {
+        self.settle_with_topic(a, launch, seq, at, s, owner_prompt, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn settle_with_topic(
+        &self,
+        a: &AgentRecord,
+        launch: u32,
+        seq: u64,
+        at: Timestamp,
+        s: demi_adapters::driver::Settlement,
+        owner_prompt: Option<String>,
+        topic: Option<&demi_adapters::driver::TopicReplyWitness>,
     ) -> Result<()> {
         self.with_tx(|tx| {
             let turn = settled_through(tx, &a.id)?
@@ -129,14 +145,26 @@ impl Registry {
                 ],
             )?;
             if inserted == 1 {
+                let private = super::authority::authority_on(tx, &a.id).map_err(super::TxError::Refused)?
+                    .filter(|a| a.handler == demi_protocol::authority::ProjectHandler::Owner);
+                if let Some(authority) = &private {
+                    tx.execute("INSERT INTO project_private_results(result_id,lead_id) VALUES (?1,?2)", params![id,authority.lead_id.0])?;
+                }
+                // A direct lead's settlement is still available to owner
+                // wait. It has no push destination, even after handback or
+                // director replacement. The private marker still gates waits.
+                let recipient = if private.is_some_and(|p| p.lead_id == a.id) {
+                    None
+                } else {
+                    a.parent_id.as_ref().map(|p| &p.0)
+                };
                 tx.execute(
                     "INSERT INTO result_routes(result_id,parent_id,state) VALUES (?1,?2,?3)",
-                    params![
-                        id,
-                        a.parent_id.as_ref().map(|p| &p.0),
-                        DeliveryState::Pending
-                    ],
+                    params![id, recipient, DeliveryState::Pending],
                 )?;
+                if let Some(witness) = topic {
+                    super::topics::record_reply(tx, witness, &result, launch, &id)?;
+                }
                 if edge.is_some_and(|e| e.root == e.parent) {
                     tx.execute("INSERT INTO lead_reply_attention(result_id) VALUES (?1)", [id])?;
                 }
@@ -146,20 +174,44 @@ impl Registry {
     }
 
     pub fn result(&self, id: &AgentId, full: bool) -> Result<Option<AgentResult>> {
+        self.result_visible(id, full, None)
+    }
+
+    pub(crate) fn result_visible(
+        &self,
+        id: &AgentId,
+        full: bool,
+        caller: Option<&AgentId>,
+    ) -> Result<Option<AgentResult>> {
+        let caller_lead = caller
+            .map(|id| self.authority(id))
+            .transpose()?
+            .flatten()
+            .map(|a| a.lead_id);
         self.with(|c| {
             c.query_row(
-                "SELECT payload, full_text FROM turn_results WHERE worker_id=?1 ORDER BY turn DESC LIMIT 1",
+                "SELECT result.payload, result.full_text, private.lead_id FROM turn_results result
+                 LEFT JOIN project_private_results private ON private.result_id=result.id
+                 WHERE result.worker_id=?1 ORDER BY result.turn DESC LIMIT 1",
                 [&id.0],
                 |r| {
+                    let private = r.get::<_, Option<String>>(2)?;
+                    if caller.is_some()
+                        && private.is_some()
+                        && private.as_ref() != caller_lead.as_ref().map(|lead| &lead.0)
+                    {
+                        return Ok(None);
+                    }
                     let mut result: AgentResult = from_json(&r.get::<_, String>(0)?)?;
                     if full && let Some(full_text) = r.get(1)? {
                         result.text = full_text;
                         result.truncated = false;
                     }
-                    Ok(result)
+                    Ok(Some(result))
                 },
             )
             .optional()
+            .map(Option::flatten)
         })
     }
 
@@ -175,8 +227,10 @@ impl Registry {
         };
         self.with(|c| {
             let mut st = c.prepare_cached(&format!(
-                "SELECT route.result_id, route.parent_id, r.worker_id FROM result_routes route
+                "SELECT route.result_id, route.parent_id, r.worker_id, private.lead_id
+                 FROM result_routes route
                  JOIN turn_results r ON r.id=route.result_id
+                 LEFT JOIN project_private_results private ON private.result_id=route.result_id
                  WHERE route.state=?1 {order}"
             ))?;
             st.query_map([DeliveryState::Pending], |r| {
@@ -184,6 +238,7 @@ impl Registry {
                     id: DeliveryId(r.get(0)?),
                     parent: r.get::<_, Option<String>>(1)?.map(AgentId),
                     worker: AgentId(r.get(2)?),
+                    private_lead: r.get::<_, Option<String>>(3)?.map(AgentId),
                 })
             })?
             .collect()

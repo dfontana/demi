@@ -245,11 +245,24 @@ impl Daemon {
                 if !self.is_primary_director(&id)? && !self.capacity(repo.as_deref())? {
                     break;
                 }
+                let cross_input = intent
+                    .prompt
+                    .iter()
+                    .chain(intent.followups.iter())
+                    .any(|p| matches!(p.origin, Origin::Human | Origin::Director));
+                let boundary = if cross_input {
+                    let Some(permit) = self.reg.coordination.pending_launch(&self.reg, &id)? else {
+                        break;
+                    };
+                    Some(permit)
+                } else {
+                    None
+                };
                 self.reg.clear_admission(&id, &Lifecycle::Starting)?;
                 let handle = self.handle(&id)?;
                 handle
                     .tx
-                    .send(Cmd::Admitted(intent))
+                    .send(Cmd::Admitted { intent, boundary })
                     .map_err(|_| "agent task ended".to_owned())?;
                 self.publish_row(&id);
             }

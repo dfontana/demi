@@ -19,6 +19,7 @@ async fn answer_write_receipt_persists_only_the_correlated_claim() {
         a.receipts.answers.insert(
             native.into(),
             AnswerReceipt {
+                outcome: None,
                 request_id: request.id.clone(),
                 reply: answer,
             },

@@ -4,7 +4,9 @@
 mod boards;
 mod chat;
 pub(crate) mod lead_replies;
+mod project_updates;
 mod result_sources;
+mod topics;
 mod turn_results;
 pub(crate) use boards::BoardError;
 pub(crate) use storage::{CacheDeleteIntent, CacheScopeRecord, CacheScopeState};
@@ -211,7 +213,7 @@ impl LaunchRecord {
 
 /// Why a `with_tx` body failed: SQL (reported like `with`) or a refusal kept
 /// as written. Either rolls the transaction back.
-enum TxError {
+pub(crate) enum TxError {
     Sql(rusqlite::Error),
     Refused(String),
 }
@@ -284,7 +286,10 @@ macro_rules! sql_state {
     };
 }
 
+mod authority;
 mod storage;
+
+pub(crate) use authority::{ReturnNote, Transfer};
 
 sql_state!(RequestState, "requests.state", {
     Open => "open",
@@ -301,6 +306,7 @@ sql_state!(DeliveryState, "result_routes.state", {
     Pending => "pending",
     Delivered => "delivered",
     Claimed => "claimed",
+    Suppressed => "suppressed",
 });
 sql_state!(WorkspaceState, "workspaces.state", {
     // Intent persisted before `jj workspace add`.
@@ -397,6 +403,7 @@ impl From<&WorkspaceRecord> for crate::workspace::Plan {
 
 pub struct Registry {
     conn: Mutex<Connection>,
+    pub(crate) coordination: crate::authority::Coordinator,
     /// What each harness process last reported: shown in rows, never
     /// persisted or inherited.
     live: Mutex<HashMap<AgentId, Live>>,
@@ -475,13 +482,26 @@ impl Registry {
             } else {
                 None
             };
-            if version.as_deref() != Some(SCHEMA_VERSION) {
+            if !matches!(
+                version.as_deref(),
+                Some(SCHEMA_VERSION | authority::SCHEMA_VERSION)
+            ) {
                 return Err(format!(
                     "incompatible registry schema {} at {} (expected {SCHEMA_VERSION}); \
                      no automatic migration or reset. See docs/OPERATIONS.md before switching versions",
                     version.as_deref().unwrap_or("unknown"),
                     path.display()
                 ));
+            }
+            if version.as_deref() == Some(authority::SCHEMA_VERSION) {
+                conn.prepare(
+                    "SELECT a.revision, r.receipt, p.lead_id FROM project_authority a
+                    CROSS JOIN project_transfers r CROSS JOIN project_private_results p
+                    CROSS JOIN project_bridge_offers b CROSS JOIN project_answer_notes n LIMIT 0",
+                )
+                .map_err(ctx(
+                    "incompatible registry: missing project authority ledger",
+                ))?;
             }
             // A version marker alone cannot turn a partial ledger into a
             // fresh one. Refuse before creating any dependent views or indexes.
@@ -503,7 +523,11 @@ impl Registry {
             .map_err(ctx("turn result schema"))?;
         tx.execute_batch(lead_replies::DDL)
             .map_err(ctx("lead reply schema"))?;
+        tx.execute_batch(topics::DDL)
+            .map_err(ctx("project topics schema"))?;
         tx.execute_batch(chat::DDL).map_err(ctx("chat schema"))?;
+        tx.execute_batch(authority::DDL)
+            .map_err(ctx("project authority schema"))?;
         tx.execute_batch(boards::DDL).map_err(ctx("board schema"))?;
         tx.execute_batch(boards::REPO_DDL)
             .map_err(ctx("repo board schema"))?;
@@ -517,6 +541,7 @@ impl Registry {
         tx.commit().map_err(ctx("registry schema commit"))?;
         Ok(Registry {
             conn: Mutex::new(conn),
+            coordination: Default::default(),
             live: Mutex::default(),
             stale: Mutex::default(),
         })
@@ -763,6 +788,9 @@ impl Registry {
                     "agent {old_id} is not the primary director; peer directors cannot be replaced with `director.new`"
                 ).into());
             }
+            if authority::director_has_boundary_on(tx, old_id)? {
+                return Err("resolve direct work and return notes before replacing the director".into());
+            }
             let mut old = tx.query_row(
                 "SELECT * FROM agents WHERE id = ?1",
                 [&old_id.0],
@@ -797,7 +825,7 @@ impl Registry {
                     .query_map([&old_id.0], AgentRecord::from_row)?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
-            let child_ids = children.iter().map(|child| child.id.clone()).collect();
+            let child_ids: Vec<_> = children.iter().map(|child| child.id.clone()).collect();
             for mut child in children {
                 child.parent_id = Some(new.id.clone());
                 child.depth = 1;
@@ -808,6 +836,15 @@ impl Registry {
                     params![new.id.0, to_json(&child.spec), now_epoch_ms(), child.id.0],
                 )?;
             }
+
+            for child in &child_ids {
+                tx.execute("INSERT INTO project_authority(lead_id,director_id,revision,held)
+                    VALUES(?1,?2,1,0) ON CONFLICT(lead_id) DO UPDATE SET
+                    director_id=excluded.director_id, revision=project_authority.revision+1",
+                    params![child.0,new.id.0])?;
+            }
+            tx.execute("UPDATE project_transfers SET note_state='unconfirmed',note=NULL
+                WHERE director_id=?1 AND note_state='queued'", [&old_id.0])?;
 
             // Questions the retired director received but nobody answered
             // are still open: offer them to the new director too.
@@ -1250,6 +1287,9 @@ impl Registry {
                  ON CONFLICT(lease_id) DO UPDATE SET payload = excluded.payload",
                 params![lease.status.lease_id, id.0, to_json(lease)],
             )?;
+            if !lease.active() {
+                tx.execute("DELETE FROM project_bridge_offers WHERE lease_id=?1", [&lease.status.lease_id])?;
+            }
             // Commit ownership and its public lifecycle together before zmx create.
             // A later notice on the same lease doesn't change the lifecycle.
             if lease.status.state == demi_protocol::attach::LeaseState::Attached {
@@ -1678,18 +1718,36 @@ impl Registry {
     }
 
     pub fn finish_request_answer(&self, id: &RequestId, accepted: bool) -> Result<()> {
-        self.exec(
-            "UPDATE requests SET state = ?1 WHERE id = ?2 AND state = ?3",
-            params![
-                if accepted {
-                    RequestState::Answered
-                } else {
-                    RequestState::Open
-                },
-                id.0,
-                RequestState::Answering
-            ],
-        )
+        self.finish_request_answer_with_outcome(id, accepted, None)
+    }
+
+    pub(crate) fn finish_request_answer_with_outcome(
+        &self,
+        id: &RequestId,
+        accepted: bool,
+        outcome: Option<&demi_protocol::authority::ConfirmedOutcome>,
+    ) -> Result<()> {
+        self.with_tx(|tx| {
+            let changed = tx.execute(
+                "UPDATE requests SET state = ?1 WHERE id = ?2 AND state = ?3",
+                params![
+                    if accepted {
+                        RequestState::Answered
+                    } else {
+                        RequestState::Open
+                    },
+                    id.0,
+                    RequestState::Answering
+                ],
+            )?;
+            if accepted
+                && changed == 1
+                && let Some(outcome) = outcome
+            {
+                authority::record_outcome_on(tx, outcome)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn close_request(&self, id: &RequestId, outcome: CloseOutcome) -> Result<()> {
@@ -1812,6 +1870,7 @@ impl Registry {
             name: a.name.clone(),
             role: a.role,
             parent_id: a.parent_id.clone(),
+            project_authority: self.authority(&a.id)?,
             depth: a.depth,
             harness: a.harness.clone(),
             model: reported

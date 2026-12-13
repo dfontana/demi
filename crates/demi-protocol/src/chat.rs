@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, DeliveryId};
 use crate::project::LeadReplyHistoryItem;
+use crate::topics::TopicLink;
 
 /// Advertised by owner CLI/TUI connections that support durable Quiet Chat.
 pub const CAPABILITY: &str = "chat.quiet.v1";
@@ -80,8 +81,20 @@ pub struct SetChatBlockSeenParams {
 pub struct ChatState {
     pub all_activity: bool,
     pub blocks: Vec<ChatBlockState>,
+    /// Authoritative topic witnesses for requested transcript keys only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topic_links: Vec<ChatTopicLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead: Option<ChatLeadState>,
+}
+
+/// One verified topic opening or paired settled reply in the director's chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTopicLink {
+    pub key: ChatBlockKey,
+    pub link: TopicLink,
+    pub title: String,
 }
 
 /// State of one exact requested block.

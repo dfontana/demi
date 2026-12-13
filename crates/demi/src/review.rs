@@ -275,7 +275,7 @@ impl ActionJob for Job {
         }
         result.map_err(Unconfirmed)?;
         let status = if live.map_err(Unconfirmed)? {
-            "Review detached; space e resumes"
+            "Review detached; Space p e resumes"
         } else {
             "Review viewer ended"
         };

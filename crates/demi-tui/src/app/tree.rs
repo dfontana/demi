@@ -56,25 +56,6 @@ impl App {
         director_root_in(&row_forest(&self.agents), &self.agents, id).map(|row| row.id.clone())
     }
 
-    /// `None` means no activity in the selected director's verified tree.
-    /// `Some(0)` means the director is working, but none of its descendants are.
-    pub(super) fn director_tree_activity(&self) -> Option<usize> {
-        let selected = self.selected.as_ref()?;
-        let forest = row_forest(&self.agents);
-        let root = director_root_in(&forest, &self.agents, selected)?;
-        let workers = self
-            .agents
-            .iter()
-            .filter(|row| {
-                row.id != root.id
-                    && working(row)
-                    && director_root_in(&forest, &self.agents, &row.id)
-                        .is_some_and(|member_root| member_root.id == root.id)
-            })
-            .count();
-        (workers > 0 || working(root)).then_some(workers)
-    }
-
     /// Parent-first, naturally ordered real chats. Orphans and cycles have no
     /// director root, but their AgentIds still belong in the chooser.
     pub(super) fn chat_rows(&self) -> Vec<ChatRow<'_>> {
@@ -129,15 +110,6 @@ fn natural_order<'a>(rows: impl Iterator<Item = &'a AgentRow>) -> Vec<&'a AgentR
     let mut rows: Vec<_> = rows.collect();
     rows.sort_by(|a, b| natural_cmp(&a.name, &b.name));
     rows
-}
-
-/// The agent is launching or mid-turn: the footer spinner animates for it.
-pub(super) fn working(row: &AgentRow) -> bool {
-    match row.lifecycle {
-        Lifecycle::Starting => true,
-        Lifecycle::Running => row.status == RunStatus::Starting || row.status.is_working(),
-        _ => false,
-    }
 }
 
 #[cfg(test)]

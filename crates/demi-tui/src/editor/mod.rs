@@ -13,7 +13,11 @@ mod layout;
 #[cfg(test)]
 mod tests;
 mod view;
-pub(crate) use view::{content_width, desired_height, draw, draw_inline};
+#[cfg(test)]
+pub(crate) use view::draw;
+pub(crate) use view::{
+    composer_content_width, composer_desired_height, composer_mode, draw_composer, draw_inline,
+};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use helix_core::doc_formatter::TextFormat;
@@ -130,6 +134,12 @@ pub(crate) type JumpLabels = (Vec<(String, usize)>, Option<char>);
 pub(crate) struct StashedPrompt {
     text: String,
     selection: Selection,
+}
+
+impl StashedPrompt {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
 }
 
 pub struct Editor {

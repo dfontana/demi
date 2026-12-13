@@ -38,6 +38,7 @@ enum Location {
 struct Prompt {
     text: Option<String>,
     origin: Option<Origin>,
+    topic: bool,
     follow_up: Option<bool>,
     receipt: Receipt,
     location: Location,
@@ -112,6 +113,7 @@ impl PendingPrompts {
             Prompt {
                 text: r["message"].as_str().map(str::to_owned),
                 origin: serde_json::from_value(r["_meta"]["demi"]["origin"].clone()).ok(),
+                topic: !r["_meta"]["demi"]["topicOrigin"].is_null(),
                 follow_up: match r["streamingBehavior"].as_str() {
                     Some("followUp") => Some(true),
                     // The older recorded RPC also uses `now` for steer.
@@ -122,6 +124,12 @@ impl PendingPrompts {
                 location: Location::Unseen,
             },
         );
+    }
+
+    pub(super) fn is_pending_topic(&self, id: &str) -> bool {
+        self.prompts
+            .get(id)
+            .is_some_and(|p| p.topic && p.receipt == Receipt::Pending)
     }
 
     pub(super) fn clear_input(&mut self, id: &str) {
@@ -350,7 +358,14 @@ impl PendingPrompts {
         // only at its own queued receipt, never on text alone.
         self.invalidate_other_appends(follow_up, None);
         let possible = self.candidates(follow_up);
-        let source = if self.fenced || texts.len() != 1 || possible.is_empty() {
+        // A custom harness that reports a queue append for a topic without
+        // a streaming mode cannot prove that the row is ordinary input.
+        let unexpected_topic = self.prompts.values().any(|p| {
+            p.topic
+                && p.follow_up.is_none()
+                && matches!(p.receipt, Receipt::Pending | Receipt::Queued)
+        });
+        let source = if self.fenced || unexpected_topic || texts.len() != 1 || possible.is_empty() {
             None
         } else {
             let mut matches = possible
@@ -371,7 +386,7 @@ impl PendingPrompts {
         let source = if let Some(id) = source {
             self.prompts.get_mut(&id).unwrap().location = Location::Observed;
             Source::Prompt(id)
-        } else if self.fenced || !possible.is_empty() {
+        } else if self.fenced || unexpected_topic || !possible.is_empty() {
             for id in possible {
                 self.prompts.get_mut(&id).unwrap().location = Location::Uncertain;
             }
@@ -568,6 +583,7 @@ impl PendingPrompts {
             return Some(failed(UNATTRIBUTED_CLEAR));
         }
         let mut cleared = Vec::new();
+        let mut scoped = 0;
         for (lane, texts) in texts.into_iter().enumerate() {
             let follow_up = lane == 1;
             let rows = before_empty
@@ -611,7 +627,13 @@ impl PendingPrompts {
                                 && p.receipt == Receipt::Queued
                         }) =>
                     {
-                        cleared.push(self.normalized(&row, follow_up));
+                        // The topic ledger owns this text and recipient. Never
+                        // restore a scoped prompt into General's draft/queue.
+                        if self.prompts.get(id).is_some_and(|p| p.topic) {
+                            scoped += 1;
+                        } else {
+                            cleared.push(self.normalized(&row, follow_up));
+                        }
                         self.finish_prompt(id);
                         out.push(Decoded::Cleared(id.clone()));
                     }
@@ -619,10 +641,10 @@ impl PendingPrompts {
                 }
             }
         }
-        if cleared.is_empty() {
+        if cleared.is_empty() && scoped == 0 {
             return Some(failed(UNATTRIBUTED_CLEAR));
         }
-        let warning = if cleared.len() != expected {
+        let warning = if cleared.len() + scoped != expected {
             PiCodec::notice(out, NoticeSeverity::Warning, UNATTRIBUTED_CLEAR, None);
             Some(UNATTRIBUTED_CLEAR.into())
         } else {

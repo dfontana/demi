@@ -200,7 +200,7 @@ pub(crate) struct Client {
     capabilities: Vec<String>,
 }
 
-fn inherited_agent_id(paths: &Paths) -> Option<AgentId> {
+pub(super) fn inherited_agent_id(paths: &Paths) -> Option<AgentId> {
     if std::env::var_os(env::SOCKET).as_deref() != Some(paths.socket().as_os_str()) {
         return None;
     }
@@ -328,6 +328,7 @@ impl Client {
     fn hello_as(&mut self, kind: ClientKind, agent_id: Option<AgentId>) -> Result<()> {
         let hello = Hello {
             panel_launch: None,
+            bridge_coordination: false,
             client: kind,
             protocol_version: PROTOCOL_VERSION,
             desktop_environment: (kind == ClientKind::Tui).then(|| DesktopEnvironment {
@@ -561,6 +562,7 @@ fn probe_hello(mut stream: UnixStream) -> io::Result<DaemonProbe> {
     let deadline = Instant::now() + Duration::from_millis(u64::from(PROBE_TIMEOUT_MS));
     let hello = Hello {
         panel_launch: None,
+        bridge_coordination: false,
         client: ClientKind::Cli,
         protocol_version: PROTOCOL_VERSION,
         desktop_environment: None,

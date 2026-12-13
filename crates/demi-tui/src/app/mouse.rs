@@ -22,7 +22,6 @@ pub(super) fn wheel_delta(kind: MouseEventKind) -> Option<isize> {
 impl App {
     pub(super) fn paste(&mut self, text: &str) {
         self.cancel_older_step();
-        self.expire_leader(Instant::now());
         let owner = self.input_owner();
         if owner != InputOwner::Panel {
             self.transcript_drag = None;
@@ -47,6 +46,7 @@ impl App {
                     }
                 }
             }
+            InputOwner::Direct => self.direct_paste(text),
             InputOwner::Picker => {
                 self.sync_editor_agent();
                 self.paste_model_picker_query(text);
@@ -54,6 +54,7 @@ impl App {
             InputOwner::Panel => {
                 self.panel_paste(text);
             }
+            InputOwner::Desk => self.desk_subject_paste(text),
             InputOwner::Pane => {
                 self.sync_editor_agent();
                 match self.focus {
@@ -93,13 +94,13 @@ impl App {
         if !self.chat_controls_visible() {
             self.discard_indicator_drag();
         }
-        self.expire_leader(now);
         // A modal also consumes gestures outside its painted hit areas.
         match self.input_owner() {
             InputOwner::Confirmation => self.confirmation_mouse(kind, at),
             InputOwner::Message => {
                 self.message_mouse(kind, at, now);
             }
+            InputOwner::Direct => self.direct_mouse(kind, at),
             InputOwner::DirectorCreate => {
                 self.transcript_drag = None;
                 if let Some(delta) = wheel.filter(|_| self.hit_rects.director_repos.contains(at))
@@ -153,6 +154,7 @@ impl App {
             InputOwner::Panel => {
                 self.panel_mouse(wheel, at);
             }
+            InputOwner::Desk => self.desk_mouse(kind, at),
             InputOwner::Pane => self.pane_mouse(kind, at, wheel, now),
         }
     }
@@ -162,7 +164,8 @@ impl App {
         if let Some(confirm) = &mut self.quit_confirmation {
             match kind {
                 MouseEventKind::Down(Left) => {
-                    confirm.pressed_accept = confirm.accept.contains(at);
+                    confirm.pressed_accept =
+                        confirm.kind.can_accept_with_pointer() && confirm.accept.contains(at);
                     if confirm.cancel.contains(at)
                         || (!confirm.area.is_empty() && !confirm.area.contains(at))
                     {
@@ -192,7 +195,15 @@ impl App {
         if self.drag_mouse(kind, x, y, now) {
             return;
         }
-        if self.message_mouse(kind, at, now) || self.chat_header_mouse(kind, at) {
+        if self.message_mouse(kind, at, now)
+            || self.chat_header_mouse(kind, at)
+            || self.composer_chrome_mouse(kind, at)
+        {
+            return;
+        }
+        if matches!(self.focus, Focus::Input | Focus::Transcript)
+            && self.active_topic_mouse(kind, at)
+        {
             return;
         }
         if self.focus == Focus::Artifacts {

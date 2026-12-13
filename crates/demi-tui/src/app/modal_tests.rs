@@ -101,19 +101,11 @@ fn a_delete_result_over_help_owns_wheel_and_escape() {
     let mut app = chat();
     app.focus = Focus::Transcript;
     app.agents[0].lifecycle = Lifecycle::Stopped(StopReason::User);
-    for ch in " od".chars() {
-        press(&mut app, KeyCode::Char(ch));
-    }
-    press(&mut app, KeyCode::Enter);
-    let Some(Work::Remove { id, choice }) = app.pending.take() else {
-        panic!("the delete dialog should request removal");
-    };
-    press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Char('?'));
     assert!(app.help);
     app.complete(Completion::Removed {
-        id,
-        choice,
+        id: "agent".into(),
+        choice: crate::app::RemoveChoice::Keep,
         result: Err(OperationError::Refused("long explanation ".repeat(200))),
     });
     assert!(screen(&mut app).contains("was not deleted"));
@@ -208,11 +200,12 @@ fn late_thinking_choices_do_not_displace_quit_confirmation() {
     let mut app = chat();
     let completion = request_thinking(&mut app);
     click_transcript(&mut app);
+    press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Char('q'));
-    assert!(screen(&mut app).contains("Quit Demi TUI?"));
+    assert!(screen(&mut app).contains("Quit Demi?"));
     app.complete(completion);
     let rendered = screen(&mut app);
-    assert!(rendered.contains("Quit Demi TUI?"), "{rendered}");
+    assert!(rendered.contains("Quit Demi?"), "{rendered}");
     assert!(!rendered.contains("Choose thinking level"), "{rendered}");
     press(&mut app, KeyCode::Esc);
     assert!(app.quit_confirmation.is_none());
@@ -251,10 +244,11 @@ fn bare_deferred_thinking_cannot_start_another_query_behind_a_confirmation() {
             }
         };
         click_transcript(&mut app);
+        press(&mut app, KeyCode::Char(' '));
         press(&mut app, KeyCode::Char('q'));
-        assert!(screen(&mut app).contains("Quit Demi TUI?"));
+        assert!(screen(&mut app).contains("Quit Demi?"));
         app.complete(completion);
-        assert!(screen(&mut app).contains("Quit Demi TUI?"));
+        assert!(screen(&mut app).contains("Quit Demi?"));
         assert!(
             app.pending.is_none(),
             "picker-only read started behind Quit, cached={cached}"

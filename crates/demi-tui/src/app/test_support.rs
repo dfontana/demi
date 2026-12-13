@@ -47,6 +47,16 @@ pub(super) fn app() -> App {
     }
 }
 
+#[cfg(test)]
+pub(super) fn connected_app() -> (App, Sender<Feed>) {
+    let mut app = app();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.link.state = Link::Up;
+    app.link.feed = Some(receiver);
+    app.transcript.agent = app.selected.clone();
+    (app, sender)
+}
+
 pub(super) type FakeReceiptGate = std::sync::Arc<std::sync::Mutex<Option<Receiver<()>>>>;
 
 pub(super) struct FakeHost {

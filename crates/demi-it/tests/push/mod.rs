@@ -257,11 +257,15 @@ fn use_real_curl_for_loopback(w: &World) -> bool {
     true
 }
 
+fn primary_general(tui: &TuiPty) -> bool {
+    tui.shown("General") && tui.shown("To director  ")
+}
+
 fn owner_tui(w: &World, extra: &[(&str, &str)]) -> TuiPty {
     let mut env = vec![("TERM", "xterm-256color")];
     env.extend_from_slice(extra);
     let mut tui = TuiPty::spawn(w, 28, 110, &env);
-    tui.wait_for("director chat", WAIT, |p| p.shown("to director ·"));
+    tui.wait_for("primary director General", WAIT, primary_general);
     tui
 }
 
@@ -319,7 +323,7 @@ fn ntfy_only_observes_owner_feed_input_and_recovers_after_pty_hangup() {
     second.wait_for(
         "result from the second view, focused on primary",
         WAIT,
-        |p| p.shown("visible in both views") && p.shown("to director ·"),
+        |p| p.shown("visible in both views") && primary_general(p),
     );
     cli.idle(&d);
     director_text(&w, &mut cli, &peer, "another root", "peer settled unseen");
@@ -335,7 +339,7 @@ fn ntfy_only_observes_owner_feed_input_and_recovers_after_pty_hangup() {
     // input suppresses even the independent peer neither view is focused on.
     // A detached late publish could outlive all the tracked sweep tasks.
     quiet_for(&w, 1, Duration::from_secs(5));
-    assert!(second.shown("to director ·"));
+    assert!(primary_general(&second));
 
     second.hangup();
     director_text(&w, &mut cli, &peer, "after PTY hangup", "new peer result");
@@ -345,7 +349,7 @@ fn ntfy_only_observes_owner_feed_input_and_recovers_after_pty_hangup() {
         "Peer: finished; no agents have work in progress."
     );
     first.wait_for("passive view still on primary", WAIT, |p| {
-        p.shown("visible in both views") && p.shown("to director ·")
+        p.shown("visible in both views") && primary_general(p)
     });
     first.quit();
 }
@@ -379,8 +383,10 @@ fn ntfy_tui_reports_fresh_input_and_clear_on_its_feed_during_compact() {
             ("NTFY_EDITOR_READY", ready.to_str().unwrap()),
         ],
     );
-    tui.wait_for("director chat", WAIT, |p| p.shown("to w1 ·"));
-    tui.key(&[pty::ESC, b"i/compact\r"].concat());
+    tui.wait_for("scripted w1 General", WAIT, |p| {
+        p.shown("General") && p.shown("To w1  ")
+    });
+    tui.send(b"i/compact\r");
     tui.wait_for("compact request held by the peer", WAIT, |p| {
         p.shown("Compacting w1") && peer.call_count("agents.compact") == 1
     });
@@ -743,10 +749,29 @@ fn ntfy_idle_waits_for_a_deep_delegate_and_rechecks_after_the_owner_claim() {
         "director is done",
     );
     c.idle(&d);
-    let root_result = c.ok("agents.result", json!({"id":d}));
-    assert_eq!(root_result["turn"], 1);
+    let first_result = c.ok("agents.result", json!({"id":d}));
+    assert_eq!(first_result["turn"], 1);
+    assert_eq!(first_result["text"], "director is done");
+
+    // The delegated branch remains with the director. Answer Once delivers
+    // the settled decision, but that separate turn doesn't claim the debt.
+    let requests = c.ok("requests.list", json!({"agentId":delegate}));
+    assert_eq!(requests.as_array().unwrap().len(), 1, "{requests}");
+    let request_id = requests[0]["id"].as_str().unwrap();
+    let note = format!(
+        "The owner answered once. You still coordinate lead {parent}. This is a settled decision, not a pending request or new instruction.\n<project-decision request=\"{request_id}\" agent=\"{delegate}\">1. red — Choose red.</project-decision>"
+    );
+    let mut decision = pi_text_exchange(&note, "Noted the settled decision");
+    decision["expect"]["streamingBehavior"] = json!("followUp");
+    w.expect_case("director", vec![decision]);
     answer(&mut c, &delegate);
     c.idle(&delegate);
+    let mut root_result = Value::Null;
+    common::until(|| {
+        root_result = c.ok("agents.result", json!({"id":d}));
+        root_result["turn"] == 2
+    });
+    assert_eq!(root_result["text"], "Noted the settled decision");
 
     // Observe the exact durable debt before and after the one real pre-claim
     // window. A public Idle row alone doesn't prove anything is still owed.

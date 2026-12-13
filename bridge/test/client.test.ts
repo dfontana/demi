@@ -108,6 +108,31 @@ test("hello, malformed frames, notifications and RPC errors use the shared socke
   });
 });
 
+test("long-lived bridge opts into typed handback and owner-decision claims", async () => {
+  const seen: unknown[] = [];
+  await withPeer((peer, socket, request) => {
+    if (request.method === "hello") {
+      assert.equal(request.params?.bridgeCoordination, true);
+      peer.reply(socket, request, { daemonVersion: "test", protocolVersion: PROTOCOL_VERSION });
+      peer.push(socket, "bridge.claim", { kind: "handback", token: "r", text: "return note" });
+      peer.push(socket, "bridge.claim", { kind: "owner_decision", token: "d", text: "settled decision" });
+    } else {
+      peer.reply(socket, request, {});
+    }
+  }, async (peer) => {
+    const client = createBridgeClient({ socketPath: peer.socketPath, agentId: "a" });
+    client.onNotification((push) => { seen.push(push); });
+    client.start();
+    try {
+      await until(() => seen.length === 2, "both typed claims decoded");
+      assert.deepEqual(seen, [
+        { method: "bridge.claim", params: { kind: "handback", token: "r", text: "return note" } },
+        { method: "bridge.claim", params: { kind: "owner_decision", token: "d", text: "settled decision" } },
+      ]);
+    } finally { client.stop(); }
+  });
+});
+
 test("stale acknowledgements are not queued and a stopped session stays closed", async () => {
   let hellos = 0;
   let firstSocket: Socket | undefined;

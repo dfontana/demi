@@ -32,7 +32,7 @@ client.call<WaitResult>("agents.send", { id: "a", text: "x" });
 const nonnull: Promise<AgentResult> = client.call("agents.result", { id: "a" });
 function checkNotification(value: Notification): void {
   if (value.method === notification.BRIDGE_CLAIM) {
-    value.params.kind satisfies "deliveries" | "requests";
+    value.params.kind satisfies "deliveries" | "requests" | "handback" | "owner_decision";
     value.params.token satisfies string;
     value.params.text satisfies string;
   }

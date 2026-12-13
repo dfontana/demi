@@ -8,7 +8,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, BorderType, Borders, Widget};
+#[cfg(test)]
+use ratatui::widgets::BorderType;
+use ratatui::widgets::{Block, Borders, Widget};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::editor::layout::{
@@ -18,24 +20,32 @@ use crate::editor::layout::{
 use crate::editor::{Editor, Mode};
 use demi_render::theme;
 
-const HORIZONTAL_BORDERS: u16 = 2;
-const VERTICAL_BORDERS: u16 = 2;
-
-/// Text width for wrapping and navigation, excluding borders and cursor cell.
+/// Legacy bordered editor geometry, kept for the editor's own tests.
+#[cfg(test)]
 pub(crate) fn content_width(width: u16) -> usize {
-    (width.saturating_sub(HORIZONTAL_BORDERS) as usize).saturating_sub(CURSOR_COLUMNS)
+    usize::from(width.saturating_sub(2)).saturating_sub(CURSOR_COLUMNS)
 }
 
-/// Height the editor box wants at `width` (content rows + 2 borders), capped.
-pub(crate) fn desired_height(editor: &Editor, width: u16, max_rows: u16) -> u16 {
-    let row_count = count_rows(editor, content_width(width), usize::from(max_rows.max(1))) as u16;
-    row_count.max(1).saturating_add(VERTICAL_BORDERS)
+/// Full chat width, holding only the primary cursor cell in reserve.
+pub(crate) fn composer_content_width(width: u16) -> usize {
+    usize::from(width).saturating_sub(CURSOR_COLUMNS)
+}
+
+/// Height the chat composer wants, including its one activity rule.
+pub(crate) fn composer_desired_height(editor: &Editor, width: u16, max_rows: u16) -> u16 {
+    let rows = count_rows(
+        editor,
+        composer_content_width(width),
+        usize::from(max_rows.max(1)),
+    );
+    (rows.max(1) as u16).saturating_add(1)
 }
 
 /// Draw a bordered editor and return the primary terminal cursor cell.
 ///
 /// The final inner column is reserved for the terminal cursor. It is also
 /// excluded from soft-wrap layout and vertical-navigation viewport sizing.
+#[cfg(test)]
 pub(crate) fn draw(
     editor: &Editor,
     area: Rect,
@@ -61,6 +71,29 @@ pub(crate) fn draw(
     let inner = block.inner(area);
     block.render(area, buf);
     draw_content(editor, inner, buf)
+}
+
+/// A prompt with a top rule and open bottom. Chat mode/search lives in
+/// the terminal footer; the answer editor has its own independent chrome.
+pub(crate) fn draw_composer(
+    editor: &Editor,
+    area: Rect,
+    buf: &mut Buffer,
+    border: Style,
+) -> Option<Position> {
+    let inner = if area.height <= 1 {
+        area
+    } else {
+        let block = Block::new().borders(Borders::TOP).border_style(border);
+        let inner = block.inner(area);
+        block.render(area, buf);
+        inner
+    };
+    draw_content(editor, inner, buf)
+}
+
+pub(crate) fn composer_mode(editor: &Editor) -> Line<'static> {
+    mode_line(editor).left_aligned()
 }
 
 /// Draw an answer inside the inbox's existing outline.

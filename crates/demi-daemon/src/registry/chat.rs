@@ -197,6 +197,7 @@ impl Registry {
             let root = live_root(tx, &p.id)?;
             let mut requested = HashSet::new();
             let mut blocks = Vec::new();
+            let mut topic_links = Vec::new();
             for key in &p.keys {
                 if !requested.insert(key) {
                     continue;
@@ -220,6 +221,9 @@ impl Registry {
                 } else {
                     (block_state(tx, &p.id, key)?, None)
                 };
+                if let Some(topic) = super::topics::chat_topic_link(tx, &p.id, key)? {
+                    topic_links.push(topic);
+                }
                 blocks.push(ChatBlockState {
                     key: key.clone(),
                     seen,
@@ -244,6 +248,7 @@ impl Registry {
             Ok(ChatState {
                 all_activity,
                 blocks,
+                topic_links,
                 lead,
             })
         })

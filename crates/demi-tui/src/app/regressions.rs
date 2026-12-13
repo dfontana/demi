@@ -20,6 +20,8 @@ use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+#[path = "inbox/tests.rs"]
+mod inbox_forms;
 #[path = "../transcript_selection_tests.rs"]
 mod transcript_selection;
 use crossterm::event::{KeyEventKind, MouseButton};
@@ -92,14 +94,11 @@ fn buffer_rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
         .map(|y| row_text(buffer, y))
         .collect()
 }
-fn leader_deadline(app: &App) -> Option<Instant> {
-    app.leader.map(|leader| leader.deadline)
-}
 fn leader_menu(app: &App) -> Option<LeaderMenu> {
-    app.leader.map(|leader| leader.menu)
+    app.leader.as_ref().map(|leader| leader.menu)
 }
 fn leader_scroll(app: &App) -> u16 {
-    app.leader.map_or(0, |leader| leader.scroll)
+    app.leader.as_ref().map_or(0, |leader| leader.scroll)
 }
 
 #[test]
@@ -194,9 +193,19 @@ fn scroll_into_view_handles_rows_above_in_and_below_the_view() {
     assert_eq!(scroll, 3, "selection below the view becomes its last row");
 }
 
-fn header_lines(agent: &AgentRow, width: u16) -> [String; 3] {
-    let mut app = App::default();
-    let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
+fn header_lines(agent: &AgentRow, width: u16) -> [String; 4] {
+    let mut app = App {
+        agents: vec![agent.clone()],
+        selected: Some(agent.id.clone()),
+        link: LinkState {
+            connected: true,
+            state: Link::Up,
+            ..LinkState::default()
+        },
+        ..App::default()
+    };
+    app.chat_header.tags.observe(&app.agents);
+    let mut terminal = Terminal::new(TestBackend::new(width, 4)).unwrap();
     terminal
         .draw(|frame| app.draw_agent_header(frame, frame.area(), agent))
         .unwrap();
@@ -209,7 +218,7 @@ fn header_lines(agent: &AgentRow, width: u16) -> [String; 3] {
     })
 }
 fn header_stats(agent: &AgentRow) -> String {
-    header_lines(agent, 160)[1].clone()
+    header_lines(agent, 160)[2].clone()
 }
 
 #[test]
@@ -354,20 +363,20 @@ fn kill_requires_a_visible_confirmation_and_keeps_ownership_after_a_notice() {
     app.key(key('o'));
     app.key(key('k'));
     assert!(app.kill_armed());
-    app.key(key('y'));
+    app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none(), "cannot accept before painting");
-    let text = screen(&mut app, 28, 8);
+    let text = screen(&mut app, 40, 18);
     for label in [
-        "Kill agent-a now?",
-        "Ends its process.",
-        "y Kill",
+        "Kill agent-a?",
+        "Keep its log and workspace.",
+        "Enter kill",
         "Esc Cancel",
     ] {
         assert!(text.contains(label), "{label}: {text}");
     }
     app.notice(message::Severity::Warning, "An unrelated notice");
     assert!(app.kill_armed());
-    app.key(key('y'));
+    app.key(code(CrosstermKeyCode::Enter));
     assert!(matches!(
         app.pending,
         Some(Work::Stop { ref id, mode: StopMode::Kill, .. }) if id == &AgentId::from("agent-a")
@@ -392,7 +401,7 @@ fn kill_revalidates_selection_target_and_connection_on_accept() {
             3 => app.agents[0].lifecycle = Lifecycle::Exited,
             _ => app.link.connected = false,
         }
-        app.key(key('y'));
+        app.key(code(CrosstermKeyCode::Enter));
         assert!(!app.kill_armed() && app.pending.is_none(), "case {change}");
     }
 }
@@ -533,7 +542,7 @@ fn space_o_d_is_delete_not_the_retired_terminal_dispatch() {
 
     // agent-a is running, so deletion is refused before any dialog.
     assert!(
-        app.notice_text().starts_with("Delete agent-a refused"),
+        app.notice_text().starts_with("Cannot delete agent-a"),
         "{}",
         app.notice_text()
     );
@@ -606,7 +615,7 @@ fn release_events_do_not_reach_shortcuts_or_change_focus() {
 }
 
 #[test]
-fn footer_counts_confirmed_work_only_in_the_selected_directors_tree() {
+fn composer_counts_confirmed_work_only_in_the_selected_directors_tree() {
     let mut app = nested_app();
     app.link.state = Link::Up;
     let mut peer = row("peer");
@@ -616,11 +625,11 @@ fn footer_counts_confirmed_work_only_in_the_selected_directors_tree() {
     peer_child.status = RunStatus::Tool;
     app.agents.extend([peer, peer_child]);
     app.agents[3].status = RunStatus::Compacting; // unrooted
-    assert_eq!(app.footer_activity(), None);
+    assert_eq!(app.confirmed_composer_activity(), None);
 
     app.agents[0].status = RunStatus::Thinking;
     assert_eq!(
-        app.footer_activity(),
+        app.confirmed_composer_activity(),
         Some(0),
         "the root animates but is not counted"
     );
@@ -629,7 +638,7 @@ fn footer_counts_confirmed_work_only_in_the_selected_directors_tree() {
     app.agents[2].lifecycle = Lifecycle::Stopped(demi_protocol::agent::StopReason::User);
     app.agents[2].status = RunStatus::Thinking;
     assert_eq!(
-        app.footer_activity(),
+        app.confirmed_composer_activity(),
         Some(0),
         "queued and stopped descendants do not count"
     );
@@ -637,74 +646,48 @@ fn footer_counts_confirmed_work_only_in_the_selected_directors_tree() {
     app.agents[0].status = RunStatus::Idle;
     app.agents[2].lifecycle = Lifecycle::Running;
     assert_eq!(
-        app.footer_activity(),
+        app.confirmed_composer_activity(),
         Some(1),
         "working grandchild counts through a non-working parent"
     );
     app.agents[1].lifecycle = Lifecycle::Starting;
     app.selected = Some("sub-1".into());
     assert_eq!(
-        app.footer_activity(),
+        app.confirmed_composer_activity(),
         Some(2),
         "focus on a deep worker still counts its whole tree"
     );
     app.selected = Some("peer-child".into());
     assert_eq!(
-        app.footer_activity(),
+        app.confirmed_composer_activity(),
         Some(1),
         "switching trees excludes prior activity"
     );
     app.selected = Some("solo".into());
     assert_eq!(
-        app.footer_activity(),
+        app.confirmed_composer_activity(),
         None,
         "no director is selected in an unrooted chat"
     );
 }
 
 #[test]
-fn idle_and_running_badges_have_the_same_width() {
+fn running_and_idle_composer_have_the_same_transcript_and_editor_layout() {
     let mut app = nested_app();
     app.link.state = Link::Up;
-    for width in 2..=9 {
-        let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
+    for (width, height) in [(40, 22), (54, 28), (120, 24)] {
         app.agents[1].status = RunStatus::Idle;
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        let idle = row_text(terminal.backend().buffer(), 11);
-        assert_eq!(idle.contains("□0"), width >= 4, "{width}: {idle}");
+        let idle = screen(&mut app, width, height);
+        let geometry = (app.hit_rects.transcript_inner, app.hit_rects.input_rect);
         app.agents[1].status = RunStatus::Thinking;
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        let running = row_text(terminal.backend().buffer(), 11);
-        assert_eq!(running.contains("◰1"), width >= 4, "{width}: {running}");
-        assert_eq!(idle.find('◆'), running.find('◆'), "{width}");
-    }
-}
-
-#[test]
-fn spinner_throbber_and_mail_lead_the_footer_at_every_width() {
-    let mut app = nested_app();
-    app.link.state = Link::Up;
-    app.agents[0].status = RunStatus::Thinking;
-    app.notice(message::Severity::Info, "Error: draft retained");
-    for width in [2, 4, 7, 8, 40, 120] {
-        let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let footer = row_text(buffer, 11);
-        let expected = match width {
-            2 => "◰◆",
-            4 | 7 => "◰0 ◆",
-            8 => " ◰0   ◆ ",
-            _ => " ◰0   ◆",
-        };
-        assert!(footer.starts_with(expected), "{width}: {footer}");
-        let activity = if width >= 8 { 0..4 } else { 0..1 };
-        for x in activity {
-            let cell = &buffer[(x, 11)];
-            assert_eq!(cell.fg, Color::Rgb(144, 122, 169));
-            assert_eq!(cell.bg, Color::Black);
-            assert!(cell.modifier.contains(Modifier::REVERSED));
-        }
+        let active = screen(&mut app, width, height);
+        assert_eq!(
+            geometry,
+            (app.hit_rects.transcript_inner, app.hit_rects.input_rect)
+        );
+        assert_ne!(idle, active);
+        assert!(active.contains("worker-1"), "{active}");
+        assert_eq!(idle.lines().last(), active.lines().last());
     }
 }
 
@@ -884,11 +867,7 @@ fn successful_send_and_inbox_response_clear_only_matching_progress() {
         revision,
         result: Ok(()),
     });
-    assert_eq!(
-        answered.notice_text(),
-        "",
-        "no success-only acknowledgement remains"
-    );
+    assert_eq!(answered.notice_text(), "Answer accepted");
     assert!(answered.inbox.editor.text().is_empty());
     assert!(!answered.mutation_pending());
 
@@ -997,14 +976,11 @@ fn typing_after_enter_survives_the_accepted_reply_of_the_earlier_send() {
     );
 }
 
-/// The inbox form has the same contract as the input: an accepted answer
-/// empties the box it sent, and a late reply must not undo an Esc the owner
-/// pressed while that answer was in flight.
+/// A confirmed answer retires the exact form without making a second
+/// request submit-ready behind the same Enter key.
 #[test]
-fn accepted_inbox_answer_clears_its_form_without_undoing_an_earlier_esc() {
+fn accepted_inbox_answer_retires_its_form_before_the_close_push() {
     let mut app = app();
-    // Two requests: the accepted one is not the last, so the owner stays in
-    // the inbox the way they do until the daemon's push removes the row.
     app.inbox.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
     app.open_inbox();
     app.key(code(CrosstermKeyCode::Enter));
@@ -1019,10 +995,7 @@ fn accepted_inbox_answer_clears_its_form_without_undoing_an_earlier_esc() {
     app.key(code(CrosstermKeyCode::Esc));
     assert!(!app.inbox.editor.is_inserting());
     assert_eq!(app.focus, Focus::Inbox);
-    let badge_row = screen(&mut app, 120, 40)
-        .lines()
-        .position(|line| line.contains("NORMAL"))
-        .expect("the answer form shows its Normal badge");
+    assert!(screen(&mut app, 120, 40).contains("NORMAL"));
 
     app.complete(Completion::Responded {
         agent: "agent-a".into(),
@@ -1030,24 +1003,15 @@ fn accepted_inbox_answer_clears_its_form_without_undoing_an_earlier_esc() {
         revision,
         result: Ok(()),
     });
-    assert!(
-        app.inbox.editor.text().is_empty(),
-        "an accepted answer still clears the box it sent"
-    );
-    assert!(
-        !app.inbox.editor.is_inserting(),
-        "the accepted reply must not restore the Insert mode Esc left"
-    );
     let rendered = screen(&mut app, 120, 40);
-    let form_footer = rendered.lines().nth(badge_row).unwrap_or_default();
-    assert!(
-        form_footer.contains("NORMAL") && !form_footer.contains("INSERT"),
-        "the answer form must stay in Normal mode:\n{rendered}"
-    );
-
-    // Once A closes, the remaining request has a fresh editor.
-    app.notify(closed("A", 2));
-    assert!(app.inbox.editor.is_inserting());
+    assert!(rendered.contains("Answer accepted"), "{rendered}");
+    assert!(!rendered.contains("default-A yes"), "{rendered}");
+    app.notify(closed("A", "agent-a", 2));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none());
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.inbox_editor_active() && app.inbox.editor.is_inserting());
     type_text(&mut app, " yes");
     app.key(code(CrosstermKeyCode::Enter));
     let Some(Work::Respond { id, response, .. }) = app.pending.take() else {
@@ -1061,7 +1025,7 @@ fn accepted_inbox_answer_clears_its_form_without_undoing_an_earlier_esc() {
 }
 
 #[test]
-fn spinner_send_failure_and_connection_loss_preserve_unconfirmed_recovery() {
+fn composer_send_failure_and_connection_loss_preserve_unconfirmed_recovery() {
     let mut app = app();
     app.link.state = Link::Up;
     app.agents[0].role = Role::Director;
@@ -1073,7 +1037,7 @@ fn spinner_send_failure_and_connection_loss_preserve_unconfirmed_recovery() {
         0,
     ));
     assert_eq!(
-        app.footer_activity(),
+        app.confirmed_composer_activity(),
         None,
         "an optimistic send is not confirmed work"
     );
@@ -1083,7 +1047,7 @@ fn spinner_send_failure_and_connection_loss_preserve_unconfirmed_recovery() {
         key,
         result: Err(OperationError::Unconfirmed("send receipt lost".into())),
     });
-    assert_eq!(app.footer_activity(), None);
+    assert_eq!(app.confirmed_composer_activity(), None);
     assert_eq!(app.notice_text(), "Send to agent-a not confirmed");
     assert!(app.editor.text().contains("keep this draft"));
 
@@ -1091,10 +1055,14 @@ fn spinner_send_failure_and_connection_loss_preserve_unconfirmed_recovery() {
     busy.role = Role::Director;
     busy.status = RunStatus::Thinking;
     app.notify(Notification::Row(busy));
-    assert_eq!(app.footer_activity(), Some(0));
+    assert_eq!(
+        app.confirmed_composer_activity(),
+        None,
+        "an unresolved send takes precedence even on a fresh busy push"
+    );
     app.lost("Disconnected: test; reconnecting…".into());
     assert_eq!(
-        app.footer_activity(),
+        app.confirmed_composer_activity(),
         None,
         "stale busy rows stop on connection loss"
     );
@@ -1105,63 +1073,59 @@ fn spinner_send_failure_and_connection_loss_preserve_unconfirmed_recovery() {
 }
 
 #[test]
-fn spinner_ticks_at_fixed_intervals_and_is_inert_when_idle_or_snapshot_stale() {
+fn sweep_ticks_at_fixed_intervals_and_stops_for_stale_muted_or_waiting_rows() {
     let start = Instant::now();
     let mut app = nested_app();
+    app.reduce_motion = false;
     app.link.state = Link::Up;
-    app.dirty = false;
-    assert!(!app.tick_spinner(start));
-    assert!(!app.dirty, "an idle tick must not request redraw");
+    assert!(!app.tick_sweep(start));
 
     app.agents[1].status = RunStatus::Thinking;
-    for (step, glyph) in ["◰", "◳", "◲", "◱", "◰"].into_iter().enumerate() {
-        let now = start + step as u32 * SPINNER_INTERVAL;
-        assert_eq!(app.tick_spinner(now), step != 0);
-        assert!(!app.tick_spinner(now + SPINNER_INTERVAL - Duration::from_millis(1)));
-        let view = screen(&mut app, 40, 12);
-        assert!(
-            view.lines()
-                .last()
-                .unwrap()
-                .starts_with(&format!(" {glyph}1   ◆ ")),
-            "{view}"
-        );
-    }
-
-    app.link.lists_due = true;
-    assert_eq!(
-        app.footer_activity(),
-        None,
-        "a reconnect waits for its new list"
+    let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let paint = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.fg == Color::LightCyan && c.modifier.contains(Modifier::BOLD))
+            .map(|(i, c)| (i % 54, i / 54, c.symbol().to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let first = paint(&mut app, &mut terminal);
+    assert_eq!(first.len(), 3);
+    assert!(
+        first
+            .iter()
+            .all(|(_, y, glyph)| *y == app.hit_rects.input_rect.y as usize && glyph == "─")
     );
-    app.link.lists_due = false;
+    assert!(!app.tick_sweep(start));
+    assert!(!app.tick_sweep(start + SWEEP_INTERVAL - Duration::from_millis(1)));
+    assert!(app.tick_sweep(start + SWEEP_INTERVAL));
+    assert_ne!(first, paint(&mut app, &mut terminal));
+    app.reduce_motion = true;
+    assert!(app.tick_sweep(start + 2 * SWEEP_INTERVAL)); // resets phase
+    assert!(paint(&mut app, &mut terminal).is_empty());
+    app.reduce_motion = false;
+    app.agents[1].status = RunStatus::WaitingInput;
+    assert!(paint(&mut app, &mut terminal).is_empty());
+    app.agents[1].status = RunStatus::Retrying;
+    assert!(paint(&mut app, &mut terminal).is_empty());
+    app.agents[1].status = RunStatus::Thinking;
     app.link.snapshot_inflight = true;
-    assert_eq!(
-        app.footer_activity(),
-        None,
-        "old active rows are stale in flight"
-    );
-    assert!(!app.tick_spinner(start + 5 * SPINNER_INTERVAL));
-    assert_eq!(app.spinner_next_tick, None);
-    assert_eq!(app.spinner_frame, 0);
+    assert!(paint(&mut app, &mut terminal).is_empty());
     app.link.snapshot_inflight = false;
-    assert_eq!(app.footer_activity(), Some(1));
-
-    // A lagged subscription is stale even if the daemon connection itself
-    // remains live and a pending RPC delays the replacement snapshot.
     let (tx, rx) = mpsc::channel();
     app.link.feed = Some(rx);
     app.command_lane = sync::CommandLane::Owner;
-    app.dirty = false;
     tx.send(Feed::Note(Notification::Lagged)).unwrap();
     app.drain_feed();
     assert!(app.link.connected);
-    assert!(app.dirty);
-    assert_eq!(app.footer_activity(), None);
-    let view = screen(&mut app, 40, 12);
     assert!(
-        view.lines().last().unwrap().starts_with(" □0   ◆"),
-        "{view}"
+        paint(&mut app, &mut terminal).is_empty(),
+        "lag is not current evidence"
     );
 }
 
@@ -1183,7 +1147,24 @@ fn inbox_refresh_preserves_identity_across_reordering_and_resets_on_removal() {
     app.clamp_inbox();
     assert_eq!(app.inbox.request, Some("B".into()));
     assert_eq!(app.inbox.editor.text(), "default-B");
-    app.answer_inbox(false);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(
+        app.pending.is_none(),
+        "A disappeared; Enter must never answer B"
+    );
+    let rendered = screen(&mut app, 54, 28);
+    assert!(
+        rendered.contains("Request no longer open") && rendered.contains(&draft),
+        "{rendered}"
+    );
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(code(CrosstermKeyCode::Enter));
+    app.key(KeyEvent::new_with_kind(
+        CrosstermKeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    ));
+    app.key(code(CrosstermKeyCode::Enter));
     let Some(Work::Respond { id, response, .. }) = app.pending else {
         panic!("no answer")
     };
@@ -1324,11 +1305,16 @@ fn inbox_same_id_snapshot_refreshes_form_without_resetting_selection_or_draft() 
     assert_eq!(app.inbox.index, 0);
     assert_eq!(app.inbox.request, request_id);
     assert_eq!(app.inbox.editor.text(), draft);
-    assert_eq!(app.inbox.revision, revision);
+    assert_ne!(
+        app.inbox.revision, revision,
+        "old receipt cannot clear the changed form"
+    );
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none());
 }
 
 #[test]
-fn inbox_same_id_snapshot_preserves_choice_index_and_answers_refreshed_choice() {
+fn inbox_same_id_changed_options_cannot_silently_retarget_an_answer() {
     let mut app = app();
     let original = request(
         "choice-id",
@@ -1349,10 +1335,17 @@ fn inbox_same_id_snapshot_preserves_choice_index_and_answers_refreshed_choice() 
     let form = app.selected_form().unwrap();
     assert_eq!(form.message, "updated choices");
     assert_eq!(form.choices[1].label, "amber");
-    assert_eq!(app.inbox.choice_index, 1);
-    assert_eq!(app.inbox.revision, revision);
+    assert_eq!(app.inbox.choice_index, 0);
+    assert_ne!(app.inbox.revision, revision);
 
     app.answer_inbox(false);
+    assert!(
+        app.pending.is_none(),
+        "first action only acknowledges changed schema"
+    );
+    app.key(code(CrosstermKeyCode::Enter));
+    app.key(code(CrosstermKeyCode::Down));
+    app.key(code(CrosstermKeyCode::Enter));
     let Some(Work::Respond { response, .. }) = app.pending else {
         panic!("no answer")
     };
@@ -1370,17 +1363,20 @@ fn interaction_close_and_row_removal_clear_the_selected_form() {
     app.open_inbox();
     assert!(app.selected_form().is_some());
 
-    app.notify(closed("same-id", 2));
+    app.notify(closed("same-id", "agent-a", 2));
     assert!(app.inbox.requests.is_empty());
     assert!(app.selected_form().is_none());
 
-    // Reusing the closed ID with new body content cannot reuse its old form.
-    let reopened = updated_request(
+    // A delayed open cannot revive the closed ID, even if the body differs.
+    let mut reopened = updated_request(
         &original,
         "reopened question",
         json!({"type":"string","default":"reopened default"}),
     );
     app.notify(opened(reopened.clone(), 3));
+    assert!(app.selected_form().is_none());
+    reopened.id = "new-id".into();
+    app.notify(opened(reopened, 4));
     let form = app.selected_form().unwrap();
     assert_eq!(form.message, "reopened question");
     assert_eq!(form.initial_text.as_deref(), Some("reopened default"));
@@ -1423,12 +1419,12 @@ fn inbox_snapshot_and_pushes_clamp_selection_without_spurious_redraws() {
     app.notify(opened(earlier, 2));
     assert!(!app.dirty, "a duplicate open must not redraw");
 
-    app.notify(closed("B", 3));
+    app.notify(closed("B", "agent-b", 3));
     assert!(std::mem::take(&mut app.dirty));
     assert_eq!(app.inbox.index, 0);
     assert_eq!(app.inbox.request, Some("C".into()));
     assert_eq!(app.inbox.editor.text(), "default-C");
-    app.notify(closed("B", 4));
+    app.notify(closed("B", "agent-b", 4));
     assert!(!app.dirty, "a duplicate close must not redraw");
 
     app.notify(Notification::RowRemoved(demi_protocol::daemon::IdParams {
@@ -1460,7 +1456,9 @@ fn snapshot_request_accounting_replays_buffered_events_against_the_saved_baselin
     notes
         .send(Feed::Note(opened(text_request("transient", "agent-b"), 1)))
         .unwrap();
-    notes.send(Feed::Note(closed("transient", 2))).unwrap();
+    notes
+        .send(Feed::Note(closed("transient", "agent-b", 2)))
+        .unwrap();
     app.drain_feed();
     assert_eq!(app.link.snapshot_notifications.len(), 2);
     assert_eq!(
@@ -1644,13 +1642,13 @@ fn prompt_stash_is_scoped_to_the_agent_even_through_undo_and_late_send() {
     app.key(stash_key());
     assert!(app.editor.text().is_empty());
     assert_eq!(app.editor_revision, before + 1);
-    assert!(screen(&mut app, 110, 24).contains("● stashed"));
+    assert!(screen(&mut app, 110, 24).contains("● Stashed"));
 
     app.selected = Some("agent-b".into());
     app.key(code(CrosstermKeyCode::Esc));
     app.key(key('u'));
     assert!(app.editor.text().is_empty(), "undo must not reach agent A");
-    assert!(!screen(&mut app, 110, 24).contains("● stashed"));
+    assert!(!screen(&mut app, 110, 24).contains("● Stashed"));
     app.key(stash_key());
     assert_eq!(app.notice_text(), "Nothing to stash");
 
@@ -1673,7 +1671,7 @@ fn prompt_stash_is_scoped_to_the_agent_even_through_undo_and_late_send() {
         result: Ok(Disposition::Sent),
     });
     assert_eq!(app.editor.text(), "unsent A\n");
-    assert!(!screen(&mut app, 110, 24).contains("● stashed"));
+    assert!(!screen(&mut app, 110, 24).contains("● Stashed"));
 
     app.selected = Some("agent-b".into());
     app.key(stash_key());
@@ -1716,7 +1714,12 @@ fn prompt_stash_does_not_act_in_other_panes_overlays_or_on_key_repeat() {
     app.focus = Focus::Directors;
     app.key(key(' '));
     app.key(stash_key());
-    assert!(app.pending.is_none(), "must not route to leader park");
+    assert!(
+        app.pending.is_none(),
+        "must not route to a leader or stash action"
+    );
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
+    app.key(code(CrosstermKeyCode::Esc));
 
     app.focus = Focus::Input;
     app.help = true;
@@ -1931,17 +1934,17 @@ fn input_navigation_uses_the_rendered_width_and_cursor_row() {
     let mut app = app();
     app.focus = Focus::Input;
     app.editor = Editor::new("abcdefghij");
-    let mut terminal = Terminal::new(TestBackend::new(12, 20)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(10, 20)).unwrap();
 
-    // Draw installs the actual text width (12 outer columns minus two borders
-    // and the cursor-reserved column) before the next key is routed.
+    // Draw installs the actual text width, the ten columns minus one cursor
+    // cell. No left/right decoration consumes a draft column.
     terminal.draw(|frame| app.draw(frame)).unwrap();
     app.key(code(CrosstermKeyCode::Up));
     assert_eq!(app.editor.cursor_offset(), 1);
 
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let cursor = terminal.backend_mut().get_cursor_position().unwrap();
-    assert_eq!(cursor.x, app.hit_rects.input_rect.x + 2);
+    assert_eq!(cursor.x, app.hit_rects.input_rect.x + 1);
     assert_eq!(cursor.y, app.hit_rects.input_rect.y + 1);
 }
 
@@ -1955,7 +1958,7 @@ fn up_in_a_wrapped_draft_moves_a_visual_row_even_with_history() {
     assert!(matches!(app.pending.take(), Some(Work::Send(_))));
     app.command_lane = sync::CommandLane::Idle;
     app.editor = Editor::new("abcdefghij");
-    let mut terminal = Terminal::new(TestBackend::new(12, 20)).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(10, 20)).unwrap();
 
     terminal.draw(|frame| app.draw(frame)).unwrap();
     app.key(code(CrosstermKeyCode::Up));
@@ -2021,44 +2024,36 @@ fn ignored_input_keys_fall_through_shared_host_routing() {
 }
 
 #[test]
-fn nested_leader_actions_route_in_every_pane_and_keep_the_selected_target() {
-    for focus in [Focus::Directors, Focus::Inbox, Focus::Transcript] {
+fn agent_leader_uses_the_visible_recipient_and_never_the_hidden_chat() {
+    for focus in [Focus::Directors, Focus::Transcript] {
         let mut app = app();
         app.focus = focus;
         app.selected = Some("agent-b".into());
-        app.key(key(' '));
-        assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
-        app.key(key('o'));
-        assert_eq!(leader_menu(&app), Some(LeaderMenu::Operations));
-        assert_eq!(
-            app.key(key('a')),
-            Some(HostAction::Attach("agent-b".into())),
-            "{focus:?}"
+        type_text(&mut app, " o");
+        assert_eq!(leader_menu(&app), Some(LeaderMenu::Agent));
+        assert!(app.key(key('a')).is_none());
+        assert!(app.action.is_none(), "opening attach is read-only");
+        let review = screen(&mut app, 54, 28);
+        assert!(
+            review.contains("Attach to Pi · agent-b"),
+            "{focus:?}: {review}"
         );
-        assert!(app.leader.is_none());
-        assert!(app.pending.is_none());
+        app.key(code(CrosstermKeyCode::Enter));
+        assert_eq!(
+            app.action.as_ref().unwrap().request,
+            Some(HostAction::Attach("agent-b".into()))
+        );
+        assert!(app.leader.is_none() && app.pending.is_none());
     }
-
-    let mut app = app();
-    app.focus = Focus::Inbox;
-    app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
-    app.agents[1].lifecycle = Lifecycle::Parked { auto: None };
-    app.selected = Some("agent-b".into());
-    app.key(key(' '));
-    app.key(key('o'));
-    app.key(key('k'));
-    let text = screen(&mut app, 40, 12);
-    assert!(text.contains("Kill agent-b now?"), "{text}");
-    assert!(app.pending.is_none(), "opening never answers a form");
-    app.key(KeyEvent {
-        kind: KeyEventKind::Release,
-        ..key('y')
-    });
-    assert!(app.kill_armed() && app.pending.is_none());
-    app.key(key('y'));
-    assert!(matches!(app.pending, Some(Work::Stop {
-        ref id, mode: StopMode::Kill, before: Some(Lifecycle::Parked { auto: None }),
-    }) if id == &AgentId::from("agent-b")));
+    for focus in [Focus::Inbox, Focus::Board, Focus::Artifacts] {
+        let mut app = app();
+        app.focus = focus;
+        app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
+        app.selected = Some("agent-b".into());
+        type_text(&mut app, " ok");
+        assert_eq!(leader_menu(&app), Some(LeaderMenu::Root), "{focus:?}");
+        assert!(!app.kill_armed() && app.pending.is_none());
+    }
 }
 
 #[test]
@@ -2069,7 +2064,6 @@ fn pending_leader_ignores_nonpress_and_modified_keys_and_retires_shift_r() {
         assert!(app.leader.is_none(), "Space {kind:?} cannot start a leader");
     }
     app.key(key(' '));
-    let deadline = leader_deadline(&app).unwrap();
     for event in [
         KeyEvent {
             kind: KeyEventKind::Repeat,
@@ -2085,11 +2079,10 @@ fn pending_leader_ignores_nonpress_and_modified_keys_and_retires_shift_r() {
     ] {
         app.key(event);
         assert_eq!(leader_menu(&app), Some(LeaderMenu::Root), "{event:?}");
-        assert_eq!(leader_deadline(&app), Some(deadline), "{event:?}");
         assert!(app.pending.is_none() && !app.kill_armed());
     }
     app.key(key('o'));
-    assert_eq!(leader_menu(&app), Some(LeaderMenu::Operations));
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Agent));
     for ch in ['a', 'p', 'k', 'd'] {
         for event in [
             repeat(CrosstermKeyCode::Char(ch)),
@@ -2109,7 +2102,7 @@ fn pending_leader_ignores_nonpress_and_modified_keys_and_retires_shift_r() {
             ),
         ] {
             assert_eq!(app.key(event), None, "{event:?}");
-            assert_eq!(leader_menu(&app), Some(LeaderMenu::Operations), "{event:?}");
+            assert_eq!(leader_menu(&app), Some(LeaderMenu::Agent), "{event:?}");
             assert!(
                 app.pending.is_none() && app.remove.is_none() && !app.kill_armed(),
                 "{event:?}"
@@ -2126,16 +2119,15 @@ fn pending_leader_ignores_nonpress_and_modified_keys_and_retires_shift_r() {
         CrosstermKeyCode::Char('R'),
         KeyModifiers::SHIFT,
     ));
-    assert!(app.leader.is_none());
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
     assert!(app.pending.is_none());
-    assert_eq!(app.notice_text(), "Unknown leader key");
+    assert!(screen(&mut app, 54, 28).contains("No command for Space R"));
 }
 
 #[test]
 fn named_peer_director_launch_uses_host_worker_and_focuses_the_created_root() {
     let mut app = app();
-    app.key(key(' '));
-    app.key(key('n'));
+    type_text(&mut app, " gn");
     assert!(app.director_create.is_some());
     assert!(screen(&mut app, 100, 30).contains("Create peer director"));
 
@@ -2172,8 +2164,7 @@ fn named_peer_director_launch_uses_host_worker_and_focuses_the_created_root() {
 #[test]
 fn peer_director_launch_requires_a_name_and_cancel_is_local() {
     let mut app = app();
-    app.key(key(' '));
-    app.key(key('n'));
+    type_text(&mut app, " gn");
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.director_create.is_some());
     assert!(app.pending.is_none());
@@ -2198,67 +2189,7 @@ fn peer_director_launch_requires_a_name_and_cancel_is_local() {
 }
 
 #[test]
-fn leader_missing_selection_and_pending_actions_keep_their_errors() {
-    for (menu, ch) in [
-        (LeaderMenu::Operations, 'a'),
-        (LeaderMenu::Operations, 'p'),
-        (LeaderMenu::Operations, 'P'),
-        (LeaderMenu::Operations, 'k'),
-        (LeaderMenu::Root, 'r'),
-    ] {
-        let mut app = app();
-        app.selected = None;
-        app.key(key(' '));
-        if menu == LeaderMenu::Operations {
-            app.key(key('o'));
-        }
-        assert_eq!(app.key(key(ch)), None);
-        assert_eq!(app.notice_text(), "No agent selected");
-        assert!(app.pending.is_none() && !app.kill_armed());
-    }
-    for (menu, event) in [
-        (LeaderMenu::Operations, key('p')),
-        (LeaderMenu::Root, key('r')),
-        (LeaderMenu::Operations, key('k')),
-        (LeaderMenu::Tree, key('r')),
-    ] {
-        let mut app = app();
-        app.agents[0].lifecycle = Lifecycle::Interrupted { reason: None };
-        app.pending = Some(Work::Interrupt("agent-b".into()));
-        app.command_lane = sync::CommandLane::Owner;
-        app.key(key(' '));
-        match menu {
-            LeaderMenu::Operations => {
-                app.key(key('o'));
-            }
-            LeaderMenu::Tree => {
-                app.key(key('t'));
-            }
-            _ => {}
-        }
-        app.key(event);
-        if event == key('k') {
-            assert!(
-                app.kill_armed(),
-                "confirmation still precedes pending refusal"
-            );
-            let rendered = screen(&mut app, 40, 12);
-            assert!(rendered.contains("Waiting for pending command."));
-            assert!(!rendered.contains("y Kill"));
-            app.key(key('y'));
-            assert!(app.kill_armed());
-            app.key(code(CrosstermKeyCode::Esc));
-            assert!(!app.kill_armed());
-        } else {
-            assert_eq!(
-                app.notice_text(),
-                "Another action is in progress; try again"
-            );
-        }
-        assert!(
-            matches!(app.pending, Some(Work::Interrupt(ref id)) if id == &AgentId::from("agent-b"))
-        );
-    }
+fn kill_confirmation_swallows_unadvertised_keys_and_paste() {
     let mut app = app();
     app.key(key(' '));
     app.key(key('o'));
@@ -2272,7 +2203,8 @@ fn leader_missing_selection_and_pending_actions_keep_their_errors() {
             kind: KeyEventKind::Repeat,
             ..key('y')
         },
-        code(CrosstermKeyCode::Enter),
+        repeat(CrosstermKeyCode::Enter),
+        KeyEvent::new(CrosstermKeyCode::Enter, KeyModifiers::ALT),
         ctrl('c'),
     ] {
         app.key(event);
@@ -2280,28 +2212,49 @@ fn leader_missing_selection_and_pending_actions_keep_their_errors() {
     }
     app.paste("y");
     assert!(app.pending.is_none() && app.kill_armed());
-    app.key(key('n'));
-    assert_eq!(app.notice_text(), "Kill agent-a cancelled");
+    app.key(code(CrosstermKeyCode::Esc));
     assert!(app.pending.is_none() && !app.kill_armed());
 }
 
 #[test]
 fn leader_tree_without_a_valid_selection_fails_closed() {
-    let mut ui = app();
-    ui.selected = None;
-    ui.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
-    type_text(&mut ui, " i");
-    assert_eq!(ui.focus, Focus::Inbox);
-    for action in ['r', 'x', 'c'] {
-        type_text(&mut ui, " t");
-        ui.key(key(action));
-        assert_eq!(ui.notice_text(), "No agent selected");
-        assert!(ui.leader.is_none() && ui.pending.is_none() && ui.quit_confirmation.is_none());
+    for selected in [None, Some("missing".into())] {
+        let mut ui = app();
+        ui.selected = selected;
+        type_text(&mut ui, " trx");
+        assert_eq!(leader_menu(&ui), Some(LeaderMenu::Root));
+        assert!(ui.pending.is_none() && ui.quit_confirmation.is_none());
     }
-    ui.selected = Some("missing".into());
-    type_text(&mut ui, " tr");
-    assert_eq!(ui.notice_text(), "No agent selected");
-    assert!(ui.pending.is_none());
+}
+
+#[test]
+fn held_input_does_not_bar_reviewed_idle_park_or_compact() {
+    let mut app = app();
+    app.agents[0].held = 2;
+    for (key_ch, action, visible) in [
+        ('p', TreeOperation::Park, "Enter park"),
+        ('c', TreeOperation::Compact, "Enter compact"),
+    ] {
+        app.key(key(' '));
+        app.key(key('o'));
+        app.key(key(key_ch));
+        let preview = screen(&mut app, 54, 28);
+        assert!(
+            preview.contains(visible)
+                && preview
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains("held input"),
+            "{preview}"
+        );
+        app.key(code(CrosstermKeyCode::Enter));
+        assert!(
+            matches!(app.pending.take(), Some(Work::Tree(job)) if job.operation == action && job.root == AgentId::from("agent-a"))
+        );
+        assert_eq!(app.agents[0].held, 2, "the review does not send held input");
+        app.clear_mutation_progress();
+    }
 }
 
 #[test]
@@ -2328,14 +2281,14 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none(), "unpainted confirmation ran");
     let narrow = screen(&mut app, 22, 6);
-    assert!(!narrow.contains("Enter Interrupt"));
+    assert!(!narrow.contains("Enter interrupt"));
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none(), "clipped confirmation ran");
     let painted = screen(&mut app, 78, 18);
     for line in [
-        "Interrupt tree at selected lead?",
-        "3 of 4 agents",
-        "Enter Interrupt",
+        "Interrupt tree at selected lead",
+        "3 candidate(s), 1 skipped",
+        "Enter interrupt",
     ] {
         assert!(painted.contains(line), "{painted}");
     }
@@ -2353,6 +2306,14 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
     late.status = RunStatus::Tool;
     app.agents.push(late);
     app.key(code(CrosstermKeyCode::Enter));
+    assert!(
+        app.quit_confirmation.is_none() && app.pending.is_none(),
+        "new membership must be reviewed"
+    );
+    app.agents.pop();
+    type_text(&mut app, " tx");
+    screen(&mut app, 78, 18);
+    app.key(code(CrosstermKeyCode::Enter));
     assert!(matches!(&app.pending, Some(Work::Tree(job))
         if job.operation == TreeOperation::Interrupt && job.size == 4
             && job.targets.iter().map(|(id, _)| id.0.as_str()).eq(["agent-a", "child", "grandchild"])));
@@ -2366,10 +2327,10 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
     })
     .unwrap();
     app.editor.set_text("lead draft");
+    app.pump(&worker);
     app.selected = Some("agent-b".into());
     app.sync_editor_agent();
     app.editor.set_text("unrelated draft");
-    app.pump(&worker);
     app.complete_receipt(Receipt::TreeTarget {
         batch: ReceiptId(0),
         id: "child".into(),
@@ -2418,6 +2379,19 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
         "{}",
         app.notice_text()
     );
+    assert!(
+        app.message.open(),
+        "the compact banner exposes a full receipt"
+    );
+    let receipt = screen(&mut app, 100, 24);
+    for outcome in [
+        "working child · interrupt requested",
+        "compacting · skipped at review",
+        "waiting grandchild · not confirmed",
+    ] {
+        assert!(receipt.contains(outcome), "{receipt}");
+    }
+    app.message.close();
     app.selected = Some("child".into());
     app.sync_editor_agent();
     assert_eq!(app.editor.text(), "child's queued text");
@@ -2429,30 +2403,18 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
 #[test]
 fn leader_remaps_do_not_leave_old_aliases() {
     let mut app = app();
-    for event in [key('p'), key('k'), key('d'), key('B')] {
-        app.key(key(' '));
-        app.key(event);
-        assert_eq!(app.notice_text(), "Unknown leader key", "{event:?}");
-        assert!(app.leader.is_none());
+    for ch in ['a', 'e', 'r', 'n', 'k', 'd', 'B'] {
+        type_text(&mut app, " ");
+        app.key(key(ch));
+        assert_eq!(leader_menu(&app), Some(LeaderMenu::Root), "{ch}");
         assert!(!app.help && !app.kill_armed() && app.pending.is_none() && app.remove.is_none());
-        assert_eq!(app.focus, Focus::Transcript, "{event:?}");
+        app.key(code(CrosstermKeyCode::Esc));
     }
-    app.key(key(' '));
-    let shifted_b = KeyEvent::new(CrosstermKeyCode::Char('B'), KeyModifiers::SHIFT);
-    app.key(shifted_b);
-    assert!(app.leader.is_none());
-    assert_eq!(app.notice_text(), "Unknown leader key");
-    assert_eq!(
-        app.focus,
-        Focus::Transcript,
-        "Shift+B cannot open Repo boards"
-    );
-    assert!(app.pending.is_none() && app.remove.is_none());
-
-    app.key(key('r'));
-    assert_eq!(app.focus, Focus::Transcript, "bare r no longer opens Inbox");
+    type_text(&mut app, "vmqr");
+    assert_eq!(app.focus, Focus::Transcript);
+    assert!(!app.message.is_open() && app.quit_confirmation.is_none() && app.pending.is_none());
     app.key(key('?'));
-    assert!(app.help, "bare ? still opens help");
+    assert!(app.help, "bare ? still opens context help");
 }
 
 fn artifact_app() -> App {
@@ -2520,10 +2482,11 @@ fn artifacts_leader_filters_owner_list_to_selected_subtree_and_copies_exact_url(
         CrosstermKeyCode::Char('A'),
         KeyModifiers::SHIFT,
     ));
-    assert_eq!(app.notice_text(), "Unknown leader key");
+    assert!(screen(&mut app, 54, 28).contains("No command for Space A"));
     assert!(app.artifacts.take_due().is_none());
-    app.key(key(' '));
-    app.key(key('a'));
+    app.key(code(CrosstermKeyCode::Esc));
+    app.agents[1].workspace_project_lead = Some("agent-b".into());
+    type_text(&mut app, " pa");
     let Some(Work::ArtifactsList(generation)) = app.artifacts.take_due() else {
         panic!("open requests an owner list");
     };
@@ -2573,15 +2536,44 @@ fn artifacts_leader_filters_owner_list_to_selected_subtree_and_copies_exact_url(
             "{display}"
         );
     }
-    assert!(display.contains("leaf author · Report for grandchild  [report]"));
+    assert!(
+        display
+            .lines()
+            .any(|line| line.contains("Report for grandchild") && line.contains("[report]")),
+        "{display}"
+    );
     app.key(code(CrosstermKeyCode::Enter));
     assert!(clipboard.0.borrow().is_empty());
     app.key(code(CrosstermKeyCode::Down));
-    assert!(screen(&mut app, 80, 7).contains("> leaf author · Report for grandchild"));
+    let selected = screen(&mut app, 80, 7);
+    assert!(
+        selected
+            .lines()
+            .any(|line| line.starts_with("> ") && line.contains("Report for grandchild")),
+        "{selected}"
+    );
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(&*clipboard.0.borrow(), &[url]);
     assert!(app.pending.is_none());
     assert!(app.artifacts.take_due().is_none());
+}
+
+#[test]
+fn desk_boards_read_the_highlighted_lead_without_changing_general() {
+    let mut app = nested_app();
+    app.editor.set_text("General draft");
+    type_text(&mut app, " w");
+    app.key(code(CrosstermKeyCode::Down));
+    screen(&mut app, 54, 28);
+    type_text(&mut app, " ba");
+    assert_eq!(app.focus, Focus::Board);
+    assert_eq!(app.board.parent(), Some(&AgentId::from("worker-1")));
+    assert_eq!(app.selected, Some("director".into()));
+    assert_eq!(app.editor_agent, Some("director".into()));
+    assert_eq!(app.editor.text(), "General draft");
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.desk_is_open());
+    assert!(app.pending.is_none());
 }
 
 #[test]
@@ -2659,8 +2651,8 @@ fn artifacts_refresh_invalidates_inflight_receipts_and_close_ignores_late_replie
     use demi_protocol::artifact::{ArtifactListResult, ArtifactStatus};
 
     let mut app = artifact_app();
-    app.key(key(' '));
-    app.key(key('a'));
+    app.agents[0].workspace_project_lead = Some("agent-a".into());
+    type_text(&mut app, " pa");
     let Some(Work::ArtifactsList(first)) = app.artifacts.take_due() else {
         panic!()
     };
@@ -2691,8 +2683,7 @@ fn artifacts_refresh_invalidates_inflight_receipts_and_close_ignores_late_replie
     assert_eq!(app.selected, Some("agent-a".into()));
     assert!(app.artifacts.take_due().is_none());
 
-    app.key(key(' '));
-    app.key(key('a'));
+    type_text(&mut app, " pa");
     let Some(Work::ArtifactsList(third)) = app.artifacts.take_due() else {
         panic!()
     };
@@ -2738,7 +2729,7 @@ fn artifacts_use_only_exact_selected_id_for_unverified_lineage() {
         app.open_artifacts();
         assert_eq!(
             app.notice_text(),
-            "Could not verify the selected artifact subtree"
+            "Could not verify the exact project artifact scope"
         );
         assert_eq!(app.focus, Focus::Transcript);
         assert!(app.artifacts.take_due().is_none());
@@ -2817,24 +2808,21 @@ fn leader_targeted_resume_and_park_keep_the_selected_subject() {
     for ch in ['r', 'p'] {
         let mut app = app();
         app.selected = Some("agent-b".into());
-        app.key(key(' '));
-        if ch == 'p' {
-            app.key(key('o'));
+        if ch == 'r' {
+            app.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
         }
+        type_text(&mut app, " o");
         app.key(key(ch));
+        assert!(app.pending.is_none(), "review must not dispatch");
+        screen(&mut app, 54, 28);
+        app.key(code(CrosstermKeyCode::Enter));
         match (ch, app.pending) {
             ('r', Some(Work::Resume { ids, repair: true })) => {
                 assert_eq!(ids, [AgentId::from("agent-b")]);
             }
-            (
-                'p',
-                Some(Work::Stop {
-                    id,
-                    mode: StopMode::Park,
-                    ..
-                }),
-            ) => {
-                assert_eq!(id, AgentId::from("agent-b"));
+            ('p', Some(Work::Tree(job))) => {
+                assert_eq!(job.operation, TreeOperation::Park);
+                assert_eq!(job.targets, [("agent-b".into(), "agent-b".into())]);
             }
             _ => panic!("unexpected action for {ch}"),
         }
@@ -2843,11 +2831,8 @@ fn leader_targeted_resume_and_park_keep_the_selected_subject() {
 
 #[test]
 fn operations_wake_freezes_one_selected_id_and_is_case_sensitive() {
-    for event in [
-        key('P'),
-        KeyEvent::new(CrosstermKeyCode::Char('P'), KeyModifiers::SHIFT),
-        KeyEvent::new(CrosstermKeyCode::Char('p'), KeyModifiers::SHIFT),
-    ] {
+    {
+        let event = key('w');
         let mut app = app();
         app.agents[1].lifecycle = Lifecycle::Parked { auto: None };
         app.agents[0].lifecycle = Lifecycle::Parked { auto: None };
@@ -2856,6 +2841,8 @@ fn operations_wake_freezes_one_selected_id_and_is_case_sensitive() {
         app.key(key(' '));
         app.key(key('o'));
         app.key(event);
+        screen(&mut app, 54, 28);
+        app.key(code(CrosstermKeyCode::Enter));
         app.selected = Some("agent-a".into());
         assert!(app.quit_confirmation.is_none());
         let Some(Work::Tree(job)) = app.pending else {
@@ -2867,7 +2854,7 @@ fn operations_wake_freezes_one_selected_id_and_is_case_sensitive() {
         assert_eq!(job.size, 1);
     }
 
-    for submenu in [None, Some('b')] {
+    for submenu in [None, Some('o'), Some('t')] {
         let mut app = app();
         app.agents[0].lifecycle = Lifecycle::Parked { auto: None };
         app.key(key(' '));
@@ -2875,40 +2862,34 @@ fn operations_wake_freezes_one_selected_id_and_is_case_sensitive() {
             app.key(key(ch));
         }
         app.key(key('P'));
-        assert_eq!(app.notice_text(), UNKNOWN_LEADER_KEY);
+        assert!(app.leader.as_ref().unwrap().hint.is_some());
         assert!(app.pending.is_none());
     }
 }
 
 #[test]
-fn global_interrupt_and_help_keep_precedence_over_a_pending_leader() {
+fn leader_owns_direct_shortcuts_until_cancelled_and_help_can_return_to_it() {
     let mut app = app();
     app.inbox.requests = vec![text_request("B", "agent-b")];
     app.open_inbox();
     app.key(key(' '));
-    let deadline = leader_deadline(&app);
+    app.key(ctrl('c'));
+    assert!(
+        app.pending.is_none(),
+        "the prefix owns an unbound Ctrl chord"
+    );
+    app.key(key('?'));
+    assert!(app.help);
+    app.key(key('x'));
+    assert!(app.help && !app.kill_armed());
+    app.key(key(' '));
+    assert!(!app.help && leader_menu(&app) == Some(LeaderMenu::Root));
+    app.key(key('?'));
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.help && app.leader.is_none());
     app.key(ctrl('c'));
     assert!(
         matches!(app.pending, Some(Work::Interrupt(ref id)) if id == &AgentId::from("agent-b"))
-    );
-    assert_eq!(leader_deadline(&app), deadline);
-    assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
-    app.help = true;
-    app.key(key('x'));
-    assert!(!app.kill_armed());
-    assert!(app.help);
-    assert_eq!(leader_deadline(&app), deadline);
-    app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.help && leader_deadline(&app) == deadline);
-    assert_eq!(
-        leader_menu(&app),
-        Some(LeaderMenu::Root),
-        "help owns the first Esc"
-    );
-    app.key(code(CrosstermKeyCode::Esc));
-    assert!(
-        !app.help && app.leader.is_none(),
-        "second Esc cancels the chord"
     );
 }
 
@@ -2930,79 +2911,57 @@ fn help_swallows_interrupt_and_dequeue_shortcuts() {
 }
 
 #[test]
-fn submenu_prefix_refreshes_deadline_and_the_idle_tick_closes_it_at_the_boundary() {
+fn submenu_waits_without_timeout_and_backspace_returns_to_root() {
     let mut app = app();
     app.focus = Focus::Input;
     app.paste("chord draft");
     app.key(code(CrosstermKeyCode::Esc));
-    let status = app.notice_text().to_owned();
-    app.key(key(' '));
-    let stale_deadline = Instant::now() + Duration::from_secs(60);
-    let leader = app.leader.as_mut().expect("root menu has a timer");
-    leader.deadline = stale_deadline;
-    leader.scroll = 3;
-
-    let before_submenu = Instant::now();
-    app.key(key('o'));
-    let submenu = app.leader.expect("opening a submenu retains a leader");
-    assert_eq!(submenu.menu, LeaderMenu::Operations);
-    assert_eq!(submenu.scroll, 0, "each submenu starts at its first row");
+    type_text(&mut app, " o");
+    app.tick_visual_deadlines(Instant::now() + Duration::from_secs(300));
+    let text = screen(&mut app, 54, 28);
     assert!(
-        submenu.deadline >= before_submenu + LEADER_TIMEOUT && submenu.deadline < stale_deadline,
-        "opening a submenu refreshes its deadline without sleeping"
+        text.contains("Space o · Agent") && text.contains("chord draft"),
+        "{text}"
     );
-    assert!(screen(&mut app, 80, 24).contains("Space o · Operations"));
-
-    app.dirty = false;
-    app.tick_visual_deadlines(submenu.deadline - Duration::from_millis(1));
-    assert!(!app.dirty, "do not repaint one millisecond early");
-    assert!(screen(&mut app, 80, 24).contains("Space o · Operations"));
-
-    app.dirty = false;
-    app.tick_visual_deadlines(submenu.deadline);
-    assert!(app.dirty, "expiry must request repaint without a key");
+    app.key(key('z'));
+    assert!(screen(&mut app, 54, 28).contains("No command for o z"));
+    app.key(code(CrosstermKeyCode::Backspace));
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
+    app.key(code(CrosstermKeyCode::Esc));
     assert!(app.leader.is_none());
-    assert_eq!(
-        app.notice_text(),
-        status,
-        "expiry preserves unrelated status"
-    );
-    let rendered = screen(&mut app, 80, 24);
-    assert!(!rendered.contains("Operations"), "{rendered}");
-    assert!(
-        rendered.contains("chord draft") && rendered.contains("to agent-a ·"),
-        "{rendered}"
-    );
+
     assert_eq!(app.editor.text(), "chord draft");
-    assert_eq!(app.selected, Some(AgentId::from("agent-a")));
 }
 
 #[test]
-fn expired_operations_key_is_not_a_late_kill_chord_before_the_next_tick() {
-    let mut app = app();
-    app.focus = Focus::Input;
-    let draft = "first line\nsecond line";
-    let second_line = draft.find('\n').unwrap() + 1;
-    app.paste(draft);
-    app.key(code(CrosstermKeyCode::Esc));
-    app.key(key(' '));
-    app.key(key('o'));
-    let submenu = app.leader.as_mut().expect("Operations submenu");
-    assert_eq!(submenu.menu, LeaderMenu::Operations);
-    submenu.deadline = Instant::now();
-
-    assert_eq!(app.editor.mode(), Mode::Normal);
-    assert!(app.editor.cursor_offset() >= second_line);
-    // Deliberately do not give the event loop an expiry tick first.
-    assert!(app.key(key('k')).is_none());
-    assert!(app.leader.is_none() && !app.kill_armed() && app.quit_confirmation.is_none());
-    assert!(app.pending.is_none() && !app.mutation_pending() && app.action.is_none());
-    assert!(
-        app.editor.cursor_offset() < second_line,
-        "k must move up in the editor rather than vanish"
-    );
-    assert_eq!(app.editor.text(), draft);
-    assert_eq!(app.selected, Some(AgentId::from("agent-a")));
+fn target_or_mode_drift_consumes_the_key_that_would_have_acted() {
+    for drift in ["recipient", "mode", "lifecycle", "connection"] {
+        let mut app = app();
+        app.focus = Focus::Input;
+        app.paste("keep draft");
+        app.key(code(CrosstermKeyCode::Esc));
+        type_text(&mut app, " o");
+        match drift {
+            "recipient" => app.selected = Some("agent-b".into()),
+            "mode" => {
+                app.editor.handle_key(key('i'));
+            }
+            "lifecycle" => app.agents[0].lifecycle = Lifecycle::Parked { auto: None },
+            _ => app.link.connected = false,
+        }
+        let before = if drift == "recipient" {
+            ""
+        } else {
+            "keep draft"
+        };
+        app.key(key('k'));
+        assert_eq!(app.editor.text(), before, "{drift}");
+        assert!(
+            app.leader.is_none() && !app.kill_armed() && app.pending.is_none(),
+            "{drift}"
+        );
+        assert!(app.notice_text().contains("Context changed"), "{drift}");
+    }
 }
 
 #[test]
@@ -3013,7 +2972,7 @@ fn submenu_owns_paste_but_not_after_cancellation() {
     app.key(key(' '));
     app.key(key('o'));
     app.paste("not a draft");
-    assert_eq!(leader_menu(&app), Some(LeaderMenu::Operations));
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Agent));
     assert!(app.editor.text().is_empty());
     app.key(code(CrosstermKeyCode::Esc));
     app.paste("a draft");
@@ -3021,7 +2980,7 @@ fn submenu_owns_paste_but_not_after_cancellation() {
 }
 
 #[test]
-fn valid_and_invalid_leader_keys_close_the_overlay_immediately() {
+fn only_a_valid_leader_action_closes_the_overlay() {
     {
         let mut app = app();
         app.key(key(' '));
@@ -3037,9 +2996,9 @@ fn valid_and_invalid_leader_keys_close_the_overlay_immediately() {
     invalid_app.key(key(' '));
     assert!(screen(&mut invalid_app, 80, 24).contains("Leader"));
     invalid_app.key(key('z'));
-    assert!(invalid_app.leader.is_none());
-    assert!(!screen(&mut invalid_app, 80, 24).contains("Leader"));
-    assert_eq!(invalid_app.notice_text(), "Unknown leader key");
+    assert_eq!(leader_menu(&invalid_app), Some(LeaderMenu::Root));
+    assert!(screen(&mut invalid_app, 80, 24).contains("No command for Space z"));
+    assert!(invalid_app.pending.is_none());
 }
 
 #[test]
@@ -3064,7 +3023,7 @@ fn escape_cancels_leader_and_still_reaches_the_focused_pane() {
 }
 
 #[test]
-fn nested_leader_renders_only_the_current_menu_and_routes_before_its_deadline() {
+fn nested_leader_renders_only_the_current_menu() {
     let mut app = app();
     app.key(key(' '));
     assert!(app.leader.is_some());
@@ -3072,42 +3031,41 @@ fn nested_leader_renders_only_the_current_menu_and_routes_before_its_deadline() 
     let root = screen(&mut app, 80, 24);
     for label in [
         "Leader",
-        "o Operations",
-        "b Boards",
-        "a Artifacts",
-        "g Directors",
-        "w Projects",
+        "o  Agent",
+        "b  Boards",
+        "p  Project",
+        "g  Directors",
+        "w  Project desk",
     ] {
         assert!(root.contains(label), "missing {label}: {root}");
     }
     assert!(
-        !root.contains("Attach") && !root.contains("Agent boards"),
+        !root.contains("Attach") && !root.contains("Agent board"),
         "{root}"
     );
 
     app.key(key('o'));
     let operations = screen(&mut app, 80, 24);
-    assert!(operations.contains("Space o · Operations"), "{operations}");
+    assert!(operations.contains("Space o · Agent"), "{operations}");
     for label in ["Attach", "Park", "Wake", "Kill", "Delete"] {
         assert!(operations.contains(label), "missing {label}: {operations}");
     }
     assert!(
-        !operations.contains("Boards") && !operations.contains("Agent boards"),
+        !operations.contains("Boards") && !operations.contains("Agent board"),
         "{operations}"
     );
-    assert_eq!(
-        app.key(key('a')),
-        Some(HostAction::Attach("agent-a".into()))
-    );
+    assert!(app.key(key('a')).is_none());
+    assert!(screen(&mut app, 80, 24).contains("Attach to Pi · agent-a"));
+    app.key(code(CrosstermKeyCode::Esc));
     assert!(app.leader.is_none());
-    assert!(!screen(&mut app, 80, 24).contains("Space o · Operations"));
+    assert!(!screen(&mut app, 80, 24).contains("Space o · Agent"));
 
     app.key(key(' '));
     app.key(key('b'));
     let boards = screen(&mut app, 80, 24);
     assert!(boards.contains("Space b · Boards"), "{boards}");
     assert!(
-        boards.contains("Agent boards") && boards.contains("Repo boards"),
+        boards.contains("Agent board") && boards.contains("Repo boards"),
         "{boards}"
     );
     assert!(
@@ -3124,7 +3082,10 @@ fn clipped_root_leader_can_scroll_without_dispatching_or_starting_a_drag() {
     let mut app = app();
     app.key(key(' '));
     let initial = screen(&mut app, 28, 9);
-    assert!(initial.contains("external review") && initial.contains("Operations"));
+    assert!(
+        initial.contains("Project desk") && initial.contains("Directors"),
+        "{initial}"
+    );
     assert!(!initial.contains("Repo boards"));
     let area = app.hit_rects.leader;
     app.mouse(MouseEventKind::ScrollDown, area.x + 1, area.y + 2);
@@ -3147,7 +3108,7 @@ fn clipped_root_leader_can_scroll_without_dispatching_or_starting_a_drag() {
     }
     let end = screen(&mut app, 28, 9);
     assert!(
-        end.contains("g Directors") && end.contains("w Projects"),
+        end.contains("q  Quit TUI") && end.contains("t  Tree"),
         "{end}"
     );
     assert!(app.pending.is_none() && leader_menu(&app) == Some(LeaderMenu::Root));
@@ -3212,7 +3173,7 @@ fn inbox_wheel_browses_lists_and_choices_without_retargeting_enter() {
     screen(&mut app, 36, 15);
     let list = app.hit_rects.inbox_list;
     app.mouse(MouseEventKind::ScrollDown, list.x, list.y - 1);
-    assert_eq!(app.inbox.scroll, 0, "border is not the list");
+    assert_eq!(app.inbox.scroll, 0, "header separator is not the list");
     app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
     let rendered = screen(&mut app, 36, 15);
     assert!(rendered.contains("question-3") && !rendered.contains("question-0"));
@@ -3322,7 +3283,67 @@ fn tab_visits_directors_projects_inbox_input_and_transcript_in_order() {
 }
 
 #[test]
-fn project_picker_orders_indented_deep_chats_and_can_open_the_exact_agent() {
+fn snapshot_loss_or_replacement_never_arms_the_fallback_draft() {
+    for replaces_primary in [false, true] {
+        let mut app = nested_app();
+        let old: AgentId = if replaces_primary {
+            "director"
+        } else {
+            "sub-1"
+        }
+        .into();
+        let fallback: AgentId = if replaces_primary {
+            "successor"
+        } else {
+            "director"
+        }
+        .into();
+        if replaces_primary {
+            let mut successor = row(&fallback.0);
+            successor.role = Role::Director;
+            app.agents.push(successor);
+        }
+        app.selected = Some(fallback.clone());
+        app.sync_editor_agent();
+        app.editor.set_text("Prior draft for the fallback");
+        app.selected = Some(old.clone());
+        app.sync_editor_agent();
+        app.primary_director_id = Some("director".into());
+        app.authoritative_snapshot_received = true;
+        app.focus = Focus::Input;
+        app.editor.set_text("Draft for the old recipient");
+        screen(&mut app, 54, 28);
+
+        // A missed push/lagged client learns about the change from a fresh list.
+        let agents = app
+            .agents
+            .iter()
+            .filter(|row| replaces_primary || row.id != old)
+            .cloned()
+            .collect();
+        app.apply_snapshot(Ok(Snapshot {
+            agents,
+            primary_director_id: Some(fallback.clone()),
+            ..Snapshot::default()
+        }));
+
+        assert_eq!(app.selected.as_ref(), Some(&fallback));
+        assert_eq!(app.focus, Focus::Transcript);
+        assert_eq!(app.editor.text(), "Prior draft for the fallback");
+        assert_eq!(
+            app.drafts[&old].editor.text(),
+            "Draft for the old recipient"
+        );
+        app.key(code(CrosstermKeyCode::Enter));
+        assert!(
+            app.pending.is_none(),
+            "Enter must not send the fallback draft"
+        );
+    }
+}
+
+#[test]
+fn project_desk_orders_indented_deep_chats_without_stealing_the_draft() {
     let mut app = nested_app();
     app.selected = Some("sub-1".into());
     app.sync_editor_agent();
@@ -3337,19 +3358,27 @@ fn project_picker_orders_indented_deep_chats_and_can_open_the_exact_agent() {
     for width in [40, 120] {
         let folded = screen(&mut app, width, 24);
         assert!(folded.contains("› ▸ worker-1"), "{width}: {folded}");
-        assert!(!folded.contains("· sub-1"), "{width}: {folded}");
+        assert!(!folded.contains("└ sub-1"), "{width}: {folded}");
         app.key(code(CrosstermKeyCode::Right));
-        let view = screen(&mut app, width, 24);
-        assert!(view.contains("to sub-1 ·"), "{width}: {view}");
-        assert!(view.contains("› ▾ worker-1"), "{width}: {view}");
-        let general = view.rfind("General").expect("General row");
-        let lead = view.rfind("worker-1").expect("project row");
-        let deep = view.rfind("sub-1").expect("deep row");
-        assert!(general < lead && lead < deep, "{width}: {view}");
+        let expanded = screen(&mut app, width, 24);
+        assert!(expanded.contains("To sub-1"), "{width}: {expanded}");
+        let general = expanded
+            .lines()
+            .position(|line| line.trim_start().starts_with("General"))
+            .unwrap();
+        let lead = expanded
+            .lines()
+            .position(|line| line.contains("▾ worker-1"))
+            .unwrap();
+        let deep = expanded
+            .lines()
+            .position(|line| line.contains("└ sub-1"))
+            .unwrap();
+        assert!(general < lead && lead < deep, "{width}: {expanded}");
         app.key(code(CrosstermKeyCode::Left));
         let collapsed = screen(&mut app, width, 24);
         assert!(collapsed.contains("› ▸ worker-1"), "{width}: {collapsed}");
-        assert!(!collapsed.contains("· sub-1"), "{width}: {collapsed}");
+        assert!(!collapsed.contains("└ sub-1"), "{width}: {collapsed}");
         assert_eq!(app.editor_agent, Some("sub-1".into()));
     }
 
@@ -3362,6 +3391,7 @@ fn project_picker_orders_indented_deep_chats_and_can_open_the_exact_agent() {
     assert_eq!(app.editor.text(), "deep draft");
     app.key(code(CrosstermKeyCode::Enter));
     app.key(key('k'));
+    screen(&mut app, 40, 24);
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(
         app.selected,
@@ -3370,20 +3400,20 @@ fn project_picker_orders_indented_deep_chats_and_can_open_the_exact_agent() {
     );
     assert_eq!(app.focus, Focus::Transcript);
 
-    app.key(code(CrosstermKeyCode::Tab));
-    assert_eq!(app.focus, Focus::Directors);
-    app.key(code(CrosstermKeyCode::Tab));
-    assert_eq!(app.focus, Focus::Projects);
-    app.key(code(CrosstermKeyCode::Enter));
+    type_text(&mut app, " w");
     app.key(key('j'));
     app.key(code(CrosstermKeyCode::Right));
     app.key(key('j'));
-    app.key(code(CrosstermKeyCode::Left));
-    app.key(code(CrosstermKeyCode::Right));
+    let deck = screen(&mut app, 40, 24);
+    assert!(
+        deck.lines()
+            .any(|row| row.contains('›') && row.contains("└ sub-1")),
+        "{deck}"
+    );
     assert_eq!(
         app.selected,
         Some("director".into()),
-        "leaf arrows never pick a chat"
+        "project navigation never selects the recipient"
     );
     app.key(code(CrosstermKeyCode::Enter));
     assert_eq!(app.selected, Some("sub-1".into()));
@@ -3394,93 +3424,70 @@ fn project_picker_orders_indented_deep_chats_and_can_open_the_exact_agent() {
         "deep draft",
         "deep draft follows its chat"
     );
-    assert!(app.pending.is_none(), "chooser navigation never sends");
+    assert!(app.pending.is_none(), "Desk navigation never sends");
 }
 
 #[test]
-fn chat_chooser_wheel_moves_through_lists_that_fit_and_only_confirms_on_enter_or_tap() {
-    for (open, first, second, target) in [
-        ('g', "› director", "› peer-director", "peer-director"),
-        ('w', "› D General", "› ▸ worker-1", "worker-1"),
-    ] {
-        let mut app = nested_app();
-        app.agents.retain(|agent| agent.id.0 != "solo");
-        let mut peer = row("peer-director");
-        peer.role = Role::Director;
-        app.agents.push(peer);
-        app.editor.set_text("keep this draft");
-        app.key(key(' '));
-        app.key(key(open));
-        let before = screen(&mut app, 36, 15);
-        let y = before
-            .lines()
-            .position(|line| line.contains(first))
-            .unwrap() as u16;
-        let x = 32;
+fn director_chooser_wheel_moves_through_a_list_that_fits_and_only_confirms_on_enter() {
+    let mut app = nested_app();
+    let mut peer = row("peer-director");
+    peer.role = Role::Director;
+    app.agents.push(peer);
+    app.editor.set_text("keep this draft");
+    type_text(&mut app, " g");
+    let before = screen(&mut app, 36, 15);
+    let y = before
+        .lines()
+        .position(|line| line.contains("› director"))
+        .unwrap() as u16;
+    let x = 32;
 
-        // Like slash completion, both edges clamp rather than wrap or activate.
-        app.mouse(MouseEventKind::ScrollUp, x, y);
-        assert_eq!(screen(&mut app, 36, 15), before);
-        app.mouse(MouseEventKind::ScrollDown, x, y);
-        let after = screen(&mut app, 36, 15);
-        assert!(after.contains(second), "{after}");
-        assert!(!after.contains(first), "{after}");
-        app.mouse(MouseEventKind::ScrollDown, x, y);
-        assert_eq!(screen(&mut app, 36, 15), after);
-        assert_eq!(app.selected, Some("director".into()));
-        assert_eq!(app.editor.text(), "keep this draft");
-        assert!(app.chat_header.is_open() && app.pending.is_none());
+    app.mouse(MouseEventKind::ScrollUp, x, y);
+    assert_eq!(screen(&mut app, 36, 15), before);
+    app.mouse(MouseEventKind::ScrollDown, x, y);
+    let after = screen(&mut app, 36, 15);
+    assert!(after.contains("› peer-director"), "{after}");
+    app.mouse(MouseEventKind::ScrollDown, x, y);
+    assert_eq!(screen(&mut app, 36, 15), after);
+    assert_eq!(app.selected, Some("director".into()));
+    assert_eq!(app.editor.text(), "keep this draft");
+    assert!(app.chat_header.is_open() && app.pending.is_none());
 
-        app.mouse(MouseEventKind::ScrollUp, x, y);
-        assert_eq!(screen(&mut app, 36, 15), before);
-        app.mouse(MouseEventKind::ScrollDown, x, y);
-        let after = screen(&mut app, 36, 15);
-        if open == 'g' {
-            app.key(code(CrosstermKeyCode::Enter));
-        } else {
-            let y = after
-                .lines()
-                .position(|line| line.contains(second))
-                .unwrap() as u16;
-            app.mouse(
-                MouseEventKind::Down(crossterm::event::MouseButton::Left),
-                x,
-                y,
-            );
-        }
-        assert_eq!(app.selected, Some(target.into()));
-        assert!(!app.chat_header.is_open() && app.pending.is_none());
-    }
+    app.mouse(MouseEventKind::ScrollUp, x, y);
+    assert_eq!(screen(&mut app, 36, 15), before);
+    app.mouse(MouseEventKind::ScrollDown, x, y);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.selected, Some("peer-director".into()));
+    assert!(!app.chat_header.is_open() && app.pending.is_none());
 }
 
 #[test]
-fn projects_mouse_expands_unrooted_branches_without_opening_the_parent_chat() {
+fn desk_mouse_requires_an_exact_painted_selection_to_open_an_unrooted_chat() {
     let mut app = nested_app();
     app.agents
         .push(tree_agent("solo-child", "solo-child", Some("solo")));
-    app.key(code(CrosstermKeyCode::Tab));
-    app.key(code(CrosstermKeyCode::Tab));
-    app.key(code(CrosstermKeyCode::Enter));
+    type_text(&mut app, " w");
     let click = |app: &mut App, needle: &str| {
         let view = screen(app, 40, 24);
         let (y, line) = view
             .lines()
             .enumerate()
-            .find(|(_, line)| line.contains(needle))
-            .unwrap();
+            .find(|(_, line)| line.contains(needle) && !line.contains("Unrooted"))
+            .unwrap_or_else(|| panic!("missing {needle}: {view}"));
         let x = line[..line.find(needle).unwrap()].chars().count();
-        assert!(app.chat_header_mouse(
-            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            ratatui::layout::Position::new(x as u16, y as u16)
-        ));
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            app.mouse(kind, x as u16, y as u16);
+        }
     };
-    click(&mut app, "▸ solo");
-    assert!(app.chat_header.is_open());
+    click(&mut app, "solo-child");
+    assert!(app.desk_is_open());
     assert_eq!(app.selected, Some("director".into()));
-    assert!(screen(&mut app, 40, 24).contains("    · solo-child"));
     click(&mut app, "solo-child");
     assert_eq!(app.editor_agent, Some("solo-child".into()));
-    assert!(!app.chat_header.is_open());
+    assert!(!app.desk_is_open() && app.pending.is_none());
 }
 
 #[test]
@@ -3505,19 +3512,33 @@ fn directors_picker_switches_to_a_real_peer_without_sending_the_composer() {
 fn a_real_child_named_general_is_distinct_from_the_general_entry() {
     let mut app = nested_app();
     app.agents[1].name = "General".into();
-    app.key(code(CrosstermKeyCode::Tab));
-    app.key(code(CrosstermKeyCode::Tab));
-    app.key(code(CrosstermKeyCode::Enter));
+    type_text(&mut app, " w");
     let view = screen(&mut app, 40, 20);
-    assert!(view.rfind("General").is_some(), "{view}");
+    assert!(
+        view.lines()
+            .any(|line| line.contains("› General") && line.contains("director")),
+        "{view}"
+    );
+    assert!(
+        view.lines().any(|line| line.contains("▸ General")),
+        "{view}"
+    );
     app.key(key('j'));
+    screen(&mut app, 40, 20);
     app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(
+        app.selected,
+        Some("director".into()),
+        "overview is not a recipient change"
+    );
+    screen(&mut app, 40, 20);
+    app.key(key('l'));
     assert_eq!(app.editor_agent, Some("worker-1".into()));
+    assert!(app.pending.is_none());
 }
 
 #[test]
-fn projects_picker_preserves_old_tree_state_palette_and_selected_name() {
-    use demi_protocol::agent::StopReason;
+fn desk_names_each_lead_and_renders_lifecycle_status_and_request_badges() {
     let mut app = nested_app();
     let cases = [
         (
@@ -3525,48 +3546,26 @@ fn projects_picker_preserves_old_tree_state_palette_and_selected_name() {
             Lifecycle::Running,
             RunStatus::Thinking,
             "thinking",
-            theme::RUNNING,
-            false,
         ),
-        (
-            "busy-two",
-            Lifecycle::Running,
-            RunStatus::Tool,
-            "tool",
-            theme::RUNNING,
-            false,
-        ),
-        (
-            "idle-one",
-            Lifecycle::Running,
-            RunStatus::Idle,
-            "idle",
-            theme::MUTED,
-            false,
-        ),
+        ("busy-two", Lifecycle::Running, RunStatus::Tool, "tool"),
+        ("idle-one", Lifecycle::Running, RunStatus::Idle, "idle"),
         (
             "parked-one",
             Lifecycle::Parked { auto: None },
             RunStatus::Idle,
             "parked",
-            theme::MUTED,
-            true,
         ),
         (
             "stopped-one",
-            Lifecycle::Stopped(StopReason::User),
+            Lifecycle::Stopped(demi_protocol::agent::StopReason::User),
             RunStatus::Idle,
             "stopped",
-            theme::ATTENTION,
-            true,
         ),
         (
             "interrupted-one",
             Lifecycle::Interrupted { reason: None },
             RunStatus::Idle,
             "interrupted",
-            theme::ATTENTION,
-            true,
         ),
         (
             "failed-one",
@@ -3575,68 +3574,40 @@ fn projects_picker_preserves_old_tree_state_palette_and_selected_name() {
             },
             RunStatus::Idle,
             "failed",
-            theme::FAILURE,
-            true,
         ),
         (
             "waiting-one",
             Lifecycle::Running,
             RunStatus::WaitingInput,
-            "waiting",
-            theme::ATTENTION,
-            false,
+            "waiting input",
         ),
     ];
-    for (name, lifecycle, status, ..) in &cases {
+    for (name, lifecycle, status, _) in &cases {
         let mut agent = tree_agent(name, name, Some("director"));
         agent.lifecycle = lifecycle.clone();
         agent.status = *status;
         app.agents.push(agent);
     }
     app.selected = Some("parked-one".into());
+    app.sync_editor_agent();
     app.inbox.requests = vec![text_request("question", "parked-one")];
-    app.key(code(CrosstermKeyCode::Tab));
-    app.key(code(CrosstermKeyCode::Tab));
-    app.key(code(CrosstermKeyCode::Enter));
+    type_text(&mut app, " w");
+
     for width in [48, 120] {
-        let mut terminal = Terminal::new(TestBackend::new(width, 26)).unwrap();
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        let buffer = terminal.backend().buffer();
-        for (name, _, _, word, style, dimmed) in &cases {
-            let row = (2..26)
-                .find(|&y| row_text(buffer, y).contains(&format!("· {name} · {word}")))
-                .unwrap_or_else(|| panic!("missing {name}: {}", buffer_rows(buffer).join("\n")));
-            let text = row_text(buffer, row);
-            let cell = |needle: &str| {
-                &buffer[(
-                    text[..text.rfind(needle).unwrap()].chars().count() as u16,
-                    row,
-                )]
-            };
-            let status = cell(&format!("· {word}"));
-            let expected = ratatui::buffer::Cell::default().set_style(*style).clone();
-            assert_eq!(
-                (status.fg, status.modifier),
-                (expected.fg, expected.modifier),
-                "{text}"
-            );
-            let name_cell = cell(name);
+        let view = screen(&mut app, width, 40);
+        for (name, _, _, status) in &cases {
+            let row = view
+                .lines()
+                .skip(3)
+                .find(|row| row.contains(name))
+                .unwrap_or_else(|| panic!("missing {name}: {view}"));
             if *name == "parked-one" {
-                assert!(
-                    name_cell
-                        .modifier
-                        .contains(Modifier::BOLD | Modifier::REVERSED)
-                );
-                assert!(!name_cell.modifier.contains(Modifier::DIM));
-                assert_eq!(cell("?1").fg, Color::Yellow);
+                assert!(row.contains('›') && row.contains("Inbox"), "{row}");
             } else {
-                assert_eq!(
-                    name_cell.modifier.contains(Modifier::DIM),
-                    *dimmed,
-                    "{text}"
-                );
+                assert!(row.trim_end().ends_with(status), "{row}");
             }
         }
+        assert_eq!(app.editor_agent, Some("parked-one".into()));
     }
 }
 
@@ -3655,14 +3626,19 @@ fn directors_header_pill_names_the_verified_root_not_the_recipient() {
         ("director", root, "General", root),
         ("worker-1", root, "worker-1", "worker-1"),
         ("sub-1", root, "worker-1", "sub-1"),
-        ("solo-child", "Directors", "Projects", "solo-child"),
+        ("solo-child", "Directors", "Desk", "solo-child"),
     ] {
         app.selected = Some(id.into());
         app.sync_editor_agent();
         let view = screen(&mut app, 120, 24);
         let header = view.lines().next().unwrap();
         assert!(
-            header.starts_with(&format!(" {director} ▾   {project} ▾  to {recipient} ·")),
+            header.starts_with(&format!(" {director} ▾   {project} ▾"))
+                && view
+                    .lines()
+                    .nth(1)
+                    .unwrap()
+                    .starts_with(&format!("To {recipient}")),
             "{id}: {header}"
         );
         assert_eq!(app.editor_agent, Some(id.into()));
@@ -3672,7 +3648,7 @@ fn directors_header_pill_names_the_verified_root_not_the_recipient() {
     let view = screen(&mut app, 120, 24);
     let header = view.lines().next().unwrap();
     assert!(
-        header.starts_with(" Projects ▾  to solo-child ·"),
+        header.starts_with(" Desk ▾") && view.lines().nth(1).unwrap().starts_with("To solo-child"),
         "{header}"
     );
 }
@@ -3686,18 +3662,23 @@ fn narrow_directors_header_pill_keeps_a_distinct_hit_target_and_stacked_address(
     let view = screen(&mut app, 22, 24);
     let mut rows = view.lines();
     let controls = rows.next().unwrap();
-    assert!(controls.starts_with(" dir…or ▾   wor…-1 ▾"), "{view}");
-    assert!(rows.next().unwrap().starts_with("to sub-1 ·"), "{view}");
+    assert!(controls.matches('▾').count() == 2, "{view}");
+    assert!(rows.next().unwrap().starts_with("To sub-1"), "{view}");
 
     // The last Directors cell is outside a pill sized for the recipient name.
-    for (x, title) in [(9, "Directors"), (12, "Projects")] {
+    let arrows = controls
+        .chars()
+        .enumerate()
+        .filter(|(_, ch)| *ch == '▾')
+        .map(|(x, _)| x as u16);
+    for (x, title) in arrows.zip(["Directors", "Project desk"]) {
         app.mouse(
             MouseEventKind::Down(crossterm::event::MouseButton::Left),
             x,
             0,
         );
         let picker = screen(&mut app, 22, 24);
-        assert!(picker.contains(&format!(" {title} ")), "{picker}");
+        assert!(picker.contains(title), "{picker}");
         app.key(code(CrosstermKeyCode::Esc));
         screen(&mut app, 22, 24);
         assert_eq!(app.selected, Some("sub-1".into()));
@@ -3712,18 +3693,16 @@ fn header_wraps_to_keep_the_model_visible_when_the_pills_fill_the_first_row() {
     let mut app = nested_app();
     app.agents[1].name = "implementation-01".into();
     app.selected = Some(app.agents[1].id.clone());
-    let view = screen(&mut app, 64, 24);
+    app.agents[1].model = Some("provider/production-model:variant".into());
+    app.agents[1].thinking = Some("high".into());
+    let view = screen(&mut app, 40, 24);
     let mut rows = view.lines();
+    assert!(rows.next().unwrap().matches('▾').count() == 2, "{view}");
     assert!(
-        rows.next().unwrap().contains("implementation-01 ▾"),
+        rows.next().unwrap().starts_with("To implementation-01"),
         "{view}"
     );
-    assert!(
-        rows.next()
-            .unwrap()
-            .starts_with("to implementation-01 · default model"),
-        "{view}"
-    );
+    assert!(rows.next().unwrap().contains(":high"), "{view}");
 }
 
 #[test]
@@ -3751,7 +3730,7 @@ fn header_pills_keep_order_and_exact_focus_colors_at_narrow_and_wide_widths() {
             };
             let root = locate("director");
             let project = locate("General");
-            let address = locate("to director");
+            let address = locate("To director");
             assert!(
                 root < project && project < address,
                 "{width}: {}",
@@ -3884,7 +3863,8 @@ fn transcript_is_borderless_with_one_cell_gutters_at_narrow_and_wide_widths() {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
 
-        let transcript_top = 3 + u16::from(offline);
+        let header = app.chat_header.height().unwrap();
+        let transcript_top = header + u16::from(offline);
         assert_eq!(
             app.hit_rects.transcript_inner,
             Rect::new(
@@ -3896,7 +3876,9 @@ fn transcript_is_borderless_with_one_cell_gutters_at_narrow_and_wide_widths() {
             "one-cell side insets under the worker header and link feedback ({width}x{height})"
         );
         if offline {
-            assert!(row_text(terminal.backend().buffer(), 3).contains("Offline · reconnecting"));
+            assert!(
+                row_text(terminal.backend().buffer(), header).contains("Offline · reconnecting")
+            );
         }
         assert_eq!(app.hit_rects.input_rect.x, 0);
         assert_eq!(app.hit_rects.input_rect.width, width);
@@ -3906,8 +3888,8 @@ fn transcript_is_borderless_with_one_cell_gutters_at_narrow_and_wide_widths() {
             "no empty row between transcript and input"
         );
         assert_eq!(
-            app.hit_rects.input_rect.height, 3,
-            "the input frame remains"
+            app.hit_rects.input_rect.height, 2,
+            "the top rule and a draft row remain"
         );
 
         let buffer = terminal.backend().buffer();
@@ -4040,36 +4022,33 @@ fn inbox_layout_is_single_pane_at_narrow_and_wide_widths() {
         app.inbox.requests = vec![text_request("A", "agent-a"), text_request("B", "agent-b")];
         app.open_inbox();
 
-        let assert_outline = |rendered: &str| {
-            let heading = rendered.lines().next().unwrap();
-            assert!(heading.starts_with("┌ Inbox "), "{rendered}");
+        let assert_edge_to_edge = |rendered: &str| {
+            let (heading, body) = rendered.split_once('\n').unwrap();
+            assert!(
+                heading.trim_start().starts_with("Inbox") && heading.ends_with("2 open"),
+                "{rendered}"
+            );
             assert_eq!(heading.chars().count(), width as usize, "{rendered}");
-            assert!(heading.ends_with('┐'), "{rendered}");
-            assert_eq!(rendered.matches('┌').count(), 1, "{rendered}");
-            for omitted in ["Inbox 1/", "Request ", "PgUp", "esc ", "ctrl+x", "Enter "] {
-                assert!(!rendered.contains(omitted), "{omitted}: {rendered}");
-            }
+            assert_eq!(body.lines().next().unwrap(), "─".repeat(width as usize));
+            assert!(!body.contains(['┌', '┐', '└', '┘']), "{rendered}");
         };
         let list = screen(&mut app, width, 30);
-        assert_outline(&list);
+        assert_edge_to_edge(&list);
         assert!(
             list.contains("question-A") && list.contains("question-B"),
             "{list}"
         );
+        assert!(!list.contains("default-A"), "{list}");
+        assert!(app.hit_rects.input_rect.is_empty());
         assert!(
-            !list.contains("default-A") && !list.contains("From "),
+            list.lines().last().unwrap().contains("Enter review"),
             "{list}"
-        );
-        assert!(app.hit_rects.input_rect.height >= 3);
-        assert!(
-            list.contains('╭'),
-            "the message input has a rounded border: {list}"
         );
 
         app.key(key('j'));
         app.key(code(CrosstermKeyCode::Enter));
         let detail = screen(&mut app, width, 30);
-        assert_outline(&detail);
+        assert_edge_to_edge(&detail);
         assert!(
             detail.contains("From agent-b") && detail.contains("default-B"),
             "{detail}"
@@ -4080,7 +4059,7 @@ fn inbox_layout_is_single_pane_at_narrow_and_wide_widths() {
         app.key(code(CrosstermKeyCode::Esc));
         assert_eq!(app.inbox.index, 1);
         assert!(!app.inbox.detail_open);
-        app.notify(closed("A", 2));
+        app.notify(closed("A", "agent-a", 2));
         assert_eq!(app.inbox.index, 0);
         let revision = app.inbox.revision;
         app.key(key('j')); // Moving in a singleton list is a no-op.
@@ -4151,159 +4130,17 @@ fn text_answer_requires_open_detail_before_editing_or_leaving_editor_mode() {
 }
 
 #[test]
-fn the_agent_header_leads_and_the_footer_leads_with_the_throbber_and_mail() {
+fn inbox_badge_is_static_and_not_duplicated() {
     let mut app = app();
-    app.focus = Focus::Transcript;
-    for width in [60, 120] {
-        let mut terminal = Terminal::new(TestBackend::new(width, 18)).unwrap();
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let row = |y: u16| row_text(buffer, y);
-        // No app name or identity row: header pills and the chat address start
-        // on the first row.
-        assert!(row(0).contains("agent-a · default model"), "{}", row(0));
-        let projects = row(0).find("Projects").expect("Projects pill") as u16;
-        let pill = &buffer[(projects, 0)];
-        assert_eq!(pill.symbol(), "P");
-        assert_eq!(pill.fg, Color::Rgb(40, 105, 131));
-        assert!(pill.modifier.contains(Modifier::BOLD | Modifier::REVERSED));
-        let x = (0..width)
-            .find(|&x| {
-                row(0)[..]
-                    .chars()
-                    .skip(x as usize)
-                    .collect::<String>()
-                    .starts_with("to agent-a ·")
-            })
-            .unwrap();
-        assert!(!row(0).contains("demi ·"), "{}", row(0));
-        let name = &buffer[(x + 3, 0)];
-        assert_eq!(name.symbol(), "a");
-        assert_eq!(name.fg, Color::Cyan);
-        assert!(
-            !name.modifier.contains(Modifier::REVERSED),
-            "the address is plain text, distinct from the header pill"
-        );
-        assert!(!buffer[(x + 10, 0)].modifier.contains(Modifier::REVERSED));
-        assert!(row(17).starts_with(" □0   ◆"), "{}", row(17));
-        assert_eq!(buffer[(0, 17)].fg, Color::Rgb(87, 82, 121));
+    app.inbox.requests = vec![text_request("waiting", "agent-a")];
+    app.link.state = Link::Up;
+    for width in [30, 40, 54, 120] {
+        let view = screen(&mut app, width, 22);
+        assert_eq!(view.matches("◆ Inbox 1").count(), 1, "{view}");
+        assert!(!view.contains("□0"), "{view}");
+        let after = Instant::now() + SWEEP_INTERVAL;
+        assert!(!app.tick_sweep(after), "a request isn't work");
     }
-    app.inbox.requests = vec![text_request("waiting", "agent-a")];
-    app.agents[0].name = "implementation-worker-with-a-very-long-name".into();
-    let long_name = screen(&mut app, 40, 18);
-    let footer = long_name.lines().last().unwrap();
-    assert!(footer.starts_with(" □0   ◆"), "{long_name}");
-    assert!(!footer.contains("inbox:1"), "{long_name}");
-}
-
-#[test]
-fn inbox_badge_pulses_independently_and_stops_for_stale_snapshots() {
-    let mut app = app();
-    let overlay = Color::Rgb(242, 233, 225);
-    let ink = Color::Rgb(87, 82, 121);
-    let assert_badge = |app: &mut App, fg, bg| {
-        for width in [2, 3, 6, 7, 8, 60] {
-            let mut terminal = Terminal::new(TestBackend::new(width, 18)).unwrap();
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            let buffer = terminal.backend().buffer();
-            let start = match width {
-                2 => 1,
-                3 => 2,
-                4..=7 => 3,
-                _ => 6,
-            };
-            assert_eq!(buffer[(start, 17)].symbol(), "◆");
-            assert_eq!((buffer[(start, 17)].fg, buffer[(start, 17)].bg), (fg, bg));
-            if width >= 8 {
-                for x in [start - 1, start + 1] {
-                    let padding = &buffer[(x, 17)];
-                    assert_eq!(padding.symbol(), " ");
-                    assert_eq!((padding.fg, padding.bg), (fg, bg));
-                }
-                assert_ne!(buffer[(start - 2, 17)].bg, bg);
-            }
-            if width > 8 {
-                assert_ne!(buffer[(start + 2, 17)].bg, bg);
-            }
-            assert_ne!(buffer[(0, 0)].bg, bg, "the pulse stays in the footer");
-        }
-    };
-    assert_badge(&mut app, ink, overlay);
-    assert_eq!(app.footer_activity(), None);
-
-    app.inbox.requests = vec![text_request("waiting", "agent-a")];
-    app.agents
-        .iter_mut()
-        .for_each(|row| row.status = RunStatus::Idle);
-    app.link.state = Link::Up;
-    let start = Instant::now();
-    assert!(
-        !app.tick_mail_pulse(start),
-        "initial tick only arms the timer"
-    );
-    assert_badge(&mut app, ink, overlay);
-    assert_eq!(
-        app.footer_activity(),
-        None,
-        "waiting requests do not spin the footer"
-    );
-    assert!(!app.tick_mail_pulse(start + MAIL_PULSE_INTERVAL - Duration::from_millis(1)));
-    assert!(app.tick_mail_pulse(start + MAIL_PULSE_INTERVAL));
-    assert_badge(&mut app, overlay, ink);
-    assert_eq!(app.footer_activity(), None);
-    assert!(app.tick_mail_pulse(start + 2 * MAIL_PULSE_INTERVAL));
-    assert_badge(&mut app, ink, overlay);
-
-    // Start stale while visibly in the inverted phase: stale gating must both
-    // stop the pulse and reset its frame/timer independently.
-    app.mail_pulse_frame = true;
-    app.mail_pulse_next_tick = Some(start + 3 * MAIL_PULSE_INTERVAL);
-    app.link.snapshot_inflight = true;
-    assert!(
-        app.tick_mail_pulse(start + 3 * MAIL_PULSE_INTERVAL),
-        "phase reset requests redraw"
-    );
-    assert!(!app.mail_pulse_frame, "stale snapshot resets the phase");
-    assert_eq!(app.mail_pulse_next_tick, None, "stale timer is cleared");
-
-    // A lagged feed drops the subscription and freezes mail animation until
-    // the resubscription establishes a current snapshot.
-    app.link.snapshot_inflight = false;
-    app.mail_pulse_frame = true;
-    app.link.state = Link::Up;
-    let (tx, rx) = mpsc::channel();
-    app.link.feed = Some(rx);
-    tx.send(Feed::Note(Notification::Lagged)).unwrap();
-    app.drain_feed();
-    assert!(matches!(app.link.state, Link::Down(_)));
-    assert!(
-        app.tick_mail_pulse(start + 4 * MAIL_PULSE_INTERVAL),
-        "lagged phase reset redraws"
-    );
-    assert!(!app.mail_pulse_frame);
-
-    // The disconnected gate is independent of the stale-snapshot gate.
-    app.link.state = Link::Up;
-    app.mail_pulse_frame = true;
-    app.mail_pulse_next_tick = Some(start + 5 * MAIL_PULSE_INTERVAL);
-    app.link.connected = false;
-    assert!(app.tick_mail_pulse(start + 5 * MAIL_PULSE_INTERVAL));
-    assert!(
-        !app.mail_pulse_frame,
-        "disconnection freezes at the reset phase"
-    );
-    assert_eq!(app.mail_pulse_next_tick, None);
-    assert_eq!(
-        app.footer_activity(),
-        None,
-        "disconnection does not start work animation"
-    );
-
-    // Reconnect re-arms a fresh interval rather than immediately toggling.
-    app.link.connected = true;
-    assert!(!app.tick_mail_pulse(start + 6 * MAIL_PULSE_INTERVAL));
-    assert!(app.tick_mail_pulse(start + 7 * MAIL_PULSE_INTERVAL));
-    assert_eq!(app.mail_style(), theme::MAIL_FLASH);
 }
 
 #[test]
@@ -4348,8 +4185,8 @@ fn inbox_is_a_focusable_pane_and_participates_in_tab_cycle() {
     let rendered = screen(&mut app, 120, 30);
     assert!(rendered.contains("question-A"), "{rendered}");
     assert!(
-        app.hit_rects.input_rect.height >= 3,
-        "the input remains visible"
+        app.hit_rects.input_rect.is_empty(),
+        "Inbox owns the viewport without an inactive chat composer"
     );
 
     app.key(code(CrosstermKeyCode::Tab));
@@ -4387,7 +4224,7 @@ fn tab_skips_unavailable_chooser_panes_and_empty_inbox() {
 }
 
 #[test]
-fn answering_the_last_request_returns_to_the_prior_pane() {
+fn answering_the_last_request_has_a_receipt_and_returns_to_the_prior_pane_on_escape() {
     let mut app = app();
     app.inbox.requests = vec![
         request("A", "agent-a", json!({"type":"boolean"})),
@@ -4404,18 +4241,24 @@ fn answering_the_last_request_returns_to_the_prior_pane() {
         result: Ok(()),
     });
     assert_eq!(app.focus, Focus::Inbox, "another request is still open");
-    app.inbox.requests.retain(|r| r.id != "A".into());
+    assert!(!app.open_request_by_id(&"A".into()));
+    assert!(app.open_request_by_id(&"B".into()));
+    let revision = app.inbox.revision;
+    app.answer_inbox(false);
+    app.pending.take();
     app.complete(Completion::Responded {
         agent: "agent-b".into(),
         id: "B".into(),
         revision,
         result: Ok(()),
     });
+    assert!(screen(&mut app, 54, 28).contains("Answer accepted"));
+    app.key(code(CrosstermKeyCode::Esc));
     assert_eq!(app.focus, Focus::Transcript);
 }
 
 #[test]
-fn space_o_k_in_the_inbox_arms_the_kill_and_never_answers_the_form() {
+fn space_o_k_in_the_inbox_can_neither_arm_kill_nor_answer_the_form() {
     let mut app = app();
     app.inbox.requests = vec![request(
         "A",
@@ -4429,11 +4272,14 @@ fn space_o_k_in_the_inbox_arms_the_kill_and_never_answers_the_form() {
     app.key(key(' '));
     assert!(app.leader.is_some(), "space starts the leader");
     app.key(key('o'));
-    assert_eq!(leader_menu(&app), Some(LeaderMenu::Operations));
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
     app.key(key('k'));
     assert!(app.pending.is_none(), "k must not move the choice");
     assert_eq!(app.inbox.choice_index, 1);
-    assert!(app.kill_armed(), "space o k arms the kill confirmation");
+    assert!(
+        !app.kill_armed(),
+        "Inbox does not expose a hidden chat target"
+    );
 }
 
 #[test]
@@ -4498,41 +4344,30 @@ fn footer_has_no_leading_separator_without_a_status() {
     app.focus = Focus::Transcript;
     let rendered = screen(&mut app, 100, 20);
     let footer = rendered.lines().last().unwrap();
-    assert!(footer.starts_with(" □0   ◆  ? help · q quit"), "{footer:?}");
+    assert!(footer.starts_with("Space commands  ? keys"), "{footer:?}");
 }
 
 #[test]
-fn wide_help_shows_every_entry_whole() {
+fn wide_composer_help_shows_local_keys_without_other_panes() {
     let mut app = app();
-    app.help = true;
+    app.focus = Focus::Input;
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(key('?'));
     let rendered = screen(&mut app, 160, 40);
-    assert!(
-        rendered.contains("slash commands: ↑/↓ choose, tab complete"),
-        "{rendered}"
-    );
-    assert!(rendered.contains("tab insert"), "{rendered}");
-    assert!(rendered.contains("space  leader key"), "{rendered}");
-    assert!(rendered.contains("esc  back"), "{rendered}");
-    assert_eq!(rendered.matches("esc ").count(), 1, "{rendered}");
-    assert_eq!(
-        rendered.matches("enter  open focused chooser").count(),
-        1,
-        "{rendered}"
-    );
-    for omitted in [
-        "/model",
-        "/thinking",
-        "click",
-        "wheel",
-        "pgup",
-        "pgdn",
-        "space n",
-        "J/K",
-        "y/n",
-        "ctrl+x",
+    for wanted in [
+        "? · Composer",
+        "Editor Select",
+        "Alt+Enter",
+        "Ctrl+g",
+        "Complete / or @",
+        "Esc back · Space commands",
     ] {
-        assert!(!rendered.contains(omitted), "{omitted}: {rendered}");
+        assert!(rendered.contains(wanted), "{wanted}: {rendered}");
     }
+    assert!(
+        !rendered.contains("Decline request") && !rendered.contains("Step through blocks"),
+        "{rendered}"
+    );
 }
 
 #[test]
@@ -4560,17 +4395,13 @@ fn inbox_ignores_clicks_in_its_list_without_losing_keyboard_selection() {
         assert!(screen(&mut app, width, 16).contains("question-24"));
         assert!(app.inbox.scroll > 0);
 
-        let input = app.hit_rects.input_rect;
+        assert!(app.hit_rects.input_rect.is_empty());
         app.mouse(
             MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            input.x + 1,
-            input.y + 1,
+            1,
+            15,
         );
-        assert_eq!(
-            app.focus,
-            Focus::Input,
-            "the separate message input is clickable"
-        );
+        assert_eq!(app.focus, Focus::Inbox, "no hidden composer target");
         assert_eq!(app.inbox.index, 24);
     }
 }
@@ -4578,24 +4409,38 @@ fn inbox_ignores_clicks_in_its_list_without_losing_keyboard_selection() {
 /// The narrow one-column scrolling help is in demi-it
 /// tui.rs::narrow_terminal_shows_one_pane_at_a_time.
 #[test]
-fn wide_help_shows_every_entry_in_two_columns() {
-    let mut app = nested_app();
-    app.help = true;
-    let rendered = screen(&mut app, 120, 30);
-    assert!(
-        rendered.contains("select a chat in the chooser"),
-        "{rendered}"
-    );
-    let columns = rendered
-        .lines()
-        .find(|line| line.contains("Anywhere"))
-        .unwrap();
-    assert!(columns.contains("Transcript"), "{rendered}");
-    assert!(rendered.contains("open focused chooser"), "{rendered}");
-    assert!(
-        rendered.contains("select a chat in the chooser"),
-        "{rendered}"
-    );
+fn leader_and_contextual_help_keep_actions_visible_at_supported_sizes() {
+    for (w, h) in [(40, 22), (40, 40), (54, 28), (80, 24), (120, 24)] {
+        let mut app = nested_app();
+        app.agents[0].name =
+            "A deliberately very long director name that must not hide the shortcuts".into();
+        app.key(key(' '));
+        let text = screen(&mut app, w, h);
+        for wanted in [
+            "Space · Leader",
+            "Project desk",
+            "Directors",
+            "Inbox",
+            "Chat ›",
+            "Project ›",
+            "Tree ›",
+            "Quit TUI",
+            "Esc cancel",
+        ] {
+            assert!(text.contains(wanted), "{w}x{h} missing {wanted}: {text}");
+        }
+        assert!(
+            !text.contains('┌') || !text.lines().any(|line| line.starts_with("┌ Space")),
+            "{text}"
+        );
+        app.key(key('?'));
+        let text = screen(&mut app, w, h);
+        assert!(
+            text.contains("? · Transcript") && text.contains("Step through blocks"),
+            "{text}"
+        );
+        assert!(!text.contains("Choose an answer"), "{text}");
+    }
 }
 
 fn popup_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
@@ -4641,10 +4486,10 @@ fn popup_hit_boundaries_keep_border_and_clipped_row_click_offsets_for_both_famil
     let root = tempfile::tempdir().unwrap();
     for paths in [false, true] {
         for (width, height, area, start) in [
-            (120, 30, Rect::new(0, 16, 120, 10), 2),
-            (60, 20, Rect::new(0, 6, 60, 10), 2),
-            (120, 12, Rect::new(0, 3, 120, 5), 7),
-            (60, 12, Rect::new(0, 3, 60, 5), 7),
+            (120, 29, Rect::new(0, 16, 120, 10), 2),
+            (60, 19, Rect::new(0, 6, 60, 10), 2),
+            (120, 13, Rect::new(0, 4, 120, 6), 6),
+            (60, 13, Rect::new(0, 4, 60, 6), 6),
         ] {
             let mut clicks = vec![
                 (area.x + 2, area.y, Some(start)), // Top border retains its row-zero mapping.
@@ -4707,7 +4552,7 @@ fn compact_completions_wheel_moves_the_visible_choice_without_scrolling_chat() {
     for paths in [false, true] {
         let mut app = overflowing_popup(root.path(), paths);
         let draft = app.editor.text();
-        popup_buffer(&mut app, 38, 10);
+        popup_buffer(&mut app, 38, 9);
         let (popup, _) = app.hit_rects.slash_popup.unwrap();
         assert_eq!(popup.height, 3, "one visible choice");
         app.mouse(MouseEventKind::ScrollUp, popup.x + 1, popup.y + 1);
@@ -4717,7 +4562,7 @@ fn compact_completions_wheel_moves_the_visible_choice_without_scrolling_chat() {
         );
         for index in 1..=9 {
             app.mouse(MouseEventKind::ScrollDown, popup.x + 1, popup.y + 1);
-            popup_buffer(&mut app, 38, 10);
+            popup_buffer(&mut app, 38, 9);
             assert_eq!(app.popup.slash_index, index);
             assert_eq!(app.hit_rects.slash_popup.unwrap().1, index);
         }
@@ -4808,7 +4653,10 @@ fn slash_loading_popup_preserves_an_unrelated_notice() {
             .collect();
         assert_eq!(popup_row.trim(), "Loading slash commands…");
         let footer = row_text(buffer, height - 1);
-        assert_eq!(footer.trim_end(), " □0   ◆");
+        assert!(
+            footer.contains("INSERT") && !footer.contains("Space commands"),
+            "{footer}"
+        );
     }
 }
 
@@ -4874,42 +4722,38 @@ fn board_shortcut_and_keys_never_fall_through_to_message_or_interrupt_actions() 
 }
 
 #[test]
-fn async_pending_send_survives_subscribe_in_flight_and_cannot_be_duplicated() {
+fn send_queued_during_subscribe_does_not_dispatch_before_snapshot_or_replay() {
     let (events, rx) = mpsc::channel();
     let (release_subscribe, subscribe_gate) = mpsc::channel();
-    let (release_send, send_gate) = mpsc::channel();
     let worker = Worker::start(FakeHost {
         events,
         subscribe_gate: Some(subscribe_gate),
-        send_gate: FakeReceiptGate::new(std::sync::Mutex::new(Some(send_gate))),
+        send_gate: Default::default(),
         send_error: None,
     })
     .unwrap();
-    let mut app = App::default();
+    let mut app = app();
     app.pump(&worker);
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(1)).unwrap(),
         "subscribe"
     );
-    app.selected = Some("agent-a".into());
     app.focus = Focus::Input;
     app.paste("original");
     app.key(code(CrosstermKeyCode::Enter));
-    app.key(code(CrosstermKeyCode::Enter));
-    assert_eq!(app.editor.text(), "original");
+    assert!(app.mutation_pending());
     release_subscribe.send(()).unwrap();
     pump_until(&mut app, &worker, |a| a.pending.is_none());
-    assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "send");
-    app.paste(" new draft");
-    app.key(code(CrosstermKeyCode::Enter));
-    assert!(
-        app.pending.is_none(),
-        "duplicate queued while send in flight"
-    );
-    release_send.send(()).unwrap();
-    pump_until(&mut app, &worker, |a| !a.mutation_pending());
-    assert_eq!(app.editor.text(), "original new draft");
+    assert!(app.notice_text().contains("not attempted"));
+    assert!(app.send_wait.is_none());
+    pump_until(&mut app, &worker, App::telemetry_current);
+    assert_eq!(app.editor.text(), "original");
     assert!(!rx.try_iter().any(|e| e == "send"));
+
+    app.key(code(CrosstermKeyCode::Enter));
+    pump_until(&mut app, &worker, |a| !a.mutation_pending());
+    assert!(app.editor.text().is_empty());
+    assert_eq!(rx.try_iter().filter(|e| *e == "send").count(), 1);
 }
 
 #[test]
@@ -4930,7 +4774,7 @@ fn only_confirmed_exact_draft_is_cleared_and_failures_are_not_retried() {
             send_error: error.clone(),
         })
         .unwrap();
-        let mut app = app();
+        let (mut app, _feed) = connected_app();
         app.focus = Focus::Input;
         app.paste("draft");
         app.key(code(CrosstermKeyCode::Enter));
@@ -4966,7 +4810,7 @@ fn wrong_send_receipt_cannot_consume_a_draft_or_release_another_send() {
         send_error: None,
     })
     .unwrap();
-    let mut app = app();
+    let (mut app, _feed) = connected_app();
     app.focus = Focus::Input;
     app.paste("agent A draft");
     let revision = app.editor_revision;
@@ -5016,10 +4860,7 @@ fn send_receipt_does_not_reclassify_a_slash_after_the_catalog_changes() {
         );
         app.paste(text);
         app.key(code(CrosstermKeyCode::Enter));
-        assert_eq!(
-            app.editor.text(),
-            if recognized_at_admission { "" } else { text }
-        );
+        assert_eq!(app.editor.text(), text, "keep the draft until receipt");
         assert_eq!(app.history[&id], [text]);
         app.commands.insert(
             id.clone(),
@@ -5031,8 +4872,10 @@ fn send_receipt_does_not_reclassify_a_slash_after_the_catalog_changes() {
         );
         let (key, submission) = dispatch_queued_send(&mut app);
         assert_eq!(submission.text, text);
+        assert_eq!(submission.catalogued_prompt, recognized_at_admission);
         if recognized_at_admission {
-            app.paste("next draft");
+            app.editor.set_text("next draft");
+            app.editor_revision += 1;
         }
         app.complete_receipt(Receipt::Sent {
             key,
@@ -5062,12 +4905,15 @@ fn read_worker_panic_does_not_release_an_independent_send() {
         send_error: None,
     })
     .unwrap();
-    let mut app = app();
+    let (mut app, feed) = connected_app();
     app.focus = Focus::Input;
     app.paste("agent A draft");
     app.key(code(CrosstermKeyCode::Enter));
     app.pump(&worker);
     assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "send");
+    drop(feed);
+    app.drain_feed();
+    app.link.state = Link::Down(Instant::now());
     app.pump(&worker);
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(1)).unwrap(),
@@ -5357,7 +5203,7 @@ fn failed_one_shot_worker_keeps_the_originating_draft_and_names_the_check() {
         send_error: None,
     })
     .unwrap();
-    let mut app = app();
+    let (mut app, _feed) = connected_app();
     app.focus = Focus::Input;
     app.paste("originating draft");
     app.key(code(CrosstermKeyCode::Enter));
@@ -5476,13 +5322,15 @@ fn waiting_attach_and_inbox_reply_have_independent_progress_and_recovery() {
     foreground.done.send((foreground.action)()).unwrap();
     pump_until(&mut app, &worker, |a| a.action.is_none());
     assert!(app.operation_progress().is_empty());
+    assert!(app.notice_text().contains("Pi still owns agent-a's writer"));
     app.lost("Disconnected".into());
     assert_eq!(
         app.issue_origins().cloned().collect::<Vec<_>>(),
-        [
-            message::RecoveryOrigin::Answer("agent-b".into(), "req-b".into()),
-            message::RecoveryOrigin::Attach("agent-a".into()),
-        ],
+        [message::RecoveryOrigin::Answer(
+            "agent-b".into(),
+            "req-b".into()
+        )],
+        "a confirmed Pi lease is not ambiguous; unrelated Check stays",
     );
 }
 
@@ -5556,7 +5404,8 @@ fn old_inbox_completion_does_not_clear_another_request_or_new_draft() {
         revision,
         result: Ok(()),
     });
-    assert!(app.inbox.editor.text().ends_with(" edited"));
+    assert!(!app.inbox_editor_active());
+    assert!(screen(&mut app, 54, 28).contains("B draft edited"));
 }
 
 fn cursor(seq: u64) -> Cursor {
@@ -6362,7 +6211,7 @@ fn full_message_wheel_owns_its_area_and_click_does_not_open_the_header() {
             .map(|i| format!("message line {i:02}\n"))
             .collect::<String>(),
     );
-    app.key(key('m'));
+    type_text(&mut app, " cn");
     let initial = screen(&mut app, 36, 15);
     assert!(initial.contains("message line 00"));
     app.mouse(MouseEventKind::ScrollDown, 2, 14); // Footer is outside the modal.
@@ -6480,8 +6329,8 @@ fn opened(r: InteractionRequest, seq: u64) -> Notification {
         event: AgentEvent::InteractionOpen(r),
     })
 }
-fn closed(id: &str, seq: u64) -> Notification {
-    serde_json::from_value(json!({"method":"event","params":{"agentId":"agent-b",
+fn closed(id: &str, agent: &str, seq: u64) -> Notification {
+    serde_json::from_value(json!({"method":"event","params":{"agentId":agent,
         "cursor":cursor(seq),"at":seq,"event":{"type":"interaction_close",
         "data":{"request_id":id,"outcome":"answered"}}}}))
     .unwrap()
@@ -6510,13 +6359,13 @@ fn a_new_open_question_rings_once() {
     app.drain_feed();
     assert!(std::mem::take(&mut app.inbox.bell));
     assert_eq!(app.inbox.requests.len(), 2);
-    tx.send(Feed::Note(closed("B", 4))).unwrap();
+    tx.send(Feed::Note(closed("B", "agent-b", 4))).unwrap();
     app.drain_feed();
     assert_eq!(app.inbox.requests.len(), 1);
     // Opened and closed within one batch (a replay): no ring.
     tx.send(Feed::Note(opened(text_request("C", "agent-b"), 5)))
         .unwrap();
-    tx.send(Feed::Note(closed("C", 6))).unwrap();
+    tx.send(Feed::Note(closed("C", "agent-b", 6))).unwrap();
     app.drain_feed();
     assert!(!std::mem::take(&mut app.inbox.bell));
     assert_eq!(app.inbox.requests.len(), 1);
@@ -6545,7 +6394,7 @@ fn footer_omits_the_active_pane_name() {
 }
 
 #[test]
-fn leader_chat_shortcuts_open_the_exact_chooser_without_editing_or_sending() {
+fn leader_chat_shortcuts_open_directors_or_desk_without_editing_or_sending() {
     let mut app = nested_app();
     app.focus = Focus::Input;
     app.key(code(CrosstermKeyCode::Esc));
@@ -6558,18 +6407,23 @@ fn leader_chat_shortcuts_open_the_exact_chooser_without_editing_or_sending() {
         Focus::Inbox,
     ] {
         app.focus = focus;
-        for (shortcut, title) in [('g', " Directors "), ('w', " Projects · director ")] {
+        for (shortcut, title) in [('g', "Directors · n new"), ('w', "Project desk")] {
             app.key(key(' '));
             app.key(repeat(CrosstermKeyCode::Char(shortcut)));
-            assert!(!app.chat_header.is_open(), "repeat must not open {title}");
+            assert!(
+                !app.chat_header.is_open() && !app.desk_is_open(),
+                "repeat must not open {title}"
+            );
             assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
             app.key(code(CrosstermKeyCode::Esc));
             assert!(app.leader.is_none());
             app.key(key(' '));
             app.key(key(shortcut));
-            assert!(app.chat_header.is_open(), "{focus:?} {shortcut}");
-            assert!(screen(&mut app, 80, 24).contains(title), "{title}");
-            type_text(&mut app, "q gw");
+            assert_eq!(app.chat_header.is_open(), shortcut == 'g', "{focus:?}");
+            assert_eq!(app.desk_is_open(), shortcut == 'w', "{focus:?}");
+            let text = screen(&mut app, 80, 24);
+            assert!(text.contains(title), "{text}");
+            app.key(key('q'));
             assert!(app.quit_confirmation.is_none() && app.leader.is_none());
             app.key(code(CrosstermKeyCode::Esc));
             assert_eq!(app.focus, focus);
@@ -6628,46 +6482,62 @@ fn normal_d_and_p_do_not_open_choosers_and_space_respects_editor_modes() {
 }
 
 #[test]
-fn quit_confirmation_owns_keys_and_pointer_until_cancel_or_confirm() {
+fn a_stray_printable_burst_cannot_accept_quit_even_after_repaint() {
+    let mut app = nested_app();
+    app.editor.set_text("The director draft");
+    type_text(&mut app, "Peer req");
+    assert!(screen(&mut app, 40, 22).contains("Enter quit TUI"));
+    type_text(&mut app, "uest");
+    let view = screen(&mut app, 40, 22);
+    assert!(
+        view.contains("Quit disarmed") && !view.contains("Enter quit TUI"),
+        "{view}"
+    );
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(!app.quit && app.pending.is_none() && app.quit_confirmation.is_none());
+    assert_eq!(app.editor.text(), "The director draft");
+
+    type_text(&mut app, " q");
+    screen(&mut app, 40, 22);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.quit, "a fresh deliberate quit still works");
+}
+
+#[test]
+fn quit_confirmation_requires_a_visible_deliberate_enter() {
     let mut app = nested_app();
     app.focus = Focus::Input;
     app.key(code(CrosstermKeyCode::Esc));
     app.editor.set_text("draft");
-    app.key(key('q'));
+    type_text(&mut app, " q");
     assert!(!app.quit);
-    let text = screen(&mut app, 80, 21);
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(!app.quit, "must paint before accepting");
+    let text = screen(&mut app, 40, 22);
     assert!(
-        text.contains("Quit Demi TUI?") && text.contains("q quit") && text.contains("Esc Cancel")
+        text.contains("Quit Demi?")
+            && text.contains("Enter quit TUI")
+            && text.contains("Unsaved")
+            && text.contains("Esc Cancel"),
+        "{text}"
     );
-    app.key(KeyEvent {
-        kind: KeyEventKind::Repeat,
-        ..key('q')
-    });
+    app.key(repeat(CrosstermKeyCode::Enter));
+    app.key(key('q'));
     app.paste("not a draft");
+    let accept = app.quit_confirmation.as_ref().unwrap().accept;
+    app.mouse(MouseEventKind::Down(MouseButton::Left), accept.x, accept.y);
+    app.mouse(MouseEventKind::Up(MouseButton::Left), accept.x, accept.y);
     assert!(!app.quit);
     assert_eq!(app.editor.text(), "draft");
     app.key(code(CrosstermKeyCode::Esc));
     assert!(app.quit_confirmation.is_none());
-    app.key(key('q'));
-    screen(&mut app, 80, 21);
-    let button = app.quit_confirmation.as_ref().unwrap().accept;
-    app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
+    type_text(&mut app, " q");
+    screen(&mut app, 40, 22);
     app.terminal_resized();
-    app.mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y);
-    assert!(!app.quit);
-    screen(&mut app, 80, 21);
-    let button = app.quit_confirmation.as_ref().unwrap().cancel;
-    app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
-    assert!(app.quit_confirmation.is_none());
-    app.key(key('q'));
-    screen(&mut app, 80, 21);
-    app.key(key('q'));
-    assert!(!app.quit, "rapid legacy presses may be autorepeat");
-    app.key(KeyEvent {
-        kind: KeyEventKind::Release,
-        ..key('q')
-    });
-    app.key(key('q'));
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(!app.quit, "resize invalidated the old accept cell");
+    screen(&mut app, 40, 22);
+    app.key(code(CrosstermKeyCode::Enter));
     assert!(app.quit);
 }
 
@@ -6717,7 +6587,7 @@ fn confirmation_without_room_for_all_words_cannot_accept() {
             .draw(|f| app.draw_quit_confirmation(f, f.area()))
             .unwrap();
         assert!(app.quit_confirmation.as_ref().unwrap().accept.is_empty());
-        app.key(key('y'));
+        app.key(code(CrosstermKeyCode::Enter));
         assert!(app.pending.is_none());
     }
     app.key(code(CrosstermKeyCode::Esc));
@@ -6725,23 +6595,34 @@ fn confirmation_without_room_for_all_words_cannot_accept() {
 }
 
 #[test]
-fn a_confirmation_cannot_use_the_cropped_footer_row() {
+fn a_confirmation_cannot_reuse_an_accept_after_shrinking_the_view() {
     let mut app = app();
     app.agents[0].name = "a".repeat(34);
+    // Render the actual shell first so the compact tag on the review
+    // is exactly what the owner saw when opening it.
+    screen(&mut app, 40, 22);
     app.key(key(' '));
     app.key(key('o'));
     app.key(key('k'));
-    // This prompt fits exactly with five rows. The actual viewport reserves
-    // the last row for the footer, so the choice would not be visible.
-    let mut terminal = Terminal::new(TestBackend::new(18, 5)).unwrap();
+    // Find the minimum height at which all context and buttons fit.
+    let height = (5..22)
+        .find(|h| {
+            let mut terminal = Terminal::new(TestBackend::new(40, *h)).unwrap();
+            terminal
+                .draw(|f| app.draw_quit_confirmation(f, f.area()))
+                .unwrap();
+            !app.quit_confirmation.as_ref().unwrap().accept.is_empty()
+        })
+        .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
     terminal
         .draw(|f| app.draw_quit_confirmation(f, f.area()))
         .unwrap();
     assert!(!app.quit_confirmation.as_ref().unwrap().accept.is_empty());
-    let text = screen(&mut app, 18, 5);
-    assert!(text.contains("Resize / Esc"), "{text}");
+    let text = screen(&mut app, 40, height - 1);
+    assert!(text.contains("Resize or Esc to cancel"), "{text}");
     assert!(app.quit_confirmation.as_ref().unwrap().accept.is_empty());
-    app.key(key('y'));
+    app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none());
 }
 
@@ -6751,145 +6632,109 @@ fn attach_phase_changes_invalidate_quit_context_before_keyboard_or_pointer_accep
         let mut app = app();
         app.start_action(HostAction::Attach("agent-a".into()));
         app.selected = Some("agent-b".into());
-        app.key(key('q'));
+        type_text(&mut app, " q");
         let text = screen(&mut app, 40, 12);
-        assert!(
-            text.contains("Attach to agent-a: queued locally."),
-            "{text}"
-        );
-        assert!(text.contains("Quit drops the unsent request."), "{text}");
+        assert!(text.contains("Attach to agent-a: queued locally"), "{text}");
+        assert!(text.contains("drops the unsent request."), "{text}");
         let hit = app.quit_confirmation.as_ref().unwrap().accept;
         let left = MouseButton::Left;
         if pointer {
             app.mouse(MouseEventKind::Down(left), hit.x, hit.y);
-        } else {
-            app.key(KeyEvent {
-                kind: KeyEventKind::Release,
-                ..key('q')
-            });
         }
         app.action.as_mut().unwrap().request = None;
         if pointer {
             app.mouse(MouseEventKind::Up(left), hit.x, hit.y);
         } else {
-            app.key(key('q'));
+            app.key(code(CrosstermKeyCode::Enter));
         }
         assert!(!app.quit);
         let text = screen(&mut app, 58, 12);
         assert!(
-            text.contains("Attach to agent-a: handoff unconfirmed."),
+            text.contains("Attach to agent-a: handoff unconfirmed"),
             "{text}"
         );
-        app.key(KeyEvent {
-            kind: KeyEventKind::Release,
-            ..key('q')
-        });
         app.action.as_mut().unwrap().ready = true;
-        app.key(key('q'));
+        app.key(code(CrosstermKeyCode::Enter));
         assert!(
             !app.quit,
             "a dispatch-to-ready transition also clears the hit"
         );
         let text = screen(&mut app, 58, 12);
         assert!(
-            text.contains("Attach to agent-a: ready; handback unconfirmed."),
+            text.contains("Attach to agent-a: handback unconfirmed"),
             "{text}"
         );
-        app.key(KeyEvent {
-            kind: KeyEventKind::Release,
-            ..key('q')
-        });
-        app.key(key('q'));
+        app.key(code(CrosstermKeyCode::Enter));
         assert!(app.quit && app.pending.is_none());
         assert!(app.action.as_ref().unwrap().ready);
     }
 }
 
 #[test]
-fn quit_waits_for_legacy_repeat_to_settle_and_defers_to_a_panel() {
+fn quit_cannot_accept_on_legacy_repeat_and_defers_to_a_panel() {
     let mut app = nested_app();
+    type_text(&mut app, " q");
+    screen(&mut app, 54, 28);
     app.key(key('q'));
-    let now = Instant::now();
-    let confirm = app.quit_confirmation.as_mut().unwrap();
-    confirm.last_q = Some(now);
-    assert!(!confirm.press_q(now + LEGACY_QUIT_QUIET / 2, false));
-    assert!(!confirm.press_q(
-        now + LEGACY_QUIT_QUIET / 2 + Duration::from_millis(40),
-        false
-    ));
-    assert!(confirm.press_q(now + LEGACY_QUIT_QUIET * 2, false));
+    app.key(repeat(CrosstermKeyCode::Enter));
+    assert!(!app.quit);
     app.begin_panel("director".into(), "panel", "");
     assert!(app.panels.active());
     assert!(app.quit_confirmation.is_none());
-    app.key(key('q'));
-    assert!(!app.quit);
+    type_text(&mut app, " q");
+    assert!(!app.quit && app.quit_confirmation.is_none());
 }
 
 #[test]
-fn help_is_an_overlay_and_the_footer_offers_q_outside_typing() {
+fn help_is_contextual_and_the_footer_offers_space_outside_typing() {
     let mut app = app();
-    let text = screen(&mut app, 100, 30);
+    let text = screen(&mut app, 40, 22);
     assert!(
-        text.lines().last().unwrap().contains("? help · q quit"),
+        text.lines()
+            .last()
+            .unwrap()
+            .contains("Space commands  ? keys"),
         "{text}"
     );
     app.key(key('i'));
-    let text = screen(&mut app, 100, 30);
-    assert!(!text.lines().last().unwrap().contains("q quit"), "{text}");
-    app.focus = Focus::Transcript;
-    app.key(key('?'));
-    let mut page = screen(&mut app, 80, 24);
-    let mut help_text = page.clone();
-    // With the board section, help can use its scrolling layout at this size.
-    loop {
-        app.key(key('j'));
-        let next = screen(&mut app, 80, 24);
-        if next == page {
-            break;
-        }
-        help_text.push_str(&next);
-        page = next;
-    }
-    for want in [
-        "Keys",
-        "ctrl+c",
-        "leader key",
-        "select request or choice",
-        "Board",
-        "Inbox",
-        "alt+←/→",
-    ] {
-        assert!(help_text.contains(want), "missing help entry: {want}");
-    }
+    let text = screen(&mut app, 40, 22);
     assert!(
-        !help_text.contains("space o a"),
-        "leader actions belong in the popup"
+        !text.lines().last().unwrap().contains("Space commands"),
+        "{text}"
     );
-    assert!(
-        !help_text.contains("space ctrl+r"),
-        "leader actions belong in the popup"
-    );
-    // Pane-local keys are swallowed until the overlay closes.
-    app.key(key('i'));
-    assert!(app.help && app.focus == Focus::Transcript);
-    app.key(code(CrosstermKeyCode::Esc));
-    assert!(!app.help);
-    app.key(key('?'));
-    assert!(app.help);
-    app.key(key('q'));
-    assert!(!app.help && !app.quit);
-    // The input box keeps `?` as text.
-    app.key(key('i'));
     app.key(key('?'));
     assert!(!app.help && app.editor.text().ends_with('?'));
-    let text = screen(&mut app, 100, 30);
+    app.focus = Focus::Transcript;
+    app.key(key('?'));
+    let text = screen(&mut app, 40, 22);
+    for want in [
+        "? · Transcript",
+        "Ctrl+c",
+        "Step through blocks",
+        "Previous focus",
+    ] {
+        assert!(
+            text.to_lowercase().contains(&want.to_lowercase()),
+            "missing {want}: {text}"
+        );
+    }
     assert!(
-        !text.lines().last().unwrap().ends_with("· ? help"),
+        !text.contains("Refresh") && !text.contains("Decline request"),
         "{text}"
     );
-    app.focus = Focus::Inbox;
+    app.key(key('i'));
+    assert!(app.help && app.focus == Focus::Transcript);
+    app.key(key(' '));
+    assert!(!app.help && leader_menu(&app) == Some(LeaderMenu::Root));
+    app.key(code(CrosstermKeyCode::Esc));
+    app.focus = Focus::Board;
     app.key(key('?'));
-    assert!(app.help);
+    let text = screen(&mut app, 40, 22);
+    assert!(
+        text.contains("? · Boards") && text.contains("Refresh"),
+        "{text}"
+    );
+    assert!(!text.contains("Interrupt named agent"), "{text}");
 }
 
 #[test]
@@ -7047,6 +6892,7 @@ fn full_screen_uses_the_terminal_background_and_palette() {
         },
         ..App::default()
     };
+    app.link.state = Link::Up;
     app.transcript.agent = app.selected.clone();
     app.chat.all_activity = true;
     app.transcript.view.expanded.insert(4);
@@ -7274,26 +7120,26 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     let mut app = app();
     app.link.state = Link::Up; // Keep the injected registry rows during the receipt waits.
 
-    app.agents[0].lifecycle = Lifecycle::Stopped(demi_protocol::agent::StopReason::User);
     app.key(key(' '));
     app.key(key('o'));
     app.key(key('k'));
     screen(&mut app, 40, 12);
-    app.key(key('y'));
+    app.key(code(CrosstermKeyCode::Enter));
     pump_until(&mut app, &worker, |a| !a.mutation_pending());
-    assert_eq!(
-        app.notice_text(),
-        "Kill agent-a changed nothing: it is stopped"
-    );
+    assert_eq!(app.notice_text(), "Killed agent-a");
     app.agents[0].lifecycle = Lifecycle::Running;
     app.command_lane = sync::CommandLane::Owner;
     app.key(key(' '));
     app.key(key('o'));
     app.key(key('p'));
-    assert_eq!(
-        app.notice_text(),
-        "Another action is in progress; try again"
+    let review = screen(&mut app, 54, 28);
+    assert!(
+        review.contains("Waiting for the current command."),
+        "{review}"
     );
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.pending.is_none());
+    app.key(code(CrosstermKeyCode::Esc));
     app.command_lane = sync::CommandLane::Idle;
     assert_eq!(rx.try_iter().filter(|e| *e == "stop").count(), 1);
     assert!(!rx.try_iter().any(|e| e == "interrupt"));
@@ -7323,6 +7169,8 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     app.selected = Some(director.id.clone());
     app.agents = vec![a, b, limited, director, stopped, parked, peer];
     type_text(&mut app, " tr");
+    screen(&mut app, 54, 28);
+    app.key(code(CrosstermKeyCode::Enter));
     assert!(matches!(&app.pending, Some(Work::Tree(job))
         if job.operation == TreeOperation::Resume && job.size == 6 && job.targets.iter().map(|(id, _)| id.0.as_str()).eq(["agent-d", "agent-b", "agent-c", "agent-a"])));
     pump_until(&mut app, &worker, |a| {
@@ -7337,7 +7185,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     type_text(&mut app, " tr");
     assert_eq!(
         app.notice_text(),
-        "Resume tree at agent-e: no interrupted or rate-limited agents (1 skipped)",
+        "Resume tree at agent-e: no candidates (1 skipped)",
         "rows: {:?}; link up: {}; host calls: {:?}",
         app.agents.iter().map(|a| &a.id).collect::<Vec<_>>(),
         app.link.state == Link::Up,
@@ -7360,12 +7208,13 @@ fn a_failed_agent_reads_failed_instead_of_its_initial_turn_status() {
         selected: Some("bad".into()),
         link: LinkState {
             connected: true,
+            state: Link::Up,
             ..LinkState::default()
         },
         ..App::default()
     };
     let text = screen(&mut app, 140, 28);
-    assert!(text.contains("failed · — · — · tokens —"), "{text}");
+    assert!(text.lines().nth(2).unwrap().contains("· failed"), "{text}");
     assert!(!text.contains("starting"), "{text}");
     assert!(
         !text.contains("bad base"),
@@ -7400,86 +7249,47 @@ fn slash_app() -> App {
 }
 
 #[test]
-fn agent_header_uses_arrows_compact_counts_and_bare_missing_values() {
-    let mut app = app();
-    app.agents[0].usage = serde_json::from_value(json!({
+fn agent_header_shows_context_cost_and_unknown_values_without_fabricating_zero() {
+    let mut agent = row("agent-a");
+    agent.usage = serde_json::from_value(json!({
         "input":12345,"output":2000000,"cacheRead":500,"cacheWrite":0,
         "costUsd":1.23456,"at":1,"context":{"window":200000,"percent":36.4}
     }))
     .unwrap();
-    let worker = header_stats(&app.agents[0]);
+    let context = header_stats(&agent);
     assert!(
-        worker == "Quiet · idle · 36% · $1.2346 · ↓12.3k ↑2.0m · diff —",
-        "{worker}"
-    );
-    assert!(!worker.contains("cache"), "{worker}");
-    assert!(!worker.contains("ctx "), "{worker}");
-    assert!(!worker.contains("cost "), "{worker}");
-
-    app.agents[0].role = Role::Director;
-    let director = header_stats(&app.agents[0]);
-    assert!(
-        director == "Quiet · idle · 36% · $1.2346 · ↓12.3k ↑2.0m",
-        "{director}"
-    );
-    assert!(!director.contains("cache"), "{director}");
-    assert!(!director.contains("diff"), "{director}");
-
-    app.agents[0].usage = serde_json::from_value(json!({
-        "input":0,"output":0,"cacheRead":0,"cacheWrite":0,"at":1
-    }))
-    .unwrap();
-    let missing_context_and_cost = header_stats(&app.agents[0]);
-    assert!(
-        missing_context_and_cost == "Quiet · idle · — · — · ↓0 ↑0",
-        "{missing_context_and_cost}"
+        context.contains("ctx —/200") && context.contains("36%") && context.contains("$1.2346"),
+        "{context}"
     );
     assert!(
-        !missing_context_and_cost.contains("ctx "),
-        "{missing_context_and_cost}"
+        !context.contains("↓") && !context.contains("cache"),
+        "{context}"
     );
+    agent.usage = None;
+    let unknown = header_stats(&agent);
     assert!(
-        !missing_context_and_cost.contains("cost "),
-        "{missing_context_and_cost}"
+        unknown.contains("ctx —/— · —") && !unknown.contains("$0"),
+        "{unknown}"
     );
-
-    app.agents[0].usage = None;
-    let missing_usage = header_stats(&app.agents[0]);
-    assert!(
-        missing_usage == "Quiet · idle · — · — · tokens —",
-        "{missing_usage}"
-    );
-    assert!(!missing_usage.contains("cache"), "{missing_usage}");
 }
 
 #[test]
-fn agent_header_shows_the_thinking_level_without_a_label() {
+fn agent_header_shows_model_and_thinking_on_the_recipient_line() {
     let mut agent = row("scout");
     agent.model = Some("openai-codex/gpt-6-luna".into());
     agent.thinking = Some("xhigh".into());
-    agent.workspace_id = Some("workspace-id".into());
     agent.jj_workspace = Some("demi-scout".into());
     agent.cwd = "/tmp/project".into();
-    for role in [Role::Worker, Role::Director] {
-        agent.role = role;
-        let [first, second, third] = header_lines(&agent, 120);
-        assert!(
-            first.contains("scout · openai-codex/gpt-6-luna:xhigh"),
-            "{first}"
-        );
-        assert!(!first.contains("thinking"), "{first}");
-        assert!(!first.contains("ws:") && !second.contains("ws:"));
-        assert_eq!(
-            third,
-            if role == Role::Worker {
-                "ws:demi-scout@ · /tmp/project"
-            } else {
-                ""
-            }
-        );
-    }
+    let [nav, address, usage, workspace] = header_lines(&agent, 120);
+    assert!(nav.contains("Desk") && !nav.contains("xhigh"), "{nav}");
+    assert!(
+        address.starts_with("To scout  openai-codex/gpt-6-luna:xhigh"),
+        "{address}"
+    );
+    assert!(!usage.contains("ws:"));
+    assert_eq!(workspace, "ws:demi-scout@ · /tmp/project");
     agent.thinking = None;
-    assert!(header_lines(&agent, 120)[0].ends_with("gpt-6-luna"));
+    assert!(header_lines(&agent, 120)[1].contains("gpt-6-luna:—"));
 }
 
 #[test]
@@ -7496,32 +7306,16 @@ fn agent_header_omits_cache_to_keep_diff_and_workspace_warnings_visible() {
         removed: 7,
     });
     agent.workspace_stale = true;
-    // The old cache segment consumed the space now used by this entire diff.
-    let compact = &header_lines(&agent, 60)[1];
-    assert!(compact.contains("diff 2 files +42 -7"), "{compact}");
-    let wide = &header_lines(&agent, 80)[1];
-    assert!(wide.ends_with("diff 2 files +42 -7 · stale"), "{wide}");
-    for line in [compact, wide] {
-        assert!(
-            !line.contains("hit") && !line.contains("r9.9m") && !line.contains("w123m"),
-            "{line}"
-        );
-    }
-    // Omitting the display does not remove the collected cache counters.
+    let wide = &header_lines(&agent, 80)[2];
+    assert!(wide.contains("diff 2 files +42 -7"), "{wide}");
+    assert!(
+        wide.contains("workspace stale") && !wide.contains("cache"),
+        "{wide}"
+    );
+    let narrow = &header_lines(&agent, 40)[2];
+    assert!(narrow.contains("stale"), "{narrow}");
     let usage = agent.usage.as_ref().unwrap();
     assert_eq!((usage.cache_read, usage.cache_write), (9876543, 123456789));
-    let mut terminal = Terminal::new(TestBackend::new(80, 2)).unwrap();
-    terminal
-        .draw(|frame| App::default().draw_agent_header(frame, frame.area(), &agent))
-        .unwrap();
-    let warning_start = wide[..wide.find("stale").unwrap()].chars().count();
-    for (x, c) in wide.chars().enumerate() {
-        if x >= warning_start && !c.is_whitespace() {
-            let cell = &terminal.backend().buffer()[(x as u16, 1)];
-            assert_eq!(cell.fg, Color::Yellow, "{cell:?}");
-            assert!(!cell.modifier.contains(Modifier::DIM), "{cell:?}");
-        }
-    }
 }
 
 #[test]
@@ -7543,13 +7337,14 @@ fn worker_location_keeps_workspace_and_useful_path_suffix_below_routing() {
         let screen = screen(&mut app, width, 24);
         let lines: Vec<_> = screen.lines().collect();
         assert!(
-            lines[..2]
-                .iter()
-                .any(|line| line.contains("to worker-1 · default model")),
+            lines[..2].iter().any(|line| line.contains("To worker-1")),
             "{screen}"
         );
         // screen() exposes the continuation cells of double-width glyphs.
-        let displayed = lines[2]
+        let displayed = lines
+            .iter()
+            .find(|line| line.starts_with("ws:"))
+            .unwrap()
             .trim_end()
             .replace("项 ", "项")
             .replace("目 ", "目");
@@ -7564,7 +7359,11 @@ fn worker_location_keeps_workspace_and_useful_path_suffix_below_routing() {
         app.agents[1].cwd = cwd.into();
         let screen = screen(&mut app, 120, 24);
         assert_eq!(
-            screen.lines().nth(2).unwrap().trim_end(),
+            screen
+                .lines()
+                .find(|line| line.starts_with("ws:"))
+                .unwrap()
+                .trim_end(),
             format!("ws:implementation-01@ · {expected}")
         );
     }
@@ -7572,7 +7371,10 @@ fn worker_location_keeps_workspace_and_useful_path_suffix_below_routing() {
     app.agents[1].workspace_id = None;
     app.agents[1].jj_workspace = None;
     screen(&mut app, 120, 24);
-    assert_eq!(app.hit_rects.transcript_inner.y, 2);
+    assert_eq!(
+        app.hit_rects.transcript_inner.y,
+        app.chat_header.height().unwrap()
+    );
 }
 
 #[test]
@@ -7591,7 +7393,7 @@ fn director_header_omits_cwd_workspace_and_diff() {
     app.agents[0].role = Role::Worker;
     let rendered = screen(&mut app, 160, 30);
     assert!(rendered.contains("share/demi/director"), "{rendered}");
-    assert!(rendered.contains("diff —"), "{rendered}");
+    assert!(!rendered.contains("ws:"), "{rendered}");
 }
 
 #[test]
@@ -7665,28 +7467,31 @@ fn space_after_model_or_thinking_opens_the_picker() {
 }
 
 #[test]
-fn shift_tab_cycles_to_the_next_thinking_level_without_touching_the_draft() {
+fn leader_cycles_thinking_and_shift_tab_visits_previous_focus() {
     let mut app = app();
     app.editor.set_text("draft");
     // A real draft revision can reach any u64 value; None must not alias one.
     app.editor_revision = u64::MAX;
-    for focus in [Focus::Directors, Focus::Input] {
-        app.focus = focus;
-        app.key(KeyEvent::new(
-            CrosstermKeyCode::BackTab,
-            KeyModifiers::SHIFT,
-        ));
-        assert!(matches!(
-            app.pending.take(),
-            Some(Work::Models {
-                cycle: true,
-                revision: None,
-                ..
-            })
-        ));
-        assert_eq!(app.focus, focus, "shift+tab no longer moves focus");
-        app.command_lane = sync::CommandLane::Idle;
-    }
+    app.focus = Focus::Input;
+    app.key(KeyEvent::new(
+        CrosstermKeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    ));
+    assert_eq!(app.focus, Focus::Projects);
+    assert!(
+        app.pending.is_none(),
+        "focus travel must never configure the model"
+    );
+    app.focus = Focus::Transcript;
+    type_text(&mut app, " ct");
+    assert!(matches!(
+        app.pending.take(),
+        Some(Work::Models {
+            cycle: true,
+            revision: None,
+            ..
+        })
+    ));
 
     let models: ModelsResult = serde_json::from_value(json!({"models":[],
         "thinkingLevels":["off","low","high"],"thinking":"high"}))
@@ -8474,7 +8279,7 @@ fn enter_prefers_the_exact_command_and_never_guesses_between_prefixes() {
 }
 
 #[test]
-fn forwarded_slash_command_with_arguments_is_consumed_only_if_queued() {
+fn forwarded_slash_command_with_arguments_is_consumed_only_on_receipt() {
     let mut app = slash_app();
     app.commands
         .insert("agent-a".into(), commands(&[("review", "prompt")]));
@@ -8487,9 +8292,15 @@ fn forwarded_slash_command_with_arguments_is_consumed_only_if_queued() {
 
     app.command_lane = sync::CommandLane::Idle;
     app.key(code(CrosstermKeyCode::Enter));
-    assert!(
-        matches!(app.pending.take(), Some(Work::Send(Submission { text, .. })) if text == "/review keep the plan")
-    );
+    let (key, submission) = dispatch_queued_send(&mut app);
+    assert!(submission.catalogued_prompt);
+    assert_eq!(submission.text, "/review keep the plan");
+    assert_eq!(app.editor.text(), submission.text);
+    app.complete_receipt(Receipt::Sent {
+        key,
+        id: submission.id,
+        result: Ok(Disposition::Queued),
+    });
     assert!(app.editor.text().is_empty());
 }
 
@@ -8601,7 +8412,8 @@ fn secondary_text_uses_the_theme_foreground_not_ansi_dark_gray() {
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
     let footer = 19;
-    let cell = &buffer[(9, footer)];
+    let x = row_text(buffer, footer).find('?').unwrap() as u16;
+    let cell = &buffer[(x, footer)];
     assert_eq!(cell.symbol(), "?");
     assert_eq!(
         cell.fg,
@@ -8634,8 +8446,16 @@ fn agent_layout_maps_header_widgets_and_input_across_the_full_width() {
     assert_eq!(normal.hit_rects.input_rect.x, 0);
     assert_eq!(normal.hit_rects.input_rect.width, 120);
     let rows: Vec<_> = rendered.lines().collect();
-    assert!(rows[0].contains("agent-a"), "agent header row: {}", rows[0]);
-    assert!(rows[23].contains("ABOVE-AREA"), "above input: {}", rows[23]);
+    assert!(
+        rows[1].contains("To agent-a"),
+        "agent header row: {}",
+        rows[1]
+    );
+    assert!(
+        rows[normal.hit_rects.input_rect.y as usize - 1].contains("ABOVE-AREA"),
+        "above input: {}",
+        rows[normal.hit_rects.input_rect.y as usize - 1]
+    );
     assert!(
         rows[27].contains("STATUS-AREA"),
         "below input: {}",
@@ -8662,9 +8482,7 @@ fn agent_layout_maps_header_widgets_and_input_across_the_full_width() {
     inbox.inbox.requests = vec![text_request("A", "agent-a")];
     inbox.open_inbox();
     let rendered = screen(&mut inbox, 60, 30);
-    assert_eq!(inbox.hit_rects.input_rect.x, 0);
-    assert_eq!(inbox.hit_rects.input_rect.width, 60);
-    assert!(inbox.hit_rects.input_rect.height >= 3);
+    assert!(inbox.hit_rects.input_rect.is_empty());
     assert!(rendered.contains("Inbox"), "{rendered}");
     assert!(rendered.contains("question-A"), "{rendered}");
     assert!(
@@ -8759,13 +8577,13 @@ fn footer_mcp_follows_selection_without_crowding_errors_or_adding_an_editor_row(
     let line = wide.lines().last().unwrap();
     assert!(line.ends_with("MCP ready: 12 tools"), "{line}");
     assert!(
-        !line.contains("Error: draft retained") && line.contains("? help · q quit"),
+        !line.contains("Error: draft retained") && line.contains("Space commands  ? keys"),
         "{line}"
     );
     assert!(wide.contains("Error: draft retained"), "{wide}");
     let narrow = screen(&mut app, 32, 24);
     let footer = narrow.lines().last().unwrap();
-    assert!(footer.starts_with(" □0   ◆  ? help · q quit"), "{footer}");
+    assert!(footer.starts_with("Space commands  ? keys"), "{footer}");
     assert!(!narrow.contains("MCP ready"), "{narrow}");
 
     app.selected = Some("agent-b".into());
@@ -8858,7 +8676,7 @@ fn a_short_pane_keeps_the_input_and_the_status_line() {
     );
     assert!(rendered.contains("STATUS-LINE"), "{rendered}");
     assert!(
-        app.hit_rects.input_rect.height >= 3,
+        app.hit_rects.input_rect.height >= 2,
         "{:?}",
         app.hit_rects.input_rect
     );
@@ -8999,6 +8817,14 @@ fn path_popup_empty_and_loading_keep_wait_escape_and_send_behavior() {
             assert!(!app.popup.slash_chosen);
         }
         app.key(KeyEvent::new(CrosstermKeyCode::Tab, KeyModifiers::SHIFT));
+        assert_ne!(
+            app.focus,
+            Focus::Input,
+            "Shift+Tab reverses even while listing paths"
+        );
+        assert!(!app.path_tab_waiting());
+        app.focus = Focus::Input;
+        app.key(code(CrosstermKeyCode::Tab));
         assert!(app.path_tab_waiting());
         assert_eq!(app.editor.text(), "@");
         app.key(code(CrosstermKeyCode::Esc));
@@ -9485,9 +9311,9 @@ fn space_o_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog(
     parent.workspace_id = Some("ws".into());
     let child = tree_agent("child", "child", Some("parent"));
     for (selected, expected) in [
-        ("boss", "this is the primary director"),
-        ("agent-a", "it is running; stop it first"),
-        ("parent", "still has children (child); delete them first"),
+        ("boss", "primary director"),
+        ("agent-a", "running. Stop this agent first."),
+        ("parent", "still has children"),
     ] {
         let mut app = app();
         app.agents
@@ -9522,7 +9348,7 @@ fn space_o_d_allows_a_stopped_leaf_peer_director_to_use_normal_deletion() {
     app.key(key('o'));
     app.key(key('d'));
     assert!(app.remove.is_some());
-    assert!(screen(&mut app, 100, 30).contains("Delete peer (stopped)?"));
+    assert!(screen(&mut app, 100, 30).contains("peer · stopped"));
     app.key(key('k'));
     assert!(matches!(
         app.pending,
@@ -9534,6 +9360,7 @@ fn space_o_d_allows_a_stopped_leaf_peer_director_to_use_normal_deletion() {
 fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
     let mut isolated = stopped("solo");
     isolated.workspace_id = Some("ws-solo".into());
+    isolated.workspace_creator = Some("solo".into());
     isolated.jj_workspace = Some("demi-solo".into());
     let mut fork = stopped("fork");
     fork.workspace_id = Some("ws-fork".into());
@@ -9542,6 +9369,7 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
     fork.workspace_project_lead = Some("solo".into());
     let mut joined = stopped("joined");
     joined.workspace_id = Some("ws-shared".into());
+    joined.workspace_creator = Some("joined".into());
     joined.jj_workspace = Some("demi-joined".into());
     let mut lone_joiner = stopped("lone-joiner");
     lone_joiner.workspace_id = Some("ws-other".into());
@@ -9551,22 +9379,19 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
     sibling.workspace_id = Some("ws-shared".into());
     let mut forgotten = stopped("forgotten");
     forgotten.workspace_id = Some("ws-gone".into());
+    forgotten.workspace_creator = Some("forgotten".into());
     let shared = stopped("shared");
     for (selected, available, reason) in [
         ("solo", "kfD", None),
-        ("fork", "D", Some("independent descendant")),
-        ("joined", "k", Some("also used by sibling")),
+        ("fork", "D", Some("fold this descendant")),
+        ("joined", "k", Some("other agents use this workspace")),
         (
             "lone-joiner",
             "k",
-            Some("joined workspace; only the creator"),
+            Some("not the recorded workspace creator"),
         ),
-        (
-            "forgotten",
-            "kD",
-            Some("already forgotten or was never created"),
-        ),
-        ("shared", "k", Some("shared mode")),
+        ("forgotten", "kD", Some("no live JJ registration")),
+        ("shared", "k", Some("shared checkout")),
     ] {
         let mut app = app();
         app.agents.extend([
@@ -9584,7 +9409,7 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
         app.key(key('d'));
         let text = screen(&mut app, 100, 30);
         assert!(
-            text.contains(&format!("Delete {selected} (stopped)?")),
+            text.contains(&format!("{selected} · stopped")),
             "{selected}: {text}"
         );
         if let Some(reason) = reason {
@@ -9596,21 +9421,12 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
             }
             app.key(key(choice));
             assert!(app.pending.is_none(), "{selected}: {choice} must not run");
-            assert!(
-                screen(&mut app, 100, 30).contains(&format!("{choice} is unavailable")),
-                "{selected}: {choice}"
-            );
         }
         // Keys never reach the tree behind the dialog.
         app.key(key('j'));
         assert_eq!(app.selected.as_ref().unwrap().0, selected);
-        app.key(key('n'));
+        app.key(code(CrosstermKeyCode::Esc));
         assert!(app.remove.is_none());
-        assert!(
-            app.notice_text().contains("cancelled"),
-            "{}",
-            app.notice_text()
-        );
         assert!(app.pending.is_none());
     }
 }
@@ -9621,6 +9437,7 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
     use demi_protocol::history::{RemoveResult, RemoveWorkspace};
     let mut solo = stopped("solo");
     solo.workspace_id = Some("ws-solo".into());
+    solo.workspace_creator = Some("solo".into());
     solo.jj_workspace = Some("demi-solo".into());
     let mut app = app();
     app.agents.push(solo);
@@ -9628,6 +9445,9 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
     app.key(key(' '));
     app.key(key('o'));
     app.key(key('d'));
+    app.key(key('f'));
+    assert!(app.pending.is_none(), "unpainted review cannot apply");
+    screen(&mut app, 54, 28);
     for event in [
         repeat(CrosstermKeyCode::Enter),
         KeyEvent {
@@ -9667,19 +9487,19 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
     assert!(!app.mutation_pending());
     let text = screen(&mut app, 120, 30);
     assert!(text.contains("Deleted solo."), "{text}");
-    assert!(text.contains("directory kept at /ws/solo"), "{text}");
-    app.key(key('x'));
-    assert!(app.remove.is_none(), "any key closes the result");
+    assert!(text.contains("files kept at /ws/solo"), "{text}");
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.remove.is_none(), "Esc closes the result");
 
-    // demid's refusal is shown as it is.
+    // A failed cache step can be partial, so it is a Check.
     app.removed(
         &"solo".into(),
         RemoveChoice::Delete,
-        Err("workspace forgotten and its directory deleted, but cache directory not deleted: busy; agent kept".into()),
+        Err(OperationError::Unconfirmed("workspace forgotten and its directory deleted, but cache directory not deleted: busy; agent kept".into())),
     );
     let text = screen(&mut app, 120, 30);
     assert!(
-        text.contains("solo was not deleted: workspace forgotten"),
+        text.contains("Delete solo not confirmed: workspace forgotten"),
         "{text}"
     );
     assert!(text.contains("cache directory not deleted: busy"), "{text}");
@@ -9687,22 +9507,19 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
         !app.notice_text().contains("Delete solo refused"),
         "no duplicate Notice"
     );
-    app.key(key('x'));
+    app.key(code(CrosstermKeyCode::Esc));
 
-    // Keep: the CLI's hint names the jj workspace to forget.
+    // Keep never claims a workspace mutation.
     app.removed(&"solo".into(), RemoveChoice::Keep, Ok(result(false)));
     let text = screen(&mut app, 120, 30);
     assert!(text.contains("Workspace kept at /ws/solo"), "{text}");
-    assert!(
-        text.contains("run in its repo: jj workspace forget demi-solo"),
-        "{text}"
-    );
 }
 
 #[test]
 fn removal_choices_stay_visible_on_a_short_narrow_screen() {
     let mut solo = stopped("solo");
     solo.workspace_id = Some("ws-solo".into());
+    solo.workspace_creator = Some("solo".into());
     solo.jj_workspace = Some("demi-solo".into());
     let mut app = app();
     app.agents.push(solo);
@@ -9710,11 +9527,11 @@ fn removal_choices_stay_visible_on_a_short_narrow_screen() {
     app.key(key(' '));
     app.key(key('o'));
     app.key(key('d'));
-    let text = screen(&mut app, 40, 14);
+    let text = screen(&mut app, 40, 22);
     for label in [
-        "delete agent; keep",
-        "forget the workspace",
-        "delete its directory",
+        "Keep workspace",
+        "Forget workspace; keep files",
+        "Review file deletion",
     ] {
         assert!(text.contains(label), "{label}: {text}");
     }

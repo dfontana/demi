@@ -1,6 +1,6 @@
 use super::feedback_layout::{PaneFeedback, form_issue};
 use super::message::Severity;
-use super::{App, BoardRead, BoardReadResult, scroll_into_view};
+use super::{App, BoardRead, BoardReadResult, scroll_into_view, tree::row_forest};
 use demi_protocol::board::{
     BoardPage, BoardPost, BoardThreadPage, BoardThreadParams, BoardThreadsParams, BoardTopic,
     RepoBoard, RepoBoardId, RepoThreadParams, RepoThreadSummary, RepoThreadsParams, ThreadId,
@@ -9,7 +9,7 @@ use demi_protocol::ids::AgentId;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 
 #[derive(Default)]
 pub(super) struct BoardState {
@@ -22,6 +22,7 @@ pub(super) struct BoardState {
     request: Option<BoardRead>,
     query_due: bool,
     loading: bool,
+    confirmed_page: bool,
     error: Option<String>,
     list: Vec<RepoThreadSummary>,
     list_next: Option<String>,
@@ -134,6 +135,7 @@ impl BoardState {
         self.repo = None;
         self.screen = Screen::Repos;
         self.repos.clear();
+        self.confirmed_page = false;
         self.detail = None;
         self.list_view = BoardViewport::default();
         self.start(BoardRead::Repos);
@@ -144,6 +146,7 @@ impl BoardState {
         self.list.clear();
         self.list_next = None;
         self.list_view = BoardViewport::default();
+        self.confirmed_page = false;
         self.detail = None;
         self.error = None;
         let request = self.threads_request(None);
@@ -152,6 +155,7 @@ impl BoardState {
 
     fn open_detail(&mut self, thread_id: ThreadId) {
         self.screen = Screen::Thread;
+        self.confirmed_page = false;
         self.detail = Some(ThreadDetail::default());
         let request = self.thread_request(thread_id, None);
         self.start(request);
@@ -314,6 +318,10 @@ impl BoardState {
         }
         self.query_due = false;
         self.loading = false;
+        if !response_matches_scope(&request, &result) {
+            self.error = Some("Board response did not match the requested scope".into());
+            return;
+        }
         match result {
             Err(error) => self.error = Some(error),
             Ok(BoardReadResult::Threads(page))
@@ -350,7 +358,10 @@ impl BoardState {
                 );
                 self.error = None;
             }
-            Ok(BoardReadResult::Repos(repos)) if self.screen == Screen::Repos => self.repos = repos,
+            Ok(BoardReadResult::Repos(repos)) if self.screen == Screen::Repos => {
+                self.repos = repos;
+                self.confirmed_page = true;
+            }
             Ok(BoardReadResult::RepoThreads(page))
                 if self.screen == Screen::Threads
                     && matches!(request, BoardRead::RepoThreads(_)) =>
@@ -378,6 +389,7 @@ impl BoardState {
             self.list = page.items;
         }
         self.list_next = page.next;
+        self.confirmed_page = true;
         if self.list.is_empty() {
             self.list_view.selected = 0;
         } else {
@@ -405,6 +417,7 @@ impl BoardState {
         detail.summary = Some(page.thread);
         detail.root = Some(page.root);
         detail.next = page.replies.next;
+        self.confirmed_page = true;
         detail.viewport.selected = detail
             .viewport
             .selected
@@ -412,15 +425,10 @@ impl BoardState {
     }
 
     pub(super) fn title(&self) -> String {
-        if self.screen == Screen::Repos {
-            "Repository Boards".into()
-        } else {
-            let kind = if self.repo.is_some() {
-                "Repository Board"
-            } else {
-                "Agent Board"
-            };
-            format!("{kind} · {}", safe_inline(&self.parent_name))
+        match (self.screen, self.repo.is_some()) {
+            (Screen::Repos, _) => "Repository boards · pull-only".into(),
+            (_, true) => "Repository board · pull-only".into(),
+            _ => "Agent board · pull-only".into(),
         }
     }
 
@@ -442,6 +450,56 @@ impl BoardState {
         self.detail
             .as_ref()
             .is_some_and(|detail| detail.root.is_some() || !detail.replies.is_empty())
+    }
+
+    fn has_page_data(&self) -> bool {
+        self.confirmed_page
+    }
+
+    fn scope_lines(
+        &self,
+        width: usize,
+        agent_label: impl Fn(&AgentId, usize) -> String,
+    ) -> Vec<Line<'static>> {
+        if self.screen == Screen::Repos {
+            return vec![Line::styled(
+                "Scope: repository boards available to this owner",
+                super::theme::MUTED,
+            )];
+        }
+        if let Some(repo_id) = &self.repo {
+            let path = demi_render::wrap::wrap_line_indent(
+                Line::from(format!("Repository: {}", safe_inline(&self.parent_name))),
+                width.max(1),
+                None,
+            );
+            return path
+                .into_iter()
+                .map(|line| line.style(super::theme::MUTED))
+                .chain(std::iter::once(Line::styled(
+                    format!("Repo ID: {}", safe_inline(&repo_id.0)),
+                    super::theme::MUTED,
+                )))
+                .collect();
+        }
+        self.parent.as_ref().map_or_else(
+            || vec![Line::styled("Scope: unavailable", super::theme::MUTED)],
+            |parent| {
+                let name_width =
+                    width.saturating_sub("Parent: ".len() + " · parent + children".len());
+                let label = agent_label(parent, name_width);
+                vec![
+                    Line::styled(
+                        format!("Parent: {label} · parent + children"),
+                        super::theme::MUTED,
+                    ),
+                    Line::styled(
+                        format!("Parent ID: {}", safe_inline(&parent.0)),
+                        super::theme::MUTED,
+                    ),
+                ]
+            },
+        )
     }
 
     fn error_label(&self, error: &str) -> String {
@@ -467,7 +525,71 @@ fn thread_id_from_request(request: &BoardRead) -> Option<demi_protocol::board::T
     }
 }
 
+fn response_matches_scope(request: &BoardRead, result: &Result<BoardReadResult, String>) -> bool {
+    let Ok(result) = result else {
+        return true;
+    };
+    match (request, result) {
+        (BoardRead::Repos, BoardReadResult::Repos(_)) => true,
+        (BoardRead::Threads(params), BoardReadResult::Threads(page)) => page
+            .items
+            .iter()
+            .all(|thread| thread.parent_id == params.parent_id),
+        (BoardRead::Thread(params), BoardReadResult::Thread(page)) => {
+            page.thread.parent_id == params.parent_id
+                && page.thread.summary.thread_id == params.thread_id
+        }
+        (BoardRead::RepoThreads(_), BoardReadResult::RepoThreads(_)) => true,
+        (BoardRead::RepoThread(params), BoardReadResult::RepoThread(page)) => {
+            page.thread.thread_id == params.thread_id
+        }
+        _ => false,
+    }
+}
+
 impl App {
+    /// Open the exact parent selected by Project Desk; this does not depend on
+    /// the current chat recipient, which can remain General.
+    pub(super) fn open_project_board(&mut self, parent: &AgentId) -> bool {
+        let before = self.leader_anchor();
+        if !self.drain_feed() || self.leader_anchor() != before {
+            self.notice(
+                Severity::Warning,
+                "Board scope is not current; select it again",
+            );
+            return false;
+        }
+        let forest = row_forest(&self.agents);
+        let Some(index) = forest.lookup(parent).unique() else {
+            self.notice(
+                Severity::Warning,
+                "The exact board parent is no longer uniquely registered",
+            );
+            return false;
+        };
+        let name = self.agents[index].name.clone();
+        self.open_board_scope(parent.clone(), name);
+        true
+    }
+
+    /// Repository boards are a daemon-authorized owner catalog, not a board
+    /// inferred from the current chat or project name.
+    pub(super) fn open_repo_boards(&mut self) {
+        self.transcript_drag = None;
+        self.board.open_repos();
+        self.dismiss_pickers();
+        self.focus = super::Focus::Board;
+        self.dirty = true;
+    }
+
+    fn open_board_scope(&mut self, parent: AgentId, name: String) {
+        self.transcript_drag = None;
+        self.board.open(parent, name);
+        self.dismiss_pickers();
+        self.focus = super::Focus::Board;
+        self.dirty = true;
+    }
+
     pub(super) fn draw_board(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) -> Rect {
         self.hit_rects.board_rect = area;
         self.hit_rects.board_content = Rect::default();
@@ -475,20 +597,41 @@ impl App {
         self.hit_rects.slash_popup = None;
         self.hit_rects.transcript_hidden = true;
         self.hit_rects.transcript_inner = Rect::default();
+        if area.is_empty() {
+            return Rect::default();
+        }
 
-        let borders = if area.height <= 3 {
-            Borders::TOP | Borders::LEFT | Borders::RIGHT
-        } else {
-            Borders::ALL
-        };
-        let block = Block::default()
-            .title(self.board.title())
-            .borders(borders)
-            .border_style(super::theme::ACCENT);
-        let mut inner = block.inner(area);
-        frame.render_widget(block, area);
+        frame.render_widget(
+            Paragraph::new(Line::styled(self.board.title(), super::theme::ACCENT)),
+            Rect::new(area.x, area.y, area.width, 1),
+        );
+        if area.height < 2 {
+            return Rect::default();
+        }
+        frame.render_widget(
+            Paragraph::new(Line::styled(
+                "─".repeat(usize::from(area.width)),
+                super::theme::MUTED,
+            )),
+            Rect::new(area.x, area.y + 1, area.width, 1),
+        );
+        let mut content = Rect::new(
+            area.x,
+            area.y + 2,
+            area.width,
+            area.height.saturating_sub(2),
+        );
         let mut feedback = PaneFeedback::collect(self, false, false);
-        let local_status = if let Some(error) = &self.board.error {
+        let local_status = if !self.link.connected {
+            Some(Line::styled(
+                if self.board.has_page_data() {
+                    "Offline · showing the last confirmed board page"
+                } else {
+                    "Offline · no board page is available"
+                },
+                super::theme::MUTED,
+            ))
+        } else if let Some(error) = &self.board.error {
             Some(form_issue(Severity::Error, &self.board.error_label(error)))
         } else if self.board.loading {
             let label = match self.board.screen {
@@ -504,25 +647,64 @@ impl App {
         if let Some(line) = local_status {
             feedback.pane.insert(0, line);
         }
-        let notice = feedback.draw_strip(frame, &mut inner, 1);
-        self.hit_rects.board_content = inner;
-        let mut lines = Vec::new();
-        let available = usize::from(inner.height.saturating_sub(u16::from(inner.height > 1)));
-        let mut selected_line = 0;
+        let notice = feedback.draw_strip(frame, &mut content, 1);
+        if content.is_empty() {
+            return notice;
+        }
 
+        let footer_rows = usize::from(content.height > 1);
+        let footer_y = content.bottom().saturating_sub(footer_rows as u16);
+        let mut view_area = Rect::new(
+            content.x,
+            content.y,
+            content.width,
+            footer_y.saturating_sub(content.y),
+        );
+        let scope_lines = self
+            .board
+            .scope_lines(usize::from(content.width), |id, width| {
+                self.agent_label(id, width)
+            });
+        if usize::from(view_area.height) > scope_lines.len() + 1 {
+            for line in scope_lines {
+                frame.render_widget(
+                    Paragraph::new(line),
+                    Rect::new(view_area.x, view_area.y, view_area.width, 1),
+                );
+                view_area.y = view_area.y.saturating_add(1);
+                view_area.height = view_area.height.saturating_sub(1);
+            }
+        }
+        self.hit_rects.board_content = view_area;
+
+        let mut lines = Vec::new();
+        let mut selected_line = 0;
         if self.board.screen == Screen::Repos {
             if self.board.repos.is_empty() {
                 if !self.board.loading && self.board.error.is_none() {
-                    lines.push(Line::from("No repository boards yet."));
+                    lines.push(Line::from("No repository boards are available."));
                 }
             } else {
                 for (index, repo) in self.board.repos.iter().enumerate() {
-                    let mut line = Line::from(safe_inline(&repo.repo_root));
-                    if index == self.board.list_view.selected {
+                    let selected = index == self.board.list_view.selected;
+                    if selected {
                         selected_line = lines.len();
-                        line = line.style(super::theme::HIGHLIGHT);
                     }
-                    lines.push(line);
+                    let style = if selected {
+                        super::theme::HIGHLIGHT
+                    } else {
+                        Style::default()
+                    };
+                    lines.push(Line::from(safe_inline(&repo.repo_root)).style(style));
+                    lines.push(
+                        Line::from(format!("  Repo ID: {}", safe_inline(&repo.repo_id.0))).style(
+                            if selected {
+                                super::theme::HIGHLIGHT
+                            } else {
+                                super::theme::MUTED
+                            },
+                        ),
+                    );
                 }
             }
         } else if self.board.is_detail() {
@@ -544,16 +726,24 @@ impl App {
                         super::theme::MUTED,
                     ),
                 ]));
+                lines.push(Line::from(format!(
+                    "Thread {}",
+                    safe_inline(&summary.thread_id.0)
+                )));
                 lines.push(Line::from(""));
                 for (i, post) in std::iter::once(root).chain(&detail.replies).enumerate() {
                     let label = if i == 0 { "Root" } else { "Reply" };
-                    let style = if detail.viewport.selected == i {
+                    let selected = detail.viewport.selected == i;
+                    if selected {
                         selected_line = lines.len();
-                        super::theme::HIGHLIGHT
-                    } else {
-                        Style::default()
-                    };
-                    lines.push(Line::from(post_header(label, post)).style(style));
+                    }
+                    lines.extend(post_header_lines(
+                        label,
+                        post,
+                        usize::from(view_area.width),
+                        selected,
+                        |id, width| self.agent_label(id, width),
+                    ));
                     lines.extend(body_lines(&post.body));
                     lines.extend(mention_lines(post));
                     lines.push(Line::from(""));
@@ -598,35 +788,40 @@ impl App {
                 );
             }
             if self.board.list.is_empty() && !self.board.loading && self.board.error.is_none() {
-                lines.push(Line::from("No threads yet."));
+                lines.push(Line::from(if self.board.repo.is_some() {
+                    "No threads in this repository board."
+                } else {
+                    "No threads in this agent board."
+                }));
             }
         }
 
-        let hints = if self.board.screen == Screen::Repos {
-            "↑/↓ select · Enter repository · Ctrl+r refresh · Esc back"
-        } else if self.board.is_detail() {
-            "↑/↓ select · Enter More… · Ctrl+r refresh · Esc threads"
-        } else {
-            "↑/↓ select · Enter detail/More… · Ctrl+r refresh · Esc back"
-        };
-        lines.push(Line::from(hints).style(super::theme::MUTED));
         let (lines, selected_line) =
-            wrap_board_lines(lines, inner.width.max(1) as usize, selected_line);
+            wrap_board_lines(lines, usize::from(view_area.width).max(1), selected_line);
         let view = self.board.viewport();
+        let available = usize::from(view_area.height);
         if available > 0 && !view.browsing {
             scroll_into_view(&mut view.scroll, selected_line, available);
         }
         view.scroll = view
             .scroll
-            .min(lines.len().saturating_sub(inner.height as usize));
+            .min(lines.len().saturating_sub(usize::from(view_area.height)));
         view.selection_hidden =
-            !(view.scroll..view.scroll + usize::from(inner.height)).contains(&selected_line);
+            !(view.scroll..view.scroll + usize::from(view_area.height)).contains(&selected_line);
         let viewport = lines
             .into_iter()
             .skip(view.scroll)
-            .take(inner.height as usize)
+            .take(usize::from(view_area.height))
             .collect::<Vec<_>>();
-        frame.render_widget(Paragraph::new(viewport), inner);
+        frame.render_widget(Paragraph::new(viewport), view_area);
+
+        if footer_rows > 0 {
+            let hint = board_hint(&self.board, usize::from(content.width));
+            frame.render_widget(
+                Paragraph::new(Line::styled(hint, super::theme::MUTED)),
+                Rect::new(content.x, content.bottom() - 1, content.width, 1),
+            );
+        }
         notice
     }
 }
@@ -669,14 +864,85 @@ fn topic_label(topic: BoardTopic) -> &'static str {
     }
 }
 
-fn post_header(label: &str, post: &BoardPost) -> String {
-    format!(
-        "{label} · {} ({}) · post {} · {} ms",
-        safe_inline(&post.author.name),
-        safe_inline(&post.author.id.0),
-        safe_inline(&post.post_id.0),
-        post.created_at.0
-    )
+fn post_header_lines(
+    label: &str,
+    post: &BoardPost,
+    width: usize,
+    selected: bool,
+    agent_label: impl Fn(&AgentId, usize) -> String,
+) -> Vec<Line<'static>> {
+    let name_budget = width.saturating_sub(label.len() + 3);
+    let author = agent_label(&post.author.id, name_budget);
+    let style = if selected {
+        super::theme::HIGHLIGHT
+    } else {
+        Style::default()
+    };
+    vec![
+        Line::from(format!("{label} · {author}")).style(style),
+        Line::styled(
+            format!("Author: {}", safe_inline(&post.author.id.0)),
+            super::theme::MUTED,
+        ),
+        Line::styled(
+            format!("Post ID: {}", safe_inline(&post.post_id.0)),
+            super::theme::MUTED,
+        ),
+        Line::styled(
+            format!("Created: {} ms since Unix epoch", post.created_at.0),
+            super::theme::MUTED,
+        ),
+    ]
+}
+
+fn board_hint(board: &BoardState, width: usize) -> &'static str {
+    if width < 40 {
+        return if board.is_detail() {
+            if board
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.next.is_some())
+            {
+                "↵ More · Esc"
+            } else {
+                "Esc threads"
+            }
+        } else {
+            "↵ open · Esc"
+        };
+    }
+    if width >= 54 {
+        return match board.screen {
+            Screen::Repos => "↑/↓ select · Enter repo · ^R refresh · Esc chat",
+            Screen::Thread
+                if board
+                    .detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.next.is_some()) =>
+            {
+                "↑/↓ move · Enter More · ^R refresh · Esc threads"
+            }
+            Screen::Thread => "↑/↓ move · ^R refresh · Esc threads",
+            Screen::Threads if board.repo.is_some() => {
+                "↑/↓ select · Enter thread · ^R refresh · Esc repos"
+            }
+            _ => "↑/↓ select · Enter thread · ^R refresh · Esc chat",
+        };
+    }
+    match board.screen {
+        Screen::Repos => "↑↓ move ↵ repo ^R refresh Esc chat",
+        Screen::Thread
+            if board
+                .detail
+                .as_ref()
+                .is_some_and(|detail| detail.next.is_some()) =>
+        {
+            "↑↓ move ↵ More ^R refresh Esc threads"
+        }
+        Screen::Thread => "↑↓ move ^R refresh Esc threads",
+        Screen::Threads if board.repo.is_some() => "↑↓ move ↵ open ^R refresh Esc repos",
+        _ => "↑↓ move ↵ open ^R refresh Esc chat",
+    }
 }
 
 fn mention_lines(post: &BoardPost) -> Vec<Line<'static>> {
@@ -740,6 +1006,7 @@ fn is_bidi_control(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::test_support::row;
     use demi_protocol::board::{
         BoardAgent, BoardPost, BoardThreadPage, BoardThreadSummary, BoardTopic,
     };
@@ -1000,5 +1267,88 @@ mod tests {
         app.key(key(KeyCode::Esc));
         assert!(app.board.screen == Screen::Threads && app.focus == super::super::Focus::Board);
         assert_eq!(app.board.list_view.selected, 0);
+    }
+
+    #[test]
+    fn project_board_and_repository_catalog_hooks_keep_exact_scopes() {
+        let mut app = App {
+            agents: vec![row("general"), row("lead")],
+            selected: Some("general".into()),
+            ..Default::default()
+        };
+        assert!(app.open_project_board(&AgentId::from("lead")));
+        assert_eq!(app.board.parent(), Some(&AgentId::from("lead")));
+        assert!(matches!(
+            app.board.take_due().unwrap().1,
+            BoardRead::Threads(params) if params.parent_id == AgentId::from("lead")
+        ));
+
+        app.open_repo_boards();
+        assert_eq!(app.focus, super::super::Focus::Board);
+        assert!(matches!(app.board.take_due().unwrap().1, BoardRead::Repos));
+    }
+
+    #[test]
+    fn mismatched_agent_scope_response_is_discarded() {
+        let parent = AgentId::from("expected-parent");
+        let mut board = BoardState::default();
+        board.open(parent, "Lead".into());
+        let (generation, request) = board.take_due().unwrap();
+        board.complete(
+            generation,
+            request,
+            Ok(BoardReadResult::Threads(BoardPage {
+                items: vec![sample_thread(
+                    &AgentId::from("other-parent"),
+                    "wrong-thread",
+                )],
+                next: None,
+            })),
+        );
+        assert!(board.list.is_empty());
+        assert!(board.error.as_deref().unwrap().contains("requested scope"));
+    }
+
+    #[test]
+    fn board_header_scope_and_footer_are_borderless_and_cell_bounded() {
+        use ratatui::{Terminal, backend::TestBackend};
+        use unicode_width::UnicodeWidthStr;
+
+        let parent = AgentId::from("01ABCDEFGHJKMNPQRSTVWXYZ01");
+        let mut app = App::default();
+        app.board.open(
+            parent.clone(),
+            "A very long project lead name that must not replace the ID".into(),
+        );
+        app.focus = super::super::Focus::Board;
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.draw_board(frame, frame.area());
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let display = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(display.contains("Agent board · pull-only"), "{display}");
+        assert!(
+            display.contains(&format!("Parent ID: {}", parent.0)),
+            "{display}"
+        );
+        assert!(display.contains("Esc chat"), "{display}");
+        assert!(
+            !display.contains("╭") && !display.contains("┌"),
+            "{display}"
+        );
+        for width in [40, 54, 80, 120] {
+            let hint = board_hint(&app.board, width);
+            assert!(UnicodeWidthStr::width(hint) <= width, "{width}: {hint}");
+        }
     }
 }

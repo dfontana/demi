@@ -60,6 +60,23 @@ pub struct ProjectReplyContext {
     pub source_id: String,
 }
 
+/// Display-only evidence of a daemon coordination prompt in the director's
+/// transcript. Neither the prompt nor this annotation is a read receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CoordinationNotice {
+    pub director_id: AgentId,
+    pub lead_id: AgentId,
+    pub kind: CoordinationNoticeKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordinationNoticeKind {
+    AnsweredOnce,
+    Handback,
+}
+
 /// Fields ACP lacks. Every field is optional so that unknown or older
 /// payloads still decode.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -71,6 +88,12 @@ pub struct DemiMeta {
     pub project_result: Option<ProjectResultProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_reply_to: Option<ProjectReplyContext>,
+    /// Only on the exactly witnessed opening of a structured coordination prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination_notice: Option<CoordinationNotice>,
+    /// Witnessed opening of a topic prompt, not an authority or lane proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_origin: Option<crate::topics::TopicLink>,
     /// Text inputs that want a multi-line editor (Pi `editor` dialogs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiline: Option<bool>,

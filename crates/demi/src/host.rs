@@ -6,6 +6,10 @@ use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::artifact::{ArtifactListParams, ArtifactListResult};
+use demi_protocol::authority::{
+    AUTHORITY_CAPABILITY, AuthorityFence, AuthorityParams, HandbackParams, ProjectAuthorityParams,
+    ProjectAuthorityResult, TakeParams, TransferReceipt,
+};
 use demi_protocol::chat::{
     self, ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
 };
@@ -15,8 +19,8 @@ use demi_protocol::control::{
 };
 use demi_protocol::daemon::{
     DirectorCreateParams, Disposition, EligibleParams, Empty, IdParams, InterruptResult, NoEffect,
-    Notification, RequestsListParams, ResumeParams, RpcError, SendMode, SpawnResult, StopMode,
-    SubscribeParams, TREE_ELIGIBILITY_CAPABILITY, TREE_PARK_CAPABILITY,
+    Notification, RequestsListParams, RespondParams, ResumeParams, RpcError, SendMode, SendParams,
+    SpawnResult, StopMode, SubscribeParams, TREE_ELIGIBILITY_CAPABILITY, TREE_PARK_CAPABILITY,
     TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams, UnparkResult, method,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
@@ -28,7 +32,7 @@ use demi_tui::{
     BoardRead, BoardReadResult, OperationError, OperationResult, TreeOperation, TreeReceipt,
 };
 
-use crate::client::{CallError, CallResult};
+use crate::client::{CallError, CallResult, inherited_agent_id};
 use crate::{Client, attach, review::ReviewSlot};
 
 #[cfg(test)]
@@ -88,6 +92,15 @@ impl TuiHost {
     }
 }
 
+fn require_owner_authority(client: &Client, paths: &Paths) -> CallResult<()> {
+    if inherited_agent_id(paths).is_some() || !client.has_capability(AUTHORITY_CAPABILITY) {
+        return Err(CallError::not_attempted(
+            "Owner project authority unavailable on this connection",
+        ));
+    }
+    Ok(())
+}
+
 fn require_lead_replies(client: &Client) -> CallResult<()> {
     if !client.has_capability(project::CAPABILITY) {
         return Err(CallError::not_attempted(
@@ -95,6 +108,16 @@ fn require_lead_replies(client: &Client) -> CallResult<()> {
         ));
     }
     Ok(())
+}
+
+fn require_topics(client: &Client) -> CallResult<()> {
+    if client.has_capability(demi_protocol::topics::TOPICS_CAPABILITY) {
+        Ok(())
+    } else {
+        Err(CallError::not_attempted(
+            "This daemon does not support Project Desk discussions and updates",
+        ))
+    }
 }
 
 fn require_quiet_chat(client: &Client) -> CallResult<()> {
@@ -126,9 +149,69 @@ impl TuiReceiptTransport {
 }
 
 impl demi_tui::ReceiptTransport for TuiReceiptTransport {
+    fn topic_send(
+        &self,
+        params: demi_protocol::topics::TopicSendParams,
+    ) -> OperationResult<Disposition> {
+        let mut client = self.connect()?;
+        require_topics(&client).map_err(operation_error)?;
+        client
+            .request(
+                demi_protocol::daemon::method::PROJECT_TOPIC_SEND,
+                &params,
+                "decode discussion send receipt",
+            )
+            .map_err(operation_error)
+    }
+
     fn send(&self, id: AgentId, text: String, mode: SendMode) -> OperationResult<Disposition> {
         let mut client = self.connect()?;
         client.send(id, text, mode).map_err(operation_error)
+    }
+
+    fn send_with_authority(
+        &self,
+        id: AgentId,
+        text: String,
+        mode: SendMode,
+        authority: Option<AuthorityFence>,
+    ) -> OperationResult<Disposition> {
+        if authority.is_none() {
+            return self.send(id, text, mode);
+        }
+        let mut client = self.connect()?;
+        require_owner_authority(&client, &self.0).map_err(operation_error)?;
+        client
+            .request(
+                method::AGENTS_SEND,
+                &AuthorityParams {
+                    target: SendParams {
+                        id,
+                        text,
+                        mode,
+                        origin: None,
+                    },
+                    authority,
+                },
+                "decode fenced send result",
+            )
+            .map_err(operation_error)
+    }
+
+    fn project_take(&self, params: TakeParams) -> OperationResult<TransferReceipt> {
+        let mut client = self.connect()?;
+        require_owner_authority(&client, &self.0).map_err(operation_error)?;
+        client
+            .request(method::PROJECT_TAKE, &params, "decode takeover receipt")
+            .map_err(operation_error)
+    }
+
+    fn project_handback(&self, params: HandbackParams) -> OperationResult<TransferReceipt> {
+        let mut client = self.connect()?;
+        require_owner_authority(&client, &self.0).map_err(operation_error)?;
+        client
+            .request(method::PROJECT_HANDBACK, &params, "decode handback receipt")
+            .map_err(operation_error)
     }
 
     fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult> {
@@ -244,16 +327,28 @@ impl demi_tui::Host for TuiHost {
         let primary = self.rpc(Client::director_ensure)?;
         let agents = self.rpc(Client::agents)?;
         let requests = self.rpc(|c| c.requests(RequestsListParams::default()))?;
-        let notification_settings = self
-            .client
-            .as_ref()
-            .expect("RPC connected")
-            .notification_settings();
+        let client = self.client.as_ref().expect("RPC connected");
         Ok(demi_tui::Snapshot {
             agents,
             primary_director_id: Some(primary.id),
             requests,
-            notification_settings,
+            notification_settings: client.notification_settings(),
+            project_authority_available: require_owner_authority(client, &self.paths).is_ok(),
+        })
+    }
+
+    fn project_authority(
+        &mut self,
+        params: ProjectAuthorityParams,
+    ) -> Result<ProjectAuthorityResult> {
+        let paths = self.paths.clone();
+        self.rpc(|client| {
+            require_owner_authority(client, &paths)?;
+            client.request(
+                method::PROJECT_AUTHORITY,
+                &params,
+                "decode project authority",
+            )
         })
     }
 
@@ -328,6 +423,59 @@ impl demi_tui::Host for TuiHost {
                 },
                 "decode new lead replies",
             )
+        })
+    }
+
+    fn desk_read(&mut self, request: demi_tui::DeskRead) -> Result<demi_tui::DeskReadResult> {
+        use demi_protocol::daemon::method::*;
+        use demi_tui::{DeskRead as Q, DeskReadResult as R};
+        self.rpc(|c| {
+            require_topics(c)?;
+            match request {
+                Q::Updates(params) => c
+                    .request(
+                        PROJECT_UPDATE_CHECKPOINTS,
+                        &params,
+                        "decode project updates",
+                    )
+                    .map(R::Updates),
+                Q::Excerpt { params, .. } => c
+                    .request(
+                        PROJECT_LEAD_REPLY_HISTORY,
+                        &params,
+                        "decode project reply history",
+                    )
+                    .map(R::Excerpt),
+                Q::Topics(scope) => c
+                    .request(PROJECT_TOPICS, &scope, "decode project discussions")
+                    .map(R::Topics),
+                Q::History(params) => c
+                    .request(PROJECT_TOPIC_HISTORY, &params, "decode discussion history")
+                    .map(R::History),
+            }
+        })
+    }
+
+    fn desk_write(
+        &mut self,
+        request: demi_tui::DeskWrite,
+    ) -> OperationResult<demi_tui::DeskWriteResult> {
+        use demi_protocol::daemon::method::*;
+        use demi_tui::{DeskWrite as Q, DeskWriteResult as R};
+        self.operation(|c| {
+            require_topics(c)?;
+            match request {
+                Q::Acknowledge(params) => c
+                    .request(PROJECT_ACK_UPDATES, &params, "decode checkpoint receipt")
+                    .map(R::Acknowledged),
+                Q::Create(params) => c
+                    .request(
+                        PROJECT_TOPIC_CREATE,
+                        &params,
+                        "decode discussion creation receipt",
+                    )
+                    .map(R::Created),
+            }
         })
     }
 
@@ -424,6 +572,35 @@ impl demi_tui::Host for TuiHost {
     fn respond(&mut self, id: &RequestId, response: InteractionResponse) -> OperationResult<()> {
         self.operation(|c| c.respond(id.clone(), response))
             .map(drop)
+    }
+
+    fn respond_with_authority(
+        &mut self,
+        id: &RequestId,
+        response: InteractionResponse,
+        authority: Option<AuthorityFence>,
+    ) -> OperationResult<()> {
+        if authority.is_none() {
+            return self.respond(id, response);
+        }
+        let paths = self.paths.clone();
+        self.operation(|client| {
+            require_owner_authority(client, &paths)?;
+            let params = AuthorityParams {
+                target: RespondParams {
+                    request_id: id.clone(),
+                    response,
+                },
+                authority,
+            };
+            client
+                .request::<_, Empty>(
+                    method::REQUESTS_RESPOND,
+                    &params,
+                    "decode fenced request response",
+                )
+                .map(drop)
+        })
     }
 
     fn commands(&mut self, id: &AgentId) -> Result<Vec<AgentCommand>> {

@@ -185,6 +185,7 @@ fn answer(request: &ChatStateRequest, replies: Vec<LeadReply>) -> ChatState {
     ChatState {
         all_activity: false,
         blocks,
+        topic_links: Vec::new(),
         lead,
     }
 }
@@ -225,7 +226,7 @@ fn explicit(app: &mut App) -> SetChatBlockSeenParams {
 }
 
 #[test]
-fn header_and_chooser_show_grouped_new_only_on_project_leads() {
+fn header_and_desk_show_grouped_new_only_on_project_leads() {
     let mut app = rich_app("root");
     assert!(!draw(&mut app, 80, 24).contains("New"));
     app.project_new_loaded(
@@ -238,9 +239,14 @@ fn header_and_chooser_show_grouped_new_only_on_project_leads() {
     key(&mut app, KeyCode::Char(' '));
     key(&mut app, KeyCode::Char('w'));
     let view = draw(&mut app, 80, 24);
-    assert!(view.lines().any(|line| line.contains("lead New")), "{view}");
-    assert!(!view.contains("General New"));
-    assert!(!view.contains("deep New"));
+    assert!(!view.lines().next().unwrap().contains("New"), "{view}");
+    let new_rows: Vec<_> = view
+        .lines()
+        .skip(1)
+        .filter(|line| line.split_whitespace().last() == Some("New"))
+        .collect();
+    assert_eq!(new_rows.len(), 1, "{view}");
+    assert!(new_rows[0].contains("lead"), "{view}");
     assert_eq!(app.selected, Some("root".into()));
     assert!(matches!(app.project_work(), Some(Work::NewLeadReplies(_))));
 }
@@ -270,14 +276,14 @@ fn project_pill_shows_new_only_for_the_selected_subtree_or_own_general() {
             let view = draw(app, width, 24);
             let header = view.lines().next().unwrap();
             let pill = match (width, new) {
-                (10, true) => "*▾".into(),
+                (10, true) => "•▾".into(),
                 (10, false) => "P▾".into(),
                 (_, true) => format!(" New · {label} ▾ "),
                 (_, false) => format!(" {label} ▾ "),
             };
             assert!(header.contains(&pill), "{selected} at {width}: {header}");
             assert_eq!(
-                header.contains("New") || header.contains('*'),
+                header.contains("New") || header.contains('•'),
                 new,
                 "{selected} at {width}: {header}"
             );
@@ -292,7 +298,7 @@ fn project_pill_shows_new_only_for_the_selected_subtree_or_own_general() {
         ("root", "General", true),
         ("peer", "General", false),
         ("peer-lead", "peer-lead", false),
-        ("orphan", "Projects", false),
+        ("orphan", "Desk", false),
     ] {
         assert_pill(&mut app, selected, label, new);
     }
@@ -310,7 +316,7 @@ fn project_pill_shows_new_only_for_the_selected_subtree_or_own_general() {
     assert_pill(&mut app, "other", "other", false);
     assert_pill(&mut app, "root", "General", false);
     assert_pill(&mut app, "peer", "General", true);
-    assert_pill(&mut app, "orphan", "Projects", false);
+    assert_pill(&mut app, "orphan", "Desk", false);
 }
 
 #[test]
@@ -337,9 +343,17 @@ fn matching_nontruncated_reply_clears_only_with_a_painted_live_tail() {
     draw(&mut app, 80, 24);
     assert!(
         !matches!(app.project_work(), Some(Work::SeeLeadReplies(_))),
-        "chooser occludes tail"
+        "Desk occludes tail"
     );
     key(&mut app, KeyCode::Esc);
+    draw(&mut app, 80, 24);
+    assert!(
+        !matches!(app.project_work(), Some(Work::SeeLeadReplies(_))),
+        "closing a Desk view does not automatically mark progress"
+    );
+    for ch in [' ', 'c', 'l'] {
+        key(&mut app, KeyCode::Char(ch));
+    }
     draw(&mut app, 80, 24);
     let marked = receipt(&mut app);
     assert_eq!(marked.ids, ["settlement".into()]);
@@ -911,28 +925,25 @@ fn reaped_child_keeps_its_fold_but_cannot_reuse_stale_marker_paint() {
 }
 
 #[test]
-fn chat_header_names_the_current_mode_and_footer_names_the_destination() {
-    for (selected, diff) in [("root", ""), ("lead", " · diff —")] {
+fn chat_header_names_the_current_mode_after_a_preference_change() {
+    for selected in ["root", "lead"] {
         let mut app = rich_app(selected);
         app.refresh_chat();
         let request = chat_request(&mut app);
         chat_baseline(&mut app, request, vec![], false);
 
-        for (label, hint) in [("Quiet", "v all"), ("All", "v quiet")] {
+        for label in ["Quiet", "All"] {
             let contents = draw(&mut app, 110, 24);
             let mut rows = contents.lines();
-            let address = rows.next().unwrap();
-            assert!(address.contains(&format!("to {selected} ·")), "{contents}");
+            let nav = rows.next().unwrap();
             if selected == "root" {
-                assert!(address.contains(" General ▾ "), "{contents}");
+                assert!(nav.contains(" General ▾ "), "{contents}");
             }
-            assert_eq!(
-                rows.next().unwrap().trim_end(),
-                format!("{label} · idle · — · — · tokens —{diff}"),
-            );
-            let footer = rows.last().unwrap().trim_end();
-            assert_eq!(footer.rsplit(" · ").next(), Some(hint), "{contents}");
+            let address = rows.next().unwrap();
+            assert!(address.starts_with(&format!("To {selected}")), "{contents}");
+            assert!(address.trim_end().ends_with(label), "{contents}");
 
+            key(&mut app, KeyCode::Char(' '));
             key(&mut app, KeyCode::Char('v'));
             let Some(Work::SetChatPresentation(view)) = app.project_work() else {
                 panic!("expected view update");
@@ -955,6 +966,7 @@ fn viewport_and_preference_are_separate_from_message_state() {
     assert_eq!(mark.lead_receipt, None);
     app.chat_seen_done(mark, Ok(()));
     draw(&mut app, 80, 24);
+    key(&mut app, KeyCode::Char(' '));
     key(&mut app, KeyCode::Char('v'));
     let Some(Work::SetChatPresentation(view)) = app.project_work() else {
         panic!("expected view update")
@@ -962,8 +974,9 @@ fn viewport_and_preference_are_separate_from_message_state() {
     assert_eq!(view.id, "deep".into());
     app.chat_presentation_done(view, Ok(()));
     let contents = draw(&mut app, 80, 24);
-    assert!(contents.lines().nth(1).unwrap().starts_with("All ·"));
+    assert!(contents.lines().nth(1).unwrap().trim_end().ends_with("All"));
     assert!(!contents.contains("Nested agent answer"));
+    key(&mut app, KeyCode::Char(' '));
     key(&mut app, KeyCode::Char('v'));
     let Some(Work::SetChatPresentation(view)) = app.project_work() else {
         panic!("expected view update")
@@ -1184,6 +1197,7 @@ fn a_dead_command_worker_retires_a_queued_chat_view_change() {
     app.pump(&worker);
     assert!(matches!(rx.try_recv(), Ok(Work::Commands(id)) if id == "lead".into()));
     draw(&mut app, 80, 24);
+    key(&mut app, KeyCode::Char(' '));
     key(&mut app, KeyCode::Char('v'));
     assert!(app.chat_layout_write_pending());
     drop(tx);
@@ -1197,6 +1211,8 @@ fn a_dead_command_worker_retires_a_queued_chat_view_change() {
     assert!(!app.chat_all_activity());
     assert_eq!(app.editor.text(), "keep this draft");
     assert!(app.issue_origins().next().is_none());
+
+    key(&mut app, KeyCode::Char(' '));
 
     key(&mut app, KeyCode::Char('v'));
     assert!(!app.chat_layout_write_pending());
@@ -1227,7 +1243,10 @@ fn chat_mailbox_rejection_is_not_attempted_for_any_of_the_three_writes() {
                     select_latest(&mut app);
                     key(&mut app, KeyCode::Enter);
                 }
-                "chat view" => key(&mut app, KeyCode::Char('v')),
+                "chat view" => {
+                    key(&mut app, KeyCode::Char(' '));
+                    key(&mut app, KeyCode::Char('v'));
+                }
                 "seen receipt" => {}
                 _ => unreachable!(),
             }

@@ -2,30 +2,144 @@ use super::board::safe_inline;
 use super::feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
 use super::host::OperationError;
 use super::message::{RecoveryOrigin, Severity};
-use super::{
-    App, ExternalEditorTarget, Focus, INBOX_PROMPT_HEIGHT_PERCENT, InputOwner, scroll_into_view,
-};
+use super::{App, ExternalEditorTarget, Focus, InputOwner, scroll_into_view};
 use crate::editor::{self, Editor, Outcome};
 use crate::worker::{Work, Worker};
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
+use demi_protocol::acp::{
+    ElicitationMode, ElicitationPropertySchema, EnumOption, MultiSelectItems, PermissionOptionKind,
+};
 use demi_protocol::ids::{AgentId, RequestId};
-use demi_protocol::interaction::{InteractionRequest, InteractionResponse, RequestBody};
+use demi_protocol::interaction::{
+    CloseOutcome, InteractionRequest, InteractionResponse, RequestBody,
+};
 use demi_protocol::meta::DemiMeta;
 use demi_render::theme;
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use ratatui::widgets::{List, ListItem, Paragraph};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+#[derive(Default)]
+pub(super) struct FormsState {
+    source: Option<InteractionRequest>,
+    drafts: HashMap<RequestId, RequestDraft>,
+    checked: Vec<String>,
+    permission_chosen: bool,
+    review_changed: bool,
+    // Legacy CR has no release/repeat distinction. Opening or revealing a
+    // request is not consent to submit its (possibly default) answer.
+    last_review_enter: Option<Instant>,
+    ended: Option<EndedForm>,
+    archived: Vec<EndedForm>,
+    archive_index: Option<usize>,
+    sent: Option<SentAnswer>,
+    uncertain: HashSet<RequestId>,
+    retired: HashSet<RequestId>,
+}
+
+struct RequestDraft {
+    source: InteractionRequest,
+    editor: Editor,
+    is_text: bool,
+    choice: usize,
+    checked: Vec<String>,
+    permission_chosen: bool,
+    review_changed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum EndedStatus {
+    Accepted,
+    Denied,
+    Declined,
+    Expired,
+    Answered,
+    Cancelled,
+    Unavailable,
+    Closing(Option<CloseOutcome>),
+}
+
+impl EndedStatus {
+    fn confirmed_here(self) -> bool {
+        matches!(self, Self::Accepted | Self::Denied | Self::Declined)
+    }
+
+    fn explanation(self) -> &'static str {
+        match self {
+            Self::Accepted => "The answer to this request was accepted.",
+            Self::Denied => "The denial of this permission was accepted.",
+            Self::Declined => "The request was declined without an answer.",
+            Self::Answered => {
+                "The request closed as answered. Who answered and what they chose are not shown."
+            }
+            Self::Expired => "This request no longer accepts an answer.",
+            Self::Cancelled => "This request closed without an available answer receipt.",
+            Self::Unavailable => "No matching open request. No answer receipt is available here.",
+            Self::Closing(_) => {
+                "The request closed before our answer receipt arrived. Do not retry."
+            }
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Accepted => "Answer accepted",
+            Self::Denied => "Permission denied",
+            Self::Declined => "Declined · no answer",
+            Self::Expired => "Request expired",
+            Self::Answered => "Already answered",
+            Self::Cancelled => "Request cancelled",
+            Self::Unavailable => "Request no longer open",
+            Self::Closing(_) => "Request closed · checking answer receipt",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct EndedForm {
+    source: InteractionRequest,
+    status: EndedStatus,
+    text: String,
+    revision: u64,
+}
+
+struct SentAnswer {
+    source: InteractionRequest,
+    status: EndedStatus,
+}
 
 /// Rows PageUp/PageDown scroll a request's prompt.
 const PROMPT_PAGE_ROWS: u16 = 3;
+// Like the issue reader, fence bursts, not slow repeats indistinguishable
+// from deliberate taps in legacy terminals.
+pub(super) const LEGACY_REVIEW_QUIET: Duration = Duration::from_secs(1);
 
-/// alt+←/→ step to the previous or next request.
+fn close_status(outcome: CloseOutcome) -> EndedStatus {
+    match outcome {
+        CloseOutcome::Answered => EndedStatus::Answered,
+        CloseOutcome::Cancelled => EndedStatus::Cancelled,
+        CloseOutcome::Expired => EndedStatus::Expired,
+    }
+}
+
+fn same_request(a: &InteractionRequest, b: &InteractionRequest) -> bool {
+    a.id == b.id
+        && a.agent_id == b.agent_id
+        && a.native_id == b.native_id
+        && a.created_at == b.created_at
+}
+
+/// Alt+←/→ steps to the previous or next request.
 fn alt_arrow_request(key: KeyEvent) -> Option<isize> {
-    if !key.modifiers.contains(KeyModifiers::ALT) {
+    if key.modifiers != KeyModifiers::ALT {
         return None;
     }
     match key.code {
@@ -37,10 +151,13 @@ fn alt_arrow_request(key: KeyEvent) -> Option<isize> {
 
 impl App {
     pub(super) fn open_inbox(&mut self) {
-        self.prior_focus = self.focus;
+        self.direct_reset_form();
+        if self.focus != Focus::Inbox {
+            self.prior_focus = self.focus;
+        }
         self.focus = Focus::Inbox;
-        // The next draw gives Inbox the main view and redraws the separate
-        // composer. Until then, none of the old chat hit targets apply.
+        // Inbox owns the viewport. Until it paints, none of the old chat
+        // hit targets apply.
         self.hit_rects.input_rect = Rect::default();
         self.hit_rects.transcript_inner = Rect::default();
         self.hit_rects.slash_popup = None;
@@ -49,10 +166,235 @@ impl App {
         self.inbox.browse_list = false;
         self.inbox.selection_hidden = false;
         self.inbox.awaiting_custom_step = None;
+        self.inbox.forms.ended = None;
+        self.inbox.forms.archive_index = None;
+        self.inbox_enter_released();
         self.clamp_inbox();
+        self.dirty = true;
+    }
+
+    /// Open a request from Desk, Updates or Direct, never the current row as
+    /// a fallback. Opening does not select its agent as a chat recipient.
+    pub(super) fn open_request_by_id(&mut self, id: &RequestId) -> bool {
+        let Some(index) = self.inbox.requests.iter().position(|r| &r.id == id) else {
+            self.notice(Severity::Warning, "That request is no longer open");
+            return false;
+        };
+        if self.focus != Focus::Inbox {
+            self.open_inbox();
+        }
+        self.inbox.forms.ended = None;
+        self.inbox.forms.archive_index = None;
+        self.inbox_enter_released();
+        self.inbox.awaiting_custom_step = None;
+        self.inbox.browse_list = false;
+        self.inbox.browse_choices = false;
+        self.inbox.selection_hidden = false;
+        self.direct_reset_form();
+        self.select_inbox_request(index);
+        self.inbox.detail_open = true;
+        self.dirty = true;
+        true
+    }
+
+    pub(super) fn inbox_detail_id(&self) -> Option<&RequestId> {
+        (self.focus == Focus::Inbox && self.inbox.detail_open && self.inbox.forms.ended.is_none())
+            .then_some(self.inbox.request.as_ref())
+            .flatten()
+    }
+
+    pub(super) fn inbox_review_enter(&mut self, now: Instant) {
+        self.inbox.forms.last_review_enter = Some(now);
+    }
+
+    pub(super) fn inbox_enter_released(&mut self) {
+        self.inbox.forms.last_review_enter = None;
+    }
+
+    pub(super) fn inbox_enter_waits(&mut self, now: Instant) -> bool {
+        let Some(last) = self.inbox.forms.last_review_enter.take() else {
+            return false;
+        };
+        if now.saturating_duration_since(last) >= LEGACY_REVIEW_QUIET {
+            return false;
+        }
+        self.inbox_review_enter(now);
+        if let Some(id) = self.inbox.request.clone() {
+            self.inbox_issue(&id, "Pause or release Enter, then answer.");
+        }
+        true
+    }
+
+    pub(super) fn exit_request_drafts(&self) -> Vec<(String, String)> {
+        let forms = &self.inbox.forms;
+        let label = |request: &InteractionRequest| {
+            format!("{} · answer", self.agent_label(&request.agent_id, 18))
+        };
+        let active = forms.source.as_ref();
+        let mut work: Vec<_> = forms
+            .drafts
+            .iter()
+            .filter(|(id, draft)| {
+                active.is_none_or(|r| &r.id != *id)
+                    && (!draft.editor.text().is_empty()
+                        || !draft.checked.is_empty()
+                        || draft.choice != 0
+                        || draft.permission_chosen)
+            })
+            .map(|(id, draft)| (format!("answer:{}", id.0), label(&draft.source)))
+            .collect();
+        if let Some(source) = active
+            && (!self.inbox.editor.text().is_empty()
+                || !forms.checked.is_empty()
+                || self.inbox.choice_index != 0
+                || forms.permission_chosen)
+        {
+            work.push((format!("answer:{}", source.id.0), label(source)));
+        }
+        work.extend(forms.archived.iter().map(|saved| {
+            (
+                format!("saved answer:{}", saved.source.id.0),
+                label(&saved.source),
+            )
+        }));
+        work
+    }
+
+    pub(super) fn inbox_request_retired(&self, id: &RequestId) -> bool {
+        self.inbox.forms.retired.contains(id)
+    }
+
+    pub(super) fn close_inbox_request(
+        &mut self,
+        agent: &AgentId,
+        id: &RequestId,
+        outcome: CloseOutcome,
+    ) {
+        if let Some(saved) = self
+            .inbox
+            .forms
+            .archived
+            .iter_mut()
+            .find(|saved| &saved.source.id == id && &saved.source.agent_id == agent)
+        {
+            saved.status = close_status(outcome);
+            if self
+                .inbox
+                .forms
+                .ended
+                .as_ref()
+                .is_some_and(|e| e.source.id == *id)
+                && self.inbox.forms.archive_index.is_some()
+            {
+                self.inbox.forms.ended = Some(saved.clone());
+            }
+            self.dirty = true;
+        }
+        if self
+            .inbox
+            .forms
+            .drafts
+            .get(id)
+            .is_some_and(|draft| &draft.source.agent_id == agent)
+        {
+            self.archive_inactive_answer(id, close_status(outcome));
+        }
+        if !self
+            .inbox
+            .requests
+            .iter()
+            .any(|r| &r.id == id && &r.agent_id == agent)
+        {
+            // A fresh snapshot can overtake its close push.
+            if let Some(ended) = self.inbox.forms.ended.as_mut()
+                && &ended.source.id == id
+                && &ended.source.agent_id == agent
+            {
+                match ended.status {
+                    EndedStatus::Unavailable => ended.status = close_status(outcome),
+                    EndedStatus::Closing(None) => {
+                        ended.status = EndedStatus::Closing(Some(outcome))
+                    }
+                    _ => return,
+                }
+                self.dirty = true;
+            }
+            return;
+        }
+        self.inbox.forms.retired.insert(id.clone());
+        self.inbox.forms.uncertain.remove(id);
+        self.inbox.requests.retain(|r| &r.id != id);
+        self.invalidate_desk_paint();
+        self.retire_stale_inbox_submission();
+        if outcome == CloseOutcome::Expired {
+            self.inbox
+                .awaiting_custom_step
+                .take_if(|(_, from)| from == id);
+        }
+        if self.inbox.request.as_ref() == Some(id) && self.inbox.awaiting_custom_step.is_none() {
+            let status = if self
+                .inbox
+                .forms
+                .sent
+                .as_ref()
+                .is_some_and(|sent| &sent.source.id == id)
+            {
+                EndedStatus::Closing(Some(outcome))
+            } else {
+                close_status(outcome)
+            };
+            self.end_inbox_form(status, false);
+        }
+        self.clamp_inbox();
+        self.dirty = true;
+    }
+
+    fn end_inbox_form(&mut self, status: EndedStatus, clear_sent_text: bool) {
+        if self.focus == Focus::Inbox
+            && self.inbox.detail_open
+            && let Some(source) = self.inbox.forms.source.clone()
+            && self
+                .inbox
+                .forms
+                .ended
+                .as_ref()
+                .is_none_or(|ended| ended.source.id == source.id)
+        {
+            let text = if clear_sent_text || !self.selected_form().is_some_and(|f| f.is_text) {
+                String::new()
+            } else {
+                self.inbox.editor.text()
+            };
+            self.inbox.forms.ended = Some(EndedForm {
+                source,
+                status,
+                text,
+                revision: self.inbox.revision,
+            });
+        }
+    }
+
+    /// A reply staged behind another command has not been sent yet. Drop it
+    /// if the exact open request changed before the worker received it.
+    fn retire_stale_inbox_submission(&mut self) {
+        if let Some(Work::Respond { id, .. }) = &self.pending
+            && let Some(sent) = &self.inbox.forms.sent
+            && &sent.source.id == id
+            && !self.inbox.requests.contains(&sent.source)
+        {
+            let (agent, id) = (sent.source.agent_id.clone(), id.clone());
+            self.pending = None;
+            self.clear_mutation_progress();
+            self.answer_failed(
+                agent,
+                id,
+                OperationError::NotAttempted("Request changed or closed".into()),
+            );
+        }
     }
 
     pub(super) fn clamp_inbox(&mut self) {
+        self.retire_stale_inbox_submission();
         let successor = self
             .inbox
             .awaiting_custom_step
@@ -64,7 +406,7 @@ impl App {
                         && request_meta(request).continues_request.as_ref() == Some(from)
                 })
             });
-        self.inbox.index = successor
+        let index = successor
             .or_else(|| {
                 self.inbox
                     .request
@@ -72,27 +414,110 @@ impl App {
                     .and_then(|id| self.inbox.requests.iter().position(|r| &r.id == id))
             })
             .unwrap_or(0);
-        self.refresh_form();
-        let identity = self
+        let selected_closed = self
             .inbox
-            .requests
-            .get(self.inbox.index)
-            .map(|r| r.id.clone());
-        if identity != self.inbox.request {
-            self.reset_inbox_editor();
+            .forms
+            .source
+            .as_ref()
+            .is_some_and(|source| !self.inbox.requests.iter().any(|r| same_request(r, source)));
+        if selected_closed
+            && successor.is_none()
+            && self.inbox.awaiting_custom_step.is_none()
+            && self.inbox.forms.ended.is_none()
+        {
+            let sent = self
+                .inbox
+                .forms
+                .sent
+                .as_ref()
+                .is_some_and(|sent| Some(&sent.source.id) == self.inbox.request.as_ref());
+            self.end_inbox_form(
+                if sent {
+                    EndedStatus::Closing(None)
+                } else {
+                    EndedStatus::Unavailable
+                },
+                false,
+            );
         }
-        self.inbox.choice_index = self.selected_form().map_or(0, |form| {
-            if successor.is_some() {
-                form.custom_choice.unwrap_or(0)
-            } else {
-                self.inbox
-                    .choice_index
-                    .min(form.choices.len().saturating_sub(1))
-            }
-        });
+        // Keep the originating request pinned during the provider's gap.
+        // A list fallback is not proof of the expected continuation.
+        if successor.is_some() || self.inbox.awaiting_custom_step.is_none() {
+            self.select_inbox_request(index);
+        }
+        let retired: Vec<_> = self
+            .inbox
+            .forms
+            .drafts
+            .iter()
+            .filter(|(_, draft)| {
+                !self
+                    .inbox
+                    .requests
+                    .iter()
+                    .any(|r| same_request(r, &draft.source))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in retired {
+            self.archive_inactive_answer(&id, EndedStatus::Unavailable);
+        }
         if successor.is_some() {
             self.inbox.awaiting_custom_step = None;
+            self.inbox.forms.ended = None;
+            self.inbox.choice_index = self
+                .selected_form()
+                .and_then(|f| f.custom_choice)
+                .unwrap_or(0);
             self.inbox.detail_open = true;
+            self.inbox_review_enter(Instant::now());
+        }
+    }
+
+    pub(super) fn end_custom_answer_wait(&mut self) {
+        if self.inbox.awaiting_custom_step.take().is_none() {
+            return;
+        }
+        // The caller has evidence the provider's custom step ended, but no
+        // evidence for a successor. The next request can only open from list.
+        self.inbox.detail_open = false;
+        self.inbox_enter_released();
+        self.clamp_inbox();
+        self.dirty = true;
+    }
+
+    fn archive_inactive_answer(&mut self, id: &RequestId, status: EndedStatus) {
+        if let Some(draft) = self
+            .inbox
+            .forms
+            .drafts
+            .remove(id)
+            .filter(|draft| draft.is_text)
+        {
+            let text = draft.editor.text();
+            if !text.is_empty() {
+                self.inbox.forms.archived.push(EndedForm {
+                    source: draft.source,
+                    status,
+                    text,
+                    revision: 0,
+                });
+            }
+        }
+    }
+
+    fn open_saved_answer(&mut self) {
+        let len = self.inbox.forms.archived.len();
+        if len != 0 {
+            let index = self
+                .inbox
+                .forms
+                .archive_index
+                .map_or(len - 1, |i| (i + len - 1) % len);
+            self.inbox.forms.archive_index = Some(index);
+            self.inbox.forms.ended = self.inbox.forms.archived.get(index).cloned();
+            self.inbox.detail_open = true;
+            self.dirty = true;
         }
     }
 
@@ -113,38 +538,88 @@ impl App {
         if next == self.inbox.index {
             return;
         }
-        self.inbox.index = next;
-        self.inbox.choice_index = 0;
-        self.refresh_form();
-        self.reset_inbox_editor();
+        self.inbox.forms.ended = None;
+        self.select_inbox_request(next);
     }
 
-    pub(super) fn reset_inbox_editor(&mut self) {
-        self.inbox.request = self
-            .inbox
-            .requests
-            .get(self.inbox.index)
-            .map(|r| r.id.clone());
+    fn select_inbox_request(&mut self, index: usize) {
+        self.inbox.index = index;
+        let next = self.inbox.requests.get(index);
+        let previous = self.inbox.forms.source.as_ref();
+        if next == previous {
+            return;
+        }
+        let next = next.cloned();
+        self.inbox_enter_released();
+        let previous = self.inbox.forms.source.take();
+        let new_form = next.as_ref().map(RequestForm::from_request).map(Arc::new);
+        let old_form = std::mem::replace(&mut self.inbox.form, new_form);
+        if let Some(source) = previous
+            && self.inbox.requests.iter().any(|r| same_request(r, &source))
+        {
+            let mut editor = std::mem::take(&mut self.inbox.editor);
+            editor.finish_edit();
+            self.inbox.forms.drafts.insert(
+                source.id.clone(),
+                RequestDraft {
+                    source,
+                    editor,
+                    is_text: old_form.is_some_and(|f| f.is_text),
+                    choice: self.inbox.choice_index,
+                    checked: std::mem::take(&mut self.inbox.forms.checked),
+                    permission_chosen: self.inbox.forms.permission_chosen,
+                    review_changed: self.inbox.forms.review_changed,
+                },
+            );
+        }
+        let draft = next
+            .as_ref()
+            .and_then(|r| self.inbox.forms.drafts.remove(&r.id))
+            .filter(|d| next.as_ref().is_some_and(|r| same_request(r, &d.source)));
+        self.inbox.request = next.as_ref().map(|r| r.id.clone());
+        self.inbox.forms.source = next;
         self.inbox.revision += 1;
-        self.inbox.choice_index = 0;
         self.inbox.request_issue = None;
+        self.inbox.selection_hidden = false;
         self.inbox.choice_scroll = 0;
         self.inbox.browse_choices = false;
         self.inbox.prompt_scroll = 0;
-        self.inbox.editor = self
-            .selected_form()
-            .and_then(|form| form.initial_text.clone())
+        let form = self.selected_form();
+        self.inbox.editor = form
             .as_deref()
+            .and_then(|f| f.initial_text.as_deref())
             .map(Editor::new)
             .unwrap_or_default();
+        self.inbox.choice_index = form.as_deref().and_then(|f| f.reject_choice).unwrap_or(0);
+        self.inbox.forms.checked = form
+            .as_deref()
+            .and_then(|f| f.multiple.as_ref())
+            .map(|m| m.default.clone())
+            .unwrap_or_default();
+        self.inbox.forms.permission_chosen =
+            form.as_deref().is_some_and(|f| f.reject_choice.is_some());
+        self.inbox.forms.review_changed = false;
+        if let Some(draft) = draft {
+            let same_form = Some(&draft.source) == self.inbox.forms.source.as_ref();
+            if same_form || (draft.is_text && form.as_deref().is_some_and(|f| f.is_text)) {
+                self.inbox.editor = draft.editor;
+            }
+            if same_form {
+                self.inbox.choice_index = draft.choice;
+                self.inbox.forms.checked = draft.checked;
+                self.inbox.forms.permission_chosen = draft.permission_chosen;
+            }
+            self.inbox.forms.review_changed = !same_form || draft.review_changed;
+        }
     }
 
     pub(super) fn inbox_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
         if matches!(key.code, CrosstermKeyCode::Tab | CrosstermKeyCode::BackTab)
             && self.shared_key(key)
         {
-            if key.code == CrosstermKeyCode::Tab {
+            if self.focus != Focus::Inbox {
                 self.inbox.awaiting_custom_step = None;
+                self.inbox.forms.ended = None;
             }
             return;
         }
@@ -203,11 +678,19 @@ impl App {
         self.inbox.selection_hidden = false;
         self.inbox.browse_choices = false;
         self.inbox.awaiting_custom_step = None;
-        if self.inbox.detail_open {
-            self.inbox.detail_open = false;
-        } else {
+        self.direct_reset_form();
+        self.inbox_enter_released();
+        let archived = self.inbox.forms.archive_index.take().is_some();
+        let ended = self.inbox.forms.ended.take().is_some();
+        if !self.inbox.detail_open
+            || (ended
+                && !archived
+                && self.inbox.requests.is_empty()
+                && self.inbox.forms.archived.is_empty())
+        {
             self.focus = self.prior_focus;
         }
+        self.inbox.detail_open = false;
     }
 
     fn inbox_list_key(&mut self, key: KeyEvent) {
@@ -217,18 +700,44 @@ impl App {
         match key.code {
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.change_request(-1),
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => self.change_request(1),
+            CrosstermKeyCode::Char('r')
+                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
+            {
+                self.open_saved_answer()
+            }
             CrosstermKeyCode::Enter
                 if key.kind != KeyEventKind::Repeat
                     && !self.inbox.requests.is_empty()
                     && !self.reveal_inbox_selection() =>
             {
-                self.inbox.detail_open = true;
+                if let Some(request) = self.inbox.requests.get(self.inbox.index) {
+                    self.open_request_by_id(&request.id.clone());
+                }
             }
             _ => {}
         }
     }
 
     fn inbox_detail_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
+        if let Some(ended) = &self.inbox.forms.ended {
+            if key.kind == KeyEventKind::Press {
+                match key.code {
+                    CrosstermKeyCode::Char('y')
+                        if !ended.text.is_empty() && key.modifiers.is_empty() =>
+                    {
+                        self.yank(ended.text.clone());
+                    }
+                    CrosstermKeyCode::Char('r')
+                        if self.inbox.forms.archive_index.is_some() && key.modifiers.is_empty() =>
+                    {
+                        self.open_saved_answer()
+                    }
+                    CrosstermKeyCode::Esc => self.inbox_escape(),
+                    _ => {}
+                }
+            }
+            return;
+        }
         if self.inbox.awaiting_custom_step.is_some() {
             // Do not route text typed during the RPC gap to another request.
             self.inbox_common_key(key);
@@ -273,7 +782,9 @@ impl App {
             _ => None,
         };
         if let Some(step) = alt_arrow_request(key).or(bracket) {
-            self.change_request(step);
+            if press {
+                self.change_request(step);
+            }
             return;
         }
         if !text_form && self.shared_key(key) {
@@ -284,15 +795,42 @@ impl App {
             return;
         };
 
+        if press && key.code == CrosstermKeyCode::Enter {
+            let now = Instant::now();
+            if self.reveal_inbox_selection() {
+                self.inbox_review_enter(now);
+                return;
+            }
+            if self.inbox_enter_waits(now) {
+                return;
+            }
+        }
         if text_form {
             let before = self.inbox.editor.text();
             let outcome = self.inbox.editor.handle_key(key);
             if before != self.inbox.editor.text() {
+                if press {
+                    self.inbox_enter_released();
+                }
                 self.inbox.request_issue = None;
                 self.inbox.revision += 1;
             }
+            if press
+                && matches!(
+                    key.code,
+                    CrosstermKeyCode::Left
+                        | CrosstermKeyCode::Right
+                        | CrosstermKeyCode::Up
+                        | CrosstermKeyCode::Down
+                )
+            {
+                self.inbox_enter_released();
+                self.dirty = true;
+            }
             match outcome {
-                Outcome::Submit(_) if press => self.answer_inbox(false),
+                Outcome::Submit(_) if press && !self.reveal_inbox_selection() => {
+                    self.answer_inbox(false)
+                }
                 Outcome::Submit(_) => {}
                 Outcome::Escape => self.inbox_escape(),
                 Outcome::ExternalEditor => {
@@ -308,29 +846,56 @@ impl App {
         }
 
         match key.code {
-            CrosstermKeyCode::Char('x') if press => self.answer_inbox(true),
+            CrosstermKeyCode::Char('x') if press && key.modifiers.is_empty() => {
+                self.answer_inbox(true)
+            }
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
+                if press {
+                    self.inbox_enter_released();
+                }
                 self.inbox.browse_choices = false;
                 if !form.choices.is_empty() {
-                    self.inbox.choice_index = (self.inbox.choice_index + 1) % form.choices.len();
+                    if !form.permission || self.inbox.forms.permission_chosen {
+                        self.inbox.choice_index =
+                            (self.inbox.choice_index + 1) % form.choices.len();
+                    }
+                    self.inbox.forms.permission_chosen = true;
                 }
             }
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => {
+                if press {
+                    self.inbox_enter_released();
+                }
                 self.inbox.browse_choices = false;
                 if !form.choices.is_empty() {
-                    self.inbox.choice_index =
-                        (self.inbox.choice_index + form.choices.len() - 1) % form.choices.len();
+                    if !form.permission || self.inbox.forms.permission_chosen {
+                        self.inbox.choice_index =
+                            (self.inbox.choice_index + form.choices.len() - 1) % form.choices.len();
+                    }
+                    self.inbox.forms.permission_chosen = true;
                 }
             }
-            CrosstermKeyCode::Char('y') if press && form.boolean => {
-                self.inbox.choice_index = 0;
-                self.answer_inbox(false);
+            CrosstermKeyCode::Char('y') if press && form.boolean && key.modifiers.is_empty() => {
+                if !self.reveal_inbox_selection() {
+                    self.inbox.choice_index = 0;
+                    self.answer_inbox(false);
+                }
             }
-            CrosstermKeyCode::Char('n') if press && form.boolean => {
-                self.inbox.choice_index = 1;
-                self.answer_inbox(false);
+            CrosstermKeyCode::Char('n') if press && form.boolean && key.modifiers.is_empty() => {
+                if !self.reveal_inbox_selection() {
+                    self.inbox.choice_index = 1;
+                    self.answer_inbox(false);
+                }
             }
-            CrosstermKeyCode::Enter if press => {
+            CrosstermKeyCode::Char(' ')
+                if press && key.modifiers.is_empty() && form.multiple.is_some() =>
+            {
+                if !self.reveal_inbox_selection() {
+                    self.toggle_inbox_option(&form);
+                    self.inbox_enter_released();
+                }
+            }
+            CrosstermKeyCode::Enter if press && key.modifiers.is_empty() => {
                 if !self.reveal_inbox_selection() {
                     self.answer_inbox(false);
                 }
@@ -341,14 +906,72 @@ impl App {
         }
     }
 
+    pub(super) fn inbox_actionable_request(&self) -> Option<&InteractionRequest> {
+        if self.inbox.forms.ended.is_some()
+            || self.inbox.awaiting_custom_step.is_some()
+            || self.inbox.selection_hidden
+        {
+            return None;
+        }
+        self.inbox.requests.get(self.inbox.index)
+    }
+
+    pub(super) fn inbox_selection_uses_space(&self) -> bool {
+        self.focus == Focus::Inbox
+            && self.inbox.detail_open
+            && self.inbox.forms.ended.is_none()
+            && self.selected_form().is_some_and(|f| f.multiple.is_some())
+    }
+
+    fn toggle_inbox_option(&mut self, form: &RequestForm) {
+        let Some(value) = form
+            .choices
+            .get(self.inbox.choice_index)
+            .and_then(|c| c.value.as_str())
+        else {
+            return;
+        };
+        let checked = &mut self.inbox.forms.checked;
+        if let Some(i) = checked.iter().position(|v| v == value) {
+            checked.remove(i);
+        } else {
+            checked.push(value.to_owned());
+        }
+        self.inbox.request_issue = None;
+        self.inbox.revision += 1;
+    }
+
     pub(super) fn answer_inbox(&mut self, cancel: bool) {
-        if self.inbox.awaiting_custom_step.is_some() {
+        if self.inbox.awaiting_custom_step.is_some() || self.inbox.forms.ended.is_some() {
             return;
         }
-        let Some(request) = self.inbox.requests.get(self.inbox.index) else {
+        let Some(request) = self
+            .inbox
+            .requests
+            .get(self.inbox.index)
+            .filter(|r| Some(*r) == self.inbox.forms.source.as_ref())
+        else {
             return;
         };
         let request_id = request.id.clone();
+        if self.inbox.forms.uncertain.contains(&request_id)
+            || self.inbox_request_retired(&request_id)
+        {
+            self.inbox_issue(
+                &request_id,
+                "Answer not confirmed; inspect Issues. No retry sent.",
+            );
+            return;
+        }
+        if self
+            .inbox
+            .forms
+            .sent
+            .as_ref()
+            .is_some_and(|sent| sent.source.id == request_id)
+        {
+            return;
+        }
         if !self.command_worker_open() {
             self.answer_failed(
                 request.agent_id.clone(),
@@ -364,8 +987,45 @@ impl App {
             self.inbox_issue(&request_id, "Unsupported request kind");
             return;
         };
-        let answer = if form.is_text {
+        if !cancel && std::mem::take(&mut self.inbox.forms.review_changed) {
+            self.inbox_issue(&request_id, "Request changed; review it before answering");
+            return;
+        }
+        if !cancel && form.permission && !self.inbox.forms.permission_chosen {
+            self.inbox_issue(&request_id, "Choose a permission option with ↑ or ↓ first");
+            return;
+        }
+        let answer = if cancel {
+            Value::Null
+        } else if form.is_text {
             json!(self.inbox.editor.text())
+        } else if let Some(multiple) = &form.multiple {
+            let checked = &self.inbox.forms.checked;
+            let count = checked.len() as u64;
+            if count < multiple.min {
+                self.inbox_issue(
+                    &request_id,
+                    format!("Select at least {} options", multiple.min),
+                );
+                return;
+            }
+            if let Some(max) = multiple.max
+                && count > max
+            {
+                self.inbox_issue(&request_id, format!("Select at most {max} options"));
+                return;
+            }
+            Value::Array(
+                form.choices
+                    .iter()
+                    .filter(|c| {
+                        c.value
+                            .as_str()
+                            .is_some_and(|v| checked.iter().any(|s| s == v))
+                    })
+                    .map(|c| c.value.clone())
+                    .collect(),
+            )
         } else {
             form.choices
                 .get(self.inbox.choice_index)
@@ -380,12 +1040,29 @@ impl App {
                 } else {
                     !cancel && form.custom_choice == Some(self.inbox.choice_index)
                 };
+                let source = request.clone();
+                let Some(authority) = self.direct_answer_fence(&agent_id, &request_id) else {
+                    return;
+                };
                 if self.queue(Work::Respond {
                     agent: agent_id.clone(),
                     id: request_id.clone(),
                     response,
                     revision: self.inbox.revision,
+                    authority,
                 }) {
+                    let status = if cancel {
+                        EndedStatus::Declined
+                    } else if form
+                        .choices
+                        .get(self.inbox.choice_index)
+                        .is_some_and(|c| c.rejects_permission)
+                    {
+                        EndedStatus::Denied
+                    } else {
+                        EndedStatus::Accepted
+                    };
+                    self.inbox.forms.sent = Some(SentAnswer { source, status });
                     self.inbox.request_issue = None;
                     if expects_successor {
                         self.inbox.awaiting_custom_step = Some((agent_id, request_id));
@@ -396,10 +1073,70 @@ impl App {
         }
     }
 
+    pub(super) fn answer_succeeded(&mut self, agent: AgentId, id: RequestId, revision: u64) {
+        let status = self
+            .inbox
+            .forms
+            .sent
+            .take_if(|sent| sent.source.id == id && sent.source.agent_id == agent)
+            .map_or(EndedStatus::Accepted, |sent| sent.status);
+        self.inbox.forms.retired.insert(id.clone());
+        self.inbox.forms.uncertain.remove(&id);
+        self.inbox.forms.drafts.remove(&id);
+        let sent_draft_current =
+            self.inbox.request.as_ref() == Some(&id) && revision == self.inbox.revision;
+        if let Some(ended) = self.inbox.forms.ended.as_mut()
+            && ended.source.id == id
+        {
+            ended.status = status;
+            if ended.revision == revision {
+                ended.text.clear();
+            }
+        }
+        let expects_successor = self
+            .inbox
+            .awaiting_custom_step
+            .as_ref()
+            .is_some_and(|(owner, from)| *owner == agent && *from == id);
+        if self.inbox.request.as_ref() == Some(&id) && !expects_successor {
+            self.end_inbox_form(status, sent_draft_current);
+        }
+        self.inbox.requests.retain(|r| r.id != id);
+        if self.inbox.forms.ended.is_none() && !expects_successor {
+            self.notice(Severity::Info, status.label());
+        }
+        self.clamp_inbox();
+        self.dirty = true;
+    }
+
     pub(super) fn answer_failed(&mut self, agent: AgentId, id: RequestId, error: OperationError) {
         self.inbox
+            .forms
+            .sent
+            .take_if(|sent| sent.source.id == id && sent.source.agent_id == agent);
+        if let Some(ended) = self.inbox.forms.ended.as_mut()
+            && ended.source.id == id
+            && let EndedStatus::Closing(outcome) = ended.status
+        {
+            ended.status = outcome.map_or(EndedStatus::Unavailable, close_status);
+        }
+        if self
+            .inbox
             .awaiting_custom_step
-            .take_if(|(owner, from)| *owner == agent && *from == id);
+            .as_ref()
+            .is_some_and(|(owner, from)| *owner == agent && *from == id)
+        {
+            if self
+                .inbox
+                .requests
+                .iter()
+                .any(|r| r.agent_id == agent && r.id == id)
+            {
+                self.inbox.awaiting_custom_step = None;
+            } else {
+                self.end_custom_answer_wait();
+            }
+        }
         match error {
             OperationError::NotAttempted(error) => {
                 self.inbox_issue(&id, format!("Answer not attempted: {error}"));
@@ -408,6 +1145,7 @@ impl App {
                 self.inbox_issue(&id, format!("Answer refused: {error}"));
             }
             OperationError::Unconfirmed(error) => {
+                self.inbox.forms.uncertain.insert(id.clone());
                 let name = self.agent_name(&agent);
                 self.recovery(
                     RecoveryOrigin::Answer(agent, id.clone()),
@@ -439,18 +1177,9 @@ impl App {
         self.inbox.form.clone()
     }
 
-    /// Converts the selected request once, whenever the selection or the
-    /// request set changes (a snapshot can change a request in place).
-    pub(super) fn refresh_form(&mut self) {
-        self.inbox.form = self
-            .inbox
-            .requests
-            .get(self.inbox.index)
-            .map(|request| Arc::new(RequestForm::from_request(request)));
-    }
-
     pub(super) fn inbox_editor_active(&self) -> bool {
         self.inbox.detail_open
+            && self.inbox.forms.ended.is_none()
             && self.inbox.awaiting_custom_step.is_none()
             && self.selected_form().is_some_and(|form| form.is_text)
     }
@@ -463,39 +1192,92 @@ impl App {
     pub(super) fn draw_inbox_pane(
         &mut self,
         frame: &mut ratatui::Frame<'_>,
-        area: Rect,
+        mut area: Rect,
         feedback: &PaneFeedback,
     ) -> Rect {
         self.hit_rects.transcript_hidden = true;
-        let borders = if area.height <= 4 {
-            Borders::TOP | Borders::LEFT | Borders::RIGHT
+        let summary = if let Some(ended) = &self.inbox.forms.ended {
+            if ended.status.confirmed_here() {
+                "Receipt"
+            } else {
+                "Closed request"
+            }
+            .to_owned()
         } else {
-            Borders::ALL
+            format!("{} open", self.inbox.requests.len())
         };
-        let outer = Block::default()
-            .title(" Inbox ")
-            .borders(borders)
-            .border_style(theme::ATTENTION);
-        let mut inner = outer.inner(area);
-        frame.render_widget(outer, area);
-        let required = if self.inbox.detail_open { 2 } else { 1 };
-        let notice = feedback.draw_strip(frame, &mut inner, required);
-        if !self.inbox.detail_open {
-            self.draw_inbox_list(frame, inner);
+        let header = take_rows(&mut area, 1);
+        frame.render_widget(
+            Paragraph::new(" Inbox ").style(theme::FOOTER_BADGE.bold()),
+            header,
+        );
+        if header.width as usize >= summary.len() + 6 {
+            let summary_area = Rect::new(
+                header.right() - summary.len() as u16,
+                header.y,
+                summary.len() as u16,
+                header.height,
+            );
+            frame.render_widget(Paragraph::new(summary).style(theme::MUTED), summary_area);
+        }
+        if area.height > 3 {
+            let divider = take_rows(&mut area, 1);
+            frame.render_widget(
+                Paragraph::new("─".repeat(divider.width as usize)).style(theme::MUTED),
+                divider,
+            );
+        }
+        let required = if self.inbox.detail_open {
+            if area.height >= 4 { 3 } else { 2 }
         } else {
-            self.draw_inbox_detail(frame, inner, &feedback.request);
+            1
+        };
+        let notice = feedback.draw_strip(frame, &mut area, required);
+        if area.is_empty() {
+            self.inbox.selection_hidden = true;
+        } else if !self.inbox.detail_open {
+            self.draw_inbox_list(frame, area);
+        } else if let Some(ended) = &self.inbox.forms.ended {
+            self.draw_ended_form(frame, area, ended);
+        } else {
+            self.draw_inbox_detail(frame, area, &feedback.request);
         }
         notice
     }
 
-    fn draw_inbox_list(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn draw_inbox_list(&mut self, frame: &mut ratatui::Frame<'_>, mut area: Rect) {
+        let help = inbox_help_area(&mut area);
         if self.inbox.requests.is_empty() {
             frame.render_widget(Paragraph::new("No open requests"), area);
+            draw_inbox_help(
+                frame,
+                help,
+                if self.inbox.forms.archived.is_empty() {
+                    "Esc back"
+                } else {
+                    "r saved answers · Esc back"
+                },
+            );
             return;
         }
         if area.is_empty() {
             return;
         }
+        if area.height >= 6 {
+            frame.render_widget(
+                Paragraph::new("Needs you").style(theme::ACCENT.bold()),
+                take_rows(&mut area, 1),
+            );
+        }
+        let visible_requests = self.inbox.requests.len().min(usize::from(area.height));
+        // A short inbox can preview the highlighted request. A long list
+        // gets all available rows instead of losing a fixed preview pane.
+        let preview = if usize::from(area.height) >= visible_requests + 7 {
+            let list = take_rows(&mut area, visible_requests as u16);
+            Some(std::mem::replace(&mut area, list))
+        } else {
+            None
+        };
         self.hit_rects.inbox_list = area;
         let list_height = usize::from(area.height);
         let max_scroll = self.inbox.requests.len().saturating_sub(list_height);
@@ -503,8 +1285,26 @@ impl App {
         if !self.inbox.browse_list {
             scroll_into_view(&mut self.inbox.scroll, self.inbox.index, list_height);
         }
-        self.inbox.selection_hidden = self.inbox.browse_list
-            && !(self.inbox.scroll..self.inbox.scroll + list_height).contains(&self.inbox.index);
+        self.inbox.selection_hidden = list_height == 0
+            || (self.inbox.browse_list
+                && !(self.inbox.scroll..self.inbox.scroll + list_height)
+                    .contains(&self.inbox.index));
+        let hint = if self.inbox.selection_hidden {
+            "Enter reveal · ↑↓ move · Esc back"
+        } else {
+            "↑↓ move · Enter review · Esc back"
+        };
+        draw_inbox_help(
+            frame,
+            help,
+            if self.inbox.forms.archived.is_empty() {
+                hint
+            } else if self.inbox.selection_hidden {
+                "Enter reveal · r saved · Esc"
+            } else {
+                "↑↓ · Enter review · r saved · Esc"
+            },
+        );
         let list_items = self
             .inbox
             .requests
@@ -513,25 +1313,98 @@ impl App {
             .skip(self.inbox.scroll)
             .take(list_height)
             .map(|(i, request)| {
-                let agent = self
-                    .agents
-                    .iter()
-                    .find(|a| a.id == request.agent_id)
-                    .map_or("?", |a| a.name.as_str());
-                let message = request_message(request).replace('\n', " ");
+                let agent =
+                    self.agent_label(&request.agent_id, (area.width as usize / 4).clamp(4, 18));
+                let mark = if i == self.inbox.index {
+                    theme::SELECTED_GLYPH
+                } else {
+                    " "
+                };
+                let form = RequestForm::from_request(request);
                 let line = Line::from(vec![
-                    Span::styled(format!("{agent} "), theme::ACCENT),
-                    Span::raw(message),
+                    Span::styled(format!("{mark} {agent} · "), theme::ACCENT),
+                    Span::styled(format!("{} · ", form.kind_label()), theme::MUTED),
+                    Span::raw(safe_inline(
+                        request_message(request).lines().next().unwrap_or(""),
+                    )),
                 ]);
                 let style = if i == self.inbox.index {
                     theme::HIGHLIGHT
                 } else {
                     Style::default()
                 };
-                ListItem::new(line.style(style))
+                ListItem::new(demi_render::wrap::truncate(
+                    line.style(style),
+                    area.width as usize,
+                ))
             })
             .collect::<Vec<_>>();
         frame.render_widget(List::new(list_items), area);
+        if let Some(preview) = preview
+            && let Some(request) = self.inbox.requests.get(self.inbox.index)
+        {
+            let mut preview = preview;
+            take_rows(&mut preview, 1);
+            let heading = self.inbox_address(request, "", preview.width);
+            frame.render_widget(
+                Paragraph::new(heading).style(theme::ACCENT),
+                take_rows(&mut preview, 1),
+            );
+            let question = request_message(request);
+            let width = preview.width as usize;
+            let prompt = serial_lines(&question)
+                .map(|s| Line::styled(s, theme::ATTENTION_BOLD))
+                .flat_map(|line| demi_render::wrap::wrap_line(line, width));
+            let mut lines = inbox_preview(
+                prompt,
+                usize::from(preview.height.saturating_sub(3)).min(4),
+                width,
+            );
+            lines.push(Line::styled(
+                self.inbox_handler(&request.agent_id),
+                theme::MUTED,
+            ));
+            if let Some(draft) = self.painted_chat_draft() {
+                lines.push(Line::styled(draft, theme::MUTED));
+            }
+            frame.render_widget(Paragraph::new(lines), preview);
+        }
+    }
+
+    fn draw_ended_form(&self, frame: &mut ratatui::Frame<'_>, mut area: Rect, ended: &EndedForm) {
+        let title = self.inbox_address(&ended.source, "", area.width);
+        let hint =
+            if self.inbox.forms.archive_index.is_some() && self.inbox.forms.archived.len() > 1 {
+                "y copy · r next saved · Esc back"
+            } else if ended.text.is_empty() {
+                "Esc back"
+            } else {
+                "y copy answer · Esc back"
+            };
+        let help = inbox_help_area(&mut area);
+        draw_inbox_help(frame, help, hint);
+        let mut lines = vec![
+            Line::styled(ended.status.label(), theme::ATTENTION_BOLD),
+            Line::styled(title, theme::ACCENT),
+            Line::styled(self.inbox_handler(&ended.source.agent_id), theme::MUTED),
+            Line::default(),
+            Line::raw(ended.status.explanation()),
+        ];
+        if ended.status.confirmed_here() {
+            lines.push(Line::raw("No new chat message was sent."));
+        }
+        if let Some(draft) = self.painted_chat_draft() {
+            lines.push(Line::styled(draft, theme::MUTED));
+        }
+        if !ended.text.is_empty() {
+            lines.push(Line::default());
+            lines.push(Line::styled("Local answer text · read only", theme::ACCENT));
+            lines.extend(serial_lines(&ended.text).map(Line::raw));
+        }
+        frame.render_widget(
+            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
+            area,
+        );
     }
 
     fn draw_inbox_detail(
@@ -540,7 +1413,27 @@ impl App {
         mut detail: Rect,
         feedback: &[Line<'static>],
     ) {
+        if detail.height >= 3 && detail.width >= 16 {
+            self.direct_paint_form();
+        }
         let request = self.inbox.requests.get(self.inbox.index);
+        let form = self.selected_form();
+        // Pin identity outside the scrollable prompt, including during the
+        // pause before a provider's next custom-answer step arrives.
+        let identity = if let Some((agent, from)) = &self.inbox.awaiting_custom_step {
+            let agent = self.agent_label(agent, (detail.width as usize / 2).min(24));
+            Some(format!("From {agent} · {}", compact_tail(&from.0, 12)))
+        } else {
+            request
+                .zip(form.as_ref())
+                .map(|(r, f)| self.inbox_address(r, f.kind_label(), detail.width))
+        };
+        if let Some(identity) = identity
+            && detail.height >= 3
+        {
+            let heading = take_rows(&mut detail, 1);
+            frame.render_widget(Paragraph::new(identity).style(theme::ACCENT), heading);
+        }
         let mut feedback = feedback.to_vec();
         if let Some((id, issue)) = &self.inbox.request_issue
             && request.is_some_and(|r| &r.id == id)
@@ -558,50 +1451,116 @@ impl App {
         let strip = take_rows(&mut detail, rows as u16);
         draw_feedback_rows(frame, strip, &feedback);
         if awaiting {
+            let help = inbox_help_area(&mut detail);
+            draw_inbox_help(frame, help, "Esc back · waiting");
             return;
         }
-        let Some(form) = self.selected_form() else {
+        let (Some(form), Some(request)) = (form, request) else {
             frame.render_widget(Paragraph::new("No open requests"), detail);
             return;
         };
-        let [prompt_area, answer_area] = if detail.height < 4 {
-            let prompt_height = u16::from(detail.height > 1);
-            let prompt = take_rows(&mut detail, prompt_height);
-            [prompt, detail]
+        let in_flight = self
+            .inbox
+            .forms
+            .sent
+            .as_ref()
+            .is_some_and(|sent| same_request(&sent.source, request));
+        let uncertain = self.inbox.forms.uncertain.contains(&request.id);
+        let hint = if uncertain {
+            "Check Issues · Esc back"
+        } else if in_flight {
+            "Waiting for receipt · Esc back"
+        } else if form.is_custom_input {
+            "Enter answer · Esc cancels custom"
+        } else if form.is_text && self.inbox.editor.is_inserting() {
+            "Enter answer · Ctrl+x decline · Esc normal"
+        } else if form.is_text {
+            "Enter answer · Ctrl+x decline · Esc back"
+        } else if form.multiple.is_some() {
+            "Space toggle · Enter answer · Ctrl+x decline"
+        } else if form.permission && !self.inbox.forms.permission_chosen {
+            "↑↓ choose first · Ctrl+x decline"
+        } else if form.permission {
+            "↑↓ choose · Enter decide · Ctrl+x decline"
+        } else if form.boolean {
+            "y/n or ↑↓ + Enter · Ctrl+x decline"
         } else {
-            Layout::vertical([
-                Constraint::Percentage(INBOX_PROMPT_HEIGHT_PERCENT),
-                Constraint::Min(3),
-            ])
-            .areas(detail)
+            "↑↓ choose · Enter answer · Ctrl+x decline"
         };
-        self.hit_rects.inbox_prompt = prompt_area;
-        let asker = request
-            .and_then(|request| {
-                self.agents
-                    .iter()
-                    .find(|agent| agent.id == request.agent_id)
-            })
-            .map_or("?", |agent| agent.name.as_str());
-        let mut detail_lines = vec![Line::styled(
-            format!("From {}", safe_inline(asker)),
-            theme::MUTED,
-        )];
-        detail_lines.extend(
-            form.message
-                .lines()
-                .map(|l| Line::from(l.to_owned()).bold()),
+        let help = inbox_help_area(&mut detail);
+        let progress = if uncertain {
+            "Answer unconfirmed. No retry was sent."
+        } else if in_flight {
+            "Waiting for the exact request receipt."
+        } else {
+            "Answers only this request, not the chat."
+        };
+        let handler = self.inbox_handler(&request.agent_id);
+        let mut context = vec![
+            Line::styled(progress, theme::MUTED),
+            Line::styled(handler, theme::ACCENT),
+        ];
+        if let Some(draft) = self.painted_chat_draft() {
+            context.push(Line::styled(draft, theme::MUTED));
+        }
+        let reserve_context = if detail.height >= 9 {
+            context.len() as u16 + 1
+        } else {
+            0
+        };
+        let mut context_area = Rect::new(
+            detail.x,
+            detail.bottom().saturating_sub(reserve_context),
+            detail.width,
+            reserve_context,
         );
+        detail.height -= reserve_context;
+        let mut detail_lines: Vec<_> = serial_lines(&form.message)
+            .map(|l| Line::from(l).bold())
+            .collect();
         if let Some(hint) = &form.hint {
-            detail_lines.extend(
-                hint.lines()
-                    .map(|l| Line::styled(l.to_owned(), theme::MUTED)),
-            );
+            detail_lines.extend(serial_lines(hint).map(|l| Line::styled(l, theme::MUTED)));
+        }
+        if form.permission {
+            detail_lines.push(Line::styled(
+                "Deny is a decision. Decline selects nothing.",
+                theme::MUTED,
+            ));
+        }
+        if let Some(multiple) = &form.multiple {
+            let mut state = format!("{} selected", self.inbox.forms.checked.len());
+            if multiple.min > 0 {
+                state.push_str(&format!(" · min {}", multiple.min));
+            }
+            if let Some(max) = multiple.max {
+                state.push_str(&format!(" · max {max}"));
+            }
+            detail_lines.push(Line::styled(state, theme::MUTED));
+        }
+        if self.inbox.forms.review_changed {
+            detail_lines.push(Line::styled(
+                "Request changed · review before answering",
+                theme::ATTENTION,
+            ));
         }
         let prompt_rows: Vec<_> = detail_lines
             .into_iter()
-            .flat_map(|line| demi_render::wrap::wrap_line(line, prompt_area.width as usize))
+            .flat_map(|line| demi_render::wrap::wrap_line(line, detail.width as usize))
             .collect();
+        // Give short prompts only the space they need. Tall questions scroll
+        // independently and keep at least one editor/choice row in view.
+        let answer_min = if detail.height >= 5 { 3 } else { 1 };
+        let prompt_height = detail
+            .height
+            .saturating_sub(answer_min)
+            .min((detail.height / 2).max(2))
+            .min(prompt_rows.len().min(u16::MAX as usize) as u16);
+        let prompt_area = take_rows(&mut detail, prompt_height);
+        if detail.height >= 7 && prompt_rows.len() == prompt_height as usize {
+            take_rows(&mut detail, 1);
+        }
+        let mut answer_area = detail;
+        self.hit_rects.inbox_prompt = prompt_area;
         let max_scroll = prompt_rows
             .len()
             .saturating_sub(prompt_area.height as usize)
@@ -617,7 +1576,12 @@ impl App {
             ),
             prompt_area,
         );
+        self.inbox.selection_hidden = answer_area.is_empty();
         if form.is_text {
+            if answer_area.height >= 5 && !context_area.is_empty() {
+                context_area.y = answer_area.y + 4;
+                answer_area.height = 4;
+            }
             let active = self.input_owner() == InputOwner::Pane;
             if let Some(cursor) =
                 editor::draw_inline(&mut self.inbox.editor, answer_area, frame.buffer_mut())
@@ -625,11 +1589,17 @@ impl App {
             {
                 frame.set_cursor_position(cursor);
             }
+        } else if form.choices.is_empty() {
+            frame.render_widget(
+                Paragraph::new("This request type cannot be answered here. Ctrl+x declines."),
+                answer_area,
+            );
         } else {
             let mut lines = Vec::new();
             let mut selected_row = 0;
             for (i, choice) in form.choices.iter().enumerate() {
-                let selected = i == self.inbox.choice_index;
+                let selected = i == self.inbox.choice_index
+                    && (!form.permission || self.inbox.forms.permission_chosen);
                 if selected {
                     selected_row = lines.len();
                 }
@@ -639,16 +1609,33 @@ impl App {
                     Style::default()
                 };
                 let mark = if selected { theme::SELECTED_GLYPH } else { " " };
-                lines.extend(demi_render::wrap::wrap_line(
-                    Line::styled(format!("{mark} {}. {}", i + 1, choice.label), style),
-                    answer_area.width as usize,
-                ));
+                let label = safe_inline(&choice.label);
+                let label = if form.multiple.is_some() {
+                    let checked = choice
+                        .value
+                        .as_str()
+                        .is_some_and(|value| self.inbox.forms.checked.iter().any(|s| s == value));
+                    format!("{mark} [{}] {label}", if checked { "x" } else { " " })
+                } else {
+                    format!("{mark} {}. {label}", i + 1)
+                };
+                let mut line = Line::styled(label, style);
                 if let Some(description) = &choice.description {
-                    lines.extend(demi_render::wrap::wrap_line(
-                        Line::styled(description.clone(), theme::MUTED),
-                        answer_area.width as usize,
+                    line.push_span(Span::styled(
+                        format!(" · {}", safe_inline(description)),
+                        theme::MUTED,
                     ));
                 }
+                lines.extend(demi_render::wrap::wrap_line(
+                    line,
+                    answer_area.width as usize,
+                ));
+            }
+            if !context_area.is_empty() && lines.len() < answer_area.height as usize {
+                // Short choice sets stay with the question and consequence.
+                // Long sets keep the independent scroll region.
+                answer_area.height = lines.len() as u16;
+                context_area.y = answer_area.bottom();
             }
             let height = answer_area.height as usize;
             self.hit_rects.inbox_choices = answer_area;
@@ -660,7 +1647,7 @@ impl App {
             } else {
                 scroll_into_view(&mut self.inbox.choice_scroll, selected_row, height);
             }
-            self.inbox.selection_hidden = self.inbox.browse_choices
+            self.inbox.selection_hidden |= self.inbox.browse_choices
                 && !(self.inbox.choice_scroll..self.inbox.choice_scroll + height)
                     .contains(&selected_row);
             frame.render_widget(
@@ -674,7 +1661,142 @@ impl App {
                 answer_area,
             );
         }
+        if !context_area.is_empty() {
+            take_rows(&mut context_area, 1);
+            frame.render_widget(
+                Paragraph::new(
+                    context
+                        .into_iter()
+                        .map(|line| demi_render::wrap::truncate(line, context_area.width as usize))
+                        .collect::<Vec<_>>(),
+                ),
+                context_area,
+            );
+        }
+        let extra = if max_scroll > 0 && !form.is_custom_input {
+            "PgUp/Dn prompt · Esc back"
+        } else if form.is_custom_input || form.is_text || in_flight || uncertain {
+            ""
+        } else {
+            "Esc back"
+        };
+        draw_inbox_help(
+            frame,
+            help,
+            if self.inbox.selection_hidden {
+                "Enter reveal · ↑↓ move · Esc back"
+            } else {
+                hint
+            },
+        );
+        if !extra.is_empty() && help.height >= 2 {
+            frame.render_widget(
+                Paragraph::new(extra).style(theme::MUTED),
+                Rect::new(help.x, help.y, help.width, 1),
+            );
+        }
     }
+
+    fn inbox_address(&self, request: &InteractionRequest, kind: &str, width: u16) -> String {
+        let width = width as usize;
+        let kind = if width >= 30 && !kind.is_empty() {
+            format!(" · {kind}")
+        } else {
+            String::new()
+        };
+        let id = request_tag(request, (width / 4).clamp(4, 12));
+        let budget = width.saturating_sub(8 + kind.width() + id.width());
+        let agent = self.agent_label(&request.agent_id, budget);
+        format!("From {agent} · {id}{kind}")
+    }
+
+    fn inbox_handler(&self, requester: &AgentId) -> String {
+        use demi_protocol::authority::ProjectHandler;
+        if let Some(authority) = self.direct_ready_authority(requester) {
+            return match authority.handler {
+                ProjectHandler::Director => format!(
+                    "Handler: {} · delegated",
+                    self.agent_label(&authority.director_id, 16)
+                ),
+                ProjectHandler::Owner => "Handler: you · direct work".into(),
+            };
+        }
+        self.direct_handler_label(requester).map_or_else(
+            || "Project handler not verified here".into(),
+            |label| format!("Handler: {label}"),
+        )
+    }
+}
+
+fn serial_lines(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.lines().map(safe_inline)
+}
+
+fn request_tag(request: &InteractionRequest, width: usize) -> String {
+    // Native ID is a display label only. All actions use the full request ID.
+    compact_tail(&request.native_id, width)
+}
+
+pub(super) fn compact_tail(text: &str, width: usize) -> String {
+    let text = safe_inline(text);
+    if text.width() <= width {
+        return text;
+    }
+    let mut tail = Vec::new();
+    let mut used = 0;
+    for part in text.graphemes(true).rev() {
+        used += part.width();
+        if used >= width {
+            break;
+        }
+        tail.push(part);
+    }
+    tail.reverse();
+    format!("…{}", tail.concat())
+}
+
+fn inbox_help_area(area: &mut Rect) -> Rect {
+    if area.height < 4 {
+        return Rect::default();
+    }
+    let rows = if area.height >= 9 { 2 } else { 1 };
+    let hint = Rect::new(area.x, area.bottom() - rows, area.width, rows);
+    area.height -= rows;
+    hint
+}
+
+fn draw_inbox_help(frame: &mut ratatui::Frame<'_>, area: Rect, text: &str) {
+    if area.is_empty() {
+        return;
+    }
+    let text = if area.width < 42 {
+        text.replace("Ctrl+x", "^X").replace("Enter", "↵")
+    } else {
+        text.to_owned()
+    };
+    let line = demi_render::wrap::truncate(
+        Line::styled(text, theme::ACCENT.bold()),
+        area.width as usize,
+    );
+    frame.render_widget(
+        Paragraph::new(line),
+        Rect::new(area.x, area.bottom() - 1, area.width, 1),
+    );
+}
+
+fn inbox_preview(
+    mut lines: impl Iterator<Item = Line<'static>>,
+    height: usize,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut visible: Vec<_> = lines.by_ref().take(height).collect();
+    if lines.next().is_some()
+        && let Some(last) = visible.last_mut()
+    {
+        last.push_span(Span::raw("…"));
+        *last = demi_render::wrap::truncate(std::mem::take(last), width);
+    }
+    visible
 }
 
 #[derive(Clone, Debug)]
@@ -682,9 +1804,37 @@ pub(super) struct Choice {
     pub(super) value: Value,
     pub(super) label: String,
     pub(super) description: Option<String>,
+    rejects_permission: bool,
+}
+
+impl Choice {
+    fn plain(value: &str) -> Self {
+        Self {
+            value: json!(value),
+            label: value.into(),
+            description: None,
+            rejects_permission: false,
+        }
+    }
+
+    fn titled(option: &EnumOption) -> Self {
+        Self {
+            value: json!(option.value),
+            label: option.title.clone(),
+            description: option.description.clone(),
+            rejects_permission: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
+struct Multiple {
+    default: Vec<String>,
+    min: u64,
+    max: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub(super) struct RequestForm {
     pub(super) message: String,
     pub(super) hint: Option<String>,
@@ -692,6 +1842,9 @@ pub(super) struct RequestForm {
     pub(super) initial_text: Option<String>,
     pub(super) is_text: bool,
     pub(super) boolean: bool,
+    permission: bool,
+    reject_choice: Option<usize>,
+    multiple: Option<Multiple>,
     custom_choice: Option<usize>,
     is_custom_input: bool,
 }
@@ -705,91 +1858,148 @@ fn request_meta(request: &InteractionRequest) -> DemiMeta {
 
 impl RequestForm {
     pub(super) fn from_request(request: &InteractionRequest) -> RequestForm {
+        let mut form = Self {
+            message: request_message(request),
+            ..Self::default()
+        };
         match &request.body {
             RequestBody::Permission(permission) => {
-                let wire = serde_json::to_value(permission).unwrap_or_default();
-                let choices = wire["options"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|o| Choice {
-                        value: o["optionId"].clone(),
-                        label: o["name"].as_str().unwrap_or("permission").to_owned(),
-                        description: Some(o["kind"].as_str().unwrap_or_default().replace('_', " ")),
+                form.permission = true;
+                form.choices = permission
+                    .options
+                    .iter()
+                    .map(|option| {
+                        let (effect, rejects_permission) = match option.kind {
+                            PermissionOptionKind::AllowOnce => ("Allow once", false),
+                            PermissionOptionKind::AllowAlways => ("Allow and remember", false),
+                            PermissionOptionKind::RejectOnce => ("Deny once", true),
+                            PermissionOptionKind::RejectAlways => ("Deny and remember", true),
+                            _ => ("Provider decision", false),
+                        };
+                        Choice {
+                            value: json!(option.option_id),
+                            label: option.name.clone(),
+                            description: (option.name != effect).then(|| effect.to_owned()),
+                            rejects_permission,
+                        }
                     })
                     .collect();
-                RequestForm {
-                    message: request_message(request),
-                    hint: (!wire["toolCall"]["rawInput"].is_null())
-                        .then(|| wire["toolCall"]["rawInput"].to_string()),
-                    choices,
-                    initial_text: None,
-                    is_text: false,
-                    boolean: false,
-                    custom_choice: None,
-                    is_custom_input: false,
+                // Do not default to a permanent denial or any kind of grant.
+                form.reject_choice = permission
+                    .options
+                    .iter()
+                    .position(|option| option.kind == PermissionOptionKind::RejectOnce);
+                let fields = &permission.tool_call.fields;
+                let mut scope = Vec::new();
+                if let Some(locations) = &fields.locations {
+                    scope.extend(
+                        locations
+                            .iter()
+                            .map(|l| format!("Path: {}", l.path.display())),
+                    );
                 }
+                if let Some(input) = &fields.raw_input {
+                    scope.push(format!("Input: {input}"));
+                }
+                if let Some(content) = &fields.content
+                    && !content.is_empty()
+                    && let Ok(content) = serde_json::to_string(content)
+                {
+                    scope.push(format!("Details: {content}"));
+                }
+                form.hint = (!scope.is_empty()).then(|| scope.join("\n"));
             }
             RequestBody::Elicitation(elicitation) => {
-                let wire = serde_json::to_value(elicitation).unwrap_or_default();
-                let schema = &wire["requestedSchema"];
-                let property = &schema["properties"]["answer"];
-                let mut choices = Vec::new();
-                let mut initial_text = None;
-                let mut is_text = false;
-                let mut boolean = false;
-                if let Some(values) = property["enum"].as_array() {
-                    choices = values
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(|value| Choice {
-                            value: json!(value),
-                            label: value.into(),
-                            description: None,
-                        })
-                        .collect();
-                } else if let Some(values) = property["oneOf"].as_array() {
-                    choices = values
-                        .iter()
-                        .map(|v| Choice {
-                            value: v["const"].clone(),
-                            label: v["title"].as_str().unwrap_or("Option").to_owned(),
-                            description: v["description"].as_str().map(str::to_owned),
-                        })
-                        .collect();
-                } else if property["type"] == "boolean" {
-                    boolean = true;
-                    choices = vec![
-                        Choice {
-                            value: json!(true),
-                            label: "Yes".into(),
-                            description: None,
-                        },
-                        Choice {
-                            value: json!(false),
-                            label: "No".into(),
-                            description: None,
-                        },
-                    ];
-                } else if property["type"] == "string" {
-                    is_text = true;
-                    initial_text = property["default"].as_str().map(str::to_owned);
+                let ElicitationMode::Form(mode) = &elicitation.mode else {
+                    return form;
+                };
+                let schema = &mode.requested_schema;
+                if schema
+                    .required
+                    .as_ref()
+                    .is_some_and(|keys| keys.iter().any(|k| k != "answer"))
+                {
+                    return form;
+                }
+                match schema.properties.get("answer") {
+                    Some(ElicitationPropertySchema::String(p)) => {
+                        form.hint = p.description.clone();
+                        if let Some(values) = &p.enum_values {
+                            form.choices =
+                                values.iter().map(|value| Choice::plain(value)).collect();
+                        } else if let Some(values) = &p.one_of {
+                            form.choices = values.iter().map(Choice::titled).collect();
+                        } else {
+                            form.is_text = true;
+                            form.initial_text = p.default.clone();
+                        }
+                    }
+                    Some(ElicitationPropertySchema::Boolean(p)) => {
+                        form.hint = p.description.clone();
+                        form.boolean = true;
+                        form.choices = [(true, "Yes"), (false, "No")]
+                            .into_iter()
+                            .map(|(value, label)| Choice {
+                                value: json!(value),
+                                label: label.into(),
+                                description: None,
+                                rejects_permission: false,
+                            })
+                            .collect();
+                    }
+                    Some(ElicitationPropertySchema::Array(p)) => {
+                        form.hint = p.description.clone();
+                        form.choices = match &p.items {
+                            MultiSelectItems::String(items) => {
+                                items.values.iter().map(|s| Choice::plain(s)).collect()
+                            }
+                            MultiSelectItems::Titled(items) => {
+                                items.options.iter().map(Choice::titled).collect()
+                            }
+                            _ => return form,
+                        };
+                        let mut seen = HashSet::new();
+                        form.choices.retain(|c| seen.insert(c.value.clone()));
+                        let mut defaults = HashSet::new();
+                        form.multiple = Some(Multiple {
+                            default: p
+                                .default
+                                .iter()
+                                .flatten()
+                                .filter(|s| seen.contains(&json!(s)) && defaults.insert(*s))
+                                .cloned()
+                                .collect(),
+                            min: p.min_items.unwrap_or(0),
+                            max: p.max_items,
+                        });
+                    }
+                    _ => {}
                 }
                 let meta = request_meta(request);
-                let custom_choice = meta
-                    .custom_answer_option
-                    .and_then(|option| choices.iter().position(|choice| choice.value == option));
-                RequestForm {
-                    message: request_message(request),
-                    hint: property["description"].as_str().map(str::to_owned),
-                    choices,
-                    initial_text,
-                    is_text,
-                    boolean,
-                    custom_choice,
-                    is_custom_input: is_text && meta.continues_request.is_some(),
-                }
+                form.custom_choice = meta.custom_answer_option.and_then(|option| {
+                    form.choices
+                        .iter()
+                        .position(|choice| choice.value == option)
+                });
+                form.is_custom_input = form.is_text && meta.continues_request.is_some();
             }
+        }
+        form
+    }
+
+    fn kind_label(&self) -> &'static str {
+        if self.permission {
+            "Permission"
+        } else if self.is_text {
+            "Text"
+        } else if self.boolean {
+            "Yes / No"
+        } else if self.multiple.is_some() {
+            "Multiple"
+        } else if !self.choices.is_empty() {
+            "Choice"
+        } else {
+            "Question"
         }
     }
 }

@@ -84,7 +84,7 @@ fn send_belongs_to_actual_draft_then_falls_back_to_current_pane() {
             .any(|row| row.contains("Sending to a…"))
     );
     assert!(!rows[usize::from(input.y)].contains("Sending"));
-    assert!(rows.iter().any(|row| row.contains("to b")));
+    assert!(rows.iter().any(|row| row.contains("To b")));
 }
 
 #[test]
@@ -102,7 +102,7 @@ fn answer_and_attach_keep_distinct_targets_and_owners() {
     app.inbox.detail_open = true;
     app.answer_inbox(false);
     let rows = render(&mut app, 40, 12);
-    let input = usize::from(app.hit_rects.input_rect.y);
+    assert!(app.hit_rects.input_rect.is_empty());
     let attach = rows
         .iter()
         .position(|row| row.contains("Attach to a: waiting for turn"))
@@ -111,18 +111,15 @@ fn answer_and_attach_keep_distinct_targets_and_owners() {
         .iter()
         .position(|row| row.contains("Answering b’s request…"))
         .unwrap();
-    assert!(attach < answer && answer < input);
+    assert!(attach < answer);
     assert!(
-        rows[answer + 1..input]
+        rows[answer + 1..]
             .iter()
             .any(|row| row.contains("Answer draft"))
     );
-    assert!(!rows[input].contains("Answering"));
 
     let short = render(&mut app, 18, 5);
-    assert!(short[1].contains("Attach to a"));
-    assert!(short[2].contains("Answering b"));
-    assert!(short[3].contains("Answer draft"));
+    assert!(short.iter().any(|row| row.contains("Answer draft")));
 
     app.change_request(1);
     let rows = render(&mut app, 40, 12);
@@ -394,6 +391,16 @@ fn held_answer_key_cannot_submit_or_cancel_the_acknowledged_custom_successor() {
         KeyEventKind::Repeat,
     ));
     assert_ne!(app.inbox.editor.text(), draft, "typing repeat stays intact");
+    app.key(enter);
+    assert!(
+        app.pending.is_none(),
+        "a repeat does not re-arm review Enter"
+    );
+    app.key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Release,
+    ));
     app.key(enter);
     assert!(matches!(app.pending, Some(Work::Respond { id, .. }) if id == successor.id));
 }

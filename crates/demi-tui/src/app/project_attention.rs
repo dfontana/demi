@@ -119,6 +119,17 @@ impl App {
 
     pub(super) fn project_lead_row(&mut self, root: &AgentId) {
         self.project_replies_changed(root.clone());
+        if self
+            .selected
+            .as_ref()
+            .and_then(|id| self.director_root_for(id))
+            .as_ref()
+            == Some(root)
+        {
+            // The checkpoint lane consults canonical settlements independently
+            // of this New lane. An activity update isn't itself a receipt.
+            self.refresh_desk_updates(root);
+        }
     }
 
     pub(super) fn note_project_gap(&mut self, id: &AgentId) {
@@ -261,6 +272,7 @@ impl App {
             && !self.project_attention.terminal_blurred
             && self.link.state == Link::Up
             && self.chat_transcript_selected()
+            && self.topic_id().is_none()
             && matches!(self.transcript.hydration, Hydration::Ready(_))
             && self.input_owner() == InputOwner::Pane
             && self.popup.pending_picker.is_none()
@@ -283,6 +295,7 @@ impl App {
         self.project_attention.terminal_blurred = !focused;
         if !focused {
             self.cancel_chat_intent();
+            self.invalidate_desk_paint();
             self.transcript_drag = None;
         }
         self.dirty = true;

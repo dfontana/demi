@@ -1,0 +1,476 @@
+//! TUI-local safety for ordinary chat Send. The detached receipt lane is
+//! independent of the feed; reconnecting, scrolling or dismissing an Issue
+//! neither resends a draft nor resolves a missing receipt.
+
+use super::board::safe_inline;
+use super::desk::DraftScope;
+use super::feedback_layout::PaneFeedback;
+use super::message::{RecoveryOrigin, Severity};
+use super::{App, Focus, Submission, take_rows};
+use crate::worker::Work;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use demi_protocol::agent::{Lifecycle, RunStatus};
+use demi_protocol::daemon::SendMode;
+use demi_protocol::ids::AgentId;
+use demi_render::{theme, wrap};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Paragraph};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub(super) struct Outbox {
+    unconfirmed: Vec<Unconfirmed>,
+    review: Option<Review>,
+}
+
+struct Unconfirmed {
+    submission: Submission,
+    recipient: String,
+    error: String,
+    rearmed: bool,
+}
+
+struct Review {
+    kind: ReviewKind,
+    visit: u64,
+    scroll: usize,
+    max_scroll: usize,
+    painted_accept: bool,
+    stale: bool,
+}
+
+enum ReviewKind {
+    Unconfirmed { index: usize, revision: u64 },
+    Held(Box<Submission>, HeldWitness),
+}
+
+/// Rows expose a held count, not message IDs/text. Never pass off the
+/// separate native/compaction queue previews as the held messages.
+#[derive(PartialEq, Eq, Clone)]
+pub(super) struct HeldWitness {
+    count: u32,
+    lifecycle: Lifecycle,
+    status: RunStatus,
+    visit: u64,
+}
+
+impl Outbox {
+    pub(super) fn review_open(&self) -> bool {
+        self.review.is_some()
+    }
+
+    pub(super) fn invalidate_paint(&mut self) {
+        if let Some(review) = &mut self.review {
+            review.painted_accept = false;
+        }
+    }
+}
+
+impl App {
+    fn matching_unconfirmed_chat(&self, id: &AgentId, revision: u64, text: &str) -> Option<usize> {
+        self.outbox.unconfirmed.iter().rposition(|item| {
+            !item.rearmed
+                && &item.submission.id == id
+                && item.submission.text == text
+                // History can recall a catalogued command with a new
+                // revision. Exact repetitions still need explicit re-arm.
+                && (item.submission.revision == revision || item.submission.catalogued_prompt)
+        })
+    }
+
+    fn current_unconfirmed_chat(&self) -> Option<usize> {
+        let DraftScope::Chat(id) = self.current_prompt_scope()? else {
+            return None;
+        };
+        if self.selected.as_ref() != Some(&id) {
+            return None;
+        }
+        self.matching_unconfirmed_chat(&id, self.editor_revision, &self.editor.text())
+    }
+
+    pub(super) fn chat_draft_is_unconfirmed(&self) -> bool {
+        self.current_unconfirmed_chat().is_some()
+    }
+
+    pub(super) fn chat_send_unconfirmed(
+        &mut self,
+        submission: Submission,
+        name: String,
+        error: String,
+    ) {
+        self.recovery(
+            RecoveryOrigin::Send(submission.id.clone()),
+            Severity::Error,
+            format!("Send to {name} not confirmed"),
+            format!(
+                "Send to {name} ({}) was not confirmed: {error}. It may have arrived. Reconnect and check the original transcript and queue before sending again. Demi did not retry. The unchanged draft opens the outbox review with Enter.",
+                submission.id,
+            ),
+        );
+        self.outbox.unconfirmed.push(Unconfirmed {
+            submission,
+            recipient: name,
+            error,
+            rearmed: false,
+        });
+    }
+
+    pub(super) fn outbox_composer_hint(&self, feedback: &mut PaneFeedback) {
+        if self.chat_draft_is_unconfirmed() && feedback.input.is_none() {
+            feedback.input = Some(Line::styled(
+                "Send unconfirmed · Enter inspects",
+                theme::ATTENTION,
+            ));
+        }
+    }
+
+    fn open_outbox_review(&mut self, kind: ReviewKind) {
+        self.transcript_drag = None;
+        self.outbox.review = Some(Review {
+            kind,
+            visit: self.chat.visit,
+            scroll: 0,
+            max_scroll: 0,
+            painted_accept: false,
+            stale: false,
+        });
+        self.dirty = true;
+    }
+
+    pub(super) fn inspect_unconfirmed_chat(&mut self) -> bool {
+        let Some(index) = self.current_unconfirmed_chat() else {
+            return false;
+        };
+        self.open_outbox_review(ReviewKind::Unconfirmed {
+            index,
+            revision: self.editor_revision,
+        });
+        true
+    }
+
+    pub(super) fn block_unconfirmed_submission(&mut self, send: &Submission) -> bool {
+        if send.topic.is_some()
+            || self
+                .matching_unconfirmed_chat(&send.id, send.revision, &send.text)
+                .is_none()
+        {
+            return false;
+        }
+        if self.composer_owns_input() && self.chat_draft_matches(send) {
+            self.inspect_unconfirmed_chat();
+        } else {
+            self.notice(
+                Severity::Warning,
+                "Send unconfirmed; inspect the original chat draft",
+            );
+        }
+        true
+    }
+
+    fn chat_draft_matches(&self, send: &Submission) -> bool {
+        self.focus == Focus::Input
+            && self.selected.as_ref() == Some(&send.id)
+            && matches!(self.current_prompt_scope(), Some(DraftScope::Chat(id)) if id == send.id)
+            && self.editor_revision == send.revision
+            && self.editor.text() == send.text
+    }
+
+    fn chat_feed_current(&self) -> bool {
+        self.link.feed.is_some() && self.telemetry_current()
+    }
+
+    fn held_witness(&self) -> Option<HeldWitness> {
+        let row = self
+            .chat_feed_current()
+            .then(|| self.selected_telemetry())
+            .flatten()?;
+        (row.held > 0).then(|| HeldWitness {
+            count: row.held,
+            lifecycle: row.lifecycle.clone(),
+            status: row.status,
+            visit: self.chat.visit,
+        })
+    }
+
+    fn reports_held(&self, id: &AgentId) -> bool {
+        self.agents.iter().any(|row| &row.id == id && row.held > 0)
+    }
+
+    fn held_review_current(&self, send: &Submission, before: &HeldWitness) -> bool {
+        self.chat_draft_matches(send)
+            && self.held_witness().as_ref() == Some(before)
+            && self.direct_valid_send_fence(send)
+    }
+
+    /// Keep unresolved sends and held review ahead of ordinary queue admission,
+    /// including catalogued slash prompts.
+    pub(super) fn review_chat_send(&mut self, send: &Submission) -> bool {
+        if self.block_unconfirmed_submission(send) {
+            return false;
+        }
+        if let Some(before) = &send.held_review {
+            if !self.held_review_current(send, before) {
+                self.notice(
+                    Severity::Warning,
+                    "Held state or draft changed; review again",
+                );
+                return false;
+            }
+        } else if self.reports_held(&send.id) {
+            if self.composer_owns_input()
+                && self.chat_draft_matches(send)
+                && let Some(before) = self.held_witness()
+            {
+                self.open_outbox_review(ReviewKind::Held(Box::new(send.clone()), before));
+            } else {
+                self.notice(Severity::Warning, "Held input may be released; reopen the original chat and review when connected");
+            }
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn chat_send_dispatch_block(
+        &self,
+        send: &Submission,
+        caught_up: bool,
+    ) -> Option<&'static str> {
+        // A drained mailbox is not proof of current Rows: it can be empty
+        // because the subscription is absent, or a snapshot has not landed.
+        // The separate Send connection can still reach the daemon in that case.
+        if !self.chat_feed_current() {
+            return Some("Chat updates unavailable; wait for fresh chat state");
+        }
+        if !caught_up {
+            return Some("Chat updates are still arriving; draft kept");
+        }
+        let Some(row) = self.agent_telemetry(&send.id) else {
+            return Some("Recipient no longer confirmed; draft kept");
+        };
+        if let Some(before) = &send.held_review {
+            if !self.held_review_current(send, before) {
+                return Some("Held state or draft changed; review again");
+            }
+        } else if row.held > 0 {
+            return Some("Held input appeared; press Enter to review before sending");
+        }
+        None
+    }
+
+    pub(super) fn chat_send_not_attempted(&mut self, send: &Submission, reason: &str) {
+        self.clear_mutation_progress();
+        let name = self.agent_name(&send.id);
+        self.notice(
+            Severity::Error,
+            format!("Send to {name} not attempted: {reason}"),
+        );
+    }
+
+    fn outbox_review_current(&self, review: &Review) -> bool {
+        !review.stale
+            && review.visit == self.chat.visit
+            && match &review.kind {
+                ReviewKind::Unconfirmed { index, revision } => {
+                    self.focus == Focus::Input
+                        && self.editor_revision == *revision
+                        && self.current_unconfirmed_chat() == Some(*index)
+                }
+                ReviewKind::Held(send, before) => self.held_review_current(send, before),
+            }
+    }
+
+    fn outbox_can_accept(&self, review: &Review) -> bool {
+        self.outbox_review_current(review)
+            && self.chat_feed_current()
+            && self.selected_telemetry().is_some()
+            && !self.mutation_pending()
+    }
+
+    /// A held release review is invalid once its displayed scope/state drifts;
+    /// a later same-count snapshot must not re-enable that review.
+    pub(super) fn observe_outbox_review(&mut self) {
+        if let Some(review) = &self.outbox.review
+            && !self.outbox_review_current(review)
+            && !review.stale
+        {
+            self.outbox.review.as_mut().unwrap().stale = true;
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn outbox_key(&mut self, key: KeyEvent) {
+        if !key.modifiers.is_empty() || key.kind == KeyEventKind::Release {
+            return;
+        }
+        if matches!(key.code, KeyCode::Char('r' | 's'))
+            && key.kind == KeyEventKind::Press
+            && !self.drain_feed()
+        {
+            return;
+        }
+        self.sync_editor_agent();
+        self.observe_outbox_review();
+        let Some(review) = self.outbox.review.as_ref() else {
+            return;
+        };
+        match key.code {
+            KeyCode::Esc if key.kind == KeyEventKind::Press => {
+                self.outbox.review = None;
+            }
+            KeyCode::Char('r' | 's')
+                if key.kind == KeyEventKind::Press
+                    && review.painted_accept
+                    && self.outbox_can_accept(review)
+                    && match review.kind {
+                        ReviewKind::Unconfirmed { .. } => key.code == KeyCode::Char('r'),
+                        ReviewKind::Held(_, _) => key.code == KeyCode::Char('s'),
+                    } =>
+            {
+                match self.outbox.review.take().unwrap().kind {
+                    ReviewKind::Unconfirmed { index, .. } => {
+                        self.outbox.unconfirmed[index].rearmed = true;
+                        self.notice(
+                            Severity::Warning,
+                            "Draft re-armed · Enter sends; it may duplicate the first send",
+                        );
+                    }
+                    ReviewKind::Held(mut send, before) => {
+                        send.held_review = Some(before);
+                        self.queue(Work::Send(*send));
+                    }
+                }
+            }
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End => {
+                let review = self.outbox.review.as_mut().unwrap();
+                review.scroll = match key.code {
+                    KeyCode::Up => review.scroll.saturating_sub(1),
+                    KeyCode::PageUp => review.scroll.saturating_sub(8),
+                    KeyCode::Down => review.scroll.saturating_add(1),
+                    KeyCode::PageDown => review.scroll.saturating_add(8),
+                    KeyCode::Home => 0,
+                    _ => review.max_scroll,
+                }
+                .min(review.max_scroll);
+            }
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
+    pub(super) fn draw_outbox_review(&mut self, frame: &mut Frame<'_>, area: Rect) -> bool {
+        self.observe_outbox_review();
+        let Some(review) = self.outbox.review.as_ref() else {
+            return false;
+        };
+        let (title, recipient, send, explanation, action, error) = match &review.kind {
+            ReviewKind::Unconfirmed { index, .. } => {
+                let item = &self.outbox.unconfirmed[*index];
+                (
+                    "Send unconfirmed",
+                    item.recipient.clone(),
+                    &item.submission,
+                    "No confirmed receipt. It may have arrived. Reconnect and check the original chat and queue before retrying. Re-arming does not send. Retrying could duplicate the message.".into(),
+                    "r re-arm · Esc back",
+                    Some(item.error.as_str()),
+                )
+            }
+            ReviewKind::Held(send, before) => (
+                "Send with held input",
+                self.agent_name(&send.id),
+                send.as_ref(),
+                format!(
+                    "Send can release {} held {} before this draft. Held means unsent, not Pi's native queue. Only the held count is known here.\n\nFor a separate resume review, use Space o r in chat.",
+                    before.count,
+                    if before.count == 1 {
+                        "message"
+                    } else {
+                        "messages"
+                    }
+                ),
+                "s send with held · Esc back",
+                None,
+            ),
+        };
+        let block = Block::bordered()
+            .title(format!(" {title} "))
+            .border_style(theme::ATTENTION);
+        let mut inner = block.inner(area);
+        let width = usize::from(inner.width);
+        let can_accept = width >= 27 && inner.height >= 10 && self.outbox_can_accept(review);
+        let footer = if can_accept {
+            action
+        } else if review.stale {
+            "State changed · Esc back"
+        } else if !self.chat_feed_current() {
+            "Reconnect first · Esc back"
+        } else {
+            "Esc back · not ready"
+        };
+        let mut body = format!(
+            "To {} · Chat\nMode: {}\n\n{}\n\nRecipient ID: {}\n{}:\n{}",
+            super::chat_identity::shorten_name(&safe_inline(&recipient), width.saturating_sub(11)),
+            match send.mode {
+                SendMode::Auto => "Send (auto)",
+                SendMode::Steer => "Steer",
+                SendMode::FollowUp => "Follow-up",
+            },
+            explanation,
+            send.id.0,
+            if matches!(&review.kind, ReviewKind::Held(_, _)) {
+                "Current draft"
+            } else {
+                "Original submission"
+            },
+            send.text,
+        );
+        if let Some(error) = error {
+            body.push_str("\n\nTransport evidence:\n");
+            body.push_str(error);
+        }
+        let lines: Vec<_> = body
+            .split('\n')
+            .map(|line| Line::raw(safe_inline(line)))
+            .flat_map(|line| wrap::wrap_line(line, width))
+            .collect();
+        let height = usize::from(inner.height.saturating_sub(2));
+        let max_scroll = lines.len().saturating_sub(height);
+        let scroll = review.scroll.min(max_scroll);
+        frame.render_widget(block, area);
+        let content = take_rows(&mut inner, height as u16);
+        frame.render_widget(
+            Paragraph::new(
+                lines
+                    .into_iter()
+                    .skip(scroll)
+                    .take(height)
+                    .collect::<Vec<_>>(),
+            ),
+            content,
+        );
+        if max_scroll > 0 && inner.height > 1 {
+            let hint = take_rows(&mut inner, 1);
+            frame.render_widget(
+                Paragraph::new("↑/↓ scroll · Home/End").style(theme::MUTED),
+                hint,
+            );
+        }
+        frame.render_widget(
+            Paragraph::new(footer).style(theme::ATTENTION),
+            take_rows(&mut inner, 1),
+        );
+        let review = self.outbox.review.as_mut().unwrap();
+        review.scroll = scroll;
+        review.max_scroll = max_scroll;
+        review.painted_accept = can_accept;
+        true
+    }
+}

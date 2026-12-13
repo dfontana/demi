@@ -2,11 +2,12 @@
 //! Prewrapped lines and placed item ranges map each screen row to the cached render.
 use crate::graphics::{Gfx, Kitty, Placement};
 use crate::model::{Item, ItemBody, ItemId, Level};
+pub use crate::project::GeneralLink;
 use crate::project::{self, Activity, Groups, Projection, Scope, SourceIndex};
 use crate::selection::{CopyRow, Row, selected_text_from};
 use crate::theme;
 use crate::wrap::{truncate, wrap_rows, wrap_rows_indent};
-use demi_protocol::chat::ChatBlockKey;
+use demi_protocol::chat::{ChatBlockKey, ChatTopicLink};
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::AgentId;
 use ratatui::style::Style;
@@ -42,7 +43,14 @@ impl Placed {
     }
 
     fn focusable(&self) -> bool {
-        self.tool || self.excerpt || self.chat_selectable
+        self.tool || self.excerpt || self.chat_selectable || self.general_link().is_some()
+    }
+
+    fn general_link(&self) -> Option<&GeneralLink> {
+        match &self.rendered.key.projection {
+            Projection::Link { target, .. } => Some(target),
+            _ => None,
+        }
     }
 
     fn focus_row(&self) -> usize {
@@ -129,7 +137,10 @@ pub struct TranscriptView {
     // Typed projection evidence stays beside stable transcript item IDs.
     project_activity: HashMap<ItemId, Activity>,
     project_sources: SourceIndex,
+    topic_links: HashMap<ChatBlockKey, ChatTopicLink>,
     general: Option<Scope>,
+    director_conversation: bool,
+    coordination_labels: HashMap<AgentId, String>,
     /// Durable chat state keyed by item ID; outer presence means selectable,
     /// `Some(true)` means seen/folded and `Some(false)` means deliberately unread/open.
     /// `None` is mapped but untouched, preserving native/local expansion state.
@@ -161,6 +172,7 @@ enum Class {
     Prose,
     Block,
     Project,
+    Link,
     Notice,
 }
 
@@ -414,8 +426,7 @@ impl TranscriptView {
             let prior = self.project_activity.get(&item.id);
             let activity_changed = prior != next.as_ref();
             if activity_changed {
-                index_changed |= prior.and_then(Activity::source_key)
-                    != next.as_ref().and_then(Activity::source_key);
+                index_changed = true;
                 if let Some(activity) = next {
                     self.project_activity.insert(item.id, activity);
                 } else {
@@ -431,7 +442,7 @@ impl TranscriptView {
             }
         }
         if index_changed {
-            self.project_sources = SourceIndex::new(&self.project_activity);
+            self.project_sources = SourceIndex::new(&self.project_activity, &self.topic_links);
         }
     }
 
@@ -448,8 +459,8 @@ impl TranscriptView {
             })
     }
 
-    /// The live direct-child names decorate already verified sources. Quiet suppresses
-    /// generic machinery, not correspondence; native layout is unchanged without a scope.
+    /// The live direct-child names decorate already verified sources; native
+    /// layout is unchanged without a scope.
     pub fn general_scope(
         &mut self,
         scope: Option<(&AgentId, &str, HashMap<AgentId, String>, bool)>,
@@ -464,6 +475,41 @@ impl TranscriptView {
             self.general = next;
             self.stamp = None;
         }
+    }
+
+    /// Workers keep their own chat presentation. Only the director's General
+    /// conversation substitutes compact links in Quiet.
+    pub fn set_director_conversation(&mut self, active: bool) {
+        if self.director_conversation != active {
+            self.director_conversation = active;
+            self.stamp = None;
+        }
+    }
+
+    /// Width-budgeted identity labels for coordination captions only. They
+    /// decorate witnessed sources; they cannot identify a source on their own.
+    pub fn set_coordination_labels(&mut self, labels: HashMap<AgentId, String>) {
+        if labels != self.coordination_labels {
+            self.coordination_labels = labels;
+            self.stamp = None;
+        }
+    }
+
+    /// Install authoritative links from chat.state, not raw prompt metadata.
+    pub fn set_topic_links(&mut self, links: &HashMap<ChatBlockKey, ChatTopicLink>) {
+        if &self.topic_links != links {
+            self.topic_links.clone_from(links);
+            self.project_sources = SourceIndex::new(&self.project_activity, &self.topic_links);
+            self.stamp = None;
+        }
+    }
+
+    /// A selectable navigation row in the current layout, separate from a
+    /// message heading or a read marker. Invalidated by a new layout scope.
+    pub fn general_link(&self, id: ItemId) -> Option<(usize, &GeneralLink)> {
+        self.stamp.as_ref()?;
+        let p = self.placed.iter().find(|p| p.id == id)?;
+        Some((p.focus_row(), p.general_link()?))
     }
 
     /// Live child labels used by the installed chat scope.
@@ -491,8 +537,10 @@ impl TranscriptView {
 
     /// Whether `id` has an explicit durable chat block state entry.
     pub fn chat_block_is_selectable(&self, id: ItemId) -> bool {
-        self.chat_state(id, self.project_activity.get(&id))
-            .is_some()
+        self.general_link(id).is_none()
+            && self
+                .chat_state(id, self.project_activity.get(&id))
+                .is_some()
     }
 
     fn chat_state(&self, id: ItemId, activity: Option<&Activity>) -> Option<Option<bool>> {
@@ -577,14 +625,28 @@ impl TranscriptView {
             self.items.iter().map(|item| item.id),
             &self.project_sources,
             &self.project_activity,
+            &self.coordination_labels,
         );
         let mut previous = None;
         let mut after_prompt = false;
         let mut end = 0;
         for item in items {
             let activity = self.project_activity.get(&item.id);
-            let projection = groups.project(scope, item.id, activity);
-            let chat_state = self.chat_state(item.id, activity);
+            let projection = groups.project(
+                scope,
+                item.id,
+                activity,
+                self.director_conversation,
+                &self.topic_links,
+            );
+            if projection == Projection::LinkedReply {
+                continue;
+            }
+            let chat_state = if matches!(projection, Projection::Link { .. }) {
+                None
+            } else {
+                self.chat_state(item.id, activity)
+            };
             let chat_selectable = chat_state.is_some();
             let excerpt = matches!(item.body, ItemBody::IndexedExcerpt { .. });
             let raw_wait = matches!(projection, Projection::Source { raw: true, .. })
@@ -606,6 +668,8 @@ impl TranscriptView {
                     class(&item.body)
                 }
                 Projection::Source { raw: true, .. } => Class::Block,
+                Projection::Link { .. } => Class::Link,
+                Projection::CoordinationNotice { .. } => Class::Notice,
                 _ => Class::Project,
             };
             // A notice between prose and a block doesn't hide the change; the
@@ -921,12 +985,7 @@ impl TranscriptView {
                 }
                 true
             }
-            Some(Hit::Item(id))
-                if self
-                    .placed
-                    .iter()
-                    .any(|p| p.id == id && (p.excerpt || p.chat_selectable)) =>
-            {
+            Some(Hit::Item(id)) if self.placed.iter().any(|p| p.id == id && p.focusable()) => {
                 self.focused = Some(id);
                 true
             }

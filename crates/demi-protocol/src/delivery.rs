@@ -178,6 +178,8 @@ pub struct Delivery {
 pub enum BridgeClaimKind {
     Deliveries,
     Requests,
+    Handback,
+    OwnerDecision,
 }
 
 /// The one bridge notification envelope. `text` is rendered by Rust from the

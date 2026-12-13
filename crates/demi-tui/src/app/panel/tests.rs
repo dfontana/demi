@@ -10,6 +10,8 @@ fn app() -> App {
     app.agents.push(serde_json::from_value(json!({"id":"a","name":"a","role":"worker","depth":0,"harness":"pi","cwd":"/unused","lifecycle":{"state":"running"},"status":"idle","openRequests":0})).unwrap());
     app.selected = Some("a".into());
     app.editor_agent = app.selected.clone();
+    app.focus = Focus::Input;
+    app.link.connected = true;
     app.editor.set_text("/short");
     app.editor_revision = 12;
     app
@@ -19,6 +21,267 @@ fn view() -> PanelReply {
 }
 fn key(c: KeyCode) -> KeyEvent {
     KeyEvent::new(c, KeyModifiers::NONE)
+}
+
+#[test]
+fn menu_discovers_and_opens_only_the_selected_native_mcp_route() {
+    let mut a = app();
+    a.editor.set_text("do not send this draft");
+    let selected = a.selected.clone();
+    a.open_mcp_manager();
+    assert!(matches!(a.input_owner(), super::super::InputOwner::Panel));
+    let Some(Work::Panel {
+        generation,
+        call: PanelCall {
+            agent_id,
+            op: PanelOp::Catalog,
+        },
+    }) = a.panel_work()
+    else {
+        panic!("read-only catalogue first")
+    };
+    assert_eq!(Some(agent_id), selected);
+    a.panel_reply(
+        generation,
+        None,
+        Ok(PanelReply::Catalog {
+            routes: vec![
+                PanelRoute {
+                    invocation: "mcp:1".into(),
+                    route: Some("other".into()),
+                },
+                PanelRoute {
+                    invocation: "mcp".into(),
+                    route: Some("exact".into()),
+                },
+            ],
+        }),
+    );
+    assert!(matches!(a.panel_work(), Some(Work::Panel {
+        call: PanelCall { agent_id, op: PanelOp::Open { route } }, ..
+    }) if Some(&agent_id) == selected.as_ref() && route == "exact"));
+    a.panel_reply(generation, None, Ok(view()));
+    assert!(matches!(
+        a.panels.sheet.as_ref().unwrap().layer,
+        Layer::List
+    ));
+    a.key(key(KeyCode::Enter)); // no implicit action or send from the list
+    a.key(key(KeyCode::Char('/')));
+    a.panel_paste("A q");
+    assert_eq!(a.panels.sheet.as_ref().unwrap().query, "A q");
+    a.key(key(KeyCode::Esc));
+    a.key(key(KeyCode::Esc));
+    assert!(!a.panels.active());
+    assert_eq!(a.editor.text(), "do not send this draft");
+    assert_eq!(a.editor_revision, 12);
+    assert_eq!(a.selected, selected);
+    assert!(a.pending.is_none() && a.send_wait.is_none());
+    assert!(matches!(
+        a.panel_work(),
+        Some(Work::Panel {
+            call: PanelCall {
+                op: PanelOp::Close { .. },
+                ..
+            },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn missing_or_stale_mcp_route_has_only_a_read_only_attach_explanation() {
+    for route in [None, Some("collision".into())] {
+        let mut a = app();
+        a.editor.set_text("/mcp");
+        a.open_mcp_manager();
+        let Some(Work::Panel { generation, .. }) = a.panel_work() else {
+            panic!()
+        };
+        a.panel_reply(
+            generation,
+            None,
+            Ok(PanelReply::Catalog {
+                routes: vec![PanelRoute {
+                    invocation: if route.is_some() { "mcp:2" } else { "mcp" }.into(),
+                    route,
+                }],
+            }),
+        );
+        let text: String = draw_panel(&mut a, 40, 8)
+            .content
+            .into_iter()
+            .map(|c| c.symbol().to_owned())
+            .collect();
+        assert!(text.contains("No native /mcp route"));
+        assert!(text.contains("Space o a"));
+        let compact: String = draw_panel(&mut a, 40, 3)
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(compact.contains("Esc, Space o a"));
+        for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Char('a')] {
+            assert!(a.key(key(code)).is_none());
+        }
+        assert!(a.panel_work().is_none());
+        a.key(key(KeyCode::Esc));
+        assert_eq!(a.editor.text(), "/mcp");
+        assert_eq!(a.selected, Some("a".into()));
+        assert!(a.pending.is_none() && a.send_wait.is_none());
+    }
+}
+
+#[test]
+fn mcp_uses_a_full_width_rule_and_keeps_chat_and_guidance_on_phone() {
+    use ratatui::{Terminal, backend::TestBackend};
+
+    for (width, height) in [(40, 22), (40, 40), (54, 28), (80, 24), (120, 24)] {
+        let mut a = app();
+        a.agents[0].name =
+            "A long recipient 🧩 name that would otherwise crowd out the controls".into();
+        a.editor.set_text("keep this draft");
+        a.open_mcp_manager();
+        let Some(Work::Panel { generation, .. }) = a.panel_work() else {
+            panic!()
+        };
+        a.panel_reply(generation, None, Ok(PanelReply::Catalog { routes: vec![] }));
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| a.draw(frame)).unwrap();
+        let rows: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content
+            .chunks_exact(width as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
+            .collect();
+        let header = rows
+            .iter()
+            .position(|row| row.starts_with("/mcp · "))
+            .unwrap();
+        assert!(rows[header].ends_with('─'));
+        assert!(rows[header + 1].starts_with("No native /mcp route"));
+        assert!(rows.iter().any(|row| row.contains("Space o a")));
+        assert!(
+            rows.iter()
+                .position(|row| row.contains("keep this draft"))
+                .unwrap()
+                > header
+        );
+        assert!(
+            !rows[header..usize::from(a.hit_rects.input_rect.y)]
+                .iter()
+                .any(|row| row.starts_with('└') || row.starts_with('┌'))
+        );
+    }
+}
+
+#[test]
+fn parked_non_pi_or_offline_manager_never_issues_panel_work() {
+    for case in ["parked", "claude", "offline"] {
+        let mut a = app();
+        match case {
+            "parked" => a.agents[0].lifecycle = Lifecycle::Parked { auto: None },
+            "claude" => a.agents[0].harness = HarnessId::Claude,
+            "offline" => a.link.connected = false,
+            _ => unreachable!(),
+        }
+        a.open_mcp_manager();
+        a.check_panel_target();
+        assert!(a.panels.active());
+        assert!(a.panel_work().is_none());
+        a.panel_key(key(KeyCode::Esc));
+        assert_eq!(a.editor.text(), "/short");
+        assert!(!a.panels.active() && a.pending.is_none());
+    }
+}
+
+#[test]
+fn changing_recipient_after_mcp_discovery_cannot_open_the_old_route() {
+    let mut a = app();
+    a.open_mcp_manager();
+    let Some(Work::Panel { generation, .. }) = a.panel_work() else {
+        panic!()
+    };
+    a.selected = Some("b".into());
+    a.panel_reply(
+        generation,
+        None,
+        Ok(PanelReply::Catalog {
+            routes: vec![PanelRoute {
+                invocation: "mcp".into(),
+                route: Some("old".into()),
+            }],
+        }),
+    );
+    assert!(!a.panels.active());
+    assert!(a.panel_work().is_none());
+}
+
+#[test]
+fn active_job_hides_actions_and_only_visible_cancel_is_sent() {
+    let mut a = app();
+    a.open_mcp_manager();
+    let generation = a.panels.generation;
+    let view: PanelView = serde_json::from_value(json!({
+        "instance":"v","rev":1,"title":"Fixture","rows":[],
+        "actions":[{"actionRef":"restart","label":"Restart","key":"R"}],
+        "job":{"job":"j","phase":"waitingForBrowser","canCancel":true},
+    }))
+    .unwrap();
+    // Complete the catalogue/open lane before making the view available.
+    a.panel_work();
+    a.panel_reply(
+        generation,
+        None,
+        Ok(PanelReply::Catalog {
+            routes: vec![PanelRoute {
+                invocation: "mcp".into(),
+                route: Some("exact".into()),
+            }],
+        }),
+    );
+    a.panel_work();
+    let mut opening = view.clone();
+    opening.job = None;
+    a.panel_reply(generation, None, Ok(PanelReply::View { view: opening }));
+    a.panel_reply(
+        generation,
+        None,
+        Ok(PanelReply::Job {
+            job: view.job.clone().unwrap(),
+        }),
+    );
+    assert!(matches!(
+        a.panel_work(),
+        Some(Work::Panel {
+            call: PanelCall {
+                op: PanelOp::Read { .. },
+                ..
+            },
+            ..
+        })
+    ));
+    a.panel_reply(generation, None, Ok(PanelReply::View { view }));
+    draw_panel(&mut a, 40, 2); // only a status line fits
+    a.panel_key(key(KeyCode::Char('c')));
+    assert!(a.panel_work().is_none());
+    let text: String = draw_panel(&mut a, 40, 9)
+        .content
+        .into_iter()
+        .map(|c| c.symbol().to_owned())
+        .collect();
+    assert!(text.contains("Waiting for browser"));
+    assert!(text.contains("Closing does not cancel the job"));
+    assert!(!text.contains("Restart"));
+    a.panel_key(key(KeyCode::Char('R')));
+    assert!(a.panel_work().is_none());
+    a.panel_key(key(KeyCode::Char('c')));
+    assert!(matches!(a.panel_work(), Some(Work::Panel {
+        call: PanelCall { op: PanelOp::CancelJob { ref job, .. }, .. }, ..
+    }) if job == "j"));
+    draw_panel(&mut a, 40, 9);
+    a.panel_key(key(KeyCode::Char('c')));
+    assert!(a.panel_work().is_none());
 }
 
 #[test]
@@ -203,7 +466,7 @@ fn direct_space_is_one_choice_bound_to_instance_row_revision_and_the_enabled_act
         a.panel_reply(g, None, Ok(PanelReply::View { view: v.clone() }));
         a.panel_key(key(KeyCode::Char('O')));
         a.panel_key(key(KeyCode::Down));
-        draw_panel(&mut a, 40, if case == "short" { 4 } else { 10 });
+        draw_panel(&mut a, 40, if case == "short" { 3 } else { 10 });
         let mut space = key(KeyCode::Char(' '));
         if case == "repeat" {
             space.kind = crossterm::event::KeyEventKind::Repeat;
@@ -231,7 +494,7 @@ fn direct_space_is_one_choice_bound_to_instance_row_revision_and_the_enabled_act
         }
         if case == "resize" {
             a.panels.reset_review();
-            draw_panel(&mut a, 40, 4);
+            draw_panel(&mut a, 40, 3);
         }
         let reply = if case == "stale" {
             PanelReply::Refused {
@@ -415,7 +678,7 @@ fn popup_scrolls_themed_rows_and_packs_only_visible_hotkeys_on_resize() {
         (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
     }
     let b = draw_panel(&mut a, 64, 18);
-    let top = 18 - 2 - 1 - POPUP_ROWS as u16;
+    let top = 18 - 1 - 1 - POPUP_ROWS as u16;
     assert!(cells(&b, top).contains("↑/↓ choose"));
     assert_eq!(b[(0, top)].fg, theme::ACCENT_COLOR);
     assert!(cells(&b, top + 1).contains("row 15"));
@@ -427,7 +690,7 @@ fn popup_scrolls_themed_rows_and_packs_only_visible_hotkeys_on_resize() {
     let hints = selected + 1;
     let line = cells(&b, hints);
     assert!(line.contains("R: Refresh · A: Auth (Offline)"));
-    assert_eq!(b[(1, hints)].fg, theme::ACCENT_COLOR);
+    assert_eq!(b[(0, hints)].fg, theme::ACCENT_COLOR);
     assert!(
         b[(
             line[..line.find("A:").unwrap()].chars().count() as u16,
@@ -457,36 +720,36 @@ fn popup_scrolls_themed_rows_and_packs_only_visible_hotkeys_on_resize() {
 
     // Narrowing the same open popup preserves the selected row and drops
     // captions that cannot fit. With no room even the old binding disappears.
-    let clipped = draw_panel(&mut a, 10, 4);
-    assert!(cells(&clipped, 2).contains("row 22"));
-    assert!(!cells(&clipped, 2).contains("Refresh"));
+    let clipped = draw_panel(&mut a, 9, 4);
+    assert!(cells(&clipped, 3).contains("row 22"));
+    assert!(!cells(&clipped, 3).contains("Refresh"));
     a.panel_key(key(KeyCode::Char('R')));
     assert!(a.panel_work().is_none());
-    let tiny = draw_panel(&mut a, 10, 2);
+    let tiny = draw_panel(&mut a, 10, 1);
     assert!(
         cells(&tiny, 0).trim().is_empty() && a.panels.sheet.as_ref().unwrap().visible.is_none()
     );
     a.panel_key(key(KeyCode::Char('/')));
     a.panel_paste("row 22");
     let filtered = draw_panel(&mut a, 64, 18);
-    assert!(cells(&filtered, 14).contains("↓/Enter browse"));
-    assert!(cells(&filtered, 15).contains("Filter: row 22"));
-    assert!(cells(&filtered, 16).contains("row 22 · Ready"));
+    assert!(cells(&filtered, 15).contains("↓/Enter browse"));
+    assert!(cells(&filtered, 16).contains("Filter: row 22"));
+    assert!(cells(&filtered, 17).contains("row 22 · Ready"));
     assert!(a.panels.sheet.as_ref().unwrap().visible.is_none());
 
-    // With a filter, a result, a notice and a binding, six lines including
-    // borders are usable; at seven, the extra line goes back to history.
+    // Five lines are usable for a labelled rule, filter, result, notice,
+    // and binding. The sixth line goes back to history, not a bottom border.
     for _ in 0..3 {
         a.panel_key(key(KeyCode::Backspace));
     }
     a.panel_key(key(KeyCode::Enter));
     a.panels.sheet.as_mut().unwrap().notice = "Current status".into();
-    for h in [6, 7] {
+    for h in [5, 6] {
         let b = draw_panel(&mut a, 64, h);
-        assert!(cells(&b, h - 6).contains("Fixture"));
-        assert!(cells(&b, h - 5).contains("Filter: row"));
-        assert!(cells(&b, h - 4).contains("row 22"));
-        assert!(cells(&b, h - 3).contains("Current status"));
-        assert!(cells(&b, h - 2).contains("R: Refresh"));
+        assert!(cells(&b, h - 5).starts_with("Fixture"));
+        assert!(cells(&b, h - 4).starts_with("Filter: row"));
+        assert!(cells(&b, h - 3).starts_with("row 22"));
+        assert!(cells(&b, h - 2).starts_with("Current status"));
+        assert!(cells(&b, h - 1).starts_with("R: Refresh"));
     }
 }

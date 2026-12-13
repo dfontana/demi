@@ -1181,6 +1181,8 @@ export interface AgentRow {
   name: string;
   role: Role2;
   parentId?: AgentId | null;
+  /** Current branch coordination, present only for a verified project. */
+  projectAuthority?: ProjectAuthority | null;
   depth: number;
   harness: HarnessId;
   model?: string | null;
@@ -1227,6 +1229,15 @@ export type Role2 =
   | "worker"
   /** A top-level director, with its own conversation and descendants. */
   | "director";
+
+export interface ProjectAuthority {
+  leadId: AgentId;
+  directorId: AgentId;
+  revision: number;
+  handler: ProjectHandler;
+}
+
+export type ProjectHandler = "director" | "owner";
 
 export type HarnessId =
   | "pi" | "claude"
@@ -1330,7 +1341,7 @@ export interface BridgeClaim {
 }
 
 /** The kind of typed reservation sent in a bridge claim. */
-export type BridgeClaimKind = "deliveries" | "requests";
+export type BridgeClaimKind = "deliveries" | "requests" | "handback" | "owner_decision";
 
 export interface ModelScopeQuery {
   token: string;
@@ -1383,6 +1394,8 @@ export interface Hello {
   protocolVersion: number;
   /** Opt-in launch fence, present only in a panel-capable headless bridge. */
   panelLaunch?: number | null;
+  /** This bridge decodes typed project coordination claims. */
+  bridgeCoordination?: boolean;
   /**
    * The calling agent (`DEMI_AGENT_ID`), sent by the bridge, `demi mcp`,
    * or an inherited `demi` CLI so demid can attribute calls.
@@ -1512,6 +1525,18 @@ export type SessionRef =
     harness: "acp";
   };
 
+/** What a `send` did. */
+export type Disposition =
+  /** Handed to the running harness. */
+  | "sent"
+  /**
+   * The harness was relaunched first (it was parked, stopped or
+   * interrupted).
+   */
+  | "relaunched"
+  /** A relaunch and its prompt are durably waiting for capacity. */
+  | "queued";
+
 export interface AgentDetail {
   row: AgentRow;
   requests: InteractionRequest[];
@@ -1586,7 +1611,8 @@ export interface Limits {
   budgetUsd?: number | null;
 }
 
-export interface SendParams {
+/** Existing Send and Respond wire params with an optional owner review fence. */
+export interface AuthorityParams {
   id: AgentId;
   text: string;
   mode?: SendMode;
@@ -1595,6 +1621,7 @@ export interface SendParams {
    * value is ignored. Human clients without an agent identity are `human`.
    */
   origin?: Origin | null;
+  authority?: AuthorityFence | null;
 }
 
 export type SendMode =
@@ -1602,17 +1629,10 @@ export type SendMode =
   /** Steer when busy, start a turn when idle. */
   | "auto";
 
-/** What a `send` did. */
-export type Disposition =
-  /** Handed to the running harness. */
-  | "sent"
-  /**
-   * The harness was relaunched first (it was parked, stopped or
-   * interrupted).
-   */
-  | "relaunched"
-  /** A relaunch and its prompt are durably waiting for capacity. */
-  | "queued";
+export interface AuthorityFence {
+  leadId: AgentId;
+  revision: number;
+}
 
 /**
  * `agents.result`: the agent's last settled turn. Returns `AgentResult`, or
@@ -1764,9 +1784,11 @@ export interface RequestsListParams {
   subtree?: boolean;
 }
 
-export interface RespondParams {
+/** Existing Send and Respond wire params with an optional owner review fence. */
+export interface AuthorityParams2 {
   requestId: RequestId;
   response: InteractionResponse;
+  authority?: AuthorityFence | null;
 }
 
 export type InteractionResponse =
@@ -2254,13 +2276,13 @@ export interface Methods {
   "agents.get": { params: IdParams; result: AgentDetail };
   "agents.resolve": { params: ResolveParams; result: AgentRow };
   "agents.spawn": { params: SpawnSpec; result: SpawnResult };
-  "agents.send": { params: SendParams; result: Disposition };
+  "agents.send": { params: AuthorityParams; result: Disposition };
   "agents.result": { params: ResultParams; result: AgentResult | null };
   "agents.wait": { params: WaitParams; result: WaitResult };
   "agents.stop": { params: StopParams; result: Empty };
   "agents.remove": { params: RemoveParams; result: RemoveResult };
   "requests.list": { params: RequestsListParams; result: InteractionRequest[] };
-  "requests.respond": { params: RespondParams; result: Empty };
+  "requests.respond": { params: AuthorityParams2; result: Empty };
   "bridge.panelReply": { params: BridgePanelReply; result: Empty };
   "bridge.panelSettle": { params: BridgePanelSettle; result: Empty };
   "bridge.ack": { params: BridgeAckParams; result: Empty };

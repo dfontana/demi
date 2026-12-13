@@ -175,7 +175,11 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
     }),
     async execute(toolCallId, params, signal) {
       signal?.throwIfAborted();
-      const ids = params.agent_ids === undefined ? undefined : await Promise.all(params.agent_ids.map(async (id) => (await resolveAgent(client, id, signal)).id));
+      // A previously observed exact ID can still be in a mixed wait after
+      // a transfer. Let the daemon check the full selection and skip held
+      // branches without resolving them through the visible-agent listing.
+      const ids = params.agent_ids === undefined ? undefined : await Promise.all(params.agent_ids.map(async (id) =>
+        /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i.test(id) ? id.toUpperCase() : (await resolveAgent(client, id, signal)).id));
       // The wait runs on its own connection: aborting the tool closes it, so
       // demid drops the wait's coverage and any unwritten claim, and a result
       // that settles later goes to push or another wait.

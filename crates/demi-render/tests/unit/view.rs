@@ -4,9 +4,11 @@ use demi_protocol::acp::{
     ContentBlock, ContentChunk, MessageId, SessionUpdate, TextContent, ToolCall, ToolCallContent,
     ToolCallStatus,
 };
+use demi_protocol::chat::ChatBlockKind;
 use demi_protocol::ids::Timestamp;
 use demi_protocol::meta::{
-    DemiMeta, ExtraToolKind, Origin, ProjectReplyContext, ProjectResultProvenance,
+    CoordinationNotice, CoordinationNoticeKind, DemiMeta, ExtraToolKind, Origin,
+    ProjectReplyContext, ProjectResultProvenance,
 };
 use ratatui::style::{Color, Modifier};
 
@@ -287,12 +289,370 @@ fn tool_with_id(id: &str, name: &str, output: &str, verified_wait: bool) -> Tran
 
 fn general(v: &mut TranscriptView, director: &str, lead: &str, raw: bool) {
     let ProjectResultProvenance { root_id, lead_id } = lane();
+    v.set_coordination_labels([(lead_id.clone(), lead.to_owned())].into());
     v.general_scope(Some((
         &root_id,
         director,
         [(lead_id, lead.to_owned())].into(),
         raw,
     )));
+}
+
+fn topic_link(kind: ChatBlockKind, message: &str) -> ChatTopicLink {
+    use demi_protocol::topics::{TopicId, TopicLink, TopicScope};
+    let ProjectResultProvenance { root_id, lead_id } = lane();
+    ChatTopicLink {
+        key: ChatBlockKey::from_transcript(kind, message.into()).unwrap(),
+        link: TopicLink {
+            scope: TopicScope {
+                director_id: root_id,
+                lead_id,
+            },
+            topic_id: TopicId("topic".into()),
+            operation_id: "operation".into(),
+        },
+        title: "CSV headers".into(),
+    }
+}
+
+#[test]
+fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_reads() {
+    let opening = topic_link(ChatBlockKind::User, "opening");
+    let answer = topic_link(ChatBlockKind::Assistant, "answer");
+    let human = DemiMeta {
+        origin: Some(Origin::Human),
+        ..Default::default()
+    };
+    let entries = [
+        msg(true, "prompt", "Release at noon?", human.clone()),
+        tool("wait", &result_text("Verified check passed"), true),
+        reply("decision", "tool-wait", "Wait for the owner's decision."),
+        source("relay", "Verified relay passed"),
+        reply("risk", "relay", "Risk: preserve the old format."),
+        msg(true, "opening", "Check both headers?", human),
+        msg(false, "answer", "Keep both headers.", DemiMeta::default()),
+        msg(
+            false,
+            "same-text",
+            "Keep both headers.",
+            DemiMeta::default(),
+        ),
+        tool_with_id("uncertain", "wait", "Unclassified wait detail", false),
+    ];
+    let mut v = TranscriptView::from_entries(&entries);
+    v.set_director_conversation(true);
+    v.set_topic_links(
+        &[
+            (opening.key.clone(), opening.clone()),
+            (answer.key.clone(), answer),
+        ]
+        .into(),
+    );
+    v.set_chat_blocks([(1, Some(false)), (3, Some(false)), (6, Some(true))].into());
+    general(&mut v, "Demi", "Atlas", false);
+    for width in [38, 52, 78, 118] {
+        let quiet = plain(&v.snapshot_lines(width)).join("\n");
+        assert!(quiet.contains("Enter Topic · Atlas / CSV headers"));
+        assert_eq!(quiet.matches("Enter Updates · Atlas progress").count(), 2);
+        assert_eq!(quiet.matches("Keep both headers.").count(), 1);
+        assert!(
+            quiet.contains("Release at noon?") && quiet.contains("Wait for the owner's decision.")
+        );
+        assert!(quiet.contains("Risk: preserve the old format."));
+        assert!(quiet.contains("wait ✓")); // Unclassified wait remains inspectable.
+        assert!(
+            !quiet.contains("Verified check passed") && !quiet.contains("Verified relay passed")
+        );
+        assert!(!quiet.contains("Check both headers?") && !quiet.contains("Read ·"));
+        assert!(v.chat_indicators().next().is_none());
+        assert!(
+            v.fully_visible_bodies(usize::MAX)
+                .all(|(id, _)| ![1, 3, 5, 6].contains(&id))
+        );
+        let (row, target) = v.general_link(5).unwrap();
+        assert_eq!(*target, GeneralLink::Topic(opening.link.clone()));
+        assert!(v.click(row) && v.focused == Some(5));
+    }
+    general(&mut v, "Demi", "Atlas", true);
+    v.expanded.extend([1, 3, 8]);
+    let all = plain(&v.snapshot_lines(78)).join("\n");
+    assert!(!all.contains("Enter Topic") && !all.contains("Enter Updates"));
+    assert!(all.contains("Read · Demi") && v.chat_heading_row(6).is_some());
+    assert!(v.general_link(5).is_none());
+    let mut tail = all.as_str();
+    for body in [
+        "Release at noon?",
+        "Verified check passed",
+        "Wait for the owner's decision.",
+        "Verified relay passed",
+        "Risk: preserve the old format.",
+        "Check both headers?",
+        "Keep both headers.",
+        "Unclassified wait detail",
+    ] {
+        tail = tail
+            .split_once(body)
+            .unwrap_or_else(|| panic!("missing in order: {body}\n{all}"))
+            .1;
+    }
+    assert_eq!(all.matches("Keep both headers.").count(), 1); // The saved fold remains intact.
+}
+
+fn notice(kind: CoordinationNoticeKind) -> DemiMeta {
+    let ProjectResultProvenance { root_id, lead_id } = lane();
+    DemiMeta {
+        origin: Some(Origin::Demi),
+        coordination_notice: Some(CoordinationNotice {
+            director_id: root_id,
+            lead_id,
+            kind,
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn coordination_notices_are_reversible_status_rows_not_receipts_or_links() {
+    let decision =
+        "The owner answered once.\n<project-decision request=\"r1\">Keep both</project-decision>";
+    let handback = "Project handback confirmed.\nOwner's next instruction:\nKeep both formats.";
+    let director_answer = "Keep both formats, but check mobile before release.";
+    let entries = [
+        msg(
+            true,
+            "decision",
+            decision,
+            notice(CoordinationNoticeKind::AnsweredOnce),
+        ),
+        msg(
+            false,
+            "decision-reply",
+            director_answer,
+            DemiMeta::default(),
+        ),
+        msg(
+            true,
+            "handback",
+            handback,
+            notice(CoordinationNoticeKind::Handback),
+        ),
+        msg(
+            true,
+            "owner-decision",
+            decision,
+            DemiMeta {
+                origin: Some(Origin::Human),
+                ..Default::default()
+            },
+        ),
+        msg(
+            true,
+            "owner-handback",
+            handback,
+            DemiMeta {
+                origin: Some(Origin::Human),
+                ..Default::default()
+            },
+        ),
+        msg(false, "more-reply", director_answer, DemiMeta::default()),
+    ];
+    let mut v = TranscriptView::from_entries(&entries);
+    v.set_director_conversation(true);
+    let lead_name = "Atlas coordination lead";
+    general(&mut v, "Demi", lead_name, false);
+    v.set_chat_blocks([(0, Some(true)), (2, Some(true))].into());
+    for width in [38, 52, 78, 118] {
+        let quiet = plain(&v.snapshot_lines(width)).join("\n");
+        assert_eq!(quiet.matches(lead_name).count(), 2, "{quiet}");
+        for cue in [
+            "Answered once · Space v for details",
+            "Handed back · Space v for note",
+        ] {
+            assert_eq!(quiet.matches(cue).count(), 1, "{quiet}");
+        }
+        assert_eq!(quiet.matches("<project-decision").count(), 1, "{quiet}");
+        assert_eq!(
+            quiet.matches("Owner's next instruction:").count(),
+            1,
+            "{quiet}"
+        );
+        assert_eq!(quiet.matches("check mobile").count(), 2, "{quiet}");
+        assert!(!quiet.contains("Read ·") && !quiet.contains("Enter Updates"));
+    }
+    for id in [0, 2] {
+        assert!(v.general_link(id).is_none() && !v.chat_block_is_selectable(id));
+    }
+    assert!(v.chat_indicators().next().is_none());
+    assert!(v.child_source_keys(&lane().root_id).next().is_none());
+    assert!(
+        v.fully_visible_bodies(usize::MAX)
+            .all(|(id, _)| ![0, 2].contains(&id))
+    );
+
+    general(&mut v, "Demi", lead_name, true);
+    let all = plain(&v.snapshot_lines(118)).join("\n");
+    assert!(!all.contains("Space v for"));
+    assert_eq!(all.matches(decision).count(), 2, "{all}");
+    assert_eq!(all.matches(handback).count(), 2, "{all}");
+    assert_eq!(all.matches(director_answer).count(), 2, "{all}");
+    general(&mut v, "Demi", lead_name, false);
+    let quiet = plain(&v.snapshot_lines(118)).join("\n");
+    assert_eq!(quiet.matches("Space v for").count(), 2);
+    assert_eq!(quiet.matches(director_answer).count(), 2);
+}
+
+#[test]
+fn coordination_notices_fail_open_outside_the_exact_unambiguous_quiet_user_source() {
+    let kind = CoordinationNoticeKind::AnsweredOnce;
+    let witnessed = notice(kind);
+    let mut foreign = notice(kind);
+    foreign.coordination_notice.as_mut().unwrap().director_id = "other".into();
+    let mut missing_lead = notice(kind);
+    missing_lead.coordination_notice.as_mut().unwrap().lead_id = "other".into();
+    let mut conflicting = notice(kind);
+    conflicting.project_result = Some(lane());
+    let mut wrong_origin = notice(kind);
+    wrong_origin.origin = Some(Origin::Human);
+    let raw = "<project-decision>ordinary visible text</project-decision>";
+    let entries = [
+        msg(true, "dup", raw, witnessed.clone()),
+        msg(true, "dup", raw, DemiMeta::default()),
+        msg(true, "foreign", raw, foreign),
+        msg(true, "other-lead", raw, missing_lead),
+        msg(true, "two-kinds", raw, conflicting),
+        msg(true, "wrong-origin", raw, wrong_origin),
+        msg(
+            true,
+            "non-witness",
+            raw,
+            DemiMeta {
+                origin: Some(Origin::Demi),
+                ..Default::default()
+            },
+        ),
+        msg(true, "gap:L1u1", raw, witnessed.clone()),
+        msg(
+            false,
+            "answer",
+            "Director's full answer.",
+            witnessed.clone(),
+        ),
+    ];
+    let mut v = TranscriptView::from_entries(&entries);
+    v.set_director_conversation(true);
+    general(&mut v, "Demi", "Atlas", false);
+    let quiet = plain(&v.snapshot_lines(78)).join("\n");
+    assert!(
+        !quiet.contains("Space v for") && !quiet.contains("Enter Updates"),
+        "{quiet}"
+    );
+    assert_eq!(quiet.matches(raw).count(), 8, "{quiet}");
+    assert!(quiet.contains("Director's full answer."));
+
+    v.reset_entries(&[msg(true, "verified", raw, witnessed)]);
+    v.set_director_conversation(false);
+    let worker = plain(&v.snapshot_lines(78)).join("\n");
+    assert!(worker.contains(raw) && !worker.contains("Space v for"));
+}
+
+#[test]
+fn director_quiet_fails_open_on_unverified_ambiguous_and_foreign_topic_keys() {
+    let hint = topic_link(ChatBlockKind::User, "claimed");
+    let reused = topic_link(ChatBlockKind::Assistant, "reused");
+    let mut foreign = topic_link(ChatBlockKind::Assistant, "foreign");
+    foreign.link.scope.director_id = "someone-else".into();
+    let mut conflicts = topic_link(ChatBlockKind::Assistant, "conflicts");
+    conflicts.link.topic_id = "another-topic".into();
+    let human = DemiMeta {
+        origin: Some(Origin::Human),
+        topic_origin: Some(hint.link.clone()),
+        ..Default::default()
+    };
+    let entries = [
+        msg(true, "claimed", "Ledger absent", human.clone()),
+        msg(
+            true,
+            "conflicting-opening",
+            "Conflicting opening",
+            human.clone(),
+        ),
+        msg(false, "conflicts", "Conflicting reply", DemiMeta::default()),
+        msg(false, "reused", "First use", DemiMeta::default()),
+        msg(false, "reused", "Second use", DemiMeta::default()),
+        msg(false, "foreign", "Wrong director", DemiMeta::default()),
+        msg(true, "gap:old", "Partial log", human),
+    ];
+    let mut v = TranscriptView::from_entries(&entries);
+    v.set_director_conversation(true);
+    general(&mut v, "Demi", "Atlas", false);
+    let mut opening = topic_link(ChatBlockKind::User, "conflicting-opening");
+    opening.link.operation_id = "conflict".into();
+    conflicts.link.operation_id = "conflict".into();
+    foreign.link.operation_id = "foreign".into();
+    v.set_topic_links(
+        &[opening, conflicts, reused, foreign]
+            .into_iter()
+            .map(|claim| (claim.key.clone(), claim))
+            .collect(),
+    );
+    let text = plain(&v.snapshot_lines(52)).join("\n");
+    assert!(!text.contains("Enter Topic"));
+    for body in [
+        "Ledger absent",
+        "Conflicting opening",
+        "Conflicting reply",
+        "First use",
+        "Second use",
+        "Wrong director",
+        "Partial log",
+    ] {
+        assert!(text.contains(body), "missing {body}");
+    }
+}
+
+#[test]
+fn verified_topic_reply_without_loaded_opening_tracks_withdrawn_proof_and_live_scope() {
+    let answer = topic_link(ChatBlockKind::Assistant, "answer");
+    let mut v = TranscriptView::from_entries(&[msg(
+        false,
+        "answer",
+        "Settled topic text",
+        DemiMeta::default(),
+    )]);
+    v.set_director_conversation(true);
+    general(&mut v, "Demi", "Atlas", false);
+    assert!(
+        plain(&v.snapshot_lines(52))
+            .join("\n")
+            .contains("Settled topic text")
+    );
+    let links = [(answer.key.clone(), answer)].into();
+    v.set_topic_links(&links);
+    assert!(
+        plain(&v.snapshot_lines(52))
+            .join("\n")
+            .contains("Enter Topic")
+    );
+    v.set_topic_links(&HashMap::new());
+    assert!(
+        plain(&v.snapshot_lines(52))
+            .join("\n")
+            .contains("Settled topic text")
+    );
+    v.set_topic_links(&links);
+    v.general_scope(Some((&lane().root_id, "Demi", HashMap::new(), false)));
+    assert!(
+        plain(&v.snapshot_lines(52))
+            .join("\n")
+            .contains("Settled topic text")
+    );
+    v.set_director_conversation(false);
+    general(&mut v, "Worker", "Child", false);
+    assert!(
+        plain(&v.snapshot_lines(52))
+            .join("\n")
+            .contains("Settled topic text")
+    );
 }
 
 fn extent(v: &TranscriptView, id: ItemId) -> std::ops::Range<usize> {

@@ -4,7 +4,7 @@ use crate::admission::Prompt;
 use crate::registry::Reported;
 use crate::util::Result;
 use demi_adapters::command::HarnessCommand;
-use demi_adapters::driver::ControlResponse;
+use demi_adapters::driver::{ControlResponse, TopicPromptReceipt};
 use demi_protocol::daemon::Disposition;
 use tokio::sync::oneshot;
 
@@ -20,6 +20,7 @@ pub(super) enum PendingControl {
         disposition: Disposition,
     },
     CompactionPrompt(Prompt),
+    Topic(super::topics::PendingTopic),
     Commands(oneshot::Sender<Result<Vec<AgentCommand>>>),
     SendPreflight {
         prompt: Prompt,
@@ -47,6 +48,7 @@ fn fail_control(pending: PendingControl, error: String) {
             answer(reply, Err(error));
         }
         PendingControl::CompactionPrompt(_) => (),
+        PendingControl::Topic(pending) => pending.unconfirmed(error),
         PendingControl::Commands(reply) => reply_error(reply, error),
         PendingControl::SendPreflight { reply, .. } => {
             answer(reply, Err(error));
@@ -82,13 +84,20 @@ impl Actor {
         let encoded = match encoded {
             Ok(encoded) => encoded,
             Err(error) => {
-                fail_control(pending, error.clone());
+                self.fail_unwritten_control(pending, error.clone());
                 return Err(error);
             }
         };
+        if matches!(pending, PendingControl::Topic(_))
+            && (encoded.lines.len() != 1 || encoded.response_ids.len() != 1)
+        {
+            let error = "topic send requires one correlated prompt".to_owned();
+            self.fail_unwritten_control(pending, error.clone());
+            return Err(error);
+        }
         let Some(request_id) = encoded.response_ids.first().cloned() else {
             let error = "Pi command has no correlated response id".to_owned();
-            fail_control(pending, error.clone());
+            self.fail_unwritten_control(pending, error.clone());
             return Err(error);
         };
         // Hold later staged lines until this slash preflight produces its prompt or refusal.
@@ -96,7 +105,11 @@ impl Actor {
             && matches!(pending, PendingControl::SendPreflight { .. }))
         .then(|| request_id.clone());
         self.receipts.controls.insert(request_id.clone(), pending);
-        let prompt = matches!(cmd, HarnessCommand::Send { .. }).then_some(request_id.as_str());
+        let prompt = matches!(
+            cmd,
+            HarnessCommand::Send { .. } | HarnessCommand::SendTopic { .. }
+        )
+        .then_some(request_id.as_str());
         let result = self.queue_lines(
             encoded.lines,
             Some(WriteTag::Control(request_id.clone())),
@@ -105,9 +118,24 @@ impl Actor {
             barrier,
         );
         if let Err(error) = &result {
-            self.write_receipt(WriteTag::Control(request_id), Err(error.clone()));
+            if let Some(PendingControl::Topic(_)) = self.receipts.controls.get(&request_id)
+                && let Some(pending) = self.receipts.controls.remove(&request_id)
+            {
+                // The encoded topic is exactly one line. queue_lines can
+                // fail before staging it, not after handing it to the pipe.
+                self.fail_unwritten_control(pending, error.clone());
+            } else {
+                self.write_receipt(WriteTag::Control(request_id), Err(error.clone()));
+            }
         }
         result
+    }
+
+    fn fail_unwritten_control(&self, pending: PendingControl, error: String) {
+        match pending {
+            PendingControl::Topic(pending) => self.refuse_topic(pending, error),
+            pending => fail_control(pending, error),
+        }
     }
 
     pub(super) fn fail_pending_control(&mut self, pending: PendingControl, error: String) {
@@ -236,6 +264,13 @@ impl Actor {
         };
         match (pending, response) {
             (PendingControl::CompactionPrompt(_), ControlResponse::Prompt { .. }) => {}
+            (PendingControl::Topic(pending), ControlResponse::TopicPrompt(receipt)) => {
+                match receipt {
+                    TopicPromptReceipt::Started => self.accept_topic(pending, false),
+                    TopicPromptReceipt::Queued => self.accept_topic(pending, true),
+                    TopicPromptReceipt::Refused(error) => self.refuse_topic(pending, error),
+                }
+            }
             (PendingControl::Prompt { reply, disposition }, ControlResponse::Prompt { .. }) => {
                 // `handled` says only that this prompt did not start a run.
                 // Extension-triggered work is tracked by normal lifecycle events.

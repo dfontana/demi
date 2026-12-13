@@ -12,6 +12,7 @@ use demi_protocol::acp::{
 use demi_protocol::agent::{
     AgentRow, Lifecycle, McpSel, Role, SpawnSpec, StopReason, WorkspaceReq,
 };
+use demi_protocol::authority::{AUTHORITY_CAPABILITY, AuthorityFence, ProjectHandler};
 use demi_protocol::cache::{CacheEntry, CacheListResult, CachePruneParams};
 use demi_protocol::control::ModelInfo;
 use demi_protocol::daemon::{
@@ -391,7 +392,8 @@ fn send(
     } else {
         SendMode::Auto
     };
-    let result = c.send(a.id, text.join(" "), mode)?;
+    let authority = cli_send_authority(c.has_capability(AUTHORITY_CAPABILITY), &a)?;
+    let result = c.send_cli(a.id.clone(), text.join(" "), mode, authority)?;
     let label = match result {
         Disposition::Sent => "sent",
         Disposition::Relaunched => "relaunched",
@@ -399,6 +401,45 @@ fn send(
     };
     outln!("{}: {label}", a.name);
     Ok(())
+}
+
+fn cli_send_authority(
+    authority_capability: bool,
+    agent: &AgentRow,
+) -> Result<Option<AuthorityFence>> {
+    let Some(authority) = &agent.project_authority else {
+        // No verified authority evidence: preserve the legacy CLI request;
+        // the daemon still enforces current project authority.
+        return Ok(None);
+    };
+    match authority.handler {
+        ProjectHandler::Owner if authority_capability => Ok(Some(AuthorityFence {
+            lead_id: authority.lead_id.clone(),
+            revision: authority.revision,
+        })),
+        ProjectHandler::Owner => Err(format!(
+            "{}: the daemon does not advertise project authority fencing; refresh before sending directly",
+            agent.name
+        )),
+        ProjectHandler::Director if authority.revision > 0 => Err(format!(
+            "{}: the director currently holds project authority; open the Project Desk with Space p d before sending directly",
+            agent.name
+        )),
+        ProjectHandler::Director => Ok(None),
+    }
+}
+
+fn cli_response_fence(authority_capability: bool, agent: &AgentRow) -> Option<AuthorityFence> {
+    if !authority_capability {
+        return None;
+    }
+    agent
+        .project_authority
+        .as_ref()
+        .map(|authority| AuthorityFence {
+            lead_id: authority.lead_id.clone(),
+            revision: authority.revision,
+        })
 }
 
 fn model(c: &mut Client, agent: String, model: Option<String>) -> Result<()> {
@@ -658,7 +699,13 @@ fn answer(c: &mut Client, request: String, value: Option<String>, cancel: bool) 
             .into()
     };
     let response = InteractionResponse::Elicitation(CreateElicitationResponse::new(action));
-    c.respond(req.id.clone(), response)?;
+    let authority = if c.has_capability(AUTHORITY_CAPABILITY) {
+        let target = c.agent(&req.agent_id)?.row;
+        cli_response_fence(true, &target)
+    } else {
+        None
+    };
+    c.respond_cli(req.id.clone(), response, authority)?;
     Ok(())
 }
 
@@ -837,6 +884,93 @@ mod tests {
     use super::*;
     use demi_protocol::agent::RunStatus;
     use serde_json::json;
+
+    fn authority_fixture(handler: &str, revision: u64) -> AgentRow {
+        serde_json::from_value(json!({
+            "id": "worker-1", "name": "worker", "role": "worker",
+            "parentId": "director-1",
+            "projectAuthority": {
+                "leadId": "lead-1", "directorId": "director-1",
+                "revision": revision, "handler": handler
+            },
+            "depth": 1, "harness": "pi", "cwd": "/unused",
+            "lifecycle": {"state": "running"}, "status": "idle", "openRequests": 0
+        }))
+        .unwrap()
+    }
+
+    fn unknown_authority_fixture() -> AgentRow {
+        serde_json::from_value(json!({
+            "id": "worker-1", "name": "worker", "role": "worker",
+            "depth": 1, "harness": "pi", "cwd": "/unused",
+            "lifecycle": {"state": "running"}, "status": "idle", "openRequests": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn native_send_fences_the_exact_owner_row_and_refuses_handed_back_projects() {
+        let owner = authority_fixture("owner", 7);
+        assert_eq!(
+            cli_send_authority(true, &owner).unwrap(),
+            Some(AuthorityFence {
+                lead_id: AgentId::from("lead-1"),
+                revision: 7,
+            })
+        );
+        assert_eq!(owner.id, AgentId::from("worker-1"));
+
+        let handed_back = authority_fixture("director", 8);
+        let error = cli_send_authority(true, &handed_back).unwrap_err();
+        assert!(error.contains("Space p d"));
+        assert!(
+            cli_send_authority(true, &authority_fixture("director", 0))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn native_send_preserves_legacy_semantics_without_authority_evidence() {
+        let transferred_owner = authority_fixture("owner", 4);
+        assert!(cli_send_authority(false, &transferred_owner).is_err());
+        assert!(
+            cli_send_authority(true, &transferred_owner)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cli_send_authority(false, &unknown_authority_fixture())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cli_send_authority(false, &authority_fixture("director", 0))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn answer_once_fences_observed_authority_across_revisions() {
+        for handler in ["owner", "director"] {
+            assert_eq!(
+                cli_response_fence(true, &authority_fixture(handler, 11)),
+                Some(AuthorityFence {
+                    lead_id: AgentId::from("lead-1"),
+                    revision: 11,
+                })
+            );
+        }
+        assert_eq!(
+            cli_response_fence(true, &authority_fixture("director", 0)),
+            Some(AuthorityFence {
+                lead_id: AgentId::from("lead-1"),
+                revision: 0,
+            })
+        );
+        assert!(cli_response_fence(false, &authority_fixture("owner", 11)).is_none());
+    }
 
     #[test]
     fn lifecycle_labels_preserve_cli_overrides_and_plain_states() {

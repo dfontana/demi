@@ -142,16 +142,22 @@ impl World {
         }
     }
 
-    fn tui_attach(&self, expected_calls: usize) {
+    fn tui_attach(&self, expected_calls: usize, rejoin: bool) {
+        let worker = self.row("w1");
+        let id = worker["id"].as_str().unwrap();
+        let mut owner = self.client();
+        let previous = owner.ok("attach.status", json!({"id":id}));
+        assert_eq!(previous["state"] == "attached", rejoin);
         let mut terminal = TuiPty::spawn(self, 28, 120, &[]);
-        terminal.wait_for("director chat", WAIT, |t| t.shown("to director ·"));
-        terminal.send(b"\t\t\r");
-        terminal.wait_for("worker in Projects", WAIT, |t| {
-            t.shown("Projects") && t.shown("w1")
-        });
-        terminal.key(b"j\r");
-        terminal.wait_for("worker selected", WAIT, |t| t.shown("to w1 ·"));
+        open_worker_chat(&mut terminal, "w1", b"j");
         terminal.send(b" oa");
+        wait_attach_review(&mut terminal, "w1", rejoin);
+        assert_eq!(
+            self.host_calls().len(),
+            expected_calls - 1,
+            "preview launched zmx"
+        );
+        terminal.send(b"\r");
         const ENTER_ALT: &[u8] = b"\x1b[?1049h";
         const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
         terminal.wait_for("zmx client detached and lease retained", WAIT, |t| {
@@ -167,23 +173,26 @@ impl World {
             calls.len() == expected_calls
                 && last_leave.is_some()
                 && last_enter > last_leave
-                && t.shown("Attach to w1: lease retained")
-                && t.shown("Check: attach to w1")
+                && t.shown("Pi still owns w1's writer")
+                && t.shown("Rejoin with Space o a")
         });
         let calls = self.host_calls();
-        let session = calls[0]["argv"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap()
-            .as_str()
-            .unwrap();
-        terminal.key(b"\x1b[27u l");
-        terminal.wait_for(
-            "retained lease session is readable in Issue details",
-            WAIT,
-            |t| t.shown("Issue details") && t.shown("lease retained") && t.shown(session),
-        );
+        let lease = owner.ok("attach.status", json!({"id":id}));
+        assert_eq!(lease["state"], "attached");
+        assert!(lease["leaseId"].is_string());
+        assert_eq!(lease["zmxSession"], calls[expected_calls - 1]["argv"][3]);
+        if rejoin {
+            assert_eq!(
+                lease["leaseId"], previous["leaseId"],
+                "rejoin replaced the writer lease"
+            );
+        }
+        // A clean detach is known to retain the writer; it isn't a Check
+        // reminder. The exact zmx session is proved by attach.status above.
+        terminal.send(b" l");
+        terminal.wait_for("clean detach did not add a local issue", WAIT, |t| {
+            t.shown("Issue details · 0 open")
+        });
         let before_quit = terminal.output().len();
         terminal.quit();
         assert!(
@@ -193,6 +202,47 @@ impl World {
             "quit did not restore the normal screen after returning from attach"
         );
     }
+}
+
+fn open_worker_chat(terminal: &mut TuiPty, name: &str, moves: &[u8]) {
+    terminal.wait_for("director General with current idle telemetry", WAIT, |t| {
+        t.shown("General")
+            && t.shown("To director  ")
+            && t.screen_rows()
+                .iter()
+                .any(|row| row.starts_with("ctx ") && row.contains("· idle"))
+    });
+    let desk_row = |t: &TuiPty, marker: char| {
+        let prefix = format!("{marker} {name}  ");
+        t.screen_rows()
+            .windows(2)
+            .any(|rows| rows[0].starts_with(&prefix) && rows[1].trim() == "Unrooted chat")
+    };
+    terminal.send(b" ");
+    terminal.wait_for("leader advertises Project Desk", WAIT, |t| {
+        t.shown("Space · Leader") && t.shown("w  Project desk")
+    });
+    terminal.send(b"w");
+    terminal.wait_for("worker in Project Desk", WAIT, |t| {
+        t.shown("Project desk") && desk_row(t, ' ')
+    });
+    terminal.send(moves);
+    terminal.wait_for("exact Desk row selected", WAIT, |t| desk_row(t, '›'));
+    terminal.send(b"\r");
+    terminal.wait_for("worker chat addressed", WAIT, |t| {
+        t.shown(&format!("To {name}  "))
+    });
+}
+
+fn wait_attach_review(terminal: &mut TuiPty, worker: &str, rejoin: bool) {
+    let (title, accept) = if rejoin {
+        (format!("Rejoin Pi · {worker}"), "Enter rejoin Pi")
+    } else {
+        (format!("Attach to Pi · {worker}"), "Enter attach")
+    };
+    terminal.wait_for("attach review for exact worker", WAIT, |t| {
+        t.shown(&title) && t.shown(accept) && t.shown("detaches only")
+    });
 }
 
 #[test]
@@ -285,9 +335,10 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     assert_eq!(calls[0]["hadZmxSession"], false);
     assert_eq!(calls[0]["inherited"], "keep-this-env");
 
-    // Space, o, a in the TUI reaches HostAction::Attach while the terminal is
-    // suspended. Its zmx call must match the CLI's argv/env/cwd and session.
-    world.tui_attach(3);
+    // Confirming Space o a in the TUI reaches HostAction::Attach while the
+    // terminal is suspended. Its zmx call must match the CLI's argv/env/cwd
+    // and session.
+    world.tui_attach(3, true);
     let calls = world.host_calls();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[2]["argv"], calls[0]["argv"]);
@@ -378,7 +429,7 @@ fn parked_worker_attaches_directly_from_operations_and_exact_cli() {
         lease["leaseId"].clone()
     };
 
-    world.tui_attach(1);
+    world.tui_attach(1, false);
     let tui_lease = check_lease(1, 0);
     let finish = world.path(&format!("home/finish-{id}"));
     fs::write(&finish, "").unwrap();
@@ -444,20 +495,15 @@ fn attach_refuses_a_never_launched_parked_worker_without_touching_its_inputs() {
     assert!(String::from_utf8_lossy(&cli.stderr).contains("w2 has never launched"));
 
     let mut terminal = TuiPty::spawn(&world, 28, 120, &[]);
-    terminal.wait_for("director chat", WAIT, |t| t.shown("to director ·"));
-    terminal.send(b"\t\t\r");
-    terminal.wait_for("workers in Projects", WAIT, |t| {
-        t.shown("Projects") && t.shown("w2")
-    });
-    terminal.key(b"jj\r");
-    terminal.wait_for("never-launched worker selected", WAIT, |t| {
-        t.shown("to w2 ·")
-    });
-    terminal.key(b" oa");
+    open_worker_chat(&mut terminal, "w2", b"jj");
+    terminal.send(b" oa");
+    wait_attach_review(&mut terminal, "w2", false);
+    assert!(world.host_calls().is_empty(), "preview launched zmx");
+    terminal.send(b"\r");
     terminal.wait_for("attach refusal", WAIT, |t| {
         t.shown("Attach to w2 failed") && !t.shown("Check: attach to w2")
     });
-    terminal.key(b"\x1b[27u l");
+    terminal.send(b" l");
     terminal.wait_for("definite refusal reason", WAIT, |t| {
         t.shown("Issue details")
             && t.shown("w2 has never launched")

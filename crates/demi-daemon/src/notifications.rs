@@ -278,7 +278,12 @@ impl NotificationService {
         };
         // An attached parent listens only through its live bridge, which the
         // router tracks.
-        !crate::delivery::listening_parent(daemon, &parent_id).unwrap_or(false)
+        !daemon
+            .reg
+            .coordination
+            .can_read(&daemon.reg, Some(&parent_id), agent)
+            .unwrap_or(false)
+            || !crate::delivery::listening_parent(daemon, &parent_id).unwrap_or(false)
     }
 
     fn send(&self, agent: &AgentId, name: &str, alert: Alert, now: Instant) {
