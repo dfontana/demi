@@ -34,7 +34,7 @@
 .screen .review .actions.triage{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;margin-bottom:8px}
 .unused{display:flex;align-items:center;padding:6px 9px;justify-content:center;gap:7px;font-weight:600;font-size:14px;color:#787c8c}
 .moreactions{display:flex;flex-wrap:wrap;gap:6px 23px;align-items:center;margin:2px 0 14px}
-.moreactions a{font-size:14px;font-weight:600;min-height:39px;display:flex;align-items:center}
+.moreactions a{font-size:14px;font-weight:600;min-height:39px;display:flex;align-items:center;white-space:nowrap}
 .moreactions a:hover{text-decoration:underline}
 .guide.phone .bar,.guide.phone .top{display:flex}
 .guide.phone .top{display:grid}

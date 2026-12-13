@@ -145,6 +145,63 @@ document = {
     "plan": "Build plan",
     "triageguide": "Triage behavior",
 }
+source_scene_ids = tuple(meta)
+issue_scene_ids = tuple(key for key, scene in meta.items() if scene["g"] == "Issues")
+
+
+def offline_variant(key):
+    return "offlinev" + key
+
+
+offline_sources = {offline_variant(key): key for key in issue_scene_ids}
+offline_destinations = {key: variant for variant, key in offline_sources.items()}
+if set(offline_sources) & set(source_scene_ids):
+    raise ValueError("A source scene collides with a derived offline scene ID")
+
+
+def validate_destinations():
+    valid = set(meta) | set(document)
+    for scene_id, scene in meta.items():
+        for action in scene.get("actions", []):
+            if not isinstance(action, list) or len(action) != 3:
+                raise ValueError(
+                    f"{scene_id}: actions must be [key, label, destination]"
+                )
+            destination = action[2]
+            if destination not in valid:
+                raise ValueError(
+                    f"{scene_id}: unknown action destination {destination!r}"
+                )
+
+
+def rewrite_offline_link(match):
+    style, destination = match.groups()
+    destination = offline_destinations.get(destination, destination)
+    return "{" + style + ":" + destination + "}"
+
+
+link_token = re.compile(r"\{([^{}]*):([a-z0-9]+)\}")
+for variant, source in offline_sources.items():
+    meta[variant] = {
+        **meta[source],
+        "offline_source": source,
+        "actions": [
+            [key, label, offline_destinations.get(destination, destination)]
+            for key, label, destination in meta[source]["actions"]
+        ],
+    }
+    for suffix in sizes:
+        grid = [
+            link_token.sub(rewrite_offline_link, row)
+            for row in frames[source + suffix]
+        ]
+        if len(grid) < 5:
+            raise ValueError(f"{source} {suffix}: no room for offline status strip")
+        grid[-5] = "{error-bold}Offline · daemon connection lost"
+        frames[variant + suffix] = grid
+
+validate_destinations()
+
 order = [
     "Keys",
     "Issues",
@@ -166,8 +223,13 @@ order = [
     "Return",
     "Today",
 ]
-groups = {g: [i for i, m in meta.items() if m["g"] == g] for g in order}
-if sorted(meta) != sorted(key for section in groups.values() for key in section):
+groups = {
+    g: [i for i, m in meta.items() if m["g"] == g and i not in offline_sources]
+    for g in order
+}
+if sorted(source_scene_ids) != sorted(
+    key for section in groups.values() for key in section
+):
     raise ValueError("Unregistered chapter in gallery.json")
 grouptitles = {
     "Keys": "Leader & keys",
@@ -208,6 +270,9 @@ for g, ids in groups.items():
         ]
 for k in document:
     chapters["map" if k == "index" else k] = [k]
+for pos in range(0, len(offline_sources), 5):
+    page = "offline-issues" + ("" if pos == 0 else str(1 + pos // 5))
+    chapters[page] = list(offline_sources)[pos : pos + 5]
 catalog = {k: f for f, ids in chapters.items() for k in ids}
 
 
@@ -264,6 +329,7 @@ def screenbuf(k):
 
 def begin(k):
     guide = k in document
+    source = offline_sources.get(k, k)
     size = "".join(
         a(
             k,
@@ -339,7 +405,7 @@ def begin(k):
             "risk": "Plan changed",
             "return": "Re-entry",
             "empty": "Caught up",
-        }.get(k, pagetitle)
+        }.get(source, pagetitle)
     top = (
         a("general", "Demi", "logo", "Project desk home")
         + "<h1>"
@@ -350,8 +416,13 @@ def begin(k):
         a(dest, t, "current" if k == dest else "")
         for dest, t in [("index", "Map"), ("keymap", "Keys"), ("design", "Design")]
     )
+    issue_nav = offline_variant("issues") if k in offline_sources else "issues"
     nav = "".join(
-        a(dest, t, "chosen" if g in cats or k == dest else "")
+        a(
+            issue_nav if dest == "issues" else dest,
+            t,
+            "chosen" if g in cats or k == dest else "",
+        )
         for dest, t, cats in [
             ("general", "General", ["Chat"]),
             ("desk", "Desk", ["Desk", "Direct", "Names"]),
@@ -391,11 +462,12 @@ def btn(key, label, dest, cls=""):
 def render(k):
     m = meta[k]
     g = m["g"]
+    source = offline_sources.get(k, k)
     pair = m.get("pair")
     items = m["actions"]
     tr = g == "Issues" and (
         any(i[0] == "d" for i in items)
-        or k in ("clear", "offempty", "drop10", "drop21", "drop42")
+        or source in ("clear", "offempty", "drop10", "drop21", "drop42")
     )
     aside = ""
     if tr:
@@ -419,18 +491,23 @@ def render(k):
                 ("Esc", "Back"),
             ]
         )
-        extra = a(binds["e"], "e · Summary") if "e" in binds else ""
+        extra = []
+        if "e" in binds:
+            extra.append(a(binds["e"], "e · Summary"))
         if "PgDn" in binds:
-            extra = a(binds["PgDn"], "PgDn · More")
+            extra.append(a(binds["PgDn"], "PgDn · More"))
         if "PgUp" in binds:
-            extra = a(binds["PgUp"], "PgUp · Body")
-        if k in ("offlineissues", "yoffline"):
-            extra = a("offempty", "All dismissed")
+            extra.append(a(binds["PgUp"], "PgUp · Body"))
+        if source in ("offlineissues", "yoffline"):
+            extra.append(a(offline_variant("offempty"), "All dismissed"))
         aside = (
             '<div class="moreactions">'
             + a("triageguide", "Triage rules")
-            + extra
-            + a("issues", "Reset queue")
+            + "".join(extra)
+            + a(
+                offline_variant("issues") if k in offline_sources else "issues",
+                "Reset queue",
+            )
             + "</div>"
         )
         actclass = "triage"
@@ -902,7 +979,7 @@ def plan():
     out += rule(
         "Evidence & limits",
         "Proposed terminal states are Ratatui TestBackend cell renders. Today compares real Demi PTY captures with offline scripted Pi; names, usage and sample projects are illustrative. The sweep is an animated overlay on the rule. Links model transitions, not a live dispatcher. No credential, network, clipboard or destructive operation is triggered by a mock.",
-        "Source anchors: README.md, docs/DESIGN.md §§3, 5, 8, 10, 12; docs/PANELS.md; docs/OPERATIONS.md; crates/demi-tui/src/app/{keys,help,message,issue_export,tree}.rs; editor/DIVERGENCES.md. Implementation still needs contract, snapshot, PTY and real-device testing.",
+        "Source anchors: README.md, docs/DESIGN.md §§3, 5, 8, 10, 12; docs/PANELS.md; docs/OPERATIONS.md; crates/demi-tui/src/app/{keys,help,message,issue_export,tree}.rs; crates/demi-tui/src/editor/DIVERGENCES.md. Implementation still needs contract, snapshot, PTY and real-device testing.",
     )
     return out
 
@@ -988,7 +1065,10 @@ def main():
     choice.add_argument(
         "--check",
         action="store_true",
-        help="verify grids, style tokens and local links without writing files",
+        help=(
+            "verify grids, action destinations, style tokens and local links "
+            "without writing files"
+        ),
     )
     choice.add_argument(
         "--out", type=Path, help="empty output folder outside the checkout"
@@ -1004,7 +1084,8 @@ def main():
                 f.write(content)
         print(out.resolve() / "index.html")
     print(
-        f"{len(meta)} scenes, {len(frames)} terminal grids, {len(assets)} files checked."
+        f"{len(source_scene_ids)} source scenes, {len(offline_sources)} derived offline views, "
+        f"{len(frames)} terminal grids, {len(assets)} files checked."
     )
 
 

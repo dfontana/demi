@@ -46,11 +46,16 @@ on the lifetime of any hosted link.
   come from the corresponding menu scene actions. When changing a chord,
   update the terminal hints, actions, menu rows and key guide together.
 * `build.py` contains the shared navigation, design and behavior guides,
-  interaction templates and static renderer. `desk.css`, `layout.css` and
-  `system.css` layer the terminal theme, responsive grid, and site chrome.
-  `motion.png` is the small animated sweep; reduced motion shows a static rule.
-* Run `--check` after edits. It checks dimensions, style tokens, page sizes
-  and local link targets. Review the affected path on phone and desktop too.
-  Keep rendered bundles outside the repo. Preserve baseline PTY references
-  under `scenes/today` unless intentionally recording a new comparison with
-  an offline fixture.
+  interaction templates and static renderer. Offline issue scenes are derived
+  at build time from their editable source grids, so local triage transitions
+  retain truthful connection status without duplicate scene JSON. `desk.css`,
+  `layout.css` and `system.css` layer the terminal theme, responsive grid, and
+  site chrome. `motion.png` is the small animated sweep; reduced motion shows a
+  static rule.
+* Run `--check` after edits. It checks dimensions, style tokens, page sizes,
+  every declared action destination (including actions not displayed by a
+  specialized renderer), and local link targets. Review the affected path on
+  phone and desktop too, including the tight 40×22 view. Keep rendered bundles
+  outside the repo. Preserve baseline PTY references under `scenes/today`
+  unless intentionally recording a new comparison with an offline fixture;
+  normalize temporary sample paths so captures remain stable.
