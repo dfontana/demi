@@ -16,7 +16,29 @@ use crossterm::terminal::{
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static ISSUE_KEYS: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK: Once = Once::new();
+const BASE_KEYS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+    .union(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+    .union(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS);
+
+/// Kitty only reports releases of printable keys (such as d) with flag 8.
+/// Replace the flags at the top of our existing stack entry while the issue
+/// reader owns input, and leave text-entry modes unchanged. A legacy VT can
+/// ignore this request; there is no probe that could eat an owner's keys.
+pub(crate) fn report_issue_keys(out: &mut impl Write, enabled: bool) -> io::Result<()> {
+    if ISSUE_KEYS.load(Ordering::Relaxed) != enabled {
+        let flags = if enabled {
+            BASE_KEYS | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+        } else {
+            BASE_KEYS
+        };
+        write!(out, "\x1b[={}u", flags.bits())?;
+        out.flush()?;
+        ISSUE_KEYS.store(enabled, Ordering::Relaxed);
+    }
+    Ok(())
+}
 
 pub(crate) fn set_title(out: &mut impl Write, title: &str) -> io::Result<()> {
     write!(out, "\x1b]2;{title}\x1b\\")
@@ -75,12 +97,9 @@ fn initialize_terminal() -> io::Result<()> {
         EnableMouseCapture,
         EnableFocusChange,
         EnableBracketedPaste,
-        PushKeyboardEnhancementFlags(
-            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
-        )
+        PushKeyboardEnhancementFlags(BASE_KEYS)
     )?;
+    ISSUE_KEYS.store(false, Ordering::Relaxed);
     out.flush()
 }
 

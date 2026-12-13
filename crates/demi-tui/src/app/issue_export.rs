@@ -91,10 +91,9 @@ fn issue_summary<'a>(origins: impl Iterator<Item = (&'a RecoveryOrigin, bool)>) 
                 "panel action not confirmed",
                 "Reopen the original panel to inspect the result. Do not repeat the action.",
             ),
-            RecoveryOrigin::Attach(_) if !needs_check => (
-                "attach client failed",
-                "Read the attach failure in Issue details.",
-            ),
+            RecoveryOrigin::Attach(_) if !needs_check => {
+                ("attach issue", "Read the attach failure in Issue details.")
+            }
             RecoveryOrigin::Attach(_) => (
                 "attach requires inspection",
                 "Inspect the original agent and attach state. Do not assume the writer lease was returned.",

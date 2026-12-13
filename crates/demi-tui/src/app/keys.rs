@@ -51,6 +51,9 @@ impl App {
             self.cancel_chat_block_intent();
         }
         let owner = self.input_owner();
+        if key.kind == KeyEventKind::Release {
+            self.message.key_released(key);
+        }
         // Confirmation needs raw releases to distinguish a held q from two presses.
         if owner == InputOwner::Confirmation {
             self.confirmation_key(key);
@@ -68,7 +71,7 @@ impl App {
                 self.panel_key(key);
             }
             InputOwner::Message => {
-                self.message_key(key, worker);
+                self.message_key(key, worker, now);
             }
             InputOwner::DirectorCreate => self.director_create_key(key),
             InputOwner::Remove => {

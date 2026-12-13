@@ -12,8 +12,17 @@ use std::io::{self, IsTerminal, Write};
 /// clipboard is tried.
 const OSC52_MAX_ENCODED: usize = 1 << 20;
 
+pub(crate) enum ClipboardWrite {
+    Local,
+    Terminal,
+}
+
 pub(crate) trait TextClipboard {
     fn set_text(&mut self, text: String) -> Result<(), String>;
+
+    fn offer_text(&mut self, text: String) -> Result<ClipboardWrite, String> {
+        self.set_text(text).map(|()| ClipboardWrite::Local)
+    }
 }
 
 pub(crate) struct SystemClipboard {
@@ -45,9 +54,17 @@ impl SystemClipboard {
 
 impl TextClipboard for SystemClipboard {
     fn set_text(&mut self, text: String) -> Result<(), String> {
+        self.offer_text(text).map(|_| ())
+    }
+
+    fn offer_text(&mut self, text: String) -> Result<ClipboardWrite, String> {
         let sent = self.terminal && matches!(osc52(&mut io::stdout().lock(), &text), Ok(true));
         let local = self.set_local(text);
-        if sent { Ok(()) } else { local }
+        if sent {
+            Ok(ClipboardWrite::Terminal)
+        } else {
+            local.map(|()| ClipboardWrite::Local)
+        }
     }
 }
 

@@ -976,6 +976,22 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                         continue;
                     }
                 }
+                if mode == "issue-triage" {
+                    let number = shared
+                        .state
+                        .lock()
+                        .unwrap()
+                        .routed_params("agents.send")
+                        .count();
+                    let message = format!(
+                        "\ndiagnostic {number}\n{}tail-{number}",
+                        "offscreen diagnostic line\n".repeat(32)
+                    );
+                    let error =
+                        json!({"code":demi_protocol::daemon::RpcError::REFUSED, "message":message});
+                    let _ = send_json(&shared, &stream, json!({"id":id,"error":error}));
+                    continue;
+                }
                 if mode == "feedback-recovery" {
                     // The write reached the peer, but it never acknowledges it.
                     let _ = stream.shutdown(std::net::Shutdown::Both);

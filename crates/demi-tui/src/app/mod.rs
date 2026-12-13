@@ -1498,6 +1498,11 @@ impl App {
                 self.dirty = true;
             }
             self.tick_visual_deadlines(Instant::now());
+            crate::terminal::report_issue_keys(
+                terminal.backend_mut(),
+                self.message.issues_open() && self.input_owner() == InputOwner::Message,
+            )
+            .map_err(|error| format!("set issue reader keyboard mode: {error}"))?;
             if self.dirty {
                 // Images go out inside the draw, before ratatui flushes the
                 // rows that show them (same stdout, so in order).
@@ -1670,6 +1675,15 @@ impl App {
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
         self.chat_header.clear_buttons();
+        if self.message.issues_open() && self.message_reader_visible() {
+            // Issues owns the whole screen, including hints. No underlying
+            // editor cursor, stale transcript hits or ordinary chat footer.
+            self.discard_indicator_drag();
+            self.discard_indicator_intent();
+            self.draw_message(frame, area);
+            self.draw_quit_confirmation(frame, body);
+            return;
+        }
         let notice_area = match self.focus {
             Focus::Board => self.draw_board(frame, body),
             Focus::Artifacts => {

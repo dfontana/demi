@@ -942,7 +942,7 @@ fn lost_send_receipt_keeps_a_check_after_reconnect() {
         |t| t.shown("Issue details") && count_bytes(t.output(), b"\x1b[>7u") > terminal_entries,
     );
     terminal.key(b"d");
-    wait_shown(&mut terminal, "Reminder dismissed");
+    wait_shown(&mut terminal, "Dismissed #1 · not resolved");
     terminal.key(b"\x1b[27u");
     terminal.wait_for("dismissal leaves the draft unchanged", WAIT, |t| {
         !t.shown("Check: send to w1") && t.shown("private owner draft")
@@ -952,6 +952,88 @@ fn lost_send_receipt_keeps_a_check_after_reconnect() {
     assert_eq!(sent[0]["id"], "w1");
     assert_eq!(sent[0]["text"], "private owner draft");
     quit_case(&world, &mut terminal);
+}
+
+#[test]
+fn issue_triage_scripted_pty_keeps_target_and_accepts_real_fast_taps() {
+    const D_PRESS: &[u8] = b"\x1b[100;1:1u";
+    const D_REPEAT: &[u8] = b"\x1b[100;1:2u";
+    const D_RELEASE: &[u8] = b"\x1b[100;1:3u";
+    const CSI_ESCAPE: &[u8] = b"\x1b[27u";
+    for (rows, cols) in [(28, 54), (22, 40)] {
+        let (world, peer, mut terminal) = adversarial_world("issue-triage", rows, cols);
+        terminal.key(b"iprivate owner draft\x1b[27u");
+        for count in 1..=4 {
+            terminal.send(b"\r l");
+            wait_shown(&mut terminal, &format!("Issue details · 1/{count}"));
+            if count != 4 {
+                terminal.send(CSI_ESCAPE);
+                wait_shown(&mut terminal, "private owner draft");
+            }
+        }
+        assert!(
+            terminal.output_contains(b"\x1b[=15u"),
+            "request printable key releases while triaging"
+        );
+        assert!(terminal.shown("diagnostic 1") && terminal.shown("d Dismiss · y Yank body"));
+        let paint = terminal.screen();
+        assert!(
+            paint.starts_with("Issue details"),
+            "reader uses the top edge: {paint}"
+        );
+        assert!(
+            !paint.contains(['│', '┌', '┘'])
+                && !paint.contains("? help")
+                && !paint.contains("q quit")
+        );
+        terminal.send(b"\x1b[Z"); // BackTab from the first reminder wraps to #4.
+        wait_shown(&mut terminal, "diagnostic 4");
+        terminal.send(b"\x1b[6~");
+        terminal.wait_for("scroll only the body", WAIT, |t| {
+            t.shown("offscreen diagnostic line")
+                && !t.shown("diagnostic 4")
+                && t.shown("4/4")
+                && t.shown("d Dismiss · y Yank body")
+                && t.shown("Next step")
+        });
+        terminal.send(b"y");
+        wait_shown(&mut terminal, "Body sent to terminal");
+        assert!(terminal.output_contains(b"\x1b]52;c;"));
+        assert!(!terminal.shown("diagnostic 4"), "y must not reset scroll");
+        terminal.send(D_PRESS);
+        wait_shown(&mut terminal, "Dismissed #4 · not resolved");
+        assert!(
+            terminal.shown("diagnostic 1"),
+            "wrap to the first and paint its top"
+        );
+        terminal.key(&D_REPEAT.repeat(15));
+        assert!(terminal.shown("diagnostic 1") && terminal.shown("1/3"));
+        terminal.send(&[D_RELEASE, D_PRESS, D_RELEASE, D_PRESS, D_RELEASE].concat());
+        wait_shown(&mut terminal, "Dismissed #2 · not resolved");
+        assert!(terminal.shown("1/1") && terminal.shown("diagnostic 3"));
+        terminal.send(&[D_PRESS, D_RELEASE].concat());
+        wait_shown(&mut terminal, "No unresolved reminders");
+        assert!(terminal.shown("Issue details") && terminal.shown("u Undo dismissal"));
+        assert!(
+            terminal
+                .screen_rows()
+                .iter()
+                .take(5)
+                .any(|row| row.contains("No unresolved reminders"))
+        );
+        assert!(terminal.footer().contains("Esc close"));
+        terminal.send(b"u");
+        wait_shown(&mut terminal, "Restored reminder #3");
+        terminal.send(CSI_ESCAPE);
+        wait_shown(&mut terminal, "private owner draft");
+        assert!(
+            terminal.output_contains(b"\x1b[=7u"),
+            "restore the ordinary keyboard mode"
+        );
+        assert_eq!(peer.sent().len(), 4, "triage does not send or replay");
+        assert!(peer.responses().is_empty() && peer.begins().is_empty());
+        quit_case(&world, &mut terminal);
+    }
 }
 
 #[test]
@@ -2524,7 +2606,7 @@ fn unavailable_model_picker_leaves_readable_issue_details() {
         t.shown("Issue details") && t.shown("requires a live scoped-model bridge")
     });
     terminal.send(b"d");
-    wait_shown(&mut terminal, "Reminder dismissed");
+    wait_shown(&mut terminal, "Dismissed #1 · not resolved");
     terminal.send(pty::ESC);
     wait_shown(&mut terminal, "/model ");
     quit_case(&world, &mut terminal);
