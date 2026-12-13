@@ -1,0 +1,88 @@
+
+main:not(:has(:target)) .first120{display:block}
+.top{display:grid;grid-template-columns:1fr auto auto;gap:20px;align-items:center}
+.top .mast{grid-column:1;grid-row:1;gap:9px}
+.top .right{grid-column:3;grid-row:1}
+.top .right a{padding:10px 3px}
+.mast a.logo{color:#faf4ed;font-size:14px;line-height:24px}
+.sw{grid-row:1;grid-column:2;display:grid;grid-template-columns:repeat(4,1fr);text-align:center;gap:3px}
+.sw a{display:flex;flex-direction:column;padding:5px 13px;gap:1px}
+.sw b{font:600 14px/1.25 var(--ui)}
+.sw small{display:block;font-size:11px;line-height:1.2;font-weight:500}
+.bar{margin-bottom:2px}
+.nav a{padding:9px 0}
+.label{font-size:11px}
+.review{padding:0 0 26px}
+.review .actions{margin:16px 0;display:flex;gap:8px}
+.actions a{min-height:44px;padding:7px 14px;justify-content:center;font-size:14px}
+.shortnote{display:grid;grid-template-columns:170px 1fr 1fr;gap:21px;border-top:1px solid var(--edge);padding:18px 0}
+.shortnote p{font-size:16px;line-height:1.54;color:#40445a}
+.links{gap:20px}
+.links a{display:inline-flex;font-size:14px;min-height:42px;align-items:center;font-weight:600}
+.links a:hover{text-decoration:underline}
+.miniprint{color:#686d7d;font-size:13px}
+.guide .list{grid-template-columns:repeat(2,minmax(0,1fr))}
+.group a{min-height:42px}
+.phone .deck{max-width:600px;margin:auto}
+.slim .deck{max-width:460px}
+.measured .term{width:54ch;font-size:3.055cqw}
+.slim .term{width:40ch;font-size:4.13cqw}
+.phone .paper{padding:6px 0}
+.phone .term,.phone .row,.phone .row span,.phone .row a{line-height:1.22}
+.phone .row,.phone .row a,.phone .row span{height:1.22em}
+.animate{position:relative}
+.animate img{position:absolute;max-width:none;display:block}
+.square img{width:1ch;height:1ch;left:0;top:calc(50% - .5ch)}
+.term .sweep{color:transparent}
+.sweep img{width:100%;height:max(1px,.10em);left:0;top:calc(50% - .05em)}
+@media(prefers-reduced-motion:reduce){
+.animate img{display:none}.term .sweep{color:#57949f}
+}
+@media(min-width:940px){
+.screen.phone:target{display:grid;grid-template-columns:minmax(478px,600px) minmax(300px,1fr);column-gap:clamp(30px,3.8vw,50px);max-width:1150px;margin:auto}
+.phone .top,.phone .bar{grid-column:1/-1}
+.phone .deck{align-self:start;grid-column:1;width:100%;margin:0 auto 22px}
+.phone .review{grid-column:2}
+.phone .actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));margin-top:0}
+.phone .actions.odd a:first-child{grid-column:1/-1}
+.phone .shortnote{display:block}
+.phone .shortnote p+p{margin-top:14px}
+}
+@media(max-width:939px){
+main:not(:has(:target)) .first120{display:none}main:not(:has(:target)) .first80{display:block}
+.top{gap:12px}.top h1{font-size:18px}.sw a{padding:5px 9px}.right{gap:8px}
+.shortnote{grid-template-columns:1fr 1fr;gap:12px}.shortnote .cap{grid-column:1/-1}
+}
+@media(max-width:750px){
+main:not(:has(:target)) .first80{display:none}main:not(:has(:target)) .first54{display:block}
+main{width:calc(100% - 24px)}
+.top{grid-template-columns:1fr auto;gap:4px;padding:2px 0 0}
+.top .right{grid-column:2;width:auto;gap:10px}.right a{font-size:13px}
+.top .mast{width:auto;flex-wrap:nowrap}
+.top .mast h1{font-size:16px;letter-spacing:-.018em}
+.mast a.logo{font-size:12px;padding:0 6px;line-height:22px}
+.sw{grid-column:1/-1;grid-row:2;gap:3px;width:100%}
+.sw a{padding:6px 4px;min-height:42px;gap:1px}
+.sw b{font-size:13px}
+.bar{padding:0;margin:0;min-height:42px}
+.nav{display:flex;justify-content:space-between;gap:0;width:100%}
+.nav a{font-size:13px;min-height:40px;padding:10px 0 7px}
+.phone .deck{border-radius:0;box-shadow:none;margin-left:-12px;width:100vw;max-width:none}
+.phone .paper{padding:0}
+.phone .review{max-width:560px;margin:auto}
+.review .actions{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:11px 0 14px}
+.actions a{font-size:14px;line-height:1.23;padding:7px}
+.actions.odd a:first-child{grid-column:1/-1}
+.shortnote{display:block;padding:15px 0 9px}
+.shortnote p+p{margin-top:10px}.shortnote p{font-size:15.5px}
+.links{justify-content:space-between;gap:10px}
+.guide .list{grid-template-columns:1fr}
+.group{padding:16px}
+.group a{font-size:16px}
+.title{padding:18px 0}.title h2{font-size:28px}.title p{font-size:16px}
+.rule{gap:12px;grid-template-columns:1fr;padding:18px 0}
+}
+@media(max-width:354px){
+.nav a{font-size:12px}.top h1{font-size:15px}.top .mast{gap:6px}
+.top .right{gap:5px}.right a{font-size:12px}
+}

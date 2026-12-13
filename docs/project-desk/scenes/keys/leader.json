@@ -1,0 +1,233 @@
+{
+  "title": "Leader menu",
+  "caption": "Press Space, then a letter. The menu waits for you. The project, agent, tree and board examples below use Atlas to show what changes with scope.",
+  "note": "Space only opens on a fresh Normal boundary. The live menu stays bound to the current target. Backspace steps up. Esc cancels the whole chord. A typo never lands in the prompt.",
+  "pair": "",
+  "actions": [
+    [
+      "w",
+      "Project desk",
+      "desk"
+    ],
+    [
+      "g",
+      "Directors",
+      "roots"
+    ],
+    [
+      "i",
+      "Inbox",
+      "forms"
+    ],
+    [
+      "u",
+      "Updates",
+      "updates"
+    ],
+    [
+      "l",
+      "Issues",
+      "issues"
+    ],
+    [
+      "v",
+      "Show All",
+      "all"
+    ],
+    [
+      "c",
+      "Chat",
+      "cmenu"
+    ],
+    [
+      "p",
+      "Project",
+      "targetproject"
+    ],
+    [
+      "b",
+      "Boards",
+      "bmenu"
+    ],
+    [
+      "o",
+      "Agent",
+      "omenu"
+    ],
+    [
+      "t",
+      "Tree",
+      "tmenu"
+    ],
+    [
+      "q",
+      "Quit TUI",
+      "quit"
+    ],
+    [
+      "Esc",
+      "Cancel",
+      "general"
+    ],
+    [
+      "?",
+      "Context help",
+      "keyhelp"
+    ],
+    [
+      "See",
+      "Key reference",
+      "keymap"
+    ]
+  ],
+  "screens": {
+    "54": [
+      "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}           {pine-on-f2e9e1-bold:forms} ◆ Inbox 2   Updates 2 ",
+      "{pine-bold:usage}To Demi{}  {:models}openai/gpt-6.3-astra:high{}                {iris-bold}idle",
+      "{muted}ctx 42k/200k · 21%   $3.4217{}                     {pine-bold}Quiet",
+      "{line}──────────────────────────────────────────────────────",
+      "",
+      "",
+      "",
+      "",
+      "{pine-on-faf4ed-bold-rev:leader} Space {} {pine-bold:keymap}Leader{}                          {muted}General · Demi",
+      "{line}──────────────────────────────────────────────────────",
+      " {muted}Go & view{}                  {muted}Commands",
+      "{pine-on-f2e9e1-bold:desk} w {} {:desk}Project desk{}           {pine-on-f2e9e1-bold:cmenu} c {} {ink-bold:cmenu}Chat ›",
+      "",
+      "{pine-on-f2e9e1-bold:roots} g {} {:roots}Directors{}              {pine-on-f2e9e1-bold:targetproject} p {} {ink-bold:targetproject}Project ›",
+      "",
+      "{pine-on-f2e9e1-bold:forms} i {} {:forms}Inbox 2{}                {pine-on-f2e9e1-bold:bmenu} b {} {ink-bold:bmenu}Boards ›",
+      "",
+      "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}              {pine-on-f2e9e1-bold:omenu} o {} {ink-bold:omenu}Agent ›",
+      "",
+      "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}               {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
+      "",
+      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}               {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
+      "",
+      "{muted:general}Esc cancel{}                             {pine-bold:keymap}? Key reference",
+      "",
+      "{pine-bold:usage}To Demi{} {line:moving}───────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "If that slips, move the preview to                    ",
+      "{muted}NORMAL  Esc cancels menu{}                      {pine-bold:xmcp}MCP 2 on"
+    ],
+    "p": [
+      "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}    {pine-on-f2e9e1-bold:forms}◆ 2   Updates 2 ",
+      "{pine-bold:usage}To Demi{}  {:models}openai/gpt-6.3-astra:high{}  {iris-bold}idle",
+      "{muted}ctx 42k/200k · 21%   $3.4217{}       {pine-bold}Quiet",
+      "{line}────────────────────────────────────────",
+      "",
+      "{rose-bold}Can we show the preview at noon?",
+      "{ink-bold}│ Demi · 09:06",
+      "│ Yes, if we decide by 11.              ",
+      "",
+      "{pine-bold}╰─ Atlas / headers    Q17 open",
+      "",
+      "",
+      "",
+      "{muted:updates}2 projects updated · 1 minute ago",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "{pine-on-faf4ed-bold-rev:leader} Space {} {pine-bold:keymap}Leader{}            {muted}General · Demi",
+      "{line}────────────────────────────────────────",
+      " {muted}Go & view{}           {muted}Commands",
+      "{pine-on-f2e9e1-bold:desk} w {} {:desk}Project desk{}    {pine-on-f2e9e1-bold:cmenu} c {} {ink-bold:cmenu}Chat ›",
+      "",
+      "{pine-on-f2e9e1-bold:roots} g {} {:roots}Directors{}       {pine-on-f2e9e1-bold:targetproject} p {} {ink-bold:targetproject}Project ›",
+      "",
+      "{pine-on-f2e9e1-bold:forms} i {} {:forms}Inbox 2{}         {pine-on-f2e9e1-bold:bmenu} b {} {ink-bold:bmenu}Boards ›",
+      "",
+      "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}       {pine-on-f2e9e1-bold:omenu} o {} {ink-bold:omenu}Agent ›",
+      "",
+      "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}        {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
+      "",
+      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}        {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
+      "",
+      "{muted:general}Esc cancel{}                        {pine-bold:keymap}? Keys",
+      "",
+      "{pine-bold:usage}To Demi{} {line:moving}─────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "If that slips, move the preview to      ",
+      "{muted}NORMAL  Esc cancels menu{}             {pine-bold:xmcp}MCP"
+    ],
+    "k": [
+      "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}    {pine-on-f2e9e1-bold:forms}◆ 2   Updates 2 ",
+      "{pine-bold:usage}To Demi{}  {:models}openai/gpt-6.3-astra:high{}  {iris-bold}idle",
+      "{muted}ctx 42k/200k · 21%   $3.4217{}       {pine-bold}Quiet",
+      "{line}────────────────────────────────────────",
+      "",
+      "",
+      "",
+      "{pine-on-faf4ed-bold-rev:leader} Space {} {pine-bold:keymap}Leader{}            {muted}General · Demi",
+      "{line}────────────────────────────────────────",
+      " {muted}Go & view{}           {muted}Commands",
+      "{pine-on-f2e9e1-bold:desk} w {} {:desk}Project desk{}    {pine-on-f2e9e1-bold:cmenu} c {} {ink-bold:cmenu}Chat ›",
+      "{pine-on-f2e9e1-bold:roots} g {} {:roots}Directors{}       {pine-on-f2e9e1-bold:targetproject} p {} {ink-bold:targetproject}Project ›",
+      "{pine-on-f2e9e1-bold:forms} i {} {:forms}Inbox 2{}         {pine-on-f2e9e1-bold:bmenu} b {} {ink-bold:bmenu}Boards ›",
+      "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}       {pine-on-f2e9e1-bold:omenu} o {} {ink-bold:omenu}Agent ›",
+      "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}        {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
+      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}        {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
+      "",
+      "{muted:general}Esc cancel{}                        {pine-bold:keymap}? Keys",
+      "",
+      "{pine-bold:usage}To Demi{} {line:moving}─────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "If that slips, move the preview to      ",
+      "{muted}NORMAL  Esc cancels menu{}             {pine-bold:xmcp}MCP"
+    ],
+    "80": [
+      "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                     {pine-on-f2e9e1-bold:forms} ◆ Inbox 2   Updates 2 ",
+      "{pine-bold:usage}To Demi{}  {:models}openai/gpt-6.3-astra:high{}                                          {iris-bold}idle",
+      "{muted}ctx 42k/200k · 21%   $3.4217{}                                               {pine-bold}Quiet",
+      "{line}────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "{rose-bold}Can we show the preview at noon?",
+      "{ink-bold}│ Demi · 09:06",
+      "│ Yes, if we decide by 11.                                                      ",
+      "",
+      "{pine-on-faf4ed-bold-rev:leader} Space {} {pine-bold:keymap}Leader{}                                                    {muted}General · Demi",
+      "{line}────────────────────────────────────────────────────────────────────────────────",
+      " {muted}Go & view{}                               {muted}Commands",
+      "{pine-on-f2e9e1-bold:desk} w {} {:desk}Project desk{}                        {pine-on-f2e9e1-bold:cmenu} c {} {ink-bold:cmenu}Chat ›",
+      "{pine-on-f2e9e1-bold:roots} g {} {:roots}Directors{}                           {pine-on-f2e9e1-bold:targetproject} p {} {ink-bold:targetproject}Project ›",
+      "{pine-on-f2e9e1-bold:forms} i {} {:forms}Inbox 2{}                             {pine-on-f2e9e1-bold:bmenu} b {} {ink-bold:bmenu}Boards ›",
+      "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}                           {pine-on-f2e9e1-bold:omenu} o {} {ink-bold:omenu}Agent ›",
+      "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}                            {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
+      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}                            {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
+      "",
+      "{muted:general}Esc cancel{}                                                       {pine-bold:keymap}? Key reference",
+      "",
+      "{pine-bold:usage}To Demi{} {line:moving}─────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "If that slips, move the preview to                                              ",
+      "{muted}NORMAL  Esc cancels menu{}                                                {pine-bold:xmcp}MCP 2 on"
+    ],
+    "120": [
+      "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                                                             {pine-on-f2e9e1-bold:forms} ◆ Inbox 2   Updates 2 ",
+      "{pine-bold:usage}To Demi{}  {:models}openai/gpt-6.3-astra:high{}                                                                                  {iris-bold}idle",
+      "{muted}ctx 42k/200k · 21%   $3.4217{}                                                                                       {pine-bold}Quiet",
+      "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "{rose-bold}Can we show the preview at noon?",
+      "{ink-bold}│ Demi · 09:06",
+      "│ Yes, if we decide by 11.                                                                                              ",
+      "",
+      "{pine-on-faf4ed-bold-rev:leader} Space {} {pine-bold:keymap}Leader{}                                                                                            {muted}General · Demi",
+      "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      " {muted}Go & view{}                                       {muted}Commands",
+      "{pine-on-f2e9e1-bold:desk} w {} {:desk}Project desk{}                                {pine-on-f2e9e1-bold:cmenu} c {} {ink-bold:cmenu}Chat ›",
+      "{pine-on-f2e9e1-bold:roots} g {} {:roots}Directors{}                                   {pine-on-f2e9e1-bold:targetproject} p {} {ink-bold:targetproject}Project ›",
+      "{pine-on-f2e9e1-bold:forms} i {} {:forms}Inbox 2{}                                     {pine-on-f2e9e1-bold:bmenu} b {} {ink-bold:bmenu}Boards ›",
+      "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}                                   {pine-on-f2e9e1-bold:omenu} o {} {ink-bold:omenu}Agent ›",
+      "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}                                    {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
+      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}                                    {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
+      "",
+      "{muted:general}Esc cancel{}                                                                                               {pine-bold:keymap}? Key reference",
+      "",
+      "{pine-bold:usage}To Demi{} {line:moving}─────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
+      "If that slips, move the preview to                                                                                      ",
+      "{muted}NORMAL  Esc cancels menu{}                                                                                        {pine-bold:xmcp}MCP 2 on"
+    ]
+  }
+}

@@ -1,0 +1,93 @@
+{
+  "leader": {
+    "prefix": "",
+    "label": "Leader",
+    "commands": {
+      "w": "Project desk",
+      "g": "Directors",
+      "i": "Inbox",
+      "u": "Updates",
+      "l": "Issues",
+      "v": "Show All",
+      "c": "Chat ›",
+      "p": "Project ›",
+      "b": "Boards ›",
+      "o": "Agent ›",
+      "t": "Tree ›",
+      "q": "Quit TUI…"
+    }
+  },
+  "cmenu": {
+    "prefix": "c",
+    "label": "Chat",
+    "commands": {
+      "u": "Identity & usage",
+      "a": "Who’s active",
+      "m": "Model",
+      "t": "Thinking",
+      "p": "MCP panel",
+      "s": "Stash / restore",
+      "n": "Last notice",
+      "l": "Jump to latest"
+    }
+  },
+  "pmenu": {
+    "prefix": "p",
+    "label": "Project",
+    "commands": {
+      "l": "Look at lead",
+      "n": "New topic",
+      "d": "Work directly…",
+      "s": "Set aside…",
+      "f": "Set aside list",
+      "a": "Artifacts",
+      "e": "External review",
+      "w": "Workspace"
+    }
+  },
+  "pmine": {
+    "prefix": "p",
+    "label": "Project",
+    "commands": {
+      "l": "Look at lead",
+      "n": "New topic",
+      "h": "Hand back…",
+      "f": "Set aside list",
+      "a": "Artifacts",
+      "e": "External review",
+      "w": "Workspace"
+    }
+  },
+  "bmenu": {
+    "prefix": "b",
+    "label": "Boards",
+    "commands": {
+      "a": "Agent board",
+      "r": "Repo boards"
+    }
+  },
+  "omenu": {
+    "prefix": "o",
+    "label": "Agent",
+    "commands": {
+      "a": "Attach to Pi…",
+      "r": "Resume…",
+      "c": "Compact",
+      "p": "Park",
+      "w": "Wake",
+      "k": "Kill…",
+      "d": "Delete…"
+    }
+  },
+  "tmenu": {
+    "prefix": "t",
+    "label": "Tree",
+    "commands": {
+      "x": "Interrupt…",
+      "r": "Resume eligible",
+      "c": "Compact idle",
+      "p": "Park idle",
+      "w": "Wake parked"
+    }
+  }
+}

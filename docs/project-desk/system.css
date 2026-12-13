@@ -1,0 +1,93 @@
+
+/* One navigation shell for terminals, keymaps, and the design guide. */
+.mast h1{font-size:20px}
+.mast a.logo{font:700 14px/26px var(--ui);letter-spacing:-.04em}
+.right a.current{color:var(--ink);box-shadow:inset 0 -2px 0 #286983}
+.sw{grid-template-columns:repeat(5,minmax(0,1fr))}
+.sw a{min-width:64px;padding:5px 8px}
+.nav{gap:clamp(14px,2vw,27px)}
+.nav a{font-size:14px}
+.guide .list{grid-template-columns:repeat(3,minmax(0,1fr));align-items:start}
+.list .group{padding:17px 19px 12px}
+.list .group .cap{margin-bottom:11px}
+.group a{font-weight:500;line-height:1.3;display:flex;gap:7px;align-items:center;justify-content:space-between;min-height:44px}
+.group a:after{color:#79809a;font-size:18px}
+.bindings a{display:grid;grid-template-columns:auto 1fr auto;color:#33384c}
+.bindings kbd{display:inline-block;font-size:12px;padding:3px 6px;white-space:nowrap}
+.sub{margin:24px 0 14px}
+.guide .rule,.guide .group,.guide .rule p{min-width:0;overflow-wrap:anywhere}
+.actions a{min-width:0;overflow-wrap:anywhere}
+.actions a kbd{max-width:100%;white-space:normal}
+@media(max-width:750px){
+.screen .review .actions{grid-template-columns:repeat(2,minmax(0,1fr))}
+.screen .actions a{flex-wrap:wrap;gap:3px 7px}
+.screen .review .actions.menuactions a,.screen .review .actions.triage a{flex-wrap:nowrap}
+}
+.guide .title{padding:21px 0 24px}
+.guide .rule{grid-template-columns:minmax(195px,1fr) 2.4fr;gap:3%}
+.guide .rule a{font-weight:600}
+.call a{font-size:14px;min-height:42px}
+.links{gap:16px;flex-wrap:wrap}
+.screen .review .actions a{padding:6px 9px}
+.screen .review .actions.menuactions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.screen .review .actions.menuactions a{justify-content:start}
+.screen .review .actions.triage{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px;margin-bottom:8px}
+.unused{display:flex;align-items:center;padding:6px 9px;justify-content:center;gap:7px;font-weight:600;font-size:14px;color:#787c8c}
+.moreactions{display:flex;flex-wrap:wrap;gap:6px 23px;align-items:center;margin:2px 0 14px}
+.moreactions a{font-size:14px;font-weight:600;min-height:39px;display:flex;align-items:center}
+.moreactions a:hover{text-decoration:underline}
+.guide.phone .bar,.guide.phone .top{display:flex}
+.guide.phone .top{display:grid}
+@media(min-width:940px){
+.screen.phone .review .actions.menuactions{grid-template-columns:repeat(2,minmax(0,1fr))}
+.screen.phone .review .actions.triage{grid-template-columns:repeat(3,minmax(0,1fr))}
+.screen.phone .review .actions.menuactions a{font-size:13px}
+.screen.phone .review .actions.triage a,.screen.phone .review .actions.triage .unused{padding:5px;gap:5px;font-size:14px}
+.screen.phone .review .actions.triage kbd{font-size:11px}
+.phone .guide{max-width:none}
+}
+@media(max-width:1110px){
+.top .mast h1{font-size:18px}.top{gap:13px}.sw a{min-width:58px}
+.right{gap:9px}
+}
+@media(max-width:939px){
+.label{display:none}.nav{width:100%;justify-content:space-between;gap:8px}
+.top .mast{gap:6px}.top .mast h1{font-size:16px}
+.sw a{min-width:50px;padding:5px 6px}.sw b{font-size:13px}
+.guide .list{grid-template-columns:repeat(2,minmax(0,1fr))}
+.screen .review .actions.triage{grid-template-columns:repeat(3,minmax(0,1fr))}
+.screen .review .actions.menuactions{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media(max-width:750px){
+.top .mast{flex-wrap:nowrap;display:flex}.mast a.logo{font:700 13px/23px var(--ui)}
+.mast h1{line-height:1.16}.top .right{gap:10px}.top{gap:4px}
+.top .right a{font-size:13px;display:flex;align-items:center;min-height:42px;padding:0 1px}
+.sw a{padding:5px 0;min-width:0}.sw small{font-size:11px}.sw b{font-size:13px}
+.nav a:nth-child(7),.nav a:nth-child(8),.nav a:nth-child(9){display:none}
+.nav a{line-height:1.3;font-size:13px;padding:11px 0 8px}
+.bar{height:43px}
+.links{gap:10px}
+.links a{font-size:13px}
+.screen .review .actions.menuactions{grid-template-columns:repeat(2,minmax(0,1fr))}
+.screen .review .actions.menuactions a{gap:6px;padding:5px 7px;font-size:13px}
+.screen .review .actions.triage{gap:5px;margin-bottom:2px}
+.screen .review .actions.triage a,.screen .review .actions.triage .unused{font-size:13px;gap:4px;padding:6px 3px}
+.moreactions{justify-content:space-between;gap:7px;margin:2px 0 5px}
+.moreactions a{font-size:13px}
+.actions a{font-size:13px;line-height:1.18}
+.actions a kbd,.unused kbd{font-size:10.5px;padding:3px 4px}
+.guide .list{grid-template-columns:1fr}
+.guide .rule{display:block}
+.guide h3{font-size:19px}.guide .rule h3{margin-bottom:10px}
+.guide .title h2{font-size:26px}.guide .title{padding:14px 0 18px}
+.guide .call{gap:6px;margin-top:14px}.guide .call a{display:flex;align-items:center;line-height:1.2;padding:8px 12px}
+.guide .list .group{padding:16px}
+}
+@media(max-width:376px){
+.nav{gap:6px}.nav a{font-size:12px}
+.top .right{gap:6px}.top .right a{font-size:12px}.top .mast h1{font-size:14px}
+.sw b{font-size:12px}.sw small{font-size:10px}
+.screen .review .actions.triage a,.screen .review .actions.triage .unused{font-size:12px;gap:3px}
+.screen .review .actions.menuactions a{font-size:12px}
+.links a,.moreactions a{font-size:12px}.links{gap:7px}
+}

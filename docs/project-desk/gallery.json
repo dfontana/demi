@@ -1,0 +1,451 @@
+{
+  "viewports": {
+    "54": [
+      54,
+      28,
+      "Phone"
+    ],
+    "p": [
+      40,
+      40,
+      "Tall"
+    ],
+    "k": [
+      40,
+      22,
+      "Tight"
+    ],
+    "80": [
+      80,
+      24,
+      "Compact"
+    ],
+    "120": [
+      120,
+      24,
+      "Wide"
+    ]
+  },
+  "styles": {
+    "error": [
+      "1",
+      "",
+      ""
+    ],
+    "error-bold": [
+      "1",
+      "",
+      "+"
+    ],
+    "error-bold-rev": [
+      "1",
+      "",
+      "+!"
+    ],
+    "error-on-f2e9e1-bold": [
+      "1",
+      "#f2e9e1",
+      "+"
+    ],
+    "faint": [
+      "#cecacd",
+      "",
+      ""
+    ],
+    "foam": [
+      "4",
+      "",
+      ""
+    ],
+    "gold": [
+      "3",
+      "",
+      ""
+    ],
+    "gold-bold": [
+      "3",
+      "",
+      "+"
+    ],
+    "grey": [
+      "#a8a8a8",
+      "",
+      ""
+    ],
+    "gutter": [
+      "248",
+      "",
+      ""
+    ],
+    "ink": [
+      "",
+      "",
+      ""
+    ],
+    "ink-bold": [
+      "",
+      "",
+      "+"
+    ],
+    "ink-bold-dim": [
+      "",
+      "",
+      "+~"
+    ],
+    "ink-dim": [
+      "",
+      "",
+      "~"
+    ],
+    "ink-on-575279": [
+      "",
+      "#575279",
+      ""
+    ],
+    "ink-on-f2e9e1": [
+      "",
+      "#f2e9e1",
+      ""
+    ],
+    "ink-on-f2e9e1-bold": [
+      "",
+      "#f2e9e1",
+      "+"
+    ],
+    "ink-on-pine": [
+      "",
+      "2",
+      ""
+    ],
+    "ink-rev": [
+      "",
+      "",
+      "!"
+    ],
+    "iris-bold": [
+      "5",
+      "",
+      "+"
+    ],
+    "iris-bold-rev": [
+      "5",
+      "",
+      "+!"
+    ],
+    "line": [
+      "#d9d4d5",
+      "",
+      ""
+    ],
+    "muted": [
+      "#797593",
+      "",
+      ""
+    ],
+    "pine": [
+      "2",
+      "",
+      ""
+    ],
+    "pine-bold": [
+      "2",
+      "",
+      "+"
+    ],
+    "pine-bold-under": [
+      "2",
+      "",
+      "+_"
+    ],
+    "pine-dim": [
+      "2",
+      "",
+      "~"
+    ],
+    "pine-on-f2e9e1-bold": [
+      "2",
+      "#f2e9e1",
+      "+"
+    ],
+    "pine-on-faf4ed-bold-rev": [
+      "2",
+      "#faf4ed",
+      "+!"
+    ],
+    "rgb286983-on-faf4ed-bold-rev": [
+      "#286983",
+      "#faf4ed",
+      "+!"
+    ],
+    "rgb4d807d-bold": [
+      "#4d807d",
+      "",
+      "+"
+    ],
+    "rgb56949f": [
+      "#56949f",
+      "",
+      ""
+    ],
+    "rgb575279-on-575279": [
+      "#575279",
+      "#575279",
+      ""
+    ],
+    "rgb575279-on-f2e9e1": [
+      "#575279",
+      "#f2e9e1",
+      ""
+    ],
+    "rgb575279-on-f2e9e1-bold": [
+      "#575279",
+      "#f2e9e1",
+      "+"
+    ],
+    "rgb907aa9-on-0-bold-rev": [
+      "#907aa9",
+      "0",
+      "+!"
+    ],
+    "rgbf2e9e1-on-575279": [
+      "#f2e9e1",
+      "#575279",
+      ""
+    ],
+    "rose": [
+      "6",
+      "",
+      ""
+    ],
+    "rose-bold": [
+      "6",
+      "",
+      "+"
+    ],
+    "rose-bold-rev": [
+      "6",
+      "",
+      "+!"
+    ],
+    "rose-rev": [
+      "6",
+      "",
+      "!"
+    ],
+    "thin": [
+      "#dfdad9",
+      "",
+      ""
+    ]
+  },
+  "scenes": [
+    "scenes/chat/general.json",
+    "scenes/chat/start.json",
+    "scenes/desk/desk.json",
+    "scenes/desk/project.json",
+    "scenes/desk/workers.json",
+    "scenes/desk/child.json",
+    "scenes/desk/updates.json",
+    "scenes/desk/source.json",
+    "scenes/desk/ack.json",
+    "scenes/desk/thread.json",
+    "scenes/desk/newtopic.json",
+    "scenes/desk/topic2.json",
+    "scenes/inbox/inbox.json",
+    "scenes/inbox/answer.json",
+    "scenes/inbox/once.json",
+    "scenes/direct/watch.json",
+    "scenes/direct/take.json",
+    "scenes/direct/switch.json",
+    "scenes/direct/owned.json",
+    "scenes/direct/pending.json",
+    "scenes/direct/ready.json",
+    "scenes/direct/lead.json",
+    "scenes/direct/away.json",
+    "scenes/direct/handoff.json",
+    "scenes/direct/edit.json",
+    "scenes/direct/unresolved.json",
+    "scenes/direct/returned.json",
+    "scenes/direct/after.json",
+    "scenes/chat/usage.json",
+    "scenes/chat/usagelead.json",
+    "scenes/chat/unknown.json",
+    "scenes/chat/models.json",
+    "scenes/chat/thinking.json",
+    "scenes/desk/roots.json",
+    "scenes/chat/all.json",
+    "scenes/direct/rawlead.json",
+    "scenes/desk/risk.json",
+    "scenes/inbox/race.json",
+    "scenes/direct/check.json",
+    "scenes/direct/detail.json",
+    "scenes/desk/empty.json",
+    "scenes/today/nowdraft.json",
+    "scenes/today/nowchooser.json",
+    "scenes/today/nowworker.json",
+    "scenes/today/nowqueue.json",
+    "scenes/today/nowanswer.json",
+    "scenes/names/names.json",
+    "scenes/names/west.json",
+    "scenes/names/westid.json",
+    "scenes/names/east.json",
+    "scenes/names/eastid.json",
+    "scenes/activity/xbusy.json",
+    "scenes/activity/xothers.json",
+    "scenes/activity/xwaiting.json",
+    "scenes/activity/xteam.json",
+    "scenes/today/xtoday.json",
+    "scenes/drafts/xstash.json",
+    "scenes/drafts/xempty.json",
+    "scenes/drafts/xrestored.json",
+    "scenes/desk/xaside.json",
+    "scenes/desk/xhidden.json",
+    "scenes/desk/xshelf.json",
+    "scenes/mcp/xmcp.json",
+    "scenes/mcp/xdisabled.json",
+    "scenes/mcp/xrestart.json",
+    "scenes/mcp/xfilter.json",
+    "scenes/mcp/xauth.json",
+    "scenes/mcp/xdone.json",
+    "scenes/mcp/xmcplost.json",
+    "scenes/mcp/xattach.json",
+    "scenes/outbox/xqueued.json",
+    "scenes/outbox/xtaken.json",
+    "scenes/outbox/xlost.json",
+    "scenes/outbox/xheld.json",
+    "scenes/reading/xscroll.json",
+    "scenes/activity/xdirect.json",
+    "scenes/activity/xteamidle.json",
+    "scenes/reading/xfolded.json",
+    "scenes/keys/leader.json",
+    "scenes/keys/cmenu.json",
+    "scenes/keys/pmenu.json",
+    "scenes/keys/pmine.json",
+    "scenes/keys/bmenu.json",
+    "scenes/keys/omenu.json",
+    "scenes/keys/tmenu.json",
+    "scenes/issues/issue10.json",
+    "scenes/issues/yissue10.json",
+    "scenes/issues/drop10.json",
+    "scenes/issues/issue21.json",
+    "scenes/issues/yissue21.json",
+    "scenes/issues/drop21.json",
+    "scenes/issues/issue30.json",
+    "scenes/issues/yissue30.json",
+    "scenes/issues/drop30.json",
+    "scenes/issues/issue31.json",
+    "scenes/issues/yissue31.json",
+    "scenes/issues/drop31.json",
+    "scenes/issues/issue42.json",
+    "scenes/issues/yissue42.json",
+    "scenes/issues/drop42.json",
+    "scenes/issues/issue50.json",
+    "scenes/issues/yissue50.json",
+    "scenes/issues/drop50.json",
+    "scenes/issues/issue52.json",
+    "scenes/issues/yissue52.json",
+    "scenes/issues/drop52.json",
+    "scenes/issues/issue61.json",
+    "scenes/issues/yissue61.json",
+    "scenes/issues/drop61.json",
+    "scenes/issues/issue62.json",
+    "scenes/issues/yissue62.json",
+    "scenes/issues/drop62.json",
+    "scenes/issues/issues.json",
+    "scenes/issues/yissues.json",
+    "scenes/issues/drop70.json",
+    "scenes/issues/issue71.json",
+    "scenes/issues/yissue71.json",
+    "scenes/issues/drop71.json",
+    "scenes/issues/issue72.json",
+    "scenes/issues/yissue72.json",
+    "scenes/issues/drop72.json",
+    "scenes/issues/clear.json",
+    "scenes/issues/copyfail.json",
+    "scenes/issues/offlineissues.json",
+    "scenes/issues/offempty.json",
+    "scenes/issues/longerr.json",
+    "scenes/issues/longend.json",
+    "scenes/issues/yfull.json",
+    "scenes/issues/ytail.json",
+    "scenes/issues/yoffline.json",
+    "scenes/keys/notice.json",
+    "scenes/keys/quit.json",
+    "scenes/issues/export.json",
+    "scenes/composer/paste.json",
+    "scenes/composer/files.json",
+    "scenes/composer/inserted.json",
+    "scenes/composer/slash.json",
+    "scenes/composer/editor.json",
+    "scenes/composer/normal.json",
+    "scenes/composer/sendmode.json",
+    "scenes/composer/touch.json",
+    "scenes/composer/tool.json",
+    "scenes/composer/uncertainread.json",
+    "scenes/inbox/forms.json",
+    "scenes/inbox/permission.json",
+    "scenes/inbox/multiform.json",
+    "scenes/inbox/toggleform.json",
+    "scenes/inbox/textform.json",
+    "scenes/inbox/offscreen.json",
+    "scenes/inbox/answered.json",
+    "scenes/inbox/decline.json",
+    "scenes/inbox/denied.json",
+    "scenes/inbox/expired.json",
+    "scenes/sessions/attachpi.json",
+    "scenes/sessions/attached.json",
+    "scenes/sessions/detached.json",
+    "scenes/sessions/endpi.json",
+    "scenes/sessions/interrupt.json",
+    "scenes/sessions/resume.json",
+    "scenes/sessions/starting.json",
+    "scenes/sessions/retry.json",
+    "scenes/sessions/retrying.json",
+    "scenes/sessions/park.json",
+    "scenes/sessions/wake.json",
+    "scenes/sessions/compactone.json",
+    "scenes/sessions/kill.json",
+    "scenes/sessions/parked.json",
+    "scenes/sessions/waking.json",
+    "scenes/sessions/compacting.json",
+    "scenes/sessions/killed.json",
+    "scenes/sessions/delete.json",
+    "scenes/sessions/deletefiles.json",
+    "scenes/sessions/removed.json",
+    "scenes/tree/treecheck.json",
+    "scenes/tree/treeresult.json",
+    "scenes/tree/treeresume.json",
+    "scenes/tree/treepark.json",
+    "scenes/tree/treewake.json",
+    "scenes/tree/treecompact.json",
+    "scenes/review/workspace.json",
+    "scenes/review/review.json",
+    "scenes/review/drift.json",
+    "scenes/review/notesready.json",
+    "scenes/review/notesheld.json",
+    "scenes/review/artifacts.json",
+    "scenes/review/copiedurl.json",
+    "scenes/review/artifactnone.json",
+    "scenes/boards/newroot.json",
+    "scenes/boards/grants.json",
+    "scenes/boards/newdesk.json",
+    "scenes/boards/agentboard.json",
+    "scenes/boards/repoboards.json",
+    "scenes/boards/repothreads.json",
+    "scenes/boards/boardthread.json",
+    "scenes/return/phoneback.json",
+    "scenes/return/reconnected.json",
+    "scenes/return/moved.json",
+    "scenes/return/restartdesk.json",
+    "scenes/issues/summary1.json",
+    "scenes/issues/summary2.json",
+    "scenes/issues/summary3.json",
+    "scenes/issues/summary4.json",
+    "scenes/issues/summary5.json",
+    "scenes/issues/summary6.json",
+    "scenes/keys/keyhelp.json",
+    "scenes/keys/badkey.json",
+    "scenes/desk/targetproject.json",
+    "scenes/issues/newissue.json"
+  ]
+}
