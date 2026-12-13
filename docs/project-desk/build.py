@@ -663,6 +663,7 @@ def listing():
             "01 / Daily use",
             [
                 ("general", "General → Desk → handback"),
+                ("updates", "Triage project progress"),
                 ("xbusy", "Who is working?"),
                 ("files", "Files, paste & external editing"),
                 ("xrestored", "Stash an unsent prompt"),
@@ -755,7 +756,7 @@ def keyref():
     )
     out += rule(
         "The big changes",
-        "<b>v → Space v</b> toggles Quiet / All. <b>m → Space c n</b> reads a fresh notice. <b>q → Space q</b> previews quit. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
+        "<b>v → Space v</b> toggles Quiet / All from the transcript or a focused Normal composer, not Insert. <b>m → Space c n</b> reads a fresh notice. <b>q → Space q</b> previews quit. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
         "Artifacts move from <b>Space a</b> to <b>Space p a</b>. <b>Space a</b> now opens Agent: <b>Space a a</b> attaches to Pi and <b>Space a r</b> replaces <b>Space r</b> for targeted resume. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Agent and Tree both use <b>p</b> for park and <b>w</b> for wake. No shifted twins.",
         "These are proposed replacements, not hidden aliases. Keep Ctrl and Alt where they save time, including on Termius. Direct means immediate <em>in the owning context</em>, not a key that overrides every modal.",
     )
@@ -797,6 +798,14 @@ def keyref():
                 ("Click", "Read marker on release", "uncertainread"),
                 ("Drag", "Select and copy", "touch"),
                 ("Space c l", "Jump to latest", "xbusy"),
+            ],
+        ),
+        (
+            "Updates · Space u",
+            [
+                ("a", "Acknowledge selected progress", "cedar"),
+                ("a", "Acknowledge open excerpt", "source"),
+                ("b", "Acknowledge visible progress · list only", "updates"),
             ],
         ),
         (
@@ -846,7 +855,7 @@ def keyref():
     out += rule(
         "What owns a key?",
         "The frontmost dialog or panel goes first. In Insert, Select, an unfinished editor command or a text answer, Space is local. In a picker, Tab completes. In the issue reader, Tab traverses reminders. In a panel, Space applies only the offered toggle on the visible row; Enter in its filter just enters the list. A cancellable job can offer c. No leader competes for these keystrokes.",
-        "Space starts at a fresh Normal boundary, on the transcript or from a non-editing list with no local Space action. While open, show the prefix, scope and available next keys. No timeout during reading. Backspace goes up one level, Esc cancels the whole prefix, and an unknown key stays in the menu. Abort on target drift.",
+        "Space starts at a fresh Normal boundary: on the transcript, in a focused Normal composer for supported commands such as Space v, or from a non-editing list with no local Space action. While open, show the prefix, scope and available next keys. No timeout during reading. Backspace goes up one level, Esc cancels the whole prefix, and an unknown key stays in the menu. Abort on target drift.",
         "Local accelerators stay local: n creates a director inside Directors. In the project overview l inspects the lead, n starts a topic and d previews direct work. In the direct Desk row h previews handback. Ctrl+s saves the handback note to preview, not to chat. Read-only lists keep their refresh and back keys; offer only valid leader actions there.",
         "In Inbox, ↑↓ selects, PgUp/PgDn scroll the question, [ and ] change non-text requests, and Alt+←/→ works across forms. Ordinary booleans may keep y/n; permissions require a visible deliberate choice. Ctrl+x declines. Esc backs out one layer; a provider-defined custom answer that declines on Esc must say so.",
     )
@@ -988,6 +997,8 @@ def design():
     out += rule(
         "05 · Four distinct states",
         "<b>Inbox</b> holds requests. <b>Updates</b> groups routine progress. <b>New</b> belongs to a specific lead reply. <b>Issues</b> records local failures and checks. Do not use one read flag for all four. A direct reply, owner prompt, tool and decision keep separate targets.",
+        "In <b>Space u</b>, <b>a</b> acknowledges only the selected visible progress row or open excerpt and advances on confirmation. <b>b</b> acknowledges all visible progress from the list only. Both leave decisions and read state alone; newer progress remains. "
+        + a("updates", "Try Updates →"),
         "Keep the transcript anchored during incoming work. Resize, opening a menu and acknowledging progress are never evidence that a lead result was read. A full source receipt requires exact, complete content witnessed in the focused chat. "
         + a("xscroll", "History →")
         + " · "
@@ -1027,6 +1038,7 @@ def plan():
         "3 · Desk & attention",
         "Keep General a conversation, not a feed. Link compact project topics, drafts and decisions by stable identity. Preserve independent states for progress, explicit read/fold, tool expansion, source receipts and request answers. Durable project context is not a new harness session.",
         "Use separate UI slots for active input, stash, known queue, held messages and unconfirmed operations. The Desk filter cannot pause or hide owner obligations. No replay on client restart.",
+        "Test progress acknowledgment against the exact displayed item(s): advance only after confirmation, keep newer progress, and leave decisions and read state unchanged.",
     )
     out += rule(
         "4 · Coordination authority",

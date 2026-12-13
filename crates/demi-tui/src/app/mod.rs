@@ -1497,11 +1497,12 @@ impl App {
                 self.dirty = true;
             }
             self.tick_visual_deadlines(Instant::now());
-            crate::terminal::report_issue_keys(
+            crate::terminal::report_all_key_events(
                 terminal.backend_mut(),
-                self.message.issues_open() && self.input_owner() == InputOwner::Message,
+                (self.message.issues_open() && self.input_owner() == InputOwner::Message)
+                    || self.desk_update_keys_active(),
             )
-            .map_err(|error| format!("set issue reader keyboard mode: {error}"))?;
+            .map_err(|error| format!("set local keyboard mode: {error}"))?;
             if self.dirty {
                 // Images go out inside the draw, before ratatui flushes the
                 // rows that show them (same stdout, so in order).
@@ -1554,7 +1555,10 @@ impl App {
                     Event::Paste(_) => {}
                     Event::Resize(_, _) => self.terminal_resized(),
                     Event::FocusGained => self.project_terminal_focus(true),
-                    Event::FocusLost => self.project_terminal_focus(false),
+                    Event::FocusLost => {
+                        self.interrupt_desk_update_controls();
+                        self.project_terminal_focus(false);
+                    }
                 }
                 if self.quit {
                     self.visible = false;
@@ -1672,6 +1676,7 @@ impl App {
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
         self.hit_rects = HitRects::default();
         self.direct_clear_composer_paint();
+        self.begin_desk_update_frame();
         self.clear_project_paint();
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;

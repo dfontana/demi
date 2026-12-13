@@ -412,6 +412,9 @@ impl App {
     }
 
     fn help_context(&self) -> (&'static str, &'static [(&'static str, &'static str)]) {
+        if let Some(updates) = self.desk_updates_help() {
+            return updates;
+        }
         if self.key_desk_is_open() {
             return (
                 "Project Desk",

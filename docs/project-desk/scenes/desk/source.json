@@ -1,18 +1,18 @@
 {
-  "title": "Inspect a source",
+  "title": "Cedar excerpt",
   "caption": "A digest is not proof. Expand Cedar’s row for time-ordered evidence; the latest successful run doesn’t erase the failed attempt.",
-  "note": "Source preview doesn’t alter New. A separate explicit action would open the full chat with Kit and its own header.",
+  "note": "Press a for this excerpt only. A confirmed acknowledgment advances to the next progress item; browsing or acknowledging the excerpt does not change New.",
   "pair": "",
   "actions": [
     [
-      "Esc",
-      "Updates",
-      "updates"
+      "a",
+      "Acknowledge Cedar excerpt",
+      "beaconsource"
     ],
     [
-      "A",
-      "Acknowledge",
-      "ack"
+      "Esc",
+      "Updates",
+      "cedar"
     ]
   ],
   "screens": {
@@ -42,9 +42,9 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:updates} Esc  Updates ",
+      " {pine-on-f2e9e1-bold:cedar} Esc  Updates ",
       "",
-      "{muted}Esc updates · a acknowledge"
+      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack excerpt{}"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -84,9 +84,9 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:updates} Esc  Updates ",
+      " {pine-on-f2e9e1-bold:cedar} Esc  Updates ",
       "",
-      "{muted}Esc updates · a acknowledge"
+      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack excerpt{}"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -109,13 +109,13 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:updates} Esc  Updates ",
-      "{muted}Esc updates · a acknowledge"
+      " {pine-on-f2e9e1-bold:cedar} Esc  Updates ",
+      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack excerpt{}"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}          {muted:all}Quiet · idle",
       " {muted:usage}ctx {:usage}42k/200k · 21%{faint}  ·  {ink-bold:usage}$3.4217{muted:usage}  ·  ↓84.1k ↑5.2k",
-      " {pine-bold}Cedar / CI{muted}  source preview{}                                        {muted:updates}Esc  updates",
+      " {pine-bold}Cedar / CI{muted}  source preview{}                                        {muted:cedar}Esc  updates",
       " {thin}──────────────────────────────────────────────────────────────────────────────",
       "",
       "  {pine-bold}09:13 · Kit  {faint}──────────────────────────────────────────────{}  {muted}turn 4 · result",
@@ -136,12 +136,12 @@
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                            │",
       "╰────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{muted} · Esc updates · a acknowledge"
+      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack excerpt{}"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}                                                  {muted:all}Quiet · idle",
       " {muted:usage}ctx {:usage}42k/200k · 21%{faint}  ·  {ink-bold:usage}$3.4217{muted:usage}  ·  ↓84.1k ↑5.2k{}                                                       {muted:usage}session usage  ›",
-      " {pine-bold}Cedar / CI{muted}  source preview{}                                                                                {muted:updates}Esc  updates",
+      " {pine-bold}Cedar / CI{muted}  source preview{}                                                                                {muted:cedar}Esc  updates",
       " {thin}──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
       "  {pine-bold}09:13 · Kit  {faint}──────────────────────────────────────────────────────────────────────────────────────{}  {muted}turn 4 · result",
@@ -162,7 +162,7 @@
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                                                                    │",
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{muted} · Esc updates · a acknowledge"
+      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack excerpt{}"
     ]
   }
 }

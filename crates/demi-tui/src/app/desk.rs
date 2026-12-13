@@ -4,11 +4,13 @@
 //! transcript folds or project receipts. Actual mutations cross their own
 //! command paths and are never inferred from a highlight.
 use std::collections::HashSet;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use demi_protocol::agent::{AgentRow, Role};
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
 use demi_protocol::interaction::InteractionRequest;
+use demi_protocol::topics::AckUpdatesParams;
 use demi_render::theme;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -33,6 +35,7 @@ mod updates;
 use demi_protocol::authority::{ProjectAuthority, ProjectHandler};
 pub(super) use topics::DraftScope;
 use topics::TopicId;
+use updates::AckKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Page {
@@ -101,7 +104,7 @@ enum Action {
     Handoff(AgentId, HandoffAction),
     NewTopic(AgentId),
     Updates,
-    Acknowledge,
+    Acknowledge(AckKind, AckUpdatesParams),
     ConfirmAside(AgentId),
 }
 
@@ -154,7 +157,7 @@ impl Desk {
         self.hits.clear();
         self.press = None;
         self.selection_visible = false;
-        self.update.clear_paint();
+        self.update.cancel_advance();
     }
 
     fn select(&mut self, id: Option<RowId>) {
@@ -165,7 +168,7 @@ impl Desk {
         self.selection_visible = false;
         self.hits.clear();
         self.press = None;
-        self.update.clear_paint();
+        self.update.cancel_advance();
     }
 }
 
@@ -241,7 +244,6 @@ impl App {
         self.desk.selection_visible = false;
         self.desk.hits.clear();
         self.desk.press = None;
-        self.desk.update.clear_paint();
         self.dirty = true;
     }
 
@@ -810,7 +812,9 @@ impl App {
                 self.new_project_topic()
             }
             Action::Updates => self.open_project_updates(),
-            Action::Acknowledge => self.acknowledge_desk_updates(),
+            Action::Acknowledge(kind, params) => {
+                self.acknowledge_desk_updates(kind, params);
+            }
             Action::ConfirmAside(lead) => self.confirm_desk_aside(lead),
             _ => {}
         }
@@ -846,7 +850,8 @@ impl App {
         if let Some(step) = jump {
             if matches!(self.desk.page(), Some(Page::Progress(_, _))) {
                 self.desk.scroll = self.desk.scroll.saturating_add_signed(step);
-                self.dirty = true;
+                self.desk.update.cancel_advance();
+                self.invalidate_desk_paint();
                 return true;
             }
             let next = index
@@ -900,8 +905,11 @@ impl App {
                         self.open_desk_handoff(&lead);
                     }
                 }
-                KeyCode::Char('a') if self.desk.page() == Some(&Page::Updates) => {
-                    self.acknowledge_desk_updates()
+                KeyCode::Char('a') => {
+                    self.acknowledge_painted_desk_update(AckKind::Selected, Instant::now())
+                }
+                KeyCode::Char('b') => {
+                    self.acknowledge_painted_desk_update(AckKind::Visible, Instant::now())
                 }
                 KeyCode::Char('s')
                     if self.desk.page() == Some(&Page::Updates) && self.desk.selection_visible =>
@@ -922,9 +930,14 @@ impl App {
         {
             self.desk.browse = true;
             self.desk.scroll = self.desk.scroll.saturating_add_signed(delta);
-            self.desk.press = None;
-            self.desk.selection_visible = false;
-            self.dirty = true;
+            self.desk.update.cancel_advance();
+            if self.desk_on_updates() {
+                self.invalidate_desk_paint();
+            } else {
+                self.desk.press = None;
+                self.desk.selection_visible = false;
+                self.dirty = true;
+            }
         }
         let hit = self
             .desk
@@ -963,11 +976,11 @@ impl App {
         self.desk.pane = area;
         self.desk.hits.clear();
         self.desk.selection_visible = false;
-        self.desk.update.clear_paint();
         let Some(page) = self.desk.page().cloned() else {
             return;
         };
         if area.is_empty() {
+            self.desk.press = None;
             return;
         }
         let title = match &page {
@@ -994,15 +1007,21 @@ impl App {
         let draft_height = u16::from(area.height >= 7 && draft.is_some());
         let content_height = area.height - foot_height - draft_height;
         let content = take_rows(&mut area, content_height);
-        if let Page::NewTopic(lead) = &page {
-            self.draw_desk_subject(frame, content, lead);
-        } else if let Page::ConfirmAside(lead) = &page {
-            self.draw_desk_aside(frame, content, lead);
-        } else if let Page::Progress(lead, id) = &page {
-            self.draw_desk_progress(frame, content, lead, id);
-        } else {
-            self.draw_desk_rows(frame, content, &page);
-        }
+        let excerpt_painted = match &page {
+            Page::NewTopic(lead) => {
+                self.draw_desk_subject(frame, content, lead);
+                false
+            }
+            Page::ConfirmAside(lead) => {
+                self.draw_desk_aside(frame, content, lead);
+                false
+            }
+            Page::Progress(lead, id) => self.draw_desk_progress(frame, content, lead, id),
+            _ => {
+                self.draw_desk_rows(frame, content, &page);
+                false
+            }
+        };
         if let Some(draft) = draft.filter(|_| draft_height > 0) {
             self.desk_line(frame, take_rows(&mut area, 1), &draft, "", false, None);
         }
@@ -1045,22 +1064,9 @@ impl App {
                     false,
                     Some(Action::Updates),
                 ),
-                Page::Updates => self.desk_line(
-                    frame,
-                    area,
-                    "Enter open · s source",
-                    "a ack visible",
-                    false,
-                    Some(Action::Acknowledge),
-                ),
-                Page::Progress(lead, _) => self.desk_line(
-                    frame,
-                    area,
-                    "l lead chat",
-                    "",
-                    false,
-                    Some(Action::Lead(lead.clone())),
-                ),
+                Page::Updates | Page::Progress(_, _) => {
+                    self.draw_desk_update_footer(frame, area, &page, excerpt_painted);
+                }
                 Page::Aside => self.desk_line(frame, area, "Enter bring back", "", false, None),
                 Page::ChooseCommand => {
                     self.desk_line(frame, area, "Enter actions", "", false, None)
@@ -1264,9 +1270,6 @@ impl App {
                 ""
             };
             self.desk_line(frame, summary_area, action, context, false, None);
-        }
-        if *page == Page::Updates {
-            self.capture_desk_updates();
         }
         if rows.is_empty() && !area.is_empty() {
             let empty = match page {

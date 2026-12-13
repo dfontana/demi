@@ -446,6 +446,11 @@
     "scenes/keys/keyhelp.json",
     "scenes/keys/badkey.json",
     "scenes/desk/targetproject.json",
+    "scenes/desk/cedar.json",
+    "scenes/desk/beacon.json",
+    "scenes/desk/beaconsource.json",
+    "scenes/desk/ackdone.json",
+    "scenes/composer/normalall.json",
     "scenes/issues/newissue.json"
   ]
 }

@@ -1,8 +1,11 @@
 //! Updates are an independent lane: the daemon indexes changes since its
 //! checkpoint, while the UI acknowledges only canonical IDs actually painted.
 use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
-use demi_protocol::ids::{AgentId, DeliveryId};
+use crossterm::event::{KeyCode, KeyEvent};
+
+use demi_protocol::ids::{AgentId, DeliveryId, Timestamp};
 use demi_protocol::project::{LeadRepliesParams, LeadReplyHistoryPage};
 use demi_protocol::topics::{
     AckUpdatesParams, MAX_UPDATE_ACK_BATCH, ObservedUpdate, ProjectUpdate, ProjectUpdatesParams,
@@ -12,10 +15,10 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
-use super::{App, Page, Row, RowId, safe_inline};
+use super::{Action, App, Page, Row, RowId, safe_inline};
 use crate::app::host::{DeskRead, DeskReadResult, DeskWrite};
 use crate::app::message::Severity;
-use crate::app::{Link, OperationError, OperationResult, take_rows};
+use crate::app::{InputOwner, Link, OperationError, OperationResult, take_rows};
 use crate::worker::Work;
 
 #[derive(Default)]
@@ -24,13 +27,57 @@ pub(super) struct Updates {
     due: BTreeSet<AgentId>,
     excerpt_due: BTreeSet<(AgentId, AgentId, DeliveryId)>,
     excerpts: HashMap<(AgentId, DeliveryId), Result<String, String>>,
-    painted: Option<AckUpdatesParams>,
+    detail: Option<ProjectUpdate>,
+    advance: Option<AfterAck>,
+    last_ack_press: [Option<Instant>; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AckKind {
+    Selected,
+    Visible,
+}
+
+// A legacy terminal sends identical bytes for a tap and for a held key.
+// A real release immediately re-arms; otherwise require quiet between bursts.
+const LEGACY_ACK_QUIET: Duration = Duration::from_secs(1);
+
+impl AckKind {
+    fn label(self, compact: bool) -> &'static str {
+        match (self, compact) {
+            (Self::Selected, false) => "a ack",
+            (Self::Selected, true) => "a one",
+            (Self::Visible, false) => "b ack visible",
+            (Self::Visible, true) => "b visible",
+        }
+    }
+}
+
+enum AfterAck {
+    Visible,
+    Selected(Advance),
+}
+
+struct Advance {
+    page: Page,
+    row: RowId,
+    settled_at: Timestamp,
 }
 
 impl Updates {
-    pub(super) fn clear_paint(&mut self) {
-        self.painted = None;
+    pub(super) fn cancel_advance(&mut self) {
+        self.advance = None;
     }
+}
+
+fn observed(row: &RowId) -> Option<ObservedUpdate> {
+    let RowId::Progress(lead_id, delivery_id) = row else {
+        return None;
+    };
+    Some(ObservedUpdate {
+        lead_id: lead_id.clone(),
+        delivery_id: delivery_id.clone(),
+    })
 }
 
 impl App {
@@ -243,54 +290,258 @@ impl App {
         self.invalidate_desk_paint();
     }
 
-    pub(super) fn capture_desk_updates(&mut self) {
-        let Some(director_id) = self.desk.root.clone() else {
-            return;
-        };
-        if self.link.state != Link::Up {
-            return;
+    pub(in crate::app) fn desk_on_updates(&self) -> bool {
+        matches!(self.desk.page(), Some(Page::Updates | Page::Progress(_, _)))
+    }
+
+    pub(in crate::app) fn desk_updates_help(
+        &self,
+    ) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
+        if !self.desk_is_open() {
+            return None;
         }
-        let observed = self
-            .desk
-            .hits
-            .iter()
-            .filter_map(|hit| match &hit.action {
-                super::Action::Row(RowId::Progress(lead, delivery)) => Some(ObservedUpdate {
-                    lead_id: lead.clone(),
-                    delivery_id: delivery.clone(),
-                }),
-                _ => None,
-            })
-            .take(MAX_UPDATE_ACK_BATCH)
-            .collect::<Vec<_>>();
-        if !observed.is_empty() {
-            self.desk.update.painted = Some(AckUpdatesParams {
-                director_id,
-                observed,
-            });
+        match self.desk.page()? {
+            Page::Updates => Some((
+                "Updates",
+                &[
+                    ("j k · ↑↓", "Select a row"),
+                    ("Enter", "Open selected row"),
+                    ("a", "Ack selected progress and advance"),
+                    ("b", "Ack visible progress only"),
+                    ("Esc", "Back"),
+                ],
+            )),
+            Page::Progress(_, _) => Some((
+                "Progress excerpt",
+                &[
+                    ("j k · ↑↓", "Scroll excerpt"),
+                    ("a", "Ack this excerpt and advance"),
+                    ("l", "View lead chat"),
+                    ("Esc", "Back to Updates"),
+                ],
+            )),
+            _ => None,
         }
     }
 
-    pub(super) fn acknowledge_desk_updates(&mut self) {
-        if self.desk.page() != Some(&Page::Updates)
-            || self.link.state != Link::Up
-            || !self
+    pub(in crate::app) fn desk_update_keys_active(&self) -> bool {
+        self.desk_on_updates() && self.input_owner() == InputOwner::Desk
+    }
+
+    fn desk_ack_context(&self) -> bool {
+        self.visible
+            && !self.project_attention.terminal_blurred
+            && self.link.state == Link::Up
+            && self.desk_update_keys_active()
+    }
+
+    pub(in crate::app) fn interrupt_desk_update_controls(&mut self) {
+        if self.desk_on_updates() {
+            self.desk.update.cancel_advance();
+            self.invalidate_desk_paint();
+        }
+    }
+
+    pub(in crate::app) fn begin_desk_update_frame(&mut self) {
+        // The frame may not draw the Desk at all (e.g. a full-screen modal).
+        self.desk
+            .hits
+            .retain(|hit| !matches!(hit.action, Action::Acknowledge(..)));
+        if !self.desk_ack_context() {
+            self.desk.update.cancel_advance();
+            if self
                 .desk
-                .hits
-                .iter()
-                .any(|hit| hit.action == super::Action::Acknowledge)
+                .press
+                .as_ref()
+                .is_some_and(|hit| matches!(hit.action, Action::Acknowledge(..)))
+            {
+                self.desk.press = None;
+            }
+        }
+    }
+
+    pub(super) fn draw_desk_update_footer(
+        &mut self,
+        frame: &mut Frame<'_>,
+        mut area: Rect,
+        page: &Page,
+        excerpt_painted: bool,
+    ) {
+        if let Some(director_id) = self.desk.root.clone()
+            && self.desk_ack_context()
+            && !self.mutation_pending()
+        {
+            let (one, batch) = match page {
+                Page::Updates => {
+                    let mut rows = self.desk.hits.iter().filter_map(|hit| match &hit.action {
+                        Action::Row(row) => observed(row),
+                        _ => None,
+                    });
+                    let batch = rows.by_ref().take(MAX_UPDATE_ACK_BATCH).collect::<Vec<_>>();
+                    let one =
+                        self.desk.selected().and_then(observed).filter(|item| {
+                            batch.contains(item) || rows.any(|other| &other == item)
+                        });
+                    (one, batch)
+                }
+                Page::Progress(lead, id)
+                    if excerpt_painted && self.ackable_desk_excerpt(lead, id).is_some() =>
+                {
+                    (
+                        Some(ObservedUpdate {
+                            lead_id: lead.clone(),
+                            delivery_id: id.clone(),
+                        }),
+                        Vec::new(),
+                    )
+                }
+                _ => (None, Vec::new()),
+            };
+            // Reserve a gap between the exact label rectangles. Keep the
+            // primary action if this terminal is too narrow for both.
+            let both = |compact| {
+                AckKind::Visible.label(compact).len() + 1 + AckKind::Selected.label(compact).len()
+            };
+            let compact = one.is_some()
+                && !batch.is_empty()
+                && usize::from(area.width) < both(false)
+                || one.is_none() && usize::from(area.width) < AckKind::Visible.label(false).len();
+            let batch = if one.is_some() && usize::from(area.width) < both(compact) {
+                Vec::new()
+            } else {
+                batch
+            };
+            for (kind, rows) in [
+                (AckKind::Visible, batch),
+                (AckKind::Selected, one.into_iter().collect()),
+            ] {
+                let label = kind.label(compact);
+                let width = label.len() as u16;
+                if !rows.is_empty() && area.width >= width {
+                    let at = Rect::new(area.right() - width, area.y, width, 1);
+                    let params = AckUpdatesParams {
+                        director_id: director_id.clone(),
+                        observed: rows,
+                    };
+                    self.desk_line(
+                        frame,
+                        at,
+                        label,
+                        "",
+                        false,
+                        Some(Action::Acknowledge(kind, params)),
+                    );
+                    area.width = area.width.saturating_sub(width + 1);
+                }
+            }
+        }
+        if let Page::Progress(lead, _) = page {
+            let label = "l lead chat";
+            if area.width >= label.len() as u16 {
+                area.width = label.len() as u16;
+                self.desk_line(
+                    frame,
+                    area,
+                    label,
+                    "",
+                    false,
+                    Some(Action::Lead(lead.clone())),
+                );
+            }
+        } else {
+            self.desk_line(frame, area, "Enter open · s source", "", false, None);
+        }
+    }
+
+    pub(in crate::app) fn desk_ack_key_released(&mut self, key: KeyEvent) {
+        let kind = match key.code {
+            KeyCode::Char('a') => AckKind::Selected,
+            KeyCode::Char('b') => AckKind::Visible,
+            _ => return,
+        };
+        self.desk.update.last_ack_press[kind as usize] = None;
+    }
+
+    pub(super) fn acknowledge_painted_desk_update(&mut self, kind: AckKind, now: Instant) {
+        let last = &mut self.desk.update.last_ack_press[kind as usize];
+        // A byte-only repeat begun before paint (e.g. a loading excerpt)
+        // must not become a fresh acknowledgment when that paint arrives.
+        if let Some(previous) = last.replace(now)
+            && now.duration_since(previous) < LEGACY_ACK_QUIET
         {
             return;
         }
-        let Some(params) = self.desk.update.painted.take() else {
-            self.notice(
-                Severity::Info,
-                "No visible progress checkpoint to acknowledge",
-            );
+        if let Some(params) = self.desk.hits.iter().find_map(|hit| match &hit.action {
+            Action::Acknowledge(at, params) if *at == kind => Some(params.clone()),
+            _ => None,
+        }) {
+            self.acknowledge_desk_updates(kind, params);
+        }
+    }
+
+    fn ackable_desk_excerpt(&self, lead: &AgentId, id: &DeliveryId) -> Option<&ProjectUpdate> {
+        let opened = self.desk.update.detail.as_ref()?;
+        // We can't order opaque delivery IDs. An older excerpt remains
+        // eligible only while its original cutoff is unchanged. If another
+        // cutoff appeared, it may already cover this excerpt; reopen the list.
+        (&opened.scope.lead_id == lead
+            && &opened.latest == id
+            && self.visible_project_updates().any(|current| {
+                current.scope == opened.scope
+                    && (current.latest == *id || current.checkpoint == opened.checkpoint)
+            }))
+        .then_some(opened)
+    }
+
+    pub(super) fn acknowledge_desk_updates(&mut self, kind: AckKind, params: AckUpdatesParams) {
+        if !self.desk_ack_context() || self.desk.root.as_ref() != Some(&params.director_id) {
+            return;
+        }
+        let Some(page) = self.desk.page().cloned() else {
             return;
         };
-        if !self.queue(Work::DeskWrite(DeskWrite::Acknowledge(params.clone()))) {
-            self.desk.update.painted = Some(params);
+        let advance = match (&page, kind, params.observed.as_slice()) {
+            (Page::Updates, AckKind::Visible, rows)
+                if !rows.is_empty()
+                    && rows.iter().all(|item| {
+                        self.visible_project_updates().any(|row| {
+                            row.scope.lead_id == item.lead_id && row.latest == item.delivery_id
+                        })
+                    }) =>
+            {
+                AfterAck::Visible
+            }
+            (Page::Updates | Page::Progress(_, _), AckKind::Selected, [item]) => {
+                let row = RowId::Progress(item.lead_id.clone(), item.delivery_id.clone());
+                let detail = matches!(&page, Page::Progress(lead, id) if lead == &item.lead_id && id == &item.delivery_id);
+                if !detail
+                    && (page != Page::Updates
+                        || self.desk.selected() != Some(&row)
+                        || !self.desk.selection_visible)
+                {
+                    return;
+                }
+                let current = if detail {
+                    self.ackable_desk_excerpt(&item.lead_id, &item.delivery_id)
+                } else {
+                    self.visible_project_updates().find(|update| {
+                        update.scope.lead_id == item.lead_id && update.latest == item.delivery_id
+                    })
+                };
+                let Some(current) = current else {
+                    return;
+                };
+                AfterAck::Selected(Advance {
+                    page,
+                    row,
+                    settled_at: current.settled_at,
+                })
+            }
+            _ => return,
+        };
+        if self.queue(Work::DeskWrite(DeskWrite::Acknowledge(params))) {
+            self.desk.update.advance = Some(advance);
+            self.invalidate_desk_paint();
         }
     }
 
@@ -299,6 +550,7 @@ impl App {
         params: AckUpdatesParams,
         result: OperationResult<Vec<ObservedUpdate>>,
     ) {
+        let advance = self.desk.update.advance.take();
         self.refresh_desk_updates(&params.director_id);
         match result {
             Ok(receipts)
@@ -313,14 +565,52 @@ impl App {
             {
                 self.notice(
                     Severity::Info,
-                    "Visible progress acknowledged · Inbox and New unchanged",
+                    "Progress acknowledged · Inbox and New unchanged",
                 );
+                if self.desk.update.detail.as_ref().is_some_and(|opened| {
+                    opened.scope.director_id == params.director_id
+                        && params.observed.iter().any(|row| {
+                            row.lead_id == opened.scope.lead_id && row.delivery_id == opened.latest
+                        })
+                }) {
+                    // Remain in the excerpt if the owner navigated while the
+                    // write ran, but don't offer to acknowledge it twice.
+                    self.desk.update.detail = None;
+                }
                 if let Some(Ok(cached)) = self.desk.update.cached.get_mut(&params.director_id) {
+                    // The durable cutoff can be ahead of our request if another
+                    // client acknowledged it. Leave all other IDs to the refresh.
                     cached.retain(|update| {
-                        !receipts.iter().any(|r| {
+                        !params.observed.iter().any(|r| {
                             r.lead_id == update.scope.lead_id && r.delivery_id == update.latest
                         })
                     });
+                }
+                if self.desk_ack_context() && self.desk.root.as_ref() == Some(&params.director_id) {
+                    match advance {
+                        Some(AfterAck::Selected(advance))
+                            if self.desk.page() == Some(&advance.page)
+                                && (advance.page != Page::Updates
+                                    || self.desk.selected() == Some(&advance.row))
+                                && matches!(params.observed.as_slice(), [row]
+                                    if self.desk_verified_lead(&params.director_id, &row.lead_id)) =>
+                        {
+                            self.advance_desk_update(advance);
+                        }
+                        Some(AfterAck::Visible)
+                            if self.desk.page() == Some(&Page::Updates)
+                                && self
+                                    .desk
+                                    .selected()
+                                    .and_then(observed)
+                                    .is_some_and(|row| params.observed.contains(&row)) =>
+                        {
+                            // The selected progress was removed. Leave decisions (or
+                            // any still present highlight) alone.
+                            self.desk.select(None);
+                        }
+                        _ => {}
+                    }
                 }
             }
             Ok(_) => self.desk_write_error(
@@ -339,28 +629,63 @@ impl App {
         self.invalidate_desk_paint();
     }
 
-    pub(super) fn desk_open_progress_source(&mut self, lead: AgentId, id: DeliveryId) {
-        let Some(root) = self.desk.root.clone() else {
+    fn advance_desk_update(&mut self, advance: Advance) {
+        let RowId::Progress(lead, _) = advance.row else {
             return;
         };
-        if !self
+        let row_id = |update: &ProjectUpdate| {
+            RowId::Progress(update.scope.lead_id.clone(), update.latest.clone())
+        };
+        let after = self
             .visible_project_updates()
-            .any(|row| row.scope.lead_id == lead && row.latest == id)
-        {
-            return;
+            .find(|update| {
+                update.settled_at < advance.settled_at
+                    || (update.settled_at == advance.settled_at && update.scope.lead_id > lead)
+            })
+            .map(row_id);
+        if matches!(advance.page, Page::Progress(_, _)) {
+            if let Some(RowId::Progress(lead, id)) = after {
+                // Replace, not push: Esc always returns directly to the list.
+                self.load_desk_progress_source(&lead, &id);
+                self.desk.pages.pop();
+                self.desk
+                    .pages
+                    .push((Page::Progress(lead.clone(), id.clone()), None));
+                let index = self.desk.pages.len().saturating_sub(2);
+                if let Some((Page::Updates, selection)) = self.desk.pages.get_mut(index) {
+                    *selection = Some(RowId::Progress(lead, id));
+                }
+                self.desk.reset_render();
+                return;
+            }
+            self.desk_back();
         }
-        if !self
-            .desk
-            .update
-            .excerpts
-            .contains_key(&(lead.clone(), id.clone()))
-        {
-            self.desk
-                .update
-                .excerpt_due
-                .insert((root, lead.clone(), id.clone()));
+        let next = after.or_else(|| self.visible_project_updates().next().map(row_id));
+        self.desk.select(next);
+    }
+
+    pub(super) fn desk_open_progress_source(&mut self, lead: AgentId, id: DeliveryId) {
+        if self.load_desk_progress_source(&lead, &id) {
+            self.desk_open(Page::Progress(lead, id), None, true);
         }
-        self.desk_open(Page::Progress(lead, id), None, true);
+    }
+
+    fn load_desk_progress_source(&mut self, lead: &AgentId, id: &DeliveryId) -> bool {
+        let Some(opened) = self
+            .visible_project_updates()
+            .find(|row| &row.scope.lead_id == lead && &row.latest == id)
+            .cloned()
+        else {
+            return false;
+        };
+        self.desk.update.detail = Some(opened);
+        let key = (lead.clone(), id.clone());
+        if let Some(root) = self.desk.root.clone()
+            && !self.desk.update.excerpts.contains_key(&key)
+        {
+            self.desk.update.excerpt_due.insert((root, key.0, key.1));
+        }
+        true
     }
 
     pub(super) fn draw_desk_progress(
@@ -369,13 +694,14 @@ impl App {
         mut area: Rect,
         lead: &AgentId,
         id: &DeliveryId,
-    ) {
+    ) -> bool {
         let label = format!("{} · Lead reply excerpt", self.desk_agent_label(lead, 24));
         self.desk_line(frame, take_rows(&mut area, 1), &label, "", false, None);
         if area.is_empty() {
-            return;
+            return false;
         }
-        let content = match self.desk.update.excerpts.get(&(lead.clone(), id.clone())) {
+        let excerpt = self.desk.update.excerpts.get(&(lead.clone(), id.clone()));
+        let content = match excerpt {
             Some(Ok(text)) => text
                 .lines()
                 .map(|line| Line::raw(safe_inline(line)))
@@ -391,16 +717,19 @@ impl App {
             .collect::<Vec<_>>();
         let height = usize::from(area.height);
         self.desk.scroll = self.desk.scroll.min(lines.len().saturating_sub(height));
-        frame.render_widget(
-            Paragraph::new(
-                lines
-                    .into_iter()
-                    .skip(self.desk.scroll)
-                    .take(height)
-                    .collect::<Vec<_>>(),
-            ),
-            area,
-        );
+        let visible = lines
+            .into_iter()
+            .skip(self.desk.scroll)
+            .take(height)
+            .collect::<Vec<_>>();
+        let excerpt_painted = matches!(excerpt, Some(Ok(_)))
+            && visible.iter().any(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| !span.content.trim().is_empty())
+            });
+        frame.render_widget(Paragraph::new(visible), area);
+        excerpt_painted
     }
 
     pub(in crate::app) fn desk_read_done(

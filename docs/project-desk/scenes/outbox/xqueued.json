@@ -59,7 +59,7 @@
       "{pine-bold:xtaken}1 follow-up · Alt+↑ to take back",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────────────────{} {iris-bold:xstash}● Stashed",
       "{ink-on-pine} ",
-      "{muted}INSERT  Enter send · Alt+↵ follow-up{}          {pine-bold:xmcp}MCP 2 on"
+      "{muted}INSERT  Enter send{}                            {pine-bold:xmcp}MCP 2 on"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -151,7 +151,7 @@
       "{pine-bold:xtaken}1 follow-up · Alt+↑ to take back",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "{ink-on-pine} ",
-      "{muted}INSERT  Enter send · Alt+↵ follow-up{}                                    {pine-bold:xmcp}MCP 2 on"
+      "{muted}INSERT  Enter send{}                                                      {pine-bold:xmcp}MCP 2 on"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                                                             {ink-on-f2e9e1-bold:inbox} ◆ Inbox 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -177,7 +177,7 @@
       "{pine-bold:xtaken}1 follow-up · Alt+↑ to take back",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "{ink-on-pine} ",
-      "{muted}INSERT  Enter send · Alt+↵ follow-up{}                                                                            {pine-bold:xmcp}MCP 2 on"
+      "{muted}INSERT  Enter send{}                                                                                              {pine-bold:xmcp}MCP 2 on"
     ]
   }
 }

@@ -1,7 +1,7 @@
 {
   "title": "Updates",
-  "caption": "Decisions first. Below them, one latest outcome per changed project since your checkpoint. The next update doesn’t move the selected row.",
-  "note": "This is a non-consuming view of activity. Acknowledging a checkpoint does not mark lead messages read, answer a request or claim a director result.",
+  "caption": "Decisions first, then the latest progress from each changed project. Select Cedar to acknowledge one item, or acknowledge the visible batch.",
+  "note": "On a decision, a does nothing. Progress acknowledgments do not answer Q17, change New or mark a reply read.",
   "pair": "",
   "actions": [
     [
@@ -10,13 +10,13 @@
       "answer"
     ],
     [
-      "S",
-      "Inspect Cedar",
-      "source"
+      "↓",
+      "Select Cedar",
+      "cedar"
     ],
     [
-      "A",
-      "Acknowledge updates",
+      "b",
+      "Acknowledge visible progress",
       "ack"
     ],
     [
@@ -46,8 +46,8 @@
       "",
       "  {pine-bold}Progress{}                                {muted}2 projects",
       "",
-      "  {ink-bold:source}Cedar · 09:13",
-      "    {muted:source}CI passed on retry  ›",
+      "  {ink-bold:cedar}Cedar · 09:13",
+      "    {muted:cedar}CI passed on retry",
       "",
       "  {ink-bold}Beacon · 09:10",
       "    {muted}Preview built · needs headers",
@@ -59,7 +59,7 @@
       "",
       " {pine-on-f2e9e1-bold:answer} Enter  Review Q17 ",
       "",
-      "{muted}s source · a acknowledge · Esc back"
+      "{muted}↑↓ move · {pine-bold:ack}b ack visible{} · {pine-bold:general}Esc back{}"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -76,8 +76,8 @@
       "",
       "  {pine-bold}Progress{}                  {muted}2 projects",
       "",
-      "  {ink-bold:source}Cedar · 09:13",
-      "    {muted:source}CI passed on retry  ›",
+      "  {ink-bold:cedar}Cedar · 09:13",
+      "    {muted:cedar}CI passed on retry",
       "",
       "  {ink-bold}Beacon · 09:10",
       "    {muted}Preview built · needs headers",
@@ -101,7 +101,7 @@
       "",
       " {pine-on-f2e9e1-bold:answer} Enter  Review Q17 ",
       "",
-      "{muted}s source · a acknowledge · Esc back"
+      "{muted}↑↓ move · {pine-bold:ack}b ack visible{} · {pine-bold:general}Esc back{}"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -113,8 +113,8 @@
       " {pine-on-faf4ed-bold-rev:answer} ›  Atlas · Q17 · both headers?       ",
       "    {muted:answer}Mira · blocks Beacon · by 11:00",
       "  {pine-bold}Progress{}                  {muted}2 projects",
-      "  {ink-bold:source}Cedar · 09:13",
-      "    {muted:source}CI passed on retry  ›",
+      "  {ink-bold:cedar}Cedar · 09:13",
+      "    {muted:cedar}CI passed on retry",
       "  {ink-bold}Beacon · 09:10",
       "    {muted}Preview built · needs headers",
       "",
@@ -125,7 +125,7 @@
       "",
       "",
       " {pine-on-f2e9e1-bold:answer} Enter  Review Q17 ",
-      "{muted}s source · a acknowledge · Esc back"
+      "{muted}↑↓ move · {pine-bold:ack}b ack visible{} · {pine-bold:general}Esc back{}"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}          {muted:all}Quiet · idle",
@@ -138,8 +138,8 @@
       "     {muted}Mira · asked 09:12 · decision needed by 11:00",
       "",
       "",
-      "  {pine-bold}Progress · 2 projects  {faint}─────────────────────────────────────{}  {muted}a  acknowledge",
-      "  {muted}09:13  {ink-bold:source}Cedar     {pine-bold}✓ {}CI passed on retry                                         ",
+      "  {pine-bold}Progress · 2 projects  {faint}─────────────────────────────────────",
+      "  {muted}09:13  {ink-bold:cedar}Cedar     {pine-bold}✓ {}CI passed on retry                                         ",
       "  {muted}09:10  {ink-bold}Beacon    {}Preview built, waiting for headers                           ",
       "",
       "",
@@ -151,7 +151,7 @@
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                            │",
       "╰────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{muted} · ↑↓ move · Enter open · s source · a acknowledge · Esc back"
+      "{muted}↑↓ move · {pine-bold:ack}b ack visible{} · {pine-bold:general}Esc back{}"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}                                                  {muted:all}Quiet · idle",
@@ -164,8 +164,8 @@
       "     {muted}Mira · asked 09:12 · decision needed by 11:00",
       "",
       "",
-      "  {pine-bold}Progress · 2 projects  {faint}─────────────────────────────────────────────────────────────────────────────{}  {muted}a  acknowledge",
-      "  {muted}09:13  {ink-bold:source}Cedar     {pine-bold}✓ {}CI passed on retry                                                                                 ",
+      "  {pine-bold}Progress · 2 projects  {faint}─────────────────────────────────────────────────────────────────────────────",
+      "  {muted}09:13  {ink-bold:cedar}Cedar     {pine-bold}✓ {}CI passed on retry                                                                                 ",
       "  {muted}09:10  {ink-bold}Beacon    {}Preview built, waiting for headers                                                                   ",
       "",
       "",
@@ -177,7 +177,7 @@
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                                                                    │",
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{muted} · ↑↓ move · Enter open · s source · a acknowledge · Esc back"
+      "{muted}↑↓ move · {pine-bold:ack}b ack visible{} · {pine-bold:general}Esc back{}"
     ]
   }
 }

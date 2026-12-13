@@ -72,6 +72,7 @@ impl App {
         }
         if key.kind == KeyEventKind::Release {
             self.message.key_released(key);
+            self.desk_ack_key_released(key);
             if key.code == CrosstermKeyCode::Enter {
                 self.inbox_enter_released();
             }
@@ -115,7 +116,9 @@ impl App {
             InputOwner::Picker => self.picker_key(key),
             InputOwner::Help => self.help_key(key),
             InputOwner::Desk => {
-                if !self.try_open_leader(key) && !self.try_open_context_help(key) {
+                if self.try_open_leader(key) || self.try_open_context_help(key) {
+                    self.interrupt_desk_update_controls();
+                } else {
                     self.handle_project_key(key);
                 }
             }

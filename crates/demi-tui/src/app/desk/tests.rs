@@ -1,14 +1,14 @@
 use super::*;
 use crate::app::host::{DeskRead, DeskReadResult};
 use crate::app::test_support::row;
-use crate::app::{Link, Snapshot};
+use crate::app::{Link, Snapshot, sync::CommandLane};
 use crate::worker::{Completion, Receipt};
 use crossterm::event::KeyModifiers;
 use demi_protocol::daemon::Disposition;
 use demi_protocol::ids::Timestamp;
 use demi_protocol::topics::{
-    ProjectTopic, ProjectUpdate, ProjectUpdatesParams, TopicExchange, TopicHistoryPage,
-    TopicHistoryParams, TopicScope, TopicSendState,
+    ObservedUpdate, ProjectTopic, ProjectUpdate, ProjectUpdatesParams, TopicExchange,
+    TopicHistoryPage, TopicHistoryParams, TopicScope, TopicSendState,
 };
 use ratatui::{Terminal, backend::TestBackend};
 
@@ -245,68 +245,492 @@ fn loss_of_topic_lead_disarms_same_director_fallback_and_keeps_both_drafts() {
     }
 }
 
+fn progress(lead: &str, id: &str, turn: u32) -> ProjectUpdate {
+    ProjectUpdate {
+        scope: TopicScope {
+            director_id: "director".into(),
+            lead_id: lead.into(),
+        },
+        latest: id.into(),
+        turn,
+        settled_at: Timestamp(turn.into()),
+        checkpoint: None,
+    }
+}
+
+fn load_updates(app: &mut App, rows: Vec<ProjectUpdate>) {
+    app.complete(Completion::DeskRead(
+        DeskRead::Updates(ProjectUpdatesParams {
+            director_id: "director".into(),
+        }),
+        Ok(DeskReadResult::Updates(rows)),
+    ));
+}
+
+fn take_ack(app: &mut App) -> AckUpdatesParams {
+    let Some(Work::DeskWrite(DeskWrite::Acknowledge(params))) = app.pending.take() else {
+        panic!("missing progress acknowledgment");
+    };
+    app.command_lane = CommandLane::Owner;
+    params
+}
+
+fn release_ack(app: &mut App, code: KeyCode) {
+    app.key(KeyEvent::new_with_kind(
+        code,
+        KeyModifiers::empty(),
+        KeyEventKind::Release,
+    ));
+}
+
+fn confirm_ack(app: &mut App, params: AckUpdatesParams) {
+    app.command_lane = CommandLane::Idle;
+    let receipts = params.observed.clone();
+    app.complete(Completion::DeskWrite(
+        DeskWrite::Acknowledge(params),
+        Ok(DeskWriteResult::Acknowledged(receipts)),
+    ));
+}
+
+fn update_id(lead: &str, id: &str) -> RowId {
+    RowId::Progress(lead.into(), id.into())
+}
+
+fn decision(app: &mut App) {
+    app.inbox.requests.push(serde_json::from_value(serde_json::json!({
+        "id":"request", "agentId":"worker", "createdAt":1, "nativeId":"native-request",
+        "body":{"kind":"elicitation","request":{"mode":"form","sessionId":"s","message":"Approve this?",
+            "requestedSchema":{"type":"object","properties":{"answer":{"type":"boolean"}}}}}
+    })).unwrap());
+}
+
+fn load_excerpt(app: &mut App, lead: &str, id: &str) {
+    use demi_protocol::project::{LeadRepliesParams, LeadReplyHistoryPage};
+    app.desk_excerpt_loaded(
+        LeadRepliesParams {
+            root_id: "director".into(),
+            lead_id: lead.into(),
+            before: None,
+        },
+        id.into(),
+        Ok(
+            serde_json::from_value::<LeadReplyHistoryPage>(serde_json::json!({
+                "replies":[{"id":id, "seen":false, "result":{
+                    "id":lead, "name":lead, "turn":1, "settledAt":1, "status":"done",
+                    "text":"First line of the exact reply\nSecond line", "truncated":false
+                }}]
+            }))
+            .unwrap(),
+        ),
+    );
+}
+
 #[test]
-fn checkpoint_acknowledges_the_painted_cutoff_and_never_the_newer_result() {
+fn updates_acknowledges_the_painted_cutoff_and_never_the_newer_result() {
     let mut app = populated();
     app.paste("Keep this draft");
     app.project_new_loaded("director".into(), Ok(vec!["lead-a".into()]));
     app.open_project_updates();
-    let scope = topic("one").scope;
-    let update = |id, turn| ProjectUpdate {
-        scope: scope.clone(),
-        latest: DeliveryId::from(id),
-        turn,
-        settled_at: Timestamp(turn.into()),
-        checkpoint: None,
-    };
-    let load = |app: &mut App, row| {
-        app.complete(Completion::DeskRead(
-            DeskRead::Updates(ProjectUpdatesParams {
-                director_id: "director".into(),
-            }),
-            Ok(DeskReadResult::Updates(vec![row])),
-        ))
-    };
-    load(&mut app, update("first", 1));
+    load_updates(&mut app, vec![progress("lead-a", "first", 1)]);
     let text = paint(&mut app, 54, 28);
     assert!(
         text.contains("Progress · 1") && text.contains("ack visible"),
         "{text}"
     );
     app.key(key(KeyCode::Char('a')));
-    let Some(Work::DeskWrite(DeskWrite::Acknowledge(params))) = app.pending.take() else {
-        panic!("missing checkpoint acknowledgment");
-    };
+    let params = take_ack(&mut app);
     assert_eq!(params.observed[0].delivery_id, "first".into());
-    load(&mut app, update("second", 2));
-    let receipts = params.observed.clone();
-    app.complete(Completion::DeskWrite(
-        DeskWrite::Acknowledge(params),
-        Ok(DeskWriteResult::Acknowledged(receipts)),
-    ));
+    load_updates(&mut app, vec![progress("lead-a", "second", 2)]);
+    confirm_ack(&mut app, params);
+    assert_eq!(app.desk.selected(), Some(&update_id("lead-a", "second")));
     assert_eq!(app.desk_update_count(), Some(1));
     assert!(app.lead_has_new(&"director".into(), &"lead-a".into()));
     assert_eq!(app.editor.text(), "Keep this draft");
 
     // Acknowledge the newly painted cutoff; the empty state should fit the
     // phone without implying that Inbox or New was cleared.
+    release_ack(&mut app, KeyCode::Char('a'));
     paint(&mut app, 40, 22);
     app.key(key(KeyCode::Char('a')));
-    let Some(Work::DeskWrite(DeskWrite::Acknowledge(params))) = app.pending.take() else {
-        panic!("missing second checkpoint acknowledgment");
-    };
+    let params = take_ack(&mut app);
     assert_eq!(params.observed[0].delivery_id, "second".into());
-    let receipts = params.observed.clone();
-    app.complete(Completion::DeskWrite(
-        DeskWrite::Acknowledge(params),
-        Ok(DeskWriteResult::Acknowledged(receipts)),
-    ));
+    confirm_ack(&mut app, params);
     let text = paint(&mut app, 40, 22);
     assert!(
         text.contains("No new progress or pending decisions."),
         "{text}"
     );
     assert!(app.lead_has_new(&"director".into(), &"lead-a".into()));
+}
+
+#[test]
+fn updates_selected_ack_waits_for_confirmation_and_wraps_past_decisions() {
+    let mut app = populated();
+    decision(&mut app);
+    app.open_project_updates();
+    load_updates(
+        &mut app,
+        vec![
+            progress("lead-a", "first", 2),
+            progress("lead-b", "last", 1),
+        ],
+    );
+    let a = key(KeyCode::Char('a'));
+    paint(&mut app, 54, 28);
+    app.key(a);
+    assert!(app.pending.is_none(), "a must not acknowledge a decision");
+    release_ack(&mut app, a.code);
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Down));
+    app.key(a);
+    assert!(app.pending.is_none(), "selection changed after paint");
+    release_ack(&mut app, a.code);
+    paint(&mut app, 54, 28);
+    app.key(a);
+    let params = take_ack(&mut app);
+    assert_eq!(
+        params.observed,
+        vec![ObservedUpdate {
+            lead_id: "lead-b".into(),
+            delivery_id: "last".into()
+        }]
+    );
+    release_ack(&mut app, a.code);
+    paint(&mut app, 54, 28);
+    app.key(a);
+    assert!(app.pending.is_none(), "second press while write is pending");
+    release_ack(&mut app, a.code);
+    assert_eq!(app.desk.selected(), Some(&update_id("lead-b", "last")));
+    confirm_ack(&mut app, params);
+    assert_eq!(app.desk.selected(), Some(&update_id("lead-a", "first")));
+    app.key(a);
+    assert!(app.pending.is_none(), "second press before a fresh paint");
+    assert_eq!(app.inbox.requests.len(), 1);
+}
+
+#[test]
+fn updates_detail_ack_targets_the_open_excerpt_and_advances_until_list() {
+    let mut app = populated();
+    app.open_project_updates();
+    let atlas = progress("lead-a", "old", 2);
+    let beacon = progress("lead-b", "last", 1);
+    load_updates(&mut app, vec![atlas, beacon.clone()]);
+    paint(&mut app, 54, 28);
+    app.key(key(KeyCode::Enter));
+    let a = key(KeyCode::Char('a'));
+    paint(&mut app, 54, 28);
+    app.key(a);
+    assert!(
+        app.pending.is_none(),
+        "loading placeholder isn't an excerpt"
+    );
+    load_excerpt(&mut app, "lead-a", "old");
+    load_excerpt(&mut app, "lead-b", "last");
+    let newer = progress("lead-a", "new", 3);
+    load_updates(&mut app, vec![newer, beacon]);
+    let text = paint(&mut app, 54, 28);
+    assert!(text.contains("a ack") && !text.contains("b ack"), "{text}");
+    app.key(key(KeyCode::Down));
+    app.key(a);
+    assert!(app.pending.is_none(), "detail moved after paint");
+    paint(&mut app, 54, 28);
+    for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+        app.key(KeyEvent::new_with_kind(a.code, KeyModifiers::empty(), kind));
+        assert!(app.pending.is_none());
+    }
+    app.key(key(KeyCode::Char('b')));
+    assert!(app.pending.is_none());
+    app.key(a);
+    let params = take_ack(&mut app);
+    assert_eq!(params.observed[0].delivery_id, "old".into());
+    assert_eq!(
+        app.desk.page(),
+        Some(&Page::Progress("lead-a".into(), "old".into()))
+    );
+    confirm_ack(&mut app, params);
+    assert_eq!(
+        app.desk.page(),
+        Some(&Page::Progress("lead-b".into(), "last".into()))
+    );
+    assert_eq!(app.desk.pages.len(), 2);
+    release_ack(&mut app, a.code);
+    paint(&mut app, 54, 28);
+    app.key(a);
+    let params = take_ack(&mut app);
+    assert_eq!(params.observed[0].delivery_id, "last".into());
+    confirm_ack(&mut app, params);
+    assert_eq!(app.desk.page(), Some(&Page::Updates));
+    assert_eq!(app.desk.selected(), Some(&update_id("lead-a", "new")));
+}
+
+#[test]
+fn updates_advance_does_not_steal_focus_or_follow_an_unconfirmed_write() {
+    let mut app = populated();
+    app.open_project_updates();
+    let first = progress("lead-a", "first", 2);
+    let second = progress("lead-b", "second", 1);
+    load_updates(&mut app, vec![first.clone(), second.clone()]);
+    let a = key(KeyCode::Char('a'));
+    paint(&mut app, 54, 28);
+    app.key(a);
+    let params = take_ack(&mut app);
+    app.command_lane = CommandLane::Idle;
+    app.complete(Completion::DeskWrite(
+        DeskWrite::Acknowledge(params),
+        Ok(DeskWriteResult::Acknowledged(Vec::new())),
+    ));
+    assert_eq!(app.desk.selected(), Some(&update_id("lead-a", "first")));
+    assert_eq!(app.desk_update_count(), Some(2));
+    release_ack(&mut app, a.code);
+    paint(&mut app, 54, 28);
+    app.key(a);
+    let params = take_ack(&mut app);
+    app.key(key(KeyCode::Esc));
+    app.open_project_updates();
+    paint(&mut app, 54, 28);
+    assert_eq!(app.desk.selected(), Some(&update_id("lead-a", "first")));
+    confirm_ack(&mut app, params);
+    assert_eq!(
+        app.desk.selected(),
+        Some(&update_id("lead-a", "first")),
+        "reopening a page with identical selection is still user navigation"
+    );
+    assert_eq!(app.desk_update_count(), Some(1));
+}
+
+#[test]
+fn updates_mouse_controls_bind_exact_labels_and_painted_rows() {
+    let mut app = populated();
+    decision(&mut app);
+    app.open_project_updates();
+    load_updates(
+        &mut app,
+        vec![
+            progress("lead-a", "first", 2),
+            progress("lead-b", "second", 1),
+        ],
+    );
+    paint(&mut app, 54, 28);
+    let locate = |app: &App, kind| {
+        let at = app
+            .desk
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, Action::Acknowledge(k, _) if k == kind))
+            .unwrap()
+            .area;
+        assert_eq!(at.width, if kind == AckKind::Selected { 5 } else { 13 });
+        Position::new(at.x, at.y)
+    };
+    let batch = locate(&app, AckKind::Visible);
+    let click = |app: &mut App, at: Position| {
+        app.mouse(MouseEventKind::Down(MouseButton::Left), at.x, at.y);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), at.x, at.y);
+    };
+    click(&mut app, Position::new(batch.x - 1, batch.y));
+    assert!(app.pending.is_none(), "not inside the batch label");
+    app.key(key(KeyCode::Down));
+    let mut terminal = Terminal::new(TestBackend::new(18, 12)).unwrap();
+    terminal
+        .draw(|frame| app.draw_project_desk(frame, frame.area()))
+        .unwrap();
+    let footer = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    assert!(footer.contains("a one b visible"), "{footer}");
+    paint(&mut app, 54, 28);
+    let one = locate(&app, AckKind::Selected);
+    app.mouse(MouseEventKind::Down(MouseButton::Left), one.x, one.y);
+    app.mouse(MouseEventKind::Up(MouseButton::Left), batch.x, batch.y);
+    assert!(app.pending.is_none(), "cross-label release");
+    app.mouse(MouseEventKind::Down(MouseButton::Left), batch.x, batch.y);
+    app.mouse(MouseEventKind::ScrollDown, batch.x, batch.y);
+    app.mouse(MouseEventKind::Up(MouseButton::Left), batch.x, batch.y);
+    app.key(key(KeyCode::Char('b')));
+    assert!(app.pending.is_none(), "stale paint after wheel motion");
+    app.key(key(KeyCode::Up));
+    paint(&mut app, 54, 28);
+    app.key(key(KeyCode::Char('?')));
+    click(&mut app, batch);
+    assert!(app.pending.is_none(), "help owns input");
+    app.key(key(KeyCode::Esc));
+    paint(&mut app, 54, 28);
+    click(&mut app, batch);
+    let params = take_ack(&mut app);
+    assert_eq!(
+        params
+            .observed
+            .iter()
+            .map(|item| item.delivery_id.0.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    confirm_ack(&mut app, params);
+    assert_eq!(app.desk.page(), Some(&Page::Updates));
+    assert_eq!(app.desk_update_count(), Some(0));
+    assert_eq!(app.inbox.requests.len(), 1);
+}
+
+#[test]
+fn updates_ack_rejects_offscreen_selection_changed_scope_and_hidden_terminal() {
+    let mut app = populated();
+    for name in ["lead-c", "lead-d"] {
+        let mut lead = row(name);
+        lead.parent_id = Some("director".into());
+        app.agents.push(lead);
+    }
+    app.open_project_updates();
+    load_updates(
+        &mut app,
+        vec![
+            progress("lead-a", "first", 4),
+            progress("lead-b", "second", 3),
+            progress("lead-c", "third", 2),
+            progress("lead-d", "fourth", 1),
+        ],
+    );
+    app.desk.select(Some(update_id("lead-a", "first")));
+    app.desk.browse = true;
+    app.desk.scroll = 2;
+    let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+    terminal
+        .draw(|frame| app.draw_project_desk(frame, frame.area()))
+        .unwrap();
+    let a = key(KeyCode::Char('a'));
+    app.key(a);
+    assert!(
+        app.pending.is_none() && !app.desk.selection_visible,
+        "selected progress was offscreen"
+    );
+    assert!(app.desk.hits.iter().any(|hit| matches!(&hit.action, Action::Acknowledge(AckKind::Visible, params) if params.observed.len() == 3 && !params.observed.iter().any(|r| r.delivery_id.0 == "first"))));
+    // A shorter pane has no footer at all; even a painted row can't arm an ack.
+    app.desk.select(Some(update_id("lead-a", "first")));
+    let mut terminal = Terminal::new(TestBackend::new(40, 4)).unwrap();
+    terminal
+        .draw(|frame| app.draw_project_desk(frame, frame.area()))
+        .unwrap();
+    assert!(app.desk.selection_visible);
+    app.key(a);
+    assert!(app.pending.is_none());
+    app.desk.select(Some(update_id("lead-a", "first")));
+    paint(&mut app, 54, 28);
+    app.agents
+        .iter_mut()
+        .find(|row| row.id.0 == "lead-a")
+        .unwrap()
+        .parent_id = None;
+    app.key(a);
+    app.key(key(KeyCode::Char('b')));
+    assert!(
+        app.pending.is_none(),
+        "the previously painted lane is no longer registered"
+    );
+    app.desk.select(Some(update_id("lead-b", "second")));
+    paint(&mut app, 54, 28);
+    app.visible = false;
+    app.key(a);
+    assert!(
+        app.pending.is_none(),
+        "paint is no longer on the owned terminal"
+    );
+}
+
+#[test]
+fn updates_legacy_burst_is_fenced_across_confirmation_and_new_paint() {
+    use std::time::Duration;
+    for kind in [AckKind::Selected, AckKind::Visible] {
+        let mut app = populated();
+        let code = KeyCode::Char(if kind == AckKind::Selected { 'a' } else { 'b' });
+        app.open_project_updates();
+        load_updates(&mut app, vec![progress("lead-a", "first", 1)]);
+        paint(&mut app, 54, 28);
+        let t = Instant::now();
+        app.acknowledge_painted_desk_update(kind, t);
+        let params = take_ack(&mut app);
+        // A new eligible frame arrives as soon as the backend confirms.
+        load_updates(&mut app, vec![progress("lead-a", "new", 2)]);
+        confirm_ack(&mut app, params);
+        paint(&mut app, 54, 28);
+        for ms in [500, 700, 1100] {
+            app.acknowledge_painted_desk_update(kind, t + Duration::from_millis(ms));
+            assert!(app.pending.is_none(), "ongoing byte-only burst");
+        }
+        if kind == AckKind::Selected {
+            release_ack(&mut app, code);
+            app.acknowledge_painted_desk_update(kind, t + Duration::from_millis(1101));
+        } else {
+            app.acknowledge_painted_desk_update(kind, t + Duration::from_millis(2100));
+        }
+        assert_eq!(take_ack(&mut app).observed[0].delivery_id.0, "new");
+    }
+}
+
+#[test]
+fn updates_legacy_burst_started_before_excerpt_paint_requires_a_fresh_press() {
+    use std::time::Duration;
+
+    let mut app = populated();
+    app.open_project_updates();
+    load_updates(&mut app, vec![progress("lead-a", "first", 1)]);
+    paint(&mut app, 54, 28);
+    app.key(key(KeyCode::Enter));
+    assert!(!paint(&mut app, 54, 28).contains("a ack"));
+
+    let start = Instant::now();
+    app.acknowledge_painted_desk_update(AckKind::Selected, start);
+    assert!(app.pending.is_none());
+    load_excerpt(&mut app, "lead-a", "first");
+    assert!(paint(&mut app, 54, 28).contains("a ack"));
+    for ms in [300, 650] {
+        app.acknowledge_painted_desk_update(AckKind::Selected, start + Duration::from_millis(ms));
+        assert!(app.pending.is_none());
+    }
+    release_ack(&mut app, KeyCode::Char('a'));
+    app.acknowledge_painted_desk_update(AckKind::Selected, start + Duration::from_millis(651));
+    assert_eq!(take_ack(&mut app).observed[0].delivery_id, "first".into());
+}
+
+#[test]
+fn updates_open_excerpt_disarms_once_covered_even_if_advancement_was_canceled() {
+    for local_ack in [false, true] {
+        let mut app = populated();
+        app.open_project_updates();
+        load_updates(&mut app, vec![progress("lead-a", "old", 1)]);
+        load_excerpt(&mut app, "lead-a", "old");
+        paint(&mut app, 54, 28);
+        app.key(key(KeyCode::Enter));
+        let mut latest = progress("lead-a", "new", 3);
+        load_updates(&mut app, vec![latest.clone()]);
+        assert!(paint(&mut app, 54, 28).contains("a ack"));
+        if local_ack {
+            app.key(key(KeyCode::Char('a')));
+            let params = take_ack(&mut app);
+            app.key(key(KeyCode::Down)); // navigate while in detail
+            confirm_ack(&mut app, params);
+            assert!(
+                !paint(&mut app, 54, 28).contains("a ack"),
+                "disarm before cutoff reload"
+            );
+            latest.checkpoint = Some("old".into());
+        } else {
+            // The refreshed cutoff has moved to an intermediate settlement.
+            latest.checkpoint = Some("middle".into());
+        }
+        load_updates(&mut app, vec![latest]);
+        assert_eq!(
+            app.desk.page(),
+            Some(&Page::Progress("lead-a".into(), "old".into()))
+        );
+        assert!(!paint(&mut app, 54, 28).contains("a ack"));
+        release_ack(&mut app, KeyCode::Char('a'));
+        app.key(key(KeyCode::Char('a')));
+        assert!(app.pending.is_none());
+        assert_eq!(app.desk_update_count(), Some(1));
+    }
 }
 
 #[test]

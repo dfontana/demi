@@ -26,7 +26,7 @@ pub(super) struct ProjectAttention {
     due_roots: BTreeSet<AgentId>,
     gaps: HashSet<AgentId>,
     rendered: Option<SeeLeadRepliesParams>,
-    terminal_blurred: bool,
+    pub(super) terminal_blurred: bool,
     /// Layout actions don't rearm receipts for replies that were already
     /// known. A later settlement while this chat is away is still new.
     layout_only_through: BTreeMap<AgentId, u32>,

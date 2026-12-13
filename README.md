@@ -49,7 +49,7 @@ match the shipping settings.
 ### Four separate signals
 
 - **New** is an unread indexed settlement in a direct lead's own chat. Reading a copy in General doesn't clear it. An exact reply shown in full at the lead's focused live tail can clear New without folding it; an excerpt or history gap can't. Explicit Unread keeps it New until you mark it read.
-- **Updates** (`Space u`) shows project progress newer than your cutoff. `a` acknowledges the visible progress only. It doesn't mark a reply read, answer a request or acknowledge delivery; a later arrival still counts.
+- **Updates** (`Space u`) shows project progress newer than your cutoff. `a` acknowledges the selected progress row or open excerpt, then advances after confirmation. In an excerpt, it opens the next one or returns to the list at the end. Use `b` on the list to acknowledge only the visible progress rows at once. Neither key marks replies read, answers requests, or acknowledges delivery; later arrivals still count.
 - **Inbox** (`Space i`) holds open questions and decisions. ↑/↓ selects and Enter opens the exact form; follow its own answer controls. Esc backs out without submitting. If the request closes, an open form cannot answer the next one by accident. When available, `r` on the list opens TUI-local saved answer text left behind by a closed request; `y` copies it. This is not a history of submitted answers.
 - **Issues** (`Space l`) holds local diagnostics and **Check** reminders for unconfirmed operations. Dismissing one doesn't check, undo or retry anything. Connection status is separate.
 

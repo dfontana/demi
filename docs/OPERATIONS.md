@@ -39,6 +39,14 @@ operation already sent.
 | Manage a branch of sessions | `Space t` still scopes to the addressed agent and its registered descendants. `x` Interrupt, `r` Resume eligible, `c` Compact idle; old `P` / `p` are now `p` Park idle / `w` Wake parked. Wake is promptless; held text needs a deliberate Send or Resume. |
 | Quit the client | `q` → `Space q`, then review and confirm. Pi writers aren't stopped by quitting the TUI. |
 
+In **Updates** (`Space u`), use `a` on a selected visible progress row or in
+its excerpt. The highlight or excerpt advances only after confirmation. The
+list wraps to remaining progress; the last excerpt returns to the list. To
+acknowledge the progress rows shown on the list in one action, use `b`.
+Neither action clears New, marks a reply read, or answers an Inbox decision.
+On terminals that don't report key releases, pause briefly between presses of
+the same acknowledgment key; a stream of repeats is ignored.
+
 While an agent is thinking, a three-cell `╼━●` sweep moves rightward across
 the composer edge. As before, set `DEMI_REDUCE_MOTION=1` in the TUI client's
 environment to stop it. Compact address tags are stable within a TUI session and

@@ -83,6 +83,120 @@ fn desk_row(line: &str) -> Option<(bool, &str, &str)> {
     (!label.is_empty() && !status.is_empty()).then_some((selected, label, status))
 }
 
+#[test]
+fn updates_acknowledges_one_visible_item_and_advances_through_exact_excerpts() {
+    let mut world = World::sandbox();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let mut leads = Vec::new();
+    for (name, prompt, reply) in [
+        (
+            LEAD,
+            "Check Atlas",
+            "Atlas is complete.\nAtlas-only detail.",
+        ),
+        (
+            OTHER,
+            "Check Beacon",
+            "Beacon is complete.\nBeacon-only detail.",
+        ),
+        (
+            "Comet",
+            "Check Comet",
+            "Comet is complete.\nComet-only detail.",
+        ),
+    ] {
+        let id = spawn_lead(&world, &root, name);
+        world.expect_prompt(&delegated_input(&root, prompt), reply);
+        let summary = format!("Noted {name}.");
+        declare_push(&world, &result_prompt(&id, name, 1, reply), &summary, None);
+        delegate(&world, &root, &id, prompt);
+        settled_reply(&mut owner, &root, &summary);
+        leads.push((id, reply));
+        assert!(wait(|| owner
+            .ok("project.updateCheckpoints", json!({"directorId":root}))
+            .as_array()
+            .unwrap()
+            .len()
+            == leads.len()));
+    }
+
+    let mut tui = open_tui(&world);
+    tui.key(b" u");
+    let selected = |t: &TuiPty, name| {
+        t.screen_rows()
+            .iter()
+            .filter_map(|line| desk_row(line))
+            .any(|(on, label, status)| on && label == name && status == "Progress · turn 1")
+    };
+    tui.wait_for(
+        "Comet is selected and both ack labels are painted",
+        WAIT,
+        |t| {
+            desk_page(t, "Updates")
+                && selected(t, "Comet")
+                && t.shown("a ack")
+                && t.shown("b ack visible")
+        },
+    );
+    assert!(tui.output_contains(b"\x1b[=15u"));
+    tui.key(b"\x1b[97;1:2u\x1b[97;1:3u");
+    assert_eq!(
+        owner
+            .ok("project.updateCheckpoints", json!({"directorId":root}))
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    tui.key(b"a\x1b[97;1:3u");
+    tui.wait_for("single ack removes Comet and selects Beacon", WAIT, |t| {
+        selected(t, OTHER) && !t.shown("Comet is complete.")
+    });
+    assert_eq!(
+        owner
+            .ok("project.updateCheckpoints", json!({"directorId":root}))
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    tui.key(b"\r");
+    tui.wait_for(
+        "Beacon's exact excerpt and only the singular ack",
+        WAIT,
+        |t| {
+            desk_page(t, "Updates / Beacon")
+                && t.shown("Beacon-only detail.")
+                && t.shown("a ack")
+                && !t.shown("b ack visible")
+        },
+    );
+    expand(&mut tui, "a ack");
+    tui.wait_for("click ack opens Atlas in-place", WAIT, |t| {
+        desk_page(t, "Updates / Atlas") && t.shown("Atlas-only detail.") && t.shown("a ack")
+    });
+    tui.key(b"\x1b[97;1:1u");
+    tui.wait_for("last excerpt returns to Updates", WAIT, |t| {
+        desk_page(t, "Updates")
+            && t.shown("No new progress or pending decisions.")
+            && addressed_to(t, "director")
+    });
+    assert_eq!(
+        owner.ok("project.updateCheckpoints", json!({"directorId":root})),
+        json!([])
+    );
+    for (id, reply) in leads {
+        assert_eq!(
+            reply_seen(&history(&mut owner, &root, &id), reply),
+            Some(false)
+        );
+    }
+    assert_eq!(new_leads(&mut owner, &root).as_array().unwrap().len(), 3);
+    assert!(tui.quit().success());
+}
+
 fn desk_new(tui: &TuiPty, name: &str) -> bool {
     desk_page(tui, DESK)
         && tui

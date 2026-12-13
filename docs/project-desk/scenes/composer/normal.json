@@ -1,7 +1,7 @@
 {
   "title": "Editor focus",
   "caption": "The editor keeps its own vocabulary. Bare v enters Select when editing; it no longer toggles the transcript.",
-  "note": "The leader only starts at a fresh Normal command boundary, never partway through an editor command or in Select. A second Esc backs out to the transcript.",
+  "note": "At a fresh Normal command boundary, Space v switches Quiet / All without leaving the composer or changing the draft. In Insert, Space and v are text. Select and unfinished editor commands keep their own keys.",
   "pair": "",
   "actions": [
     [
@@ -17,7 +17,7 @@
     [
       "Space v",
       "All activity",
-      "all"
+      "normalall"
     ],
     [
       "Esc",
@@ -48,7 +48,7 @@
       "{ink-bold}v   Select text in this editor",
       "{ink-bold}Esc Return to transcript",
       "",
-      "{pine-bold:all}Space v  Quiet → All",
+      "{pine-bold:normalall}Space v  Quiet → All",
       "The view changes, not the draft.                      ",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}──────────────────────────────────────────────",
@@ -90,7 +90,7 @@
       "{ink-bold}v   Select text in this editor",
       "{ink-bold}Esc Return to transcript",
       "",
-      "{pine-bold:all}Space v  Quiet → All",
+      "{pine-bold:normalall}Space v  Quiet → All",
       "The view changes, not the draft.        ",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}────────────────────────────────",
@@ -114,7 +114,7 @@
       "{ink-bold}v   Select text in this editor",
       "{ink-bold}Esc Return to transcript",
       "",
-      "{pine-bold:all}Space v  Quiet → All",
+      "{pine-bold:normalall}Space v  Quiet → All",
       "The view changes, not the draft.        ",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}────────────────────────────────",
@@ -141,7 +141,7 @@
       "{ink-bold}v   Select text in this editor",
       "{ink-bold}Esc Return to transcript",
       "",
-      "{pine-bold:all}Space v  Quiet → All",
+      "{pine-bold:normalall}Space v  Quiet → All",
       "The view changes, not the draft.                                                ",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}────────────────────────────────────────────────────────────────────────",
@@ -167,7 +167,7 @@
       "{ink-bold}v   Select text in this editor",
       "{ink-bold}Esc Return to transcript",
       "",
-      "{pine-bold:all}Space v  Quiet → All",
+      "{pine-bold:normalall}Space v  Quiet → All",
       "The view changes, not the draft.                                                                                        ",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
