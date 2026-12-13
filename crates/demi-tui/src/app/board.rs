@@ -48,14 +48,14 @@ struct ThreadDetail {
     viewport: BoardViewport,
 }
 
-/// Wheel browsing pans without choosing a different item. Enter first
-/// reveals a hidden highlight; a second Enter can open or paginate it.
+/// Thread detail can pan without changing the item under Enter.
 #[derive(Default)]
 struct BoardViewport {
     selected: usize,
     scroll: usize,
     browsing: bool,
     selection_hidden: bool,
+    wheel_unpainted: bool,
 }
 
 impl BoardState {
@@ -241,6 +241,9 @@ impl BoardState {
             return;
         }
         let view = self.viewport();
+        if view.wheel_unpainted {
+            return;
+        }
         if view.browsing && view.selection_hidden {
             view.browsing = false;
             return;
@@ -438,6 +441,16 @@ impl BoardState {
 
     pub(super) fn is_detail(&self) -> bool {
         self.screen == Screen::Thread
+    }
+
+    pub(super) fn wheel(&mut self, delta: isize) {
+        if self.is_detail() {
+            self.scroll(delta);
+        } else {
+            let previous = self.list_view.selected;
+            self.move_selection(delta.signum());
+            self.list_view.wheel_unpainted |= self.list_view.selected != previous;
+        }
     }
 
     pub(super) fn scroll(&mut self, delta: isize) {
@@ -806,8 +819,8 @@ impl App {
         view.scroll = view
             .scroll
             .min(lines.len().saturating_sub(usize::from(view_area.height)));
-        view.selection_hidden =
-            !(view.scroll..view.scroll + usize::from(view_area.height)).contains(&selected_line);
+        view.selection_hidden = !(view.scroll..view.scroll + available).contains(&selected_line);
+        view.wheel_unpainted &= view.selection_hidden;
         let viewport = lines
             .into_iter()
             .skip(view.scroll)
@@ -1112,7 +1125,7 @@ mod tests {
     }
 
     #[test]
-    fn board_list_wheel_is_not_undone_by_follow_selection() {
+    fn board_list_wheel_steps_one_thread_and_pans_without_opening() {
         use crossterm::event::MouseEventKind;
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::default();
@@ -1130,37 +1143,31 @@ mod tests {
             })),
         );
         app.focus = super::super::Focus::Board;
-        for height in [4, 15] {
-            let mut terminal = Terminal::new(TestBackend::new(36, height)).unwrap();
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            app.mouse(MouseEventKind::ScrollDown, 1, 0);
-            assert_eq!(app.board.list_view.scroll, 0);
-            let list = app.hit_rects.board_content;
-            assert!(
-                !list.is_empty(),
-                "link feedback must leave a scrollable row"
-            );
-            app.mouse(MouseEventKind::ScrollDown, list.x, list.y - 1);
-            assert_eq!(app.board.list_view.scroll, 0, "feedback is not a list hit");
+        let mut terminal = Terminal::new(TestBackend::new(36, 15)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let list = app.hit_rects.board_content;
+        assert!(!list.is_empty());
+        app.mouse(MouseEventKind::ScrollDown, list.x, list.y - 1);
+        assert_eq!(
+            app.board.list_view.selected, 0,
+            "feedback is not a list hit"
+        );
+        for next in 1..=16 {
             app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
-            terminal.draw(|frame| app.draw(frame)).unwrap();
-            assert_eq!(
-                app.board.list_view.scroll,
-                super::super::WHEEL_ROWS.min(usize::from(list.height))
-            );
-            assert_eq!(app.board.list_view.selected, 0);
-            app.board.open_selected();
+            assert_eq!(app.board.list_view.selected, next);
             assert!(
                 app.board.take_due().is_none(),
-                "first Enter reveals the hidden row"
+                "wheel must not fetch detail"
             );
+            app.board.open_selected();
+            assert!(app.board.take_due().is_none(), "unpainted row cannot open");
             terminal.draw(|frame| app.draw(frame)).unwrap();
-            assert_eq!(app.board.list_view.scroll, 0);
+            assert!(!app.board.list_view.selection_hidden);
         }
-        let mut terminal = Terminal::new(TestBackend::new(36, 15)).unwrap();
-        app.board.move_selection(1);
-        terminal.draw(|frame| app.draw(frame)).unwrap();
-        assert!(app.board.list_view.scroll <= app.board.list_view.selected);
+        assert!(app.board.list_view.scroll > 0);
+        app.board.open_selected();
+        let (_, request) = app.board.take_due().expect("open exact highlighted thread");
+        assert!(matches!(request, BoardRead::Thread(params) if params.thread_id.0 == "thread-16"));
     }
 
     #[test]

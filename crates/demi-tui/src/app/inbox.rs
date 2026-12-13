@@ -163,7 +163,7 @@ impl App {
         self.hit_rects.slash_popup = None;
         self.inbox.detail_open = false;
         self.inbox.request_issue = None;
-        self.inbox.browse_list = false;
+        self.inbox.wheel_unpainted = false;
         self.inbox.selection_hidden = false;
         self.inbox.awaiting_custom_step = None;
         self.inbox.forms.ended = None;
@@ -187,7 +187,7 @@ impl App {
         self.inbox.forms.archive_index = None;
         self.inbox_enter_released();
         self.inbox.awaiting_custom_step = None;
-        self.inbox.browse_list = false;
+        self.inbox.wheel_unpainted = false;
         self.inbox.browse_choices = false;
         self.inbox.selection_hidden = false;
         self.direct_reset_form();
@@ -522,7 +522,6 @@ impl App {
     }
 
     pub(super) fn change_request(&mut self, step: isize) {
-        self.inbox.browse_list = false;
         self.inbox.browse_choices = false;
         self.inbox.selection_hidden = false;
         self.inbox.awaiting_custom_step = None;
@@ -647,8 +646,15 @@ impl App {
 
     pub(super) fn inbox_wheel(&mut self, at: Position, delta: isize) {
         if !self.inbox.detail_open && self.hit_rects.inbox_list.contains(at) {
-            self.inbox.browse_list = true;
-            self.inbox.scroll = self.inbox.scroll.saturating_add_signed(delta);
+            let next = self
+                .inbox
+                .index
+                .saturating_add_signed(delta.signum())
+                .min(self.inbox.requests.len().saturating_sub(1));
+            if next != self.inbox.index {
+                self.select_inbox_request(next);
+                self.inbox.wheel_unpainted = true;
+            }
         } else if self.inbox.detail_open && self.hit_rects.inbox_prompt.contains(at) {
             self.inbox.prompt_scroll = self.inbox.prompt_scroll.saturating_add_signed(delta as i16);
         } else if self.inbox.detail_open && self.hit_rects.inbox_choices.contains(at) {
@@ -660,13 +666,12 @@ impl App {
         self.dirty = true;
     }
 
-    /// A wheel can browse off-selection without retargeting Enter or
-    /// replacing an answer draft. Show the original choice before activating it.
+    /// Detail can browse off-selection without changing the answer under
+    /// Enter. Reveal the original choice before activating it.
     fn reveal_inbox_selection(&mut self) -> bool {
         if !std::mem::take(&mut self.inbox.selection_hidden) {
             return false;
         }
-        self.inbox.browse_list = false;
         self.inbox.browse_choices = false;
         self.dirty = true;
         true
@@ -708,6 +713,7 @@ impl App {
             CrosstermKeyCode::Enter
                 if key.kind != KeyEventKind::Repeat
                     && !self.inbox.requests.is_empty()
+                    && !self.inbox.wheel_unpainted
                     && !self.reveal_inbox_selection() =>
             {
                 if let Some(request) = self.inbox.requests.get(self.inbox.index) {
@@ -1282,13 +1288,9 @@ impl App {
         let list_height = usize::from(area.height);
         let max_scroll = self.inbox.requests.len().saturating_sub(list_height);
         self.inbox.scroll = self.inbox.scroll.min(max_scroll);
-        if !self.inbox.browse_list {
-            scroll_into_view(&mut self.inbox.scroll, self.inbox.index, list_height);
-        }
-        self.inbox.selection_hidden = list_height == 0
-            || (self.inbox.browse_list
-                && !(self.inbox.scroll..self.inbox.scroll + list_height)
-                    .contains(&self.inbox.index));
+        scroll_into_view(&mut self.inbox.scroll, self.inbox.index, list_height);
+        self.inbox.selection_hidden = list_height == 0;
+        self.inbox.wheel_unpainted &= self.inbox.selection_hidden;
         let hint = if self.inbox.selection_hidden {
             "Enter reveal · ↑↓ move · Esc back"
         } else {

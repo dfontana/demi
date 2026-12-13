@@ -134,7 +134,6 @@ pub(super) struct Desk {
     expanded: HashSet<AgentId>,
     aside: HashSet<AgentId>,
     scroll: usize,
-    browse: bool,
     selection_visible: bool,
     hits: Vec<Hit>,
     press: Option<Hit>,
@@ -153,7 +152,6 @@ impl Desk {
 
     fn reset_render(&mut self) {
         self.scroll = 0;
-        self.browse = false;
         self.hits.clear();
         self.press = None;
         self.selection_visible = false;
@@ -164,7 +162,6 @@ impl Desk {
         if let Some((_, row)) = self.pages.last_mut() {
             *row = id;
         }
-        self.browse = false;
         self.selection_visible = false;
         self.hits.clear();
         self.press = None;
@@ -881,12 +878,10 @@ impl App {
                             .any(|hit| hit.action == Action::ConfirmAside(lead.clone()))
                     {
                         self.confirm_desk_aside(lead);
-                    } else if self.desk.selection_visible {
-                        if let Some(id) = self.desk.selected().cloned() {
-                            self.activate_desk_row(id);
-                        }
-                    } else {
-                        self.desk.browse = false;
+                    } else if self.desk.selection_visible
+                        && let Some(id) = self.desk.selected().cloned()
+                    {
+                        self.activate_desk_row(id);
                     }
                 }
                 KeyCode::Char('l')
@@ -926,18 +921,34 @@ impl App {
     }
 
     pub(super) fn desk_mouse(&mut self, kind: MouseEventKind, at: Position) {
-        if let Some(delta) = super::mouse::wheel_delta(kind).filter(|_| self.desk.pane.contains(at))
-        {
-            self.desk.browse = true;
-            self.desk.scroll = self.desk.scroll.saturating_add_signed(delta);
-            self.desk.update.cancel_advance();
-            if self.desk_on_updates() {
+        if let Some(delta) = super::mouse::wheel_delta(kind) {
+            // A release after a wheel is not a click, even at a list boundary
+            // or if the pointer left the pane before the wheel report.
+            self.desk.press = None;
+            if !self.desk.pane.contains(at) {
+                return;
+            }
+            if matches!(self.desk.page(), Some(Page::Progress(_, _))) {
+                self.desk.scroll = self.desk.scroll.saturating_add_signed(delta);
+                self.desk.update.cancel_advance();
                 self.invalidate_desk_paint();
             } else {
-                self.desk.press = None;
-                self.desk.selection_visible = false;
-                self.dirty = true;
+                let rows = self.desk_rows();
+                let next = self
+                    .desk
+                    .selected()
+                    .and_then(|id| rows.iter().position(|row| &row.id == id))
+                    .map_or(0, |i| i.saturating_add_signed(delta.signum()))
+                    .min(rows.len().saturating_sub(1));
+                let next = rows.get(next).map(|row| row.id.clone());
+                // Match keyboard movement on Updates, even at a list edge:
+                // cancel deferred advancement and require fresh painted hits.
+                if self.desk_on_updates() || self.desk.selected() != next.as_ref() {
+                    self.desk.select(next);
+                    self.dirty = true;
+                }
             }
+            return;
         }
         let hit = self
             .desk
@@ -1193,9 +1204,7 @@ impl App {
         if capacity == 0 {
             return;
         }
-        if !self.desk.browse
-            && let Some(index) = index
-        {
+        if let Some(index) = index {
             scroll_into_view(&mut self.desk.scroll, index, capacity);
         }
         self.desk.scroll = self.desk.scroll.min(rows.len().saturating_sub(capacity));

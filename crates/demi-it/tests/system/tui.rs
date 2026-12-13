@@ -1619,9 +1619,23 @@ fn inbox_close_freezes_its_draft_and_external_editor_redraws_after_switching() {
                 && !addressed(t, "w1")
         },
     );
-    // Pointer input on the Inbox list (including a wheel event) cannot select
-    // or open a request; navigation is keyboard-only.
-    terminal.send(b"\x1b[<0;2;3M\x1b[<0;2;3m\x1b[<64;2;3M");
+    let y = terminal
+        .screen_rows()
+        .iter()
+        .position(|row| row.starts_with("› w1 "))
+        .expect("first request selected")
+        + 1;
+    terminal.key(format!("\x1b[<0;2;{y}M\x1b[<0;2;{y}m").as_bytes());
+    assert!(desk_selected(&terminal, "w1") && terminal.shown("Enter review"));
+    terminal.send(format!("\x1b[<65;2;{y}M").as_bytes());
+    terminal.wait_for("wheel highlights B without opening its form", WAIT, |t| {
+        desk_selected(t, "w2") && t.shown("Enter review") && !t.shown("default-B")
+    });
+    assert!(peer.responses().is_empty());
+    terminal.send(format!("\x1b[<64;2;{y}M").as_bytes());
+    terminal.wait_for("wheel returns to A without opening its form", WAIT, |t| {
+        desk_selected(t, "w1") && t.shown("Enter review") && !t.shown("default-A")
+    });
     terminal.key(b"\r");
     terminal.wait_for("first request form", Duration::from_secs(8), |t| {
         t.shown("Compose reply A")
@@ -1661,6 +1675,17 @@ fn inbox_close_freezes_its_draft_and_external_editor_redraws_after_switching() {
     terminal.key(b"i");
     terminal.paste(b" DRAFT FOR A");
     wait_shown(&mut terminal, "default-A DRAFT FOR A");
+    terminal.send(b"\x1b[27u\x1b[27u");
+    terminal.wait_for("back to list with A's draft held", WAIT, |t| {
+        t.shown("Enter review") && desk_selected(t, "w1")
+    });
+    terminal.send(format!("\x1b[<65;2;{y}M").as_bytes());
+    terminal.wait_for("wheel away from A", WAIT, |t| desk_selected(t, "w2"));
+    terminal.send(format!("\x1b[<64;2;{y}M").as_bytes());
+    terminal.wait_for("wheel back to A", WAIT, |t| desk_selected(t, "w1"));
+    terminal.send(b"\r");
+    wait_shown(&mut terminal, "default-A DRAFT FOR A");
+    assert!(peer.responses().is_empty());
     peer.close_request("A");
     terminal.wait_for(
         "read-only close receipt keeps the originating text",
@@ -1891,47 +1916,98 @@ fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
         .unwrap();
     terminal.key(wheel(65, 1).as_bytes());
     assert!(desk_selected(&terminal, "General"));
-    terminal.send(wheel(65, general_y + 1).as_bytes());
-    terminal.wait_for(
-        "one Desk wheel report browses without moving the selection",
-        WAIT,
-        |t| {
-            t.screen_rows()[general_y]
-                .trim_start()
-                .starts_with("child-02 ")
-                && !t.shown("› child-02")
-                && t.shown("Draft held · General")
-                && addressed(t, "w1")
-        },
+    let y = general_y + 1;
+    terminal.key(format!("\x1b[<0;10;{y}M\x1b[<32;11;{y}M\x1b[<0;10;{y}m").as_bytes());
+    assert!(
+        desk_selected(&terminal, "General"),
+        "drag is not a wheel or click"
     );
-    terminal.send(b"\r");
-    terminal.wait_for(
-        "Enter reveals the original Desk selection without opening",
-        WAIT,
-        |t| desk_selected(t, "General") && t.shown("Project desk") && addressed(t, "w1"),
-    );
+    let on_desk = |t: &TuiPty, title: &str| {
+        desk_selected(t, title)
+            && t.shown("Project desk")
+            && t.shown("Draft held · General")
+            && addressed(t, "w1")
+    };
+    terminal.send(wheel(65, y).as_bytes());
+    terminal.wait_for("one report selects the first lead", WAIT, |t| {
+        on_desk(t, "child-00")
+    });
     let child_y = terminal
         .screen_rows()
         .iter()
-        .position(|row| row.trim_start().starts_with("child-00 "))
+        .position(|row| row.starts_with("› child-00 "))
         .unwrap()
         + 1;
-    let click = format!("\x1b[<0;10;{child_y}M\x1b[<0;10;{child_y}m");
-    terminal.send(click.as_bytes());
-    terminal.wait_for(
-        "first click highlights the exact project without switching chat",
-        WAIT,
-        |t| desk_selected(t, "child-00") && t.shown("Project desk") && addressed(t, "w1"),
+    terminal.send(format!("\x1b[<0;10;{child_y}M").as_bytes());
+    terminal.send(wheel(65, y).as_bytes());
+    terminal.wait_for("wheel steps during a pending press", WAIT, |t| {
+        on_desk(t, "child-01")
+    });
+    terminal.key(format!("\x1b[<0;10;{child_y}m").as_bytes());
+    assert!(
+        on_desk(&terminal, "child-01"),
+        "release must not open or reselect"
     );
-    terminal.send(click.as_bytes());
-    wait_shown(&mut terminal, "child-00 / Overview");
+    for i in 2..=10 {
+        terminal.send(wheel(65, y).as_bytes());
+        let title = format!("child-{i:02}");
+        terminal.wait_for(&format!("single wheel step to {title}"), WAIT, |t| {
+            on_desk(t, &title)
+        });
+    }
+    assert!(
+        !terminal.shown("  General "),
+        "long list panned beyond the first row"
+    );
+    terminal.send(wheel(64, y).as_bytes());
+    terminal.wait_for("one step back with highlight still visible", WAIT, |t| {
+        on_desk(t, "child-09")
+    });
+    terminal.send(b"\r");
+    wait_shown(&mut terminal, "child-09 / Overview");
     assert!(addressed(&terminal, "w1"));
     wait_shown(&mut terminal, "l lead");
     terminal.send(b"l");
     terminal.wait_for("explicit look opens the highlighted lead chat", WAIT, |t| {
-        addressed(t, "child-00")
+        addressed(t, "child-09")
     });
     assert!(!terminal.shown("Project desk") && !terminal.shown("draft-under-chooser"));
+    assert!(peer.sent().is_empty() && peer.responses().is_empty());
+    quit_case(&world, &mut terminal);
+}
+
+#[test]
+fn desk_wheel_moves_the_highlight_when_all_projects_fit() {
+    let (world, peer, mut terminal) = adversarial_world("narrow", 28, 90);
+    terminal.key(b"iheld-draft\x1b[27u");
+    terminal.send(b" w");
+    terminal.wait_for("short Desk list fits", WAIT, |t| {
+        t.shown("Project desk") && desk_selected(t, "General") && t.shown("▸ w2 ")
+    });
+    let rows = terminal.screen_rows();
+    let general = rows
+        .iter()
+        .position(|row| row.starts_with("› General "))
+        .unwrap();
+    let wheel = |code| format!("\x1b[<{code};10;{}M", general + 1);
+    terminal.send(wheel(65).as_bytes());
+    terminal.wait_for("wheel highlights only the next Desk row", WAIT, |t| {
+        desk_selected(t, "solo") && addressed(t, "w1") && t.shown("Draft held · General")
+    });
+    assert!(
+        terminal.screen_rows()[general].starts_with("  General "),
+        "short list didn't pan"
+    );
+    terminal.send(wheel(64).as_bytes());
+    terminal.wait_for(
+        "wheel restores first highlight without opening",
+        WAIT,
+        |t| t.shown("Project desk") && desk_selected(t, "General") && addressed(t, "w1"),
+    );
+    terminal.send(pty::ESC);
+    terminal.wait_for("Esc restores the exact draft", WAIT, |t| {
+        addressed(t, "w1") && t.shown("held-draft") && !t.shown("Project desk")
+    });
     assert!(peer.sent().is_empty() && peer.responses().is_empty());
     quit_case(&world, &mut terminal);
 }

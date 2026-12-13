@@ -519,7 +519,7 @@ fn updates_mouse_controls_bind_exact_labels_and_painted_rows() {
             .find(|hit| matches!(hit.action, Action::Acknowledge(k, _) if k == kind))
             .unwrap()
             .area;
-        assert_eq!(at.width, if kind == AckKind::Selected { 5 } else { 13 });
+        assert_eq!(at.width, if kind == AckKind::Selected { 9 } else { 13 });
         Position::new(at.x, at.y)
     };
     let batch = locate(&app, AckKind::Visible);
@@ -541,7 +541,7 @@ fn updates_mouse_controls_bind_exact_labels_and_painted_rows() {
         .iter()
         .map(|cell| cell.symbol())
         .collect::<String>();
-    assert!(footer.contains("a one b visible"), "{footer}");
+    assert!(footer.contains("a one  b visible"), "{footer}");
     paint(&mut app, 54, 28);
     let one = locate(&app, AckKind::Selected);
     app.mouse(MouseEventKind::Down(MouseButton::Left), one.x, one.y);
@@ -576,7 +576,21 @@ fn updates_mouse_controls_bind_exact_labels_and_painted_rows() {
 }
 
 #[test]
-fn updates_ack_rejects_offscreen_selection_changed_scope_and_hidden_terminal() {
+fn phone_updates_footer_keeps_open_and_both_acknowledgment_hints() {
+    let mut app = populated();
+    app.open_project_updates();
+    load_updates(&mut app, vec![progress("lead-a", "first", 1)]);
+    let text = paint(&mut app, 40, 22);
+    for want in ["Enter · s src", "a ack one  b ack visible"] {
+        assert!(text.contains(want), "missing {want}: {text}");
+    }
+    app.key(key(KeyCode::Char('?')));
+    let help = paint(&mut app, 40, 22);
+    assert!(help.contains("Open progress excerpt"), "{help}");
+}
+
+#[test]
+fn updates_ack_excludes_clipped_rows_and_rejects_absent_paint_or_changed_scope() {
     let mut app = populated();
     for name in ["lead-c", "lead-d"] {
         let mut lead = row(name);
@@ -594,19 +608,19 @@ fn updates_ack_rejects_offscreen_selection_changed_scope_and_hidden_terminal() {
         ],
     );
     app.desk.select(Some(update_id("lead-a", "first")));
-    app.desk.browse = true;
-    app.desk.scroll = 2;
-    let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
-    terminal
-        .draw(|frame| app.draw_project_desk(frame, frame.area()))
-        .unwrap();
     let a = key(KeyCode::Char('a'));
     app.key(a);
     assert!(
         app.pending.is_none() && !app.desk.selection_visible,
-        "selected progress was offscreen"
+        "selection has not been painted"
     );
-    assert!(app.desk.hits.iter().any(|hit| matches!(&hit.action, Action::Acknowledge(AckKind::Visible, params) if params.observed.len() == 3 && !params.observed.iter().any(|r| r.delivery_id.0 == "first"))));
+    release_ack(&mut app, a.code);
+    let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+    terminal
+        .draw(|frame| app.draw_project_desk(frame, frame.area()))
+        .unwrap();
+    assert!(app.desk.selection_visible);
+    assert!(app.desk.hits.iter().any(|hit| matches!(&hit.action, Action::Acknowledge(AckKind::Visible, params) if params.observed.len() == 3 && !params.observed.iter().any(|r| r.delivery_id.0 == "fourth"))));
     // A shorter pane has no footer at all; even a painted row can't arm an ack.
     app.desk.select(Some(update_id("lead-a", "first")));
     let mut terminal = Terminal::new(TestBackend::new(40, 4)).unwrap();
@@ -616,6 +630,7 @@ fn updates_ack_rejects_offscreen_selection_changed_scope_and_hidden_terminal() {
     assert!(app.desk.selection_visible);
     app.key(a);
     assert!(app.pending.is_none());
+    release_ack(&mut app, a.code);
     app.desk.select(Some(update_id("lead-a", "first")));
     paint(&mut app, 54, 28);
     app.agents
@@ -629,6 +644,7 @@ fn updates_ack_rejects_offscreen_selection_changed_scope_and_hidden_terminal() {
         app.pending.is_none(),
         "the previously painted lane is no longer registered"
     );
+    release_ack(&mut app, a.code);
     app.desk.select(Some(update_id("lead-b", "second")));
     paint(&mut app, 54, 28);
     app.visible = false;
@@ -696,7 +712,11 @@ fn updates_legacy_burst_started_before_excerpt_paint_requires_a_fresh_press() {
 
 #[test]
 fn updates_open_excerpt_disarms_once_covered_even_if_advancement_was_canceled() {
-    for local_ack in [false, true] {
+    for motion in [
+        None,
+        Some(MouseEventKind::ScrollDown),
+        Some(MouseEventKind::ScrollUp),
+    ] {
         let mut app = populated();
         app.open_project_updates();
         load_updates(&mut app, vec![progress("lead-a", "old", 1)]);
@@ -706,10 +726,21 @@ fn updates_open_excerpt_disarms_once_covered_even_if_advancement_was_canceled() 
         let mut latest = progress("lead-a", "new", 3);
         load_updates(&mut app, vec![latest.clone()]);
         assert!(paint(&mut app, 54, 28).contains("a ack"));
-        if local_ack {
+        if let Some(kind) = motion {
+            let at = Position::new(app.desk.pane.x + 1, app.desk.pane.y + 1);
+            // Wheel invalidates the painted ack target until the next draw.
+            app.desk_mouse(kind, at);
+            app.key(key(KeyCode::Char('a')));
+            assert!(app.pending.is_none());
+            release_ack(&mut app, KeyCode::Char('a'));
+            assert!(paint(&mut app, 54, 28).contains("a ack"));
             app.key(key(KeyCode::Char('a')));
             let params = take_ack(&mut app);
-            app.key(key(KeyCode::Down)); // navigate while in detail
+            if kind == MouseEventKind::ScrollDown {
+                app.desk_mouse(kind, at); // even while the receipt is pending
+            } else {
+                app.key(key(KeyCode::Down));
+            }
             confirm_ack(&mut app, params);
             assert!(
                 !paint(&mut app, 54, 28).contains("a ack"),
@@ -934,6 +965,137 @@ fn project_rows_show_question_and_lifecycle_without_treating_draft_or_new_as_glo
     app.key(key(KeyCode::Enter));
     app.key(key(KeyCode::Enter));
     assert_eq!(app.inbox_detail_id(), Some(&"exact-question".into()));
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn wheel_steps_short_overview_chooser_and_aside_lists_without_opening() {
+    let left = MouseButton::Left;
+    for (page, next) in [
+        (
+            Page::Overview("lead-a".into()),
+            RowId::Topic("second".into()),
+        ),
+        (Page::ChooseCommand, RowId::Lead("lead-b".into())),
+        (Page::Aside, RowId::Lead("lead-b".into())),
+    ] {
+        let mut app = populated();
+        app.paste("Keep this draft");
+        if page == Page::Aside {
+            app.desk.aside.extend(["lead-a".into(), "lead-b".into()]);
+        }
+        app.desk_open(page.clone(), None, false);
+        let first = topic("first");
+        app.desk_topics_loaded(first.scope.clone(), Ok(vec![first, topic("second")]));
+        paint(&mut app, 54, 28);
+        let hit = app
+            .desk
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, Action::Row(_)))
+            .unwrap()
+            .area;
+        app.mouse(MouseEventKind::Down(left), hit.x, hit.y);
+        app.mouse(MouseEventKind::ScrollDown, hit.x, hit.y);
+        assert_eq!(app.desk.selected(), Some(&next));
+        assert!(app.desk.hits.is_empty(), "old geometry cannot activate");
+        app.key(key(KeyCode::Enter));
+        assert_eq!(app.desk.page(), Some(&page), "unpainted row cannot open");
+        paint(&mut app, 54, 28);
+        app.mouse(MouseEventKind::Up(left), hit.x, hit.y);
+        assert_eq!(app.desk.selected(), Some(&next), "no stale press/release");
+        assert_eq!(app.desk.page(), Some(&page));
+        assert_eq!(app.desk.scroll, 0, "all rows fit");
+        assert!(app.desk.selection_visible);
+        assert!(!app.has_explicit_project_scope());
+        assert!(app.topic_id().is_none());
+        assert_eq!(
+            app.desk.aside.len(),
+            if page == Page::Aside { 2 } else { 0 }
+        );
+        assert_eq!(app.selected, Some("director".into()));
+        assert_eq!(app.editor.text(), "Keep this draft");
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
+fn wheel_steps_updates_but_only_pans_an_open_excerpt() {
+    use demi_protocol::project::{LeadRepliesParams, LeadReplyHistoryPage};
+    use serde_json::json;
+
+    let mut app = populated();
+    app.paste("Keep this draft");
+    app.open_project_updates();
+    let update = |lead: &str, id, turn| ProjectUpdate {
+        scope: TopicScope {
+            director_id: "director".into(),
+            lead_id: lead.into(),
+        },
+        latest: DeliveryId::from(id),
+        turn,
+        settled_at: Timestamp(turn.into()),
+        checkpoint: None,
+    };
+    app.desk_updates_loaded(
+        "director".into(),
+        Ok(vec![
+            update("lead-a", "first", 2),
+            update("lead-b", "second", 1),
+        ]),
+    );
+    let excerpt = (0..50)
+        .map(|i| format!("line-{i:02}\n"))
+        .collect::<String>();
+    let second = RowId::Progress("lead-b".into(), "second".into());
+    app.desk_excerpt_loaded(
+        LeadRepliesParams {
+            root_id: "director".into(),
+            lead_id: "lead-b".into(),
+            before: None,
+        },
+        "second".into(),
+        Ok(
+            serde_json::from_value::<LeadReplyHistoryPage>(json!({"replies":[{
+                "id":"second", "seen":false, "result":{
+                    "id":"lead-b", "name":"lead-b", "turn":1, "status":"done",
+                    "text":excerpt, "truncated":false, "settledAt":1
+                }
+            }]}))
+            .unwrap(),
+        ),
+    );
+    paint(&mut app, 54, 28);
+    assert_eq!(
+        app.desk.selected(),
+        Some(&RowId::Progress("lead-a".into(), "first".into()))
+    );
+    let (x, y) = (app.desk.pane.x + 1, app.desk.pane.y + 3);
+    app.mouse(MouseEventKind::ScrollDown, x, y);
+    assert_eq!(app.desk.selected(), Some(&second));
+    assert!(app.pending.is_none());
+    assert!(
+        app.desk.hits.is_empty(),
+        "no stale Updates actions after stepping"
+    );
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.desk.page(), Some(&Page::Updates));
+    assert!(paint(&mut app, 54, 28).contains("› lead-b"));
+    app.key(key(KeyCode::Enter));
+    let page = Page::Progress("lead-b".into(), "second".into());
+    assert_eq!(app.desk.page(), Some(&page));
+    assert!(paint(&mut app, 54, 28).contains("line-00"));
+    app.mouse(MouseEventKind::ScrollDown, x, y);
+    assert_eq!(app.desk.page(), Some(&page));
+    let text = paint(&mut app, 54, 28);
+    assert!(
+        !text.contains("line-00") && text.contains("line-03"),
+        "{text}"
+    );
+    app.key(key(KeyCode::Esc));
+    assert_eq!(app.desk.selected(), Some(&second));
+    assert_eq!(app.selected, Some("director".into()));
+    assert_eq!(app.editor.text(), "Keep this draft");
     assert!(app.pending.is_none());
 }
 

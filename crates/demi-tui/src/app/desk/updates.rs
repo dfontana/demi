@@ -45,7 +45,7 @@ const LEGACY_ACK_QUIET: Duration = Duration::from_secs(1);
 impl AckKind {
     fn label(self, compact: bool) -> &'static str {
         match (self, compact) {
-            (Self::Selected, false) => "a ack",
+            (Self::Selected, false) => "a ack one",
             (Self::Selected, true) => "a one",
             (Self::Visible, false) => "b ack visible",
             (Self::Visible, true) => "b visible",
@@ -306,6 +306,7 @@ impl App {
                 &[
                     ("j k · ↑↓", "Select a row"),
                     ("Enter", "Open selected row"),
+                    ("s", "Open progress excerpt"),
                     ("a", "Ack selected progress and advance"),
                     ("b", "Ack visible progress only"),
                     ("Esc", "Back"),
@@ -397,10 +398,14 @@ impl App {
                 }
                 _ => (None, Vec::new()),
             };
-            // Reserve a gap between the exact label rectangles. Keep the
-            // primary action if this terminal is too narrow for both.
+            // Preserve two blank cells between independent action labels
+            // without extending either hit box. Narrow panes keep one action.
+            const ACK_GAP: u16 = 2;
+            let selected = one.is_some();
             let both = |compact| {
-                AckKind::Visible.label(compact).len() + 1 + AckKind::Selected.label(compact).len()
+                AckKind::Visible.label(compact).len()
+                    + usize::from(ACK_GAP)
+                    + AckKind::Selected.label(compact).len()
             };
             let compact = one.is_some()
                 && !batch.is_empty()
@@ -431,7 +436,12 @@ impl App {
                         false,
                         Some(Action::Acknowledge(kind, params)),
                     );
-                    area.width = area.width.saturating_sub(width + 1);
+                    let gap = if kind == AckKind::Visible && selected {
+                        ACK_GAP
+                    } else {
+                        1
+                    };
+                    area.width = area.width.saturating_sub(width + gap);
                 }
             }
         }
@@ -449,7 +459,16 @@ impl App {
                 );
             }
         } else {
-            self.desk_line(frame, area, "Enter open · s source", "", false, None);
+            let hint = if area.width >= 21 {
+                "Enter open · s source"
+            } else if area.width >= 13 {
+                "Enter · s src"
+            } else if area.width >= 10 {
+                "Enter open"
+            } else {
+                return;
+            };
+            self.desk_line(frame, area, hint, "", false, None);
         }
     }
 

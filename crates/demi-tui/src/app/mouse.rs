@@ -8,9 +8,8 @@ use demi_render::selection::selected_text;
 use ratatui::layout::Position;
 use std::time::Instant;
 
-/// Terminal wheel reports (including touch converted by the terminal) use
-/// viewport coordinates: up reveals earlier rows, down reveals later rows.
-/// Left drag reports are not scroll gestures; they remain text selection.
+/// Wheel reports (including terminal-converted touch) pan text by this row
+/// delta; lists use its sign to step the highlight. Left drag is not a wheel.
 pub(super) fn wheel_delta(kind: MouseEventKind) -> Option<isize> {
     match kind {
         MouseEventKind::ScrollUp => Some(-(WHEEL_ROWS as isize)),
@@ -208,7 +207,7 @@ impl App {
         }
         if self.focus == Focus::Artifacts {
             if let Some(delta) = wheel.filter(|_| self.hit_rects.artifact_rows.contains(at)) {
-                self.artifacts.move_selection(delta);
+                self.artifacts.wheel(delta);
                 self.dirty = true;
             }
             return;
@@ -217,7 +216,7 @@ impl App {
             if let Some(delta) = wheel.filter(|_| self.hit_rects.board_content.contains(at)) {
                 let height = self.hit_rects.board_content.height as isize;
                 let delta = delta.clamp(-height, height);
-                self.board.scroll(delta);
+                self.board.wheel(delta);
                 self.dirty = true;
             }
             return;

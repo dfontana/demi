@@ -754,7 +754,8 @@ struct InboxState {
     index: usize,
     request: Option<RequestId>,
     scroll: usize,
-    browse_list: bool,
+    /// A wheel-selected list row cannot be reviewed until it is shown.
+    wheel_unpainted: bool,
     detail_open: bool,
     /// The custom-answer step just sent; only its explicit successor can take focus.
     awaiting_custom_step: Option<(AgentId, RequestId)>,
@@ -763,7 +764,7 @@ struct InboxState {
     choice_scroll: usize,
     browse_choices: bool,
     request_issue: Option<(RequestId, String)>,
-    /// Wheel browsing does not change the request or answer under Enter.
+    /// Text/choice browsing in detail leaves the answer under Enter unchanged.
     selection_hidden: bool,
     revision: u64,
     /// Open requests already seen; `None` until the first snapshot, so

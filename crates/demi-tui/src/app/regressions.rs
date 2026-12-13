@@ -2413,13 +2413,19 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
 #[test]
 fn leader_remaps_do_not_leave_old_aliases() {
     let mut app = app();
-    for ch in ['a', 'e', 'r', 'n', 'k', 'd', 'B'] {
+    for ch in ['o', 'e', 'r', 'n', 'k', 'd', 'B'] {
         type_text(&mut app, " ");
         app.key(key(ch));
         assert_eq!(leader_menu(&app), Some(LeaderMenu::Root), "{ch}");
         assert!(!app.help && !app.kill_armed() && app.pending.is_none() && app.remove.is_none());
         app.key(code(CrosstermKeyCode::Esc));
     }
+    // The former artifact prefix opens the Agent menu, not Artifacts.
+    type_text(&mut app, " a");
+    assert_eq!(leader_menu(&app), Some(LeaderMenu::Agent));
+    assert_eq!(app.focus, Focus::Transcript);
+    assert!(app.pending.is_none());
+    app.key(code(CrosstermKeyCode::Esc));
     type_text(&mut app, "vmqr");
     assert_eq!(app.focus, Focus::Transcript);
     assert!(!app.message.is_open() && app.quit_confirmation.is_none() && app.pending.is_none());
@@ -3169,7 +3175,7 @@ fn selected_option_40_and_selected_request_remain_visible_with_long_prompt_scrol
 }
 
 #[test]
-fn inbox_wheel_browses_lists_and_choices_without_retargeting_enter() {
+fn inbox_wheel_steps_list_but_browses_choices_without_retargeting_the_answer() {
     let mut app = app();
     app.inbox.requests = (0..24)
         .map(|i| {
@@ -3183,15 +3189,23 @@ fn inbox_wheel_browses_lists_and_choices_without_retargeting_enter() {
     screen(&mut app, 36, 15);
     let list = app.hit_rects.inbox_list;
     app.mouse(MouseEventKind::ScrollDown, list.x, list.y - 1);
-    assert_eq!(app.inbox.scroll, 0, "header separator is not the list");
+    assert_eq!(app.inbox.index, 0, "header separator is not the list");
     app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
-    let rendered = screen(&mut app, 36, 15);
-    assert!(rendered.contains("question-3") && !rendered.contains("question-0"));
-    assert_eq!(app.inbox.index, 0);
+    assert_eq!(app.inbox.index, 1);
+    assert!(!app.inbox.detail_open && app.pending.is_none());
     app.key(code(CrosstermKeyCode::Enter));
+    assert!(!app.inbox.detail_open, "unpainted row cannot open");
+    for _ in 1..16 {
+        let list = app.hit_rects.inbox_list;
+        app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
+        assert!(!app.inbox.detail_open && app.pending.is_none());
+    }
+    assert_eq!(app.inbox.index, 16);
     let rendered = screen(&mut app, 36, 15);
-    assert!(rendered.contains("question-0") && !app.inbox.detail_open);
+    assert!(app.inbox.scroll > 0 && rendered.contains("question-16"));
+    assert!(!app.inbox.selection_hidden);
     app.key(code(CrosstermKeyCode::Enter));
+    assert_eq!(app.inbox_detail_id(), Some(&"16".into()));
     screen(&mut app, 36, 15);
     let options = app.hit_rects.inbox_choices;
     app.mouse(MouseEventKind::ScrollDown, options.x, options.y);
@@ -3199,6 +3213,7 @@ fn inbox_wheel_browses_lists_and_choices_without_retargeting_enter() {
     assert!(rendered.contains("option-03") && !rendered.contains("option-00"));
     assert_eq!(app.inbox.choice_index, 0);
     assert_eq!(app.inbox.prompt_scroll, 0);
+    assert_eq!(app.inbox_detail_id(), Some(&"16".into()));
     app.key(code(CrosstermKeyCode::Enter));
     assert!(
         app.pending.is_none(),

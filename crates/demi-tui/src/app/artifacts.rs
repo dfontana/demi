@@ -73,6 +73,7 @@ pub(super) struct Artifacts {
     result: Option<Result<ArtifactListResult, String>>,
     index: usize,
     scroll: usize,
+    wheel_unpainted: bool,
 }
 
 impl Artifacts {
@@ -82,6 +83,7 @@ impl Artifacts {
         self.result = None;
         self.index = 0;
         self.scroll = 0;
+        self.wheel_unpainted = false;
     }
 
     pub(super) fn take_due(&mut self) -> Option<Work> {
@@ -126,7 +128,13 @@ impl Artifacts {
         }
     }
 
-    pub(super) fn move_selection(&mut self, delta: isize) {
+    pub(super) fn wheel(&mut self, delta: isize) {
+        let previous = self.index;
+        self.move_selection(delta.signum());
+        self.wheel_unpainted |= self.index != previous;
+    }
+
+    fn move_selection(&mut self, delta: isize) {
         self.index = self
             .index
             .saturating_add_signed(delta)
@@ -277,7 +285,7 @@ impl App {
                 self.artifacts.move_selection(1)
             }
             (KeyCode::Enter | KeyCode::Char('y'), KeyModifiers::NONE)
-                if key.kind == KeyEventKind::Press =>
+                if key.kind == KeyEventKind::Press && !self.artifacts.wheel_unpainted =>
             {
                 if let Some(url) = self.artifacts.selected_url().map(str::to_owned) {
                     match self.clipboard.set_text(url) {
@@ -450,6 +458,9 @@ impl App {
         self.hit_rects.artifact_rows = rows;
         let state = &mut self.artifacts;
         scroll_into_view(&mut state.scroll, state.index, usize::from(rows.height));
+        if !rows.is_empty() && state.selected_receipt().is_some() {
+            state.wheel_unpainted = false;
+        }
         let state = &self.artifacts;
         let creator_width = usize::from(rows.width)
             .min(12)
@@ -579,8 +590,7 @@ mod tests {
 
     #[test]
     fn project_scope_opens_from_general_and_returns_without_retargeting() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        use demi_protocol::artifact::{ArtifactListResult, ArtifactReceipt, ArtifactStatus};
+        use crossterm::event::MouseEventKind;
         use ratatui::{Terminal, backend::TestBackend};
         use std::{cell::RefCell, rc::Rc};
 
@@ -611,9 +621,9 @@ mod tests {
         let Some(Work::ArtifactsList(generation)) = app.artifacts.take_due() else {
             panic!("project scope opens one read-only owner-list request");
         };
-        let receipt = |creator: &str, url: &str| ArtifactReceipt {
+        let receipt = |creator: &str, key: &str, url: &str| ArtifactReceipt {
             creator: AgentId::from(creator),
-            key: "review".into(),
+            key: key.into(),
             title: "CSV preview".into(),
             entry: "index.html".into(),
             updated_at_ms: 1_700_000_000_123,
@@ -625,12 +635,14 @@ mod tests {
                 status: ArtifactStatus::Ready,
                 catalog_url: None,
                 receipts: vec![
-                    receipt("agent-a", "http://wrong.invalid/"),
-                    receipt("project-lead", "http://owner.invalid/review/"),
+                    receipt("agent-a", "other", "http://wrong.invalid/"),
+                    receipt("project-lead", "first", "http://owner.invalid/first/"),
+                    receipt("project-lead", "review", "http://owner.invalid/review/"),
+                    receipt("project-lead", "third", "http://owner.invalid/third/"),
                 ],
             }),
         );
-        assert_eq!(app.artifacts.receipts().len(), 1);
+        assert_eq!(app.artifacts.receipts().len(), 3);
         let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
         terminal
             .draw(|frame| app.draw_artifacts(frame, frame.area()))
@@ -657,7 +669,18 @@ mod tests {
             "{display}"
         );
 
-        app.artifacts_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let list = app.hit_rects.artifact_rows;
+        app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
+        assert_eq!(app.artifacts.index, 1, "one report steps one artifact");
+        assert!(clipboard.0.borrow().is_empty());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.artifacts_key(enter);
+        assert!(clipboard.0.borrow().is_empty(), "not yet painted");
+        terminal
+            .draw(|frame| app.draw_artifacts(frame, frame.area()))
+            .unwrap();
+        assert_eq!(app.artifacts.scroll, 0, "all artifacts fit");
+        app.artifacts_key(enter);
         assert_eq!(
             &*clipboard.0.borrow(),
             &["http://owner.invalid/review/".to_owned()]

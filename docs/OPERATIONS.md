@@ -53,6 +53,12 @@ environment to stop it. Compact address tags are stable within a TUI session and
 help distinguish similar labels; use the full agent ID for shell commands
 and handoffs.
 
+A wheel report (including a swipe your terminal sends as a wheel report)
+moves the highlight one item in lists such as Directors, the Desk, Updates,
+and the Inbox list, even when all rows fit. It doesn't open the highlighted
+item or confirm an action. In a request form, the wheel scrolls text or
+reveals choices without changing the answer.
+
 Boards are pull-only. Esc backs out from a thread to its board, then to the
 repository catalog or previous chat. Shell readers can use
 `demi data board <AGENT> [THREAD_ID]` or
