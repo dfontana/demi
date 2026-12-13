@@ -455,19 +455,15 @@ pub(crate) struct RenderedRows {
     pub gutter: Option<Range<usize>>,
 }
 
-pub(crate) fn receipt_marker(seen: bool) -> (&'static str, Style) {
-    if seen {
-        ("Read", theme::MUTED)
-    } else {
-        ("Unread", theme::ACCENT)
-    }
+/// Single terminal-cell disclosure control; not an attention or read marker.
+pub const fn fold_marker(collapsed: bool) -> &'static str {
+    if collapsed { "▸" } else { "▾" }
 }
 
-fn receipt_heading(label: &str, seen: bool, style: Style) -> Line<'static> {
-    let (marker, marker_style) = receipt_marker(seen);
+fn fold_heading(label: &str, collapsed: bool, style: Style) -> Line<'static> {
     Line::from(vec![
-        Span::styled(marker, marker_style),
-        Span::styled(" · ", theme::MUTED),
+        Span::styled(fold_marker(collapsed), theme::MUTED),
+        Span::raw(" "),
         Span::styled(label.to_owned(), theme::STRONG.patch(style)),
     ])
 }
@@ -520,7 +516,7 @@ pub(crate) fn rows(
         label.clone()
     };
     let heading = match seen {
-        Some(seen) => receipt_heading(&label, seen, label_style),
+        Some(seen) => fold_heading(&label, seen, label_style),
         None => Line::from(Span::styled(label, theme::STRONG.patch(label_style))),
     };
     let mut rows = wrap_rows(heading, inner);

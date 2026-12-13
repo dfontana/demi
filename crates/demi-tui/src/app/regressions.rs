@@ -5847,7 +5847,7 @@ fn comma_pages_past_quiet_only_rows_and_stops_at_the_nearest_new_heading() {
     assert!(!app.older_history_pending());
     assert!(!matches!(
         rx.try_recv(),
-        Ok(Work::Hydrate { .. } | Work::SeeLeadReplies(_) | Work::SetChatBlockSeen(_))
+        Ok(Work::Hydrate { .. } | Work::SetChatBlockSeen(_))
     ));
 }
 
@@ -5897,7 +5897,7 @@ fn comma_stops_on_exhaustion_gap_and_nonadvancing_cursor() {
         assert_eq!(app.transcript.view.focused, Some(len as u64 - 1));
         assert!(!matches!(
             rx.try_recv(),
-            Ok(Work::Hydrate { .. } | Work::SeeLeadReplies(_) | Work::SetChatBlockSeen(_))
+            Ok(Work::Hydrate { .. } | Work::SetChatBlockSeen(_))
         ));
     }
 }
@@ -5991,7 +5991,7 @@ fn stale_comma_completion_never_moves_the_current_selection() {
         assert!(!app.older_history_pending(), "{cancel}");
         assert!(!matches!(
             rx.try_recv(),
-            Ok(Work::Hydrate { .. } | Work::SeeLeadReplies(_) | Work::SetChatBlockSeen(_))
+            Ok(Work::Hydrate { .. } | Work::SetChatBlockSeen(_))
         ));
         if cancel == "failure" {
             assert!(matches!(app.link.state, Link::Down(_)));

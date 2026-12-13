@@ -24,7 +24,6 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
-use demi_protocol::project::SeeLeadRepliesParams;
 
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, DeskRead, DeskReadResult, DeskWrite,
@@ -64,8 +63,6 @@ pub(crate) enum Work {
     },
     DeskRead(DeskRead),
     DeskWrite(DeskWrite),
-    NewLeadReplies(AgentId),
-    SeeLeadReplies(SeeLeadRepliesParams),
     ChatState(ChatStateRequest),
     SetChatBlockSeen(SetChatBlockSeenParams),
     SetChatPresentation(SetChatPresentationParams),
@@ -160,14 +157,6 @@ pub(crate) enum Completion {
     },
     DeskRead(DeskRead, Result<DeskReadResult, String>),
     DeskWrite(DeskWrite, OperationResult<DeskWriteResult>),
-    NewLeadReplies {
-        root: AgentId,
-        result: Result<Vec<AgentId>, String>,
-    },
-    SawLeadReplies {
-        params: SeeLeadRepliesParams,
-        result: OperationResult<()>,
-    },
     ChatState {
         request: ChatStateRequest,
         result: Result<ChatState, String>,
@@ -365,16 +354,6 @@ impl Worker {
                             run_operation(&mut failed, || host.desk_write(request.clone()));
                         Completion::DeskWrite(request, result)
                     }
-                    Work::NewLeadReplies(root) => Completion::NewLeadReplies {
-                        result: host.new_lead_replies(&root),
-                        root,
-                    },
-                    Work::SeeLeadReplies(params) => Completion::SawLeadReplies {
-                        result: run_operation(&mut failed, || {
-                            host.see_lead_replies(params.clone())
-                        }),
-                        params,
-                    },
                     Work::ChatState(request) => Completion::ChatState {
                         result: host.chat_state(request.params.clone()),
                         request,

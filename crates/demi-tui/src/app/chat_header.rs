@@ -257,7 +257,6 @@ impl App {
             return;
         }
         let root = self.chat_root();
-        self.refresh_directors_new_in_picker();
         let entries: Vec<_> = self
             .director_roots()
             .into_iter()
@@ -646,21 +645,9 @@ impl App {
         let director_row = root.and_then(|id| self.agents.iter().find(|row| &row.id == id));
         let project_row = root.and_then(|id| self.project_child(id, &agent.id));
         let history_gap = project_row.is_some_and(|row| self.project_history_incomplete(&row.id));
-        let project_new = match (root, project_row) {
-            (Some(root), Some(lead)) => self.lead_has_new(root, &lead.id),
-            (Some(root), None) if root == &agent.id => self.project_has_new(root),
-            _ => false,
-        };
-        // Desk has its own per-lead indicators. The chat-level badge can
-        // belong to a different lead than the Desk's displayed location.
-        let new_mark = if self.desk_is_open() || self.active_topic().is_some() {
-            ""
-        } else if history_gap {
+        // Desk shows per-lead history gaps itself.
+        let history_mark = if history_gap && !self.desk_is_open() && self.active_topic().is_none() {
             "! "
-        } else if project_new && width >= 44 {
-            "New · "
-        } else if project_new {
-            "• "
         } else {
             ""
         };
@@ -678,7 +665,7 @@ impl App {
             || visible_width(project_row, fallback),
             UnicodeWidthStr::width,
         ) + 4
-            + new_mark.width();
+            + history_mark.width();
         let nav_reserve = usize::from(has_root) * root_width.min(width / 2)
             + usize::from(has_root && has_project)
             + usize::from(has_project) * project_width;
@@ -767,7 +754,7 @@ impl App {
                 has_project,
                 project_row,
                 fallback,
-                new_mark,
+                history_mark,
                 PROJECT_PILL,
                 Focus::Projects,
             ),
@@ -781,11 +768,10 @@ impl App {
                 budget.saturating_sub(x)
             };
             let text = if cap < 6 + prefix.width() || budget < 12 {
-                let glyph = match (control, history_gap, project_new) {
-                    (Control::Root, _, _) => "D",
-                    (Control::Project, true, _) => "!",
-                    (Control::Project, false, true) => "•",
-                    _ => "P",
+                let glyph = match control {
+                    Control::Root => "D",
+                    Control::Project if !history_mark.is_empty() => "!",
+                    Control::Project => "P",
                 };
                 if cap >= 2 {
                     format!("{glyph}▾")
@@ -886,9 +872,8 @@ impl App {
                     } else {
                         String::new()
                     };
-                    let new_badge = if self.project_has_new(id) { " New" } else { "" };
-                    let room = usize::from(inner.width)
-                        .saturating_sub(marker.width() + badge.width() + new_badge.width());
+                    let room =
+                        usize::from(inner.width).saturating_sub(marker.width() + badge.width());
                     let display_name = safe_inline(&agent.name);
                     let status = if status.width() + 3 + display_name.width().min(16) <= room {
                         format!(" · {status}")
@@ -896,10 +881,7 @@ impl App {
                         String::new()
                     };
                     let name = self.agent_label(id, room.saturating_sub(status.width()));
-                    Line::from(vec![
-                        Span::styled(format!("{marker}{name}{status}{badge}"), selection_style),
-                        Span::styled(new_badge, theme::ATTENTION_BOLD),
-                    ])
+                    Line::styled(format!("{marker}{name}{status}{badge}"), selection_style)
                 } else {
                     Line::styled(format!("{marker}Unavailable"), selection_style)
                 };

@@ -372,7 +372,9 @@ impl App {
                 }
                 self.inbox.known_requests = known_requests;
                 self.note_requests(true);
-                self.refresh_project_attention();
+                if let Some(root) = self.desk_root() {
+                    self.refresh_desk_updates(&root);
+                }
             }
             Err(error) => {
                 self.link.snapshot_inflight = false;
@@ -507,7 +509,7 @@ impl App {
         self.sync_editor_agent();
         self.commands.retain(|id, _| existing.contains(id));
         self.command_errors.retain(|id, _| existing.contains(id));
-        self.prune_project_attention();
+        self.project_history_gaps.retain(|id| existing.contains(id));
         self.chat_tree_changed();
         if self.focus == Focus::Board
             && self
@@ -670,25 +672,17 @@ impl App {
                 if self.transcript.agent.as_ref() == Some(&row.id) {
                     self.refresh_chat();
                 }
-                // Updates checkpoint writes from another client invalidate
-                // the director row. It can be identical when only attention changed.
-                if row.role == Role::Director
-                    && row.parent_id.is_none()
-                    && self
-                        .selected
-                        .as_ref()
-                        .and_then(|id| self.director_root_for(id))
-                        .as_ref()
-                        == Some(&row.id)
+                // Settlement and checkpoint changes invalidate Updates via
+                // row notifications, even when the row itself is identical.
+                let update_root = match row.role {
+                    Role::Director if row.parent_id.is_none() => Some(&row.id),
+                    Role::Worker => row.parent_id.as_ref(),
+                    _ => None,
+                };
+                if let Some(root) = update_root
+                    && self.desk_root().as_ref() == Some(root)
                 {
-                    self.refresh_desk_updates(&row.id);
-                }
-                // Settlement and another owner's mark both publish the
-                // actual row. It can be identical, including on a running lead.
-                if row.role == Role::Worker
-                    && let Some(root) = &row.parent_id
-                {
-                    self.project_lead_row(root);
+                    self.refresh_desk_updates(root);
                 }
                 if self
                     .agents
@@ -734,7 +728,9 @@ impl App {
             }
             Notification::Resync(p) => {
                 self.note_project_gap(&p.id);
-                self.refresh_project_attention();
+                if let Some(root) = self.desk_root() {
+                    self.refresh_desk_updates(&root);
+                }
                 if self.transcript.agent.as_ref() == Some(&p.id) {
                     self.notice(
                         Severity::Warning,
@@ -804,17 +800,11 @@ impl App {
     fn apply_event(&mut self, e: EventEnvelope) {
         match e.event {
             AgentEvent::Update(u) => {
-                if matches!(&u, demi_protocol::acp::SessionUpdate::AgentMessageChunk(chunk)
-                    if matches!(&chunk.content, demi_protocol::acp::ContentBlock::Text(text) if !text.text.trim().is_empty()))
-                    && self.transcript.view.scroll >= self.transcript.previous_max
-                {
-                    self.rearm_project_tail();
-                }
                 self.transcript
                     .changed_entries
                     .extend(self.transcript.model.apply(e.at, &u));
                 self.transcript.model_changed = true;
-                self.invalidate_project_hits();
+                self.project_layout_only();
             }
             AgentEvent::Hydrated => self.rehydrate(),
             _ => {}
@@ -1059,7 +1049,6 @@ impl App {
 
     pub(super) fn pump(&mut self, worker: &Worker) -> Option<Foreground> {
         self.sync_editor_agent();
-        self.reconcile_project_attention();
         self.refresh_listings();
         self.check_panel_target();
         self.check_artifacts_target();
@@ -1152,9 +1141,9 @@ impl App {
                 before: self.transcript.older,
             })
         } else if !self.mutation_pending() {
-            // This lane also writes presentation and read attention; don't
+            // This lane also writes presentation and folds; don't
             // stage those effects while a Send holds the mutation slot.
-            self.project_work().or_else(|| self.desk_work())
+            self.chat_work().or_else(|| self.desk_work())
         } else {
             None
         };
@@ -1264,9 +1253,6 @@ impl App {
                             request,
                             Err(OperationError::NotAttempted(reason.into())),
                         ),
-                        Work::SeeLeadReplies(params) => {
-                            self.project_receipt_done(params, not_attempted())
-                        }
                         Work::ArtifactsList(generation) => {
                             self.artifacts
                                 .complete(generation, Err("Host worker unavailable".into()));
@@ -1729,10 +1715,6 @@ impl App {
             }
             Completion::DeskRead(request, result) => self.desk_read_done(request, result),
             Completion::DeskWrite(request, result) => self.desk_write_done(request, result),
-            Completion::NewLeadReplies { root, result } => self.project_new_loaded(root, result),
-            Completion::SawLeadReplies { params, result } => {
-                self.project_receipt_done(params, result)
-            }
             Completion::ChatState { request, result } => self.chat_state_loaded(request, result),
             Completion::SetChatBlockSeen { params, result } => self.chat_seen_done(params, result),
             Completion::SetChatPresentation { params, result } => {

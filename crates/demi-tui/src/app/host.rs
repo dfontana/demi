@@ -21,7 +21,7 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
-use demi_protocol::project::{LeadRepliesParams, LeadReplyHistoryPage, SeeLeadRepliesParams};
+use demi_protocol::project::{LeadRepliesParams, LeadReplyHistoryPage};
 use demi_protocol::topics::{
     AckUpdatesParams, ObservedUpdate, ProjectTopic, ProjectUpdate, ProjectUpdatesParams,
     TopicCreateParams, TopicHistoryPage, TopicHistoryParams, TopicScope, TopicSendParams,
@@ -194,10 +194,6 @@ pub trait Host {
     }
     /// Fetch one bounded board view on demand; boards are never pushed.
     fn board_read(&mut self, request: BoardRead) -> Result<BoardReadResult, String>;
-    /// Non-claiming durable New status for a director's project leads.
-    fn new_lead_replies(&mut self, _: &AgentId) -> Result<Vec<AgentId>, String> {
-        Err("Project replies unavailable".into())
-    }
     fn desk_read(&mut self, _: DeskRead) -> Result<DeskReadResult, String> {
         Err("Project Desk data unavailable".into())
     }
@@ -217,11 +213,6 @@ pub trait Host {
     fn set_chat_presentation(&mut self, _: SetChatPresentationParams) -> OperationResult<()> {
         Err(OperationError::NotAttempted(
             "Quiet Chat state unavailable".into(),
-        ))
-    }
-    fn see_lead_replies(&mut self, _: SeeLeadRepliesParams) -> OperationResult<()> {
-        Err(OperationError::NotAttempted(
-            "Project replies unavailable".into(),
         ))
     }
     /// The newest transcript page, or the page before `before`.

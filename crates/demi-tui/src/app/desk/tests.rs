@@ -76,11 +76,18 @@ fn desk_highlight_and_worker_disclosure_never_retarget_the_composer() {
         app.paste("General draft");
         app.editor.handle_key(key(KeyCode::Left));
         let caret = app.editor.cursor_offset();
-        app.project_new_loaded("director".into(), Ok(vec!["lead-a".into()]));
+        load_updates(&mut app, vec![progress("lead-a", "latest", 3)]);
         app.open_project_desk();
         let text = paint(&mut app, width, height);
         assert!(
-            text.contains("Project desk") && text.contains("New") && text.contains("Draft held"),
+            text.contains("Project desk")
+                && text.contains("Draft held")
+                && text
+                    .lines()
+                    .filter(|line| line.trim_end().ends_with(" Update"))
+                    .count()
+                    == 1
+                && !text.lines().any(|line| line.trim_end().ends_with(" New")),
             "{width}×{height}: {text}"
         );
         assert!(
@@ -94,8 +101,11 @@ fn desk_highlight_and_worker_disclosure_never_retarget_the_composer() {
         app.key(key(KeyCode::Enter));
         assert_eq!(app.desk.page(), Some(&Page::Overview("lead-a".into())));
         assert_eq!(app.selected, Some("director".into()));
-        assert!(app.lead_has_new(&"director".into(), &"lead-a".into()));
-        assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
+        assert_eq!(app.desk_update_count(), Some(1));
+        assert!(
+            app.pending.is_none(),
+            "navigation cannot acknowledge progress"
+        );
         app.key(key(KeyCode::Esc));
         app.key(key(KeyCode::Esc));
         assert_eq!(app.focus, Focus::Input);
@@ -329,7 +339,6 @@ fn load_excerpt(app: &mut App, lead: &str, id: &str) {
 fn updates_acknowledges_the_painted_cutoff_and_never_the_newer_result() {
     let mut app = populated();
     app.paste("Keep this draft");
-    app.project_new_loaded("director".into(), Ok(vec!["lead-a".into()]));
     app.open_project_updates();
     load_updates(&mut app, vec![progress("lead-a", "first", 1)]);
     let text = paint(&mut app, 54, 28);
@@ -344,11 +353,14 @@ fn updates_acknowledges_the_painted_cutoff_and_never_the_newer_result() {
     confirm_ack(&mut app, params);
     assert_eq!(app.desk.selected(), Some(&update_id("lead-a", "second")));
     assert_eq!(app.desk_update_count(), Some(1));
-    assert!(app.lead_has_new(&"director".into(), &"lead-a".into()));
+    assert_eq!(
+        app.desk_latest_update(&"lead-a".into()).as_deref(),
+        Some("Lead reply · turn 2")
+    );
     assert_eq!(app.editor.text(), "Keep this draft");
 
     // Acknowledge the newly painted cutoff; the empty state should fit the
-    // phone without implying that Inbox or New was cleared.
+    // phone, and the same checkpoint must clear the header and Desk.
     release_ack(&mut app, KeyCode::Char('a'));
     paint(&mut app, 40, 22);
     app.key(key(KeyCode::Char('a')));
@@ -360,7 +372,21 @@ fn updates_acknowledges_the_painted_cutoff_and_never_the_newer_result() {
         text.contains("No new progress or pending decisions."),
         "{text}"
     );
-    assert!(app.lead_has_new(&"director".into(), &"lead-a".into()));
+    assert_eq!(app.desk_update_count(), Some(0));
+    app.key(key(KeyCode::Esc));
+    let text = paint(&mut app, 80, 24);
+    assert!(
+        !text.contains("Updates 1") && !text.contains("Upd 1"),
+        "{text}"
+    );
+    app.open_project_desk();
+    let text = paint(&mut app, 40, 22);
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.trim_end().ends_with(" Update")),
+        "{text}"
+    );
 }
 
 #[test]
@@ -559,7 +585,16 @@ fn updates_mouse_controls_bind_exact_labels_and_painted_rows() {
     assert!(app.pending.is_none(), "help owns input");
     app.key(key(KeyCode::Esc));
     paint(&mut app, 54, 28);
-    click(&mut app, batch);
+    app.mouse(MouseEventKind::Down(MouseButton::Left), batch.x, batch.y);
+    load_updates(
+        &mut app,
+        vec![
+            progress("lead-a", "first", 2),
+            progress("lead-b", "second", 1),
+        ],
+    );
+    // An identical refresh isn't a changed cutoff; don't eat this click.
+    app.mouse(MouseEventKind::Up(MouseButton::Left), batch.x, batch.y);
     let params = take_ack(&mut app);
     assert_eq!(
         params
@@ -933,7 +968,8 @@ fn project_rows_show_question_and_lifecycle_without_treating_draft_or_new_as_glo
             "_meta":{"secret":"not-a-desk-preview"}}}
     })).unwrap()];
     app.paste("separate General draft");
-    app.project_new_loaded("director".into(), Ok(vec!["lead-b".into()]));
+    app.note_project_gap(&"lead-a".into());
+    load_updates(&mut app, vec![progress("lead-a", "latest", 4)]);
     app.open_project_desk();
     app.desk.select(Some(RowId::Lead("lead-a".into())));
     for (width, height) in [(40, 22), (40, 40), (54, 28), (80, 24), (120, 24)] {
@@ -943,9 +979,12 @@ fn project_rows_show_question_and_lifecycle_without_treating_draft_or_new_as_glo
             "director handling",
             "Draft held · General",
             "▸ lead-a",
-            "Inbox",
+            "Inbox · Update !",
         ] {
             assert!(view.contains(phrase), "{width}×{height}: {phrase}: {view}");
+        }
+        if width == 120 {
+            assert!(view.contains("History incomplete"), "{view}");
         }
         assert!(!view.contains("private-native") && !view.contains("not-a-desk-preview"));
         assert!(!view.contains("New · Proj") && !view.contains("New · lead-a"));
@@ -966,6 +1005,50 @@ fn project_rows_show_question_and_lifecycle_without_treating_draft_or_new_as_glo
     app.key(key(KeyCode::Enter));
     assert_eq!(app.inbox_detail_id(), Some(&"exact-question".into()));
     assert!(app.pending.is_none());
+}
+
+#[test]
+fn narrow_project_rows_keep_lifecycle_and_draft_with_update_and_history_gap() {
+    use crate::app::AgentDraft;
+    use crate::editor::Editor;
+    use demi_protocol::agent::{Lifecycle, StopReason};
+
+    let mut app = populated();
+    authority(&mut app, ProjectHandler::Director, 0);
+    app.agents
+        .iter_mut()
+        .find(|row| row.id.0 == "lead-a")
+        .unwrap()
+        .lifecycle = Lifecycle::Stopped(StopReason::User);
+    app.agents
+        .iter_mut()
+        .find(|row| row.id.0 == "lead-b")
+        .unwrap()
+        .lifecycle = Lifecycle::Parked { auto: None };
+    app.drafts.insert(
+        "lead-a".into(),
+        AgentDraft {
+            editor: Editor::new("Exact lead draft"),
+            revision: 2,
+        },
+    );
+    app.note_project_gap(&"lead-a".into());
+    load_updates(
+        &mut app,
+        vec![progress("lead-a", "one", 3), progress("lead-b", "two", 2)],
+    );
+    app.open_project_desk();
+    app.desk.select(Some(RowId::Lead("lead-a".into())));
+    let view = paint(&mut app, 40, 40);
+    assert!(
+        view.contains("stopped ·") && view.contains("parked ·"),
+        "{view}"
+    );
+    assert!(
+        view.contains("Update !") && view.contains("director handling · Lead draft held"),
+        "{view}"
+    );
+    assert!(!view.contains("Exact lead draft"), "{view}");
 }
 
 #[test]

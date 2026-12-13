@@ -43,7 +43,11 @@ In **Updates** (`Space u`), use `a` on a selected visible progress row or in
 its excerpt. The highlight or excerpt advances only after confirmation. The
 list wraps to remaining progress; the last excerpt returns to the list. To
 acknowledge the progress rows shown on the list in one action, use `b`.
-Neither action clears New, marks a reply read, or answers an Inbox decision.
+Once acknowledged, progress stops counting in the header and on the project’s
+Desk row unless a newer qualifying reply is pending. Decisions stay in Inbox
+even when linked from Updates. Transcript disclosure arrows (`▾` expanded,
+`▸` collapsed) replace the old read markers. Folds are retained across the
+upgrade; browsing and folding don't acknowledge progress.
 On terminals that don't report key releases, pause briefly between presses of
 the same acknowledgment key; a stream of repeats is ignored.
 
@@ -378,7 +382,7 @@ Older launches and a guard killed before publishing its group may have no witnes
 
 For a **breaking protocol or writer-lifecycle upgrade**, first use the **old** runtime to leave attachments and stop all live writers, including directors. Quit Pi rather than detaching. Stop the old daemon with `demi daemon stop` and verify no old writers remain before replacing the binary. In particular, stopping a shim-based daemon alone does not retire its shims. Back up durable state before the cutover. Do not do a rolling restart across this boundary: surviving Pi processes won't reload the embedded bridge, and an older build may not honor a newer writer fence. Quiesce and prove cleanup before rollback as well; do not delete a lock or proof file to force a start.
 
-Protocol 9 refuses older clients and bridges. For an individual read choice, use `chat.state` and `chat.setBlockSeen`, not the removed `project.leadReplies` or `project.setLeadReplySeen`. Pass the exact block’s returned link ID as `leadReceipt` if present; a changed link requires a new read and a new owner choice. `project.leadReplyHistory` is the paged audit; `project.newLeadReplies` lists lead IDs with New items; `project.seeLeadReplies` is only for eligible, fully displayed live-tail replies.
+Protocol 9 refuses older clients and bridges. For durable transcript folds, the wire methods remain `chat.state` and `chat.setBlockSeen`, not the removed `project.leadReplies` or `project.setLeadReplySeen`. Pass the exact block’s returned link ID as `leadReceipt` if present; a changed link requires a fresh state query and a new owner choice. The existing fold and legacy receipt records are retained. `project.leadReplyHistory` remains the paged audit; `project.newLeadReplies` and `project.seeLeadReplies` remain available for compatible older clients but are not used by the current TUI. Only Updates checkpoints drive the progress indicator.
 
 Protocol 8 removed the former feature-review CLI, TUI view, bridge tool and RPCs without replacement. Upgrade the daemon and CLI/TUI together and relaunch Pi with the matching embedded bridge. Remove `publish_feature_handoff` from any explicit tool selections or scripts that reference it. Any legacy `reviews.db` and its SQLite sidecars in the state directory are left untouched and unused; preserve them together in a quiesced backup if you need the old records.
 

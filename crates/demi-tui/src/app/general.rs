@@ -5,14 +5,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::agent::{AgentRow, Lifecycle, Role, RunStatus};
 use demi_protocol::chat::{
-    ChatBlockKey, ChatBlockKind, ChatLeadLink, ChatLeadState, ChatState, ChatStateParams,
-    ChatTopicLink, SetChatBlockSeenParams, SetChatPresentationParams,
+    ChatBlockKey, ChatBlockKind, ChatLeadState, ChatState, ChatStateParams, ChatTopicLink,
+    SetChatBlockSeenParams, SetChatPresentationParams,
 };
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::{AgentId, DeliveryId};
 use demi_protocol::meta::DemiMeta;
 use demi_render::model::{Item, ItemBody, ItemId};
-use demi_render::view::GeneralLink;
+use demi_render::view::{GeneralLink, fold_marker};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
@@ -24,7 +24,7 @@ use crate::worker::{ChatStateRequest, Work};
 const INDEXED: ItemId = 1 << 63;
 
 enum FoldState {
-    Confirmed(Option<bool>, Option<ChatLeadLink>),
+    Confirmed(Option<bool>, Option<DeliveryId>),
     /// Preserve the fold on screen without allowing another write from it.
     Uncertain(Option<bool>),
 }
@@ -212,7 +212,7 @@ impl App {
         self.cancel_older_step();
         self.cancel_chat_block_intent();
         self.chat.presentation = None;
-        self.invalidate_project_hits();
+        self.project_layout_only();
     }
 
     pub(super) fn invalidate_chat_paint(&mut self) {
@@ -247,7 +247,7 @@ impl App {
         {
             // Labels can reflow without changing the historical fold keys.
             self.cancel_chat_block_intent();
-            self.invalidate_project_hits();
+            self.project_layout_only();
         }
     }
 
@@ -462,7 +462,7 @@ impl App {
         };
         if !self.command_worker_open() {
             if let Some(id) = self.selected.clone() {
-                self.chat_worker_not_attempted("read state", id);
+                self.chat_worker_not_attempted("fold state", id);
             }
             return;
         }
@@ -470,7 +470,7 @@ impl App {
             // Refresh only. A new deliberate action is needed from a
             // newly painted, confirmed state; never replay this intent.
             self.refresh_chat();
-            self.notice(Severity::Info, "Refreshing message read state");
+            self.notice(Severity::Info, "Checking whether this reply is collapsed");
             return;
         }
         self.chat.explicit = hit
@@ -499,12 +499,10 @@ impl App {
                         1,
                     );
                     let params = self.chat_block_params(item)?;
-                    let marker = if params.seen { "Unread" } else { "Read" };
                     if !self.chat_indicator_uncovered(area)
-                        || usize::from(area.width) != marker.len()
-                        || !(area.x..area.right()).zip(marker.bytes()).all(|(x, byte)| {
-                            frame.buffer_mut()[(x, area.y)].symbol().as_bytes() == [byte]
-                        })
+                        || area.width != 1
+                        || frame.buffer_mut()[(area.x, area.y)].symbol()
+                            != fold_marker(!params.seen)
                     {
                         return None;
                     }
@@ -720,7 +718,7 @@ impl App {
         {
             return None;
         }
-        let lead_receipt = link.as_ref().map(|link| link.id.clone());
+        let lead_receipt = link.clone();
         if key.kind == ChatBlockKind::Settlement && lead_receipt.is_none() {
             return None;
         }
@@ -733,19 +731,18 @@ impl App {
     }
 
     pub(super) fn chat_command_worker_closed(&mut self) {
-        // Admitted project writes already use typed receipts. Only drop
-        // queued writes and unsent passive evidence here, not cached folds.
+        // Admitted writes already have typed receipts. Drop queued writes,
+        // not cached folds.
         if let Some(intent) = self.chat.explicit.take() {
             let params = match intent {
                 ChatBlockIntent::Keyboard((_, params)) => params,
                 ChatBlockIntent::Indicator(hit) => hit.params,
             };
-            self.chat_worker_not_attempted("read state", params.id);
+            self.chat_worker_not_attempted("fold state", params.id);
         }
         if let Some(params) = self.chat.presentation.take() {
             self.chat_worker_not_attempted("chat view", params.id);
         }
-        self.clear_passive_receipt();
     }
 
     fn chat_worker_not_attempted(&mut self, operation: &'static str, id: AgentId) {
@@ -827,7 +824,6 @@ impl App {
         }
         // A failed or incomplete answer cannot confirm a previously painted
         // heading. Keep the old fold visible until its exact key is answered.
-        self.clear_passive_receipt();
         self.dirty = true;
         for key in &request.params.keys {
             if let Some(fold) = self.chat.states.get_mut(key) {
@@ -873,9 +869,10 @@ impl App {
         for block in state.blocks {
             if request.params.keys.contains(&block.key) {
                 self.chat.due.remove(&block.key);
-                self.chat
-                    .states
-                    .insert(block.key, FoldState::Confirmed(block.seen, block.link));
+                self.chat.states.insert(
+                    block.key,
+                    FoldState::Confirmed(block.seen, block.link.map(|link| link.id)),
+                );
             }
         }
         self.install_chat_blocks();
@@ -894,9 +891,6 @@ impl App {
         result: OperationResult<()>,
     ) {
         self.chat.writing = false;
-        if let Some(delivery) = &params.lead_receipt {
-            self.project_explicit_done(delivery, result.is_ok());
-        }
         if self.selected.as_ref() == Some(&params.id)
             && self.transcript.agent.as_ref() == Some(&params.id)
             && !matches!(&result, Err(OperationError::NotAttempted(_)))
@@ -914,13 +908,8 @@ impl App {
                 {
                     self.transcript.restore_follow_bottom = Some(false);
                 }
-                if let Some(FoldState::Confirmed(seen, link)) =
-                    self.chat.states.get_mut(&params.key)
-                {
+                if let Some(FoldState::Confirmed(seen, _)) = self.chat.states.get_mut(&params.key) {
                     *seen = Some(params.seen);
-                    if let Some(link) = link {
-                        link.passive_text = None;
-                    }
                 }
                 self.install_chat_blocks();
             } else if let Some(state) = self.chat.states.get_mut(&params.key) {
@@ -932,13 +921,13 @@ impl App {
         }
         if let Err(error) = result {
             self.chat_operation_error(
-                "read state",
+                "fold state",
                 params.id,
                 error,
-                "Check the block’s current read state before changing it again.",
+                "Check whether the block is collapsed before changing it again.",
             );
         }
-        self.invalidate_project_hits();
+        self.project_layout_only();
         self.dirty = true;
     }
 
@@ -1024,41 +1013,10 @@ impl App {
             self.install_chat_blocks();
             self.restore_chat_context(all_activity);
             self.transcript_drag = None;
-            if self.chat.ready {
-                self.project_layout_only();
-            } else {
-                self.invalidate_project_hits();
-            }
+            self.project_layout_only();
         }
         if let Some(id) = self.transcript.agent.clone() {
             self.last_chat_presentation.insert(id, all_activity);
-        }
-    }
-
-    pub(super) fn passive_link(&self, key: &ChatBlockKey) -> Option<&ChatLeadLink> {
-        let FoldState::Confirmed(_, link) = self.chat.states.get(key)? else {
-            return None;
-        };
-        link.as_ref()
-    }
-
-    pub(super) fn confirm_passive_receipts(&mut self, ids: Vec<DeliveryId>) {
-        let ids: HashSet<_> = ids.into_iter().collect();
-        for fold in self.chat.states.values_mut() {
-            if let FoldState::Confirmed(_, Some(link)) = fold
-                && ids.contains(&link.id)
-            {
-                link.passive_text = None;
-            }
-        }
-        self.refresh_chat();
-    }
-
-    pub(super) fn latest_chat_reply_turn(&self) -> u32 {
-        if self.chat.ready {
-            self.chat.lead.as_ref().map_or(0, |lead| lead.through_turn)
-        } else {
-            u32::MAX
         }
     }
 

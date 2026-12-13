@@ -1498,11 +1498,13 @@ fn composer_sweep_animates_for_confirmed_tree_work_not_pending_requests() {
     terminal.wait_for("command catalog", Duration::from_secs(8), |_| {
         peer.call_count("agents.commands") > 0
     });
-    // Both startup reads must be applied before the Send: the project badge
-    // and the saved All presentation each come from a different reply.
-    terminal.wait_for("startup project and chat state applied", WAIT, |t| {
-        t.shown("New · General") && chat_mode(t, "All")
+    // Both startup reads must be applied before Send. Only the checkpoint
+    // query paints project progress even when the daemon supports legacy New.
+    terminal.wait_for("startup checkpoint and chat state applied", WAIT, |t| {
+        t.shown("Updates 1") && chat_mode(t, "All")
     });
+    assert_eq!(peer.call_count("project.newLeadReplies"), 0);
+    assert_eq!(peer.call_count("project.seeLeadReplies"), 0);
     terminal.send(b"ioriginal\r");
     terminal.wait_for("send received", Duration::from_secs(8), |_| {
         peer.sent().len() == 1

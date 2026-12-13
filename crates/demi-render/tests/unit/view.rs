@@ -363,7 +363,7 @@ fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_read
         assert!(
             !quiet.contains("Verified check passed") && !quiet.contains("Verified relay passed")
         );
-        assert!(!quiet.contains("Check both headers?") && !quiet.contains("Read ·"));
+        assert!(!quiet.contains("Check both headers?") && !quiet.contains("▸ "));
         assert!(v.chat_indicators().next().is_none());
         assert!(
             v.fully_visible_bodies(usize::MAX)
@@ -377,7 +377,7 @@ fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_read
     v.expanded.extend([1, 3, 8]);
     let all = plain(&v.snapshot_lines(78)).join("\n");
     assert!(!all.contains("Enter Topic") && !all.contains("Enter Updates"));
-    assert!(all.contains("Read · Demi") && v.chat_heading_row(6).is_some());
+    assert!(all.contains("▸ Demi") && v.chat_heading_row(6).is_some());
     assert!(v.general_link(5).is_none());
     let mut tail = all.as_str();
     for body in [
@@ -477,7 +477,7 @@ fn coordination_notices_are_reversible_status_rows_not_receipts_or_links() {
             "{quiet}"
         );
         assert_eq!(quiet.matches("check mobile").count(), 2, "{quiet}");
-        assert!(!quiet.contains("Read ·") && !quiet.contains("Enter Updates"));
+        assert!(!quiet.contains("▸ ") && !quiet.contains("Enter Updates"));
     }
     for id in [0, 2] {
         assert!(v.general_link(id).is_none() && !v.chat_block_is_selectable(id));
@@ -811,9 +811,9 @@ fn historical_labels_and_keys_require_exact_normalized_parent_sources() {
             .collect();
         assert_eq!(keys, [(0, "native")]);
         let rows = plain(&v.snapshot_lines(100)).join("\n");
-        assert!(rows.contains("Read · Child lead"), "{rows}");
+        assert!(rows.contains("▸ Child lead"), "{rows}");
         assert!(
-            !rows.contains("Verified historical body.") && !rows.contains("Read · Old Name"),
+            !rows.contains("Verified historical body.") && !rows.contains("▸ Old Name"),
             "{rows}"
         );
         assert_eq!(rows.matches("Demi · re Child lead").count(), 2, "{rows}");
@@ -1144,9 +1144,9 @@ fn mapped_chat_blocks_fold_durably_and_click_only_selects() {
     assert!(!v.chat_block_is_selectable(2));
 
     let folded = plain(&v.snapshot_lines(60)).join("\n");
-    assert!(folded.contains("Read · Assistant"), "{folded}");
+    assert!(folded.contains("▸ Assistant"), "{folded}");
     assert!(!folded.contains("important second paragraph"), "{folded}");
-    assert!(folded.contains("Unread · delegate"), "{folded}");
+    assert!(folded.contains("▾ delegate"), "{folded}");
     assert!(folded.contains("child tool two"), "{folded}");
     assert!(!folded.contains("ordinary output two"), "{folded}");
     assert!(
@@ -1176,9 +1176,9 @@ fn mapped_chat_blocks_fold_durably_and_click_only_selects() {
 
     v.set_chat_blocks(HashMap::from([(0, false), (1, true)]));
     let opened = plain(&v.snapshot_lines(60)).join("\n");
-    assert!(opened.contains("Unread · Assistant"), "{opened}");
+    assert!(opened.contains("▾ Assistant"), "{opened}");
     assert!(opened.contains("important second paragraph"), "{opened}");
-    assert!(opened.contains("Read · delegate"), "{opened}");
+    assert!(opened.contains("▸ delegate"), "{opened}");
     assert!(!opened.contains("child tool two"), "{opened}");
     assert!(
         v.expanded.contains(&2),
@@ -1194,17 +1194,17 @@ fn tri_state_chat_keeps_unvisited_raw_tools_native_but_explicit_fold_is_heading_
     v.set_chat_blocks(HashMap::from([(0, None)]));
     assert!(v.chat_block_is_selectable(0));
     let untouched = plain(&v.snapshot_lines(80)).join("\n");
-    assert!(untouched.contains("Unread · Atlas"), "{untouched}");
+    assert!(untouched.contains("▾ Atlas"), "{untouched}");
     assert!(untouched.contains("verified short body"), "{untouched}");
 
     v.set_chat_blocks(HashMap::from([(0, Some(false))]));
     let opened = plain(&v.snapshot_lines(80)).join("\n");
-    assert!(opened.contains("Unread · Atlas"), "{opened}");
+    assert!(opened.contains("▾ Atlas"), "{opened}");
     assert!(opened.contains("verified short body"), "{opened}");
 
     v.set_chat_blocks(HashMap::from([(0, Some(true))]));
     let folded = plain(&v.snapshot_lines(80)).join("\n");
-    assert_eq!(folded, "  wait ✓ \n│ Read · Atlas · wait result");
+    assert_eq!(folded, "  wait ✓ \n│ ▸ Atlas · wait result");
     assert!(!folded.contains("verified short body"));
 }
 
@@ -1247,10 +1247,10 @@ fn only_real_replies_get_rails_with_exact_marker_columns_in_either_view() {
             v.set_chat_blocks(HashMap::from([(0, seen), (1, seen), (2, seen), (3, seen)]));
             let lines = v.snapshot_lines(29);
             let text = plain(&lines).join("\n");
-            let marker = if seen { "Read" } else { "Unread" };
-            assert!(text.contains(&format!("│ {marker} · Parent\n")), "{text}");
+            let marker = if seen { "▸" } else { "▾" };
+            assert!(text.contains(&format!("│ {marker} Parent\n")), "{text}");
             assert!(
-                text.contains(&format!("│ {marker} · Parent · re Atlas")),
+                text.contains(&format!("│ {marker} Parent · re Atlas")),
                 "{text}"
             );
             for (id, fg) in [
@@ -1276,12 +1276,12 @@ fn only_real_replies_get_rails_with_exact_marker_columns_in_either_view() {
             assert_eq!(
                 v.chat_indicators().collect::<Vec<_>>(),
                 (0..3)
-                    .map(|id| (id, extent(&v, id).start, 2..2 + marker.len()))
+                    .map(|id| (id, extent(&v, id).start, 2..3))
                     .collect::<Vec<_>>()
             );
         }
         v.set_chat_blocks(HashMap::from([(0, false)]));
-        v.snapshot_lines(7); // Unread cannot fit after the gutter.
+        v.snapshot_lines(0); // No terminal cell for the arrow.
         assert_eq!(v.chat_indicators().count(), 0);
     }
 }
@@ -1362,13 +1362,13 @@ fn typed_and_older_prompts_ignore_stale_fold_data_in_either_view() {
             text.contains("\nLiteral task content\n</agent-result>"),
             "{text}"
         );
-        assert_eq!(text.matches("Unread").count(), 1, "{text}");
+        assert_eq!(text.matches("▾").count(), 1, "{text}");
         assert!(!text.contains("Read"), "{text}");
         assert!(v.chat_block_is_selectable(0));
         assert!((1..5).all(|id| !v.chat_block_is_selectable(id)));
         assert_eq!(
             v.chat_indicators().collect::<Vec<_>>(),
-            [(0, extent(&v, 0).start, 2..8)]
+            [(0, extent(&v, 0).start, 2..3)]
         );
     }
 }
@@ -1468,8 +1468,8 @@ fn all_wait_has_separate_tool_chrome_body_and_receipt_hit() {
     v.set_chat_blocks(HashMap::from([(0, None)]));
     let rows = v.snapshot_lines(80);
     assert!(rows[0].to_string().starts_with("  wait ✓"));
-    assert_eq!(rows[1].to_string(), "│ Unread · Atlas · wait result");
-    assert_eq!(v.chat_indicators().collect::<Vec<_>>(), [(0, 1, 2..8)]);
+    assert_eq!(rows[1].to_string(), "│ ▾ Atlas · wait result");
+    assert_eq!(v.chat_indicators().collect::<Vec<_>>(), [(0, 1, 2..3)]);
     assert!(v.visible_copy_rows(10).nth(1).unwrap().cells.is_empty());
     assert!(!plain(&rows).join("\n").contains("Expanded wait detail."));
 
@@ -1491,14 +1491,16 @@ fn all_wait_has_separate_tool_chrome_body_and_receipt_hit() {
     let rows = v.snapshot_lines(80);
     assert_eq!(rows.len(), 2);
     assert!(rows[0].to_string().starts_with("  wait ✓"));
-    assert_eq!(v.chat_indicators().collect::<Vec<_>>(), [(0, 1, 2..6)]);
+    assert_eq!(v.chat_indicators().collect::<Vec<_>>(), [(0, 1, 2..3)]);
     assert!(v.click(0)); // Still selectable, but do not secretly toggle hidden raw output.
     assert!(v.expanded.contains(&0));
     v.set_chat_blocks(HashMap::from([(0, false)]));
     assert!(v.snapshot_lines(80).len() > 2);
     assert!(v.click(0));
     assert_eq!(v.snapshot_lines(80).len(), 3);
-    v.prepare(7);
+    v.prepare(2);
+    assert_eq!(v.chat_indicators().collect::<Vec<_>>(), [(0, 1, 1..2)]);
+    v.prepare(0);
     assert_eq!(v.chat_indicators().count(), 0);
 }
 
@@ -1512,8 +1514,8 @@ fn normalized_reply_receipts_preserve_source_and_response_attribution() {
     general(&mut v, "Demi", "Atlas", false);
     v.set_chat_blocks(HashMap::from([(0, None), (1, Some(true))]));
     let folded = plain(&v.snapshot_lines(60)).join("\n");
-    assert!(folded.contains("Unread · Atlas"), "{folded}");
-    assert!(folded.contains("Read · Demi · re Atlas"), "{folded}");
+    assert!(folded.contains("▾ Atlas"), "{folded}");
+    assert!(folded.contains("▸ Demi · re Atlas"), "{folded}");
     assert!(
         !folded.contains("full response") && !folded.contains("second paragraph"),
         "{folded}"
@@ -1521,7 +1523,7 @@ fn normalized_reply_receipts_preserve_source_and_response_attribution() {
 
     v.set_chat_blocks(HashMap::from([(0, None), (1, Some(false))]));
     let open = plain(&v.snapshot_lines(60)).join("\n");
-    assert!(open.contains("Unread · Demi · re Atlas"), "{open}");
+    assert!(open.contains("▾ Demi · re Atlas"), "{open}");
     assert!(
         open.contains("full response") && open.contains("second paragraph"),
         "{open}"
@@ -1548,8 +1550,8 @@ fn indexed_reply_fallbacks_append_in_quiet_keep_ids_and_never_prove_body_visibil
     v.set_chat_blocks(HashMap::from([(0, None), (fallback_id, Some(false))]));
     general(&mut v, "Parent", "Atlas", false);
     let drawn = plain(&v.snapshot_lines(80)).join("\n");
-    assert!(drawn.contains("Unread · Atlas"), "{drawn}");
-    assert!(drawn.contains("Unread · Atlas · turn 7"), "{drawn}");
+    assert!(drawn.contains("▾ Atlas"), "{drawn}");
+    assert!(drawn.contains("▾ Atlas · turn 7"), "{drawn}");
     assert!(
         drawn.contains("Rich reply unavailable · indexed excerpt"),
         "{drawn}"
@@ -1607,7 +1609,7 @@ fn indexed_reply_fallbacks_append_in_quiet_keep_ids_and_never_prove_body_visibil
     );
     let visible = plain(&v.visible(body_len)).join("\n");
     assert!(visible.contains("first paragraph") && visible.contains("second paragraph"));
-    assert!(!visible.contains("Unread"));
+    assert!(!visible.contains("▾"));
     assert_eq!(v.fully_visible_bodies(body_len - 1).count(), 0);
 
     // The candidate list is independent from positional entries.

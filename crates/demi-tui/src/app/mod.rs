@@ -1007,7 +1007,8 @@ struct App {
     direct: direct::DirectWork,
     chat_header: chat_header::ChatHeader,
     desk: desk::Desk,
-    project_attention: project_attention::ProjectAttention,
+    project_history_gaps: HashSet<AgentId>,
+    terminal_blurred: bool,
     chat: general::Chat,
     board: BoardState,
     artifacts: Artifacts,
@@ -1098,7 +1099,8 @@ impl Default for App {
             direct: direct::DirectWork::default(),
             chat_header: chat_header::ChatHeader::default(),
             desk: desk::Desk::default(),
-            project_attention: project_attention::ProjectAttention::default(),
+            project_history_gaps: HashSet::new(),
+            terminal_blurred: false,
             chat: general::Chat::default(),
             board: BoardState::default(),
             artifacts: Artifacts::default(),
@@ -1678,7 +1680,7 @@ impl App {
         self.hit_rects = HitRects::default();
         self.direct_clear_composer_paint();
         self.begin_desk_update_frame();
-        self.clear_project_paint();
+        self.invalidate_chat_paint();
         self.transcript.frame_images.clear();
         self.transcript.frame_live = None;
         self.chat_header.clear_buttons();
@@ -1754,7 +1756,7 @@ impl App {
         );
         self.draw_direct(frame, direct_pane);
         self.draw_quit_confirmation(frame, area);
-        self.capture_project_frame(frame);
+        self.capture_chat_selection(frame);
     }
 
     fn draw_director_create(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {

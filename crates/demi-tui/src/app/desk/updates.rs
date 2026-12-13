@@ -95,41 +95,37 @@ impl App {
         self.refresh_active_topic(false);
     }
 
-    pub(in crate::app) fn desk_update_count(&self) -> Option<usize> {
+    fn project_updates<'a>(
+        &'a self,
+        root: &'a AgentId,
+    ) -> Option<impl Iterator<Item = &'a ProjectUpdate>> {
         if self.link.state != Link::Up {
             return None;
         }
+        let rows = self.desk.update.cached.get(root)?.as_ref().ok()?;
+        Some(rows.iter().filter(move |update| {
+            &update.scope.director_id == root
+                && self.desk_verified_lead(root, &update.scope.lead_id)
+        }))
+    }
+
+    pub(in crate::app) fn desk_update_count(&self) -> Option<usize> {
         let root = self.desk_root()?;
-        let rows = self.desk.update.cached.get(&root)?.as_ref().ok()?;
-        Some(
-            rows.iter()
-                .filter(|update| self.desk_verified_lead(&root, &update.scope.lead_id))
-                .count(),
-        )
+        Some(self.project_updates(&root)?.count())
     }
 
     fn visible_project_updates(&self) -> impl Iterator<Item = &ProjectUpdate> {
-        self.desk.root.as_ref().into_iter().flat_map(move |root| {
-            self.desk
-                .update
-                .cached
-                .get(root)
-                .into_iter()
-                .filter_map(|result| result.as_ref().ok())
-                .flatten()
-                .filter(move |update| {
-                    &update.scope.director_id == root
-                        && self.desk_verified_lead(root, &update.scope.lead_id)
-                })
-        })
+        self.desk
+            .root
+            .as_ref()
+            .and_then(|root| self.project_updates(root))
+            .into_iter()
+            .flatten()
     }
 
     /// A Desk preview can use an already loaded excerpt only for the same
     /// director, lead and latest delivery. Merely displaying it isn't a receipt.
     pub(super) fn desk_latest_update(&self, lead: &AgentId) -> Option<String> {
-        if self.link.state != Link::Up {
-            return None;
-        }
         let update = self
             .visible_project_updates()
             .find(|u| &u.scope.lead_id == lead)?;
@@ -255,8 +251,11 @@ impl App {
                 }
             }
         }
+        let changed = self.desk.update.cached.get(&root) != Some(&result);
         self.desk.update.cached.insert(root, result);
-        self.invalidate_desk_paint();
+        if changed {
+            self.invalidate_desk_paint();
+        }
     }
 
     pub(super) fn desk_excerpt_loaded(
@@ -283,11 +282,12 @@ impl App {
                 })
                 .ok_or_else(|| "Exact reply is no longer in the latest history page".into())
         });
-        self.desk
-            .update
-            .excerpts
-            .insert((params.lead_id, id), result);
-        self.invalidate_desk_paint();
+        let key = (params.lead_id, id);
+        let changed = self.desk.update.excerpts.get(&key) != Some(&result);
+        self.desk.update.excerpts.insert(key, result);
+        if changed {
+            self.invalidate_desk_paint();
+        }
     }
 
     pub(in crate::app) fn desk_on_updates(&self) -> bool {
@@ -331,7 +331,7 @@ impl App {
 
     fn desk_ack_context(&self) -> bool {
         self.visible
-            && !self.project_attention.terminal_blurred
+            && !self.terminal_blurred
             && self.link.state == Link::Up
             && self.desk_update_keys_active()
     }
@@ -582,10 +582,7 @@ impl App {
                             == 1
                     }) =>
             {
-                self.notice(
-                    Severity::Info,
-                    "Progress acknowledged · Inbox and New unchanged",
-                );
+                self.notice(Severity::Info, "Progress acknowledged · Inbox unchanged");
                 if self.desk.update.detail.as_ref().is_some_and(|opened| {
                     opened.scope.director_id == params.director_id
                         && params.observed.iter().any(|row| {

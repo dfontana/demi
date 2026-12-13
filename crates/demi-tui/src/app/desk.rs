@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
-use demi_protocol::agent::{AgentRow, Role};
+use demi_protocol::agent::{AgentRow, Lifecycle, Role};
 use demi_protocol::ids::{AgentId, DeliveryId, RequestId};
 use demi_protocol::interaction::InteractionRequest;
 use demi_protocol::topics::AckUpdatesParams;
@@ -384,7 +384,6 @@ impl App {
     pub(super) fn open_project_desk(&mut self) {
         let root = self.desk_root();
         if let Some(root) = &root {
-            self.project_replies_changed(root.clone());
             self.refresh_desk_updates(root);
         }
         let row = self
@@ -664,14 +663,21 @@ impl App {
                 ""
             };
             let needs = self.desk_branch_needs_owner(root, &lead);
-            let new = self.lead_has_new(root, &lead);
+            let update = self.desk_latest_update(&lead);
             let gap = self.project_history_incomplete(&lead);
-            let right = match (needs, new, gap) {
-                (true, true, _) => "Inbox · New",
+            let right = match (needs, update.is_some(), gap) {
+                (true, true, _) => "Inbox · Update",
                 (true, false, _) => "Inbox",
-                (false, true, _) => "New",
+                (false, true, _) => "Update",
                 (false, false, true) => "History gap",
                 _ => &state,
+            };
+            // Don't hide the gap when this row also carries decision or
+            // progress cues. Keep the handler at the front of the detail.
+            let right = if gap && (needs || update.is_some()) {
+                format!("{right} !")
+            } else {
+                right.to_owned()
             };
             let mut detail = self.desk_handler(&lead);
             if self.desk_chat_draft_present(&lead) {
@@ -681,20 +687,27 @@ impl App {
                 detail.push_str(" · Topic draft held");
             }
             if gap {
-                detail.push_str(" · ");
-                detail.push_str(super::project_attention::PROJECT_HISTORY_GAP);
+                detail.push_str(" · History incomplete");
             }
             let cue = self
                 .desk_branch_request(root, &lead)
                 .map(desk_request_cue)
                 .or_else(|| needs.then(|| "Open request · check Inbox".into()))
-                .or_else(|| self.desk_latest_update(&lead))
+                .or(update)
                 .or_else(|| {
                     row.last_activity
                         .as_ref()
                         .map(|last| preview_line(&last.summary))
                 })
-                .filter(|cue| !cue.is_empty() && cue != right);
+                .filter(|cue| !cue.is_empty() && cue != &right);
+            // The badge and the lifecycle describe different things. Retain
+            // a non-running state ahead of the excerpt, not in place of the
+            // handler or draft cues on narrow screens.
+            let cue = if right != state && row.lifecycle != Lifecycle::Running {
+                Some(cue.map_or_else(|| state.clone(), |cue| format!("{state} · {cue}")))
+            } else {
+                cue
+            };
             rows.push(
                 Row::new(
                     RowId::Lead(lead),
@@ -1112,7 +1125,7 @@ impl App {
             Paragraph::new(vec![
                 Line::raw(format!("Hide {label} from the active list.")),
                 Line::raw("Work continues. The handler does not change."),
-                Line::raw("Requests stay in Inbox. Drafts and New replies stay with the project."),
+                Line::raw("Requests stay in Inbox. Progress stays in Updates. Drafts stay with the project."),
             ])
             .wrap(ratatui::widgets::Wrap { trim: false }),
             area,
@@ -1315,8 +1328,9 @@ impl App {
         let left_width = width.saturating_sub(right.width() + usize::from(!right.is_empty()));
         let left = super::desk::clip(left, left_width);
         let gap = width.saturating_sub(left.width() + right.width());
-        let badge = match right {
-            "New" | "Inbox · New" | "Inbox" | "Decision" => theme::ATTENTION,
+        let badge = match right.strip_suffix(" !").unwrap_or(right) {
+            "Inbox · Update" | "Inbox" | "Decision" => theme::ATTENTION,
+            "Update" => theme::ACCENT,
             _ => theme::MUTED,
         };
         let line = Line::from(vec![

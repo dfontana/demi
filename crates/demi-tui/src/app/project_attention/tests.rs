@@ -1,9 +1,10 @@
 use super::*;
+use crate::app::OperationError;
 use crate::app::host::Snapshot;
-use crate::app::message::{RecoveryOrigin, Severity};
+use crate::app::message::RecoveryOrigin;
 use crate::worker::{ChatStateRequest, Work, Worker};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton::Left, MouseEventKind};
-use demi_protocol::acp::{ContentChunk, MessageId, TextContent};
+use demi_protocol::acp::{ContentBlock, ContentChunk, MessageId, SessionUpdate, TextContent};
 use demi_protocol::agent::AgentRow;
 use demi_protocol::chat::{
     ChatBlockKind, ChatBlockState, ChatLeadLink, ChatLeadState, ChatState, SetChatBlockSeenParams,
@@ -14,7 +15,7 @@ use demi_protocol::project::{LeadReply, LeadReplyHistoryItem};
 use demi_protocol::transcript::Transcript;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::layout::Position;
+use ratatui::layout::{Position, Rect};
 use serde_json::json;
 use std::sync::mpsc;
 
@@ -67,10 +68,6 @@ fn rich_app(selected: &str) -> App {
     app.sync_editor_agent();
     app.transcript.agent = app.selected.clone();
     app.transcript.hydration = Hydration::Ready(None);
-    app.reconcile_project_attention();
-    assert!(
-        matches!(app.project_work(), Some(Work::NewLeadReplies(root)) if root == "root".into())
-    );
     app
 }
 
@@ -103,13 +100,9 @@ fn painted_marker(app: &mut App, item: u64, word: &str) -> Position {
     assert!(row < usize::from(inner.height));
     let y = inner.y + row as u16;
     let buffer = terminal.backend().buffer();
-    let x = (inner.x..=inner.right() - word.len() as u16)
-        .find(|&x| {
-            word.bytes()
-                .enumerate()
-                .all(|(offset, byte)| buffer[(x + offset as u16, y)].symbol().as_bytes() == [byte])
-        })
-        .expect("marker word visible on the heading");
+    let x = (inner.x..inner.right())
+        .find(|&x| buffer[(x, y)].symbol() == word)
+        .expect("fold arrow visible on the heading");
     Position::new(x, y)
 }
 
@@ -118,31 +111,14 @@ fn pointer(app: &mut App, kind: MouseEventKind, at: Position) {
 }
 
 fn assert_no_chat_write(app: &mut App) {
-    assert!(!matches!(
-        app.project_work(),
-        Some(Work::SetChatBlockSeen(_))
-    ));
-}
-
-fn receipt(app: &mut App) -> SeeLeadRepliesParams {
-    let Some(Work::SeeLeadReplies(params)) = app.project_work() else {
-        panic!("expected exact seen work")
-    };
-    assert_eq!(params.root_id, "root".into());
-    assert_eq!(params.lead_id, "lead".into());
-    params
+    assert!(!matches!(app.chat_work(), Some(Work::SetChatBlockSeen(_))));
 }
 
 fn chat_request(app: &mut App) -> ChatStateRequest {
-    loop {
-        match app.project_work() {
-            Some(Work::ChatState(request)) => return request,
-            Some(Work::NewLeadReplies(root)) => {
-                app.project_new_loaded(root, Ok(vec!["lead".into()]))
-            }
-            _ => panic!("expected chat state"),
-        }
-    }
+    let Some(Work::ChatState(request)) = app.chat_work() else {
+        panic!("expected chat state");
+    };
+    request
 }
 
 fn answer(request: &ChatStateRequest, replies: Vec<LeadReply>) -> ChatState {
@@ -202,10 +178,9 @@ fn chat_baseline(
 }
 
 fn load_unseen(app: &mut App, replies: Vec<LeadReply>) {
-    app.project_new_loaded("root".into(), Ok(vec!["lead".into()]));
     let request = chat_request(app);
     chat_baseline(app, request, replies.clone(), false);
-    if let Some(Work::ChatState(request)) = app.project_work() {
+    if let Some(Work::ChatState(request)) = app.chat_work() {
         // Confirm fallback keys requested by the first response independently.
         chat_baseline(app, request, replies, false);
     }
@@ -219,191 +194,35 @@ fn select_latest(app: &mut App) {
 
 fn explicit(app: &mut App) -> SetChatBlockSeenParams {
     key(app, KeyCode::Enter);
-    let Some(Work::SetChatBlockSeen(action)) = app.project_work() else {
+    let Some(Work::SetChatBlockSeen(action)) = app.chat_work() else {
         panic!("expected exact explicit write");
     };
     action
 }
 
 #[test]
-fn header_and_desk_show_grouped_new_only_on_project_leads() {
-    let mut app = rich_app("root");
-    assert!(!draw(&mut app, 80, 24).contains("New"));
-    app.project_new_loaded(
-        "root".into(),
-        Ok(vec!["lead".into(), "deep".into(), "root".into()]),
-    );
-    let view = draw(&mut app, 80, 24);
-    assert!(view.contains("New · General"));
-    assert!(!view.contains("r read"));
-    key(&mut app, KeyCode::Char(' '));
-    key(&mut app, KeyCode::Char('w'));
-    let view = draw(&mut app, 80, 24);
-    assert!(!view.lines().next().unwrap().contains("New"), "{view}");
-    let new_rows: Vec<_> = view
-        .lines()
-        .skip(1)
-        .filter(|line| line.split_whitespace().last() == Some("New"))
-        .collect();
-    assert_eq!(new_rows.len(), 1, "{view}");
-    assert!(new_rows[0].contains("lead"), "{view}");
-    assert_eq!(app.selected, Some("root".into()));
-    assert!(matches!(app.project_work(), Some(Work::NewLeadReplies(_))));
-}
-
-#[test]
-fn project_pill_shows_new_only_for_the_selected_subtree_or_own_general() {
-    let mut app = rich_app("root");
-    let mut deeper = row("deeper", Some("deep"));
-    deeper.depth = 3;
-    let mut other_deep = row("other-deep", Some("other"));
-    other_deep.depth = 2;
-    app.agents.extend([
-        deeper,
-        row("other", Some("root")),
-        other_deep,
-        row("peer", None),
-        row("peer-lead", Some("peer")),
-        row("orphan", Some("missing")),
-    ]);
-    app.project_new_loaded("root".into(), Ok(vec!["lead".into()]));
-
-    let assert_pill = |app: &mut App, selected: &str, label: &str, new: bool| {
-        app.selected = Some(selected.into());
-        app.sync_editor_agent();
-        app.reconcile_project_attention();
-        for width in [80, 10] {
-            let view = draw(app, width, 24);
-            let header = view.lines().next().unwrap();
-            let pill = match (width, new) {
-                (10, true) => "•▾".into(),
-                (10, false) => "P▾".into(),
-                (_, true) => format!(" New · {label} ▾ "),
-                (_, false) => format!(" {label} ▾ "),
-            };
-            assert!(header.contains(&pill), "{selected} at {width}: {header}");
-            assert_eq!(
-                header.contains("New") || header.contains('•'),
-                new,
-                "{selected} at {width}: {header}"
-            );
-        }
-    };
-
-    for (selected, label, new) in [
-        ("lead", "lead", true),
-        ("deeper", "lead", true),
-        ("other", "other", false),
-        ("other-deep", "other", false),
-        ("root", "General", true),
-        ("peer", "General", false),
-        ("peer-lead", "peer-lead", false),
-        ("orphan", "Desk", false),
-    ] {
-        assert_pill(&mut app, selected, label, new);
-    }
-
-    // The original project cleared, but the sibling still keeps General New.
-    app.project_new_loaded("root".into(), Ok(vec!["other".into()]));
-    assert_pill(&mut app, "deeper", "lead", false);
-    assert_pill(&mut app, "other-deep", "other", true);
-    assert_pill(&mut app, "root", "General", true);
-
-    // Clearing this director's last unread project removes its General New
-    // even when another director still has an unread lead.
-    app.project_new_loaded("peer".into(), Ok(vec!["peer-lead".into()]));
-    app.project_new_loaded("root".into(), Ok(Vec::new()));
-    assert_pill(&mut app, "other", "other", false);
-    assert_pill(&mut app, "root", "General", false);
-    assert_pill(&mut app, "peer", "General", true);
-    assert_pill(&mut app, "orphan", "Desk", false);
-}
-
-#[test]
-fn matching_nontruncated_reply_clears_only_with_a_painted_live_tail() {
+fn focused_reply_and_layout_do_not_queue_passive_work() {
     let mut app = rich_app("lead");
-    with_entries(&mut app, vec![entry("message", "Complete answer")]);
-    load_unseen(
+    with_entries(
         &mut app,
-        vec![reply(
-            1,
-            "settlement",
-            Some("message"),
-            "Complete answer",
-            false,
-        )],
+        vec![entry("message", "Café 結果: complete answer.")],
     );
-    assert!(app.project_work().is_none(), "hydration is not a receipt");
-    app.focus = Focus::Input;
-    draw(&mut app, 80, 24);
-    assert!(app.project_work().is_none(), "the composer is focused");
-    app.focus = Focus::Transcript;
-    key(&mut app, KeyCode::Char(' '));
-    key(&mut app, KeyCode::Char('w'));
-    draw(&mut app, 80, 24);
-    assert!(
-        !matches!(app.project_work(), Some(Work::SeeLeadReplies(_))),
-        "Desk occludes tail"
+    let exact = reply(
+        1,
+        "exact",
+        Some("message"),
+        "Café 結果: complete answer.",
+        false,
     );
-    key(&mut app, KeyCode::Esc);
-    draw(&mut app, 80, 24);
-    assert!(
-        !matches!(app.project_work(), Some(Work::SeeLeadReplies(_))),
-        "closing a Desk view does not automatically mark progress"
-    );
-    for ch in [' ', 'c', 'l'] {
-        key(&mut app, KeyCode::Char(ch));
-    }
-    draw(&mut app, 80, 24);
-    let marked = receipt(&mut app);
-    assert_eq!(marked.ids, ["settlement".into()]);
-    app.project_receipt_done(marked, Ok(()));
-    assert!(
-        app.lead_has_new(&"root".into(), &"lead".into()),
-        "badge reconciles with fresh read, not a guess"
-    );
-    assert!(
-        draw(&mut app, 80, 24).contains("Complete answer"),
-        "passive receipt never folds"
-    );
-    assert!(
-        app.project_attention.rendered.is_none(),
-        "the ack is visible before the reread"
-    );
-    app.project_new_loaded("root".into(), Ok(vec![]));
-    assert!(!app.lead_has_new(&"root".into(), &"lead".into()));
-}
-
-#[test]
-fn live_tail_receipts_require_exact_provenance_and_unobscured_logical_text() {
-    let long = (0..90)
-        .map(|i| format!("answer row {i}"))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    for (body, source, transcript_body, truncated) in [
-        ("same text", Some("different-id"), "same text", false),
-        ("settled text", Some("message"), "streamed text", false),
-        ("same text", None, "same text", false),
-        ("same text", Some("message"), "same text", true),
-        (
-            "[reference](https://example.org)",
-            Some("message"),
-            "[reference](https://example.org)",
-            false,
-        ),
-        ("\n\nSame prose", Some("message"), "\n\nSame prose", false),
-        ("    indented", Some("message"), "    indented", false),
-        ("a\tb", Some("message"), "a\tb", false),
-        (long.as_str(), Some("message"), long.as_str(), false),
-    ] {
-        let mut app = rich_app("lead");
-        with_entries(&mut app, vec![entry("message", transcript_body)]);
-        load_unseen(&mut app, vec![reply(1, "first", source, body, truncated)]);
-        draw(&mut app, 80, 24);
-        assert!(
-            app.project_work().is_none(),
-            "must not mark {source:?} / truncated={truncated}"
-        );
+    load_unseen(&mut app, vec![exact]);
+    for (width, height) in [(40, 22), (54, 28), (80, 24), (120, 24)] {
+        for focus in [Focus::Transcript, Focus::Input] {
+            app.focus = focus;
+            let contents = draw(&mut app, width, height);
+            assert!(contents.contains("▾ lead"), "{contents}");
+            assert!(!contents.contains("New ·") && !contents.contains("• lead"));
+            assert!(app.chat_work().is_none(), "paint must never write");
+        }
     }
 }
 
@@ -425,13 +244,13 @@ fn recent_page_alone_is_not_unique_source_evidence() {
     state.blocks[0].link = None; // Another settlement may exist outside the recent page.
     app.chat_state_loaded(request, Ok(state));
     assert!(draw(&mut app, 80, 24).contains("Short answer"));
-    assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
+    assert_no_chat_write(&mut app);
     select_latest(&mut app);
     assert!(explicit(&mut app).lead_receipt.is_none());
 }
 
 #[test]
-fn a_failed_read_and_an_earlier_visit_do_not_confirm_the_current_message() {
+fn a_failed_load_and_an_earlier_visit_do_not_confirm_the_current_message() {
     let mut app = rich_app("lead");
     with_entries(&mut app, vec![entry("message", "Complete answer")]);
     let previous = chat_request(&mut app);
@@ -452,7 +271,6 @@ fn a_failed_read_and_an_earlier_visit_do_not_confirm_the_current_message() {
         false,
     );
     draw(&mut app, 80, 24);
-    assert!(app.project_attention.rendered.is_none());
     select_latest(&mut app);
     key(&mut app, KeyCode::Enter);
     assert_no_chat_write(&mut app);
@@ -483,7 +301,6 @@ fn mixed_query_uses_only_the_proof_returned_for_each_exact_key() {
         }
         app.chat_state_loaded(request, Ok(state));
         draw(&mut app, 80, 24);
-        assert_eq!(app.project_attention.rendered.is_some(), linked);
         select_latest(&mut app);
         assert_eq!(
             explicit(&mut app).lead_receipt,
@@ -506,7 +323,6 @@ fn changed_snapshot_invalidates_an_unrequested_page_even_if_recent_is_identical(
         chat_baseline(&mut app, request, vec![exact.clone()], false);
     }
     draw(&mut app, 80, 24);
-    assert!(app.project_attention.rendered.is_some());
     app.refresh_chat();
     let request = chat_request(&mut app);
     assert!(!request.params.keys.iter().any(|key| key.id == "message"));
@@ -514,7 +330,6 @@ fn changed_snapshot_invalidates_an_unrequested_page_even_if_recent_is_identical(
     state.lead.as_mut().unwrap().through_turn = 99;
     app.chat_state_loaded(request, Ok(state));
     draw(&mut app, 80, 24);
-    assert!(app.project_attention.rendered.is_none());
     select_latest(&mut app);
     assert!(
         app.pending_heading().is_some(),
@@ -532,24 +347,6 @@ fn changed_snapshot_invalidates_an_unrequested_page_even_if_recent_is_identical(
 }
 
 #[test]
-fn chat_read_revokes_old_tail_paint_when_unique_source_link_disappears() {
-    let mut app = rich_app("lead");
-    with_entries(&mut app, vec![entry("message", "Complete answer")]);
-    let exact = reply(1, "settlement", Some("message"), "Complete answer", false);
-    load_unseen(&mut app, vec![exact.clone()]);
-    app.refresh_chat();
-    let request = chat_request(&mut app);
-    draw(&mut app, 80, 24);
-    assert!(app.project_attention.rendered.is_some());
-    let mut state = answer(&request, vec![exact]);
-    state.blocks[0].link = None;
-    app.chat_state_loaded(request, Ok(state));
-    assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
-    draw(&mut app, 80, 24);
-    assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
-}
-
-#[test]
 fn failed_or_incomplete_refresh_preserves_no_authority_from_the_previous_frame() {
     for failed in [true, false] {
         let mut app = rich_app("lead");
@@ -559,7 +356,6 @@ fn failed_or_incomplete_refresh_preserves_no_authority_from_the_previous_frame()
         app.refresh_chat();
         let request = chat_request(&mut app);
         draw(&mut app, 80, 24);
-        assert!(app.project_attention.rendered.is_some());
         let mut state = answer(&request, vec![exact]);
         state.blocks.clear();
         let result = if failed {
@@ -568,7 +364,6 @@ fn failed_or_incomplete_refresh_preserves_no_authority_from_the_previous_frame()
             Ok(state)
         };
         app.chat_state_loaded(request, result);
-        assert!(app.project_attention.rendered.is_none());
         select_latest(&mut app);
         assert!(app.pending_heading().is_some());
         key(&mut app, KeyCode::Enter);
@@ -577,61 +372,10 @@ fn failed_or_incomplete_refresh_preserves_no_authority_from_the_previous_frame()
 }
 
 #[test]
-fn notice_strip_leaves_a_fully_visible_reply_eligible_for_a_receipt() {
-    let mut app = rich_app("lead");
-    with_entries(&mut app, vec![entry("message", "Complete answer")]);
-    load_unseen(
-        &mut app,
-        vec![reply(
-            1,
-            "settlement",
-            Some("message"),
-            "Complete answer",
-            false,
-        )],
-    );
-    app.notice(Severity::Info, "A wide notification".repeat(8));
-    draw(&mut app, 80, 24);
-    assert!(!app.message.preview().is_empty());
-    assert!(app.message.preview().bottom() <= app.hit_rects.transcript_inner.y);
-    assert_eq!(receipt(&mut app).ids, ["settlement".into()]);
-}
-
-#[test]
-fn directors_picker_discovers_new_in_another_root_without_switching() {
-    let mut app = rich_app("root");
-    app.agents
-        .extend([row("peer", None), row("peer-lead", Some("peer"))]);
-    assert!(
-        app.project_work().is_none(),
-        "other roots are not polled on sight"
-    );
-    draw(&mut app, 80, 24);
-    key(&mut app, KeyCode::Char(' '));
-    key(&mut app, KeyCode::Char('g'));
-    assert!(
-        matches!(app.project_work(), Some(Work::NewLeadReplies(root)) if root == "peer".into())
-    );
-    app.project_new_loaded("peer".into(), Ok(vec!["peer-lead".into()]));
-    assert!(
-        matches!(app.project_work(), Some(Work::NewLeadReplies(root)) if root == "root".into())
-    );
-    app.project_new_loaded("root".into(), Ok(Vec::new()));
-    assert!(
-        draw(&mut app, 80, 24)
-            .lines()
-            .any(|line| line.contains("peer") && line.contains(" New"))
-    );
-    assert_eq!(app.selected, Some("root".into()));
-    assert!(app.project_work().is_none());
-}
-
-#[test]
 fn early_enter_requires_a_new_action_on_the_confirmed_heading() {
     use ratatui::style::Modifier;
     let mut app = rich_app("root");
     with_entries(&mut app, vec![entry("exact", "A paged reply")]);
-    app.project_new_loaded("root".into(), Ok(vec![]));
     let request = chat_request(&mut app);
     select_latest(&mut app);
 
@@ -644,7 +388,7 @@ fn early_enter_requires_a_new_action_on_the_confirmed_heading() {
             inner.y + (view.chat_heading_row(view.focused.unwrap()).unwrap() - view.scroll) as u16;
         let buffer = terminal.backend().buffer();
         let x = (inner.x..inner.right())
-            .find(|&x| buffer[(x, y)].symbol() == "U")
+            .find(|&x| buffer[(x, y)].symbol() == "▾")
             .unwrap();
         ((x - inner.x, y - inner.y), buffer[(x, y)].modifier)
     };
@@ -667,7 +411,7 @@ fn early_enter_requires_a_new_action_on_the_confirmed_heading() {
 }
 
 #[test]
-fn explicit_read_folds_after_confirmation_and_unread_survives_blur() {
+fn explicit_fold_applies_after_confirmation_and_can_expand_after_blur() {
     let mut app = rich_app("lead");
     with_entries(&mut app, vec![entry("message", "Complete answer")]);
     load_unseen(
@@ -699,9 +443,8 @@ fn explicit_read_folds_after_confirmation_and_unread_survives_blur() {
     assert!(!params.seen);
     app.chat_seen_done(params, Ok(()));
     assert!(draw(&mut app, 80, 24).contains("Complete answer"));
-    app.rearm_project_tail();
     draw(&mut app, 80, 24);
-    assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
+    assert_no_chat_write(&mut app);
 }
 
 #[test]
@@ -724,17 +467,17 @@ fn painted_marker_click_from_composer_targets_its_exact_block_and_receipt() {
     app.focus = Focus::Input;
     app.transcript.view.focused = Some(1);
     app.editor.paste("unfinished draft");
-    let marker = painted_marker(&mut app, 0, "Unread");
+    let marker = painted_marker(&mut app, 0, "▾");
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     assert_eq!(app.focus, Focus::Input);
     assert_no_chat_write(&mut app);
     // The event loop may draw another identical frame while the button is held.
-    assert_eq!(painted_marker(&mut app, 0, "Unread"), marker);
+    assert_eq!(painted_marker(&mut app, 0, "▾"), marker);
     pointer(&mut app, MouseEventKind::Up(Left), marker);
     // A busy worker can leave the exact request queued through another repaint.
-    assert_eq!(painted_marker(&mut app, 0, "Unread"), marker);
-    let Some(Work::SetChatBlockSeen(read)) = app.project_work() else {
-        panic!("expected the marker's exact durable Read request");
+    assert_eq!(painted_marker(&mut app, 0, "▾"), marker);
+    let Some(Work::SetChatBlockSeen(read)) = app.chat_work() else {
+        panic!("expected the marker's exact durable collapse request");
     };
     assert_eq!(app.focus, Focus::Transcript);
     assert_eq!(app.transcript.view.focused, Some(0));
@@ -746,12 +489,12 @@ fn painted_marker_click_from_composer_targets_its_exact_block_and_receipt() {
     assert!(read.seen);
     assert!(draw(&mut app, 80, 24).contains("First answer"));
     app.chat_seen_done(read.clone(), Ok(()));
-    let marker = painted_marker(&mut app, 0, "Read");
+    let marker = painted_marker(&mut app, 0, "▸");
     assert!(!draw(&mut app, 80, 24).contains("First answer"));
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     pointer(&mut app, MouseEventKind::Up(Left), marker);
-    let Some(Work::SetChatBlockSeen(unread)) = app.project_work() else {
-        panic!("expected the marker's exact durable Unread request");
+    let Some(Work::SetChatBlockSeen(unread)) = app.chat_work() else {
+        panic!("expected the marker's exact durable expand request");
     };
     assert_eq!(
         unread,
@@ -767,10 +510,10 @@ fn painted_marker_click_from_composer_targets_its_exact_block_and_receipt() {
 #[test]
 fn painted_marker_drag_and_adjacent_heading_do_not_write() {
     let mut app = rich_app("deep");
-    with_entries(&mut app, vec![entry("message", "Body containing Unread")]);
+    with_entries(&mut app, vec![entry("message", "Body containing ▾")]);
     load_unseen(&mut app, vec![]);
-    let marker = painted_marker(&mut app, 0, "Unread");
-    let heading = Position::new(marker.x + 6, marker.y);
+    let marker = painted_marker(&mut app, 0, "▾");
+    let heading = Position::new(marker.x + 2, marker.y);
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     pointer(&mut app, MouseEventKind::Drag(Left), heading);
     pointer(&mut app, MouseEventKind::Up(Left), marker);
@@ -779,7 +522,7 @@ fn painted_marker_drag_and_adjacent_heading_do_not_write() {
     pointer(&mut app, MouseEventKind::Up(Left), heading);
     assert_eq!(app.transcript.view.focused, Some(0));
     assert_no_chat_write(&mut app);
-    assert!(draw(&mut app, 80, 24).contains("Body containing Unread"));
+    assert!(draw(&mut app, 80, 24).contains("Body containing ▾"));
     assert!(
         explicit(&mut app).seen,
         "existing Enter action remains available"
@@ -794,19 +537,19 @@ fn painted_marker_press_is_not_retargeted_after_exact_receipt_changes() {
         &mut app,
         vec![reply(1, "one", Some("message"), "Same answer", false)],
     );
-    let marker = painted_marker(&mut app, 0, "Unread");
+    let marker = painted_marker(&mut app, 0, "▾");
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     app.refresh_chat();
     load_unseen(
         &mut app,
         vec![reply(2, "two", Some("message"), "Same answer", false)],
     );
-    assert_eq!(painted_marker(&mut app, 0, "Unread"), marker);
+    assert_eq!(painted_marker(&mut app, 0, "▾"), marker);
     pointer(&mut app, MouseEventKind::Up(Left), marker);
     assert_no_chat_write(&mut app);
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     pointer(&mut app, MouseEventKind::Up(Left), marker);
-    let Some(Work::SetChatBlockSeen(read)) = app.project_work() else {
+    let Some(Work::SetChatBlockSeen(read)) = app.chat_work() else {
         panic!("expected fresh click to target the newly painted receipt");
     };
     assert_eq!(read.lead_receipt, Some("two".into()));
@@ -820,13 +563,13 @@ fn queued_painted_marker_does_not_revive_after_layout_invalidation() {
         &mut app,
         vec![reply(1, "one", Some("message"), "Same answer", false)],
     );
-    let marker = painted_marker(&mut app, 0, "Unread");
+    let marker = painted_marker(&mut app, 0, "▾");
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     pointer(&mut app, MouseEventKind::Up(Left), marker);
     // History evidence can invalidate paint while the request is still queued.
     // Even if the same word/params reappear, only a new click can request it.
     app.note_project_gap(&"lead".into());
-    assert_eq!(painted_marker(&mut app, 0, "Unread"), marker);
+    assert_eq!(painted_marker(&mut app, 0, "▾"), marker);
     assert_no_chat_write(&mut app);
 }
 
@@ -835,11 +578,11 @@ fn painted_marker_requires_uninterrupted_focus_and_unobscured_layout() {
     let mut app = rich_app("deep");
     with_entries(&mut app, vec![entry("message", "Body")]);
     load_unseen(&mut app, vec![]);
-    let marker = painted_marker(&mut app, 0, "Unread");
+    let marker = painted_marker(&mut app, 0, "▾");
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     app.project_terminal_focus(false);
     app.project_terminal_focus(true);
-    painted_marker(&mut app, 0, "Unread");
+    painted_marker(&mut app, 0, "▾");
     pointer(&mut app, MouseEventKind::Up(Left), marker);
     assert_no_chat_write(&mut app);
 
@@ -849,18 +592,18 @@ fn painted_marker_requires_uninterrupted_focus_and_unobscured_layout() {
     pointer(&mut app, MouseEventKind::Up(Left), marker);
     assert_no_chat_write(&mut app);
 
-    let marker = painted_marker(&mut app, 0, "Unread");
+    let marker = painted_marker(&mut app, 0, "▾");
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     app.hit_rects.slash_popup = Some((Rect::new(marker.x, marker.y, 6, 1), 0));
     pointer(&mut app, MouseEventKind::Up(Left), marker);
     assert_no_chat_write(&mut app);
 
-    let marker = painted_marker(&mut app, 0, "Unread");
+    let marker = painted_marker(&mut app, 0, "▾");
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     app.help = true;
     pointer(&mut app, MouseEventKind::Up(Left), marker);
     app.help = false;
-    painted_marker(&mut app, 0, "Unread");
+    painted_marker(&mut app, 0, "▾");
     pointer(&mut app, MouseEventKind::Up(Left), marker);
     assert_no_chat_write(&mut app);
 }
@@ -897,7 +640,7 @@ fn reaped_child_keeps_its_fold_but_cannot_reuse_stale_marker_paint() {
     assert_eq!(state.blocks[0].key.kind, ChatBlockKind::ChildTool);
     state.blocks[0].seen = Some(true);
     app.chat_state_loaded(request, Ok(state));
-    let marker = painted_marker(&mut app, 0, "Read");
+    let marker = painted_marker(&mut app, 0, "▸");
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     app.apply_snapshot(Ok(Snapshot {
         agents: vec![row("root", None), row("lead", Some("root"))],
@@ -909,13 +652,13 @@ fn reaped_child_keeps_its_fold_but_cannot_reuse_stale_marker_paint() {
     assert_eq!(app.chat.keys[&0].id, "wait-call");
     let text = draw(&mut app, 80, 24);
     assert!(
-        text.contains("Read · Child deep") && !text.contains("Child result body"),
+        text.contains("▸ Child deep") && !text.contains("Child result body"),
         "{text}"
     );
-    let marker = painted_marker(&mut app, 0, "Read");
+    let marker = painted_marker(&mut app, 0, "▸");
     pointer(&mut app, MouseEventKind::Down(Left), marker);
     pointer(&mut app, MouseEventKind::Up(Left), marker);
-    let Some(Work::SetChatBlockSeen(params)) = app.project_work() else {
+    let Some(Work::SetChatBlockSeen(params)) = app.chat_work() else {
         panic!("newly painted marker must toggle the same historical fold");
     };
     assert_eq!(params.id, AgentId::from("lead"));
@@ -945,7 +688,7 @@ fn chat_header_names_the_current_mode_after_a_preference_change() {
 
             key(&mut app, KeyCode::Char(' '));
             key(&mut app, KeyCode::Char('v'));
-            let Some(Work::SetChatPresentation(view)) = app.project_work() else {
+            let Some(Work::SetChatPresentation(view)) = app.chat_work() else {
                 panic!("expected view update");
             };
             assert_eq!(view.id, selected.into());
@@ -982,7 +725,7 @@ fn composer_presentation_keeps_draft_history_and_transcript_reading_state() {
     key(&mut app, KeyCode::Char('v'));
     assert!(app.quit_confirmation.is_some() && app.leader.is_none());
     assert!(!matches!(
-        app.project_work(),
+        app.chat_work(),
         Some(Work::SetChatPresentation(_))
     ));
     key(&mut app, KeyCode::Esc);
@@ -990,7 +733,7 @@ fn composer_presentation_keeps_draft_history_and_transcript_reading_state() {
     for (all, label) in [(true, "All"), (false, "Quiet")] {
         key(&mut app, KeyCode::Char(' '));
         key(&mut app, KeyCode::Char('v'));
-        let Some(Work::SetChatPresentation(view)) = app.project_work() else {
+        let Some(Work::SetChatPresentation(view)) = app.chat_work() else {
             panic!("expected view update from the Normal composer");
         };
         assert_eq!(view.id, "deep".into());
@@ -1019,7 +762,7 @@ fn composer_presentation_keeps_draft_history_and_transcript_reading_state() {
 }
 
 #[test]
-fn missing_source_is_labeled_literal_and_requires_an_explicit_receipt() {
+fn missing_source_is_labeled_literal_and_requires_an_explicit_fold() {
     let mut app = rich_app("lead");
     app.note_project_gap(&"lead".into());
     app.refresh_chat();
@@ -1047,7 +790,7 @@ fn missing_source_is_labeled_literal_and_requires_an_explicit_receipt() {
     let contents = draw(&mut app, 80, 24);
     assert!(contents.contains("indexed excerpt (truncated)"));
     assert!(contents.contains("**indexed only**"));
-    assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
+    assert_no_chat_write(&mut app);
     select_latest(&mut app);
     let mark = explicit(&mut app);
     assert_eq!(mark.key.kind, ChatBlockKind::Settlement);
@@ -1083,10 +826,7 @@ fn ambiguous_source_id_never_gets_a_write_or_duplicate_indexed_copy() {
     assert_eq!(contents.matches("Identical answer").count(), 1);
     assert!(contents.contains("Other part"));
     key(&mut app, KeyCode::Enter);
-    assert!(!matches!(
-        app.project_work(),
-        Some(Work::SetChatBlockSeen(_) | Work::SeeLeadReplies(_))
-    ));
+    assert!(!matches!(app.chat_work(), Some(Work::SetChatBlockSeen(_))));
 }
 
 #[test]
@@ -1101,7 +841,7 @@ fn enter_without_a_state_baseline_only_reloads_and_never_replays() {
     chat_baseline(&mut app, request, vec![], false);
     draw(&mut app, 80, 24);
     assert!(
-        app.project_work().is_none(),
+        app.chat_work().is_none(),
         "the earlier Enter must not replay"
     );
     assert!(explicit(&mut app).seen);
@@ -1120,7 +860,7 @@ fn unfinished_assistant_is_not_folded_before_its_exact_settlement_exists() {
     load_unseen(&mut app, vec![]);
     select_latest(&mut app);
     key(&mut app, KeyCode::Enter);
-    assert!(app.project_work().is_none());
+    assert!(app.chat_work().is_none());
 
     let lead = app
         .agents
@@ -1145,7 +885,7 @@ fn unfinished_assistant_is_not_folded_before_its_exact_settlement_exists() {
 }
 
 #[test]
-fn stale_refusal_refreshes_the_link_but_does_not_replay_the_read_choice() {
+fn stale_refusal_refreshes_the_link_but_does_not_replay_the_fold_choice() {
     let mut app = rich_app("lead");
     app.editor.set_text("keep this draft");
     with_entries(&mut app, vec![entry("message", "Complete answer")]);
@@ -1162,10 +902,12 @@ fn stale_refusal_refreshes_the_link_but_does_not_replay_the_read_choice() {
     );
     assert!(app.notice_text().contains("refused: stale lead receipt"));
     assert!(app.issue_origins().next().is_none());
-    assert!(app.lead_has_new(&"root".into(), &"lead".into()));
     draw(&mut app, 80, 24);
     key(&mut app, KeyCode::Enter);
-    assert!(app.notice_text().contains("Refreshing message read state"));
+    assert!(
+        app.notice_text()
+            .contains("Checking whether this reply is collapsed")
+    );
     let request = chat_request(&mut app);
     chat_baseline(
         &mut app,
@@ -1177,44 +919,6 @@ fn stale_refusal_refreshes_the_link_but_does_not_replay_the_read_choice() {
     assert_no_chat_write(&mut app);
     assert_eq!(explicit(&mut app).lead_receipt, Some("new".into()));
     assert_eq!(app.editor.text(), "keep this draft");
-}
-
-#[test]
-fn passive_receipt_failure_never_rearms_the_attempted_reply() {
-    for unconfirmed in [false, true] {
-        let mut app = rich_app("lead");
-        let replies = vec![reply(
-            1,
-            "answer",
-            Some("message"),
-            "Complete answer",
-            false,
-        )];
-        with_entries(&mut app, vec![entry("message", "Complete answer")]);
-        load_unseen(&mut app, replies.clone());
-        draw(&mut app, 80, 24);
-        let submitted = receipt(&mut app);
-        let result = if unconfirmed {
-            Err(OperationError::Unconfirmed("connection closed".into()))
-        } else {
-            Err(OperationError::Refused("stale receipt".into()))
-        };
-        app.project_receipt_done(submitted, result);
-        assert!(app.lead_has_new(&"root".into(), &"lead".into()));
-        assert!(app.notice_text().contains(if unconfirmed {
-            "not confirmed"
-        } else {
-            "refused"
-        }));
-        assert_eq!(
-            app.issue_origins().next().cloned(),
-            unconfirmed.then(|| RecoveryOrigin::Mutation("seen receipt", "lead".into()))
-        );
-        let request = chat_request(&mut app);
-        chat_baseline(&mut app, request, replies, false);
-        draw(&mut app, 80, 24);
-        assert!(!matches!(app.project_work(), Some(Work::SeeLeadReplies(_))));
-    }
 }
 
 #[test]
@@ -1251,9 +955,9 @@ fn a_dead_command_worker_retires_a_queued_chat_view_change() {
 }
 
 #[test]
-fn chat_mailbox_rejection_is_not_attempted_for_any_of_the_three_writes() {
+fn chat_mailbox_rejection_is_not_attempted_for_either_write() {
     for full in [false, true] {
-        for operation in ["read state", "chat view", "seen receipt"] {
+        for operation in ["fold state", "chat view"] {
             let mut app = rich_app("lead");
             app.editor.set_text("keep this draft");
             with_entries(&mut app, vec![entry("message", "Complete answer")]);
@@ -1271,7 +975,7 @@ fn chat_mailbox_rejection_is_not_attempted_for_any_of_the_three_writes() {
             app.commands_due = false;
             draw(&mut app, 80, 24);
             match operation {
-                "read state" => {
+                "fold state" => {
                     select_latest(&mut app);
                     key(&mut app, KeyCode::Enter);
                 }
@@ -1279,7 +983,6 @@ fn chat_mailbox_rejection_is_not_attempted_for_any_of_the_three_writes() {
                     key(&mut app, KeyCode::Char(' '));
                     key(&mut app, KeyCode::Char('v'));
                 }
-                "seen receipt" => {}
                 _ => unreachable!(),
             }
             let (commands, receiver) = mpsc::sync_channel(1);
@@ -1298,18 +1001,13 @@ fn chat_mailbox_rejection_is_not_attempted_for_any_of_the_three_writes() {
                 "{notice}"
             );
             assert!(app.issue_origins().next().is_none());
-            assert!(app.lead_has_new(&"root".into(), &"lead".into()));
             assert!(!app.chat_layout_write_pending());
             assert!(!app.chat_all_activity());
             assert_eq!(app.editor.text(), "keep this draft");
             draw(&mut app, 80, 24);
             assert!(!matches!(
-                app.project_work(),
-                Some(
-                    Work::SetChatBlockSeen(_)
-                        | Work::SetChatPresentation(_)
-                        | Work::SeeLeadReplies(_)
-                )
+                app.chat_work(),
+                Some(Work::SetChatBlockSeen(_) | Work::SetChatPresentation(_))
             ));
         }
     }
@@ -1332,16 +1030,13 @@ fn modal_or_lost_focus_wins_and_uncertain_explicit_write_is_not_retried() {
     select_latest(&mut app);
     app.project_terminal_focus(false);
     key(&mut app, KeyCode::Enter);
-    assert!(app.project_work().is_none());
+    assert!(app.chat_work().is_none());
     app.project_terminal_focus(true);
     draw(&mut app, 80, 24);
     key(&mut app, KeyCode::Char('?'));
     draw(&mut app, 80, 24);
     key(&mut app, KeyCode::Enter);
-    assert!(!matches!(
-        app.project_work(),
-        Some(Work::SetChatBlockSeen(_))
-    ));
+    assert!(!matches!(app.chat_work(), Some(Work::SetChatBlockSeen(_))));
     app.help = false;
     draw(&mut app, 80, 24);
     let params = explicit(&mut app);
@@ -1351,7 +1046,7 @@ fn modal_or_lost_focus_wins_and_uncertain_explicit_write_is_not_retried() {
     );
     assert_eq!(
         app.issue_origins().next(),
-        Some(&RecoveryOrigin::Mutation("read state", "lead".into()))
+        Some(&RecoveryOrigin::Mutation("fold state", "lead".into()))
     );
     let request = chat_request(&mut app);
     chat_baseline(
@@ -1367,5 +1062,5 @@ fn modal_or_lost_focus_wins_and_uncertain_explicit_write_is_not_retried() {
         false,
     );
     draw(&mut app, 80, 24);
-    assert!(app.project_work().is_none());
+    assert!(app.chat_work().is_none());
 }

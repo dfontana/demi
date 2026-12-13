@@ -27,7 +27,6 @@ use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, Tran
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
-use demi_protocol::project::{self, NewLeadRepliesParams, SeeLeadRepliesParams};
 use demi_tui::{
     BoardRead, BoardReadResult, OperationError, OperationResult, TreeOperation, TreeReceipt,
 };
@@ -96,15 +95,6 @@ fn require_owner_authority(client: &Client, paths: &Paths) -> CallResult<()> {
     if inherited_agent_id(paths).is_some() || !client.has_capability(AUTHORITY_CAPABILITY) {
         return Err(CallError::not_attempted(
             "Owner project authority unavailable on this connection",
-        ));
-    }
-    Ok(())
-}
-
-fn require_lead_replies(client: &Client) -> CallResult<()> {
-    if !client.has_capability(project::CAPABILITY) {
-        return Err(CallError::not_attempted(
-            "Lead reply attention unavailable (daemon does not advertise project.lead-replies.v1)",
         ));
     }
     Ok(())
@@ -413,19 +403,6 @@ impl demi_tui::Host for TuiHost {
         })
     }
 
-    fn new_lead_replies(&mut self, root_id: &AgentId) -> Result<Vec<AgentId>> {
-        self.rpc(|c| {
-            require_lead_replies(c)?;
-            c.request(
-                demi_protocol::daemon::method::PROJECT_NEW_LEAD_REPLIES,
-                &NewLeadRepliesParams {
-                    root_id: root_id.clone(),
-                },
-                "decode new lead replies",
-            )
-        })
-    }
-
     fn desk_read(&mut self, request: demi_tui::DeskRead) -> Result<demi_tui::DeskReadResult> {
         use demi_protocol::daemon::method::*;
         use demi_tui::{DeskRead as Q, DeskReadResult as R};
@@ -496,7 +473,7 @@ impl demi_tui::Host for TuiHost {
             c.request::<_, demi_protocol::daemon::Empty>(
                 demi_protocol::daemon::method::CHAT_SET_BLOCK_SEEN,
                 &params,
-                "decode message read state",
+                "decode message fold state",
             )
             .map(drop)
         })
@@ -509,18 +486,6 @@ impl demi_tui::Host for TuiHost {
                 demi_protocol::daemon::method::CHAT_SET_PRESENTATION,
                 &params,
                 "decode chat presentation",
-            )
-            .map(drop)
-        })
-    }
-
-    fn see_lead_replies(&mut self, params: SeeLeadRepliesParams) -> OperationResult<()> {
-        self.operation(|c| {
-            require_lead_replies(c)?;
-            c.request::<_, demi_protocol::daemon::Empty>(
-                demi_protocol::daemon::method::PROJECT_SEE_LEAD_REPLIES,
-                &params,
-                "decode lead reply receipt",
             )
             .map(drop)
         })

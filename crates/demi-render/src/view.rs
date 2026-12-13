@@ -2,8 +2,8 @@
 //! Prewrapped lines and placed item ranges map each screen row to the cached render.
 use crate::graphics::{Gfx, Kitty, Placement};
 use crate::model::{Item, ItemBody, ItemId, Level};
-pub use crate::project::GeneralLink;
 use crate::project::{self, Activity, Groups, Projection, Scope, SourceIndex};
+pub use crate::project::{GeneralLink, fold_marker};
 use crate::selection::{CopyRow, Row, selected_text_from};
 use crate::theme;
 use crate::wrap::{truncate, wrap_rows, wrap_rows_indent};
@@ -142,7 +142,7 @@ pub struct TranscriptView {
     director_conversation: bool,
     coordination_labels: HashMap<AgentId, String>,
     /// Durable chat state keyed by item ID; outer presence means selectable,
-    /// `Some(true)` means seen/folded and `Some(false)` means deliberately unread/open.
+    /// `Some(true)` means collapsed and `Some(false)` means explicitly expanded.
     /// `None` is mapped but untouched, preserving native/local expansion state.
     chat_blocks: HashMap<ItemId, Option<bool>>,
     /// Presentation-only indexed excerpts appended after normalized items in Quiet.
@@ -203,9 +203,8 @@ fn indented(lines: Vec<Row>, indent: usize) -> Vec<Row> {
 }
 
 fn chat_heading(label: &str, seen: bool, width: usize) -> Row {
-    let (marker, style) = project::receipt_marker(seen);
     Row::image(truncate(
-        Line::styled(format!("{marker} · {label}"), style),
+        Line::styled(format!("{} {label}", fold_marker(seen)), theme::MUTED),
         width,
     ))
 }
@@ -226,13 +225,13 @@ fn native_chat_speaker(item: &Item) -> &str {
     }
 }
 
-/// The generated receipt heading may be truncated or may wrap. Never make a
+/// The generated fold heading may be truncated or may wrap. Never make a
 /// clipped marker (or any part of a speaker label, gutter or body) actionable.
 fn indicator_columns(
     rendered: &project::RenderedRows,
     seen: Option<Option<bool>>,
 ) -> Option<std::ops::Range<usize>> {
-    let (marker, _) = project::receipt_marker(seen?.unwrap_or(false));
+    let marker = fold_marker(seen?.unwrap_or(false));
     let start = rendered.gutter.as_ref().map_or(0, |gutter| gutter.end);
     // Projected headings prepend one gutter span. Never inspect the tool
     // chrome or any transcript body text for a badge.
@@ -247,7 +246,7 @@ fn indicator_columns(
     marker
         .chars()
         .all(|c| cells.next() == Some(c))
-        .then_some(start..start + marker.len())
+        .then_some(start..start + 1)
 }
 
 fn render_item(
@@ -259,8 +258,12 @@ fn render_item(
 ) -> project::RenderedRows {
     let seen = chat_state.map(|state| state.unwrap_or(false));
     let heading = if let ItemBody::IndexedExcerpt { label, .. } = &item.body {
-        let (marker, style) = project::receipt_marker(seen.unwrap_or(false));
-        let mut heading = Line::styled(format!("{marker} · {label} "), style);
+        let label = seen.map_or_else(
+            || format!("{label} "),
+            |folded| format!("{} {label} ", fold_marker(folded)),
+        );
+        let style = theme::MUTED;
+        let mut heading = Line::styled(label, style);
         heading.spans.push(Span::styled(
             "━".repeat(width.saturating_sub(heading.width())),
             style,
@@ -517,9 +520,9 @@ impl TranscriptView {
         self.general.as_ref().map(|scope| &scope.leads)
     }
 
-    /// Supply durable user-seen state for chat blocks. Both `HashMap<ItemId, bool>`
-    /// and `HashMap<ItemId, Option<bool>>` are accepted: `true` means seen/folded,
-    /// `false` means deliberately unread/open, and `None` means untouched while
+    /// Supply durable fold state for chat blocks. Both `HashMap<ItemId, bool>`
+    /// and `HashMap<ItemId, Option<bool>>` are accepted: `true` means collapsed,
+    /// `false` means explicitly expanded, and `None` means untouched while
     /// retaining native/local expansion. Key presence makes the block selectable.
     pub fn set_chat_blocks<V>(&mut self, blocks: HashMap<ItemId, V>)
     where
@@ -821,7 +824,7 @@ impl TranscriptView {
         self.placed.iter().find(|p| p.id == id).map(|p| p.start)
     }
 
-    /// The row a keyboard receipt action targets, not an enclosing tool header.
+    /// The row a keyboard fold action targets, not an enclosing tool header.
     pub fn chat_heading_row(&self, id: ItemId) -> Option<usize> {
         self.placed
             .iter()
@@ -969,7 +972,7 @@ impl TranscriptView {
         }
     }
 
-    /// Click a mapped message to select it without changing its read state.
+    /// Click a mapped message to select it without changing its fold.
     /// Bare tool chrome (including All's verified wait) expands locally.
     pub fn click(&mut self, y: usize) -> bool {
         match self.hit(y) {

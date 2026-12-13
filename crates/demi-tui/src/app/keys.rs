@@ -840,7 +840,7 @@ impl App {
             A::Quit => self.key_open_exit(),
             A::Latest => {
                 if !self.jump_topic_to_latest() {
-                    self.rearm_project_tail();
+                    self.project_layout_only();
                     self.transcript.view.focused = None;
                     self.transcript.view.scroll = self.transcript.previous_max;
                     self.dirty = true;
@@ -914,7 +914,8 @@ impl App {
     fn transcript_key(&mut self, key: KeyEvent) {
         match key.code {
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
-                self.rearm_project_tail();
+                self.project_layout_only();
+                self.dirty = true;
                 self.transcript.view.scroll = self.transcript.view.scroll.saturating_add(1)
             }
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.scroll_up(1),

@@ -277,11 +277,8 @@ impl App {
                     let column = usize::from(x - self.hit_rects.transcript_inner.x);
                     let selectable = rows.get(row).is_some_and(|r| r.contains(column));
                     let indicator = self.press_chat_indicator(at);
-                    if indicator.is_some() {
-                        // Do not change focus (and possibly reflow the pane) before
-                        // this marker has a matching release. No passive receipt either.
-                        self.suppress_layout_receipts();
-                    } else {
+                    // A fold marker keeps focus and layout until a matching release.
+                    if indicator.is_none() {
                         self.project_layout_only();
                         self.focus = Focus::Transcript;
                     }
@@ -306,7 +303,7 @@ impl App {
                     if delta < 0 {
                         self.scroll_up(delta.unsigned_abs());
                     } else {
-                        self.rearm_project_tail();
+                        self.project_layout_only();
                         self.transcript.view.scroll =
                             self.transcript.view.scroll.saturating_add_signed(delta);
                     }
