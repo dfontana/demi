@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 
-use super::{App, Focus, TreeOperation, board};
+use super::{App, Focus, TreeOperation, board, keys::StashTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeaderMenu {
@@ -46,6 +46,7 @@ struct TargetRow {
 pub(super) struct LeaderState {
     pub(super) menu: LeaderMenu,
     pub(super) anchor: LeaderAnchor,
+    pub(super) stash_target: Option<StashTarget>,
     pub(super) notice: Option<String>,
     pub(super) scroll: u16,
     pub(super) hint: Option<String>,
@@ -116,7 +117,7 @@ impl LeaderMenu {
             Self::Chat => "Space c · Chat",
             Self::Project => "Space p · Project",
             Self::Boards => "Space b · Boards",
-            Self::Agent => "Space o · Agent",
+            Self::Agent => "Space a · Agent",
             Self::Tree => "Space t · Tree",
         }
     }
@@ -127,7 +128,7 @@ impl LeaderMenu {
             Self::Chat => "c",
             Self::Project => "p",
             Self::Boards => "b",
-            Self::Agent => "o",
+            Self::Agent => "a",
             Self::Tree => "t",
         }
     }
@@ -148,7 +149,7 @@ impl LeaderMenu {
             B::new('c', Action::Open(LeaderMenu::Chat), "Chat ›"),
             B::new('p', Action::Open(LeaderMenu::Project), "Project ›"),
             B::new('b', Action::Open(LeaderMenu::Boards), "Boards ›"),
-            B::new('o', Action::Open(LeaderMenu::Agent), "Agent ›"),
+            B::new('a', Action::Open(LeaderMenu::Agent), "Agent ›"),
             B::new('t', Action::Open(LeaderMenu::Tree), "Tree ›"),
             B::new('q', Action::Quit, "Quit TUI…"),
         ];
@@ -456,8 +457,8 @@ impl App {
                     ("Enter", "Send · auto"),
                     ("Alt+Enter", "Follow-up"),
                     ("Alt+↑", "Recall your queue"),
-                    ("Alt+⇧+s", "Stash / restore"),
-                    ("Alt+Ctrl+s", "Same stash"),
+                    ("Space c s", "Stash / restore now · Normal"),
+                    ("Alt+⇧+s · Alt+Ctrl+s", "Same stash"),
                     ("/ · @", "Commands / paths"),
                     ("Tab", "Complete / or @ when shown"),
                     ("Esc", "Leave current layer"),
@@ -516,6 +517,9 @@ impl App {
     pub(super) fn draw_current_help(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
         let (context, keys) = self.help_context();
         let mut entries = keys.to_vec();
+        if self.focus == Focus::Input && self.chat_presentation_available() {
+            entries.push(("Space v", "Show Quiet / All"));
+        }
         if !self.key_desk_is_open() && !matches!(self.focus, Focus::Board | Focus::Artifacts) {
             entries.extend([("Tab / Shift+Tab", "Next / previous focus")]);
         }

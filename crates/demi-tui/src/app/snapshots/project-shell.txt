@@ -24,9 +24,9 @@ ctx 42k/200k · 21%  $3.4217 · thinking
 
 
 
- Demi thinking · 2 workers ───────────────────────────
+ Demi thinking · 2 workers ╼━●────────────────────────
 Which readers still use total?
- INSERT   Enter send  Alt+↵ follow-up  Esc normal
+ INSERT   Enter send  Esc normal              MCP 2 on
 ==== usage details 54x28 ====
  Demi ▾   General ▾                          ◆ Inbox 1
 To Demi  openai/gpt-6.3-astra:high               Quiet
@@ -53,7 +53,7 @@ ctx 42k/200k · 21%  $3.4217 · thinking
 
 
  Esc back · view only
- Demi thinking · 2 workers ───────────────────────────
+ Demi thinking · 2 workers ╼━●────────────────────────
 Which readers still use total?
 Esc back
 ==== active tree 40x22 ====
@@ -76,7 +76,7 @@ ctx 42k/200k · 21%  $3.4217 · thinking
 
 
  Esc back · view only
- Demi thinking · 2 workers ─────────────
+ Demi thinking · 2 workers ╼━●──────────
 Which readers still use total?
 Esc back
 ==== worker draft 40x22 ====
@@ -97,7 +97,7 @@ ws:demi-atlas-west@ · …es/long-west-name
 
 
 
- at…w #1AN1E · Demi thinking +2 ────────
+ at…w #1AN1E · Demi thinking +2 ╼━●─────
 Keep the legacy total field in the
 examples.
 Keep the next version separate.
@@ -138,7 +138,7 @@ ws:demi-atlas-west@ · …es/long-west-name
 
 
 
- at…w #1AN1E · Demi thinking +2 ────────
+ at…w #1AN1E · Demi thinking +2 ╼━●─────
 Keep the legacy total field in the
 examples.
 Keep the next version separate.
@@ -164,10 +164,10 @@ ws:demi-atlas-west@ · /examples/repositories/atlas/workspaces/long-west-name
 
 
 
- atlas-…west…eview #1AN1E waiting input · Demi thinking +2 ─────────────────────────────────────────────────────────────
+ atlas-…west…eview #1AN1E waiting input · Demi thinking +2 ╼━●──────────────────────────────────────────────────────────
 Keep the legacy total field in the examples.
 Keep the next version separate.
- INSERT   Enter send  Alt+↵ follow-up  Esc normal
+ INSERT   Enter send  Esc normal
 ==== offline, send uncertain 80x24 ====
  Demi ▾   atlas-csv-compatibility-west-migration-review ▾   ! Offline  ◆ Inbox 1
 To atlas-csv-compatibility-west-migration-review  openai/gpt-6.2-sol:xhigh Quiet

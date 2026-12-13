@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::Signal;
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthStr;
+use vt100::{Cell, Color};
 
 use crate::{common, pty};
 use common::{Client, WAIT, World};
@@ -246,7 +248,7 @@ fn closing_the_autostarting_tui_pty_mid_turn_keeps_the_same_daemon_and_pi_launch
 #[test]
 fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
     let (world, peer, mut terminal) = adversarial_world("bell", 28, 110);
-    assert!(terminal.footer().contains("Space commands") && terminal.footer().contains("? keys"));
+    assert!(terminal.footer().contains("? keys") && !terminal.footer().contains("Space commands"));
     peer.open_request(ScriptedPeer::text_request("A", "w1"));
     terminal.collect(Duration::from_millis(300));
     assert_eq!(count_bytes(terminal.output(), b"\x07"), 0);
@@ -278,7 +280,7 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
         "c  Chat",
         "p  Project",
         "b  Boards",
-        "o  Agent",
+        "a  Agent",
         "t  Tree",
         "q  Quit TUI",
     ] {
@@ -305,8 +307,8 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
             terminal.screen()
         );
     }
-    terminal.key(b"o");
-    wait_shown(&mut terminal, "Space o · Agent");
+    terminal.key(b"a");
+    wait_shown(&mut terminal, "Space a · Agent");
     for action in [
         "a  Attach",
         "r  Resume",
@@ -323,7 +325,7 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
     }
     terminal.key(pty::ESC);
     terminal.wait_for("Esc closes Agent menu", Duration::from_secs(8), |t| {
-        !t.shown("Space o · Agent") && addressed(t, "w1")
+        !t.shown("Space a · Agent") && addressed(t, "w1")
     });
     terminal.key(b" b");
     terminal.wait_for("Boards submenu", Duration::from_secs(8), |t| {
@@ -349,7 +351,7 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
         "needing input",
         "focus inbox pane",
         "create a named peer director",
-        "space o a",
+        "space a a",
         "pgup",
         "alt+enter",
         "decline",
@@ -378,16 +380,16 @@ fn nested_leader_popups_escape_and_reject_old_destructive_keys() {
 
     terminal.send(b" ");
     wait_shown(&mut terminal, "Space · Leader");
-    terminal.send(b"o");
-    wait_shown(&mut terminal, "Space o · Agent");
+    terminal.send(b"a");
+    wait_shown(&mut terminal, "Space a · Agent");
     terminal.send(b"\x7f");
     wait_shown(&mut terminal, "Space · Leader");
-    assert!(!terminal.shown("Space o · Agent"));
-    terminal.send(b"o");
-    wait_shown(&mut terminal, "Space o · Agent");
+    assert!(!terminal.shown("Space a · Agent"));
+    terminal.send(b"a");
+    wait_shown(&mut terminal, "Space a · Agent");
     terminal.send(pty::ESC);
     terminal.wait_for("Esc closes nested menu", Duration::from_secs(8), |t| {
-        !t.shown("Space o · Agent")
+        !t.shown("Space a · Agent")
             && !t.shown("Space · Leader")
             && addressed(t, "w1")
             && t.shown("chord draft")
@@ -396,7 +398,7 @@ fn nested_leader_popups_escape_and_reject_old_destructive_keys() {
 
     // p now opens Project; the other retired root shortcuts must neither
     // execute an operation nor fall through to the editor or another menu.
-    for old_key in *b"kdBAern" {
+    for old_key in *b"okdBAern" {
         terminal.send(b" ");
         wait_shown(&mut terminal, "Space · Leader");
         terminal.send(&[old_key]);
@@ -422,15 +424,15 @@ fn nested_leader_popups_escape_and_reject_old_destructive_keys() {
         );
     }
 
-    terminal.send(b" o");
-    wait_shown(&mut terminal, "Space o · Agent");
+    terminal.send(b" a");
+    wait_shown(&mut terminal, "Space a · Agent");
     peer.push_row(json!({"id":"w1","name":"w1","role":"worker","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"parked"},"status":"idle","openRequests":0}));
     wait_shown(&mut terminal, "Context changed · no action taken");
     terminal.send(b"k");
     terminal.wait_for(
         "stale Agent menu refuses action on changed state",
         WAIT,
-        |t| !t.shown("Space o · Agent") && !t.shown("Kill w1?") && t.shown("chord draft"),
+        |t| !t.shown("Space a · Agent") && !t.shown("Kill w1?") && t.shown("chord draft"),
     );
     quit_case(&world, &mut terminal);
     // Include requests sent during the final redraw and before clean exit.
@@ -577,7 +579,7 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
         "the composer returns to the same deep transcript:\n{}",
         terminal.screen()
     );
-    terminal.send(b" ok");
+    terminal.send(b" ak");
     wait_shown(&mut terminal, "Kill w3?");
     assert!(terminal.shown("Descendants are not targeted."));
     assert!(terminal.shown("Enter kill") && terminal.shown("Esc Cancel"));
@@ -797,7 +799,7 @@ fn tui_stashes_a_prompt_for_an_interruption_with_legacy_and_kitty_keys() {
 
     terminal.key(b"urgent aside");
     terminal.key(KITTY_SHIFT_S);
-    wait_shown(&mut terminal, "Empty the editor to restore the stash");
+    wait_shown(&mut terminal, "Both drafts kept");
     assert!(terminal.shown("urgent aside"));
     assert!(terminal.shown("● Stashed"));
     assert!(peer.sent().is_empty());
@@ -824,25 +826,19 @@ fn tui_stashes_a_prompt_for_an_interruption_with_legacy_and_kitty_keys() {
             });
         }
     }
-    // The modifier-free chord is the same scoped shelf on a remote or
-    // physical keyboard, and opening its review never sends or stashes.
-    terminal.send(&[pty::ESC, b" cs"].concat());
-    wait_shown(&mut terminal, "Enter: Stash prompt");
-    assert!(terminal.shown("Drafts / w1") && terminal.shown("original answer"));
-    assert_eq!(peer.sent().len(), 1);
-    terminal.send(b"\r");
-    terminal.wait_for("reviewed Stash clears only the current editor", WAIT, |t| {
-        t.shown("● Stashed") && !t.shown("Drafts / w1") && !t.shown("original answer")
+    // The modifier-free chord toggles the same stash without Enter or a
+    // review. Confirm the composer and popup state on each side of the toggle.
+    terminal.key(&[pty::ESC, b" cs"].concat());
+    terminal.wait_for("chord immediately stashes the current draft", WAIT, |t| {
+        t.shown("● Stashed") && !t.shown("original answer") && !t.shown("Space c · Chat")
     });
-    terminal.send(b" cs");
-    wait_shown(&mut terminal, "Enter: Restore to editor");
-    assert!(terminal.shown("Drafts / w1") && terminal.shown("original answer"));
-    terminal.send(b"\r");
-    terminal.wait_for(
-        "reviewed Restore returns the exact original text",
-        WAIT,
-        |t| t.shown("original answer") && !t.shown("Drafts / w1") && !t.shown("● Stashed"),
-    );
+    assert!(!terminal.shown("Drafts / w1"));
+    assert_eq!(peer.sent().len(), 1);
+    terminal.key(b" cs");
+    terminal.wait_for("chord immediately restores the original draft", WAIT, |t| {
+        t.shown("original answer") && !t.shown("● Stashed") && !t.shown("Space c · Chat")
+    });
+    assert!(!terminal.shown("Drafts / w1"));
     assert_eq!(peer.sent().len(), 1);
     quit_case(&world, &mut terminal);
 }
@@ -1355,7 +1351,7 @@ fn late_panel_journey(open: &[u8], title: &str) {
         terminal.key(b"i");
     }
     terminal.key(b"\r");
-    wait_shown(&mut terminal, "Panel unavailable; attach with space o a");
+    wait_shown(&mut terminal, "Panel unavailable; attach with space a a");
     assert_eq!(peer.call_count("agents.commands"), catalogs);
     assert!(peer.sent().is_empty());
     terminal.key(pty::ESC);
@@ -1369,38 +1365,63 @@ fn chat_mode(terminal: &TuiPty, mode: &str) -> bool {
         .any(|row| row.starts_with("To ") && row.split_whitespace().last() == Some(mode))
 }
 
-fn sweep_pattern(terminal: &TuiPty, activity: &str) -> Option<Vec<bool>> {
-    // Identify the composer's named rule, and compare actual color cells
-    // across that rule. Changing escape traffic or labels elsewhere is not
-    // evidence that the sweep moved.
+fn sweep_cells<'a>(terminal: &'a TuiPty, activity: &str) -> Option<Vec<&'a Cell>> {
+    // Read the glyphs and ANSI colors painted on the named composer rule,
+    // not escape traffic or changing text elsewhere in the terminal.
     let prefix = format!(" {activity} ");
-    let row = terminal.screen_rows().into_iter().find(|row| {
-        row.strip_prefix(&prefix)
-            .is_some_and(|rest| rest.starts_with("────"))
-    })?;
-    let start = prefix.chars().count();
-    let count = row[prefix.len()..]
-        .chars()
-        .take_while(|&ch| ch == '─')
-        .count();
-    let rule = &row[..prefix.len() + count * '─'.len_utf8()];
-    Some(
-        (1..count)
-            .map(|i| terminal.syntax_colors_differ(rule, start, start + i))
-            .collect(),
-    )
+    terminal
+        .screen_rows()
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| {
+            let width = line
+                .strip_prefix(&prefix)?
+                .chars()
+                .take_while(|ch| matches!(ch, '─' | '╼' | '━' | '●'))
+                .count();
+            let start = prefix.width();
+            (width >= 4).then(|| {
+                (start..start + width)
+                    .map(|x| terminal.cell(row, x).expect("painted rule cell"))
+                    .collect()
+            })
+        })
+}
+
+fn comet_tail(cells: &[&Cell], border: Color, ink: Color) -> Option<usize> {
+    let tail = cells.iter().position(|c| c.contents() == "╼")?;
+    for (i, cell) in cells.iter().enumerate() {
+        let offset = (i + cells.len() - tail) % cells.len();
+        let expected = ["╼", "━", "●"]
+            .get(offset)
+            .map_or(("─", border), |&glyph| (glyph, ink));
+        assert_eq!((cell.contents(), cell.fgcolor()), expected, "rule cell {i}");
+        assert!(
+            !cell.is_wide() && !cell.is_wide_continuation(),
+            "rule cell {i}"
+        );
+    }
+    Some(tail)
+}
+
+fn static_rule(terminal: &TuiPty, activity: &str) -> bool {
+    sweep_cells(terminal, activity).is_some_and(|cells| {
+        cells
+            .iter()
+            .all(|cell| cell.contents() == "─" && cell.fgcolor() == cells[0].fgcolor())
+    })
 }
 
 fn animates(terminal: &mut TuiPty, peer: &ScriptedPeer, activity: &str, message: &str) {
     terminal.wait_for("named working composer rule", Duration::from_secs(8), |t| {
-        sweep_pattern(t, activity).is_some() && (message.is_empty() || t.shown(message))
+        sweep_cells(t, activity).is_some() && (message.is_empty() || t.shown(message))
     });
     let writes = peer.writes_len();
     let end = Instant::now() + Duration::from_millis(450);
     let mut frames = std::collections::HashSet::new();
     while Instant::now() < end {
         terminal.collect(Duration::from_millis(30));
-        let pattern = sweep_pattern(terminal, activity).unwrap_or_else(|| {
+        let cells = sweep_cells(terminal, activity).unwrap_or_else(|| {
             panic!(
                 "working rule for {activity:?} vanished:\n{}",
                 terminal.screen()
@@ -1411,12 +1432,13 @@ fn animates(terminal: &mut TuiPty, peer: &ScriptedPeer, activity: &str, message:
             "{}",
             terminal.screen()
         );
-        assert!(
-            pattern.iter().any(|&band| band),
-            "working rule {activity:?} has no highlighted cells:\n{}",
-            terminal.screen()
-        );
-        frames.insert(pattern);
+        let tail = comet_tail(&cells, Color::Idx(2), Color::Default).unwrap_or_else(|| {
+            panic!(
+                "working rule {activity:?} has no comet:\n{}",
+                terminal.screen()
+            )
+        });
+        frames.insert(tail);
     }
     assert!(frames.len() >= 2, "composer sweep did not advance");
     assert_eq!(
@@ -1428,8 +1450,7 @@ fn animates(terminal: &mut TuiPty, peer: &ScriptedPeer, activity: &str, message:
 
 fn stopped(terminal: &mut TuiPty, rule: &str, message: &str) {
     terminal.wait_for("static composer rule", Duration::from_secs(8), |t| {
-        t.shown(message)
-            && sweep_pattern(t, rule).is_some_and(|pattern| pattern.iter().all(|&band| !band))
+        t.shown(message) && static_rule(t, rule)
     });
 }
 
@@ -1438,15 +1459,37 @@ fn stopped(terminal: &mut TuiPty, rule: &str, message: &str) {
 fn stays_stopped(terminal: &mut TuiPty, rule: &str, message: &str) {
     stopped(terminal, rule, message);
     terminal.collect(Duration::from_millis(150));
-    assert!(
-        sweep_pattern(terminal, rule).is_some_and(|pattern| pattern.iter().all(|&band| !band)),
-        "{}",
-        terminal.screen()
-    );
+    assert!(static_rule(terminal, rule), "{}", terminal.screen());
     assert!(
         terminal.quiet(Duration::from_millis(350)),
         "idle composer kept redrawing"
     );
+}
+
+#[test]
+fn composer_comet_wraps_with_distinct_normal_and_insert_ink() {
+    // A narrow composer lets the real animation wrap quickly, with room
+    // left for the ordinary Quit confirmation after sampling both modes.
+    let (world, peer, mut terminal) = adversarial_world("spinner", 28, 28);
+    peer.push_row(json!({"id":"w1","name":"w1","role":"director","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
+    for (key, mode, border, ink) in [
+        (b"i".as_slice(), "INSERT", Color::Idx(2), Color::Default),
+        (pty::ESC, "NORMAL", Color::Idx(6), Color::Idx(2)),
+    ] {
+        terminal.send(key);
+        terminal.wait_for("comet wraps in the focused composer mode", WAIT, |t| {
+            if t.footer().split_whitespace().next() != Some(mode) {
+                return false;
+            }
+            let Some(cells) = sweep_cells(t, "w1 thinking") else {
+                return false;
+            };
+            assert_eq!(cells.len(), 15);
+            comet_tail(&cells, border, ink).is_some_and(|tail| tail + 3 > cells.len())
+        });
+    }
+    assert!(peer.sent().is_empty() && peer.interrupts().is_empty());
+    quit_case(&world, &mut terminal);
 }
 
 #[test]
@@ -1484,7 +1527,9 @@ fn composer_sweep_animates_for_confirmed_tree_work_not_pending_requests() {
     // The thinking row queued a chat-state read behind the pending Send.
     // Gone progress alone does not mean the peer has finished that read.
     terminal.wait_for("turn remains active after the chat refresh", WAIT, |t| {
-        t.shown("w1 thinking ─") && !t.shown("Sending to w1") && chat_mode(t, "Quiet")
+        sweep_cells(t, "w1 thinking").is_some()
+            && !t.shown("Sending to w1")
+            && chat_mode(t, "Quiet")
     });
     assert!(!terminal.footer().contains("Message accepted"));
     animates(&mut terminal, &peer, "w1 thinking", "");
@@ -1540,12 +1585,11 @@ fn composer_sweep_animates_for_confirmed_tree_work_not_pending_requests() {
     peer.release_control(1);
     stopped(&mut terminal, "w1 idle", "Name w1 not confirmed");
     assert!(!terminal.shown("/name Rejected"));
-    terminal.key(b"\x1b[27u\x1b[27u ok");
+    terminal.key(b"\x1b[27u\x1b[27u ak");
     wait_shown(&mut terminal, "Kill w1?");
     terminal.key(pty::ESC);
     terminal.wait_for("cancelled Kill returns to static composer", WAIT, |t| {
-        !t.shown("Kill w1?")
-            && sweep_pattern(t, "w1 idle").is_some_and(|p| p.iter().all(|&band| !band))
+        !t.shown("Kill w1?") && static_rule(t, "w1 idle")
     });
     assert!(!peer.calls().iter().any(|call| call == "agents.stop"));
     assert_eq!(peer.sent().len(), 1);
@@ -1971,7 +2015,7 @@ fn push_transcript_rows_focus_and_reconnect_do_not_poll_or_duplicate() {
 #[test]
 fn pending_attach_keeps_pushes_flowing_and_ctrl_c_interrupts_its_wait() {
     let (world, peer, mut terminal) = adversarial_world("attach", 28, 54);
-    terminal.key(b" oa");
+    terminal.key(b" aa");
     wait_shown(&mut terminal, "Attach to Pi · w1");
     assert!(peer.begins().is_empty(), "opening review must not hand off");
     terminal.key(b"\r");
@@ -2240,7 +2284,7 @@ esac
     world.idle("director");
     let mut terminal = TuiPty::spawn(world, 29, 144, &[]);
     terminal.wait_for("director chat bound before review", WAIT, |t| {
-        chat_addressed_to(t, "director") && t.shown("Space commands")
+        chat_addressed_to(t, "director") && t.footer().contains("? keys")
     });
     choose_project_chat(&mut terminal, "review-lead");
     terminal.key(b" pe");
@@ -2385,7 +2429,7 @@ fn open_review_return_notice(terminal: &mut TuiPty, detail: &str) {
     // never infer mode from a partly painted return frame.
     terminal.key(b"\x1b[27u");
     terminal.wait_for("review draft is no longer inserting", WAIT, |t| {
-        t.footer().contains("Space commands") && !t.footer().contains("INSERT")
+        t.footer().contains("? keys") && !t.footer().contains("INSERT")
     });
     terminal.key(b" cn");
     wait_shown(terminal, "Message ·");
@@ -2401,7 +2445,7 @@ fn quitting_before_an_attach_is_dispatched_does_not_claim_a_writer_handoff() {
     terminal.wait_for("ordinary send observed but not acknowledged", WAIT, |t| {
         peer.sent().len() == 1 && t.shown("Sending to w1")
     });
-    terminal.key(b"\x1b[27u oa");
+    terminal.key(b"\x1b[27u aa");
     wait_shown(&mut terminal, "Enter attach");
     terminal.key(b"\r");
     wait_shown(&mut terminal, "Attach to w1: queued locally");
@@ -2426,7 +2470,7 @@ fn quitting_before_an_attach_is_dispatched_does_not_claim_a_writer_handoff() {
 #[test]
 fn quitting_during_an_attach_wait_explains_the_retained_lease() {
     let (world, peer, mut terminal) = adversarial_world("attach-quit", 22, 40);
-    terminal.key(b" oa");
+    terminal.key(b" aa");
     wait_shown(&mut terminal, "Enter attach");
     terminal.key(b"\r");
     terminal.wait_for("attach starts", Duration::from_secs(8), |_| {
@@ -3412,7 +3456,7 @@ fn tui_compact_keeps_parked_visits_deletion_and_owner_input_live() {
     choose_project_chat(&mut tui, "parked-story");
     wait_shown(&mut tui, "unique parked transcript");
     choose_project_chat(&mut tui, "parked-delete");
-    tui.send(b" od");
+    tui.send(b" ad");
     review_operation(&mut tui, "Delete agent?", "Enter/k");
     wait_shown(&mut tui, "parked-delete · parked");
     tui.key(b"\r");
@@ -3864,27 +3908,27 @@ fn tui_parks_kills_with_confirmation_repairs_and_resumes_tree() {
     let mut terminal = TuiPty::spawn(&world, 28, 140, &[]);
     wait_recipient(&mut terminal, "director");
     choose_project_chat(&mut terminal, "w1");
-    terminal.send(b" op");
+    terminal.send(b" ap");
     review_operation(&mut terminal, "Park w1", "Enter park");
     assert_eq!(world.row("w1")["lifecycle"]["state"], "running");
     terminal.send(b"\r");
     wait_shown(&mut terminal, "Park w1: writer parked; session kept");
     wait_for_world(&world, "w1", "parked", Duration::from_secs(10));
     choose_project_chat(&mut terminal, "w2");
-    terminal.send(b" ok");
+    terminal.send(b" ak");
     review_operation(&mut terminal, "Kill w2?", "Enter kill");
     terminal.key(b"y"); // The old acceptance key does not authorize Kill.
     assert!(terminal.shown("Kill w2?"));
     terminal.send(b"\x1b[27u");
     wait_recipient(&mut terminal, "w2");
     assert_eq!(world.row("w2")["lifecycle"]["state"], "running");
-    terminal.send(b" ok");
+    terminal.send(b" ak");
     review_operation(&mut terminal, "Kill w2?", "Enter kill");
     terminal.send(b"\r");
     wait_for_world(&world, "w2", "stopped", Duration::from_secs(10));
     wait_shown(&mut terminal, "Killed w2");
     choose_project_chat(&mut terminal, "w1");
-    terminal.send(b" ok");
+    terminal.send(b" ak");
     review_operation(&mut terminal, "Kill w1?", "Enter kill");
     terminal.send(b"\r");
     wait_for_world(&world, "w1", "stopped", Duration::from_secs(10));
@@ -3897,13 +3941,13 @@ fn tui_parks_kills_with_confirmation_repairs_and_resumes_tree() {
     wait_for_world(&world, "w4", "interrupted", Duration::from_secs(10));
     choose_project_chat(&mut terminal, "w3");
     wait_shown(&mut terminal, " · interrupted");
-    terminal.send(b" or");
+    terminal.send(b" ar");
     review_operation(&mut terminal, "Resume · w3", "Enter resume");
     assert_eq!(world.row("w3")["lifecycle"]["state"], "interrupted");
     terminal.send(b"\r");
     wait_for_world(&world, "w3", "running", Duration::from_secs(10));
     wait_shown(&mut terminal, "Resumed w3");
-    terminal.send(b" or");
+    terminal.send(b" ar");
     wait_shown(&mut terminal, "Command unavailable here");
     assert!(!terminal.shown("Enter resume") && !terminal.shown("Check: resume w3"));
     terminal.key(b"\x1b[27u");
@@ -3985,7 +4029,7 @@ fn operations_wake_is_promptless_for_only_the_selected_worker() {
     wait_recipient(&mut terminal, "director");
     choose_project_chat(&mut terminal, "Lead");
     let park_lead = |terminal: &mut TuiPty| {
-        terminal.send(b" op");
+        terminal.send(b" ap");
         review_operation(terminal, "Park Lead", "Enter park");
         terminal.send(b"\r");
         wait_shown(terminal, "Park Lead: writer parked; session kept");
@@ -3999,7 +4043,7 @@ fn operations_wake_is_promptless_for_only_the_selected_worker() {
 
     let holder = owner.spawn_named(&world.path("work"), "hold capacity", "Slot holder");
     let release = gate.wait_for_peer();
-    terminal.send(b" ow");
+    terminal.send(b" aw");
     review_operation(&mut terminal, "Wake Lead", "Enter wake");
     assert_eq!(owner.row(&lead)["lifecycle"]["state"], "parked");
     terminal.send(b"\r");
@@ -4016,8 +4060,8 @@ fn operations_wake_is_promptless_for_only_the_selected_worker() {
     world.assert_script_exit(&lead, 2);
     // The old shifted key may not alias a new operation. Then exercise the
     // new Wake chord using the enhanced keyboard encoding for w.
-    terminal.send(b" o\x1b[112;2u");
-    wait_shown(&mut terminal, "No command for o p");
+    terminal.send(b" a\x1b[112;2u");
+    wait_shown(&mut terminal, "No command for a p");
     assert_eq!(owner.row(&lead)["lifecycle"]["state"], "parked");
     terminal.send(b"\x1b[119u");
     review_operation(&mut terminal, "Wake Lead", "Enter wake");
@@ -4081,7 +4125,7 @@ fn board_parent_view_is_read_only_at_wide_and_narrow_widths() {
     }
 }
 
-/// `space o d` offers all three workspace choices, including Delete for a
+/// `space a d` offers all three workspace choices, including Delete for a
 /// clean stale parked creator, and refuses a running worker.
 #[test]
 fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_one() {
@@ -4159,13 +4203,13 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
     let mut terminal = TuiPty::spawn(&world, 28, 110, &[]);
     wait_recipient(&mut terminal, "director");
     choose_project_chat(&mut terminal, "a1-busy");
-    terminal.send(b" od");
+    terminal.send(b" ad");
     wait_shown(&mut terminal, "Cannot delete a1-busy: running.");
     wait_shown(&mut terminal, "Stop this agent first.");
     assert!(!terminal.shown("Delete agent?"));
     assert_eq!(world.row("a1-busy")["lifecycle"]["state"], "running");
     choose_project_chat(&mut terminal, "a2-keep");
-    terminal.send(b" od");
+    terminal.send(b" ad");
     review_operation(&mut terminal, "Delete agent?", "Keep workspace");
     wait_shown(&mut terminal, "a2-keep · stopped");
     wait_shown(&mut terminal, "JJ: demi-a2-keep@");
@@ -4178,7 +4222,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
         !addressed_to(t, "a2-keep")
     });
     choose_project_chat(&mut terminal, "a3-forget");
-    terminal.send(b" od");
+    terminal.send(b" ad");
     review_operation(
         &mut terminal,
         "Delete agent?",
@@ -4194,7 +4238,7 @@ fn tui_removes_stopped_workers_with_each_workspace_choice_and_refuses_a_running_
         !addressed_to(t, "a3-forget")
     });
     choose_project_chat(&mut terminal, "a4-delete");
-    terminal.send(b" od");
+    terminal.send(b" ad");
     review_operation(&mut terminal, "Delete agent?", "Review file deletion");
     wait_shown(&mut terminal, "a4-delete · parked");
     terminal.key(b"D");
@@ -4583,7 +4627,7 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
         terminal.key(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
     };
     click(&mut terminal, TRANSCRIPT);
-    terminal.send(b" ok");
+    terminal.send(b" ak");
     wait_shown(&mut terminal, KILL);
     loaded.release();
     let configured = configure.wait_for_peer();

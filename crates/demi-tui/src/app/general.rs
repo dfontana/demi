@@ -384,8 +384,23 @@ impl App {
         self.transcript.view.set_topic_links(&self.chat.topic_links);
     }
 
+    pub(super) fn chat_presentation_available(&self) -> bool {
+        // Topics display their own exchange history, not the director transcript.
+        matches!(self.focus, Focus::Transcript | Focus::Input)
+            && self.topic_id().is_none()
+            && self.chat_transcript_selected()
+            && !self.key_desk_is_open()
+    }
+
+    fn can_toggle_chat_presentation(&self) -> bool {
+        self.chat_presentation_available() && self.chat_controls_visible()
+    }
+
     pub(super) fn toggle_chat(&mut self) {
-        if !self.can_use_chat_controls() || self.chat.writing || self.chat.presentation.is_some() {
+        if !self.can_toggle_chat_presentation()
+            || self.chat.writing
+            || self.chat.presentation.is_some()
+        {
             return;
         }
         let Some(id) = self.selected.clone() else {
@@ -755,7 +770,7 @@ impl App {
             }));
         }
         if let Some(params) = self.chat.presentation.take()
-            && self.can_use_chat_controls()
+            && self.can_toggle_chat_presentation()
             && self.selected.as_ref() == Some(&params.id)
         {
             self.chat.writing = true;

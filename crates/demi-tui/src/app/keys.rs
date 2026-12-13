@@ -1,3 +1,4 @@
+use super::desk::DraftScope;
 use super::help::{LeaderAction, LeaderMenu, LeaderState, help_key_press};
 use super::host::HostAction;
 use super::message::Severity;
@@ -20,6 +21,13 @@ use demi_protocol::daemon::SendMode;
 use demi_protocol::ids::AgentId;
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct StashTarget {
+    scope: DraftScope,
+    revision: u64,
+    visit: u64,
+}
 
 fn is_shortcut_press(key: KeyEvent) -> bool {
     key.kind == KeyEventKind::Press && key.modifiers.is_empty()
@@ -47,6 +55,21 @@ impl App {
             self.cancel_chat_block_intent();
         }
         let owner = self.input_owner();
+        if key.code == CrosstermKeyCode::Char('s') && key.modifiers.is_empty() {
+            if self.stash_suffix_down && key.kind == KeyEventKind::Repeat {
+                // The menu closed on the press. Don't turn its trailing
+                // repeats into the Normal-mode regex selector.
+                return None;
+            }
+            self.stash_suffix_down = is_shortcut_press(key)
+                && owner == InputOwner::Leader
+                && self
+                    .leader
+                    .as_ref()
+                    .is_some_and(|l| l.menu == LeaderMenu::Chat);
+        } else if key.kind == KeyEventKind::Press {
+            self.stash_suffix_down = false;
+        }
         if key.kind == KeyEventKind::Release {
             self.message.key_released(key);
             if key.code == CrosstermKeyCode::Enter {
@@ -245,6 +268,14 @@ impl App {
                         }
                     }
                     LeaderAction::Open(next) => self.open_leader(next),
+                    LeaderAction::Stash => {
+                        let target = self
+                            .leader
+                            .as_mut()
+                            .and_then(|leader| leader.stash_target.take());
+                        self.clear_leader();
+                        self.toggle_stash_key(target);
+                    }
                     LeaderAction::Notice => {
                         let notice = self.leader.as_mut().and_then(|leader| leader.notice.take());
                         self.clear_leader();
@@ -569,16 +600,17 @@ impl App {
     }
 
     fn open_leader(&mut self, menu: LeaderMenu) {
-        let (anchor, notice) = self.leader.take().map_or_else(
+        let (anchor, stash_target, notice) = self.leader.take().map_or_else(
             || {
                 let notice = self.message.notice_snapshot(Instant::now());
-                (self.leader_anchor(), notice)
+                (self.leader_anchor(), self.stash_key_target(), notice)
             },
-            |leader| (leader.anchor, leader.notice),
+            |leader| (leader.anchor, leader.stash_target, leader.notice),
         );
         self.leader = Some(LeaderState {
             menu,
             anchor,
+            stash_target,
             notice,
             scroll: 0,
             hint: None,
@@ -739,6 +771,7 @@ impl App {
             );
         }
         match action {
+            A::ToggleActivity => self.topic_id().is_none() && !self.key_desk_is_open(),
             A::WorkDirectly | A::SetAside if self.key_owner_handles_project() => false,
             A::HandBack => self.key_owner_handles_project(),
             A::CheckHandler => self.key_project_status_label().is_some(),
@@ -765,15 +798,13 @@ impl App {
                 .leader
                 .as_ref()
                 .is_some_and(|leader| leader.notice.is_some()),
-            A::ToggleActivity => self.focus == Focus::Transcript && self.chat_transcript_selected(),
+            A::ToggleActivity => self.chat_presentation_available(),
             A::Identity | A::Active => addressed && self.key_integrated_action_available(action),
             A::Model | A::Thinking => addressed && current && !self.mutation_pending(),
             A::Mcp => {
                 addressed && current && self.key_chat_controls_visible() && self.key_mcp_available()
             }
-            A::Stash => {
-                addressed && self.key_chat_controls_visible() && self.editor_agent == self.selected
-            }
+            A::Stash => self.stash_key_target().is_some(),
             A::Desk
             | A::Updates
             | A::LookAtLead
@@ -815,7 +846,6 @@ impl App {
             A::Model => self.open_leader_model_picker(),
             A::Thinking => self.cycle_thinking(),
             A::Mcp => self.key_open_mcp(),
-            A::Stash => self.key_open_stash(),
             A::Board => self.key_open_agent_board(),
             A::RepoBoards => self.key_open_repo_boards(),
             A::Artifacts | A::Review => return self.key_project_reader(action),
@@ -835,7 +865,7 @@ impl App {
             | A::Workspace => {
                 self.key_integrated_action(action);
             }
-            A::Open(_) | A::Notice => unreachable!("handled with the leader state"),
+            A::Open(_) | A::Notice | A::Stash => unreachable!("handled with the leader state"),
         }
         None
     }
@@ -898,6 +928,31 @@ impl App {
         }
     }
 
+    fn stash_key_target(&self) -> Option<StashTarget> {
+        if !self.has_addressed_chat()
+            || !self.key_chat_controls_visible()
+            || self.editor_agent != self.selected
+        {
+            return None;
+        }
+        Some(StashTarget {
+            scope: self.current_prompt_scope()?,
+            revision: self.editor_revision,
+            visit: self.chat.visit,
+        })
+    }
+
+    fn toggle_stash_key(&mut self, target: Option<StashTarget>) {
+        if self.input_owner() != InputOwner::Pane
+            || target.is_none()
+            || target != self.stash_key_target()
+        {
+            self.notice(Severity::Warning, "Draft context changed; stash cancelled");
+        } else {
+            self.stash_current_prompt();
+        }
+    }
+
     fn route_prompt_stash(&mut self, key: KeyEvent) -> bool {
         let alt = KeyModifiers::ALT;
         // Legacy Alt+Shift+S and kitty alternate keys can arrive as uppercase
@@ -912,7 +967,13 @@ impl App {
         // Modifier alias for the immediate operation from the composer;
         // frontmost modals (including a leader prefix) own their keys first.
         if self.focus == Focus::Input && key.kind == KeyEventKind::Press {
-            self.key_stash_current_prompt();
+            let target = self.stash_key_target();
+            let anchor = self.leader_anchor();
+            if self.drain_feed() && self.leader_anchor() == anchor {
+                self.toggle_stash_key(target);
+            } else {
+                self.notice(Severity::Warning, "Draft context changed; stash cancelled");
+            }
         }
         true
     }
@@ -1195,7 +1256,7 @@ impl App {
         if text.trim_start().starts_with('!') {
             self.notice(
                 Severity::Warning,
-                "Pi shell commands are attach-only; use `space o a`",
+                "Pi shell commands are attach-only; use `space a a`",
             );
             self.dirty = true;
             return;
@@ -1261,7 +1322,7 @@ impl App {
                 self.notice(
                     Severity::Warning,
                     format!(
-                        "Pi command `/{}` needs Pi's TUI; attach with `space o a`",
+                        "Pi command `/{}` needs Pi's TUI; attach with `space a a`",
                         command.name
                     ),
                 );

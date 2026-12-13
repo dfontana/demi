@@ -6,7 +6,6 @@ mod chat_identity;
 mod composer_chrome;
 mod desk;
 mod direct;
-mod draft_shelf;
 mod feedback_layout;
 mod general;
 mod help;
@@ -26,6 +25,8 @@ mod panel;
 mod project_attention;
 mod remove;
 mod review;
+#[cfg(test)]
+mod stash_tests;
 mod sync;
 mod text;
 mod tree;
@@ -1020,7 +1021,7 @@ struct App {
     command_errors: HashMap<AgentId, String>,
     commands_due: bool,
     help: bool,
-    /// The `space o d` Delete dialog, from confirmation to result.
+    /// The `space a d` Delete dialog, from confirmation to result.
     remove: Option<remove::RemoveDialog>,
     director_create: Option<DirectorCreateDialog>,
     director_repo_generation: u64,
@@ -1050,6 +1051,7 @@ struct App {
     interrupt_during_attach: bool,
     dirty: bool,
     leader: Option<LeaderState>,
+    stash_suffix_down: bool,
     visible: bool,
     title_request_count: Option<usize>,
     message: message::Feedback,
@@ -1134,6 +1136,7 @@ impl Default for App {
             interrupt_during_attach: false,
             dirty: true,
             leader: None,
+            stash_suffix_down: false,
             visible: true,
             title_request_count: None,
             message: Default::default(),

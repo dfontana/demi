@@ -114,7 +114,7 @@ fn queued_feed_is_checked_before_a_lifecycle_command_and_inbox_scope_can_drift()
     use std::sync::mpsc;
 
     let mut app = app();
-    type_keys(&mut app, " o");
+    type_keys(&mut app, " a");
     let (tx, rx) = mpsc::channel();
     app.link.feed = Some(rx);
     tx.send(Feed::Closed("offline".into())).unwrap();

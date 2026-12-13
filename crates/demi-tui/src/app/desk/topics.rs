@@ -335,30 +335,6 @@ impl App {
         self.current_prompt_stash().is_some()
     }
 
-    pub(in crate::app) fn current_prompt_scope_label(&self) -> Option<String> {
-        match self.current_prompt_scope()? {
-            DraftScope::Chat(id) if self.director_root_for(&id).as_ref() == Some(&id) => {
-                Some(format!("{} / General", self.agent_name(&id)))
-            }
-            DraftScope::Chat(id) => Some(self.agent_name(&id)),
-            DraftScope::Topic(scope, _) => Some(format!(
-                "{} / {} · {}",
-                self.desk_agent_label(&scope.director_id, 24),
-                self.active_topic()?.subject,
-                topic_tag(&self.active_topic()?.id)
-            )),
-        }
-    }
-
-    pub(in crate::app) fn current_topic_composer_title(&self) -> Option<String> {
-        let topic = self.active_topic()?;
-        Some(format!(
-            " To {} · {} ",
-            self.agent_name(&topic.director),
-            topic.subject
-        ))
-    }
-
     pub(in crate::app) fn current_topic_send_unconfirmed(&self) -> Option<&str> {
         self.bound_topic()
             .and_then(|id| self.desk.topics.unconfirmed.get(id))
@@ -371,7 +347,17 @@ impl App {
 
     pub(in crate::app) fn stash_current_prompt(&mut self) {
         use std::collections::hash_map::Entry;
-        if self.current_draft_send_pending() {
+        let same_draft = |send: &super::super::Submission| {
+            self.editor_agent.as_ref() == Some(&send.id)
+                && self.editor_revision == send.revision
+                && self.bound_topic() == send.topic.as_ref().map(|(_, id, _)| id)
+        };
+        if self.current_draft_send_pending()
+            || self.popup.deferred_slash.as_ref().is_some_and(same_draft)
+            || self.popup.pending_picker.as_ref().is_some_and(|p| {
+                matches!(&p.intent, super::super::PickerIntent::Submit(send) if same_draft(send))
+            })
+        {
             self.notice(
                 Severity::Info,
                 "Check this exact draft’s send outcome before stashing",
@@ -392,7 +378,7 @@ impl App {
                 Entry::Occupied(_) => {
                     return Err((
                         Severity::Warning,
-                        "Empty the editor to restore the stash; both drafts kept",
+                        "Both drafts kept · restore into an empty editor",
                     ));
                 }
                 Entry::Vacant(slot) => {
@@ -417,7 +403,14 @@ impl App {
         self.editor_revision += 1;
         self.history_pos = None;
         self.reset_popup_choice();
-        self.dirty = true;
+        self.notice(
+            Severity::Info,
+            if self.editor.text().is_empty() {
+                "Draft stashed"
+            } else {
+                "Draft restored"
+            },
+        );
     }
 
     pub(super) fn clear_active_topic(&mut self) {

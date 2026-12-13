@@ -50,9 +50,11 @@ on the lifetime of any hosted link.
   at build time from their editable source grids, so local triage transitions
   retain truthful connection status without duplicate scene JSON. `desk.css`,
   `layout.css` and `system.css` layer the terminal theme, responsive grid, and
-  site chrome. `motion.png` is the small animated sweep; reduced motion shows a
-  static rule.
-* Run `--check` after edits. It checks dimensions, style tokens, page sizes,
+  site chrome. `build.py` generates one small `motion-<cells>.png` (APNG) for
+  each distinct `moving` rule length. The three-cell comet moves right by one
+  terminal cell every 90 ms and wraps. Reduced motion hides the image and shows
+  the original thin rule. Today captures stay static.
+* Run `--check` after edits. It checks dimensions, style tokens, bundle limits,
   every declared action destination (including actions not displayed by a
   specialized renderer), and local link targets. Review the affected path on
   phone and desktop too, including the tight 40×22 view. Keep rendered bundles

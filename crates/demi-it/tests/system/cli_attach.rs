@@ -150,7 +150,7 @@ impl World {
         assert_eq!(previous["state"] == "attached", rejoin);
         let mut terminal = TuiPty::spawn(self, 28, 120, &[]);
         open_worker_chat(&mut terminal, "w1", b"j");
-        terminal.send(b" oa");
+        terminal.send(b" aa");
         wait_attach_review(&mut terminal, "w1", rejoin);
         assert_eq!(
             self.host_calls().len(),
@@ -174,7 +174,7 @@ impl World {
                 && last_leave.is_some()
                 && last_enter > last_leave
                 && t.shown("Pi still owns w1's writer")
-                && t.shown("Rejoin with Space o a")
+                && t.shown("Rejoin with Space a a")
         });
         let calls = self.host_calls();
         let lease = owner.ok("attach.status", json!({"id":id}));
@@ -335,7 +335,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     assert_eq!(calls[0]["hadZmxSession"], false);
     assert_eq!(calls[0]["inherited"], "keep-this-env");
 
-    // Confirming Space o a in the TUI reaches HostAction::Attach while the
+    // Confirming Space a a in the TUI reaches HostAction::Attach while the
     // terminal is suspended. Its zmx call must match the CLI's argv/env/cwd
     // and session.
     world.tui_attach(3, true);
@@ -496,7 +496,7 @@ fn attach_refuses_a_never_launched_parked_worker_without_touching_its_inputs() {
 
     let mut terminal = TuiPty::spawn(&world, 28, 120, &[]);
     open_worker_chat(&mut terminal, "w2", b"jj");
-    terminal.send(b" oa");
+    terminal.send(b" aa");
     wait_attach_review(&mut terminal, "w2", false);
     assert!(world.host_calls().is_empty(), "preview launched zmx");
     terminal.send(b"\r");

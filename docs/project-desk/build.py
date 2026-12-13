@@ -3,9 +3,12 @@
 import argparse
 import json
 import re
+import struct
 import unicodedata
+import zlib
 from html import escape as e
 from html.parser import HTMLParser
+from itertools import count
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parent
@@ -98,6 +101,7 @@ pal = [
 fg0 = pal[7]
 bg0 = "#faf4ed"
 classes = {}
+sweep_lengths = set()
 
 
 def col(s, d):
@@ -298,6 +302,58 @@ def a(k, label="", cls="", tip="", z=None):
     )
 
 
+def sweep_png(cells):
+    """One APNG frame per terminal cell, using the same tiles at every width."""
+    size = 16
+
+    def tile(ink, covered):
+        def center(i):
+            return i + 0.5 - size / 2
+
+        return tuple(
+            bytes(ink if covered(center(x), center(y)) else 0 for x in range(size))
+            for y in range(size)
+        )
+
+    rule = tile(1, lambda x, y: abs(y) < 1)
+    tail = tile(2, lambda x, y: abs(y) < (1 if x < 0 else 2))  # ╼
+    body = tile(2, lambda x, y: abs(y) < 2)  # ━
+    head = tile(2, lambda x, y: x * x + y * y < 36)  # ●
+
+    def chunk(kind, payload=b""):
+        return (
+            struct.pack(">I", len(payload))
+            + kind + payload
+            + struct.pack(">I", zlib.crc32(kind + payload))
+        )
+
+    width = cells * size
+    chunks = [
+        b"\x89PNG\r\n\x1a\n",
+        chunk(b"IHDR", struct.pack(">IIBBBBB", width, size, 8, 3, 0, 0, 0)),
+        chunk(b"PLTE", bytes.fromhex("000000" + pal[8][1:] + pal[2][1:])),
+        chunk(b"tRNS", b"\0"),  # Tile index 0 is transparent.
+        chunk(b"acTL", struct.pack(">II", cells, 0)),  # Loop forever.
+    ]
+    sequence = count()
+    for phase in range(cells):
+        tiles = [rule] * cells
+        for offset, shape in enumerate((tail, body, head)):
+            tiles[(phase + offset) % cells] = shape
+        # Every frame replaces the entire canvas with unfiltered scanlines.
+        control = struct.pack(
+            ">IIIIIHHBB", next(sequence), width, size, 0, 0, 90, 1000, 0, 0
+        )
+        chunks.append(chunk(b"fcTL", control))
+        pixels = zlib.compress(b"".join(b"\0" + b"".join(row) for row in zip(*tiles)))
+        if phase == 0:
+            chunks.append(chunk(b"IDAT", pixels))
+        else:
+            chunks.append(chunk(b"fdAT", struct.pack(">I", next(sequence)) + pixels))
+    chunks.append(chunk(b"IEND"))
+    return b"".join(chunks)
+
+
 def screenbuf(k):
     body = []
     grid = frames[k + widthKey]
@@ -310,9 +366,11 @@ def screenbuf(k):
             cl = style(fg, bg, mod, len(t))
             val = e(t)
             if dest == "moving":
-                assert set(t) == {"─"}, (k, t)
+                if len(t) < 4 or set(t) != {"─"}:
+                    raise ValueError(f"{k}: sweep needs at least four thin rule cells")
+                sweep_lengths.add(len(t))
                 cl += " animate sweep"
-                val += '<img alt="" src="motion.png">'
+                val += f'<img alt="" src="motion-{len(t)}.png">'
                 dest = ""
             cells.append(
                 a(dest, val, cl, title(dest))
@@ -607,7 +665,7 @@ def listing():
                 ("general", "General → Desk → handback"),
                 ("xbusy", "Who is working?"),
                 ("files", "Files, paste & external editing"),
-                ("xstash", "Stash an unsent prompt"),
+                ("xrestored", "Stash an unsent prompt"),
                 ("xaside", "Set aside a whole chat"),
                 ("xmcp", "MCP & native panels"),
             ],
@@ -698,8 +756,12 @@ def keyref():
     out += rule(
         "The big changes",
         "<b>v → Space v</b> toggles Quiet / All. <b>m → Space c n</b> reads a fresh notice. <b>q → Space q</b> previews quit. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
-        "<b>Space a → Space p a</b> for artifacts, <b>Space e → Space p e</b> for external review, <b>Space r → Space o r</b> for targeted resume. <b>Space g, then n</b> creates a director from the switcher. Agent and Tree both use <b>p</b> for park and <b>w</b> for wake. No shifted twins.",
+        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. <b>Space a</b> now opens Agent: <b>Space a a</b> attaches to Pi and <b>Space a r</b> replaces <b>Space r</b> for targeted resume. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Agent and Tree both use <b>p</b> for park and <b>w</b> for wake. No shifted twins.",
         "These are proposed replacements, not hidden aliases. Keep Ctrl and Alt where they save time, including on Termius. Direct means immediate <em>in the owning context</em>, not a key that overrides every modal.",
+    )
+    out += rule(
+        "Stash and restore without a panel",
+        "In Normal, <b>Space c s</b> works on the current chat or topic immediately, just like <b>Alt+Shift+S</b> or <b>Alt+Ctrl+S</b>. No Enter is needed. A draft goes into an empty stash; a stashed draft returns to an empty editor. If both hold text, both are kept. Pending or uncertain sends are left alone.",
     )
     out += '<h3 class="sub">Direct and local</h3><div class="list">'
     for t, items in [
@@ -722,8 +784,8 @@ def keyref():
                 ("Enter", "Send · auto", "sendmode"),
                 ("Alt+Enter", "Follow-up", "xqueued"),
                 ("Alt+↑", "Recall your queue", "xtaken"),
-                ("Alt+⇧+s", "Stash / restore", "xstash"),
-                ("Alt+Ctrl+s", "Same stash", "xempty"),
+                ("Alt+⇧+s", "Stash / restore", "xempty"),
+                ("Alt+Ctrl+s", "Stash / restore", "xempty"),
             ],
         ),
         (
@@ -905,7 +967,7 @@ def design():
     )
     out += rule(
         "03 · One sweep",
-        "The upper edge of the composer becomes the activity line. The indeterminate sweep indicates confirmed work in the selected director’s tree, not percent complete. One worker is never counted twice. No separate spinner, no duplicated Inbox count. If the recipient is idle, name the other workers. Show text even with reduced motion.",
+        "The upper edge of the composer becomes the activity line. A tapered three-cell comet (╼━●) crosses the thin rule to the right, one cell every 90 ms, then wraps. It indicates confirmed work in the selected director’s tree, not percent complete. One worker is never counted twice. No separate spinner or duplicated Inbox count. If the recipient is idle, name the other workers. Reduced motion keeps the thin rule and the same activity text.",
         "Stop on stale evidence, offline, or when only questions remain. Do not animate UI requests as agent work. An unknown outcome takes priority over ordinary status. A one-line draft in the 54×28 working chat leaves 21 rows for conversation. "
         + a("xbusy", "Try activity →")
         + " · "
@@ -978,7 +1040,7 @@ def plan():
     )
     out += rule(
         "Evidence & limits",
-        "Proposed terminal states are Ratatui TestBackend cell renders. Today compares real Demi PTY captures with offline scripted Pi; names, usage and sample projects are illustrative. The sweep is an animated overlay on the rule. Links model transitions, not a live dispatcher. No credential, network, clipboard or destructive operation is triggered by a mock.",
+        "Proposed terminal states are Ratatui TestBackend cell renders. Today compares real Demi PTY captures with offline scripted Pi; names, usage and sample projects are illustrative. The proposed sweep uses a locally generated animated PNG sized to the actual rule run. Today captures remain static. Links model transitions, not a live dispatcher. No credential, network, clipboard or destructive operation is triggered by a mock.",
         "Source anchors: README.md, docs/DESIGN.md §§3, 5, 8, 10, 12; docs/PANELS.md; docs/OPERATIONS.md; crates/demi-tui/src/app/{keys,help,message,issue_export,tree}.rs; crates/demi-tui/src/editor/DIVERGENCES.md. Implementation still needs contract, snapshot, PTY and real-device testing.",
     )
     return out
@@ -1008,6 +1070,7 @@ class Links(HTMLParser):
 def build():
     global file, widthKey, width, height
     assets = {}
+    sweep_lengths.clear()
     for file, ids in chapters.items():
         pieces = []
         for widthKey, (width, height, label) in sizes.items():
@@ -1044,11 +1107,15 @@ def build():
         + "".join("." + c + "{" + s + "}" for s, c in classes.items())
     )
     assets["desk.css"] = css.encode("utf-8")
-    assets["motion.png"] = (SOURCE / "motion.png").read_bytes()
+    for cells in sorted(sweep_lengths):
+        assets[f"motion-{cells}.png"] = sweep_png(cells)
+    # Stay within the static artifact's file count and bundle byte caps.
+    if len(assets) > 128 or sum(map(len, assets.values())) > 16 * 1024 * 1024:
+        raise ValueError("Design reference exceeds the static artifact bundle limits")
     parser = Links()
     for path, body in assets.items():
         if len(body) >= 262144:
-            raise ValueError(f"Split large page: {path}")
+            raise ValueError(f"Split large asset: {path}")
         if path.endswith(".html"):
             parser.page = path
             parser.feed(body.decode("utf-8"))

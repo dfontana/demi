@@ -388,7 +388,7 @@ impl App {
                 self.agent_name(&send.id),
                 send.as_ref(),
                 format!(
-                    "Send can release {} held {} before this draft. Held means unsent, not Pi's native queue. Only the held count is known here.\n\nFor a separate resume review, use Space o r in chat.",
+                    "Send can release {} held {} before this draft. Held means unsent, not Pi's native queue. Only the held count is known here.\n\nFor a separate resume review, use Space a r in chat.",
                     before.count,
                     if before.count == 1 {
                         "message"

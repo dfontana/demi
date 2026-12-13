@@ -334,7 +334,7 @@ fn reconnect_clears_link_problem_without_touching_notice() {
 fn losing_the_connection_records_the_problem_and_preserves_the_reconnect_delay() {
     let mut app = app();
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('k'));
     let before = Instant::now();
     app.lost("new connection-loss wording".into());
@@ -360,7 +360,7 @@ fn losing_the_connection_records_the_problem_and_preserves_the_reconnect_delay()
 fn kill_requires_a_visible_confirmation_and_keeps_ownership_after_a_notice() {
     let mut app = app();
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('k'));
     assert!(app.kill_armed());
     app.key(code(CrosstermKeyCode::Enter));
@@ -389,7 +389,7 @@ fn kill_revalidates_selection_target_and_connection_on_accept() {
     for change in 0..5 {
         let mut app = app();
         app.key(key(' '));
-        app.key(key('o'));
+        app.key(key('a'));
         app.key(key('k'));
         screen(&mut app, 40, 12);
         match change {
@@ -534,10 +534,10 @@ fn deferred_slash_runs_the_unchanged_command_once_despite_an_unrelated_notice() 
 }
 
 #[test]
-fn space_o_d_is_delete_not_the_retired_terminal_dispatch() {
+fn space_a_d_is_delete_not_the_retired_terminal_dispatch() {
     let mut app = app();
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     let action = app.key(key('d'));
 
     // agent-a is running, so deletion is refused before any dialog.
@@ -1090,21 +1090,31 @@ fn sweep_ticks_at_fixed_intervals_and_stops_for_stale_muted_or_waiting_rows() {
             .content()
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.fg == Color::LightCyan && c.modifier.contains(Modifier::BOLD))
-            .map(|(i, c)| (i % 54, i / 54, c.symbol().to_owned()))
+            .filter(|(_, c)| matches!(c.symbol(), "╼" | "━" | "●"))
+            .map(|(i, c)| (i % 54, i / 54, c.symbol().to_owned(), c.fg))
             .collect::<Vec<_>>()
     };
     let first = paint(&mut app, &mut terminal);
-    assert_eq!(first.len(), 3);
-    assert!(
-        first
-            .iter()
-            .all(|(_, y, glyph)| *y == app.hit_rects.input_rect.y as usize && glyph == "─")
+    let y = usize::from(app.hit_rects.input_rect.y);
+    let tail = 54 - app.composer_chrome.ink;
+    assert_eq!(
+        first,
+        [
+            (tail, y, "╼".into(), Color::Green),
+            (tail + 1, y, "━".into(), Color::Green),
+            (tail + 2, y, "●".into(), Color::Green),
+        ]
     );
     assert!(!app.tick_sweep(start));
     assert!(!app.tick_sweep(start + SWEEP_INTERVAL - Duration::from_millis(1)));
     assert!(app.tick_sweep(start + SWEEP_INTERVAL));
-    assert_ne!(first, paint(&mut app, &mut terminal));
+    assert_eq!(
+        paint(&mut app, &mut terminal),
+        first
+            .into_iter()
+            .map(|(x, y, glyph, fg)| (x + 1, y, glyph, fg))
+            .collect::<Vec<_>>()
+    );
     app.reduce_motion = true;
     assert!(app.tick_sweep(start + 2 * SWEEP_INTERVAL)); // resets phase
     assert!(paint(&mut app, &mut terminal).is_empty());
@@ -2029,7 +2039,7 @@ fn agent_leader_uses_the_visible_recipient_and_never_the_hidden_chat() {
         let mut app = app();
         app.focus = focus;
         app.selected = Some("agent-b".into());
-        type_text(&mut app, " o");
+        type_text(&mut app, " a");
         assert_eq!(leader_menu(&app), Some(LeaderMenu::Agent));
         assert!(app.key(key('a')).is_none());
         assert!(app.action.is_none(), "opening attach is read-only");
@@ -2050,7 +2060,7 @@ fn agent_leader_uses_the_visible_recipient_and_never_the_hidden_chat() {
         app.focus = focus;
         app.inbox.requests = vec![request("A", "agent-a", json!({"type":"boolean"}))];
         app.selected = Some("agent-b".into());
-        type_text(&mut app, " ok");
+        type_text(&mut app, " ak");
         assert_eq!(leader_menu(&app), Some(LeaderMenu::Root), "{focus:?}");
         assert!(!app.kill_armed() && app.pending.is_none());
     }
@@ -2067,21 +2077,21 @@ fn pending_leader_ignores_nonpress_and_modified_keys_and_retires_shift_r() {
     for event in [
         KeyEvent {
             kind: KeyEventKind::Repeat,
-            ..key('o')
+            ..key('a')
         },
         KeyEvent {
             kind: KeyEventKind::Release,
-            ..key('o')
+            ..key('a')
         },
-        ctrl('o'),
-        KeyEvent::new(CrosstermKeyCode::Char('o'), KeyModifiers::ALT),
-        KeyEvent::new(CrosstermKeyCode::Char('o'), KeyModifiers::SHIFT),
+        ctrl('a'),
+        KeyEvent::new(CrosstermKeyCode::Char('a'), KeyModifiers::ALT),
+        KeyEvent::new(CrosstermKeyCode::Char('a'), KeyModifiers::SHIFT),
     ] {
         app.key(event);
         assert_eq!(leader_menu(&app), Some(LeaderMenu::Root), "{event:?}");
         assert!(app.pending.is_none() && !app.kill_armed());
     }
-    app.key(key('o'));
+    app.key(key('a'));
     assert_eq!(leader_menu(&app), Some(LeaderMenu::Agent));
     for ch in ['a', 'p', 'k', 'd'] {
         for event in [
@@ -2192,7 +2202,7 @@ fn peer_director_launch_requires_a_name_and_cancel_is_local() {
 fn kill_confirmation_swallows_unadvertised_keys_and_paste() {
     let mut app = app();
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('k'));
     screen(&mut app, 40, 12);
     for event in [
@@ -2236,7 +2246,7 @@ fn held_input_does_not_bar_reviewed_idle_park_or_compact() {
         ('c', TreeOperation::Compact, "Enter compact"),
     ] {
         app.key(key(' '));
-        app.key(key('o'));
+        app.key(key('a'));
         app.key(key(key_ch));
         let preview = screen(&mut app, 54, 28);
         assert!(
@@ -2811,7 +2821,7 @@ fn leader_targeted_resume_and_park_keep_the_selected_subject() {
         if ch == 'r' {
             app.agents[1].lifecycle = Lifecycle::Interrupted { reason: None };
         }
-        type_text(&mut app, " o");
+        type_text(&mut app, " a");
         app.key(key(ch));
         assert!(app.pending.is_none(), "review must not dispatch");
         screen(&mut app, 54, 28);
@@ -2839,7 +2849,7 @@ fn operations_wake_freezes_one_selected_id_and_is_case_sensitive() {
         app.agents[0].parent_id = Some("agent-b".into());
         app.selected = Some("agent-b".into());
         app.key(key(' '));
-        app.key(key('o'));
+        app.key(key('a'));
         app.key(event);
         screen(&mut app, 54, 28);
         app.key(code(CrosstermKeyCode::Enter));
@@ -2916,15 +2926,15 @@ fn submenu_waits_without_timeout_and_backspace_returns_to_root() {
     app.focus = Focus::Input;
     app.paste("chord draft");
     app.key(code(CrosstermKeyCode::Esc));
-    type_text(&mut app, " o");
+    type_text(&mut app, " a");
     app.tick_visual_deadlines(Instant::now() + Duration::from_secs(300));
     let text = screen(&mut app, 54, 28);
     assert!(
-        text.contains("Space o · Agent") && text.contains("chord draft"),
+        text.contains("Space a · Agent") && text.contains("chord draft"),
         "{text}"
     );
     app.key(key('z'));
-    assert!(screen(&mut app, 54, 28).contains("No command for o z"));
+    assert!(screen(&mut app, 54, 28).contains("No command for a z"));
     app.key(code(CrosstermKeyCode::Backspace));
     assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
     app.key(code(CrosstermKeyCode::Esc));
@@ -2940,7 +2950,7 @@ fn target_or_mode_drift_consumes_the_key_that_would_have_acted() {
         app.focus = Focus::Input;
         app.paste("keep draft");
         app.key(code(CrosstermKeyCode::Esc));
-        type_text(&mut app, " o");
+        type_text(&mut app, " a");
         match drift {
             "recipient" => app.selected = Some("agent-b".into()),
             "mode" => {
@@ -2970,7 +2980,7 @@ fn submenu_owns_paste_but_not_after_cancellation() {
     app.focus = Focus::Input;
     app.key(code(CrosstermKeyCode::Esc));
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.paste("not a draft");
     assert_eq!(leader_menu(&app), Some(LeaderMenu::Agent));
     assert!(app.editor.text().is_empty());
@@ -3031,7 +3041,7 @@ fn nested_leader_renders_only_the_current_menu() {
     let root = screen(&mut app, 80, 24);
     for label in [
         "Leader",
-        "o  Agent",
+        "a  Agent",
         "b  Boards",
         "p  Project",
         "g  Directors",
@@ -3044,9 +3054,9 @@ fn nested_leader_renders_only_the_current_menu() {
         "{root}"
     );
 
-    app.key(key('o'));
+    app.key(key('a'));
     let operations = screen(&mut app, 80, 24);
-    assert!(operations.contains("Space o · Agent"), "{operations}");
+    assert!(operations.contains("Space a · Agent"), "{operations}");
     for label in ["Attach", "Park", "Wake", "Kill", "Delete"] {
         assert!(operations.contains(label), "missing {label}: {operations}");
     }
@@ -3058,7 +3068,7 @@ fn nested_leader_renders_only_the_current_menu() {
     assert!(screen(&mut app, 80, 24).contains("Attach to Pi · agent-a"));
     app.key(code(CrosstermKeyCode::Esc));
     assert!(app.leader.is_none());
-    assert!(!screen(&mut app, 80, 24).contains("Space o · Agent"));
+    assert!(!screen(&mut app, 80, 24).contains("Space a · Agent"));
 
     app.key(key(' '));
     app.key(key('b'));
@@ -4258,7 +4268,7 @@ fn answering_the_last_request_has_a_receipt_and_returns_to_the_prior_pane_on_esc
 }
 
 #[test]
-fn space_o_k_in_the_inbox_can_neither_arm_kill_nor_answer_the_form() {
+fn space_a_k_in_the_inbox_can_neither_arm_kill_nor_answer_the_form() {
     let mut app = app();
     app.inbox.requests = vec![request(
         "A",
@@ -4271,7 +4281,7 @@ fn space_o_k_in_the_inbox_can_neither_arm_kill_nor_answer_the_form() {
     app.inbox.choice_index = 1;
     app.key(key(' '));
     assert!(app.leader.is_some(), "space starts the leader");
-    app.key(key('o'));
+    app.key(key('a'));
     assert_eq!(leader_menu(&app), Some(LeaderMenu::Root));
     app.key(key('k'));
     assert!(app.pending.is_none(), "k must not move the choice");
@@ -4344,7 +4354,7 @@ fn footer_has_no_leading_separator_without_a_status() {
     app.focus = Focus::Transcript;
     let rendered = screen(&mut app, 100, 20);
     let footer = rendered.lines().last().unwrap();
-    assert!(footer.starts_with("Space commands  ? keys"), "{footer:?}");
+    assert_eq!(footer.trim_end(), "? keys");
 }
 
 #[test]
@@ -6545,7 +6555,7 @@ fn quit_confirmation_requires_a_visible_deliberate_enter() {
 fn kill_pointer_requires_a_matching_gesture_and_live_geometry() {
     let mut app = app();
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('k'));
     screen(&mut app, 40, 12);
     let button = app.quit_confirmation.as_ref().unwrap().accept;
@@ -6579,7 +6589,7 @@ fn confirmation_without_room_for_all_words_cannot_accept() {
     let mut app = app();
     app.agents[0].name = "紛らわしい名前".repeat(6) + "\u{1b}";
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('k'));
     for (width, height) in [(18, 5), (0, 0), (1, 1)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -6602,7 +6612,7 @@ fn a_confirmation_cannot_reuse_an_accept_after_shrinking_the_view() {
     // is exactly what the owner saw when opening it.
     screen(&mut app, 40, 22);
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('k'));
     // Find the minimum height at which all context and buttons fit.
     let height = (5..22)
@@ -6686,22 +6696,24 @@ fn quit_cannot_accept_on_legacy_repeat_and_defers_to_a_panel() {
 }
 
 #[test]
-fn help_is_contextual_and_the_footer_offers_space_outside_typing() {
+fn help_is_contextual_and_the_footer_points_to_it_outside_typing() {
     let mut app = app();
-    let text = screen(&mut app, 40, 22);
-    assert!(
-        text.lines()
-            .last()
-            .unwrap()
-            .contains("Space commands  ? keys"),
-        "{text}"
-    );
+    app.link.state = Link::Up;
+    for width in [40, 100] {
+        let text = screen(&mut app, width, 22);
+        assert_eq!(text.lines().last().unwrap().trim_end(), "? keys");
+    }
     app.key(key('i'));
-    let text = screen(&mut app, 40, 22);
-    assert!(
-        !text.lines().last().unwrap().contains("Space commands"),
-        "{text}"
-    );
+    for width in [40, 100] {
+        let text = screen(&mut app, width, 22);
+        let footer = text.lines().last().unwrap();
+        for want in ["INSERT", "Enter send", "Esc normal"] {
+            assert!(footer.contains(want), "{footer}");
+        }
+        for removed in ["? keys", "Space commands", "follow-up"] {
+            assert!(!footer.contains(removed), "{footer}");
+        }
+    }
     app.key(key('?'));
     assert!(!app.help && app.editor.text().ends_with('?'));
     app.focus = Focus::Transcript;
@@ -7121,7 +7133,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     app.link.state = Link::Up; // Keep the injected registry rows during the receipt waits.
 
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('k'));
     screen(&mut app, 40, 12);
     app.key(code(CrosstermKeyCode::Enter));
@@ -7130,7 +7142,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     app.agents[0].lifecycle = Lifecycle::Running;
     app.command_lane = sync::CommandLane::Owner;
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('p'));
     let review = screen(&mut app, 54, 28);
     assert!(
@@ -8577,13 +8589,13 @@ fn footer_mcp_follows_selection_without_crowding_errors_or_adding_an_editor_row(
     let line = wide.lines().last().unwrap();
     assert!(line.ends_with("MCP ready: 12 tools"), "{line}");
     assert!(
-        !line.contains("Error: draft retained") && line.contains("Space commands  ? keys"),
+        !line.contains("Error: draft retained") && line.starts_with("? keys"),
         "{line}"
     );
     assert!(wide.contains("Error: draft retained"), "{wide}");
     let narrow = screen(&mut app, 32, 24);
     let footer = narrow.lines().last().unwrap();
-    assert!(footer.starts_with("Space commands  ? keys"), "{footer}");
+    assert_eq!(footer.trim_end(), "? keys");
     assert!(!narrow.contains("MCP ready"), "{narrow}");
 
     app.selected = Some("agent-b".into());
@@ -9304,7 +9316,7 @@ fn modal_repository_choices_and_remove_results_accept_wheel_but_never_confirm() 
 }
 
 #[test]
-fn space_o_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog() {
+fn space_a_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog() {
     let mut director = row("boss");
     director.role = Role::Director;
     let mut parent = stopped("parent");
@@ -9321,7 +9333,7 @@ fn space_o_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog(
         app.primary_director_id = Some("boss".into());
         app.selected = Some(selected.into());
         app.key(key(' '));
-        app.key(key('o'));
+        app.key(key('a'));
         app.key(key('d'));
         assert!(app.remove.is_none(), "{selected}: no dialog");
         assert!(
@@ -9334,7 +9346,7 @@ fn space_o_d_refuses_the_known_primary_live_agents_and_parents_without_a_dialog(
 }
 
 #[test]
-fn space_o_d_allows_a_stopped_leaf_peer_director_to_use_normal_deletion() {
+fn space_a_d_allows_a_stopped_leaf_peer_director_to_use_normal_deletion() {
     let mut primary = row("primary");
     primary.role = Role::Director;
     let mut peer = stopped("peer");
@@ -9345,7 +9357,7 @@ fn space_o_d_allows_a_stopped_leaf_peer_director_to_use_normal_deletion() {
     app.selected = Some("peer".into());
 
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('d'));
     assert!(app.remove.is_some());
     assert!(screen(&mut app, 100, 30).contains("peer · stopped"));
@@ -9405,7 +9417,7 @@ fn removal_dialog_offers_only_allowed_workspace_choices_and_says_why() {
         ]);
         app.selected = Some(selected.into());
         app.key(key(' '));
-        app.key(key('o'));
+        app.key(key('a'));
         app.key(key('d'));
         let text = screen(&mut app, 100, 30);
         assert!(
@@ -9443,7 +9455,7 @@ fn removal_choice_queues_one_call_and_the_result_shows_the_workspace_outcome() {
     app.agents.push(solo);
     app.selected = Some("solo".into());
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('d'));
     app.key(key('f'));
     assert!(app.pending.is_none(), "unpainted review cannot apply");
@@ -9525,7 +9537,7 @@ fn removal_choices_stay_visible_on_a_short_narrow_screen() {
     app.agents.push(solo);
     app.selected = Some("solo".into());
     app.key(key(' '));
-    app.key(key('o'));
+    app.key(key('a'));
     app.key(key('d'));
     let text = screen(&mut app, 40, 22);
     for label in [

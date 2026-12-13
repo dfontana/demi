@@ -136,6 +136,7 @@ pub(crate) struct StashedPrompt {
     selection: Selection,
 }
 
+#[cfg(test)]
 impl StashedPrompt {
     pub(crate) fn text(&self) -> &str {
         &self.text

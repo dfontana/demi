@@ -2,7 +2,6 @@
 //! filter and selection are entirely local. Only a typed decision crosses RPC.
 #[cfg(test)]
 mod tests;
-use super::draft_shelf::DraftShelf;
 use super::message::{RecoveryOrigin, Severity};
 use super::{App, Focus, POPUP_ROWS, Work};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -26,7 +25,6 @@ use unicode_width::UnicodeWidthStr;
 pub(super) struct Panels {
     generation: u64,
     sheet: Option<Sheet>,
-    pub(super) draft_shelf: Option<DraftShelf>,
     release: Option<PanelCall>,
 }
 impl Panels {
@@ -41,12 +39,9 @@ impl Panels {
             s.rows_hit = Rect::default();
             s.cancel_shown = false;
         }
-        if let Some(shelf) = &mut self.draft_shelf {
-            shelf.reset_review();
-        }
     }
     pub(super) fn active(&self) -> bool {
-        self.sheet.is_some() || self.draft_shelf.is_some()
+        self.sheet.is_some()
     }
 }
 #[derive(Default)]
@@ -323,7 +318,7 @@ fn add_caption(
 
 /// Dock a full-width, borderless view above the composer. The labelled rule
 /// is the only chrome; use the measured body rows as the mouse hit map.
-pub(super) fn draw_chat_popup(
+fn draw_chat_popup(
     frame: &mut Frame<'_>,
     input: Rect,
     top: u16,
@@ -414,8 +409,7 @@ impl App {
         matches!(self.focus, Focus::Input | Focus::Transcript) && !self.desk_is_open()
     }
 
-    /// Both chat popups use the same modal owner above the composer.
-    pub(super) fn begin_chat_popup(&mut self) {
+    fn begin_chat_popup(&mut self) {
         self.dismiss_panel();
         self.clear_leader();
         self.quit_confirmation = None;
@@ -479,9 +473,6 @@ impl App {
         });
     }
     pub(super) fn dismiss_panel(&mut self) {
-        if self.panels.draft_shelf.take().is_some() {
-            self.dirty = true;
-        }
         if let Some(mut s) = self.panels.sheet.take() {
             if s.loading
                 && s.sent_apply
@@ -520,7 +511,6 @@ impl App {
         }
     }
     pub(super) fn check_panel_target(&mut self) {
-        self.check_draft_shelf_target();
         if self.panels.sheet.as_ref().is_some_and(|s| {
             self.selected.as_ref() != Some(&s.id)
                 || s.editor_rev.is_some_and(|rev| self.editor_revision != rev)
@@ -728,7 +718,7 @@ impl App {
                         PanelRefusal::Busy => "Writer or panel job busy",
                         PanelRefusal::Unknown => "Panel result unavailable",
                         PanelRefusal::Unavailable if s.menu_open => "Native /mcp route unavailable",
-                        PanelRefusal::Unavailable => "Panel unavailable; attach with space o a",
+                        PanelRefusal::Unavailable => "Panel unavailable; attach with space a a",
                         PanelRefusal::Invalid => "Invalid panel",
                         PanelRefusal::Unsupported => "Unsupported panel",
                     }
@@ -755,9 +745,6 @@ impl App {
         self.dirty = true;
     }
     pub(super) fn panel_paste(&mut self, text: &str) -> bool {
-        if self.panels.draft_shelf.is_some() {
-            return true;
-        }
         let Some(s) = self.panels.sheet.as_mut() else {
             return false;
         };
@@ -768,9 +755,6 @@ impl App {
         true
     }
     pub(super) fn panel_mouse(&mut self, wheel: Option<isize>, at: Position) -> bool {
-        if self.panels.draft_shelf.is_some() {
-            return self.draft_shelf_mouse(wheel, at);
-        }
         let Some(s) = self.panels.sheet.as_mut() else {
             return false;
         };
@@ -786,10 +770,6 @@ impl App {
     }
 
     pub(super) fn panel_key(&mut self, key: KeyEvent) -> bool {
-        if self.panels.draft_shelf.is_some() {
-            self.draft_shelf_key(key);
-            return true;
-        }
         let Some(s) = self.panels.sheet.as_mut() else {
             return false;
         };
@@ -872,10 +852,6 @@ impl App {
         true
     }
     pub(super) fn draw_panel(&mut self, f: &mut Frame<'_>, input: Rect, transcript_top: u16) {
-        if self.panels.draft_shelf.is_some() {
-            self.draw_draft_shelf(f, input, transcript_top);
-            return;
-        }
         let width = usize::from(input.width);
         let target_label = self.panels.sheet.as_ref().filter(|s| s.menu_open).map(|s| {
             // Reserve title cells for list controls even with long names.
@@ -1068,7 +1044,7 @@ impl App {
                         && row.harness == HarnessId::Pi
                         && row.lifecycle == Lifecycle::Running
                 });
-            let compact = "Unavailable · Esc, Space o a";
+            let compact = "Unavailable · Esc, Space a a";
             if attach_review && height <= 2 && compact.width() <= width {
                 lines.push(Line::styled(compact, theme::ATTENTION));
             } else {
@@ -1080,7 +1056,7 @@ impl App {
             if attach_review && height > 2 {
                 lines.extend(wrap_line(
                     Line::styled(
-                        "Esc back, then Space o a to review Pi attach.",
+                        "Esc back, then Space a a to review Pi attach.",
                         theme::ACCENT,
                     ),
                     width,

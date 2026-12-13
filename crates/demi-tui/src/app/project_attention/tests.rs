@@ -955,7 +955,7 @@ fn chat_header_names_the_current_mode_after_a_preference_change() {
 }
 
 #[test]
-fn viewport_and_preference_are_separate_from_message_state() {
+fn composer_presentation_keeps_draft_history_and_transcript_reading_state() {
     let mut app = rich_app("deep");
     with_entries(&mut app, vec![entry("message", "Nested agent answer")]);
     let request = chat_request(&mut app);
@@ -966,24 +966,56 @@ fn viewport_and_preference_are_separate_from_message_state() {
     assert_eq!(mark.lead_receipt, None);
     app.chat_seen_done(mark, Ok(()));
     draw(&mut app, 80, 24);
+    app.history
+        .insert("deep".into(), vec!["Recalled prompt".into()]);
+    key(&mut app, KeyCode::Char('i'));
+    key(&mut app, KeyCode::Up);
+    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.editor.text(), "Recalled prompt");
+    let caret = app.editor.cursor_offset();
+    let revision = app.editor_revision;
+    assert_eq!(app.history_pos, Some(("deep".into(), 0)));
+
+    app.key_open_exit();
     key(&mut app, KeyCode::Char(' '));
     key(&mut app, KeyCode::Char('v'));
-    let Some(Work::SetChatPresentation(view)) = app.project_work() else {
-        panic!("expected view update")
-    };
-    assert_eq!(view.id, "deep".into());
-    app.chat_presentation_done(view, Ok(()));
-    let contents = draw(&mut app, 80, 24);
-    assert!(contents.lines().nth(1).unwrap().trim_end().ends_with("All"));
-    assert!(!contents.contains("Nested agent answer"));
-    key(&mut app, KeyCode::Char(' '));
-    key(&mut app, KeyCode::Char('v'));
-    let Some(Work::SetChatPresentation(view)) = app.project_work() else {
-        panic!("expected view update")
-    };
-    app.chat_presentation_done(view, Ok(()));
-    draw(&mut app, 80, 24);
-    assert_eq!(app.transcript.view.focused, Some(0));
+    assert!(app.quit_confirmation.is_some() && app.leader.is_none());
+    assert!(!matches!(
+        app.project_work(),
+        Some(Work::SetChatPresentation(_))
+    ));
+    key(&mut app, KeyCode::Esc);
+
+    for (all, label) in [(true, "All"), (false, "Quiet")] {
+        key(&mut app, KeyCode::Char(' '));
+        key(&mut app, KeyCode::Char('v'));
+        let Some(Work::SetChatPresentation(view)) = app.project_work() else {
+            panic!("expected view update from the Normal composer");
+        };
+        assert_eq!(view.id, "deep".into());
+        assert_eq!(view.all_activity, all);
+        app.chat_presentation_done(view, Ok(()));
+        let contents = draw(&mut app, 80, 24);
+        assert!(contents.lines().nth(1).unwrap().trim_end().ends_with(label));
+        assert!(
+            !contents.contains("Nested agent answer"),
+            "the reply stays folded"
+        );
+        assert_eq!(app.transcript.view.focused, Some(0));
+        assert_eq!(app.focus, Focus::Input);
+        assert!(app.editor.accepts_global_shortcuts());
+        assert_eq!(app.editor.text(), "Recalled prompt");
+        assert_eq!(app.editor.cursor_offset(), caret);
+        assert_eq!(app.editor_revision, revision);
+        assert_eq!(app.history_pos, Some(("deep".into(), 0)));
+    }
+    key(&mut app, KeyCode::Char('i'));
+    key(&mut app, KeyCode::Down);
+    assert!(
+        app.editor.text().is_empty(),
+        "can continue browsing prompt history"
+    );
 }
 
 #[test]

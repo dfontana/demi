@@ -11,7 +11,7 @@ use demi_protocol::ids::Timestamp;
 use demi_protocol::topics::{ProjectTopic, ProjectUpdate, ProjectUpdatesParams, TopicScope};
 use demi_render::model::{Item, ItemBody};
 use ratatui::backend::TestBackend;
-use ratatui::style::{Color, Modifier};
+use ratatui::style::Color;
 use serde_json::json;
 
 fn fixture() -> App {
@@ -367,16 +367,24 @@ fn pending_labels_share_the_sweep_only_with_confirmed_work() {
         let buffer = paint(app, 54, 28);
         let y = app.hit_rects.input_rect.y;
         let rule: String = (0..54).map(|x| buffer[(x, y)].symbol()).collect();
-        let ink = (0..54)
-            .filter(|x| {
-                let cell = &buffer[(*x, y)];
-                cell.symbol() == "─"
-                    && cell.fg == Color::LightCyan
-                    && cell.modifier.contains(Modifier::BOLD)
-            })
-            .count();
+        let ink: Vec<_> = (0..54)
+            .map(|x| &buffer[(x, y)])
+            .filter(|cell| matches!(cell.symbol(), "╼" | "━" | "●"))
+            .map(|cell| (cell.symbol(), cell.fg))
+            .collect();
         assert!(rule.contains(label), "{rule}");
-        assert_eq!(ink, if moving { 3 } else { 0 }, "{rule}");
+        if moving {
+            assert_eq!(
+                ink,
+                [
+                    ("╼", Color::Reset),
+                    ("━", Color::Reset),
+                    ("●", Color::Reset)
+                ]
+            );
+        } else {
+            assert!(ink.is_empty(), "{rule}");
+        }
     };
     sweep_and_label(&mut app, "Sending to Demi…", false);
     app.agents[0].status = RunStatus::Tool;
@@ -403,6 +411,30 @@ fn pending_labels_share_the_sweep_only_with_confirmed_work() {
     );
     assert!(screen(&mut app, 54, 28).contains("Send not confirmed"));
     assert_eq!(app.composer_chrome.ink, 0);
+}
+
+#[test]
+fn composer_sweep_keeps_the_label_and_requires_four_spare_cells() {
+    let mut app = fixture();
+    app.sweep_frame = 3;
+    let agent = app.agents[0].clone();
+    let feedback = PaneFeedback {
+        input: Some(Line::raw("Go")),
+        ..PaneFeedback::default()
+    };
+    for (width, expected, ink) in [(7, " Go ───", 0), (8, " Go ━●─╼", 4)] {
+        let area = Rect::new(0, 0, width, 2);
+        let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.draw_composer_rule(frame, area, &agent, &feedback, None, theme::ACCENT);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rule: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert_eq!(rule, expected);
+        assert_eq!(app.composer_chrome.ink, ink);
+    }
 }
 
 #[test]

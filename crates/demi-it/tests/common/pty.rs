@@ -361,17 +361,17 @@ impl TuiPty {
             && rows[y as usize].trim_end() == expected
     }
 
+    pub fn cell(&self, row: usize, col: usize) -> Option<&vt100::Cell> {
+        self.parser.screen().cell(row as u16, col as u16)
+    }
+
     pub fn syntax_colors_differ(&self, code: &str, left: usize, right: usize) -> bool {
         use unicode_width::UnicodeWidthStr;
         self.screen_rows().iter().enumerate().any(|(row, line)| {
             let Some((prefix, _)) = line.split_once(code) else {
                 return false;
             };
-            let cell = |offset| {
-                self.parser
-                    .screen()
-                    .cell(row as u16, (prefix.width() + offset) as u16)
-            };
+            let cell = |offset| self.cell(row, prefix.width() + offset);
             matches!((cell(left),cell(right)), (Some(a), Some(b)) if a.fgcolor()!=b.fgcolor())
         })
     }

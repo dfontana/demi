@@ -1,7 +1,7 @@
 {
   "title": "Chat menu",
-  "caption": "Chat commands follow the addressed agent. Usage and the MCP panel belong to Demi here, not the last project you inspected.",
-  "note": "Keep /model and /mcp. Use Space c t when not typing to cycle thinking. Shift+Tab can now mean “previous” instead of changing the model’s behavior.",
+  "caption": "Chat commands follow the addressed agent. Usage and the MCP panel belong to Demi here, not the last project you inspected. In this example, Stash / restore moves your draft into this chat’s empty stash.",
+  "note": "Keep /model and /mcp. Use Space c t when not typing to cycle thinking. Shift+Tab can now mean “previous” instead of changing the model’s behavior. The s key stashes or restores immediately, without a panel or Enter.",
   "pair": "",
   "actions": [
     [
@@ -32,7 +32,7 @@
     [
       "s",
       "Stash / restore",
-      "xstash"
+      "xempty"
     ],
     [
       "n",
@@ -74,7 +74,7 @@
       "{line}──────────────────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:usage} u {} {:usage}Identity & usage{}       {pine-on-f2e9e1-bold:xmcp} p {} {:xmcp}MCP panel",
       "",
-      "{pine-on-f2e9e1-bold:xteamidle} a {} {:xteamidle}Who’s active{}           {pine-on-f2e9e1-bold:xstash} s {} {:xstash}Stash / restore",
+      "{pine-on-f2e9e1-bold:xteamidle} a {} {:xteamidle}Who’s active{}           {pine-on-f2e9e1-bold:xempty} s {} {:xempty}Stash / restore",
       "",
       "{pine-on-f2e9e1-bold:models} m {} {:models}Model{}                  {pine-on-f2e9e1-bold:notice} n {} {:notice}Last notice",
       "",
@@ -83,7 +83,7 @@
       "{muted:general}⌫ back · Esc cancel{}                    {pine-bold:keymap}? Key reference",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}───────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
-      "If that slips, move the preview to                    ",
+      "Move the preview to 12:30 if needed.",
       "{muted}NORMAL  Esc cancels menu{}                      {pine-bold:xmcp}MCP 2 on"
     ],
     "p": [
@@ -116,7 +116,7 @@
       "{line}────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:usage} u {} {:usage}Identity & usage{pine-on-f2e9e1-bold:xmcp} p {} {:xmcp}MCP panel",
       "",
-      "{pine-on-f2e9e1-bold:xteamidle} a {} {:xteamidle}Who’s active{}    {pine-on-f2e9e1-bold:xstash} s {} {:xstash}Stash / restore",
+      "{pine-on-f2e9e1-bold:xteamidle} a {} {:xteamidle}Who’s active{}    {pine-on-f2e9e1-bold:xempty} s {} {:xempty}Stash / restore",
       "",
       "{pine-on-f2e9e1-bold:models} m {} {:models}Model{}           {pine-on-f2e9e1-bold:notice} n {} {:notice}Last notice",
       "",
@@ -125,7 +125,7 @@
       "{muted:general}⌫ back · Esc cancel{}               {pine-bold:keymap}? Keys",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}─────────────────────{} {iris-bold:xteamidle}Draft kept",
-      "If that slips, move the preview to      ",
+      "Move the preview to 12:30 if needed.",
       "{muted}NORMAL  Esc cancels menu{}             {pine-bold:xmcp}MCP"
     ],
     "k": [
@@ -142,14 +142,14 @@
       "{pine-on-faf4ed-bold-rev:leader} Space c {} {pine-bold:keymap}Chat{}                   {muted}To Demi",
       "{line}────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:usage} u {} {:usage}Identity & usage{pine-on-f2e9e1-bold:xmcp} p {} {:xmcp}MCP panel",
-      "{pine-on-f2e9e1-bold:xteamidle} a {} {:xteamidle}Who’s active{}    {pine-on-f2e9e1-bold:xstash} s {} {:xstash}Stash / restore",
+      "{pine-on-f2e9e1-bold:xteamidle} a {} {:xteamidle}Who’s active{}    {pine-on-f2e9e1-bold:xempty} s {} {:xempty}Stash / restore",
       "{pine-on-f2e9e1-bold:models} m {} {:models}Model{}           {pine-on-f2e9e1-bold:notice} n {} {:notice}Last notice",
       "{pine-on-f2e9e1-bold:thinking} t {} {:thinking}Thinking{}        {pine-on-f2e9e1-bold:general} l {} {:general}Jump to latest",
       "",
       "{muted:general}⌫ back · Esc cancel{}               {pine-bold:keymap}? Keys",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}─────────────────────{} {iris-bold:xteamidle}Draft kept",
-      "If that slips, move the preview to      ",
+      "Move the preview to 12:30 if needed.",
       "{muted}NORMAL  Esc cancels menu{}             {pine-bold:xmcp}MCP"
     ],
     "80": [
@@ -168,14 +168,14 @@
       "{pine-on-faf4ed-bold-rev:leader} Space c {} {pine-bold:keymap}Chat{}                                                           {muted}To Demi",
       "{line}────────────────────────────────────────────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:usage} u {} {:usage}Identity & usage{}                    {pine-on-f2e9e1-bold:xmcp} p {} {:xmcp}MCP panel",
-      "{pine-on-f2e9e1-bold:xteamidle} a {} {:xteamidle}Who’s active{}                        {pine-on-f2e9e1-bold:xstash} s {} {:xstash}Stash / restore",
+      "{pine-on-f2e9e1-bold:xteamidle} a {} {:xteamidle}Who’s active{}                        {pine-on-f2e9e1-bold:xempty} s {} {:xempty}Stash / restore",
       "{pine-on-f2e9e1-bold:models} m {} {:models}Model{}                               {pine-on-f2e9e1-bold:notice} n {} {:notice}Last notice",
       "{pine-on-f2e9e1-bold:thinking} t {} {:thinking}Thinking{}                            {pine-on-f2e9e1-bold:general} l {} {:general}Jump to latest",
       "",
       "{muted:general}⌫ back · Esc cancel{}                                              {pine-bold:keymap}? Key reference",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}─────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
-      "If that slips, move the preview to                                              ",
+      "Move the preview to 12:30 if needed.",
       "{muted}NORMAL  Esc cancels menu{}                                                {pine-bold:xmcp}MCP 2 on"
     ],
     "120": [
@@ -194,14 +194,14 @@
       "{pine-on-faf4ed-bold-rev:leader} Space c {} {pine-bold:keymap}Chat{}                                                                                                   {muted}To Demi",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:usage} u {} {:usage}Identity & usage{}                            {pine-on-f2e9e1-bold:xmcp} p {} {:xmcp}MCP panel",
-      "{pine-on-f2e9e1-bold:xteamidle} a {} {:xteamidle}Who’s active{}                                {pine-on-f2e9e1-bold:xstash} s {} {:xstash}Stash / restore",
+      "{pine-on-f2e9e1-bold:xteamidle} a {} {:xteamidle}Who’s active{}                                {pine-on-f2e9e1-bold:xempty} s {} {:xempty}Stash / restore",
       "{pine-on-f2e9e1-bold:models} m {} {:models}Model{}                                       {pine-on-f2e9e1-bold:notice} n {} {:notice}Last notice",
       "{pine-on-f2e9e1-bold:thinking} t {} {:thinking}Thinking{}                                    {pine-on-f2e9e1-bold:general} l {} {:general}Jump to latest",
       "",
       "{muted:general}⌫ back · Esc cancel{}                                                                                      {pine-bold:keymap}? Key reference",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}─────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
-      "If that slips, move the preview to                                                                                      ",
+      "Move the preview to 12:30 if needed.",
       "{muted}NORMAL  Esc cancels menu{}                                                                                        {pine-bold:xmcp}MCP 2 on"
     ]
   }

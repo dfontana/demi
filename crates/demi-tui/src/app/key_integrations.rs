@@ -103,14 +103,6 @@ impl App {
         }
     }
 
-    pub(super) fn key_stash_current_prompt(&mut self) {
-        self.stash_current_prompt();
-    }
-
-    pub(super) fn key_open_stash(&mut self) {
-        self.open_stash_panel();
-    }
-
     pub(super) fn key_chat_controls_visible(&self) -> bool {
         self.popup_chat_available()
     }

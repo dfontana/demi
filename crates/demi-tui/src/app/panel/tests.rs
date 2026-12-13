@@ -113,13 +113,13 @@ fn missing_or_stale_mcp_route_has_only_a_read_only_attach_explanation() {
             .map(|c| c.symbol().to_owned())
             .collect();
         assert!(text.contains("No native /mcp route"));
-        assert!(text.contains("Space o a"));
+        assert!(text.contains("Space a a"));
         let compact: String = draw_panel(&mut a, 40, 3)
             .content
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(compact.contains("Esc, Space o a"));
+        assert!(compact.contains("Esc, Space a a"));
         for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Char('a')] {
             assert!(a.key(key(code)).is_none());
         }
@@ -160,7 +160,7 @@ fn mcp_uses_a_full_width_rule_and_keeps_chat_and_guidance_on_phone() {
             .unwrap();
         assert!(rows[header].ends_with('─'));
         assert!(rows[header + 1].starts_with("No native /mcp route"));
-        assert!(rows.iter().any(|row| row.contains("Space o a")));
+        assert!(rows.iter().any(|row| row.contains("Space a a")));
         assert!(
             rows.iter()
                 .position(|row| row.contains("keep this draft"))

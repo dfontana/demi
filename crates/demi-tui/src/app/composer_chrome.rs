@@ -20,6 +20,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+const WORK_COMET: [&str; 3] = ["╼", "━", "●"];
+
 #[derive(Default)]
 pub(super) struct ComposerChrome {
     pub recipient: Option<AgentId>,
@@ -238,18 +240,29 @@ impl App {
             spans.extend(labels.spans);
             spans.push(Span::styled(" ", border));
         }
-        if working && blank >= 4 {
+        // Wrap the comet within the spare rule cells, never through a label.
+        let sweep = if working && blank >= 4 {
             self.composer_chrome.ink = blank;
-        }
-        let highlight = self.composer_chrome.ink > 0 && !self.reduce_motion;
-        // An indeterminate band crosses the available rule and wraps. Every
-        // cell remains a rule glyph, including under reduced motion.
+            (!self.reduce_motion).then(|| {
+                let style = if border == theme::OK {
+                    theme::WORK_SWEEP_INSERT
+                } else {
+                    theme::WORK_SWEEP
+                };
+                (self.sweep_frame % blank, style)
+            })
+        } else {
+            None
+        };
         for cell in 0..blank {
-            let sweeps = highlight && (cell + blank - self.sweep_frame % blank) % blank < 3;
-            spans.push(Span::styled(
-                "─",
-                if sweeps { theme::WORK_SWEEP } else { border },
-            ));
+            let (glyph, style) = sweep
+                .and_then(|(tail, style)| {
+                    WORK_COMET
+                        .get((cell + blank - tail) % blank)
+                        .map(|&glyph| (glyph, style))
+                })
+                .unwrap_or(("─", border));
+            spans.push(Span::styled(glyph, style));
         }
         spans.push(Span::styled(stash, theme::ACCENT));
         frame
@@ -298,19 +311,17 @@ impl App {
         } else if !current && self.link.problem.is_some() {
             if self.issue_categories().next().is_some() {
                 &["Offline · draft kept", "Space l Check"]
+            } else if self.global_shortcuts_available() {
+                &["Offline · draft kept", "? keys"]
             } else {
-                &["Offline · draft kept", "Space commands"]
+                &["Offline · draft kept"]
             }
         } else if !current && self.focus == Focus::Input && self.editor.is_inserting() {
             &["Refreshing · draft kept", "Esc normal"]
         } else if self.focus == Focus::Input && self.editor.is_inserting() {
-            if self.current_topic_composer_title().is_some() || width <= 40 {
-                &["Enter send", "Esc normal"]
-            } else {
-                &["Enter send", "Alt+↵ follow-up", "Esc normal"]
-            }
+            &["Enter send", "Esc normal"]
         } else if self.global_shortcuts_available() {
-            &["Space commands", "? keys"]
+            &["? keys"]
         } else {
             &[]
         };
@@ -406,7 +417,7 @@ impl App {
             return None;
         }
         if global {
-            hints.extend([("? keys", theme::MUTED), ("Space commands", theme::MUTED)]);
+            hints.push(("? keys", theme::MUTED));
         } else if self.focus == Focus::Input && self.editor.is_inserting() {
             hints.push(("Esc normal", theme::MUTED));
         }

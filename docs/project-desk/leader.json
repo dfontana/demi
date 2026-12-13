@@ -12,7 +12,7 @@
       "c": "Chat ›",
       "p": "Project ›",
       "b": "Boards ›",
-      "o": "Agent ›",
+      "a": "Agent ›",
       "t": "Tree ›",
       "q": "Quit TUI…"
     }
@@ -67,7 +67,7 @@
     }
   },
   "omenu": {
-    "prefix": "o",
+    "prefix": "a",
     "label": "Agent",
     "commands": {
       "a": "Attach to Pi…",

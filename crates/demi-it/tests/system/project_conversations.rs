@@ -1827,10 +1827,35 @@ fn all_activity_restores_native_thought_and_tool_rows_without_project_mail() {
             presentation_shown(t, "Quiet") && t.shown(prompt) && !t.shown(thought) && !t.shown(file)
         },
     );
-    tui.key(b" v");
-    tui.wait_for("All reveals the thought and actual tool call", WAIT, |t| {
-        presentation_shown(t, "All") && t.shown(thought) && t.shown(file)
+    let draft = "Draft v kept";
+    tui.key(format!("i{draft}").as_bytes());
+    tui.wait_for("Insert types Space and v literally", WAIT, |t| {
+        presentation_shown(t, "Quiet") && t.shown(draft) && t.footer().contains("INSERT")
     });
+    tui.key(ESC);
+    tui.wait_for("focused Normal composer", WAIT, |t| {
+        t.footer().contains("NORMAL")
+    });
+    tui.key(b"v");
+    tui.wait_for("plain v selects without changing Quiet", WAIT, |t| {
+        presentation_shown(t, "Quiet") && t.footer().contains("SELECT")
+    });
+    tui.key(ESC);
+    tui.wait_for("Select returns to Normal", WAIT, |t| {
+        t.footer().contains("NORMAL")
+    });
+    tui.key(b" v");
+    tui.wait_for(
+        "composer Space v reveals native activity without leaving Normal",
+        WAIT,
+        |t| {
+            presentation_shown(t, "All")
+                && t.shown(thought)
+                && t.shown(file)
+                && t.shown(draft)
+                && t.footer().contains("NORMAL")
+        },
+    );
     expand(&mut tui, file);
     show(&mut tui, output);
     show(&mut tui, "wait ✓");
@@ -1840,9 +1865,10 @@ fn all_activity_restores_native_thought_and_tool_rows_without_project_mail() {
     let key = block_key("child_tool", unwitnessed_id);
     let state = chat_state(&mut owner, &root, &key);
     assert!(!block_is_read(&state, &key) && !block_is_unread(&state, &key));
+    transcript_focus(&mut tui);
     tui.key(b" v");
     tui.wait_for(
-        "Quiet in General hides the expanded tool and thought",
+        "transcript Space v hides the expanded tool and thought without touching the draft",
         WAIT,
         |t| {
             presentation_shown(t, "Quiet")
@@ -1850,6 +1876,7 @@ fn all_activity_restores_native_thought_and_tool_rows_without_project_mail() {
                 && !t.shown(thought)
                 && !t.shown(file)
                 && !t.shown(output)
+                && t.shown(draft)
         },
     );
     assert_eq!(owner.transcript(&root)["entries"], before);

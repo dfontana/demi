@@ -5,7 +5,7 @@
   "pair": "",
   "actions": [
     [
-      "Space o a",
+      "Space a a",
       "Rejoin Pi",
       "attached"
     ],
@@ -48,7 +48,7 @@
       "",
       "",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Space o a rejoin · Esc desk",
+      "{pine-bold}Space a a rejoin · Esc desk",
       "{muted}Esc back"
     ],
     "p": [
@@ -90,7 +90,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Space o a rejoin · Esc desk",
+      "{pine-bold}Space a a rejoin · Esc desk",
       "{muted}Esc back"
     ],
     "k": [
@@ -114,7 +114,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Space o a rejoin · Esc desk",
+      "{pine-bold}Space a a rejoin · Esc desk",
       "{muted}Esc back"
     ],
     "80": [
@@ -140,7 +140,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Space o a rejoin · Esc desk",
+      "{pine-bold}Space a a rejoin · Esc desk",
       "{muted}Esc back"
     ],
     "120": [
@@ -166,7 +166,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Space o a rejoin · Esc desk",
+      "{pine-bold}Space a a rejoin · Esc desk",
       "{muted}Esc back"
     ]
   }

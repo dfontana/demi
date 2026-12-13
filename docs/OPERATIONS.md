@@ -33,14 +33,15 @@ operation already sent.
 | See projects, workers or progress | `Space w` → still `Space w`, now the Desk; Enter opens a project's overview, → reveals its workers. `Space u` shows Updates; `Space p f` finds set-aside projects. |
 | Change activity view or read a recent notice | `v` / `m` → `Space v` / `Space c n` (when a fresh notice is available). `Space c l` goes to the latest chat output, not Issues. |
 | Inspect the addressed session or its MCP routes | `Space c u` opens **Identity & usage**; `Space c p` opens the [native MCP manager](PANELS.md) when available. Pi still defines the `/model` scope. `Space p w` is the selected **project lead's** workspace, not the director's. |
-| Stash or restore a draft | Modifier chords still work; `Space c s` shows the exact chat or topic and restores only into an empty composer. Stashes aren't saved when the TUI exits. |
+| Stash or restore a draft | In Normal mode, `Space c s` toggles the exact chat or topic draft immediately, with no popup or Enter. It restores only into an empty composer and keeps both drafts if both slots are filled. Modifier shortcuts still work. Stashes aren't saved when the TUI exits. |
 | Review work or copy an artifact link | `Space e` / `Space a` → `Space p e` / `Space p a`. External review verifies the original lead and its workspace. Artifacts use the highlighted Desk project or the addressed chat subtree as shown. Boards still use `Space b a` (agent) or `Space b r` (repo). |
-| Manage one session | `Space r` → `Space o r` (targeted Resume); `Space o P` → `Space o w` (Wake). Attach `o a`, Compact `o c`, Park `o p`, Kill `o k`, Delete `o d` also start with Space. |
+| Manage one session | Use the Agent menu (`Space a`); the old `Space o` prefix no longer works. Resume `a r`, Wake `a w`, Attach `a a`, Compact `a c`, Park `a p`, Kill `a k`, Delete `a d` all start with Space. |
 | Manage a branch of sessions | `Space t` still scopes to the addressed agent and its registered descendants. `x` Interrupt, `r` Resume eligible, `c` Compact idle; old `P` / `p` are now `p` Park idle / `w` Wake parked. Wake is promptless; held text needs a deliberate Send or Resume. |
 | Quit the client | `q` → `Space q`, then review and confirm. Pi writers aren't stopped by quitting the TUI. |
 
-Set `DEMI_REDUCE_MOTION=1` in the TUI client's environment to stop the
-activity sweep. Compact address tags are stable within a TUI session and
+While an agent is thinking, a three-cell `╼━●` sweep moves rightward across
+the composer edge. As before, set `DEMI_REDUCE_MOTION=1` in the TUI client's
+environment to stop it. Compact address tags are stable within a TUI session and
 help distinguish similar labels; use the full agent ID for shell commands
 and handoffs.
 
@@ -90,8 +91,9 @@ exact topic's history for a topic send; an unlinked answer in General is not
 automatically part of that topic. See [topic and update evidence](PROJECT-TOPICS.md).
 
 In General, **Quiet** compacts exactly witnessed native Answer Once and
-handback notes. `Space v` switches to **All** for the original text; notes
-without that witness stay visible as-is.
+handback notes; **All** shows the original text. `Space v` switches between
+these views from the transcript or the composer in Normal mode. Notes without
+that witness stay visible as-is. Topic history has no Quiet/All switch.
 
 From an owner shell, `demi repair doctor` checks installation paths without
 starting the daemon; `demi daemon status`, `demi agent ls --json`,
@@ -142,7 +144,7 @@ painted, still-current review to release the older held input before this
 draft; Esc leaves it held. If the count or lifecycle changes, review again.
 **Wake** is promptless and does not release held input; Park/Wake preserve it. A deliberate Send or targeted
 Resume is the action that can release held messages. On the TUI, targeted
-Resume has its own review (`Space o r` in chat).
+Resume has its own review (`Space a r` in chat).
 
 ## Uncertain queue changes
 
@@ -394,7 +396,7 @@ The Linux artifacts use glibc because that is the native build and test environm
 
 ## Remove an agent or a workspace
 
-Stop the agent and deal with children and other workspace users first. In the TUI, press Space, `o`, then `d` to open **Delete** for the selected stopped agent. The confirmation still offers keeping the workspace, forgetting it while keeping its directory, or deleting the eligible directory and cache. The CLI uses `demi agent remove`.
+Stop the agent and deal with children and other workspace users first. In the TUI, press `Space a d` to open **Delete** for the selected stopped agent. The confirmation still offers keeping the workspace, forgetting it while keeping its directory, or deleting the eligible directory and cache. The CLI uses `demi agent remove`.
 
 Inspect or preserve the work before selecting destruction:
 

@@ -1558,7 +1558,7 @@ impl App {
                         command_failed: false,
                         ..
                     }) => {
-                        self.notice(Severity::Info, format!("Pi still owns {name}'s writer. Rejoin with Space o a; quit Pi there to give it back."));
+                        self.notice(Severity::Info, format!("Pi still owns {name}'s writer. Rejoin with Space a a; quit Pi there to give it back."));
                     }
                     Ok(ActionOutput::Attach {
                         state,
@@ -2293,6 +2293,9 @@ impl App {
         self.request_catalog();
         // Retargeting ends this composer visit, even for an A → B → A round trip.
         self.dismiss_pickers();
+        if let Some(leader) = &mut self.leader {
+            leader.stash_target = None;
+        }
 
         let was_unbound = self.editor_agent.is_none();
         self.editor.finish_edit();

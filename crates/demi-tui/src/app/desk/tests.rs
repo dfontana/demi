@@ -105,16 +105,58 @@ fn desk_highlight_and_worker_disclosure_never_retarget_the_composer() {
 }
 
 #[test]
+fn topic_never_offers_or_changes_the_directors_chat_presentation() {
+    for focus in [Focus::Transcript, Focus::Input] {
+        let mut app = populated();
+        let item = topic("one");
+        select_topic(&mut app, item.clone());
+        // The underlying director chat is hydrated, but its transcript is hidden.
+        app.transcript.agent = app.selected.clone();
+        app.transcript.hydration = crate::app::Hydration::Ready(None);
+        if focus == Focus::Input {
+            app.key(key(KeyCode::Char('i')));
+            app.paste("Topic draft");
+            app.key(key(KeyCode::Esc));
+        }
+        assert_eq!(app.focus, focus);
+        let caret = app.editor.cursor_offset();
+        app.key(key(KeyCode::Char(' ')));
+        let commands = paint(&mut app, 110, 28);
+        assert!(commands.contains("Space · Leader"), "{commands}");
+        assert!(!commands.contains("Show All") && !commands.contains("Show Quiet"));
+        app.key(key(KeyCode::Char('v')));
+        assert!(paint(&mut app, 110, 28).contains("No command for Space v"));
+        assert!(!matches!(
+            app.chat_work(),
+            Some(Work::SetChatPresentation(_))
+        ));
+        assert_eq!(app.focus, focus);
+        assert_eq!(app.topic_id(), Some(&item.id));
+        if focus == Focus::Input {
+            assert_eq!(app.editor.text(), "Topic draft");
+            assert_eq!(app.editor.cursor_offset(), caret);
+            assert!(app.editor.accepts_global_shortcuts());
+        }
+    }
+}
+
+#[test]
 fn topic_drafts_stashes_and_receipts_keep_exact_identity() {
     let mut app = populated();
+    let toggle = |app: &mut App| {
+        for ch in [' ', 'c', 's'] {
+            assert!(app.key(key(KeyCode::Char(ch))).is_none());
+        }
+    };
     app.paste("General draft");
     select_topic(&mut app, topic("one"));
     assert_eq!(app.selected, Some("director".into()));
     app.key(key(KeyCode::Char('i')));
     app.paste("Topic one draft");
+    app.key(key(KeyCode::Esc));
     app.editor.handle_key(key(KeyCode::Left));
     let first_caret = app.editor.cursor_offset();
-    app.stash_current_prompt();
+    toggle(&mut app);
     assert_eq!(app.editor.text(), "");
     assert!(app.has_current_stash());
     select_topic(&mut app, topic("two"));
@@ -129,12 +171,13 @@ fn topic_drafts_stashes_and_receipts_keep_exact_identity() {
     assert_eq!(submission.topic.as_ref().unwrap().1, "two".into());
     let send = app.register_send(&submission);
     assert!(app.current_draft_send_pending());
-    app.stash_current_prompt();
+    app.key(key(KeyCode::Esc));
+    toggle(&mut app);
     assert!(!app.has_current_stash());
     assert_eq!(app.editor.text(), "Topic two draft");
     select_topic(&mut app, topic("one"));
     assert!(!app.current_draft_send_pending());
-    app.stash_current_prompt();
+    toggle(&mut app);
     assert_eq!(app.editor.text(), "Topic one draft");
     assert_eq!(app.editor.cursor_offset(), first_caret);
     app.complete_receipt(Receipt::Sent {

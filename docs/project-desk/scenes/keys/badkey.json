@@ -22,9 +22,9 @@
   ],
   "screens": {
     "54": [
-      "{pine-on-faf4ed-bold-rev} Space o {}                                 {muted}Agent · Mira",
+      "{pine-on-faf4ed-bold-rev} Space a {}                                 {muted}Agent · Mira",
       "{line}──────────────────────────────────────────────────────",
-      "{error-bold}No command for o z",
+      "{error-bold}No command for a z",
       "No request was made. The prefix stays open. Backspace ",
       "returns one level.                                    ",
       "",
@@ -52,9 +52,9 @@
       "{muted}Esc back"
     ],
     "p": [
-      "{pine-on-faf4ed-bold-rev} Space o {}                   {muted}Agent · Mira",
+      "{pine-on-faf4ed-bold-rev} Space a {}                   {muted}Agent · Mira",
       "{line}────────────────────────────────────────",
-      "{error-bold}No command for o z",
+      "{error-bold}No command for a z",
       "No request was made. The prefix stays   ",
       "open. Backspace returns one level.      ",
       "",
@@ -94,9 +94,9 @@
       "{muted}Esc back"
     ],
     "k": [
-      "{pine-on-faf4ed-bold-rev} Space o {}                   {muted}Agent · Mira",
+      "{pine-on-faf4ed-bold-rev} Space a {}                   {muted}Agent · Mira",
       "{line}────────────────────────────────────────",
-      "{error-bold}No command for o z",
+      "{error-bold}No command for a z",
       "No request was made. The prefix stays   ",
       "open. Backspace returns one level.      ",
       "",
@@ -118,9 +118,9 @@
       "{muted}Esc back"
     ],
     "80": [
-      "{pine-on-faf4ed-bold-rev} Space o {}                                                           {muted}Agent · Mira",
+      "{pine-on-faf4ed-bold-rev} Space a {}                                                           {muted}Agent · Mira",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{error-bold}No command for o z",
+      "{error-bold}No command for a z",
       "No request was made. The prefix stays open. Backspace returns one level.        ",
       "",
       "{pine-bold:attachpi}a   Attach to Pi…",
@@ -144,9 +144,9 @@
       "{muted}Esc back"
     ],
     "120": [
-      "{pine-on-faf4ed-bold-rev} Space o {}                                                                                                   {muted}Agent · Mira",
+      "{pine-on-faf4ed-bold-rev} Space a {}                                                                                                   {muted}Agent · Mira",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{error-bold}No command for o z",
+      "{error-bold}No command for a z",
       "No request was made. The prefix stays open. Backspace returns one level.                                                ",
       "",
       "{pine-bold:attachpi}a   Attach to Pi…",
