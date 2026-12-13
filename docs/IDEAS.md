@@ -4,7 +4,7 @@ An idea log, not a roadmap or a commitment to build.
 
 ## Deferred: jump to the next unread conversation
 
-Offer a direct way to reach the next unread conversation without drilling into Projects. First-class Reader and Inbox modes are one possibility: use the full Inbox rather than another popup, with a clear way back that preserves draft and focus. No design or key assignment yet. Scope, ordering, and wrap behavior are open. Navigation itself must not mark anything read.
+Offer a direct way to reach the next unread lead conversation without opening the Project Desk. Scope, ordering and wrap behavior are open. This idea is separate from browsing Updates or Inbox, which are not unread-chat lists. Navigation itself must not mark anything read.
 
 ## Deferred: review beyond an artifact’s entry
 

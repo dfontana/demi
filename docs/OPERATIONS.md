@@ -18,6 +18,132 @@ The optional name affects the primary director, not its Pi `/name` label or peer
 - Pi session files and linked workspaces are under `$XDG_DATA_HOME/demi` (default `~/.local/share/demi`). Logs and build caches are not substitutes for session files or source backups.
 - The socket and Demi's zmx runtime default to `/tmp/demi-$UID`. If overriding with `DEMI_RUNTIME_DIR`, keep the path short. For alternate executables or wrappers, set `DEMI_PI_COMMAND` and `DEMI_ZMX_COMMAND` as nonempty JSON argv arrays in the daemon environment, not shell snippets.
 
+## Find an action after upgrading
+
+Press the keys in sequence, not together. **Space** shows commands for the
+current target; **`?`** shows local keys. Leave Insert first. On a phone or
+SSH client that intercepts modifiers, use the menus and the visible Enter
+or tap action instead. A preview is not consent; check its target, scope
+and effect before confirming. Esc closes a preview; it doesn't cancel an
+operation already sent.
+
+| I want to… | Before → now |
+| --- | --- |
+| Add a director | `Space n` → `Space g` then `n`. Optional repository-board access is in the creation dialog. |
+| See projects, workers or progress | `Space w` → still `Space w`, now the Desk; Enter opens a project's overview, → reveals its workers. `Space u` shows Updates; `Space p f` finds set-aside projects. |
+| Change activity view or read a recent notice | `v` / `m` → `Space v` / `Space c n` (when a fresh notice is available). `Space c l` goes to the latest chat output, not Issues. |
+| Inspect the addressed session or its MCP routes | `Space c u` opens **Identity & usage**; `Space c p` opens the [native MCP manager](PANELS.md) when available. Pi still defines the `/model` scope. `Space p w` is the selected **project lead's** workspace, not the director's. |
+| Stash or restore a draft | Modifier chords still work; `Space c s` shows the exact chat or topic and restores only into an empty composer. Stashes aren't saved when the TUI exits. |
+| Review work or copy an artifact link | `Space e` / `Space a` → `Space p e` / `Space p a`. External review verifies the original lead and its workspace. Artifacts use the highlighted Desk project or the addressed chat subtree as shown. Boards still use `Space b a` (agent) or `Space b r` (repo). |
+| Manage one session | `Space r` → `Space o r` (targeted Resume); `Space o P` → `Space o w` (Wake). Attach `o a`, Compact `o c`, Park `o p`, Kill `o k`, Delete `o d` also start with Space. |
+| Manage a branch of sessions | `Space t` still scopes to the addressed agent and its registered descendants. `x` Interrupt, `r` Resume eligible, `c` Compact idle; old `P` / `p` are now `p` Park idle / `w` Wake parked. Wake is promptless; held text needs a deliberate Send or Resume. |
+| Quit the client | `q` → `Space q`, then review and confirm. Pi writers aren't stopped by quitting the TUI. |
+
+Set `DEMI_REDUCE_MOTION=1` in the TUI client's environment to stop the
+activity sweep. Compact address tags are stable within a TUI session and
+help distinguish similar labels; use the full agent ID for shell commands
+and handoffs.
+
+Boards are pull-only. Esc backs out from a thread to its board, then to the
+repository catalog or previous chat. Shell readers can use
+`demi data board <AGENT> [THREAD_ID]` or
+`demi data board --repo [REPO_ID [THREAD_ID]]`. `--repo` alone lists eligible
+boards; page with `--limit` and the returned `--after` cursor.
+
+## Check before retrying
+
+For **Work directly** or **Hand back**, confirm the exact project and wait
+for the daemon's operation receipt and authority revision. **Look at lead**,
+changing focus, and answering once in Inbox don't transfer authority. An
+owner may answer the exact open Inbox request while the project is delegated;
+that answer does not make the owner the branch handler or authorize chat
+sends. Taking one project doesn't take its neighbors; already admitted work
+can still finish. Pending or answering requests block handback. Take and
+Handback are also fenced against unsettled project input; Handback (unlike
+Take) refuses while any registered branch member has a live turn or is still
+starting or draining. It does not stop that work. A refused handback changes
+neither handler nor authority revision and stores no return note. After the
+blocker settles, refresh and start a new review with a new operation ID;
+reusing the refused ID returns the refusal.
+
+The separate return note isn't the lead's draft, and handing back doesn't
+replay work or the transcript. It may include the last confirmed owner
+decision, labeled with its exact request and agent IDs as reference data,
+explicitly not instructions; the separate **Next instruction** is the new
+direction. **Queued** is not **Acknowledged**; daemon restart does not replay
+an undelivered return note.
+
+On the named project, press `Space p c` for **Check transfer**, **Check
+handler**, or **Handler status**, depending on what Demi knows. This is
+read-only: the current handler is reported separately from the historical
+receipt and its return-note status. While this TUI retains an unresolved
+transfer, the check asks for that exact operation ID and never retries it.
+Without a locally retained ID, the status read may show the latest applied
+receipt, not every past or unconfirmed attempt; a receipt is historical, not
+proof of the current handler. A missing receipt leaves the operation
+unknown. Keep this TUI open if you need to check an exact unconfirmed attempt:
+quit loses its local check ID and staged handback notes, but doesn't cancel a
+submitted transfer. A recent success banner may be reopened from the Chat menu
+with `Space c n` while available; it is only a summary. Don't repeat an
+uncertain transfer, send or answer on the strength of a timeout. Check the
+exact topic's history for a topic send; an unlinked answer in General is not
+automatically part of that topic. See [topic and update evidence](PROJECT-TOPICS.md).
+
+In General, **Quiet** compacts exactly witnessed native Answer Once and
+handback notes. `Space v` switches to **All** for the original text; notes
+without that witness stay visible as-is.
+
+From an owner shell, `demi repair doctor` checks installation paths without
+starting the daemon; `demi daemon status`, `demi agent ls --json`,
+`demi data transcript <agent>`, and `demi message inbox ls` help inspect the
+runtime and the exact session or request. There is no CLI take/handback
+command. With the matching client, `demi message inbox reply <request> <value>`
+answers that exact open request once; the CLI is a single-value answer path,
+not a general request-form editor. On an authority-aware daemon it sends the
+observed revision fence, and the owner may answer while the project stays
+delegated. That does not transfer the branch. After a successful Take,
+`demi message send <agent> <text>` is accepted for a project only while the
+owner is its current handler; the CLI fences the send with the observed
+revision, and the daemon rejects stale authority without retry. If the
+director handles the project, use Work directly in the Desk first. For a
+deliberate recovery, use `demi agent resume <agent>` or
+`demi agent stop <agent>` on the named ID; `demi agent resume --all` is
+unscoped. `demi message interrupt <agent>` can cancel open questions and
+clear queue entries; it's not a status check. For attachment problems use the
+[attach runbook](../crates/demi-daemon/ATTACH.md).
+
+### Unconfirmed chat sends
+
+An ordinary Send without a confirmed receipt stays bound to its original
+recipient and exact draft revision. Pressing Enter on that unchanged draft
+opens **Send unconfirmed** for inspection; it does not send it again as a
+fresh message. Reconnect and inspect the original transcript and queue. Esc,
+dismissing the Check reminder, switching away and back, or reconnecting alone
+does not re-arm the draft. Only after inspecting, use the visible `r re-arm`
+action while connected. Re-arming does not send; a separate deliberate Enter
+submits the unchanged text and may duplicate the first send. If the review is
+offline or stale, it cannot be accepted. Editing creates a different draft
+revision, but cannot establish whether the earlier text arrived. Catalogued
+slash prompts, including skill commands (not native `/mcp` panel actions),
+keep their draft until the matching successful Send receipt; recalling the
+identical command after an uncertain attempt keeps it under the re-arm guard
+even if the draft revision changes. Separately, chat Send requires a current
+event feed and confirmed recipient, so a missing, closed or lagged feed blocks
+the attempt even when its command socket is live.
+
+### Send with held input
+
+When the connected TUI has a current row showing held messages for the
+addressed agent, a regular Send pauses for a visible **Send with held input**
+review. It shows the observed count and the current draft/mode, not held
+message text or IDs; the review reserves no held-message IDs. Here "held"
+means Demi-held, unsent input, not Pi's native queue. Press `s` on the
+painted, still-current review to release the older held input before this
+draft; Esc leaves it held. If the count or lifecycle changes, review again.
+**Wake** is promptless and does not release held input; Park/Wake preserve it. A deliberate Send or targeted
+Resume is the action that can release held messages. On the TUI, targeted
+Resume has its own review (`Space o r` in chat).
+
 ## Uncertain queue changes
 
 Pi reports queue entries as text, not request IDs. If identical inputs, an input transformation or a missing queue event make the sender unclear, Demi can display a message without confirming who sent it. Interrupt or dequeue can report that Pi cleared items whose senders it could not identify. Only attributable text is returned as yours. If some entries were recovered and others omitted, look for a warning alongside the returned messages (in Issue details in the TUI). “Interrupt requested” confirms the request and queue response, not that the turn has already stopped. Check the session and the remaining queue before sending anything again; that warning does not mean the original input ran or that it was safely cancelled.
@@ -77,10 +203,9 @@ are issued. Check `demid.log`, fix the problem, then restart.
    `artifact_publish({key, title, entry, files})`. `entry` must be one of the
    explicitly listed files. Launch or reattach the agent after enabling hosting
    so Pi receives its own stage. This directory is input, not a web root.
-2. Select a chat in the TUI and press **Space**, then lowercase **a** for
-   publications by that agent and its registered descendants. Each row names
-   its creator. Use **Enter** to copy the highlighted link and **Ctrl+R** to
-   refresh the list. Or run
+2. Select a project in the TUI and use **`Space p a`** for publications by
+   its lead and registered descendants. Check the creator and publication
+   before copying the link; **Ctrl+R** refreshes the list. Or run
    `demi data artifacts ls [--creator ID]` in an owner shell for current receipts
    and the owner catalog link. Nothing opens a browser automatically.
 3. Ask the same agent to publish the same key to revise the bundle. Reload the
@@ -166,9 +291,10 @@ argv override when set); no daemon configuration change is needed.
 command = ["tuicr"]
 ```
 
-1. Select the original isolated project lead and press **`space e`**. This
-   resumes that lead's live viewer, or opens the recorded unlanded JJ stack.
-   Demi uses the current local bookmark identified by the repository's
+1. Choose the original isolated project lead and press **`Space p e`**.
+   Demi checks the exact lead and its own managed workspace before handing
+   the terminal to an existing live viewer or opening the unlanded JJ stack.
+   It uses the current local bookmark identified by the repository's
    `trunk()` and requires a linear, conflict-free stack on that bookmark.
    The dispatch base must already be in the bookmark's history; Demi does
    not guess a base for a diverged stack. It omits trailing empty commits
@@ -177,16 +303,16 @@ command = ["tuicr"]
    files are not in the comparison. Tuicr receives the resolved commit IDs,
    but its native JJ commands can snapshot or auto-update a stale checkout.
 2. In tuicr, put the cursor on a changed line, press `c`, write a note and
-   press Enter. **`Ctrl+\`** detaches to Demi; **`space e`** resumes.
+   press Enter. **`Ctrl+\`** detaches to Demi; **`Space p e`** resumes.
    **`:wq`** closes the viewer and leaves saved notes
    in tuicr. The lead's Pi session is not attached or paused. Use a direct
    tty; an outer zmx or an SSH/mobile client may intercept the detach chord.
-3. On return, new or edited notes from that saved review are added to an
-   **empty** chat draft for the selected lead. Demi leaves existing drafts
-   alone and reports if notes stayed in tuicr. Returning from the same
-   review again can pick up those notes once the draft is empty. Use ordinary
-   chat **Send** to deliver feedback; opening, detaching and quitting do not
-   send anything or wake the lead.
+3. On return, Demi stages new or edited notes only in the exact lead and
+   workspace's **empty** chat draft when that chat is addressed. A different
+   chat, existing draft or pending operation leaves the notes in tuicr.
+   Return from the same review with the correct empty draft to pick them up.
+   **Send** is separate and still subject to current project handling. Opening,
+   detaching and quitting the viewer don't send anything or wake the lead.
 
 tuicr owns its saved notes and display rules (including `.tuicrignore`).
 Its JSON reports viewer paths and old/new line ranges, but not the commit
@@ -205,20 +331,26 @@ in tuicr rather than opening a missing name. No cleanup deletes tuicr data.
 
 ## Upgrade an existing runtime
 
-**Registry 2 is a fresh-state boundary.** There is no in-place conversion.
-The new daemon refuses a previous or unversioned registry before applying
-its schema. It does not create replacement agents. A previous binary may
-rename a newer registry and silently start an empty one.
+**Before the first Take:** back up the quiesced registry, session data,
+workspaces and review bundles. The Project Desk daemon adds its tables to an
+existing **Registry 2** without replacing agents or rewriting Pi history.
+The first successful **Work directly** records format **3** so an older
+runtime cannot reopen the live registry while ignoring authority. Handing
+back does not lower that marker. Use the matching new binary thereafter;
+don't downgrade the live registry, edit its marker or discard its ledger.
+A new TUI talking to an older Protocol 9 daemon doesn't gain authority or
+topic operations by opening the Desk. Stop the old daemon and restart with
+the new binary; a client upgrade alone doesn't replace a running daemon
+or a bridge already loaded in Pi.
 
-To switch, first quiesce **all** writers and clients using the old runtime as
-described below. Keep a consistent backup of the old state and data directories,
-including Pi sessions, workspaces and review bundles. Use fresh, separate
-XDG state **and data** directories for the new runtime. Do not point the
-new registry at old artifact storage: reconciliation can remove bundles
-whose creators are no longer registered. Old sessions, agent IDs, boards,
-receipts and publications do not appear in the fresh registry. To roll back,
-quiesce again and use the old binary with its matching old directories.
-Do not interchange registry files or copy SQLite files over a running daemon.
+**Older than Registry 2 or unversioned:** this is a separate fresh-state
+boundary, not an in-place conversion. Quiesce all writers and clients and
+back up their state and data directories. For that cutover, use fresh,
+separate XDG state **and data** directories; old sessions, agents, boards,
+receipts and publications won't appear in the new registry. Don't point a
+fresh registry at the old artifact store: reconciliation can remove bundles
+without registered creators. Never interchange registry files or copy SQLite
+files over a running daemon.
 
 An ordinary `demi daemon restart` interrupts headless work. A stable interactive attachment can remain in zmx. Reopen clients and explicitly resume the headless agents you want to continue; don't reissue the interrupted prompt blindly.
 
