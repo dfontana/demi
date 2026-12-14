@@ -3846,8 +3846,12 @@ fn rows_carry_extension_ui_and_the_queue_and_dequeue_keeps_the_turn_running() {
 
     let cleared = c.ok("agents.dequeue", json!({"id":id}));
     assert_eq!(cleared["cleared"], json!(["owner afterthought"]));
-    let row = c.until(&id, "only the peer note requeued", |row| {
-        row["queued"].as_array().is_some_and(|q| q.len() == 1)
+    // Pi's queue update can precede the correlated enqueue receipt. That
+    // preview has no confirmed origin even when it is the only entry.
+    let row = c.until(&id, "only the classified peer note requeued", |row| {
+        row["queued"]
+            .as_array()
+            .is_some_and(|q| q.len() == 1 && q[0]["origin"] == "agent")
     });
     assert_eq!(row["queued"][0]["text"], "from peer: peer note", "{row}");
     assert_eq!(row["queued"][0]["origin"], "agent", "{row}");
