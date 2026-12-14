@@ -53,6 +53,26 @@ fn paint(app: &mut App, width: u16, height: u16) -> String {
         .join("\n")
 }
 
+fn paint_excerpt(app: &mut App, lead: &str, id: &str, width: u16, height: u16) -> (String, bool) {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let mut painted = false;
+    terminal
+        .draw(|frame| {
+            painted = app.draw_desk_progress(frame, frame.area(), &lead.into(), &id.into());
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let text = (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (text, painted)
+}
+
 fn topic(id: &str) -> ProjectTopic {
     ProjectTopic {
         id: id.into(),
@@ -315,6 +335,14 @@ fn decision(app: &mut App) {
 }
 
 fn load_excerpt(app: &mut App, lead: &str, id: &str) {
+    load_excerpt_text(app, lead, id, "First line of the exact reply\nSecond line");
+}
+
+fn load_excerpt_text(app: &mut App, lead: &str, id: &str, text: &str) {
+    load_excerpt_truncated(app, lead, id, text, false);
+}
+
+fn load_excerpt_truncated(app: &mut App, lead: &str, id: &str, text: &str, truncated: bool) {
     use demi_protocol::project::{LeadRepliesParams, LeadReplyHistoryPage};
     app.desk_excerpt_loaded(
         LeadRepliesParams {
@@ -327,7 +355,7 @@ fn load_excerpt(app: &mut App, lead: &str, id: &str) {
             serde_json::from_value::<LeadReplyHistoryPage>(serde_json::json!({
                 "replies":[{"id":id, "seen":false, "result":{
                     "id":lead, "name":lead, "turn":1, "settledAt":1, "status":"done",
-                    "text":"First line of the exact reply\nSecond line", "truncated":false
+                    "text":text, "truncated":truncated
                 }}]
             }))
             .unwrap(),
@@ -487,6 +515,142 @@ fn updates_detail_ack_targets_the_open_excerpt_and_advances_until_list() {
     confirm_ack(&mut app, params);
     assert_eq!(app.desk.page(), Some(&Page::Updates));
     assert_eq!(app.desk.selected(), Some(&update_id("lead-a", "new")));
+}
+
+#[test]
+fn updates_excerpt_renders_chat_markdown_and_reflows_at_phone_widths() {
+    let source = "# Reply\n\n**Bold** with *care*, `inline`, and [link](https://example.test).\n\n```text\n  first\n\n  last \u{1b}[31m&#x1b;[32m\n```";
+    for (width, height) in [(54, 28), (40, 22)] {
+        let mut app = populated();
+        app.open_project_updates();
+        load_updates(&mut app, vec![progress("lead-a", "styled", 1)]);
+        load_excerpt_text(&mut app, "lead-a", "styled", source);
+        paint(&mut app, width, height);
+        app.key(key(KeyCode::Enter));
+        assert_eq!(
+            app.desk.page(),
+            Some(&Page::Progress("lead-a".into(), "styled".into()))
+        );
+        let text = paint(&mut app, width, height);
+        assert!(
+            text.contains("Reply") && !text.contains("# Reply"),
+            "{width}×{height}: {text}"
+        );
+        assert!(
+            text.contains("Bold") && !text.contains("**Bold**"),
+            "{width}×{height}: {text}"
+        );
+        assert!(
+            text.contains("first") && text.contains("last"),
+            "{width}×{height}: {text}"
+        );
+        assert!(
+            !text.contains('\u{1b}'),
+            "terminal controls escaped: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn updates_empty_and_syntax_only_markdown_never_paint_an_ack() {
+    for source in [
+        "",
+        "   \n\n",
+        "[unused]: https://example.test",
+        "&#160;&#8203;",
+        "\u{2800}",
+        "**&#10240;**",
+    ] {
+        let mut app = populated();
+        app.open_project_updates();
+        load_updates(&mut app, vec![progress("lead-a", "empty", 1)]);
+        load_excerpt_text(&mut app, "lead-a", "empty", source);
+        paint(&mut app, 54, 28);
+        app.key(key(KeyCode::Enter));
+        let text = paint(&mut app, 54, 28);
+        assert!(
+            !text.contains("a ack"),
+            "syntax-only excerpt became acknowledgeable: {text:?}"
+        );
+        app.key(key(KeyCode::Char('a')));
+        assert!(
+            app.pending.is_none(),
+            "empty excerpt was acknowledged: {source:?}"
+        );
+    }
+}
+
+#[test]
+fn updates_truncated_footer_is_outside_unclosed_markdown_and_not_ackable_alone() {
+    let mut app = populated();
+    app.open_project_updates();
+    load_updates(&mut app, vec![progress("lead-a", "truncated", 1)]);
+    load_excerpt_truncated(
+        &mut app,
+        "lead-a",
+        "truncated",
+        "```text\nVisible **source**",
+        true,
+    );
+
+    let (complete, painted) = paint_excerpt(&mut app, "lead-a", "truncated", 54, 8);
+    assert!(painted, "body rows should be acknowledgeable: {complete}");
+    assert!(complete.contains("Visible **source**"), "{complete}");
+    assert!(
+        complete.contains("[Indexed excerpt truncated]"),
+        "{complete}"
+    );
+
+    // A one-row body viewport can show only the separate footer. It is visible,
+    // but cannot serve as evidence that any reply text was painted.
+    app.desk.scroll = usize::MAX;
+    let (footer_only, painted) = paint_excerpt(&mut app, "lead-a", "truncated", 54, 2);
+    assert!(
+        footer_only.contains("[Indexed excerpt truncated]"),
+        "{footer_only}"
+    );
+    assert!(!footer_only.contains("Visible"), "{footer_only}");
+    assert!(
+        !painted,
+        "synthetic truncation notice counted as reply text"
+    );
+}
+
+#[test]
+fn updates_scrolled_excerpt_requires_a_fresh_paint_and_acknowledges_its_exact_id() {
+    let source = (0..60)
+        .map(|index| format!("**line-{index:02}** with a long reply body"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut app = populated();
+    app.open_project_updates();
+    load_updates(&mut app, vec![progress("lead-a", "scrolled", 1)]);
+    load_excerpt_text(&mut app, "lead-a", "scrolled", &source);
+    paint(&mut app, 54, 28);
+    app.key(key(KeyCode::Enter));
+    assert!(paint(&mut app, 54, 28).contains("line-00"));
+    let (x, y) = (app.desk.pane.x + 1, app.desk.pane.y + 3);
+    app.mouse(MouseEventKind::ScrollDown, x, y);
+    app.key(key(KeyCode::Char('a')));
+    assert!(
+        app.pending.is_none(),
+        "wheel invalidation left stale ack evidence"
+    );
+    release_ack(&mut app, KeyCode::Char('a'));
+    let scrolled = paint(&mut app, 54, 28);
+    assert!(
+        !scrolled.contains("line-00") && scrolled.contains("line-03"),
+        "{scrolled}"
+    );
+    assert!(
+        scrolled.contains("a ack"),
+        "scrolled content was not acknowledgeable: {scrolled}"
+    );
+    app.key(key(KeyCode::Char('a')));
+    assert_eq!(
+        take_ack(&mut app).observed[0].delivery_id,
+        "scrolled".into()
+    );
 }
 
 #[test]
@@ -1329,7 +1493,7 @@ fn wheel_steps_updates_but_only_pans_an_open_excerpt() {
         ]),
     );
     let excerpt = (0..50)
-        .map(|i| format!("line-{i:02}\n"))
+        .map(|i| format!("line-{i:02}\n\n"))
         .collect::<String>();
     let second = RowId::Progress("lead-b".into(), "second".into());
     app.desk_excerpt_loaded(

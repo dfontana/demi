@@ -14,8 +14,9 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthChar;
 
-use super::{Action, App, Page, Row, RowId, safe_inline};
+use super::{Action, App, Page, Row, RowId};
 use crate::app::host::{DeskRead, DeskReadResult, DeskWrite};
 use crate::app::message::Severity;
 use crate::app::{InputOwner, Link, OperationError, OperationResult, take_rows};
@@ -26,10 +27,25 @@ pub(super) struct Updates {
     cached: HashMap<AgentId, Result<Vec<ProjectUpdate>, String>>,
     due: BTreeSet<AgentId>,
     excerpt_due: BTreeSet<(AgentId, AgentId, DeliveryId)>,
-    excerpts: HashMap<(AgentId, DeliveryId), Result<String, String>>,
+    excerpts: HashMap<(AgentId, DeliveryId), Result<ExcerptContent, String>>,
+    rendered_excerpt: Option<ExcerptLayout>,
     detail: Option<ProjectUpdate>,
     advance: Option<AfterAck>,
     last_ack_press: [Option<Instant>; 2],
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ExcerptContent {
+    text: String,
+    truncated: bool,
+}
+
+struct ExcerptLayout {
+    lead: AgentId,
+    id: DeliveryId,
+    width: usize,
+    content_rows: usize,
+    lines: Vec<Line<'static>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,6 +94,18 @@ fn observed(row: &RowId) -> Option<ObservedUpdate> {
         lead_id: lead_id.clone(),
         delivery_id: delivery_id.clone(),
     })
+}
+
+fn visible_excerpt_glyph(line: &Line<'_>) -> bool {
+    line.spans
+        .iter()
+        .flat_map(|span| span.content.chars())
+        .any(|ch| {
+            // BRAILLE PATTERN BLANK occupies one cell without painting a dot.
+            ch != '\u{2800}'
+                && !ch.is_whitespace()
+                && UnicodeWidthChar::width(ch).is_some_and(|width| width > 0)
+        })
 }
 
 impl App {
@@ -137,7 +165,7 @@ impl App {
             .excerpts
             .get(&(lead.clone(), update.latest.clone()));
         Some(match text.and_then(|r| r.as_ref().ok()) {
-            Some(text) => format!("{prefix} · {}", super::preview_line(text)),
+            Some(text) => format!("{prefix} · {}", super::preview_line(&text.text)),
             None => prefix,
         })
     }
@@ -156,7 +184,7 @@ impl App {
                 .get(&(lead.clone(), update.latest.clone()));
             let excerpt = match result {
                 Some(Ok(text)) => {
-                    let line = super::preview_line(text);
+                    let line = super::preview_line(&text.text);
                     if line.is_empty() {
                         "Lead settled without text".into()
                     } else {
@@ -217,6 +245,9 @@ impl App {
         if self.link.state != Link::Up || !self.director_roots().iter().any(|row| row.id == root) {
             return;
         }
+        // A refresh can discard or replace the loaded source for this detail.
+        // Reuse a layout only until its next canonical update refresh.
+        self.desk.update.rendered_excerpt = None;
         let result = result.map(|mut rows| {
             rows.retain(|row| {
                 row.scope.director_id == root && self.desk_verified_lead(&root, &row.scope.lead_id)
@@ -275,16 +306,24 @@ impl App {
                 .find(|entry| entry.reply.id == id && entry.reply.result.id == params.lead_id)
                 .map(|entry| {
                     let reply = entry.reply.result;
-                    if reply.truncated {
-                        format!("{}\n[Indexed excerpt truncated]", reply.text)
-                    } else {
-                        reply.text
+                    ExcerptContent {
+                        text: reply.text,
+                        truncated: reply.truncated,
                     }
                 })
                 .ok_or_else(|| "Exact reply is no longer in the latest history page".into())
         });
         let key = (params.lead_id, id);
         let changed = self.desk.update.excerpts.get(&key) != Some(&result);
+        if self
+            .desk
+            .update
+            .rendered_excerpt
+            .as_ref()
+            .is_some_and(|layout| layout.lead == key.0 && layout.id == key.1)
+        {
+            self.desk.update.rendered_excerpt = None;
+        }
         self.desk.update.excerpts.insert(key, result);
         if changed {
             self.invalidate_desk_paint();
@@ -718,32 +757,97 @@ impl App {
             return false;
         }
         let excerpt = self.desk.update.excerpts.get(&(lead.clone(), id.clone()));
-        let content = match excerpt {
-            Some(Ok(text)) => text
-                .lines()
-                .map(|line| Line::raw(safe_inline(line)))
-                .collect(),
-            Some(Err(_)) => vec![Line::raw(
-                "Exact indexed excerpt unavailable. Press l to view the lead's chat.",
-            )],
-            None => vec![Line::raw("Loading the exact reply…")],
+        if let Some(Ok(text)) = excerpt {
+            let width = usize::from(area.width);
+            let needs_layout = self
+                .desk
+                .update
+                .rendered_excerpt
+                .as_ref()
+                .is_none_or(|layout| {
+                    layout.lead != *lead || layout.id != *id || layout.width != width
+                });
+            if needs_layout {
+                let mut lines = demi_render::markdown::render_document(&text.text, width);
+                let content_rows = lines.len();
+                if text.truncated {
+                    if !lines.is_empty() {
+                        lines.push(Line::default());
+                    }
+                    lines.extend(demi_render::wrap::wrap_line(
+                        Line::styled("[Indexed excerpt truncated]", demi_render::theme::MUTED),
+                        width,
+                    ));
+                }
+                self.desk.update.rendered_excerpt = Some(ExcerptLayout {
+                    lead: lead.clone(),
+                    id: id.clone(),
+                    width,
+                    content_rows,
+                    lines,
+                });
+            }
+        }
+        let (line_count, placeholder) = match excerpt {
+            Some(Ok(_)) => (
+                self.desk
+                    .update
+                    .rendered_excerpt
+                    .as_ref()
+                    .map_or(0, |layout| layout.lines.len()),
+                None,
+            ),
+            Some(Err(_)) => (
+                demi_render::wrap::wrap_line(
+                    Line::raw(
+                        "Exact indexed excerpt unavailable. Press l to view the lead's chat.",
+                    ),
+                    usize::from(area.width),
+                )
+                .len(),
+                Some("Exact indexed excerpt unavailable. Press l to view the lead's chat."),
+            ),
+            None => (
+                demi_render::wrap::wrap_line(
+                    Line::raw("Loading the exact reply…"),
+                    usize::from(area.width),
+                )
+                .len(),
+                Some("Loading the exact reply…"),
+            ),
         };
-        let lines = content
-            .into_iter()
-            .flat_map(|line| demi_render::wrap::wrap_line(line, usize::from(area.width)))
-            .collect::<Vec<_>>();
         let height = usize::from(area.height);
-        self.desk.scroll = self.desk.scroll.min(lines.len().saturating_sub(height));
-        let visible = lines
-            .into_iter()
-            .skip(self.desk.scroll)
-            .take(height)
-            .collect::<Vec<_>>();
+        self.desk.scroll = self.desk.scroll.min(line_count.saturating_sub(height));
+        let start = self.desk.scroll;
+        let visible = if let Some(layout) = self.desk.update.rendered_excerpt.as_ref()
+            && matches!(excerpt, Some(Ok(_)))
+        {
+            layout
+                .lines
+                .iter()
+                .skip(start)
+                .take(height)
+                .cloned()
+                .collect::<Vec<_>>()
+        } else if let Some(placeholder) = placeholder {
+            demi_render::wrap::wrap_line(Line::raw(placeholder), usize::from(area.width))
+                .into_iter()
+                .skip(start)
+                .take(height)
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let excerpt_painted = matches!(excerpt, Some(Ok(_)))
-            && visible.iter().any(|line| {
-                line.spans
-                    .iter()
-                    .any(|span| !span.content.trim().is_empty())
+            && visible.iter().enumerate().any(|(offset, line)| {
+                start + offset
+                    < self
+                        .desk
+                        .update
+                        .rendered_excerpt
+                        .as_ref()
+                        .map_or(0, |layout| layout.content_rows)
+                    && visible_excerpt_glyph(line)
             });
         frame.render_widget(Paragraph::new(visible), area);
         excerpt_painted
