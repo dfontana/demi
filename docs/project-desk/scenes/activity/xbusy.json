@@ -1,7 +1,7 @@
 {
   "title": "Working chat",
-  "caption": "The composer line sweeps while Demi and two workers are active. The text never moves. One prompt is stashed; nothing is queued.",
-  "note": "The line answers “who’s working?” Inbox is for decisions and Updates is for progress. The sweep is not a percentage. With reduced motion the rule stays still.",
+  "caption": "Echo pulses beside the activity label while Demi and two workers are active. The text and the rest of the rule never move. One prompt is stashed; nothing is queued.",
+  "note": "The line answers “who’s working?” Inbox is for decisions and Updates is for progress. Echo is not a percentage. With reduced motion the entire rule stays still.",
   "pair": "xtoday",
   "actions": [
     [

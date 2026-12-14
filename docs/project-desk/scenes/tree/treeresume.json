@@ -1,9 +1,14 @@
 {
   "title": "Resume tree",
-  "caption": "Use the same action letters for Agent and Tree. p parks and w wakes; case never reverses their meanings.",
-  "note": "This preview shows the proposed scope review. The final receipt should break down confirmed, skipped and failed targets; never assume the whole batch completed.",
+  "caption": "Tree Resume opens with r; a fresh r confirms this painted scope review. The same-key rule applies to c, p and w; p parks and w wakes.",
+  "note": "Require the same current target and eligibility before the second key; an intervening printable key (including Space) disarms the review. Use release/repeat events where available, without a timed pause. Legacy byte-only Termius cannot distinguish every hold from fast taps. The final receipt breaks down confirmed, skipped and failed targets; never assume the whole batch completed.",
   "pair": "",
   "actions": [
+    [
+      "r",
+      "Apply reviewed Resume",
+      "treeresult"
+    ],
     [
       "Esc",
       "Tree menu",
@@ -43,7 +48,7 @@
       "",
       "",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Enter apply · Esc cancel",
+      "{pine-bold}r apply · Esc cancel",
       "{muted}Esc back"
     ],
     "p": [
@@ -85,7 +90,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter apply · Esc cancel",
+      "{pine-bold}r apply · Esc cancel",
       "{muted}Esc back"
     ],
     "k": [
@@ -109,7 +114,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter apply · Esc cancel",
+      "{pine-bold}r apply · Esc cancel",
       "{muted}Esc back"
     ],
     "80": [
@@ -135,7 +140,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter apply · Esc cancel",
+      "{pine-bold}r apply · Esc cancel",
       "{muted}Esc back"
     ],
     "120": [
@@ -161,7 +166,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter apply · Esc cancel",
+      "{pine-bold}r apply · Esc cancel",
       "{muted}Esc back"
     ]
   }

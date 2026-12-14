@@ -1,12 +1,12 @@
 {
   "title": "Wake parked worker",
-  "caption": "The action names both the exact agent and its current eligibility. No other project is affected.",
-  "note": "Revalidate after any selection or lifecycle change. An unconfirmed outcome is a Check, not a reason to repeat the operation.",
+  "caption": "Space a w opens this exact-agent Wake review; a fresh w confirms it, not Enter. No other project is affected.",
+  "note": "Revalidate after any selection or lifecycle change. Require a fresh press on this current painted review; an unconfirmed outcome is a Check, not a reason to repeat the operation.",
   "pair": "",
   "actions": [
     [
-      "Enter",
-      "Example result",
+      "w",
+      "Confirm Wake",
       "waking"
     ],
     [
@@ -43,7 +43,7 @@
       "",
       "",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Enter wake · Esc cancel",
+      "{pine-bold}w wake · Esc cancel",
       "{muted}Esc back"
     ],
     "p": [
@@ -85,7 +85,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter wake · Esc cancel",
+      "{pine-bold}w wake · Esc cancel",
       "{muted}Esc back"
     ],
     "k": [
@@ -109,7 +109,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter wake · Esc cancel",
+      "{pine-bold}w wake · Esc cancel",
       "{muted}Esc back"
     ],
     "80": [
@@ -135,7 +135,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter wake · Esc cancel",
+      "{pine-bold}w wake · Esc cancel",
       "{muted}Esc back"
     ],
     "120": [
@@ -161,7 +161,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter wake · Esc cancel",
+      "{pine-bold}w wake · Esc cancel",
       "{muted}Esc back"
     ]
   }

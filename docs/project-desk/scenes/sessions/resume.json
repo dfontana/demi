@@ -1,12 +1,12 @@
 {
   "title": "Targeted resume",
-  "caption": "Space a r replaces the old Space r. Resume must not be confused with a promptless Wake, or a read-only refresh.",
-  "note": "Name held input, external work and any uncertain operation before the owner acts. If blocked, keep the draft and explain the next check.",
+  "caption": "Space a r opens this targeted Resume review; a fresh r confirms it, not Enter. Resume must not be confused with promptless Wake or a read-only refresh.",
+  "note": "Name held input, external work and any uncertain operation before the owner acts. Recheck the current agent and accept only a fresh r on this painted review. If blocked, keep the draft and explain the next check.",
   "pair": "",
   "actions": [
     [
-      "Enter",
-      "Startup example",
+      "r",
+      "Confirm Resume",
       "starting"
     ],
     [
@@ -48,7 +48,7 @@
       "",
       "",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Enter resume · Esc leave interrupted",
+      "{pine-bold}r resume · Esc leave interrupted",
       "{muted}Esc back"
     ],
     "p": [
@@ -90,7 +90,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter resume · Esc leave interrupted",
+      "{pine-bold}r resume · Esc leave interrupted",
       "{muted}Esc back"
     ],
     "k": [
@@ -114,7 +114,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter resume · Esc leave interrupted",
+      "{pine-bold}r resume · Esc leave interrupted",
       "{muted}Esc back"
     ],
     "80": [
@@ -140,7 +140,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter resume · Esc leave interrupted",
+      "{pine-bold}r resume · Esc leave interrupted",
       "{muted}Esc back"
     ],
     "120": [
@@ -166,7 +166,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter resume · Esc leave interrupted",
+      "{pine-bold}r resume · Esc leave interrupted",
       "{muted}Esc back"
     ]
   }

@@ -1,7 +1,7 @@
 {
   "title": "Held, not queued",
   "caption": "The agent is interrupted. Held text is unsent. It is not an active turn, a queued follow-up, or a TUI-local stash.",
-  "note": "Give an explicit explanation before a deliberate Send or Resume can release held work. Reopening the chat, reconnecting and waking a writer without a prompt must not release it.",
+  "note": "Space a r opens the targeted Resume review; a fresh r confirms and can release held work. Reopening the chat, reconnecting and waking a writer without a prompt must not release it.",
   "pair": "",
   "actions": [
     [
@@ -59,7 +59,7 @@
       "{error-bold}Held by Demi · 1 unsent",
       "{error-bold}Demi interrupted{} {line}───────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
-      "{muted}Space a r resume{}                                 {pine-bold:xattach}MCP —"
+      "{muted}Space a r review{}                                 {pine-bold:xattach}MCP —"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -101,7 +101,7 @@
       "{error-bold}Held by Demi · 1 unsent",
       "{error-bold}Demi interrupted{} {line}───────────────{} {iris-bold:xstash}● Stash",
       "",
-      "{muted}Space a r resume{}                   {pine-bold:xattach}MCP —"
+      "{muted}Space a r review{}                   {pine-bold:xattach}MCP —"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -125,7 +125,7 @@
       "{error-bold}Held by Demi · 1 unsent",
       "{error-bold}Demi interrupted{} {line}───────────────{} {iris-bold:xstash}● Stash",
       "",
-      "{muted}Space a r resume{}                   {pine-bold:xattach}MCP —"
+      "{muted}Space a r review{}                   {pine-bold:xattach}MCP —"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                     {ink-on-f2e9e1-bold:inbox} ◆ Inbox 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -151,7 +151,7 @@
       "{error-bold}Held by Demi · 1 unsent",
       "{error-bold}Demi interrupted{} {line}─────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
-      "{muted}Space a r resume{}                                                           {pine-bold:xattach}MCP —"
+      "{muted}Space a r review{}                                                           {pine-bold:xattach}MCP —"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                                                                             {ink-on-f2e9e1-bold:inbox} ◆ Inbox 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -177,7 +177,7 @@
       "{error-bold}Held by Demi · 1 unsent",
       "{error-bold}Demi interrupted{} {line}─────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
-      "{muted}Space a r resume{}                                                                                                   {pine-bold:xattach}MCP —"
+      "{muted}Space a r review{}                                                                                                   {pine-bold:xattach}MCP —"
     ]
   }
 }

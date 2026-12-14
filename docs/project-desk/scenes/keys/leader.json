@@ -1,7 +1,7 @@
 {
   "title": "Leader menu",
-  "caption": "Press Space, then a letter. The menu waits for you. The project, agent, tree and board examples below use Atlas to show what changes with scope.",
-  "note": "Space only opens on a fresh Normal boundary. The live menu stays bound to the current target. Backspace steps up. Esc cancels the whole chord. A typo never lands in the prompt.",
+  "caption": "Press Space, then a letter. Space q opens a painted Quit review; a fresh q confirms it, not Enter. The project, agent, tree and board examples below use Atlas to show what changes with scope.",
+  "note": "Space only opens on a fresh Normal boundary. The live menu stays bound to the current target. Backspace steps up. Esc cancels the whole chord. A typo never lands in the prompt; a preview never applies until its advertised action key is pressed again.",
   "pair": "",
   "actions": [
     [
@@ -66,7 +66,7 @@
     ],
     [
       "q",
-      "Quit TUI",
+      "Quit TUI…",
       "quit"
     ],
     [

@@ -1,12 +1,12 @@
 {
   "title": "Attach to Pi",
-  "caption": "Show who controls the project and who owns the session writer as separate facts. A project handback is not a Pi detach.",
-  "note": "Validate the exact selected session before the handoff. A refusal, uncertain handoff or pending input must not silently start a second writer.",
+  "caption": "Show who controls the project and who owns the session writer as separate facts. Space a a opens the Attach review; a fresh a confirms it. A project handback is not a Pi detach.",
+  "note": "Validate the exact selected session before the handoff. Require a fresh same-key press on the current painted review, ignore autorepeat, and invalidate on session drift. A refusal, uncertain handoff or pending input must not silently start a second writer.",
   "pair": "",
   "actions": [
     [
-      "Enter",
-      "Pi takes control",
+      "a",
+      "Confirm exclusive attach",
       "attached"
     ],
     [
@@ -32,7 +32,7 @@
       "Demi cannot write here. Other agents continue. Your   ",
       "local draft stays put.                                ",
       "",
-      "{pine-bold:attached}Enter  Request exclusive attach",
+      "{pine-bold:attached}a  Request exclusive attach",
       "{muted}Detach leaves Pi in control. Quit Pi to return the",
       "{muted}writer.",
       "",
@@ -48,7 +48,7 @@
       "",
       "",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Enter attach · Esc cancel",
+      "{pine-bold}a attach · Esc cancel",
       "{muted}Esc back"
     ],
     "p": [
@@ -62,7 +62,7 @@
       "Demi cannot write here. Other agents    ",
       "continue. Your local draft stays put.   ",
       "",
-      "{pine-bold:attached}Enter  Request exclusive attach",
+      "{pine-bold:attached}a  Request exclusive attach",
       "{muted}Detach leaves Pi in control. Quit Pi to",
       "{muted}return the writer.",
       "",
@@ -90,7 +90,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter attach · Esc cancel",
+      "{pine-bold}a attach · Esc cancel",
       "{muted}Esc back"
     ],
     "k": [
@@ -104,7 +104,7 @@
       "Demi cannot write here. Other agents    ",
       "continue. Your local draft stays put.   ",
       "",
-      "{pine-bold:attached}Enter  Request exclusive attach",
+      "{pine-bold:attached}a  Request exclusive attach",
       "",
       "",
       "",
@@ -114,7 +114,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter attach · Esc cancel",
+      "{pine-bold}a attach · Esc cancel",
       "{muted}Esc back"
     ],
     "80": [
@@ -126,7 +126,7 @@
       "{pine-bold}During attach {line}──────────────────────────────────────────────────────────────────",
       "Demi cannot write here. Other agents continue. Your local draft stays put.      ",
       "",
-      "{pine-bold:attached}Enter  Request exclusive attach",
+      "{pine-bold:attached}a  Request exclusive attach",
       "",
       "",
       "",
@@ -140,7 +140,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter attach · Esc cancel",
+      "{pine-bold}a attach · Esc cancel",
       "{muted}Esc back"
     ],
     "120": [
@@ -152,7 +152,7 @@
       "{pine-bold}During attach {line}──────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "Demi cannot write here. Other agents continue. Your local draft stays put.                                              ",
       "",
-      "{pine-bold:attached}Enter  Request exclusive attach",
+      "{pine-bold:attached}a  Request exclusive attach",
       "",
       "",
       "",
@@ -166,7 +166,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter attach · Esc cancel",
+      "{pine-bold}a attach · Esc cancel",
       "{muted}Esc back"
     ]
   }

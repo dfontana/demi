@@ -1,16 +1,16 @@
 {
   "title": "Set Cedar aside",
-  "caption": "A separate proposal for whole conversations. Move Cedar out of the active list without pausing Kit, hiding requests, changing the handler or acknowledging progress.",
+  "caption": "Space p s opens this reversible Project Set aside review; a fresh s confirms it. Move Cedar out of the active list without pausing Kit, hiding requests, changing the handler or acknowledging progress.",
   "note": "Call this “Set aside” on the Desk and reserve “Stash” for text. An owner-handled project stays pinned until handback; unanswered requests stay in Inbox. This is a view preference, not Park. The activity rule still refers to the underlying chat.",
   "pair": "",
   "actions": [
     [
-      "Demo",
-      "Set Cedar aside",
+      "s",
+      "Confirm Set aside",
       "xhidden"
     ],
     [
-      "Demo",
+      "Esc",
       "Cancel",
       "xbusy"
     ],
@@ -20,12 +20,12 @@
       "xstash"
     ],
     [
-      "Space p",
+      "Demo",
       "Project menu",
       "pmenu"
     ],
     [
-      "Space",
+      "Demo",
       "Leader menu",
       "leader"
     ]
@@ -59,7 +59,7 @@
       "",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────────────────{} {iris-bold:xstash}● Stashed",
       "",
-      "{pine-bold:xhidden}Enter set aside{}                             {muted:xbusy}Esc cancel"
+      "{pine-bold:xhidden}s set aside{}                             {muted:xbusy}Esc cancel"
     ],
     "p": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} General ▾ {}   {ink-on-f2e9e1-bold} ◆ 1 {} {pine-on-f2e9e1-bold} Updates 2 ",
@@ -101,7 +101,7 @@
       "",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
       "",
-      "{pine-bold:xhidden}Enter set aside{}               {muted:xbusy}Esc cancel"
+      "{pine-bold:xhidden}s set aside{}               {muted:xbusy}Esc cancel"
     ],
     "k": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} General ▾ {}   {ink-on-f2e9e1-bold} ◆ 1 {} {pine-on-f2e9e1-bold} Updates 2 ",
@@ -125,7 +125,7 @@
       "",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
       "",
-      "{pine-bold:xhidden}Enter set aside{}               {muted:xbusy}Esc cancel"
+      "{pine-bold:xhidden}s set aside{}               {muted:xbusy}Esc cancel"
     ],
     "80": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} General ▾ {}                                     {ink-on-f2e9e1-bold} ◆ Inbox 1 {} {pine-on-f2e9e1-bold} Updates 2 ",
@@ -151,7 +151,7 @@
       "",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
-      "{pine-bold:xhidden}Enter set aside{}                                                       {muted:xbusy}Esc cancel"
+      "{pine-bold:xhidden}s set aside{}                                                       {muted:xbusy}Esc cancel"
     ],
     "120": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} General ▾ {}                                                                             {ink-on-f2e9e1-bold} ◆ Inbox 1 {} {pine-on-f2e9e1-bold} Updates 2 ",
@@ -177,7 +177,7 @@
       "",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
-      "{pine-bold:xhidden}Enter set aside{}                                                                                               {muted:xbusy}Esc cancel"
+      "{pine-bold:xhidden}s set aside{}                                                                                               {muted:xbusy}Esc cancel"
     ]
   }
 }

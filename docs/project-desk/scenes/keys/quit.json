@@ -1,7 +1,7 @@
 {
   "title": "Leave the TUI",
-  "caption": "Space q asks once. Only a separate, deliberate Enter can quit. This is not Kill, Park or a tree action.",
-  "note": "Name at-risk local work and pending attach consequences. A held key must not accept the dialog. The prototype intentionally stops before quitting.",
+  "caption": "Space q opens a painted Quit review; a fresh q confirms it. Enter does not quit. This is not Kill, Park or a tree action.",
+  "note": "Name at-risk local work and pending attach consequences. Only the current review accepts a fresh q; release/repeat events are honored where available, and any other printable key (including Space) disarms it. No timed pause is required. Legacy byte-only Termius cannot distinguish every hold from fast taps; the q link simulates quitting then reconnecting, not a browser exit.",
   "pair": "",
   "actions": [
     [
@@ -15,8 +15,8 @@
       "xstash"
     ],
     [
-      "Example",
-      "Reconnect later",
+      "q",
+      "Quit, then reconnect (mock)",
       "restartdesk"
     ]
   ],
@@ -48,7 +48,7 @@
       "",
       "",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Enter quit TUI · Esc stay",
+      "{pine-bold}q quit TUI · Esc stay",
       "{muted}Esc back"
     ],
     "p": [
@@ -90,7 +90,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter quit TUI · Esc stay",
+      "{pine-bold}q quit TUI · Esc stay",
       "{muted}Esc back"
     ],
     "k": [
@@ -114,7 +114,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter quit TUI · Esc stay",
+      "{pine-bold}q quit TUI · Esc stay",
       "{muted}Esc back"
     ],
     "80": [
@@ -140,7 +140,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter quit TUI · Esc stay",
+      "{pine-bold}q quit TUI · Esc stay",
       "{muted}Esc back"
     ],
     "120": [
@@ -166,7 +166,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter quit TUI · Esc stay",
+      "{pine-bold}q quit TUI · Esc stay",
       "{muted}Esc back"
     ]
   }

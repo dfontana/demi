@@ -101,7 +101,7 @@ pal = [
 fg0 = pal[7]
 bg0 = "#faf4ed"
 classes = {}
-sweep_lengths = set()
+echo_widths = set()
 
 
 def col(s, d):
@@ -304,23 +304,44 @@ def a(k, label="", cls="", tip="", z=None):
     )
 
 
-def sweep_png(cells):
-    """One APNG frame per terminal cell, using the same tiles at every width."""
+# Echo BRISK. Match WorkEcho in crates/demi-tui/src/app/composer_chrome.rs.
+# Duplicate frames are deliberate holds, not steps to deduplicate.
+ECHO_FRAMES = (
+    "··●●●··", "·•●●●•·", "·•●●●•·", "•●●•●●•",
+    "•●●•●●•", "●●●·●●●", "●●•·•●●", "●●•·•●●",
+    "●•···•●", "●•···•●", "●·····●", "•·····•",
+    "•··•··•", "···•···", "··•●•··", "··•●•··",
+)
+
+
+def echo_cells(spare):
+    if spare < 4:
+        return 0
+    if spare == 4:
+        return 3
+    if spare <= 6:
+        return 5
+    return 7
+
+
+def echo_png(cells):
+    """Encode one 0.80 s loop for the center crop of a seven-cell Echo."""
+    assert cells in (3, 5, 7)
     size = 16
 
-    def tile(ink, covered):
+    def disk(radius):
         def center(i):
             return i + 0.5 - size / 2
 
         return tuple(
-            bytes(ink if covered(center(x), center(y)) else 0 for x in range(size))
+            bytes(
+                int(center(x) ** 2 + center(y) ** 2 < radius ** 2)
+                for x in range(size)
+            )
             for y in range(size)
         )
 
-    rule = tile(1, lambda x, y: abs(y) < 1)
-    tail = tile(2, lambda x, y: abs(y) < (1 if x < 0 else 2))  # ╼
-    body = tile(2, lambda x, y: abs(y) < 2)  # ━
-    head = tile(2, lambda x, y: x * x + y * y < 36)  # ●
+    dots = {glyph: disk(radius) for glyph, radius in zip("·•●", (1, 2.5, 5.5))}
 
     def chunk(kind, payload=b""):
         return (
@@ -333,18 +354,17 @@ def sweep_png(cells):
     chunks = [
         b"\x89PNG\r\n\x1a\n",
         chunk(b"IHDR", struct.pack(">IIBBBBB", width, size, 8, 3, 0, 0, 0)),
-        chunk(b"PLTE", bytes.fromhex("000000" + pal[8][1:] + pal[2][1:])),
+        chunk(b"PLTE", bytes.fromhex("000000" + pal[2][1:])),
         chunk(b"tRNS", b"\0"),  # Tile index 0 is transparent.
-        chunk(b"acTL", struct.pack(">II", cells, 0)),  # Loop forever.
+        chunk(b"acTL", struct.pack(">II", len(ECHO_FRAMES), 0)),  # Loop forever.
     ]
     sequence = count()
-    for phase in range(cells):
-        tiles = [rule] * cells
-        for offset, shape in enumerate((tail, body, head)):
-            tiles[(phase + offset) % cells] = shape
+    crop = (7 - cells) // 2
+    for phase, frame in enumerate(ECHO_FRAMES):
+        tiles = [dots[glyph] for glyph in frame[crop : crop + cells]]
         # Every frame replaces the entire canvas with unfiltered scanlines.
         control = struct.pack(
-            ">IIIIIHHBB", next(sequence), width, size, 0, 0, 90, 1000, 0, 0
+            ">IIIIIHHBB", next(sequence), width, size, 0, 0, 50, 1000, 0, 0
         )
         chunks.append(chunk(b"fcTL", control))
         pixels = zlib.compress(b"".join(b"\0" + b"".join(row) for row in zip(*tiles)))
@@ -365,15 +385,23 @@ def screenbuf(k):
         cells = []
         assert sum(len(t[3]) for t in r) == width
         for fg, bg, mod, t, dest in r:
+            if dest == "moving":
+                if set(t) != {"─"}:
+                    raise ValueError(f"{k}: Echo requires thin rule cells")
+                echo = echo_cells(len(t))
+                if echo:
+                    echo_widths.add(echo)
+                    echo_style = style(fg, bg, mod, echo)
+                    cells.append(
+                        f'<span class="{echo_style} animate echo">'
+                        f'{e(t[:echo])}<img alt="" src="motion-{echo}.png"></span>'
+                    )
+                    t = t[echo:]
+                dest = ""
+                if not t:
+                    continue
             cl = style(fg, bg, mod, len(t))
             val = e(t)
-            if dest == "moving":
-                if len(t) < 4 or set(t) != {"─"}:
-                    raise ValueError(f"{k}: sweep needs at least four thin rule cells")
-                sweep_lengths.add(len(t))
-                cl += " animate sweep"
-                val += f'<img alt="" src="motion-{len(t)}.png">'
-                dest = ""
             cells.append(
                 a(dest, val, cl, title(dest))
                 if dest
@@ -761,13 +789,19 @@ def keyref():
     )
     out += rule(
         "The big changes",
-        "<b>v → Space v</b> toggles Quiet / All from the transcript or a focused Normal composer, not Insert. <b>m → Space c n</b> reads a fresh notice. <b>q → Space q</b> previews quit. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
-        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. <b>Space a</b> now opens Agent: <b>Space a a</b> attaches to Pi and <b>Space a r</b> replaces <b>Space r</b> for targeted resume. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Agent and Tree both use <b>p</b> for park and <b>w</b> for wake. No shifted twins.",
+        "<b>v → Space v</b> toggles Quiet / All from the transcript or a focused Normal composer, not Insert. <b>m → Space c n</b> reads a fresh notice. <b>q → Space q</b> opens the Quit review; a fresh <b>q</b> confirms it (`Space q q`), not Enter. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
+        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. <b>Space a</b> opens Agent: <b>a</b> Attach, <b>r</b> Resume, <b>p</b> Park, <b>w</b> Wake and <b>c</b> Compact each open a one-agent review; repeat that same letter to confirm, e.g. <b>Space a p p</b> parks and <b>Space a a a</b> attaches. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Tree <b>r/p/w/c</b> also opens a scope review then confirms with the same final key (e.g. <b>Space t p p</b>). Project Set aside is <b>Space p s</b>, then <b>s</b> confirms. No shifted twins.",
         "These are proposed replacements, not hidden aliases. Keep Ctrl and Alt where they save time, including on Termius. Direct means immediate <em>in the owning context</em>, not a key that overrides every modal.",
     )
     out += rule(
         "Stash and restore without a panel",
         "In Normal, <b>Space c s</b> works on the current chat or topic immediately, just like <b>Alt+Shift+S</b> or <b>Alt+Ctrl+S</b>. No Enter is needed. A draft goes into an empty stash; a stashed draft returns to an empty editor. If both hold text, both are kept. Pending or uncertain sends are left alone.",
+    )
+    out += rule(
+        "Same-key reviews are deliberately scoped",
+        "<b>Space q</b> paints the Quit review, then a fresh <b>q</b> confirms (`Space q q`, not Enter). <b>Space p s</b> paints Project Set aside, then <b>s</b> confirms (`Space p s s`). In Agent, <b>a/r/p/w/c</b> opens the named Attach/Resume/Park/Wake/Compact review and the same key confirms it; in Tree, <b>r/p/w/c</b> reviews the exact eligible scope and the same key applies it. For example, Park is <b>Space a p p</b>. Opening a preview has no effect; don't add a generic confirmation dialog for immediate actions.",
+        "Only a current, visible review can accept a fresh unmodified confirm press, never an enhanced Repeat event. Disarm on target, selection or eligibility drift. Intervening printable input, including Space, disarms a repeated-letter review until Esc. Do not require a timed pause or treat separated words as confirmation. Legacy byte-only Termius streams cannot always distinguish a hold/repeat from fast deliberate taps: preserve fast consecutive taps and document that limit; never claim every held key can be rejected.",
+        "Keep separate deliberate review for Kill, every Delete variant, tree Interrupt, Work directly / Hand back, Inbox answers and extension-owned effects. Pickers, text editing and unrelated forms keep their own controls. Enter remains navigation or selection where shown—for example choosing a project, revealing a hidden choice, answering a request or folding the selected message. No generic aliasing.",
     )
     out += '<h3 class="sub">Direct and local</h3><div class="list">'
     for t, items in [
@@ -989,8 +1023,8 @@ def design():
         + a("names", "Compare two names →"),
     )
     out += rule(
-        "03 · One sweep",
-        "The upper edge of the composer becomes the activity line. A tapered three-cell comet (╼━●) crosses the thin rule to the right, one cell every 90 ms, then wraps. It indicates confirmed work in the selected director’s tree, not percent complete. One worker is never counted twice. No separate spinner or duplicated Inbox count. If the recipient is idle, name the other workers. Reduced motion keeps the thin rule and the same activity text.",
+        "03 · Echo",
+        "The upper edge of the composer is the activity line. Echo pulses in place beside the label: 16 steps of 50 ms, a 0.80 s loop. It uses at most seven cells; with four, five or six free cells, show the center three, five or five. Below four there are no dots. The rest of the rule stays still. Echo indicates confirmed work, not percent complete. One worker is never counted twice. If the recipient is idle, name the other workers. Reduced motion keeps the thin rule and the same activity text.",
         "Stop on stale evidence, offline, or when only questions remain. Do not animate UI requests as agent work. An unknown outcome takes priority over ordinary status. A one-line draft in the 54×28 working chat leaves 21 rows for conversation. "
         + a("xbusy", "Try activity →")
         + " · "
@@ -1017,6 +1051,8 @@ def design():
         + a("xscroll", "History →")
         + " · "
         + a("issues", "Triage →"),
+        "Render an Update detail body at the current terminal width with the same Markdown hierarchy and inline styling as chat, after sanitizing the normalized text. Keep the full detail scrollable and reflow it when the terminal width changes; never acknowledge a missing or empty excerpt. "
+        + a("source", "See the styled Update detail →"),
     )
     out += rule(
         "06 · Start a topic before a project",
@@ -1051,8 +1087,8 @@ def plan():
     )
     out += rule(
         "2 · Issue reader",
-        "Replace the old dismissal gate with an ID-anchored reader, visible successor, Tab traversal, explicit whole-body yank, local confirmations and undo. Preserve separate link status, known failures versus uncertain effects and the safe e export.",
-        "Test repeated identical summaries, a newly arrived issue, malformed text, disabled clipboard, unknown OSC 52 delivery, a long body, stale dismissals, holding d, reverse wrap and a stable empty state. Confirm no dismissal initiates external work.",
+        "Use an ID-anchored reader, visible successor, Tab traversal, explicit whole-body yank and undo. Dismissal is a direct single-key action, not a new dialog. Preserve separate link status, known failures versus uncertain effects and the safe e export; keep destructive review distinct from same-key confirmations for the specified agent and Tree actions.",
+        "Test repeated identical summaries, a newly arrived issue, malformed text, disabled clipboard, unknown OSC 52 delivery, a long body, stale dismissals, holding d, reverse wrap and a stable empty state. Confirm no dismissal initiates external work and no held key repeats an action.",
     )
     out += rule(
         "3 · Desk & attention",
@@ -1072,7 +1108,7 @@ def plan():
     )
     out += rule(
         "Evidence & limits",
-        "Proposed terminal states are terminal-cell fixtures, including edited Ratatui TestBackend renders. Today compares real Demi PTY captures with offline scripted Pi; names, usage and sample projects are illustrative. The proposed sweep uses a locally generated animated PNG sized to the actual rule run. Today captures remain static. Links model transitions, not a live dispatcher. No credential, network, clipboard or destructive operation is triggered by a mock.",
+        "Proposed terminal states are terminal-cell fixtures, including edited Ratatui TestBackend renders. Today compares real Demi PTY captures with offline scripted Pi; names, usage and sample projects are illustrative. The proposed Echo uses a locally generated animated PNG in the first few rule cells beside the activity label. Today captures remain static. Links model transitions, not a live dispatcher. No credential, network, clipboard or destructive operation is triggered by a mock.",
         "Source anchors: README.md, docs/DESIGN.md §§3, 5, 8, 10, 12; docs/PANELS.md; docs/OPERATIONS.md; crates/demi-tui/src/app/{keys,help,message,issue_export,tree}.rs; crates/demi-tui/src/editor/DIVERGENCES.md. Implementation still needs contract, snapshot, PTY and real-device testing.",
     )
     return out
@@ -1102,7 +1138,7 @@ class Links(HTMLParser):
 def build():
     global file, widthKey, width, height
     assets = {}
-    sweep_lengths.clear()
+    echo_widths.clear()
     for file, ids in chapters.items():
         pieces = []
         for widthKey, (width, height, label) in sizes.items():
@@ -1139,8 +1175,8 @@ def build():
         + "".join("." + c + "{" + s + "}" for s, c in classes.items())
     )
     assets["desk.css"] = css.encode("utf-8")
-    for cells in sorted(sweep_lengths):
-        assets[f"motion-{cells}.png"] = sweep_png(cells)
+    for cells in sorted(echo_widths):
+        assets[f"motion-{cells}.png"] = echo_png(cells)
     # Stay within the static artifact's file count and bundle byte caps.
     if len(assets) > 128 or sum(map(len, assets.values())) > 16 * 1024 * 1024:
         raise ValueError("Design reference exceeds the static artifact bundle limits")

@@ -1,6 +1,6 @@
 {
   "title": "Select Cedar",
-  "caption": "Cedar’s 09:13 result is selected. Press a to acknowledge only that result, or open its excerpt.",
+  "caption": "Cedar’s 09:13 result is selected. Press a to acknowledge only that result, or open its Markdown Update detail.",
   "note": "Keep the selection until the acknowledgment is confirmed. Q17 and Beacon’s progress are not part of this action.",
   "pair": "",
   "actions": [
@@ -11,7 +11,7 @@
     ],
     [
       "s",
-      "Open Cedar excerpt",
+      "Open Update detail",
       "source"
     ],
     [
@@ -57,7 +57,7 @@
       "",
       " {muted}General draft held",
       "",
-      " {pine-on-f2e9e1-bold:source} s  Cedar excerpt ",
+      " {pine-on-f2e9e1-bold:source} s  Update detail ",
       "",
       "{pine-bold:source}s source{} · {pine-bold:beacon}a ack one{} · {pine-bold:ack}b ack visible{}"
     ],
@@ -99,7 +99,7 @@
       "",
       " {muted}General draft held",
       "",
-      " {pine-on-f2e9e1-bold:source} s  Cedar excerpt ",
+      " {pine-on-f2e9e1-bold:source} s  Update detail ",
       "",
       "{pine-bold:source}s source{} · {pine-bold:beacon}a ack one{} · {pine-bold:ack}b ack visible{}"
     ],
@@ -124,7 +124,7 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:source} s  Cedar excerpt ",
+      " {pine-on-f2e9e1-bold:source} s  Update detail ",
       "{pine-bold:source}s source{} · {pine-bold:beacon}a ack one{} · {pine-bold:ack}b ack visible{}"
     ],
     "80": [

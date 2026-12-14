@@ -73,9 +73,9 @@
     "commands": {
       "a": "Attach to Pi…",
       "r": "Resume…",
-      "c": "Compact",
-      "p": "Park",
-      "w": "Wake",
+      "c": "Compact…",
+      "p": "Park…",
+      "w": "Wake…",
       "k": "Kill…",
       "d": "Delete…"
     }
@@ -85,10 +85,10 @@
     "label": "Tree",
     "commands": {
       "x": "Interrupt…",
-      "r": "Resume eligible",
-      "c": "Compact idle",
-      "p": "Park idle",
-      "w": "Wake parked"
+      "r": "Resume eligible…",
+      "c": "Compact idle…",
+      "p": "Park idle…",
+      "w": "Wake parked…"
     }
   }
 }

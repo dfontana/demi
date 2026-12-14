@@ -1,7 +1,7 @@
 {
   "title": "Project menu",
-  "caption": "Use a project command only with a named target. In General, request a project choice first. Selecting a project never dispatches, transfers or acknowledges progress.",
-  "note": "This version is for a delegated project. Compare the owner-handled menu: Hand back replaces Work directly, and Set aside disappears. External review needs the original eligible lead.",
+  "caption": "Use a project command only with a named target. In General, request a project choice first. Space p s opens Project Set aside review; a fresh s confirms the reversible list-only change. Selecting a project never dispatches, transfers or acknowledges progress.",
+  "note": "This version is for a delegated project. Compare the owner-handled menu: Hand back replaces Work directly, and Set aside disappears. Work directly and Hand back keep their separate deliberate review. External review needs the original eligible lead.",
   "pair": "",
   "actions": [
     [
@@ -16,12 +16,12 @@
     ],
     [
       "d",
-      "Work directly",
+      "Work directly…",
       "take"
     ],
     [
       "s",
-      "Set aside",
+      "Set aside…",
       "xaside"
     ],
     [

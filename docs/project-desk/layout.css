@@ -33,10 +33,10 @@ main:not(:has(:target)) .first120{display:block}
 .animate{position:relative}
 .animate img{position:absolute;max-width:none;display:block}
 .square img{width:1ch;height:1ch;left:0;top:calc(50% - .5ch)}
-.term .sweep{color:transparent}
-.sweep img{width:100%;height:1ch;left:0;top:calc(50% - .5ch)}
+.term .echo{color:transparent}
+.echo img{width:100%;height:1ch;left:0;top:calc(50% - .5ch)}
 @media(prefers-reduced-motion:reduce){
-.animate img{display:none}.term .sweep{color:#9893a5}
+.animate img{display:none}.term .echo{color:#9893a5}
 }
 @media(min-width:940px){
 .screen.phone:target{display:grid;grid-template-columns:minmax(478px,600px) minmax(300px,1fr);column-gap:clamp(30px,3.8vw,50px);max-width:1150px;margin:auto}

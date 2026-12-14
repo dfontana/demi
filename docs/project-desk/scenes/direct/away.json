@@ -1,12 +1,12 @@
 {
   "title": "Leave without returning",
-  "caption": "Direct work has no implied timeout. A persistent row shows what is still yours even after you leave the chat or reconnect.",
+  "caption": "Direct work has no implied timeout. A persistent row shows what is still yours even after you leave the chat or reconnect. Enter opens the lead transcript; it does not resume the Agent session.",
   "note": "Changing chats is navigation. A draft always stays with its original recipient. The director may note a dependency but not resume handling Atlas.",
   "pair": "",
   "actions": [
     [
       "Enter",
-      "Resume Mira",
+      "View Mira",
       "lead"
     ],
     [
@@ -47,9 +47,9 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:lead} Enter  Resume {}                         {pine-bold:handoff}h  Hand back",
+      " {pine-on-f2e9e1-bold:lead} Enter  Lead {}                         {pine-bold:handoff}h  Hand back",
       "",
-      "{muted}Enter resume · h hand back"
+      "{muted}Enter view lead · h hand back"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}            {pine-bold:usage}to Demi",
@@ -89,9 +89,9 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:lead} Enter  Resume {}           {pine-bold:handoff}h  Hand back",
+      " {pine-on-f2e9e1-bold:lead} Enter  Lead {}           {pine-bold:handoff}h  Hand back",
       "",
-      "{muted}Enter resume · h hand back"
+      "{muted}Enter view lead · h hand back"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}            {pine-bold:usage}to Demi",
@@ -114,8 +114,8 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:lead} Enter  Resume {}           {pine-bold:handoff}h  Hand back",
-      "{muted}Enter resume · h hand back"
+      " {pine-on-f2e9e1-bold:lead} Enter  Lead {}           {pine-bold:handoff}h  Hand back",
+      "{muted}Enter view lead · h hand back"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}          {muted:all}Quiet · idle",
@@ -134,14 +134,14 @@
       "  Atlas needs a handback before Demi can coordinate its next step.              ",
       "",
       "",
-      "  {pine-on-f2e9e1-bold:lead} Enter {:lead} Resume Mira{}       {pine-on-f2e9e1-bold:handoff} h {:handoff} Hand back",
+      "  {pine-on-f2e9e1-bold:lead} Enter {:lead} Lead{}       {pine-on-f2e9e1-bold:handoff} h {:handoff} Hand back",
       "",
       "",
       "",
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                            │",
       "╰────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{muted}Enter resume · h hand back"
+      "{muted}Enter view lead · h hand back"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}                                                  {muted:all}Quiet · idle",
@@ -160,14 +160,14 @@
       "  Atlas needs a handback before Demi can coordinate its next step.                                                      ",
       "",
       "",
-      "  {pine-on-f2e9e1-bold:lead} Enter {:lead} Resume Mira{}       {pine-on-f2e9e1-bold:handoff} h {:handoff} Hand back",
+      "  {pine-on-f2e9e1-bold:lead} Enter {:lead} Lead{}       {pine-on-f2e9e1-bold:handoff} h {:handoff} Hand back",
       "",
       "",
       "",
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                                                                    │",
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{muted}Enter resume · h hand back"
+      "{muted}Enter view lead · h hand back"
     ]
   }
 }
