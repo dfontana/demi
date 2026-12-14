@@ -352,15 +352,26 @@ impl App {
                     ("Esc", "Back"),
                 ],
             )),
-            Page::Progress(_, _) => Some((
-                "Progress excerpt",
-                &[
+            Page::Progress(lead, id) => {
+                const DETAIL_KEYS: &[(&str, &str)] = &[
+                    ("a", "Ack if footer shows a"),
                     ("j k · ↑↓", "Scroll excerpt"),
-                    ("a", "Ack this excerpt and advance"),
                     ("l", "View lead chat"),
                     ("Esc", "Back to Updates"),
-                ],
-            )),
+                ];
+                // Help owns input now; it cannot use the cleared footer hits
+                // as evidence. Omit `a` without a rendered body for this reply
+                // and defer to the current footer for viewport eligibility.
+                let no_body = self
+                    .desk
+                    .update
+                    .rendered_excerpt
+                    .as_ref()
+                    .is_none_or(|layout| {
+                        layout.lead != *lead || layout.id != *id || layout.content_rows == 0
+                    });
+                Some(("Progress excerpt", &DETAIL_KEYS[usize::from(no_body)..]))
+            }
             _ => None,
         }
     }
@@ -769,7 +780,15 @@ impl App {
                 });
             if needs_layout {
                 let mut lines = demi_render::markdown::render_document(&text.text, width);
-                let content_rows = lines.len();
+                let content_rows = if lines.iter().any(visible_excerpt_glyph) {
+                    lines.len()
+                } else {
+                    lines = demi_render::wrap::wrap_line(
+                        Line::styled("No visible excerpt", demi_render::theme::MUTED),
+                        width,
+                    );
+                    0 // Placeholder and truncation note are not reply evidence.
+                };
                 if text.truncated {
                     if !lines.is_empty() {
                         lines.push(Line::default());

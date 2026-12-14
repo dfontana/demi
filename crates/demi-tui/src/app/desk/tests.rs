@@ -548,30 +548,41 @@ fn updates_excerpt_renders_chat_markdown_and_reflows_at_phone_widths() {
             !text.contains('\u{1b}'),
             "terminal controls escaped: {text:?}"
         );
+        app.key(key(KeyCode::Char('?')));
+        let help = paint(&mut app, width, height);
+        assert!(help.contains("Ack if footer shows a"), "{help}");
     }
 }
 
 #[test]
-fn updates_empty_and_syntax_only_markdown_never_paint_an_ack() {
-    for source in [
-        "",
-        "   \n\n",
-        "[unused]: https://example.test",
-        "&#160;&#8203;",
-        "\u{2800}",
-        "**&#10240;**",
+fn updates_empty_and_syntax_only_markdown_explains_absence_and_cannot_ack() {
+    for (source, truncated) in [
+        ("", false),
+        ("   \n\n", false),
+        ("[unused]: https://example.test", false),
+        ("[unused]: https://example.test", true),
+        ("&#160;&#8203;", false),
+        ("\u{2800}", false),
+        ("**&#10240;**", false),
     ] {
         let mut app = populated();
         app.open_project_updates();
         load_updates(&mut app, vec![progress("lead-a", "empty", 1)]);
-        load_excerpt_text(&mut app, "lead-a", "empty", source);
-        paint(&mut app, 54, 28);
+        load_excerpt_truncated(&mut app, "lead-a", "empty", source, truncated);
+        paint(&mut app, 40, 22);
         app.key(key(KeyCode::Enter));
-        let text = paint(&mut app, 54, 28);
+        let text = paint(&mut app, 40, 22);
+        assert!(text.contains("No visible excerpt"), "{text}");
+        assert_eq!(text.contains("[Indexed excerpt truncated]"), truncated);
+        assert!(!text.contains("a ack"), "{text}");
+        app.key(key(KeyCode::Char('?')));
+        let help = paint(&mut app, 40, 22);
         assert!(
-            !text.contains("a ack"),
-            "syntax-only excerpt became acknowledgeable: {text:?}"
+            help.contains("Progress excerpt") && !help.contains("Ack"),
+            "{help}"
         );
+        app.key(key(KeyCode::Esc));
+        paint(&mut app, 40, 22);
         app.key(key(KeyCode::Char('a')));
         assert!(
             app.pending.is_none(),

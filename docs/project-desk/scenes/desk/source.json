@@ -1,7 +1,7 @@
 {
   "title": "Update detail",
   "caption": "Cedar’s Update detail renders its Markdown body: heading, list, bold emphasis and inline code use the chat styling. The earlier events remain visible evidence; this is a detail, not a digest.",
-  "note": "The full sanitized detail scrolls and preserves its anchor on resize. Press a to acknowledge only the displayed, nonempty Update; never acknowledge a missing or empty excerpt. Opening the detail leaves Updates unchanged.",
+  "note": "The full sanitized detail scrolls and reflows to the current width on resize, clamping the scroll position to the new bounds. Press a when the footer offers it: missing or invisible excerpt text cannot be acknowledged from detail. Opening the detail leaves Updates unchanged.",
   "pair": "",
   "actions": [
     [
