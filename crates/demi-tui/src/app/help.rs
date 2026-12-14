@@ -184,18 +184,18 @@ impl LeaderMenu {
         const AGENT: &[LeaderBinding] = &[
             B::new('a', Action::Agent(One::Attach), "Attach to Pi…"),
             B::new('r', Action::Agent(One::Resume), "Resume…"),
-            B::new('c', Action::Agent(One::Compact), "Compact"),
-            B::new('p', Action::Agent(One::Park), "Park"),
-            B::new('w', Action::Agent(One::Wake), "Wake"),
+            B::new('c', Action::Agent(One::Compact), "Compact…"),
+            B::new('p', Action::Agent(One::Park), "Park…"),
+            B::new('w', Action::Agent(One::Wake), "Wake…"),
             B::new('k', Action::Agent(One::Kill), "Kill…"),
             B::new('d', Action::Agent(One::Delete), "Delete…"),
         ];
         const TREE: &[LeaderBinding] = &[
             B::new('x', Action::Tree(TreeOperation::Interrupt), "Interrupt…"),
-            B::new('r', Action::Tree(TreeOperation::Resume), "Resume eligible"),
-            B::new('c', Action::Tree(TreeOperation::Compact), "Compact idle"),
-            B::new('p', Action::Tree(TreeOperation::Park), "Park idle"),
-            B::new('w', Action::Tree(TreeOperation::Unpark), "Wake parked"),
+            B::new('r', Action::Tree(TreeOperation::Resume), "Resume eligible…"),
+            B::new('c', Action::Tree(TreeOperation::Compact), "Compact idle…"),
+            B::new('p', Action::Tree(TreeOperation::Park), "Park idle…"),
+            B::new('w', Action::Tree(TreeOperation::Unpark), "Wake parked…"),
         ];
         match self {
             Self::Root => ROOT,

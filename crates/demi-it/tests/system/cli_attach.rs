@@ -157,7 +157,7 @@ impl World {
             expected_calls - 1,
             "preview launched zmx"
         );
-        terminal.send(b"\r");
+        terminal.send(b"a");
         const ENTER_ALT: &[u8] = b"\x1b[?1049h";
         const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
         terminal.wait_for("zmx client detached and lease retained", WAIT, |t| {
@@ -236,9 +236,9 @@ fn open_worker_chat(terminal: &mut TuiPty, name: &str, moves: &[u8]) {
 
 fn wait_attach_review(terminal: &mut TuiPty, worker: &str, rejoin: bool) {
     let (title, accept) = if rejoin {
-        (format!("Rejoin Pi · {worker}"), "Enter rejoin Pi")
+        (format!("Rejoin Pi · {worker}"), "a rejoin Pi")
     } else {
-        (format!("Attach to Pi · {worker}"), "Enter attach")
+        (format!("Attach to Pi · {worker}"), "a attach")
     };
     terminal.wait_for("attach review for exact worker", WAIT, |t| {
         t.shown(&title) && t.shown(accept) && t.shown("detaches only")
@@ -499,7 +499,7 @@ fn attach_refuses_a_never_launched_parked_worker_without_touching_its_inputs() {
     terminal.send(b" aa");
     wait_attach_review(&mut terminal, "w2", false);
     assert!(world.host_calls().is_empty(), "preview launched zmx");
-    terminal.send(b"\r");
+    terminal.send(b"a");
     terminal.wait_for("attach refusal", WAIT, |t| {
         t.shown("Attach to w2 failed") && !t.shown("Check: attach to w2")
     });

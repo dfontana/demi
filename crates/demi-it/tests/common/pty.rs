@@ -267,9 +267,9 @@ impl TuiPty {
     pub fn confirm_quit(&mut self) {
         self.send(b" q");
         self.wait_for("quit confirmation", Duration::from_secs(8), |t| {
-            t.shown("Quit Demi?") && t.shown("Enter quit TUI")
+            t.shown("Quit Demi?") && t.shown("q quit TUI")
         });
-        self.send(b"\r");
+        self.send(b"q");
     }
 
     pub fn quit(&mut self) -> portable_pty::ExitStatus {

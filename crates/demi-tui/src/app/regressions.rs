@@ -2049,6 +2049,8 @@ fn agent_leader_uses_the_visible_recipient_and_never_the_hidden_chat() {
             "{focus:?}: {review}"
         );
         app.key(code(CrosstermKeyCode::Enter));
+        assert!(app.action.is_none(), "Enter does not accept attach");
+        app.key(key('a'));
         assert_eq!(
             app.action.as_ref().unwrap().request,
             Some(HostAction::Attach("agent-b".into()))
@@ -2238,12 +2240,103 @@ fn leader_tree_without_a_valid_selection_fails_closed() {
 }
 
 #[test]
+fn intervening_text_disarms_letter_confirmation_and_owns_the_tail() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.key(code(CrosstermKeyCode::Esc));
+    app.editor.set_text("keep this draft");
+    type_text(&mut app, " ap");
+    assert!(screen(&mut app, 54, 28).contains("p park"));
+    // `Space a p` can be the start of " a project plan" in the wrong pane.
+    type_text(&mut app, "roject plan");
+    let text = screen(&mut app, 54, 28);
+    assert!(
+        text.contains("Review disarmed") && !text.contains("p park"),
+        "{text}"
+    );
+    app.key(key('p'));
+    assert!(app.pending.is_none() && app.quit_confirmation.is_some());
+    assert_eq!(app.editor.text(), "keep this draft");
+    app.key(code(CrosstermKeyCode::Esc));
+    type_text(&mut app, " ap");
+    screen(&mut app, 54, 28);
+    app.key(key('p'));
+    assert!(matches!(app.pending, Some(Work::Tree(job)) if job.operation == TreeOperation::Park));
+}
+
+#[test]
+fn lagged_registry_cannot_accept_a_painted_agent_or_tree_review() {
+    for chord in [" aa", " tp"] {
+        let (mut app, tx) = super::test_support::connected_app();
+        // The Tree Park fixture needs a registered worker, not a director.
+        app.agents[0].role = Role::Worker;
+        type_text(&mut app, chord);
+        let text = screen(&mut app, 54, 28);
+        assert!(
+            text.contains("a attach") || text.contains("p park"),
+            "{text}"
+        );
+        tx.send(Feed::Note(Notification::Lagged)).unwrap();
+        app.key(key(chord.chars().last().unwrap()));
+        assert!(app.action.is_none() && app.pending.is_none());
+        assert!(screen(&mut app, 54, 28).contains("Scope or state changed"));
+        app.key(code(CrosstermKeyCode::Esc));
+        type_text(&mut app, " q");
+        screen(&mut app, 54, 28);
+        app.key(key('q'));
+        assert!(app.quit, "quitting does not require a registry");
+    }
+}
+
+#[test]
+fn stale_letter_review_keeps_owning_the_next_key_after_repaint() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.key(code(CrosstermKeyCode::Esc));
+    app.editor.set_text("keep this draft");
+    type_text(&mut app, " ac");
+    assert!(screen(&mut app, 54, 28).contains("c compact"));
+    app.agents[0].status = RunStatus::Thinking;
+    let text = screen(&mut app, 54, 28);
+    assert!(text.contains("Scope or state changed") && !text.contains("c compact"));
+    app.key(key('c'));
+    app.key(key('w'));
+    assert!(app.quit_confirmation.is_some() && app.pending.is_none());
+    assert_eq!(app.editor.text(), "keep this draft");
+    assert!(app.editor.accepts_global_shortcuts());
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.quit_confirmation.is_none());
+}
+
+#[test]
+fn held_review_suffix_cannot_fall_through_into_the_composer() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.key(code(CrosstermKeyCode::Esc));
+    app.editor.set_text("keep this draft");
+    type_text(&mut app, " aa");
+    assert!(screen(&mut app, 54, 28).contains("a attach"));
+    app.key(repeat(CrosstermKeyCode::Char('a')));
+    assert!(app.action.is_none());
+    app.key(code(CrosstermKeyCode::Esc));
+    app.key(repeat(CrosstermKeyCode::Char('a')));
+    assert_eq!(app.editor.mode(), Mode::Normal);
+    assert_eq!(app.editor.text(), "keep this draft");
+    app.key(key('a'));
+    assert_eq!(
+        app.editor.mode(),
+        Mode::Insert,
+        "fresh editor presses still work"
+    );
+}
+
+#[test]
 fn held_input_does_not_bar_reviewed_idle_park_or_compact() {
     let mut app = app();
     app.agents[0].held = 2;
     for (key_ch, action, visible) in [
-        ('p', TreeOperation::Park, "Enter park"),
-        ('c', TreeOperation::Compact, "Enter compact"),
+        ('p', TreeOperation::Park, "p park"),
+        ('c', TreeOperation::Compact, "c compact"),
     ] {
         app.key(key(' '));
         app.key(key('a'));
@@ -2259,6 +2352,8 @@ fn held_input_does_not_bar_reviewed_idle_park_or_compact() {
             "{preview}"
         );
         app.key(code(CrosstermKeyCode::Enter));
+        assert!(app.pending.is_none(), "Enter is not the shown acceptance");
+        app.key(key(key_ch));
         assert!(
             matches!(app.pending.take(), Some(Work::Tree(job)) if job.operation == action && job.root == AgentId::from("agent-a"))
         );
@@ -2831,7 +2926,7 @@ fn leader_targeted_resume_and_park_keep_the_selected_subject() {
         app.key(key(ch));
         assert!(app.pending.is_none(), "review must not dispatch");
         screen(&mut app, 54, 28);
-        app.key(code(CrosstermKeyCode::Enter));
+        app.key(key(ch));
         match (ch, app.pending) {
             ('r', Some(Work::Resume { ids, repair: true })) => {
                 assert_eq!(ids, [AgentId::from("agent-b")]);
@@ -2858,7 +2953,7 @@ fn operations_wake_freezes_one_selected_id_and_is_case_sensitive() {
         app.key(key('a'));
         app.key(event);
         screen(&mut app, 54, 28);
-        app.key(code(CrosstermKeyCode::Enter));
+        app.key(event);
         app.selected = Some("agent-a".into());
         assert!(app.quit_confirmation.is_none());
         let Some(Work::Tree(job)) = app.pending else {
@@ -6511,44 +6606,48 @@ fn a_stray_printable_burst_cannot_accept_quit_even_after_repaint() {
     let mut app = nested_app();
     app.editor.set_text("The director draft");
     type_text(&mut app, "Peer req");
-    assert!(screen(&mut app, 40, 22).contains("Enter quit TUI"));
+    assert!(screen(&mut app, 40, 22).contains("q quit TUI"));
     type_text(&mut app, "uest");
     let view = screen(&mut app, 40, 22);
     assert!(
-        view.contains("Quit disarmed") && !view.contains("Enter quit TUI"),
+        view.contains("Quit disarmed") && !view.contains("q quit TUI"),
         "{view}"
     );
+    app.key(key('q'));
     app.key(code(CrosstermKeyCode::Enter));
-    assert!(!app.quit && app.pending.is_none() && app.quit_confirmation.is_none());
+    assert!(!app.quit && app.pending.is_none() && app.quit_confirmation.is_some());
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(app.quit_confirmation.is_none());
     assert_eq!(app.editor.text(), "The director draft");
 
     type_text(&mut app, " q");
     screen(&mut app, 40, 22);
-    app.key(code(CrosstermKeyCode::Enter));
+    app.key(key('q'));
     assert!(app.quit, "a fresh deliberate quit still works");
 }
 
 #[test]
-fn quit_confirmation_requires_a_visible_deliberate_enter() {
+fn quit_confirmation_requires_a_visible_deliberate_q() {
     let mut app = nested_app();
     app.focus = Focus::Input;
     app.key(code(CrosstermKeyCode::Esc));
     app.editor.set_text("draft");
     type_text(&mut app, " q");
     assert!(!app.quit);
-    app.key(code(CrosstermKeyCode::Enter));
+    app.key(key('q'));
     assert!(!app.quit, "must paint before accepting");
     let text = screen(&mut app, 40, 22);
     assert!(
         text.contains("Quit Demi?")
-            && text.contains("Enter quit TUI")
+            && text.contains("q quit TUI")
             && text.contains("Unsaved")
             && text.contains("Esc Cancel"),
         "{text}"
     );
-    app.key(repeat(CrosstermKeyCode::Enter));
-    app.key(key('q'));
-    app.paste("not a draft");
+    app.key(code(CrosstermKeyCode::Enter));
+    app.key(repeat(CrosstermKeyCode::Char('q')));
+    app.key(ctrl('q'));
+    app.paste("q");
     let accept = app.quit_confirmation.as_ref().unwrap().accept;
     app.mouse(MouseEventKind::Down(MouseButton::Left), accept.x, accept.y);
     app.mouse(MouseEventKind::Up(MouseButton::Left), accept.x, accept.y);
@@ -6559,10 +6658,10 @@ fn quit_confirmation_requires_a_visible_deliberate_enter() {
     type_text(&mut app, " q");
     screen(&mut app, 40, 22);
     app.terminal_resized();
-    app.key(code(CrosstermKeyCode::Enter));
+    app.key(key('q'));
     assert!(!app.quit, "resize invalidated the old accept cell");
     screen(&mut app, 40, 22);
-    app.key(code(CrosstermKeyCode::Enter));
+    app.key(key('q'));
     assert!(app.quit);
 }
 
@@ -6670,7 +6769,7 @@ fn attach_phase_changes_invalidate_quit_context_before_keyboard_or_pointer_accep
         if pointer {
             app.mouse(MouseEventKind::Up(left), hit.x, hit.y);
         } else {
-            app.key(code(CrosstermKeyCode::Enter));
+            app.key(key('q'));
         }
         assert!(!app.quit);
         let text = screen(&mut app, 58, 12);
@@ -6679,7 +6778,7 @@ fn attach_phase_changes_invalidate_quit_context_before_keyboard_or_pointer_accep
             "{text}"
         );
         app.action.as_mut().unwrap().ready = true;
-        app.key(code(CrosstermKeyCode::Enter));
+        app.key(key('q'));
         assert!(
             !app.quit,
             "a dispatch-to-ready transition also clears the hit"
@@ -6689,19 +6788,18 @@ fn attach_phase_changes_invalidate_quit_context_before_keyboard_or_pointer_accep
             text.contains("Attach to agent-a: handback unconfirmed"),
             "{text}"
         );
-        app.key(code(CrosstermKeyCode::Enter));
+        app.key(key('q'));
         assert!(app.quit && app.pending.is_none());
         assert!(app.action.as_ref().unwrap().ready);
     }
 }
 
 #[test]
-fn quit_cannot_accept_on_legacy_repeat_and_defers_to_a_panel() {
+fn quit_cannot_accept_on_typed_repeat_and_defers_to_a_panel() {
     let mut app = nested_app();
     type_text(&mut app, " q");
     screen(&mut app, 54, 28);
-    app.key(key('q'));
-    app.key(repeat(CrosstermKeyCode::Enter));
+    app.key(repeat(CrosstermKeyCode::Char('q')));
     assert!(!app.quit);
     app.begin_panel("director".into(), "panel", "");
     assert!(app.panels.active());
@@ -7197,7 +7295,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     app.agents = vec![a, b, limited, director, stopped, parked, peer];
     type_text(&mut app, " tr");
     screen(&mut app, 54, 28);
-    app.key(code(CrosstermKeyCode::Enter));
+    app.key(key('r'));
     assert!(matches!(&app.pending, Some(Work::Tree(job))
         if job.operation == TreeOperation::Resume && job.size == 6 && job.targets.iter().map(|(id, _)| id.0.as_str()).eq(["agent-d", "agent-b", "agent-c", "agent-a"])));
     pump_until(&mut app, &worker, |a| {

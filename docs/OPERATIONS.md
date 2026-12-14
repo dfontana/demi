@@ -22,10 +22,10 @@ The optional name affects the primary director, not its Pi `/name` label or peer
 
 Press the keys in sequence, not together. **Space** shows commands for the
 current target; **`?`** shows local keys. Leave Insert first. On a phone or
-SSH client that intercepts modifiers, use the menus and the visible Enter
-or tap action instead. A preview is not consent; check its target, scope
-and effect before confirming. Esc closes a preview; it doesn't cancel an
-operation already sent.
+SSH client that intercepts modifiers, use the menus and the key shown on the
+review (or its button, where clickable). Check the target, scope and effect
+before confirming. Esc closes a review; it doesn't cancel an operation
+already sent.
 
 | I want to… | Before → now |
 | --- | --- |
@@ -36,9 +36,18 @@ operation already sent.
 | Inspect the addressed session or its MCP routes | `Space c u` opens **Identity & usage**; `Space c p` opens the [native MCP manager](PANELS.md) when available. Pi still defines the `/model` scope. `Space p w` is the selected **project lead's** workspace, not the director's. |
 | Stash or restore a draft | In Normal mode, `Space c s` toggles the exact chat or topic draft immediately, with no popup or Enter. It restores only into an empty composer and keeps both drafts if both slots are filled. Modifier shortcuts still work. Stashes aren't saved when the TUI exits. |
 | Review work or copy an artifact link | `Space e` / `Space a` → `Space p e` / `Space p a`. External review verifies the original lead and its workspace. Artifacts use the highlighted Desk project or the addressed chat subtree as shown. Boards still use `Space b a` (agent) or `Space b r` (repo). |
-| Manage one session | Use the Agent menu (`Space a`); the old `Space o` prefix no longer works. Resume `a r`, Wake `a w`, Attach `a a`, Compact `a c`, Park `a p`, Kill `a k`, Delete `a d` all start with Space. |
-| Manage a branch of sessions | `Space t` still scopes to the addressed agent and its registered descendants. `x` Interrupt, `r` Resume eligible, `c` Compact idle; old `P` / `p` are now `p` Park idle / `w` Wake parked. Wake is promptless; held text needs a deliberate Send or Resume. |
-| Quit the client | `q` → `Space q`, then review and confirm. Pi writers aren't stopped by quitting the TUI. |
+| Manage one session | `Space a` opens Agent. Open Attach/rejoin with `a`, Resume with `r`, Park with `p`, Wake with `w`, or Compact with `c`. To confirm, press that letter again on the review (e.g. `Space a p`, then `p`). Kill `Space a k` still requires Enter; Delete `Space a d` keeps its separate choices and review. |
+| Manage a branch of sessions | `Space t` scopes to the addressed agent and its registered descendants. Resume `r`, Park `p`, Wake `w`, and Compact `c` confirm with the same letter after review. Interrupt `Space t x` still requires Enter. Wake is promptless; held text needs a deliberate Send or Resume. |
+| Set a project aside | `Space p s` reviews hiding the exact project locally; `s` confirms. Work and handling do not change. `Space p f` shows the set-aside list. |
+| Quit the client | `Space q` shows local drafts and pending handoffs; `q` confirms. Enter does not quit. Pi writers aren't stopped by quitting the TUI. |
+
+Repeat the letter as a **separate tap**, not a hold. A different printable
+key disarms a letter-confirmed review; press Esc and reopen it. There is no
+required pause between the two presses. With keyboard protocols that mark
+repeats, holding the key does not confirm. A legacy SSH terminal may send a
+held key as fresh raw bytes, which Demi cannot distinguish from separate
+taps once the review is visible. Take/Handback, answer forms, pickers and
+other actions keep their displayed keys.
 
 In **Updates** (`Space u`), use `a` on a selected visible progress row or in
 its excerpt. The highlight or excerpt advances only after confirmation. The

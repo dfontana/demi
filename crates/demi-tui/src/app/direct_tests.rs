@@ -589,7 +589,7 @@ fn quit_counts_staged_notes_and_exact_transfer_even_after_dispatch_progress_ends
         panic!("expected pending transfer")
     };
     app.clear_mutation_progress();
-    app.key(enter());
+    press(&mut app, "q");
     assert!(
         !app.quit,
         "dispatch transition invalidates the painted quit review"
@@ -601,7 +601,7 @@ fn quit_counts_staged_notes_and_exact_transfer_even_after_dispatch_progress_ends
             "{w}×{h}: {display}"
         );
         assert!(display.contains("Quit does not cancel these transfers."));
-        assert!(display.contains("Enter quit TUI"));
+        assert!(display.contains("q quit TUI"));
         assert!(!display.contains("secret staged handback note"));
     }
     app.direct_transfer_completed(
@@ -609,7 +609,7 @@ fn quit_counts_staged_notes_and_exact_transfer_even_after_dispatch_progress_ends
         operation_id,
         Err(OperationError::Unconfirmed("lost".into())),
     );
-    app.key(enter());
+    press(&mut app, "q");
     assert!(
         !app.quit,
         "uncertain operation must be reviewed in the new state"
@@ -618,15 +618,15 @@ fn quit_counts_staged_notes_and_exact_transfer_even_after_dispatch_progress_ends
     assert!(display.contains("Transfers: 0 pending, 1 unconfirmed."));
     let button = app.quit_confirmation.as_ref().unwrap().accept;
     app.key(KeyEvent::new_with_kind(
-        KeyCode::Enter,
+        KeyCode::Char('q'),
         KeyModifiers::NONE,
         KeyEventKind::Repeat,
     ));
-    press(&mut app, "q");
+    app.key(enter());
     app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
     app.mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y);
-    assert!(!app.quit, "only a deliberate Enter can quit");
-    app.key(enter());
+    assert!(!app.quit, "only a deliberate q can quit");
+    press(&mut app, "q");
     assert!(app.quit);
     assert_eq!(app.editor.text(), "secret chat draft");
     assert!(app.pending.is_none());

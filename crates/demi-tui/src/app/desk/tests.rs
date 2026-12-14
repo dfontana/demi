@@ -1068,6 +1068,90 @@ fn authority(app: &mut App, handler: ProjectHandler, revision: u64) {
 }
 
 #[test]
+fn set_aside_needs_a_painted_s_for_the_current_project() {
+    for (width, height) in [(40, 22), (54, 28)] {
+        let mut app = populated();
+        authority(&mut app, ProjectHandler::Director, 0);
+        app.paste("General draft");
+        app.open_project_desk();
+        app.desk.select(Some(RowId::Lead("lead-a".into())));
+        let open = |app: &mut App| {
+            for ch in [' ', 'p', 's'] {
+                app.key(key(KeyCode::Char(ch)));
+            }
+            assert!(
+                matches!(app.desk.page(), Some(Page::ConfirmAside { plan, disarmed: None }) if plan.authority.lead_id.0 == "lead-a")
+            );
+        };
+        let s = key(KeyCode::Char('s'));
+        open(&mut app);
+        app.key(s);
+        assert!(app.desk.aside.is_empty(), "no acceptance before paint");
+        assert!(!paint(&mut app, 13, 5).contains("s set aside"));
+        app.key(s);
+        assert!(app.desk.aside.is_empty(), "no hidden acceptance");
+        let text = paint(&mut app, width, height);
+        assert!(
+            text.contains("s set aside") && text.contains("Work continues."),
+            "{text}"
+        );
+        for denied in [
+            key(KeyCode::Enter),
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
+            KeyEvent::new_with_kind(KeyCode::Char('s'), KeyModifiers::NONE, KeyEventKind::Repeat),
+        ] {
+            app.key(denied);
+            assert!(app.desk.aside.is_empty(), "{denied:?}");
+        }
+        app.key(key(KeyCode::Char(' ')));
+        app.key(s);
+        let text = paint(&mut app, width, height);
+        assert!(
+            text.contains("Review disarmed") && !text.contains("s set aside"),
+            "{text}"
+        );
+        app.key(key(KeyCode::Esc));
+        open(&mut app);
+        paint(&mut app, width, height);
+        authority(&mut app, ProjectHandler::Director, 1);
+        let text = paint(&mut app, width, height);
+        assert!(text.contains("Scope or state changed") && !text.contains("s set aside"));
+        app.key(s);
+        assert!(app.desk.aside.is_empty(), "stale handler revision");
+        app.key(key(KeyCode::Esc));
+        open(&mut app);
+        paint(&mut app, width, height);
+        app.terminal_resized();
+        app.key(s);
+        assert!(app.desk.aside.is_empty(), "stale paint after resize");
+        paint(&mut app, width, height);
+        app.key(s);
+        assert_eq!(app.desk.aside, HashSet::from(["lead-a".into()]));
+        assert_eq!(app.selected, Some("director".into()));
+        assert_eq!(app.editor.text(), "General draft");
+        assert!(app.pending.is_none(), "only the active list changed");
+    }
+}
+
+#[test]
+fn lagged_registry_invalidates_a_painted_set_aside_plan() {
+    use crate::worker::Feed;
+    use demi_protocol::daemon::Notification;
+    let mut app = populated();
+    authority(&mut app, ProjectHandler::Director, 0);
+    app.open_project_desk();
+    app.desk.select(Some(RowId::Lead("lead-a".into())));
+    app.set_aside_project();
+    assert!(paint(&mut app, 40, 22).contains("s set aside"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.link.feed = Some(rx);
+    tx.send(Feed::Note(Notification::Lagged)).unwrap();
+    app.key(key(KeyCode::Char('s')));
+    assert!(app.desk.aside.is_empty());
+    assert!(app.pending.is_none());
+}
+
+#[test]
 fn project_rows_show_question_and_lifecycle_without_treating_draft_or_new_as_global() {
     use demi_protocol::agent::{Lifecycle, StopReason};
     let question = "Keep both headers for one release?";

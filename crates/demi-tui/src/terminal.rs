@@ -23,7 +23,7 @@ const BASE_KEYS: KeyboardEnhancementFlags = KeyboardEnhancementFlags::DISAMBIGUA
     .union(KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS);
 
 /// Kitty only reports repeats and releases of printable keys with flag 8.
-/// The issue reader and Updates need fresh presses; text entry is unchanged.
+/// Fresh presses matter in the leader, reviews, issue reader and Updates.
 /// Legacy terminals may ignore this request and send raw repeat bytes.
 pub(crate) fn report_all_key_events(out: &mut impl Write, enabled: bool) -> io::Result<()> {
     if ALL_KEY_EVENTS.load(Ordering::Relaxed) != enabled {

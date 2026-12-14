@@ -107,13 +107,14 @@ impl TreeJob {
         }
     }
 
-    pub(super) fn review_button(&self) -> &'static str {
+    pub(super) fn accept_action(&self) -> super::operations::ReviewAccept {
+        use super::operations::ReviewAccept::{Enter, Letter};
         match self.operation {
-            TreeOperation::Interrupt => "Enter interrupt",
-            TreeOperation::Resume => "Enter resume",
-            TreeOperation::Compact => "Enter compact",
-            TreeOperation::Park => "Enter park",
-            TreeOperation::Unpark => "Enter wake",
+            TreeOperation::Interrupt => Enter("interrupt"),
+            TreeOperation::Resume => Letter('r', "resume"),
+            TreeOperation::Compact => Letter('c', "compact"),
+            TreeOperation::Park => Letter('p', "park"),
+            TreeOperation::Unpark => Letter('w', "wake"),
         }
     }
 

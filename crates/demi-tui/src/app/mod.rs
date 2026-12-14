@@ -968,13 +968,19 @@ enum ConfirmationKind {
     Tree(tree_ops::TreeJob),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewDisarmed {
+    Input,
+    State,
+}
+
 struct Confirmation {
     kind: ConfirmationKind,
     area: Rect,
     accept: Rect,
     cancel: Rect,
     pressed_accept: bool,
-    quit_disarmed: bool,
+    disarmed: Option<ReviewDisarmed>,
 }
 
 impl Confirmation {
@@ -985,7 +991,7 @@ impl Confirmation {
             accept: Rect::default(),
             cancel: Rect::default(),
             pressed_accept: false,
-            quit_disarmed: false,
+            disarmed: None,
         }
     }
 
@@ -1068,6 +1074,7 @@ struct App {
     dirty: bool,
     leader: Option<LeaderState>,
     stash_suffix_down: bool,
+    review_suffix_down: Option<event::KeyCode>,
     visible: bool,
     title_request_count: Option<usize>,
     message: message::Feedback,
@@ -1154,6 +1161,7 @@ impl Default for App {
             dirty: true,
             leader: None,
             stash_suffix_down: false,
+            review_suffix_down: None,
             visible: true,
             title_request_count: None,
             message: Default::default(),
@@ -1514,10 +1522,14 @@ impl App {
                 self.dirty = true;
             }
             self.tick_visual_deadlines(Instant::now());
+            let owner = self.input_owner();
             crate::terminal::report_all_key_events(
                 terminal.backend_mut(),
-                (self.message.issues_open() && self.input_owner() == InputOwner::Message)
-                    || self.desk_update_keys_active(),
+                (self.message.issues_open() && owner == InputOwner::Message)
+                    || self.desk_update_keys_active()
+                    || owner == InputOwner::Leader
+                    || self.review_letter(owner).is_some()
+                    || self.review_suffix_down.is_some(),
             )
             .map_err(|error| format!("set local keyboard mode: {error}"))?;
             if self.dirty {
@@ -1564,6 +1576,8 @@ impl App {
                             && !mouse.modifiers.is_empty()
                         {
                             confirm.pressed_accept = false;
+                        } else if !mouse.modifiers.is_empty() && self.desk_aside_review_open() {
+                            self.invalidate_desk_paint();
                         } else {
                             self.mouse(mouse.kind, mouse.column, mouse.row);
                         }

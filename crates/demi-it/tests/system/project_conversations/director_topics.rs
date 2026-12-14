@@ -391,10 +391,10 @@ fn missing_first_send_receipt_leaves_one_operation_and_never_replays() {
             t.shown("Quit Demi?")
                 && t.shown("Unconfirmed topic sends: 1.")
                 && t.shown("Local checks lost; verify before retry.")
-                && t.shown("Enter quit TUI")
+                && t.shown("q quit TUI")
         },
     );
-    tui.send(b"\r");
+    tui.send(b"q");
     assert!(tui.wait_exit(WAIT).success());
     world.restart();
     assert_eq!(world.client().ok("director.topicHistory", params), journal);

@@ -53,8 +53,8 @@ try:
     read_for(2.25)
     assert len(data) > before, 'idle event loop did not repaint the expired toast'
     os.write(fd, b'idraft after copy\x1b[27u\x1b[27u q')
-    until(lambda: b'Quit Demi?' in data and b'Enter quit TUI' in data)
-    os.write(fd, b'\r')
+    until(lambda: b'Quit Demi?' in data and b'q quit TUI' in data)
+    os.write(fd, b'q')
     end = time.monotonic() + 5
     while True:
         read_for(.03)

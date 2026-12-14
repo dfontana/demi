@@ -2096,7 +2096,7 @@ fn pending_attach_keeps_pushes_flowing_and_ctrl_c_interrupts_its_wait() {
     terminal.key(b" aa");
     wait_shown(&mut terminal, "Attach to Pi · w1");
     assert!(peer.begins().is_empty(), "opening review must not hand off");
-    terminal.key(b"\r");
+    terminal.key(b"a");
     terminal.wait_for("attach request pending", Duration::from_secs(8), |t| {
         peer.begins().len() == 1
             && t.shown("Attach to w1: waiting for turn")
@@ -2524,16 +2524,16 @@ fn quitting_before_an_attach_is_dispatched_does_not_claim_a_writer_handoff() {
         peer.sent().len() == 1 && t.shown("Sending to w1")
     });
     terminal.key(b"\x1b[27u aa");
-    wait_shown(&mut terminal, "Enter attach");
-    terminal.key(b"\r");
+    wait_shown(&mut terminal, "a attach");
+    terminal.key(b"a");
     wait_shown(&mut terminal, "Attach to w1: queued locally");
     assert!(peer.begins().is_empty());
     terminal.key(b" q");
     wait_shown(&mut terminal, "quit drops the unsent request.");
-    terminal.key(b"q");
-    assert!(terminal.shown("Quit Demi?"));
-    wait_shown(&mut terminal, "Enter quit");
     terminal.key(b"\r");
+    assert!(terminal.shown("Quit Demi?"), "Enter is not quit");
+    wait_shown(&mut terminal, "q quit TUI");
+    terminal.key(b"q");
     let status = terminal.wait_exit(WAIT);
     assert!(status.success(), "{status}");
     assert_terminal_restored(&world, &terminal);
@@ -2546,11 +2546,91 @@ fn quitting_before_an_attach_is_dispatched_does_not_claim_a_writer_handoff() {
 }
 
 #[test]
+fn quit_review_accepts_fast_taps_but_not_enter_enhanced_repeat_or_stray_text() {
+    let world = World::for_tui();
+    for (height, width) in [(22, 40), (28, 54)] {
+        let mut tui = TuiPty::spawn(&world, height, width, &[]);
+        wait_recipient(&mut tui, "director");
+        tui.send(b"Peer request");
+        wait_shown(&mut tui, "Quit disarmed");
+        tui.key(b"q\r");
+        assert!(tui.shown("Quit disarmed"));
+        tui.send(pty::ESC);
+        wait_recipient(&mut tui, "director");
+
+        tui.send(b" q");
+        review_operation(&mut tui, "Quit Demi?", "q quit TUI");
+        tui.key(b"\r\x1b[113;5u\x1b[113;1:2u"); // Enter, Ctrl+q, enhanced Repeat.
+        assert!(tui.shown("q quit TUI"));
+        tui.send(pty::ESC);
+        wait_recipient(&mut tui, "director");
+
+        // A single write models SSH combining separate raw keystrokes. The
+        // normal event loop still paints between the two q presses.
+        tui.send(b" qq");
+        assert!(tui.wait_exit(WAIT).success());
+        assert!(
+            tui.output()
+                .windows(b"q quit TUI".len())
+                .any(|p| p == b"q quit TUI")
+        );
+        assert_terminal_restored(&world, &tui);
+    }
+}
+
+#[test]
+fn project_set_aside_repeats_s_and_does_not_stop_the_lead() {
+    let mut world = World::for_tui();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = common::ensure_director(&mut owner);
+    let lead = world.agent_client(&root).id(
+        "agents.spawn",
+        json!({"role":"worker", "cwd":world.path("work"), "name":"Lead"}),
+    );
+    owner.idle(&lead);
+    let lead_row = |t: &TuiPty| {
+        t.screen_rows()
+            .iter()
+            .any(|row| row.trim_start_matches([' ', '›']).starts_with("Lead "))
+    };
+    for (height, width) in [(22, 40), (28, 54)] {
+        let mut tui = TuiPty::spawn(&world, height, width, &[]);
+        wait_recipient(&mut tui, "director");
+        tui.send(b" w");
+        tui.wait_for("Lead on the Desk", WAIT, |t| {
+            t.shown("Project desk") && lead_row(t)
+        });
+        tui.send(b"j\r");
+        review_operation(&mut tui, "Lead / Overview", "l lead");
+        tui.send(b" ps");
+        review_operation(&mut tui, "Set Lead aside?", "s set aside");
+        tui.key(b"\r\x1b[115;1:2u");
+        assert!(tui.shown("s set aside"));
+        tui.send(b"s");
+        tui.wait_for("only the local Desk list changed", WAIT, |t| {
+            t.shown("Project desk") && t.shown("Set aside") && !lead_row(t)
+        });
+        assert_eq!(owner.row(&lead)["lifecycle"]["state"], "running");
+        tui.send(b"\r"); // Set aside selects its disclosure row.
+        review_operation(&mut tui, "Desk / Set aside", "Enter bring back");
+        assert!(tui.shown("Lead"));
+        tui.send(b"\r");
+        wait_shown(&mut tui, "No projects set aside.");
+        tui.send(pty::ESC);
+        tui.wait_for("Lead restored to the Desk", WAIT, |t| {
+            !t.shown("Desk / Set aside") && lead_row(t)
+        });
+        quit_case(&world, &mut tui);
+    }
+}
+
+#[test]
 fn quitting_during_an_attach_wait_explains_the_retained_lease() {
     let (world, peer, mut terminal) = adversarial_world("attach-quit", 22, 40);
     terminal.key(b" aa");
-    wait_shown(&mut terminal, "Enter attach");
-    terminal.key(b"\r");
+    wait_shown(&mut terminal, "a attach");
+    terminal.key(b"a");
     terminal.wait_for("attach starts", Duration::from_secs(8), |_| {
         !peer.begins().is_empty()
     });
@@ -3987,9 +4067,11 @@ fn tui_parks_kills_with_confirmation_repairs_and_resumes_tree() {
     wait_recipient(&mut terminal, "director");
     choose_project_chat(&mut terminal, "w1");
     terminal.send(b" ap");
-    review_operation(&mut terminal, "Park w1", "Enter park");
+    review_operation(&mut terminal, "Park w1", "p park");
+    terminal.key(b"\r\x1b[112;1:2u"); // Enter and enhanced Repeat both leave the review open.
+    assert!(terminal.shown("p park"));
     assert_eq!(world.row("w1")["lifecycle"]["state"], "running");
-    terminal.send(b"\r");
+    terminal.send(b"p");
     wait_shown(&mut terminal, "Park w1: writer parked; session kept");
     wait_for_world(&world, "w1", "parked", Duration::from_secs(10));
     choose_project_chat(&mut terminal, "w2");
@@ -4020,14 +4102,14 @@ fn tui_parks_kills_with_confirmation_repairs_and_resumes_tree() {
     choose_project_chat(&mut terminal, "w3");
     wait_shown(&mut terminal, " · interrupted");
     terminal.send(b" ar");
-    review_operation(&mut terminal, "Resume · w3", "Enter resume");
+    review_operation(&mut terminal, "Resume · w3", "r resume");
     assert_eq!(world.row("w3")["lifecycle"]["state"], "interrupted");
-    terminal.send(b"\r");
+    terminal.send(b"r");
     wait_for_world(&world, "w3", "running", Duration::from_secs(10));
     wait_shown(&mut terminal, "Resumed w3");
     terminal.send(b" ar");
     wait_shown(&mut terminal, "Command unavailable here");
-    assert!(!terminal.shown("Enter resume") && !terminal.shown("Check: resume w3"));
+    assert!(!terminal.shown("r resume") && !terminal.shown("Check: resume w3"));
     terminal.key(b"\x1b[27u");
     let id = world.row("w3")["id"].as_str().unwrap().to_owned();
     kill_pid(pi_pid(&world, &id, 2), Signal::SIGKILL);
@@ -4043,8 +4125,8 @@ fn tui_parks_kills_with_confirmation_repairs_and_resumes_tree() {
         assert!(terminal.shown(action), "{}", terminal.screen());
     }
     terminal.send(b"r");
-    review_operation(&mut terminal, "Resume tree at w3", "Enter resume");
-    terminal.send(b"\r");
+    review_operation(&mut terminal, "Resume tree at w3", "r resume");
+    terminal.send(b"r");
     wait_shown(
         &mut terminal,
         "Resume tree at w3: 1 of 1 confirmed, 0 skipped",
@@ -4052,8 +4134,8 @@ fn tui_parks_kills_with_confirmation_repairs_and_resumes_tree() {
     assert_eq!(world.row("w4")["lifecycle"]["state"], "interrupted");
     choose_project_chat(&mut terminal, "w4");
     terminal.send(b" tr");
-    review_operation(&mut terminal, "Resume tree at w4", "Enter resume");
-    terminal.send(b"\r");
+    review_operation(&mut terminal, "Resume tree at w4", "r resume");
+    terminal.send(b"r");
     wait_for_world(&world, "w3", "running", Duration::from_secs(10));
     wait_for_world(&world, "w4", "running", Duration::from_secs(10));
     wait_shown(
@@ -4108,8 +4190,8 @@ fn operations_wake_is_promptless_for_only_the_selected_worker() {
     choose_project_chat(&mut terminal, "Lead");
     let park_lead = |terminal: &mut TuiPty| {
         terminal.send(b" ap");
-        review_operation(terminal, "Park Lead", "Enter park");
-        terminal.send(b"\r");
+        review_operation(terminal, "Park Lead", "p park");
+        terminal.send(b"p");
         wait_shown(terminal, "Park Lead: writer parked; session kept");
         // A receipt alone doesn't prove this TUI received the new row used
         // for Wake preselection.
@@ -4122,9 +4204,9 @@ fn operations_wake_is_promptless_for_only_the_selected_worker() {
     let holder = owner.spawn_named(&world.path("work"), "hold capacity", "Slot holder");
     let release = gate.wait_for_peer();
     terminal.send(b" aw");
-    review_operation(&mut terminal, "Wake Lead", "Enter wake");
+    review_operation(&mut terminal, "Wake Lead", "w wake");
     assert_eq!(owner.row(&lead)["lifecycle"]["state"], "parked");
-    terminal.send(b"\r");
+    terminal.send(b"w");
     wait_shown(&mut terminal, "Wake Lead: queued for capacity");
     assert_eq!(owner.row(&lead)["lifecycle"]["state"], "queued");
     assert_eq!(owner.row(&child)["lifecycle"]["state"], "parked");
@@ -4142,8 +4224,8 @@ fn operations_wake_is_promptless_for_only_the_selected_worker() {
     wait_shown(&mut terminal, "No command for a p");
     assert_eq!(owner.row(&lead)["lifecycle"]["state"], "parked");
     terminal.send(b"\x1b[119u");
-    review_operation(&mut terminal, "Wake Lead", "Enter wake");
-    terminal.send(b"\r");
+    review_operation(&mut terminal, "Wake Lead", "w wake");
+    terminal.send(b"\x1b[119;1:3u\x1b[119u"); // Release, then a fresh enhanced press.
     wait_shown(&mut terminal, "Wake Lead: started without a prompt");
     owner.idle(&lead);
     assert_eq!(owner.row(&child)["lifecycle"]["state"], "parked");
@@ -4756,9 +4838,9 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
 fn tui_tree_never_calls_unguarded_mutations_on_an_older_daemon() {
     let (_world, peer, mut terminal) = adversarial_world("narrow", 24, 116);
     terminal.send(b" tc");
-    review_operation(&mut terminal, "Compact tree at w1", "Enter compact");
+    review_operation(&mut terminal, "Compact tree at w1", "c compact");
     assert_eq!(peer.call_count("agents.compact"), 0);
-    terminal.send(b"\r");
+    terminal.send(b"c");
     wait_shown(
         &mut terminal,
         "Compact tree at w1: 0 of 3 confirmed, 0 skipped, 3 not attempted",
@@ -4775,18 +4857,18 @@ fn tui_tree_never_calls_unguarded_mutations_on_an_older_daemon() {
 fn tui_tree_park_and_unpark_have_no_fallback_to_earlier_tree_or_single_agent_calls() {
     let (_world, peer, mut terminal) = adversarial_world("tree-before-park", 24, 128);
     terminal.send(b" tp");
-    review_operation(&mut terminal, "Park tree at w1", "Enter park");
+    review_operation(&mut terminal, "Park tree at w1", "p park");
     wait_shown(&mut terminal, "Apply: w2");
     wait_shown(&mut terminal, "Skip: w1 · directors never park");
     wait_shown(&mut terminal, "Skip: w3 · parked");
-    terminal.send(b"\r");
+    terminal.send(b"p");
     wait_shown(
         &mut terminal,
         "Park tree at w1: 0 of 3 parked, 2 skipped, 1 not attempted",
     );
     terminal.send(b" tw");
-    review_operation(&mut terminal, "Wake tree at w1", "Enter wake");
-    terminal.send(b"\r");
+    review_operation(&mut terminal, "Wake tree at w1", "w wake");
+    terminal.send(b"w");
     wait_shown(
         &mut terminal,
         "Wake tree at w1: 0 of 3 started, 2 skipped, 1 not attempted",
@@ -4930,9 +5012,9 @@ fn tui_tree_parks_and_unparks_only_settled_scoped_workers_without_releasing_held
     wait_shown(&mut terminal, "No command for t p");
     assert_eq!(owner.row(&lead)["lifecycle"]["state"], "running");
     terminal.send(b"\x1b[112u"); // Enhanced keyboard protocol for the new Park key.
-    review_operation(&mut terminal, "Park tree at director", "Enter park");
+    review_operation(&mut terminal, "Park tree at director", "p park");
     wait_shown(&mut terminal, "2 candidate(s), 3 skipped");
-    terminal.send(b"\r");
+    terminal.send(b"p");
     wait_shown(
         &mut terminal,
         "Park tree at director: 2 of 5 parked, 3 skipped",
@@ -4953,9 +5035,9 @@ fn tui_tree_parks_and_unparks_only_settled_scoped_workers_without_releasing_held
     owner.ok("agents.stop", json!({"id":outside,"mode":"park"}));
 
     terminal.send(b" tw");
-    review_operation(&mut terminal, "Wake tree at director", "Enter wake");
+    review_operation(&mut terminal, "Wake tree at director", "w wake");
     wait_shown(&mut terminal, "3 candidate(s), 2 skipped");
-    terminal.send(b"\r");
+    terminal.send(b"w");
     wait_shown(
         &mut terminal,
         "Wake tree at director: 0 of 5 started, 2 skipped, 3 queued for capacity",
@@ -4980,19 +5062,19 @@ fn tui_tree_parks_and_unparks_only_settled_scoped_workers_without_releasing_held
     terminal.send(b"l");
     wait_recipient(&mut terminal, "Lead");
     terminal.send(b"iLead draft\x1b[27u\x1b[27u tp");
-    review_operation(&mut terminal, "Park tree at Lead", "Enter park");
-    terminal.send(b"\r");
+    review_operation(&mut terminal, "Park tree at Lead", "p park");
+    terminal.send(b"p");
     wait_shown(&mut terminal, "Park tree at Lead: 3 of 4 parked, 1 skipped");
     terminal.send(b" tw");
-    review_operation(&mut terminal, "Wake tree at Lead", "Enter wake");
-    terminal.send(b"\r");
+    review_operation(&mut terminal, "Wake tree at Lead", "w wake");
+    terminal.send(b"w");
     wait_shown(
         &mut terminal,
         "Wake tree at Lead: 3 of 4 started, 1 skipped",
     );
     terminal.send(b" tc");
-    review_operation(&mut terminal, "Compact tree at Lead", "Enter compact");
-    terminal.send(b"\r");
+    review_operation(&mut terminal, "Compact tree at Lead", "c compact");
+    terminal.send(b"c");
     wait_shown(
         &mut terminal,
         "Compact tree at Lead: 3 of 4 confirmed, 1 skipped",
@@ -5090,9 +5172,9 @@ fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
     terminal.send(b"iLead draft\x1b[27u\x1b[27u");
     wait_shown(&mut terminal, "Lead draft");
     terminal.send(b" tc");
-    review_operation(&mut terminal, "Compact tree at Lead", "Enter compact");
+    review_operation(&mut terminal, "Compact tree at Lead", "c compact");
     wait_shown(&mut terminal, "2 candidate(s), 1 skipped");
-    terminal.send(b"\r");
+    terminal.send(b"c");
     let first = compact.wait_for_peer();
     let second = compact.wait_for_peer(); // Both native calls are in flight before either receipt.
 

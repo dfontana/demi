@@ -44,6 +44,19 @@ impl App {
         key: KeyEvent,
         worker: Option<&Worker>,
     ) -> Option<HostAction> {
+        let owner = self.input_owner();
+        if self.review_suffix_down == Some(key.code) && key.kind == KeyEventKind::Repeat {
+            // An accepted or cancelled review can expose the composer or
+            // Desk before the terminal finishes reporting a held letter.
+            return None;
+        }
+        if is_shortcut_press(key) && self.review_letter(owner) == Some(key.code) {
+            self.review_suffix_down = Some(key.code);
+        } else if self.review_suffix_down == Some(key.code)
+            && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Release)
+        {
+            self.review_suffix_down = None;
+        }
         if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
             && (key.code != CrosstermKeyCode::Char(',') || !key.modifiers.is_empty())
         {
@@ -54,7 +67,6 @@ impl App {
         {
             self.cancel_chat_block_intent();
         }
-        let owner = self.input_owner();
         if key.code == CrosstermKeyCode::Char('s') && key.modifiers.is_empty() {
             if self.stash_suffix_down && key.kind == KeyEventKind::Repeat {
                 // The menu closed on the press. Don't turn its trailing
@@ -116,7 +128,9 @@ impl App {
             InputOwner::Picker => self.picker_key(key),
             InputOwner::Help => self.help_key(key),
             InputOwner::Desk => {
-                if self.try_open_leader(key) || self.try_open_context_help(key) {
+                if self.desk_aside_review_open() {
+                    self.desk_aside_key(key);
+                } else if self.try_open_leader(key) || self.try_open_context_help(key) {
                     self.interrupt_desk_update_controls();
                 } else {
                     self.handle_project_key(key);
@@ -134,6 +148,20 @@ impl App {
             self.inbox_review_enter(Instant::now());
         }
         None
+    }
+
+    pub(super) fn review_letter(&self, owner: InputOwner) -> Option<CrosstermKeyCode> {
+        let accept = match owner {
+            InputOwner::Confirmation if !self.outbox.review_open() => {
+                self.quit_confirmation.as_ref()?.kind.accept_action()
+            }
+            InputOwner::Desk if self.desk_aside_review_open() => super::desk::ASIDE_ACCEPT,
+            _ => return None,
+        };
+        match accept {
+            super::operations::ReviewAccept::Letter(ch, _) => Some(CrosstermKeyCode::Char(ch)),
+            super::operations::ReviewAccept::Enter(_) => None,
+        }
     }
 
     fn pane_key(&mut self, key: KeyEvent, worker: Option<&Worker>) {
@@ -294,6 +322,9 @@ impl App {
                         let result = self.leader_action(action);
                         if menu == LeaderMenu::Project {
                             self.key_leave_project_command_target();
+                        }
+                        if self.review_letter(self.input_owner()) == Some(key.code) {
+                            self.review_suffix_down = Some(key.code);
                         }
                         return result;
                     }

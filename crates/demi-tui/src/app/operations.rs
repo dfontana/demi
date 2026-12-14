@@ -1,5 +1,5 @@
 //! Owner lifecycle reviews. A review binds to the rendered facts, not to
-//! whatever happens to be selected when Enter or a pointer release arrives.
+//! whatever happens to be selected when confirmation or a pointer release arrives.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::{AgentRow, HarnessId, Lifecycle};
@@ -18,8 +18,38 @@ use super::direct::TransferExitState;
 use super::host::{HostAction, TreeOperation};
 use super::message::{RecoveryOrigin, Severity};
 use super::tree::lifecycle_name;
-use super::{App, AttachPhase, Confirmation, ConfirmationKind, NO_AGENT_SELECTED};
+use super::{App, AttachPhase, Confirmation, ConfirmationKind, NO_AGENT_SELECTED, ReviewDisarmed};
 use crate::worker::Work;
+
+#[derive(Clone, Copy)]
+pub(super) enum ReviewAccept {
+    Letter(char, &'static str),
+    Enter(&'static str),
+}
+
+impl ReviewAccept {
+    pub(super) fn key(self) -> KeyCode {
+        match self {
+            Self::Letter(ch, _) => KeyCode::Char(ch),
+            Self::Enter(_) => KeyCode::Enter,
+        }
+    }
+
+    pub(super) fn disarms(self, key: KeyEvent) -> bool {
+        matches!(self, Self::Letter(..))
+            && key.kind == KeyEventKind::Press
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+            && (key.code != self.key() || !key.modifiers.is_empty())
+            && matches!(key.code, KeyCode::Char(ch) if !ch.is_control())
+    }
+
+    pub(super) fn label(self) -> String {
+        match self {
+            Self::Letter(ch, verb) => format!("{ch} {verb}"),
+            Self::Enter(verb) => format!("Enter {verb}"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AgentOperation {
@@ -39,12 +69,12 @@ pub(super) struct AgentPlan {
 }
 
 impl AgentPlan {
-    fn button(&self) -> &'static str {
+    fn accept_action(&self) -> ReviewAccept {
         match (self.operation, &self.lifecycle) {
-            (AgentOperation::Attach, Lifecycle::Attached) => "Enter rejoin Pi",
-            (AgentOperation::Attach, _) => "Enter attach",
-            (AgentOperation::Resume, _) => "Enter resume",
-            (AgentOperation::Kill, _) => "Enter kill",
+            (AgentOperation::Attach, Lifecycle::Attached) => ReviewAccept::Letter('a', "rejoin Pi"),
+            (AgentOperation::Attach, _) => ReviewAccept::Letter('a', "attach"),
+            (AgentOperation::Resume, _) => ReviewAccept::Letter('r', "resume"),
+            (AgentOperation::Kill, _) => ReviewAccept::Enter("kill"),
         }
     }
 
@@ -186,7 +216,7 @@ impl ExitPlan {
 }
 
 // Clip display-only names, not the inventory or its consequence text. A long
-// recipient name must not hide the separate Enter on the phone-sized sheet.
+// recipient name must not hide the confirmation on the phone-sized sheet.
 fn exit_label(text: String, width: usize) -> String {
     wrap::truncate(Line::raw(text), width)
         .spans
@@ -195,7 +225,24 @@ fn exit_label(text: String, width: usize) -> String {
         .collect()
 }
 
+impl ReviewDisarmed {
+    pub(super) fn label(self, name: &str) -> String {
+        match self {
+            Self::Input => format!("{name} disarmed by another key. Esc, then reopen."),
+            Self::State => "Scope or state changed. Esc, then reopen the review.".into(),
+        }
+    }
+}
+
 impl ConfirmationKind {
+    pub(super) fn accept_action(&self) -> ReviewAccept {
+        match self {
+            Self::Quit(_) => ReviewAccept::Letter('q', "quit TUI"),
+            Self::Agent(plan) => plan.accept_action(),
+            Self::Tree(job) => job.accept_action(),
+        }
+    }
+
     pub(super) fn can_accept_with_pointer(&self) -> bool {
         !matches!(self, Self::Quit(_))
     }
@@ -466,14 +513,16 @@ impl App {
         let Some(confirm) = &self.quit_confirmation else {
             return;
         };
+        // Once disarmed, the review owns the rest of that input until Esc.
+        if confirm.disarmed.is_some() {
+            return;
+        }
         let valid = match &confirm.kind {
             ConfirmationKind::Quit(previous) => {
                 let current = self.exit_plan();
                 if *previous != current {
-                    let disarmed = confirm.quit_disarmed;
-                    let mut next = Confirmation::new(ConfirmationKind::Quit(current));
-                    next.quit_disarmed = disarmed;
-                    self.quit_confirmation = Some(next);
+                    self.quit_confirmation =
+                        Some(Confirmation::new(ConfirmationKind::Quit(current)));
                     self.dirty = true;
                 }
                 return;
@@ -484,6 +533,13 @@ impl App {
             ConfirmationKind::Tree(job) => self.tree_job_is_current(job),
         };
         if !valid {
+            if matches!(confirm.kind.accept_action(), ReviewAccept::Letter(..)) {
+                let confirm = self.quit_confirmation.as_mut().expect("review present");
+                confirm.disarmed = Some(ReviewDisarmed::State);
+                confirm.clear_hits();
+                self.dirty = true;
+                return;
+            }
             self.quit_confirmation = None;
             self.notice(
                 Severity::Warning,
@@ -498,14 +554,10 @@ impl App {
         }
         self.refresh_confirmation();
         if let Some(confirm) = &mut self.quit_confirmation {
-            if matches!(confirm.kind, ConfirmationKind::Quit(_))
-                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
-                && matches!(key.code, KeyCode::Char(ch) if ch != 'q' && !ch.is_control())
-            {
-                // A phrase entered in the wrong pane can contain Space q.
-                // The remaining printable keys invalidate that intent; do
-                // not route the tail of that same burst to another input.
-                confirm.quit_disarmed = true;
+            if confirm.kind.accept_action().disarms(key) {
+                // A phrase entered in the wrong pane may start a review.
+                // Don't let a later matching letter or the burst's tail escape it.
+                confirm.disarmed.get_or_insert(ReviewDisarmed::Input);
                 confirm.clear_hits();
                 self.dirty = true;
                 return;
@@ -516,18 +568,20 @@ impl App {
             confirm.pressed_accept = false;
             match key.code {
                 KeyCode::Esc => self.cancel_confirmation(),
-                KeyCode::Enter if confirm.quit_disarmed => self.cancel_confirmation(),
-                KeyCode::Enter => self.accept_confirmation(),
+                code if code == confirm.kind.accept_action().key() => self.accept_confirmation(),
                 _ => {}
             }
         }
     }
 
     pub(super) fn accept_confirmation(&mut self) {
+        if !self.drain_feed() {
+            return;
+        }
         self.refresh_confirmation();
         let blocked = self.mutation_pending();
         let Some(confirm) = self.quit_confirmation.take_if(|confirm| {
-            !confirm.quit_disarmed
+            confirm.disarmed.is_none()
                 && !confirm.accept.is_empty()
                 && (!blocked || confirm.kind.can_accept_while_pending())
         }) else {
@@ -601,20 +655,25 @@ impl App {
         self.allow_remove_dispatch(work)
     }
 
-    fn operation_review_text(&self, width: usize) -> Option<(&'static str, Vec<String>)> {
+    fn operation_review_text(&self, width: usize) -> Option<(String, Vec<String>)> {
         let confirm = self.quit_confirmation.as_ref()?;
-        let (mut button, mut text) = match &confirm.kind {
-            ConfirmationKind::Quit(plan) => ("Enter quit TUI", plan.lines(width)),
-
-            ConfirmationKind::Agent(plan) => (plan.button(), plan.text.clone()),
-            ConfirmationKind::Tree(job) => (job.review_button(), job.review_lines()),
+        let mut button = confirm.kind.accept_action().label();
+        let mut text = match &confirm.kind {
+            ConfirmationKind::Quit(plan) => plan.lines(width),
+            ConfirmationKind::Agent(plan) => plan.text.clone(),
+            ConfirmationKind::Tree(job) => job.review_lines(),
         };
-        if confirm.quit_disarmed {
-            button = "";
+        if let Some(reason) = confirm.disarmed {
+            button.clear();
             text.truncate(1);
-            text.push("Quit disarmed by another key. Esc, then reopen to quit.".into());
+            let name = if matches!(confirm.kind, ConfirmationKind::Quit(_)) {
+                "Quit"
+            } else {
+                "Review"
+            };
+            text.push(reason.label(name));
         } else if self.mutation_pending() && !confirm.kind.can_accept_while_pending() {
-            button = "";
+            button.clear();
             text.push("Waiting for the current command.".into());
         }
         Some((button, text))
@@ -792,7 +851,7 @@ mod tests {
         app.open_attach_review();
         let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
-        app.confirmation_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.confirmation_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         let work = Work::Action(app.action.as_mut().unwrap().request.take().unwrap());
         app.agents[0].lifecycle = Lifecycle::Attached;
         assert!(

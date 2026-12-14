@@ -628,6 +628,7 @@ impl App {
                     self.link.feed = None;
                     self.drop_input_reporter();
                     self.link.state = Link::Down(Instant::now());
+                    self.link.lists_due = true; // refuse registry-backed reviews until resnapshot
                     self.dirty = true; // clear stale footer activity before resubscribing
                     break;
                 }
