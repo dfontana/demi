@@ -884,10 +884,27 @@ mod tests {
 
     #[test]
     fn generated_pngs_count_towards_the_prepared_bundle_limit() {
-        let mut files = vec![(
-            "report.mmd".into(),
-            b"flowchart LR\nStage --> Review".to_vec(),
-        )];
+        const DIAGRAM: &str = "flowchart LR\nStage --> Review";
+        // First-use font discovery is process-global. Warm it outside the
+        // bundle budget so this test measures accounting, not cold startup.
+        {
+            let warmup = Renderer::new()
+                .render(RenderRequest::png(
+                    DIAGRAM,
+                    OperationControl::new(),
+                    PngRequest {
+                        svg: Default::default(),
+                        options: Default::default(),
+                    },
+                ))
+                .expect("render accounting fixture to warm system fonts");
+            let RenderOutput::Png(Some(image)) = warmup else {
+                panic!("warm-up did not produce a PNG");
+            };
+            assert!(Kind::Png.image_signature(&image.bytes));
+        } // Drop the warm-up output; prepare must generate and count its own.
+
+        let mut files = vec![("report.mmd".into(), DIAGRAM.as_bytes().to_vec())];
         files.extend((1..MAX_FILES).map(|i| (format!("sheet-{i}.css"), Vec::new())));
         let result = prepare("report.mmd", files);
         assert!(
