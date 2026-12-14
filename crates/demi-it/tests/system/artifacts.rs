@@ -176,6 +176,25 @@ pub(super) fn open_unrooted_desk_chat(terminal: &mut TuiPty, name: &str) {
         t.shown("Space · Leader") && t.shown("w  Project desk")
     });
     terminal.send(b"w");
+    terminal.wait_for("Project Desk queues its initial reads", WAIT, |t| {
+        t.shown("Project desk") && t.shown("Esc back") && t.shown("› General")
+    });
+    // The first topics and Updates replies invalidate painted Desk hits even
+    // when both lists are empty. Topics run before Updates on the same lane.
+    // Witness a completed Updates read before trying a single real click.
+    terminal.send(pty::ESC);
+    terminal.wait_for("back at director General", WAIT, |t| {
+        !t.shown("Project desk") && t.shown("To director  ")
+    });
+    terminal.send(b" u");
+    terminal.wait_for("empty Updates read completed in this TUI", WAIT, |t| {
+        t.shown("No new progress or pending decisions.") && t.shown("To director  ")
+    });
+    terminal.send(pty::ESC);
+    terminal.wait_for("Updates closed without changing recipient", WAIT, |t| {
+        !t.shown("No new progress or pending decisions.") && t.shown("To director  ")
+    });
+    terminal.send(b" w");
     let desk_row = |t: &TuiPty, marker: char| {
         let prefix = format!("{marker} {name}  ");
         t.screen_rows()
@@ -183,7 +202,7 @@ pub(super) fn open_unrooted_desk_chat(terminal: &mut TuiPty, name: &str) {
             .position(|rows| rows[0].starts_with(&prefix) && rows[1].trim() == "Unrooted chat")
     };
     terminal.wait_for("named unrooted chat on Project Desk", WAIT, |t| {
-        t.shown("Project desk") && desk_row(t, ' ').is_some()
+        t.shown("Project desk") && t.shown("› General") && desk_row(t, ' ').is_some()
     });
     let row = desk_row(terminal, ' ').expect("painted unrooted Desk row") + 1;
     // The name starts after the selection marker and its spacer.
