@@ -9,6 +9,7 @@ use common::{BIN, Client, PiGate, WAIT, World, ensure_director, pi_text_exchange
 use pty::{ESC, TuiPty};
 
 mod director_topics;
+mod lightweight;
 mod topic_origins;
 
 const LEAD: &str = "Atlas";
@@ -230,6 +231,26 @@ fn message(client: &mut Client, id: &str, kind: &str, text: &str) -> Option<Valu
         .map(|entry| &entry["update"])
         .find(|update| update["sessionUpdate"] == kind && update["content"]["text"] == text)
         .cloned()
+}
+
+fn prompt_inputs(world: &World, id: &str, launch: u32) -> Vec<String> {
+    let path = world.agent_dir(id).join(format!("events.{launch}.log"));
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read {path:?}: {err}"))
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(4, '\t');
+            if fields.nth(1)? != "i" {
+                return None;
+            }
+            let frame: Value = serde_json::from_str(fields.nth(1)?).unwrap();
+            matches!(
+                frame["type"].as_str(),
+                Some("prompt" | "steer" | "follow_up")
+            )
+            .then(|| frame["message"].as_str().unwrap().to_owned())
+        })
+        .collect()
 }
 
 fn await_message(client: &mut Client, id: &str, kind: &str, text: &str) -> Value {
@@ -1540,17 +1561,14 @@ fn quiet_general_compacts_verified_progress_without_becoming_the_lead_chat() {
     tui.quit();
 }
 
-fn choose_project(tui: &mut TuiPty, recipient: &str) {
-    transcript_focus(tui);
-    tui.key(OPEN_PROJECTS);
-    let row = if recipient == "director" {
-        "General"
-    } else {
-        recipient
-    };
+fn select_project_desk_row(tui: &mut TuiPty, row: &str) {
+    select_desk_row(tui, DESK, row);
+}
+
+fn select_desk_row(tui: &mut TuiPty, page: &str, row: &str) {
     let mut positions = None;
     tui.wait_for(&format!("Desk row {row}"), WAIT, |t| {
-        if !desk_page(t, DESK) {
+        if !desk_page(t, page) {
             return false;
         }
         let lines = t.screen_rows();
@@ -1567,12 +1585,25 @@ fn choose_project(tui: &mut TuiPty, recipient: &str) {
         tui.key(&steps);
     }
     tui.wait_for(&format!("Desk row {row} selected"), WAIT, |t| {
-        desk_page(t, DESK)
+        desk_page(t, page)
             && t.screen_rows()
                 .iter()
                 .filter_map(|line| desk_row(line))
                 .any(|(selected, label, _)| selected && label == row)
     });
+}
+
+fn choose_project(tui: &mut TuiPty, recipient: &str) {
+    transcript_focus(tui);
+    tui.key(OPEN_PROJECTS);
+    select_project_desk_row(
+        tui,
+        if recipient == "director" {
+            "General"
+        } else {
+            recipient
+        },
+    );
     tui.key(b"\r");
     if recipient != "director" {
         let overview = format!("{recipient} / Overview");

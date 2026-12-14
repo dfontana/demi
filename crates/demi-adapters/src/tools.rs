@@ -49,6 +49,7 @@ const PI_TOOLS: &[(&str, Class)] = &[
     ("subagent", Class::Delegate),
     ("dispatch", Class::Dispatch),
     ("director_create", Class::Delegate),
+    ("request_workspace", Class::Delegate),
     ("wait", Class::Delegate),
     ("result", Class::Delegate),
     ("todo", Class::Todo),

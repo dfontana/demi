@@ -42,6 +42,22 @@ test("director and worker share scoped owner authority without sharing roles", a
   assert.match(authority!, /Don't ask for approval again/);
 });
 
+test("lightweight coordinator's prompt uses its own identity and the workspace request workflow", async () => {
+  const lookups: string[] = [];
+  const section = roleSection({ DEMI_ROLE: "worker", DEMI_PARENT_ID: "director", DEMI_LIGHTWEIGHT_LEAD: "1" }, "lead", async (id) => {
+    lookups.push(id);
+    return { id, name: "Project", role: "worker", parentId: "director" };
+  });
+  assert.equal(section.key, "demi_lightweight_lead");
+  const prompt = await section.resolve();
+  assert.match(prompt, /^Your name is "Project"/);
+  assert.match(prompt, /use `request_workspace` yourself/);
+  assert.match(prompt, /reconcile via `agents`; do not repeat the request/);
+  assert.match(prompt, /Prefer `send` to an existing managed implementer/);
+  assert.doesNotMatch(prompt, /use `dispatch`|Retain your agent and workspace/);
+  assert.deepEqual(lookups, ["lead"]);
+});
+
 test("worker retries incomplete identity, then caches the current row and parent with one deadline", async () => {
   const lookups: [string, number][] = [];
   let available = false;

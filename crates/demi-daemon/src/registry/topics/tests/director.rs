@@ -36,6 +36,151 @@ fn first(
 }
 
 #[test]
+fn current_desk_preserves_legacy_director_evidence_but_refuses_mutation() {
+    let (_dir, reg) = temp_registry();
+    let (director, scope) = project(&reg);
+    let old = first(&reg, &director, TopicOrigin::Director, "Legacy text");
+    assert!(
+        matches!(reg.check_writable_desk_send(&old), Err(crate::registry::TxError::Refused(ref error)) if error.contains("read-only"))
+    );
+    assert!(list(&reg, &director.id).topics.is_empty());
+    // Seed through the pre-existing writer to emulate a topic saved by a
+    // previous runtime, including an unconfirmed operation.
+    reg.begin_director_topic_send(old.clone(), 1, &director.session_ref)
+        .unwrap();
+    let before = history_for(&reg, &old);
+    assert!(
+        matches!(reg.check_writable_desk_send(&old), Err(crate::registry::TxError::Refused(ref error)) if error.contains("history"))
+    );
+    let next = DirectorTopicSendParams {
+        create: None,
+        operation_id: crate::util::ulid(),
+        text: "Would send".into(),
+        ..old.clone()
+    };
+    assert!(reg.check_writable_desk_send(&next).is_err());
+    assert!(
+        reg.rename_director_topic_on_desk(DirectorTopicRenameParams {
+            director_id: director.id.clone(),
+            topic_id: old.topic_id.clone(),
+            expected_title: "Legacy text".into(),
+            title: "New title".into()
+        })
+        .is_err()
+    );
+    assert_eq!(before, history_for(&reg, &old));
+    assert!(
+        reg.check_writable_desk_send(&first(
+            &reg,
+            &director,
+            TopicOrigin::Project {
+                lead_id: scope.lead_id
+            },
+            "Project discussion"
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn lightweight_project_topic_reads_preserve_history_but_neither_send_api_can_write() {
+    let (_tmp, reg) = temp_registry();
+    let (director, ordinary) = project(&reg);
+    let mut lead = record("lightweight".into());
+    lead.parent_id = Some(director.id.clone());
+    reg.insert_lightweight_project(
+        &demi_protocol::project::ProjectCreateParams {
+            director_id: director.id.clone(),
+            operation_id: crate::util::ulid(),
+            text: "Planning".into(),
+        },
+        &mut lead,
+        &crate::admission::LaunchIntent::default(),
+        None,
+    )
+    .unwrap();
+    let scope = TopicScope {
+        director_id: director.id.clone(),
+        lead_id: lead.id.clone(),
+    };
+    assert!(
+        reg.create_topic(TopicCreateParams {
+            scope: scope.clone(),
+            title: "Route out".into()
+        })
+        .is_err()
+    );
+    assert_eq!(create(&reg, &ordinary).scope, ordinary);
+
+    let old = first(
+        &reg,
+        &director,
+        TopicOrigin::Project {
+            lead_id: lead.id.clone(),
+        },
+        "Already submitted",
+    );
+    assert!(
+        reg.begin_director_topic_send(old.clone(), 1, &director.session_ref)
+            .is_err()
+    );
+    reg.with_tx(|tx| {
+        tx.execute(
+            "INSERT INTO project_topics(id,director_id,lead_id,title) VALUES(?1,?2,?3,?4)",
+            params![
+                old.topic_id.0,
+                director.id.0,
+                lead.id.0,
+                "Existing discussion"
+            ],
+        )?;
+        let link = TopicLinkV2 {
+            scope: TopicScopeV2 {
+                director_id: director.id.clone(),
+                lead_id: Some(lead.id.clone()),
+            },
+            topic_id: old.topic_id.clone(),
+            operation_id: old.operation_id.clone(),
+        };
+        reserve(
+            tx,
+            &link,
+            1,
+            &to_json(&director.session_ref),
+            "Existing discussion",
+            &old.text,
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let previously = history_for(&reg, &old);
+    assert_eq!(reg.project_topics(scope.clone()).unwrap().len(), 1);
+    assert!(
+        matches!(reg.check_writable_desk_send(&old), Err(crate::registry::TxError::Refused(ref error)) if error.contains("history"))
+    );
+    let op = crate::util::ulid();
+    let v1 = TopicSendParams {
+        scope,
+        topic_id: old.topic_id.clone(),
+        operation_id: op.clone(),
+        text: "Do not route out".into(),
+    };
+    assert!(reg.check_topic_send(&v1).is_err());
+    assert!(reg.begin_topic_send(v1, 1, &director.session_ref).is_err());
+    let v2 = DirectorTopicSendParams {
+        create: None,
+        operation_id: op,
+        ..old.clone()
+    };
+    assert!(reg.check_writable_desk_send(&v2).is_err());
+    assert!(
+        reg.begin_director_topic_send(v2, 1, &director.session_ref)
+            .is_err()
+    );
+    assert_eq!(history_for(&reg, &old), previously);
+}
+
+#[test]
 fn first_reservation_checks_session_origin_collision_and_duplicate_atomically() {
     let (_dir, reg) = temp_registry();
     let (director, scope) = project(&reg);

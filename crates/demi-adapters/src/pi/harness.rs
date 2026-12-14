@@ -14,6 +14,67 @@ use super::{PiCodec, commands, entry_tail, wire};
 use crate::driver::{ControlResponse, Driver, Harness, Launch, Output};
 use crate::tools::{DEMI_BRIDGE_TOOL_NAMES, DIRECTOR_CREATE_TOOL};
 
+// Keep in sync with the embedded bridge's lightweight-lead tool gate. Use a
+// plain allowlist, not modifiers to the user's default tools. Pi's find/grep
+// can install helper executables; only native read/ls are offered here.
+const LIGHTWEIGHT_TOOLS: &str = "read,ls,request_workspace,agents,send,wait,result";
+const LIGHTWEIGHT_FLAGS: &[&str] = &[
+    "--no-extensions",
+    "--no-mcp",
+    "--no-approve", // decline loading project resources, not tool auto-approval
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-context-files",
+];
+
+fn validate_lightweight_command(command: &[String]) -> Result<(), String> {
+    if !demi_protocol::env::has_command_program(command) {
+        return Err("a lightweight project lead needs a configured Pi executable".into());
+    }
+    for arg in command.iter().skip(1) {
+        let option = arg.split('=').next().unwrap_or(arg);
+        // A custom command is trusted, but do not accept explicit Pi options
+        // that add resources, change the writer/session, or get overwritten by
+        // our fixed loadout (which could relax an owner's explicit denial).
+        if matches!(
+            option,
+            "--" | "-e"
+                | "--extension"
+                | "--skill"
+                | "--prompt-template"
+                | "--theme"
+                | "--mode"
+                | "-p"
+                | "--print"
+                | "--export"
+                | "--no-session"
+                | "--session"
+                | "--session-id"
+                | "--session-dir"
+                | "--fork"
+                | "-r"
+                | "--resume"
+                | "-c"
+                | "--continue"
+                | "-t"
+                | "--tools"
+                | "-xt"
+                | "--exclude-tools"
+                | "-nt"
+                | "--no-tools"
+                | "-nbt"
+                | "--no-builtin-tools"
+        ) || option.starts_with('@')
+        {
+            return Err(format!(
+                "the configured Pi launch option {option} conflicts with the lightweight project profile"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate Pi's exact, case-sensitive launch thinking levels. Pure policy:
 /// config validation needs neither a configured command nor a live process.
 pub fn validate_thinking(level: &str) -> Result<(), String> {
@@ -122,6 +183,9 @@ impl Harness for PiHarness {
     fn direct_pi(&self) -> bool {
         self.command == ["pi"]
     }
+    fn supports_lightweight(&self) -> bool {
+        validate_lightweight_command(&self.command).is_ok()
+    }
     fn validate_thinking(&self, level: &str) -> Result<(), String> {
         validate_thinking(level)
     }
@@ -142,6 +206,12 @@ impl Harness for PiHarness {
 
     /// The same flags for every Pi launch Demi makes, headless or attached.
     fn argv(&self, l: &Launch) -> Result<Vec<String>, String> {
+        if l.lightweight_lead {
+            if !l.headless {
+                return Err("a lightweight project lead cannot attach to interactive Pi".into());
+            }
+            validate_lightweight_command(&self.command)?;
+        }
         let SessionRef::Pi { session_file } = l.session else {
             return Err("not a Pi session".into());
         };
@@ -166,18 +236,31 @@ impl Harness for PiHarness {
         if let Some(t) = l.thinking {
             argv.extend(["--thinking".into(), t.into()]);
         }
-        if let Some(tools) = l.tools {
-            argv.extend(["--tools".into(), tools_with_bridge(tools, l.role)]);
-        }
-        // `--tools -name` only removes Pi's built-in tools; `--exclude-tools`
-        // also removes extension tools (Pi 1.4.0, REFERENCE).
-        if !l.exclude_tools.is_empty() {
-            argv.extend(["--exclude-tools".into(), l.exclude_tools.join(",")]);
-        }
-        match l.mcp {
-            Some(McpSel::Names(names)) => argv.extend(["--mcp".into(), names.join(",")]),
-            Some(McpSel::None) => argv.extend(["--mcp".into(), String::new()]),
-            Some(McpSel::Inherit) | None => {}
+        if l.lightweight_lead {
+            argv.extend(LIGHTWEIGHT_FLAGS.iter().map(|flag| (*flag).to_owned()));
+            // In Pi 1.10 a plain allowlist can still keep MCP tools for deferred
+            // callers. No MCP should be registered; explicitly exclude them too.
+            let excluded = l.exclude_tools.iter().map(String::as_str).chain(["mcp__*"]);
+            argv.extend([
+                "--tools".into(),
+                LIGHTWEIGHT_TOOLS.into(),
+                "--exclude-tools".into(),
+                excluded.collect::<Vec<_>>().join(","),
+            ]);
+        } else {
+            if let Some(tools) = l.tools {
+                argv.extend(["--tools".into(), tools_with_bridge(tools, l.role)]);
+            }
+            // `--tools -name` only removes Pi's built-in tools; `--exclude-tools`
+            // also removes extension tools (Pi 1.4.0, REFERENCE).
+            if !l.exclude_tools.is_empty() {
+                argv.extend(["--exclude-tools".into(), l.exclude_tools.join(",")]);
+            }
+            match l.mcp {
+                Some(McpSel::Names(names)) => argv.extend(["--mcp".into(), names.join(",")]),
+                Some(McpSel::None) => argv.extend(["--mcp".into(), String::new()]),
+                Some(McpSel::Inherit) | None => {}
+            }
         }
         Ok(argv)
     }
@@ -519,6 +602,7 @@ mod tests {
             tools: None,
             exclude_tools,
             mcp: None,
+            lightweight_lead: false,
             headless: true,
         };
         let argv = h.argv(&launch(&excluded)).unwrap();
@@ -528,6 +612,64 @@ mod tests {
         );
         let argv = h.argv(&launch(&[])).unwrap();
         assert!(!argv.iter().any(|arg| arg == "--exclude-tools"));
+    }
+
+    #[test]
+    fn lightweight_lead_has_fixed_headless_profile_without_dispatch_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness(dir.path());
+        let agent = AgentId::from("lead");
+        let session = h.new_session(&agent);
+        let mut launch = Launch {
+            agent: &agent,
+            role: Role::Worker,
+            session: &session,
+            model: Some("configured/model"),
+            thinking: Some("high"),
+            tools: Some("bash,write,codemode"),
+            exclude_tools: &["owner-denied-tool".into()],
+            mcp: Some(&McpSel::Names(vec!["configured".into()])),
+            lightweight_lead: true,
+            headless: true,
+        };
+        let argv = h.argv(&launch).unwrap();
+        assert!(
+            LIGHTWEIGHT_FLAGS
+                .iter()
+                .all(|f| argv.iter().any(|a| a == f))
+        );
+        for pair in [
+            [
+                "--tools",
+                "read,ls,request_workspace,agents,send,wait,result",
+            ],
+            ["--exclude-tools", "owner-denied-tool,mcp__*"],
+            ["--model", "configured/model"],
+            ["--thinking", "high"],
+        ] {
+            assert!(argv.windows(2).any(|args| args == pair), "{argv:?}");
+        }
+        assert_eq!(argv.iter().filter(|arg| *arg == "--extension").count(), 1);
+        for arg in ["--mcp", "--offline", "bash,write,codemode"] {
+            assert!(!argv.iter().any(|a| a == arg), "{argv:?}");
+        }
+
+        launch.headless = false;
+        assert!(h.argv(&launch).unwrap_err().contains("cannot attach"));
+        launch.headless = true;
+        assert!(h.supports_lightweight());
+        for flag in [
+            "--",
+            "-e",
+            "--extension=/tmp/extra.ts",
+            "--session",
+            "--exclude-tools",
+        ] {
+            let mut conflicting = h.clone();
+            conflicting.command.push(flag.into());
+            assert!(!conflicting.supports_lightweight(), "{flag}");
+            assert!(conflicting.argv(&launch).unwrap_err().contains("conflicts"));
+        }
     }
 
     #[test]

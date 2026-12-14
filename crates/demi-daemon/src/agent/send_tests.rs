@@ -42,6 +42,7 @@ async fn reserved_panel_send_refused_before_live_preflight_and_after_staged_cata
             prompt,
             disposition: Disposition::Sent,
             reply: Some(reply),
+            opening_index: None,
         },
     );
     world

@@ -24,6 +24,9 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveResult, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
+use demi_protocol::project::{
+    ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectRecoverHeldParams,
+};
 
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, DeskRead, DeskReadResult, DeskWrite,
@@ -46,6 +49,7 @@ pub(crate) enum Work {
     Subscribe(BTreeMap<AgentId, Cursor>),
     Snapshot,
     ProjectAuthority(ReadAuthority),
+    ProjectCreate(ProjectCreateParams),
     ProjectTransfer {
         lead: AgentId,
         operation_id: String,
@@ -76,6 +80,7 @@ pub(crate) enum Work {
     Tree(TreeJob),
     /// Take the agent's queued messages back without interrupting it.
     Dequeue(AgentId),
+    RecoverHeld(ProjectRecoverHeldParams),
     /// `before`: the lifecycle the UI showed, to tell a no-op stop apart.
     Stop {
         id: AgentId,
@@ -180,6 +185,10 @@ pub(crate) enum Completion {
         id: AgentId,
         result: OperationResult<InterruptResult>,
     },
+    RecoveredHeld {
+        params: ProjectRecoverHeldParams,
+        result: OperationResult<InterruptResult>,
+    },
     /// The agent and texts the interrupt cleared from its queue.
     Interrupted {
         id: AgentId,
@@ -242,6 +251,10 @@ pub(crate) enum Completion {
 pub(crate) struct ReceiptId(pub(crate) u64);
 
 pub(crate) enum Receipt {
+    ProjectCreated {
+        key: ProjectCreateStatusParams,
+        result: OperationResult<ProjectCreated>,
+    },
     ProjectTransfer {
         lead: AgentId,
         operation_id: String,
@@ -382,7 +395,8 @@ impl Worker {
                     Work::Send(_)
                     | Work::Compact { .. }
                     | Work::Tree(_)
-                    | Work::ProjectTransfer { .. } => {
+                    | Work::ProjectTransfer { .. }
+                    | Work::ProjectCreate(_) => {
                         unreachable!("receipt work does not enter the command mailbox")
                     }
                     Work::Interrupt(id) => Completion::Interrupted {
@@ -392,6 +406,10 @@ impl Worker {
                     Work::Dequeue(id) => Completion::Dequeued {
                         result: run_operation(&mut failed, || host.dequeue(&id)),
                         id,
+                    },
+                    Work::RecoverHeld(params) => Completion::RecoveredHeld {
+                        result: run_operation(&mut failed, || host.recover_held(params.clone())),
+                        params,
                     },
                     Work::Stop { id, mode, before } => Completion::Stopped {
                         result: run_operation(&mut failed, || host.stop(&id, mode)),

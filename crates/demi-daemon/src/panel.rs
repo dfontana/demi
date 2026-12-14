@@ -227,6 +227,9 @@ impl Hub {
         agent: &AgentId,
         launch: Option<u32>,
     ) -> Option<(Registration, mpsc::Receiver<Query>)> {
+        if d.reg.is_lightweight_lead(agent).ok()? {
+            return None;
+        }
         let mut s = d.panels.0.lock().unwrap();
         s.bridges.remove(agent);
         if s.closing {
@@ -569,6 +572,9 @@ impl Owner {
     }
     pub(crate) async fn call(&mut self, d: &Daemon, c: PanelCall) -> PanelReply {
         use PanelRefusal as R;
+        if !matches!(d.reg.is_lightweight_lead(&c.agent_id), Ok(false)) {
+            return refused(R::Unavailable);
+        }
         if !c.op.valid() {
             return refused(R::Invalid);
         }

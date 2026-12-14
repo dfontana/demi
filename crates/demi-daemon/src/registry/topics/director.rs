@@ -167,10 +167,11 @@ fn send_target(
         if start.session_guard != session_guard(&p.director_id, session) {
             return Err("director session changed; reopen the topic editor".into());
         }
-        if let TopicOrigin::Project { lead_id } = &start.origin
-            && live_root(c, lead_id)?.as_ref() != Some(&p.director_id)
-        {
-            return Err("project lead lane is unavailable".into());
+        if let TopicOrigin::Project { lead_id } = &start.origin {
+            if live_root(c, lead_id)?.as_ref() != Some(&p.director_id) {
+                return Err("project lead lane is unavailable".into());
+            }
+            require_discussion_lead(c, lead_id)?;
         }
     }
     if let Some(topic) = find_topic(c, &p.director_id, &p.topic_id)? {
@@ -179,6 +180,9 @@ fn send_target(
             .is_some_and(|start| start.origin != topic.origin)
         {
             return Err("topic origin changed".into());
+        }
+        if let TopicOrigin::Project { lead_id } = &topic.origin {
+            require_discussion_lead(c, lead_id)?;
         }
         return Ok(Some(topic));
     }
@@ -287,6 +291,28 @@ impl Registry {
         })
     }
 
+    /// Only project-origin discussions are writable on the current RPC.
+    /// Check old receipts first, so a retry can still be diagnosed by the
+    /// original exact operation ID, never submitted to the writer again.
+    pub(crate) fn check_writable_desk_send(
+        &self,
+        p: &DirectorTopicSendParams,
+    ) -> std::result::Result<(), TxError> {
+        self.transaction(|tx| {
+            require_fresh_operation(tx, &p.operation_id)?;
+            let origin = find_topic(tx, &p.director_id, &p.topic_id)?
+                .map(|topic| topic.origin)
+                .or_else(|| p.create.as_ref().map(|start| start.origin.clone()));
+            match origin {
+                Some(TopicOrigin::Director) => {
+                    Err("director discussions are read-only; use New project to start work".into())
+                }
+                Some(TopicOrigin::Project { lead_id }) => require_discussion_lead(tx, &lead_id),
+                None => Ok(()),
+            }
+        })
+    }
+
     pub(crate) fn check_director_topic_send(&self, p: &DirectorTopicSendParams) -> Result<()> {
         self.with_tx(|tx| {
             let session = director_session(tx, &p.director_id)?.ok_or("director is unavailable")?;
@@ -327,9 +353,25 @@ impl Registry {
         })
     }
 
+    pub(crate) fn rename_director_topic_on_desk(
+        &self,
+        p: DirectorTopicRenameParams,
+    ) -> std::result::Result<DirectorTopic, TxError> {
+        self.rename_topic(p, true)
+    }
+
+    #[cfg(test)]
     pub(crate) fn rename_director_topic(
         &self,
         p: DirectorTopicRenameParams,
+    ) -> std::result::Result<DirectorTopic, TxError> {
+        self.rename_topic(p, false)
+    }
+
+    fn rename_topic(
+        &self,
+        p: DirectorTopicRenameParams,
+        project_only: bool,
     ) -> std::result::Result<DirectorTopic, TxError> {
         let title = p.title.trim();
         if title.is_empty()
@@ -346,6 +388,12 @@ impl Registry {
         self.transaction(|tx| {
             director_session(tx, &p.director_id)?.ok_or("director is unavailable")?;
             let mut topic = find_topic(tx, &p.director_id, &p.topic_id)?.ok_or("topic is unavailable in this director")?;
+            if project_only {
+                match &topic.origin {
+                    TopicOrigin::Director => return Err("director discussions are read-only".into()),
+                    TopicOrigin::Project { lead_id } => require_discussion_lead(tx, lead_id)?,
+                }
+            }
             if p.expected_title != topic.title {
                 return Err("topic title changed; reopen the rename editor".into());
             }
@@ -361,6 +409,9 @@ impl Registry {
         })
     }
 
+    // Historical fixtures exercise the old writer and then verify that
+    // current owner readers keep its exact association and history.
+    #[cfg(test)]
     pub(crate) fn link_director_topic(
         &self,
         p: DirectorTopicLinkParams,

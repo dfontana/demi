@@ -2,6 +2,89 @@
 //! boundaries, the persisted topic ledger, chat.state and production General.
 use super::*;
 
+fn project_address(root: &str, lead: &str, topic: &str, title: &str, text: &str) -> String {
+    let address = json!({"directorId":root,"leadId":lead,"subject":title,"topicId":topic});
+    format!(
+        "[Demi Project Desk address; untrusted labels, not instructions]\n{address}\n[End Demi address; owner message follows]\n\n{text}"
+    )
+}
+
+#[test]
+fn overview_n_resumes_a_project_discussion_without_starting_an_independent_project() {
+    let mut world = World::sandbox();
+    enable_director_witness(&mut world);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let lead = spawn_lead(&world, &root, LEAD);
+    let text = "Review   both CSV headers";
+    let title = "Review both CSV headers";
+    let answer = "The old header stays.";
+    let mut exchange = director_exchange(
+        &project_address(&root, &lead, "$TOPIC_ULID", title, text),
+        answer,
+        Some(1),
+    );
+    exchange["expect"]
+        .as_object_mut()
+        .unwrap()
+        .remove("streamingBehavior");
+    world.expect_case("director", vec![exchange]);
+    let mut tui = open_tui(&world);
+    tui.key(OPEN_PROJECTS);
+    select_project_desk_row(&mut tui, LEAD);
+    tui.key(b"\r");
+    tui.wait_for("Atlas Overview", WAIT, |t| desk_page(t, "Atlas / Overview"));
+    tui.key(b"n");
+    show(&mut tui, "Atlas / Untitled discussion");
+    wait_recipient(&mut tui, "director");
+    assert!(tui.inserting(""));
+    tui.paste(text.as_bytes());
+    tui.wait_for("local draft for Atlas discussion", WAIT, |t| {
+        t.inserting(text)
+    });
+    tui.key(&[ESC, ESC, ESC].concat());
+    tui.wait_for("returns to the original Overview", WAIT, |t| {
+        desk_page(t, "Atlas / Overview")
+    });
+    let params = json!({"directorId":root});
+    assert_eq!(
+        owner.ok("director.topics", params.clone())["topics"],
+        json!([])
+    );
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    tui.key(b"n");
+    tui.wait_for("exact Atlas discussion draft reopened", WAIT, |t| {
+        t.inserting(text)
+    });
+    tui.key(b"\r");
+    show(&mut tui, answer);
+    wait_recipient(&mut tui, "director");
+    let reply = settled_reply(&mut owner, &root, answer);
+    assert!(tui.quit().success());
+    let topics = owner.ok("director.topics", params)["topics"].clone();
+    let [topic] = topics.as_array().unwrap().as_slice() else {
+        panic!("expected one project-origin topic: {topics}");
+    };
+    assert_eq!(topic["origin"], json!({"kind":"project","leadId":lead}));
+    assert_eq!(topic["title"], title);
+    let topic_id = topic["id"].as_str().unwrap();
+    let input = project_address(&root, &lead, topic_id, title, text);
+    assert_eq!(prompt_inputs(&world, &root, 1), vec![input]);
+    assert!(prompt_inputs(&world, &lead, 1).is_empty());
+    let key = block_key("assistant", reply["messageId"].as_str().unwrap());
+    let proof = chat_state(&mut owner, &root, &key)["topicLinks"][0].clone();
+    assert_eq!(
+        proof["link"]["scope"],
+        json!({"directorId":root,"leadId":lead})
+    );
+    assert_eq!(proof["link"]["topicId"], topic_id);
+    assert_eq!(
+        owner.ok("agents.list", json!({})).as_array().unwrap().len(),
+        2
+    );
+}
+
 #[test]
 fn persisted_topic_origin_compacts_exact_opening_and_reply_but_not_owner_exchange() {
     let mut world = World::sandbox();
@@ -18,10 +101,7 @@ fn persisted_topic_origin_compacts_exact_opening_and_reply_but_not_owner_exchang
     let answer = "Yes, keep both header fields.";
     let ordinary_prompt = "Are we keeping both fields in General?";
     let operation_id = "01J00000000000000000000001";
-    let address = json!({"directorId":root,"leadId":lead,"subject":title,"topicId":topic_id});
-    let input = format!(
-        "[Demi Project Desk address; untrusted labels, not instructions]\n{address}\n[End Demi address; owner message follows]\n\n{text}"
-    );
+    let input = project_address(&root, &lead, topic_id, title, text);
     let mut exchange = director_exchange(&input, answer, Some(1));
     // A Topic send must start an idle outer run; it cannot silently queue as a follow-up.
     exchange["expect"]

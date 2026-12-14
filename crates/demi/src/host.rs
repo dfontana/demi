@@ -27,6 +27,9 @@ use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, Tran
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
+use demi_protocol::project::{
+    LIGHTWEIGHT_PROJECTS_CAPABILITY, ProjectCreateParams, ProjectCreated, ProjectRecoverHeldParams,
+};
 use demi_tui::{
     BoardRead, BoardReadResult, OperationError, OperationResult, TreeOperation, TreeReceipt,
 };
@@ -100,6 +103,16 @@ fn require_owner_authority(client: &Client, paths: &Paths) -> CallResult<()> {
     Ok(())
 }
 
+fn require_lightweight_projects(client: &Client, paths: &Paths) -> CallResult<()> {
+    require_owner_authority(client, paths)?;
+    if !client.has_capability(LIGHTWEIGHT_PROJECTS_CAPABILITY) {
+        return Err(CallError::not_attempted(
+            "Lightweight projects require a newer daemon",
+        ));
+    }
+    Ok(())
+}
+
 fn require_director_topics(client: &Client) -> CallResult<()> {
     if client.has_capability(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY) {
         Ok(())
@@ -149,6 +162,18 @@ impl TuiReceiptTransport {
 }
 
 impl demi_tui::ReceiptTransport for TuiReceiptTransport {
+    fn project_create(&self, params: ProjectCreateParams) -> OperationResult<ProjectCreated> {
+        let mut client = self.connect()?;
+        require_lightweight_projects(&client, &self.0).map_err(operation_error)?;
+        client
+            .request(
+                method::PROJECT_CREATE,
+                &params,
+                "decode project creation receipt",
+            )
+            .map_err(operation_error)
+    }
+
     fn topic_send(
         &self,
         params: demi_protocol::topics::TopicSendParams,
@@ -350,6 +375,8 @@ impl demi_tui::Host for TuiHost {
             notification_settings: client.notification_settings(),
             project_authority_available: require_owner_authority(client, &self.paths).is_ok(),
             director_topics_available: require_director_topics(client).is_ok(),
+            lightweight_projects_available: require_lightweight_projects(client, &self.paths)
+                .is_ok(),
         })
     }
 
@@ -432,7 +459,28 @@ impl demi_tui::Host for TuiHost {
     fn desk_read(&mut self, request: demi_tui::DeskRead) -> Result<demi_tui::DeskReadResult> {
         use demi_protocol::daemon::method::*;
         use demi_tui::{DeskRead as Q, DeskReadResult as R};
+        let paths = self.paths.clone();
         self.rpc(|c| {
+            if let Q::ProjectCreateStatus(params) = request {
+                require_lightweight_projects(c, &paths)?;
+                return c
+                    .request(
+                        PROJECT_CREATE_STATUS,
+                        &params,
+                        "decode project creation status",
+                    )
+                    .map(R::ProjectCreateStatus);
+            }
+            if let Q::HeldRecoveryStatus { params, .. } = request {
+                require_owner_authority(c, &paths)?;
+                return c
+                    .request(
+                        PROJECT_RECOVER_HELD_STATUS,
+                        &params,
+                        "decode held recovery status",
+                    )
+                    .map(R::HeldRecoveryStatus);
+            }
             require_topics(c)?;
             match request {
                 Q::Updates(params) => c
@@ -469,6 +517,7 @@ impl demi_tui::Host for TuiHost {
                     )
                     .map(R::History)
                 }
+                Q::ProjectCreateStatus(_) | Q::HeldRecoveryStatus { .. } => unreachable!(),
             }
         })
     }
@@ -479,7 +528,14 @@ impl demi_tui::Host for TuiHost {
     ) -> OperationResult<demi_tui::DeskWriteResult> {
         use demi_protocol::daemon::method::*;
         use demi_tui::{DeskWrite as Q, DeskWriteResult as R};
+        let paths = self.paths.clone();
         self.operation(|c| {
+            if let Q::RenameProject(params) = request {
+                require_lightweight_projects(c, &paths)?;
+                return c
+                    .request(PROJECT_RENAME, &params, "decode project rename receipt")
+                    .map(R::ProjectRenamed);
+            }
             require_topics(c)?;
             match request {
                 Q::Acknowledge(params) => c
@@ -501,11 +557,7 @@ impl demi_tui::Host for TuiHost {
                     )
                     .map(R::DirectorTopic)
                 }
-                Q::LinkTopic(params) => {
-                    require_director_topics(c)?;
-                    c.request(DIRECTOR_TOPIC_LINK, &params, "decode topic link receipt")
-                        .map(R::DirectorTopic)
-                }
+                Q::RenameProject(_) => unreachable!(),
             }
         })
     }
@@ -578,6 +630,21 @@ impl demi_tui::Host for TuiHost {
 
     fn interrupt(&mut self, id: &AgentId) -> OperationResult<InterruptResult> {
         self.operation(|c| c.interrupt(id))
+    }
+
+    fn recover_held(
+        &mut self,
+        params: ProjectRecoverHeldParams,
+    ) -> OperationResult<InterruptResult> {
+        let paths = self.paths.clone();
+        self.operation(|client| {
+            require_owner_authority(client, &paths)?;
+            client.request(
+                method::PROJECT_RECOVER_HELD,
+                &params,
+                "decode held recovery receipt",
+            )
+        })
     }
 
     fn dequeue(&mut self, id: &AgentId) -> OperationResult<InterruptResult> {

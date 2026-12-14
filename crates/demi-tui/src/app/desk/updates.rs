@@ -880,6 +880,15 @@ impl App {
         use DeskRead as Q;
         use DeskReadResult as R;
         match request {
+            Q::ProjectCreateStatus(params) => self.project_create_status_done(params, result),
+            Q::HeldRecoveryStatus { params, historical } => self.held_recovery_status_done(
+                &params,
+                historical,
+                result.and_then(|r| match r {
+                    R::HeldRecoveryStatus(receipt) => Ok(receipt),
+                    _ => Err("Wrong held recovery status response".into()),
+                }),
+            ),
             Q::Updates(params) => self.desk_updates_loaded(
                 params.director_id,
                 result.and_then(|r| match r {

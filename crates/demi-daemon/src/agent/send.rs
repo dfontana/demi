@@ -286,6 +286,15 @@ impl Actor {
                 .append(super::Dir::In, line.into_bytes())
             {
                 Ok(record) => {
+                    if let Some(WriteTag::Control(id)) = &tag
+                        && let Some(PendingControl::ProjectOpening(index)) =
+                            self.receipts.controls.get(id)
+                    {
+                        self.opening_input[*index] = None;
+                        if self.opening_input.iter().all(Option::is_none) {
+                            self.opening_input.clear();
+                        }
+                    }
                     self.reduce_input(&record, request.as_ref());
                     self.conn
                         .as_mut()
@@ -313,7 +322,7 @@ impl Actor {
                 },
             );
         }
-        if fatal {
+        if fatal || !self.opening_input.is_empty() {
             self.fail_transport(error.clone());
         }
         Err(error)
@@ -683,7 +692,19 @@ impl Actor {
         reply: Option<oneshot::Sender<Result<Disposition>>>,
         policy: InputPolicy,
     ) {
+        self.send_running_input(prompt, disposition, reply, policy, None);
+    }
+
+    pub(super) fn send_running_input(
+        &mut self,
+        prompt: Prompt,
+        disposition: Disposition,
+        reply: Option<oneshot::Sender<Result<Disposition>>>,
+        policy: InputPolicy,
+        opening_index: Option<usize>,
+    ) {
         if let Err(e) = self.d.panels.check_prompt(&self.id, &prompt.text) {
+            self.opening_admission_failed(opening_index, &e);
             answer(reply, Err(e));
             return;
         }
@@ -696,23 +717,79 @@ impl Actor {
                 prompt,
                 disposition,
                 reply,
+                opening_index,
             };
             if let Err(error) = self.write_control_in(HarnessCommand::GetCommands, pending, policy)
             {
+                self.opening_admission_failed(opening_index, &error);
                 eprintln!("demid: {}: send preflight: {error}", self.id);
             }
         } else {
             if let Err(error) = self.validate_prompt(&prompt.text) {
+                self.opening_admission_failed(opening_index, &error);
                 answer(reply, Err(error));
                 return;
             }
-            let pending = PendingControl::Prompt { reply, disposition };
-            let Prompt { text, mode, origin } = prompt;
-            if let Err(error) =
-                self.write_control_in(HarnessCommand::Send { text, mode, origin }, pending, policy)
-            {
-                eprintln!("demid: {}: send: {error}", self.id);
+            self.submit_running_prompt(prompt, disposition, reply, policy, opening_index);
+        }
+    }
+
+    /// Creation already rejected shell and builtin command tokens, and the
+    /// lightweight profile doesn't load command-bearing user resources. Do
+    /// not publish Idle or round-trip the catalogue for a leading path.
+    pub(super) fn send_project_opening(&mut self, prompt: Prompt) {
+        self.submit_running_prompt(
+            prompt,
+            Disposition::Sent,
+            None,
+            InputPolicy::Staged,
+            Some(0),
+        );
+    }
+
+    pub(super) fn opening_admission_failed(&mut self, opening_index: Option<usize>, error: &str) {
+        if opening_index.is_some() && !self.d.closing() {
+            // This launch has accepted input which could not be staged in
+            // order. Abort once and keep only its definitively unwritten tail.
+            self.fail_transport(error.into());
+        }
+    }
+
+    pub(super) fn hold_opening_input(&mut self) {
+        let prompts: Vec<_> = std::mem::take(&mut self.opening_input)
+            .into_iter()
+            .flatten()
+            .collect();
+        if !prompts.is_empty() {
+            match self.d.reg.hold_unwritten_opening_input(&self.id, prompts) {
+                Ok(()) => self.d.publish_row(&self.id),
+                Err(e) => eprintln!(
+                    "demid: {}: could not hold unwritten project input: {e}",
+                    self.id
+                ),
             }
+        }
+    }
+
+    pub(super) fn submit_running_prompt(
+        &mut self,
+        Prompt { text, mode, origin }: Prompt,
+        disposition: Disposition,
+        reply: Option<oneshot::Sender<Result<Disposition>>>,
+        policy: InputPolicy,
+        opening_index: Option<usize>,
+    ) {
+        let pending = if let Some(index) = opening_index {
+            debug_assert!(reply.is_none());
+            PendingControl::ProjectOpening(index)
+        } else {
+            PendingControl::Prompt { reply, disposition }
+        };
+        if let Err(error) =
+            self.write_control_in(HarnessCommand::Send { text, mode, origin }, pending, policy)
+        {
+            self.opening_admission_failed(opening_index, &error);
+            eprintln!("demid: {}: send: {error}", self.id);
         }
     }
 

@@ -43,6 +43,14 @@ ${COORDINATION}
 ${OWNER_AUTHORITY}`;
 }
 
+const LIGHTWEIGHT_PROMPT = `You are this project's Demi discussion lead. You keep the discussion context and coordinate implementation; you do not get a working copy or edit or run commands yourself. You can inspect files with read and ls when you know their absolute paths.
+
+When the owner asks to implement and the intended source repo is clear, use \`request_workspace\` yourself. Give the absolute path to the exact source jj checkout, a brief carrying the authorized scope, relevant decisions, and validation, and a base only when needed. Demi will check and allocate an isolated implementation worker. Do not ask the owner to manage workspaces or approve a clear implementation request again. Clarify an ambiguous repo, base, or scope rather than guessing. Use \`agents\` to check admission and obtain the worker's exact ID. If a request's outcome is uncertain, reconcile via \`agents\`; do not repeat the request while its outcome is unresolved. Prefer \`send\` to an existing managed implementer in this project for appropriate follow-ups. Use \`wait\` or \`result\` for its results.
+
+Handle implementation replies in this discussion. Point the owner to the exact implementation worker for review of its workspace, and distinguish verified results from limits. If a worker needs an owner's decision, surface the question here. Match results by worker ID and turn; do not redo owner-prompted work.
+
+${OWNER_AUTHORITY}`;
+
 type AgentLookup = (id: string, deadline: number) => Promise<Pick<AgentRow, "id" | "name" | "role" | "parentId">>;
 
 export function registerRolePrompt(pi: ExtensionAPI, env: BridgeEnvironment, id: string, lookup: AgentLookup): void {
@@ -55,6 +63,15 @@ export function registerRolePrompt(pi: ExtensionAPI, env: BridgeEnvironment, id:
 /** The transport enforces a single lookup budget per turn. The director
  * refreshes its name on every turn; workers cache only complete identities. */
 export function roleSection(env: BridgeEnvironment, id: string, lookup: AgentLookup) {
+  if (env.DEMI_LIGHTWEIGHT_LEAD === "1") {
+    return {
+      key: "demi_lightweight_lead",
+      async resolve(): Promise<string> {
+        const self = await lookup(id, Date.now() + PROMPT_LOOKUP_TIMEOUT_MS).catch(() => undefined);
+        return self ? `Your name is ${JSON.stringify(self.name)} (agent id ${id}).\n\n${LIGHTWEIGHT_PROMPT}` : LIGHTWEIGHT_PROMPT;
+      },
+    };
+  }
   const director = env.DEMI_ROLE === "director";
   let cached: string | undefined;
   return {

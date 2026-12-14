@@ -12,7 +12,7 @@ use demi_protocol::topics::{
 };
 use ratatui::{Terminal, backend::TestBackend};
 
-fn populated() -> App {
+pub(super) fn populated() -> App {
     let mut director = row("director");
     director.role = Role::Director;
     let mut lead = row("lead-a");
@@ -35,11 +35,11 @@ fn populated() -> App {
     app
 }
 
-fn key(code: KeyCode) -> KeyEvent {
+pub(super) fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::empty())
 }
 
-fn paint(app: &mut App, width: u16, height: u16) -> String {
+pub(super) fn paint(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let buffer = terminal.backend().buffer();
@@ -1060,7 +1060,7 @@ fn only_exact_history_receipt_recovers_uncertain_topic_draft_without_consuming_e
 }
 
 #[test]
-fn director_first_send_does_not_retry_without_the_exact_receipt() {
+fn project_discussion_first_send_does_not_retry_without_the_exact_receipt() {
     use crate::app::TopicSendRoute;
     use demi_protocol::topics::{
         DirectorTopicHistoryParams, DirectorTopicsPage, DirectorTopicsParams, TopicOrigin,
@@ -1068,7 +1068,9 @@ fn director_first_send_does_not_retry_without_the_exact_receipt() {
 
     let mut app = populated();
     app.set_director_topics_available(true);
-    app.start_director_discussion(None);
+    app.open_project_desk();
+    app.open_project_overview("lead-a".into());
+    app.new_project_topic();
     app.paste("Keep this draft");
     let id = app.topic_id().unwrap().clone();
     app.key(key(KeyCode::Enter));
@@ -1098,7 +1100,12 @@ fn director_first_send_does_not_retry_without_the_exact_receipt() {
         panic!("missing exact create route")
     };
     assert_eq!(director.0, "director");
-    assert_eq!(start.origin, TopicOrigin::Director);
+    assert_eq!(
+        start.origin,
+        TopicOrigin::Project {
+            lead_id: "lead-a".into()
+        }
+    );
     assert_eq!(start.session_guard, "exact session guard");
     assert_eq!(topic, &id);
     let receipt = app.register_send(&first);
@@ -1113,18 +1120,15 @@ fn director_first_send_does_not_retry_without_the_exact_receipt() {
 
     // No visible reservation is not grounds for replay. A new start slot
     // opens only on explicit n; the original remains a separate review row.
-    app.start_director_discussion(None);
+    app.new_project_topic();
     assert_ne!(app.topic_id(), Some(&id));
     assert!(app.editor.text().is_empty());
     app.key(key(KeyCode::Esc));
     app.key(key(KeyCode::Esc));
     app.key(key(KeyCode::Esc));
-    assert_eq!(
-        app.desk.selected(),
-        Some(&RowId::General("director".into()))
-    );
+    assert_eq!(app.desk.page(), Some(&Page::Overview("lead-a".into())));
     assert!(paint(&mut app, 54, 28).contains("Unconfirmed discussion"));
-    app.key(key(KeyCode::Down));
+    app.desk.select(Some(RowId::Topic(id.clone())));
     paint(&mut app, 54, 28);
     app.key(key(KeyCode::Enter));
     assert_eq!(app.topic_id(), Some(&id));

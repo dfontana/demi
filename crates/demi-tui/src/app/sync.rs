@@ -157,6 +157,10 @@ impl App {
                 ProgressOwner::Pane,
                 format!("Taking back queued messages for {}…", name(id)),
             ),
+            Work::RecoverHeld(params) => (
+                ProgressOwner::Pane,
+                format!("Recovering held input for {}…", name(&params.id)),
+            ),
             Work::Stop { id, mode, .. } => (
                 ProgressOwner::Pane,
                 format!(
@@ -286,8 +290,19 @@ impl App {
         self.command_lane != CommandLane::Closed
     }
 
+    pub(super) fn slash_catalog_supported(&self, id: &AgentId) -> bool {
+        self.agents
+            .iter()
+            .find(|row| &row.id == id)
+            .is_none_or(|row| row.lightweight_name_revision.is_none())
+    }
+
     pub(super) fn request_catalog(&mut self) -> bool {
-        self.commands_due = self.command_worker_open() && self.selected.is_some();
+        self.commands_due = self.command_worker_open()
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|id| self.slash_catalog_supported(id));
         self.commands_due
     }
 
@@ -324,6 +339,7 @@ impl App {
     fn has_unloaded_catalog_popup(&self, id: &AgentId) -> bool {
         self.focus == Focus::Input
             && self.selected.as_ref() == Some(id)
+            && self.slash_catalog_supported(id)
             && self.editor.is_inserting()
             && !self.commands.contains_key(id)
             && self
@@ -338,6 +354,7 @@ impl App {
                 let before = self.registry_address();
                 self.direct_snapshot(snapshot.project_authority_available);
                 self.set_director_topics_available(snapshot.director_topics_available);
+                self.set_lightweight_projects_available(snapshot.lightweight_projects_available);
                 // Keep the established baseline out of the replacement/replay
                 // window, then account for the final request set once.
                 let known_requests = self.inbox.known_requests.take();
@@ -986,7 +1003,11 @@ impl App {
                 );
                 return false;
             }
-            Work::Interrupt(id) | Work::Dequeue(id) if self.tree_interrupt_pending(id) => {
+            Work::Interrupt(id)
+            | Work::Dequeue(id)
+            | Work::RecoverHeld(demi_protocol::project::ProjectRecoverHeldParams { id, .. })
+                if self.tree_interrupt_pending(id) =>
+            {
                 self.notice(
                     Severity::Info,
                     "This agent's interrupt receipt is still pending",
@@ -1070,6 +1091,7 @@ impl App {
         if let Ok(receipt) = worker.receipts.try_recv() {
             self.complete_receipt(receipt);
         }
+        self.try_open_created_project();
         if self.transcript.agent != self.selected {
             self.save_chat_context();
             self.reset_transcript();
@@ -1116,6 +1138,8 @@ impl App {
             Some(Work::Presence(self.presence()))
         } else if std::mem::take(&mut self.link.lists_due) {
             Some(Work::Snapshot)
+        } else if let Some(work) = self.project_create_status_work() {
+            Some(work)
         } else if let Some(work) = self.take_direct_read() {
             Some(work)
         } else if !self.mutation_pending()
@@ -1128,7 +1152,8 @@ impl App {
         {
             self.commands_due = false;
             self.dirty |= self.command_errors.remove(&id).is_some();
-            Some(Work::Commands(id))
+            self.slash_catalog_supported(&id)
+                .then_some(Work::Commands(id))
         } else if self.transcript.hydrate_due && self.selected.is_some() {
             self.transcript.hydrate_due = false;
             self.selected.clone().map(|id| Work::Hydrate {
@@ -1159,6 +1184,10 @@ impl App {
             let work = self.dispatch_receipt(worker, work)?;
             let snapshot = matches!(&work, Work::Snapshot);
             let action = matches!(&work, Work::Action(_));
+            let recovery = match &work {
+                Work::RecoverHeld(params) => Some(params.clone()),
+                _ => None,
+            };
             let older = match &work {
                 Work::Hydrate { before, .. } => *before,
                 _ => None,
@@ -1175,6 +1204,9 @@ impl App {
                     } else {
                         CommandLane::Background
                     };
+                    if recovery.is_some() {
+                        self.held_recovery.in_flight = recovery;
+                    }
                     self.dirty |= action;
                     if older.is_some() {
                         self.transcript.older_fetch = older;
@@ -1219,6 +1251,10 @@ impl App {
                         Work::ProjectAuthority(request) => {
                             self.direct_read_completed(request, Err(reason.into()));
                         }
+                        Work::RecoverHeld(params) => self.recover_held_done(
+                            params,
+                            Err(OperationError::NotAttempted(reason.into())),
+                        ),
                         Work::Respond { agent, id, .. } => {
                             self.answer_failed(
                                 agent,
@@ -1278,6 +1314,8 @@ impl App {
     }
 
     fn command_worker_closed(&mut self) {
+        self.project_status_worker_closed();
+        self.held_recovery_worker_closed();
         let lane = std::mem::replace(&mut self.command_lane, CommandLane::Closed);
         self.queued_operations.clear();
         // Mutating Host calls are guarded in the worker and send their typed
@@ -1358,6 +1396,43 @@ impl App {
     /// Split receipt waits at dispatch, not after taking the command mailbox.
     fn dispatch_receipt(&mut self, worker: &Worker, work: Work) -> Option<Work> {
         let failed = match work {
+            Work::RecoverHeld(ref params) if !self.recover_held_dispatchable(params) => {
+                self.recover_held_done(
+                    params.clone(),
+                    Err(OperationError::NotAttempted(
+                        "Held input or project authority changed".into(),
+                    )),
+                );
+                return None;
+            }
+            Work::Dequeue(ref id) if !self.native_dequeue_dispatchable(id) => {
+                self.clear_mutation_progress();
+                self.notice(
+                    Severity::Warning,
+                    "Live queue context changed · nothing taken back",
+                );
+                return None;
+            }
+            Work::ProjectCreate(params) => {
+                self.clear_mutation_progress();
+                let key = demi_protocol::project::ProjectCreateStatusParams {
+                    director_id: params.director_id.clone(),
+                    operation_id: params.operation_id.clone(),
+                };
+                if !self.drain_feed() || !self.project_create_dispatchable(&params) {
+                    self.project_create_done(
+                        key,
+                        Err(OperationError::NotAttempted(
+                            "Director context changed · draft kept".into(),
+                        )),
+                    );
+                    return None;
+                }
+                worker.spawn_receipt(
+                    move |transport| transport.project_create(params),
+                    move |result| Receipt::ProjectCreated { key, result },
+                )
+            }
             Work::Send(submission) => {
                 if submission.topic.is_none() {
                     // Apply already-arrived Rows before starting the separate
@@ -1639,7 +1714,7 @@ impl App {
         );
     }
 
-    fn mutation_error(
+    pub(super) fn mutation_error(
         &mut self,
         verb: &'static str,
         id: AgentId,
@@ -1772,6 +1847,7 @@ impl App {
                     Err(error) => self.answer_failed(agent, id, error),
                 }
             }
+            Completion::RecoveredHeld { params, result } => self.recover_held_done(params, result),
             Completion::Dequeued { id, result } => {
                 self.clear_mutation_progress();
                 let name = self.agent_name(&id);
@@ -1949,6 +2025,7 @@ impl App {
     pub(super) fn complete_receipt(&mut self, receipt: Receipt) {
         self.sync_editor_agent();
         match receipt {
+            Receipt::ProjectCreated { key, result } => self.project_create_done(key, result),
             Receipt::Sent { key, id, result } => {
                 let Some(wait) = self
                     .send_wait

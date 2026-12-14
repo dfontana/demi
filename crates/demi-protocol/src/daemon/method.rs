@@ -47,6 +47,11 @@ methods! {
     DIRECTOR_NEW: "director.new", Empty => SpawnResult;
     DIRECTOR_CREATE: "director.create", DirectorCreateParams => SpawnResult;
     DIRECTOR_REPOS: "director.repos", Empty => Vec<DirectorRepo>;
+    PROJECT_CREATE: "project.create", ProjectCreateParams => ProjectCreated;
+    PROJECT_CREATE_STATUS: "project.createStatus", ProjectCreateStatusParams => Option<ProjectCreated>;
+    PROJECT_RENAME: "project.rename", ProjectRenameParams => ProjectRenamed;
+    PROJECT_RECOVER_HELD: "project.recoverHeld", ProjectRecoverHeldParams => InterruptResult;
+    PROJECT_RECOVER_HELD_STATUS: "project.recoverHeldStatus", ProjectRecoverHeldParams => Option<InterruptResult>;
     PROJECT_AUTHORITY: "project.authority", ProjectAuthorityParams => ProjectAuthorityResult;
     PROJECT_TAKE: "project.take", TakeParams => TransferReceipt;
     PROJECT_HANDBACK: "project.handback", HandbackParams => TransferReceipt;

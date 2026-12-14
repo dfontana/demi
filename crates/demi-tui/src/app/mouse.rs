@@ -53,7 +53,11 @@ impl App {
             InputOwner::Panel => {
                 self.panel_paste(text);
             }
-            InputOwner::Desk => self.desk_subject_paste(text),
+            InputOwner::Desk => {
+                if !self.project_prompt_paste(text) {
+                    self.desk_subject_paste(text);
+                }
+            }
             InputOwner::Pane => {
                 self.sync_editor_agent();
                 match self.focus {

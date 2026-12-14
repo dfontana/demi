@@ -19,6 +19,8 @@ pub(super) enum PendingControl {
         reply: Option<oneshot::Sender<Result<Disposition>>>,
         disposition: Disposition,
     },
+    /// A real prompt for this ordinal of the verified opening sequence.
+    ProjectOpening(usize),
     CompactionPrompt(Prompt),
     Topic(super::topics::PendingTopic),
     Commands(oneshot::Sender<Result<Vec<AgentCommand>>>),
@@ -26,6 +28,7 @@ pub(super) enum PendingControl {
         prompt: Prompt,
         disposition: Disposition,
         reply: Option<oneshot::Sender<Result<Disposition>>>,
+        opening_index: Option<usize>,
     },
     Compact(oneshot::Sender<Result<CompactResult>>),
     Models {
@@ -47,7 +50,7 @@ fn fail_control(pending: PendingControl, error: String) {
         PendingControl::Prompt { reply, .. } => {
             answer(reply, Err(error));
         }
-        PendingControl::CompactionPrompt(_) => (),
+        PendingControl::CompactionPrompt(_) | PendingControl::ProjectOpening(_) => (),
         PendingControl::Topic(pending) => pending.unconfirmed(error),
         PendingControl::Commands(reply) => reply_error(reply, error),
         PendingControl::SendPreflight { reply, .. } => {
@@ -88,10 +91,17 @@ impl Actor {
                 return Err(error);
             }
         };
-        if matches!(pending, PendingControl::Topic(_))
-            && (encoded.lines.len() != 1 || encoded.response_ids.len() != 1)
+        if matches!(
+            pending,
+            PendingControl::Topic(_) | PendingControl::ProjectOpening(_)
+        ) && (encoded.lines.len() != 1 || encoded.response_ids.len() != 1)
         {
-            let error = "topic send requires one correlated prompt".to_owned();
+            let error = if matches!(pending, PendingControl::Topic(_)) {
+                "topic send requires one correlated prompt"
+            } else {
+                "project opening requires one correlated prompt"
+            }
+            .to_owned();
             self.fail_unwritten_control(pending, error.clone());
             return Err(error);
         }
@@ -257,13 +267,23 @@ impl Actor {
                     // missing receipt or a failing pipe write.
                     self.hold_refused_compaction_prompt(prompt, &error);
                 } else {
+                    if let PendingControl::SendPreflight {
+                        opening_index: Some(_),
+                        ..
+                    } = &pending
+                    {
+                        self.fail_transport(error.clone());
+                    }
                     fail_control(pending, error);
                 }
                 return;
             }
         };
         match (pending, response) {
-            (PendingControl::CompactionPrompt(_), ControlResponse::Prompt { .. }) => {}
+            (
+                PendingControl::CompactionPrompt(_) | PendingControl::ProjectOpening(_),
+                ControlResponse::Prompt { .. },
+            ) => {}
             (PendingControl::Topic(pending), ControlResponse::TopicPrompt(receipt)) => {
                 match receipt {
                     TopicPromptReceipt::Started => self.accept_topic(pending, false),
@@ -285,19 +305,23 @@ impl Actor {
                     prompt,
                     disposition,
                     reply,
+                    opening_index,
                 },
                 ControlResponse::Commands(commands),
             ) => {
                 self.commands = Some(commands.clone());
                 if let Err(error) = self.validate_prompt_with_commands(&prompt.text, &commands) {
+                    self.opening_admission_failed(opening_index, &error);
                     answer(reply, Err(error));
                     return;
                 }
-                let pending = PendingControl::Prompt { reply, disposition };
-                let Prompt { text, mode, origin } = prompt;
-                let _ = self
-                    .write_control(HarnessCommand::Send { text, mode, origin }, pending)
-                    .await;
+                self.submit_running_prompt(
+                    prompt,
+                    disposition,
+                    reply,
+                    InputPolicy::Direct,
+                    opening_index,
+                );
             }
             (PendingControl::Compact(reply), ControlResponse::Compact(result)) => {
                 let _ = reply.send(Ok(result));
@@ -423,7 +447,11 @@ impl Actor {
                 let _ = reply.send(Ok(AgentControlResult::AssistantText { text }));
             }
             (pending, _) => {
-                self.fail_pending_control(pending, "unexpected Pi control response".into())
+                let reason = "unexpected Pi control response";
+                if let PendingControl::SendPreflight { opening_index, .. } = &pending {
+                    self.opening_admission_failed(*opening_index, reason);
+                }
+                self.fail_pending_control(pending, reason.into());
             }
         }
     }

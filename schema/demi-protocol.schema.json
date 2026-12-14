@@ -2423,6 +2423,15 @@
             }
           ]
         },
+        "lightweightNameRevision": {
+          "description": "Present only for lightweight leads. This is a rename fence, not the\nbranch's coordination epoch or an authority grant.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "depth": {
           "type": "integer",
           "format": "uint8",
@@ -2565,6 +2574,24 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "heldRecovery": {
+          "description": "Owner-only fence for a recoverable batch on a dormant lightweight lead.\nNot an authority grant or a receipt.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lastHeldRecovery": {
+          "description": "Owner-only handle for explicitly checking the latest committed recovery\nafter reconnect. Contains no text and is not a current authority grant.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectRecoverHeldParams"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -2910,6 +2937,45 @@
         "key",
         "lines",
         "placement"
+      ]
+    },
+    "ProjectRecoverHeldParams": {
+      "description": "Take only the exact recoverable dormant batch advertised on this owner row.\nNever clears a live harness queue or starts a launch. The same identity\nreads its historical receipt without mutating anything. Missing status\ndoes not prove recovery was refused or that a retry would be safe.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "authority": {
+          "$ref": "#/$defs/AuthorityFence"
+        },
+        "expectedHeldRecovery": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "authority",
+        "expectedHeldRecovery"
+      ]
+    },
+    "AuthorityFence": {
+      "type": "object",
+      "properties": {
+        "leadId": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "revision": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "leadId",
+        "revision"
       ]
     },
     "IdParams": {
@@ -3852,24 +3918,6 @@
           "type": "string",
           "const": "auto"
         }
-      ]
-    },
-    "AuthorityFence": {
-      "type": "object",
-      "properties": {
-        "leadId": {
-          "$ref": "#/$defs/AgentId"
-        },
-        "revision": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "leadId",
-        "revision"
       ]
     },
     "ResultParams": {

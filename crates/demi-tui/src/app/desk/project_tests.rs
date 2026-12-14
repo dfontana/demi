@@ -1,0 +1,862 @@
+use super::tests::{key, paint, populated};
+use super::*;
+use crate::app::host::{DeskRead, DeskReadResult};
+use crate::app::test_support::row;
+use crate::app::{Link, sync::CommandLane};
+use crate::worker::Receipt;
+use demi_protocol::project::{
+    ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectRenamed,
+};
+
+fn app() -> App {
+    let mut app = populated();
+    app.focus = Focus::Transcript;
+    app.link.lists_due = false;
+    app.command_lane = CommandLane::Idle;
+    app.direct_snapshot(true);
+    app.set_lightweight_projects_available(true);
+    app
+}
+
+fn keys(app: &mut App, keys: &str) {
+    for ch in keys.chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+}
+
+fn enter(app: &mut App) {
+    app.key(key(KeyCode::Enter));
+}
+fn esc(app: &mut App) {
+    app.key(key(KeyCode::Esc));
+}
+fn create(app: &mut App, text: &str) -> (ProjectCreateParams, ProjectCreateStatusParams) {
+    app.paste(text);
+    enter(app);
+    let Some(Work::ProjectCreate(params)) = app.pending.take() else {
+        panic!("expected exact create")
+    };
+    let status = ProjectCreateStatusParams {
+        director_id: params.director_id.clone(),
+        operation_id: params.operation_id.clone(),
+    };
+    (params, status)
+}
+
+fn receipt(key: &ProjectCreateStatusParams) -> ProjectCreated {
+    ProjectCreated {
+        director_id: key.director_id.clone(),
+        operation_id: key.operation_id.clone(),
+        lead_id: "new-lead".into(),
+        name: "Demo repo".into(),
+    }
+}
+
+fn add_lead(app: &mut App, root: &AgentId, handler: ProjectHandler) {
+    let mut lead = row("new-lead");
+    lead.name = "Demo repo".into();
+    lead.parent_id = Some(root.clone());
+    lead.lightweight_name_revision = Some(1);
+    lead.project_authority = Some(ProjectAuthority {
+        director_id: root.clone(),
+        lead_id: lead.id.clone(),
+        revision: 1,
+        handler,
+    });
+    app.agents.push(lead);
+}
+
+#[test]
+fn new_project_is_local_scoped_and_stashable_at_phone_sizes() {
+    for (cols, rows) in [(40, 22), (54, 28)] {
+        let mut app = app();
+        app.editor.set_text("A General draft that must survive");
+        let general = app.selected.clone();
+        keys(&mut app, " n");
+        assert_eq!(app.selected, general);
+        let page = paint(&mut app, cols, rows);
+        for cue in [
+            "New project",
+            "Under director",
+            "Unsent",
+            "Enter send",
+            "INSERT",
+        ] {
+            assert!(page.contains(cue), "missing {cue}:\n{page}");
+        }
+        assert!(!page.contains("General draft"));
+        assert!(app.pending.is_none());
+        enter(&mut app); // empty does not create
+        assert!(app.pending.is_none());
+        app.paste("Discuss the project");
+        esc(&mut app);
+        keys(&mut app, " cs");
+        assert!(paint(&mut app, cols, rows).contains("Stashed"));
+        esc(&mut app);
+        assert_eq!(app.editor.text(), "A General draft that must survive");
+        app.open_project_desk();
+        assert!(paint(&mut app, cols, rows).contains("n resume project draft"));
+        keys(&mut app, "n");
+        esc(&mut app);
+        keys(&mut app, " cs");
+        assert!(paint(&mut app, cols, rows).contains("Discuss the project"));
+        keys(&mut app, " q");
+        let page = paint(&mut app, cols, rows);
+        assert!(
+            page.contains("Quit Demi?") && page.contains("Unsaved local work"),
+            "{page}"
+        );
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
+fn exact_creation_and_current_owner_row_open_the_real_chat() {
+    let mut app = app();
+    app.editor.set_text("Do not consume General");
+    keys(&mut app, " n");
+    let text = "/home/owner/repo is the project.\nStart by reading it.  ";
+    let (params, key) = create(&mut app, text);
+    assert_eq!(params.text, text);
+    assert_eq!(params.director_id.0, "director");
+    app.complete_receipt(Receipt::ProjectCreated {
+        key: key.clone(),
+        result: Ok(receipt(&key)),
+    });
+    assert_eq!(app.selected.as_ref(), Some(&key.director_id));
+    assert!(paint(&mut app, 40, 22).contains("Created"));
+    add_lead(&mut app, &key.director_id, ProjectHandler::Owner);
+    app.link.lists_due = false;
+    app.try_open_created_project();
+    assert_eq!(app.selected, Some("new-lead".into()));
+    assert!(app.editor.text().is_empty());
+    let page = paint(&mut app, 40, 22);
+    assert!(
+        page.contains("Discussion · no workspace") && page.contains("You handling"),
+        "{page}"
+    );
+    assert!(app.can_hand_back());
+    assert_eq!(
+        app.project_first_prompt(&key.director_id, &"new-lead".into())
+            .map(|(_, copy)| copy),
+        Some(text)
+    );
+    assert_eq!(
+        app.drafts.get(&key.director_id).unwrap().editor.text(),
+        "Do not consume General"
+    );
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn unknown_start_reads_only_and_late_status_cannot_take_over_another_visit() {
+    let mut app = app();
+    keys(&mut app, " n");
+    let (_, key) = create(&mut app, "The uncertain prompt");
+    let mut wrong = receipt(&key);
+    wrong.operation_id = "different-op".into();
+    app.complete_receipt(Receipt::ProjectCreated {
+        key: key.clone(),
+        result: Ok(wrong),
+    });
+    assert!(paint(&mut app, 40, 22).contains("no resend"));
+    assert_eq!(
+        app.exit_project_create_checks(),
+        vec![(key.director_id.clone(), key.operation_id.clone())]
+    );
+    enter(&mut app);
+    assert!(app.pending.is_none());
+    assert!(
+        matches!(app.project_create_status_work(), Some(Work::DeskRead(DeskRead::ProjectCreateStatus(k))) if k == key)
+    );
+    app.project_create_status_done(key.clone(), Ok(DeskReadResult::ProjectCreateStatus(None)));
+    assert!(paint(&mut app, 40, 22).contains("The uncertain prompt"));
+    enter(&mut app);
+    assert!(
+        matches!(app.project_create_status_work(), Some(Work::DeskRead(DeskRead::ProjectCreateStatus(k))) if k == key)
+    );
+    esc(&mut app);
+    app.open_project_desk();
+    keys(&mut app, "n");
+    add_lead(&mut app, &key.director_id, ProjectHandler::Owner);
+    app.project_create_status_done(
+        key.clone(),
+        Ok(DeskReadResult::ProjectCreateStatus(Some(receipt(&key)))),
+    );
+    app.link.lists_due = false;
+    app.try_open_created_project();
+    assert_eq!(app.selected.as_ref(), Some(&key.director_id));
+    assert!(app.exit_project_create_checks().is_empty());
+    enter(&mut app); // explicitly open, never resend
+    assert_eq!(app.selected, Some("new-lead".into()));
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn definite_refusal_shows_wrapped_reason_and_keeps_editable_draft() {
+    let mut app = app();
+    keys(&mut app, " n");
+    let (_, key) = create(&mut app, "Leave this exact draft in the editor");
+    app.complete_receipt(Receipt::ProjectCreated {
+        key,
+        result: Err(OperationError::Refused(
+            "This director cannot create a project because max_depth=0".into(),
+        )),
+    });
+    for (w, h) in [(40, 22), (54, 28)] {
+        let view = paint(&mut app, w, h);
+        for text in [
+            "Start refused · draft kept",
+            "max_depth=0",
+            "Leave this exact draft",
+            "Enter send",
+        ] {
+            assert!(view.contains(text), "missing {text}: {view}");
+        }
+    }
+    app.paste(" updated");
+    enter(&mut app);
+    assert!(
+        matches!(app.pending.take(), Some(Work::ProjectCreate(p)) if p.text.ends_with(" updated"))
+    );
+}
+
+#[test]
+fn confirmed_start_can_be_released_by_manual_open_or_done_after_removal() {
+    for manual in [true, false] {
+        let mut app = app();
+        keys(&mut app, " n");
+        app.paste("Independent stashed prompt");
+        esc(&mut app);
+        keys(&mut app, " csi");
+        let (_, key) = create(&mut app, "Already submitted project prompt");
+        esc(&mut app); // cancel the automatic opening visit
+        add_lead(&mut app, &key.director_id, ProjectHandler::Owner);
+        app.complete_receipt(Receipt::ProjectCreated {
+            key: key.clone(),
+            result: Ok(receipt(&key)),
+        });
+        app.link.lists_due = false;
+        if manual {
+            app.desk_open_chat("new-lead".into());
+        }
+        app.agents.retain(|r| r.id.0 != "new-lead");
+        app.desk_open_chat(key.director_id);
+        keys(&mut app, " n");
+        let view = paint(&mut app, 40, 22);
+        if !manual {
+            assert!(view.contains("d done"), "{view}");
+            keys(&mut app, "d");
+        }
+        let view = paint(&mut app, 40, 22);
+        assert!(
+            view.contains("Unsent") && !view.contains("Already submitted"),
+            "{view}"
+        );
+        esc(&mut app);
+        keys(&mut app, " cs");
+        assert!(paint(&mut app, 40, 22).contains("Independent stashed prompt"));
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
+fn offline_director_and_stale_rename_do_not_submit() {
+    let mut app = app();
+    keys(&mut app, " n");
+    app.paste("Draft survives offline");
+    app.link.connected = false;
+    enter(&mut app);
+    assert!(app.pending.is_none());
+    app.link.connected = true;
+    app.link.state = Link::Up;
+    esc(&mut app);
+    esc(&mut app);
+    add_lead(&mut app, &"director".into(), ProjectHandler::Owner);
+    app.open_project_desk();
+    app.desk.select(Some(RowId::Lead("new-lead".into())));
+    paint(&mut app, 54, 28);
+    keys(&mut app, "r");
+    assert!(paint(&mut app, 54, 28).contains("Rename project"));
+    let lead = app
+        .agents
+        .iter_mut()
+        .find(|r| r.id.0 == "new-lead")
+        .unwrap();
+    lead.lightweight_name_revision = Some(2);
+    lead.name = "Already renamed".into();
+    enter(&mut app);
+    assert!(app.pending.is_none());
+    esc(&mut app);
+    esc(&mut app);
+    paint(&mut app, 54, 28);
+    keys(&mut app, "r");
+    assert_eq!(
+        app.desk.page(),
+        Some(&Page::RenameProject("new-lead".into(), 2))
+    );
+    esc(&mut app);
+    keys(&mut app, "ciw"); // revise the form; it remains bound to this lead
+    app.paste("New Project Name");
+    enter(&mut app);
+    let Some(Work::DeskWrite(DeskWrite::RenameProject(params))) = app.pending.take() else {
+        panic!("expected rename")
+    };
+    assert_eq!(params.lead_id.0, "new-lead");
+    assert_eq!(params.director_id.0, "director");
+    assert_eq!(params.expected_name_revision, 2);
+    app.desk_write_done(
+        DeskWrite::RenameProject(params.clone()),
+        Ok(DeskWriteResult::ProjectRenamed(ProjectRenamed {
+            director_id: params.director_id,
+            lead_id: params.lead_id,
+            name: params.name,
+            name_revision: 3,
+        })),
+    );
+    assert_eq!(app.desk.page(), Some(&Page::Projects));
+}
+
+#[test]
+fn implementation_workspace_requires_explicit_child_navigation() {
+    let mut app = app();
+    let root = AgentId::from("director");
+    let lead = AgentId::from("new-lead");
+    add_lead(&mut app, &root, ProjectHandler::Owner);
+    let mut worker = row("implementer");
+    worker.parent_id = Some(lead.clone());
+    worker.workspace_id = Some("isolated".into());
+    worker.workspace_creator = Some(worker.id.clone());
+    worker.workspace_project_lead = Some(worker.id.clone());
+    app.agents.push(worker);
+    app.desk_open_chat(lead.clone());
+    assert_eq!(app.key_workspace_target(), Some(lead.clone()));
+    assert!(app.review_workspace(&lead).is_none());
+    assert!(!app.key_integrated_action_available(crate::app::help::LeaderAction::Workspace));
+    assert!(paint(&mut app, 40, 22).contains("Implementation"));
+    app.open_project_desk();
+    app.open_project_overview(lead.clone());
+    let page = paint(&mut app, 40, 22);
+    assert!(
+        page.contains("Implementer") && page.contains("h Hand back"),
+        "{page}"
+    );
+    assert_eq!(app.selected.as_ref(), Some(&lead));
+    let worker_id = AgentId::from("implementer");
+    app.desk.select(Some(RowId::Chat(worker_id.clone())));
+    assert!(paint(&mut app, 40, 22).contains("Space p w/e"));
+    enter(&mut app);
+    assert_eq!(app.selected.as_ref(), Some(&worker_id));
+    assert_eq!(app.key_workspace_target(), Some(worker_id));
+    assert_eq!(app.key_project_target(), Some(lead));
+}
+
+#[test]
+fn lightweight_overview_and_leader_offer_its_own_chat_not_director_topics() {
+    let mut app = app();
+    app.set_director_topics_available(true);
+    let root = AgentId::from("director");
+    let lead = AgentId::from("new-lead");
+    add_lead(&mut app, &root, ProjectHandler::Owner);
+    app.open_project_desk();
+    app.open_project_overview(lead.clone());
+    let overview = paint(&mut app, 54, 28);
+    assert!(overview.contains("Discuss in the lead chat"), "{overview}");
+    assert!(
+        !overview.contains("Discuss with director") && !overview.contains("n topic"),
+        "{overview}"
+    );
+    keys(&mut app, "n");
+    assert!(app.topic_id().is_none());
+    assert_eq!(app.desk.page(), Some(&Page::Overview(lead.clone())));
+    keys(&mut app, " pn");
+    assert!(app.topic_id().is_none());
+    esc(&mut app);
+    keys(&mut app, "l");
+    assert_eq!(app.selected.as_ref(), Some(&lead));
+}
+
+#[test]
+fn lightweight_lead_absolute_prompt_uses_fenced_send_without_catalog_or_popup() {
+    let mut app = app();
+    let root = AgentId::from("director");
+    let lead = AgentId::from("new-lead");
+    add_lead(&mut app, &root, ProjectHandler::Owner);
+    app.desk_open_chat(lead.clone());
+    assert!(!app.commands_due);
+    app.focus_input();
+    keys(&mut app, "/home/owner/repo");
+    app.key(key(KeyCode::Tab));
+    assert_ne!(
+        app.focus,
+        Focus::Input,
+        "disabled slash completion swallowed Tab"
+    );
+    assert!(!app.commands_due);
+    assert_eq!(app.editor.text(), "/home/owner/repo");
+    app.focus_input();
+    keys(&mut app, " is the source");
+    assert!(!app.commands_due);
+    let view = paint(&mut app, 54, 28);
+    assert!(
+        !view.contains("Slash commands") && !view.contains("Loading slash"),
+        "{view}"
+    );
+    enter(&mut app);
+    let Some(Work::Send(send)) = app.pending.take() else {
+        panic!("ordinary fenced send expected")
+    };
+    assert_eq!(send.id, lead);
+    assert_eq!(send.text, "/home/owner/repo is the source");
+    assert!(send.authority.is_some() && send.topic.is_none());
+}
+
+#[test]
+fn quit_review_warns_before_losing_a_pending_start_check() {
+    let mut app = app();
+    keys(&mut app, " n");
+    let (_, key) = create(&mut app, "Pending project");
+    assert_eq!(
+        app.exit_project_create_checks(),
+        vec![(key.director_id, key.operation_id)]
+    );
+    app.open_exit_review();
+    for (w, h) in [(40, 22), (54, 28)] {
+        let view = paint(&mut app, w, h);
+        assert!(
+            view.contains("Quit Demi?") && view.contains("Local project start checks lost"),
+            "{view}"
+        );
+    }
+}
+
+fn alt_up(app: &mut App) {
+    app.key(KeyEvent::new(
+        KeyCode::Up,
+        crossterm::event::KeyModifiers::ALT,
+    ));
+}
+
+fn dormant_lead(app: &mut App, marker: &str) -> AgentId {
+    add_lead(app, &"director".into(), ProjectHandler::Owner);
+    let lead = AgentId::from("new-lead");
+    let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
+    row.lifecycle = Lifecycle::Failed {
+        message: "No writer started".into(),
+    };
+    row.held = 1;
+    row.held_recovery = Some(marker.into());
+    app.desk_open_chat(lead.clone());
+    lead
+}
+
+#[test]
+fn dormant_held_prompt_recovers_into_only_its_exact_draft_at_phone_sizes() {
+    use demi_protocol::daemon::InterruptResult;
+    for (cols, rows) in [(40, 22), (54, 28)] {
+        let mut app = app();
+        let lead = dormant_lead(&mut app, "batch-one");
+        app.editor.set_text("My existing lead draft");
+        let view = paint(&mut app, cols, rows);
+        assert!(view.contains("Alt+↑ recover"), "{view}");
+        alt_up(&mut app);
+        let Some(Work::RecoverHeld(params)) = app.pending.take() else {
+            panic!("expected guarded dormant recovery, not dequeue")
+        };
+        assert_eq!(params.id, lead);
+        assert_eq!(params.authority.lead_id, lead);
+        assert_eq!(params.authority.revision, 1);
+        assert_eq!(params.expected_held_recovery, "batch-one");
+        assert!(app.recover_held_dispatchable(&params));
+        app.desk_open_chat("director".into());
+        app.editor.set_text("Keep General untouched");
+        app.recover_held_done(
+            params,
+            Ok(InterruptResult {
+                cleared: vec!["  Original  ".into()],
+                ..InterruptResult::default()
+            }),
+        );
+        assert_eq!(app.editor.text(), "Keep General untouched");
+        assert_eq!(
+            app.drafts.get(&lead).unwrap().editor.text(),
+            "  Original  \n\nMy existing lead draft"
+        );
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
+fn recovery_and_native_dequeue_never_cross_when_lifecycle_or_batch_drifts() {
+    use demi_protocol::event::QueuedMessage;
+    let mut app = app();
+    let lead = dormant_lead(&mut app, "old batch");
+    paint(&mut app, 40, 22);
+    let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
+    row.lifecycle = Lifecycle::Running;
+    row.held_recovery = None;
+    row.queued.push(QueuedMessage {
+        text: "Live queued".into(),
+        follow_up: false,
+        origin: None,
+    });
+    alt_up(&mut app); // previous painted dormant path may not dequeue
+    assert!(app.pending.is_none());
+    assert!(!paint(&mut app, 40, 22).contains("Alt+↑ recover"));
+    alt_up(&mut app); // native, in the freshly painted live context
+    assert!(matches!(app.pending.take(), Some(Work::Dequeue(id)) if id == lead));
+    let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
+    row.lifecycle = Lifecycle::Failed {
+        message: "Writer ended".into(),
+    };
+    row.held_recovery = Some("new batch".into());
+    assert!(!app.native_dequeue_dispatchable(&lead));
+    alt_up(&mut app); // no dormant intent painted yet
+    assert!(app.pending.is_none());
+    paint(&mut app, 40, 22);
+    alt_up(&mut app);
+    let Some(Work::RecoverHeld(params)) = app.pending.take() else {
+        panic!("expected fenced recovery")
+    };
+    app.agents
+        .iter_mut()
+        .find(|row| row.id == lead)
+        .unwrap()
+        .held_recovery = Some("changed batch".into());
+    assert!(!app.recover_held_dispatchable(&params));
+}
+
+#[test]
+fn recovery_revalidates_exact_scope_and_authority_and_retains_a_refused_batch() {
+    let mut app = app();
+    let lead = dormant_lead(&mut app, "batch");
+    paint(&mut app, 40, 22);
+    alt_up(&mut app);
+    let Some(Work::RecoverHeld(params)) = app.pending.take() else {
+        panic!("expected fenced recovery")
+    };
+    app.desk_open_chat("director".into());
+    app.agents
+        .iter_mut()
+        .find(|row| row.id.0 == "director")
+        .unwrap()
+        .queued
+        .push(demi_protocol::event::QueuedMessage {
+            text: "Unrelated native queue".into(),
+            follow_up: false,
+            origin: None,
+        });
+    alt_up(&mut app); // Old painted target cannot turn into a native dequeue elsewhere.
+    assert!(app.pending.is_none());
+    assert!(!app.recover_held_dispatchable(&params));
+    app.desk_open_chat(lead.clone());
+    let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
+    let authority = row.project_authority.as_mut().unwrap();
+    authority.revision += 1;
+    assert!(!app.recover_held_dispatchable(&params));
+    app.recover_held_done(
+        params,
+        Err(OperationError::Refused("Authority changed".into())),
+    );
+    assert!(app.editor.text().is_empty());
+    assert_eq!(app.issue_origins().count(), 0);
+    let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
+    assert_eq!(row.held, 1);
+    row.project_authority.as_mut().unwrap().handler = ProjectHandler::Director;
+    assert!(!paint(&mut app, 40, 22).contains("Alt+↑ recover"));
+    alt_up(&mut app);
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn uncertain_recovery_cannot_retry_the_same_batch_or_invent_a_draft() {
+    let mut app = app();
+    let lead = dormant_lead(&mut app, "uncertain batch");
+    paint(&mut app, 40, 22);
+    alt_up(&mut app);
+    let Some(Work::RecoverHeld(params)) = app.pending.take() else {
+        panic!("expected fenced recovery")
+    };
+    app.recover_held_done(
+        params,
+        Err(OperationError::Unconfirmed("Lost reply".into())),
+    );
+    app.link.lists_due = false; // even the same observable batch may not be retried
+    assert!(!paint(&mut app, 40, 22).contains("Alt+↑ recover"));
+    alt_up(&mut app);
+    assert!(app.pending.is_none() && app.editor.text().is_empty());
+    assert_eq!(app.issue_origins().count(), 1);
+    app.agents
+        .iter_mut()
+        .find(|row| row.id == lead)
+        .unwrap()
+        .held_recovery = Some("a separate batch".into());
+    paint(&mut app, 40, 22);
+    alt_up(&mut app);
+    assert!(
+        matches!(app.pending.take(), Some(Work::RecoverHeld(p)) if p.expected_held_recovery == "a separate batch")
+    );
+}
+
+fn held_params(lead: &AgentId, marker: &str) -> demi_protocol::project::ProjectRecoverHeldParams {
+    demi_protocol::project::ProjectRecoverHeldParams {
+        id: lead.clone(),
+        authority: demi_protocol::authority::AuthorityFence {
+            lead_id: lead.clone(),
+            revision: 1,
+        },
+        expected_held_recovery: marker.into(),
+    }
+}
+
+fn held_receipt(text: &str) -> demi_protocol::daemon::InterruptResult {
+    demi_protocol::daemon::InterruptResult {
+        cleared: vec![text.into()],
+        ..Default::default()
+    }
+}
+
+fn read_status(
+    app: &mut App,
+    expected: &demi_protocol::project::ProjectRecoverHeldParams,
+    historical: bool,
+) -> DeskRead {
+    let Some(Work::DeskRead(read @ DeskRead::HeldRecoveryStatus { .. })) = app.pending.take()
+    else {
+        panic!("expect a read-only recovery check, never consume")
+    };
+    assert!(
+        matches!(&read, DeskRead::HeldRecoveryStatus { params, historical: h } if params == expected && *h == historical)
+    );
+    read
+}
+
+#[test]
+fn uncertain_recovery_reads_exact_historic_fence_then_settles_only_once() {
+    let mut app = app();
+    let lead = dormant_lead(&mut app, "old batch");
+    let params = held_params(&lead, "old batch");
+    app.editor.set_text("Keep the lead draft");
+    app.recover_held_done(
+        params.clone(),
+        Err(OperationError::Unconfirmed("Lost reply".into())),
+    );
+    let another = held_params(&lead, "separate batch");
+    app.recover_held_done(
+        another.clone(),
+        Err(OperationError::Unconfirmed("Another missing reply".into())),
+    );
+    let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
+    row.lifecycle = Lifecycle::Running;
+    row.held = 0;
+    row.held_recovery = None;
+    row.project_authority.as_mut().unwrap().revision += 1;
+    row.last_held_recovery = Some(params.clone());
+    app.link.lists_due = false; // current snapshot with no old live marker
+    app.open_project_desk();
+    app.open_project_overview(lead.clone());
+    app.desk
+        .select(Some(RowId::HeldRecovery(params.clone(), false)));
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Check held recovery")
+            && view.contains("Check #1")
+            && view.contains("Check #2")
+            && !view.contains("Recovered input"),
+        "{view}"
+    );
+    app.open_issues();
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Check #1") && view.contains("Held batch: old batch"),
+        "{view}"
+    );
+    esc(&mut app);
+    paint(&mut app, 40, 22);
+    enter(&mut app);
+    let read = read_status(&mut app, &params, false);
+    app.desk_read_done(read, Ok(DeskReadResult::HeldRecoveryStatus(None)));
+    assert!(paint(&mut app, 40, 22).contains("Still unknown"));
+    assert_eq!(app.editor.text(), "Keep the lead draft");
+    assert_eq!(app.issue_origins().count(), 2);
+    assert!(app.pending.is_none());
+    enter(&mut app); // deliberate read-only recheck is allowed
+    let read = read_status(&mut app, &params, false);
+    app.desk_open_chat("director".into());
+    app.editor.set_text("Unrelated text");
+    app.desk_read_done(
+        read.clone(),
+        Ok(DeskReadResult::HeldRecoveryStatus(Some(held_receipt(
+            "Exact old input",
+        )))),
+    );
+    app.desk_read_done(
+        read,
+        Ok(DeskReadResult::HeldRecoveryStatus(Some(held_receipt(
+            "Must not restore twice",
+        )))),
+    );
+    assert_eq!(app.selected, Some("director".into()));
+    assert_eq!(app.editor.text(), "Unrelated text");
+    assert_eq!(
+        app.drafts.get(&lead).unwrap().editor.text(),
+        "Exact old input\n\nKeep the lead draft"
+    );
+    assert_eq!(app.issue_origins().count(), 1);
+    assert_eq!(app.exit_held_recovery_checks(), vec![another]);
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn latest_confirmed_recovery_is_readable_after_restart_but_never_reinserted() {
+    let mut app = app();
+    let lead = AgentId::from("new-lead");
+    add_lead(&mut app, &"director".into(), ProjectHandler::Director);
+    let params = held_params(&lead, "last batch");
+    app.agents
+        .iter_mut()
+        .find(|row| row.id == lead)
+        .unwrap()
+        .last_held_recovery = Some(params.clone());
+    app.editor.set_text("Unchanged draft");
+    app.open_project_desk();
+    app.open_project_overview(lead.clone());
+    app.desk
+        .select(Some(RowId::HeldRecovery(params.clone(), true)));
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Recovered input") && view.contains("Read only"),
+        "{view}"
+    );
+    enter(&mut app);
+    let read = read_status(&mut app, &params, true);
+    app.desk_read_done(
+        read,
+        Ok(DeskReadResult::HeldRecoveryStatus(Some(held_receipt(
+            "History not a draft",
+        )))),
+    );
+    let view = paint(&mut app, 40, 22);
+    assert!(view.contains("Historical read-only copy"), "{view}");
+    assert_eq!(app.editor.text(), "Unchanged draft");
+    assert!(!app.drafts.contains_key(&lead));
+    esc(&mut app);
+    paint(&mut app, 40, 22);
+    enter(&mut app);
+    let read = read_status(&mut app, &params, true);
+    app.close_desk();
+    app.open_project_desk();
+    app.open_project_overview(lead.clone());
+    app.desk_read_done(
+        read,
+        Ok(DeskReadResult::HeldRecoveryStatus(Some(held_receipt(
+            "No unexpected popup",
+        )))),
+    );
+    assert!(app.input_owner() == InputOwner::Desk);
+    assert_eq!(app.editor.text(), "Unchanged draft");
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn pending_check_does_not_hide_another_exact_historical_receipt() {
+    let mut app = app();
+    let lead = dormant_lead(&mut app, "pending B");
+    let pending = held_params(&lead, "pending B");
+    let historical = held_params(&lead, "committed A");
+    app.recover_held_done(
+        pending.clone(),
+        Err(OperationError::Unconfirmed("Lost reply".into())),
+    );
+    app.agents
+        .iter_mut()
+        .find(|row| row.id == lead)
+        .unwrap()
+        .last_held_recovery = Some(historical.clone());
+    app.link.lists_due = false;
+    app.open_project_desk();
+    app.open_project_overview(lead.clone());
+    app.desk
+        .select(Some(RowId::HeldRecovery(historical.clone(), true)));
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Recovered input") && view.contains("Check held recovery"),
+        "{view}"
+    );
+    enter(&mut app);
+    let read = read_status(&mut app, &historical, true);
+    app.desk_read_done(
+        read,
+        Ok(DeskReadResult::HeldRecoveryStatus(Some(held_receipt(
+            "Separate recovery",
+        )))),
+    );
+    let view = paint(&mut app, 40, 22);
+    assert!(view.contains("Separate recovery"), "{view}");
+    assert!(app.editor.text().is_empty());
+    assert_eq!(app.exit_held_recovery_checks(), vec![pending]);
+}
+
+#[test]
+fn quit_explains_local_held_checks_and_durable_latest_recovery() {
+    let mut app = app();
+    let lead = dormant_lead(&mut app, "in flight");
+    app.held_recovery.in_flight = Some(held_params(&lead, "in flight"));
+    app.open_exit_review();
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Local held recovery checks lost")
+            && view.contains("If committed: see lead Overview"),
+        "{view}"
+    );
+    let notice = app.exit_notice().unwrap();
+    assert!(
+        notice.contains("in flight")
+            && notice.contains("open Recovered input")
+            && notice.contains("without changing the draft")
+    );
+}
+
+#[test]
+fn historical_director_scope_opens_read_only_even_if_display_linked() {
+    use demi_protocol::topics::{
+        DirectorTopic, DirectorTopicsPage, DirectorTopicsParams, TopicOrigin, TopicScopeV2,
+    };
+    let mut app = app();
+    let root = AgentId::from("director");
+    app.set_director_topics_available(true);
+    let id = TopicId::from("old-discussion");
+    app.director_topics_loaded(
+        DirectorTopicsParams {
+            director_id: root.clone(),
+        },
+        Ok(DirectorTopicsPage {
+            topics: vec![DirectorTopic {
+                id: id.clone(),
+                director_id: root.clone(),
+                title: "Old notes".into(),
+                origin: TopicOrigin::Director,
+                linked_lead_id: Some("lead-a".into()),
+            }],
+            session_guard: "unrelated writer".into(),
+        }),
+    );
+    assert!(app.open_topic_link_v2(
+        &TopicScopeV2 {
+            director_id: root,
+            lead_id: None
+        },
+        &id
+    ));
+    let page = paint(&mut app, 40, 22);
+    assert!(
+        page.contains("Old notes") && page.contains("Read only"),
+        "{page}"
+    );
+    keys(&mut app, "i");
+    app.paste("Cannot send this");
+    enter(&mut app);
+    assert_eq!(app.focus, Focus::Transcript);
+    assert!(app.pending.is_none());
+    assert!(app.editor.text().is_empty());
+}

@@ -1,0 +1,81 @@
+//! Owner-only recovery of a dormant lightweight lead's unsent Human input.
+use super::*;
+use crate::registry::TxError;
+use demi_protocol::agent::AgentRow;
+use demi_protocol::authority::ProjectHandler;
+use demi_protocol::daemon::InterruptResult;
+use demi_protocol::project::ProjectRecoverHeldParams;
+
+#[cfg(test)]
+mod tests;
+
+impl Daemon {
+    pub(crate) fn owner_row(&self, rec: &AgentRecord) -> Result<AgentRow> {
+        let mut row = self.reg.row(rec)?;
+        if row.lightweight_name_revision.is_none() {
+            return Ok(row);
+        }
+        row.last_held_recovery = self.reg.last_held_recovery(&rec.id)?;
+        if row.held != 0
+            && row
+                .project_authority
+                .as_ref()
+                .is_some_and(|a| a.handler == ProjectHandler::Owner && a.lead_id == rec.id)
+            && self.held_recovery_is_dormant(rec).unwrap_or(false)
+        {
+            row.held_recovery = self.reg.held_batch_token(&rec.id)?;
+        }
+        Ok(row)
+    }
+
+    fn held_recovery_is_dormant(&self, rec: &AgentRecord) -> Result<bool> {
+        Ok(!self.closing()
+            && matches!(
+                rec.lifecycle,
+                Lifecycle::Stopped(_)
+                    | Lifecycle::Failed { .. }
+                    | Lifecycle::Parked { .. }
+                    | Lifecycle::Interrupted { .. }
+            )
+            && rec.stop_intent.is_none()
+            && self.reg.lease(&rec.id)?.is_none()
+            && !self.rpc_live(&rec.id)?
+            && !self.writer_busy(&rec.id)?)
+    }
+
+    /// Only invoked by the target actor (which checks its own process and
+    /// stop state), behind the owner socket's authority permit. No Send,
+    /// launch, capacity or lease work can be admitted between check and take.
+    pub(crate) fn recover_held(
+        &self,
+        id: &AgentId,
+        p: ProjectRecoverHeldParams,
+    ) -> std::result::Result<InterruptResult, TxError> {
+        let receipt = {
+            let _gate = self.admission.lock().unwrap();
+            self.require_open()?;
+            let rec = self.reg.require_agent(id)?;
+            if p.id != *id
+                || p.authority.lead_id != *id
+                || !self.reg.is_lightweight_lead(id)?
+                || !self.reg.authority(id)?.is_some_and(|a| {
+                    a.handler == ProjectHandler::Owner
+                        && a.lead_id == *id
+                        && a.revision == p.authority.revision
+                        && rec.parent_id.as_ref() == Some(&a.director_id)
+                })
+            {
+                return Err("held recovery requires the exact owner-held lightweight lead and current authority".into());
+            }
+            if !self.held_recovery_is_dormant(&rec)? {
+                return Err(
+                    "held recovery is only available before a writer starts or after it stops"
+                        .into(),
+                );
+            }
+            self.reg.recover_human_held(&p)?
+        };
+        self.publish_row(id);
+        Ok(receipt)
+    }
+}

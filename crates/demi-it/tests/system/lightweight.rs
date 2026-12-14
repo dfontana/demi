@@ -1,0 +1,870 @@
+//! Real daemon, disposable jj stores and scripted Pi. These tests exercise
+//! the wire boundary, not tool execution by a real Pi/provider.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Barrier;
+
+use demi_protocol::daemon::method::*;
+use demi_protocol::env::LIGHTWEIGHT_LEAD;
+use demi_protocol::envelope::format_agent_message;
+use demi_protocol::ids::AgentId;
+use serde_json::{Value, json};
+
+use crate::common::{BIN, Client, PiGate, World, ensure_director, pi_text_exchange, sql, wait};
+
+const LOADOUT: &str = r#"
+[defaults]
+tools = ["read", "edit", "write", "bash"]
+mcp = ["fixture-only"]
+"#;
+
+/// Capture the actual guarded process's entry cwd and argv before the peer
+/// reads any prompt. For a JJ cwd, also witness the parent commit at entry.
+/// The wrapper uses no owner profile and then execs the standard strict peer.
+const CAPTURE: &str = r#"
+import json, os, pathlib, subprocess, sys
+root = pathlib.Path(os.environ['DEMI_TEST_SCRIPTS'])
+agent = os.environ['DEMI_AGENT_ID']
+state = pathlib.Path(os.environ['XDG_STATE_HOME']) / 'demi' / 'agents' / agent
+generation = (state / 'writer.may-start').read_text().strip()
+path = root / (agent + '.' + generation + '.json')
+argv = sys.argv[2:]
+cwd = pathlib.Path.cwd()
+base = None
+if (cwd / '.jj').is_dir():
+    base = subprocess.check_output([
+        'jj', '--config=snapshot.auto-update-stale=false', '--ignore-working-copy',
+        'log', '--no-graph', '-r', '@-', '-T', 'commit_id'
+    ], text=True).strip()
+temp = path.with_suffix('.tmp')
+temp.write_text(json.dumps(dict(cwd=str(cwd), argv=argv, base=base,
+    marker=os.environ.get('DEMI_LIGHTWEIGHT_LEAD'), parent=os.environ.get('DEMI_PARENT_ID'))))
+temp.rename(path)
+os.execv(sys.argv[1], [sys.argv[1], 'scripted-pi', *argv])
+"#;
+
+fn world(config: &str) -> World {
+    let mut world = World::socket_only();
+    world.config(format!("{LOADOUT}{config}"));
+    let wrapper = world.path("capture.py");
+    fs::write(&wrapper, CAPTURE).unwrap();
+    world.extra_env.extend([
+        (
+            "DEMI_PI_COMMAND".into(),
+            json!(["python3", wrapper, BIN]).to_string(),
+        ),
+        // Process launch, not inherited environment, grants planning mode.
+        (LIGHTWEIGHT_LEAD.into(), "inherited-value".into()),
+    ]);
+    world.start_daemon(&[]);
+    world
+}
+
+fn launch_receipt(world: &World, id: &str, generation: u32) -> PathBuf {
+    world.path(&format!("{id}.headless-{generation}.json"))
+}
+
+fn launch(world: &World, id: &str, generation: u32) -> Value {
+    let path = launch_receipt(world, id, generation);
+    assert!(wait(|| path.is_file()), "missing launch receipt {path:?}");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn arg(launch: &Value, flag: &str) -> Option<String> {
+    launch["argv"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].as_str().unwrap().to_owned())
+}
+
+fn tools(launch: &Value) -> BTreeSet<String> {
+    arg(launch, "--tools")
+        .expect("fixture configured an explicit tool list")
+        .split(',')
+        .map(str::to_owned)
+        .collect()
+}
+
+fn assert_discussion(launch: &Value, director: &str) {
+    assert_eq!(launch["marker"], "1");
+    assert_eq!(launch["parent"], director);
+    assert!(launch["base"].is_null(), "not a repo launch: {launch}");
+    assert_eq!(
+        tools(launch),
+        [
+            "agents",
+            "ls",
+            "read",
+            "request_workspace",
+            "result",
+            "send",
+            "wait"
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(arg(launch, "--mcp"), None);
+    let argv = launch["argv"].as_array().unwrap();
+    for flag in [
+        "--no-extensions",
+        "--no-mcp",
+        "--no-approve",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-themes",
+        "--no-context-files",
+    ] {
+        assert!(
+            argv.iter().any(|arg| arg == flag),
+            "missing {flag}: {launch}"
+        );
+    }
+}
+
+fn id(receipt: &Value, field: &str) -> String {
+    receipt[field].as_str().unwrap().to_owned()
+}
+
+fn operation(n: u16) -> String {
+    format!("01M9TH7A28JVDZ30P89K9R{n:04}")
+}
+
+fn create_params(director: &str, n: u16, text: &str) -> Value {
+    json!({"directorId":director, "operationId":operation(n), "text":text})
+}
+
+fn status_params(director: &str, n: u16) -> Value {
+    json!({"directorId":director, "operationId":operation(n)})
+}
+
+fn authority(owner: &mut Client, lead: &str) -> Value {
+    owner.ok(PROJECT_AUTHORITY, json!({"leadId":lead}))["authority"].clone()
+}
+
+fn send(target: &str, text: &str) -> Value {
+    json!({"id":target, "text":text})
+}
+
+fn send_held(lead: &str, revision: u64, text: &str) -> Value {
+    json!({"id":lead, "authority":{"leadId":lead,"revision":revision}, "text":text})
+}
+
+fn reject(client: &mut Client, method: &str, params: Value) -> Value {
+    match client.request(method, params.clone()) {
+        Err(error) => error,
+        Ok(value) => panic!("{method} unexpectedly accepted {params}: {value}"),
+    }
+}
+
+fn hold(world: &World, text: &str, output: &str) -> PiGate {
+    let gate = world.pi_gate(text);
+    let mut exchange = pi_text_exchange(text, output);
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(3, json!({"wait":gate.path()}));
+    world.expect_case("worker", vec![exchange]);
+    gate
+}
+
+fn settled(owner: &mut Client, agent: &str, turn: u32, text: &str) -> Value {
+    let mut result = Value::Null;
+    assert!(
+        wait(|| {
+            result = owner.ok(AGENTS_RESULT, json!({"id":agent}));
+            result["turn"] == turn && result["text"] == text
+        }),
+        "no turn {turn} for {agent}: {result}"
+    );
+    owner.idle(agent);
+    assert_eq!(result["status"], "done");
+    result
+}
+
+fn model_inputs(world: &World, id: &str, generation: u32) -> Vec<Value> {
+    fs::read_to_string(world.agent_dir(id).join(format!("events.{generation}.log")))
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<_> = line.splitn(4, '\t').collect();
+            if fields.get(1) != Some(&"i") {
+                return None;
+            }
+            let value: Value = serde_json::from_str(fields[3]).unwrap();
+            matches!(
+                value["type"].as_str(),
+                Some("prompt" | "steer" | "follow_up")
+            )
+            .then_some(value)
+        })
+        .collect()
+}
+
+#[test]
+fn owner_creation_is_atomic_exact_and_durable_without_replaying_discussion() {
+    const FIRST: &str = "  Review the export: Café!\n\nKeep spaces and line breaks.  ";
+    const SECOND: &str = "  Review the export: Café!\n\nKeep this project separate.  ";
+    const NEXT: &str = "/home/example/app is the location for our next question.";
+    let mut world = world("");
+    let mut owner = world.client();
+    let general = ensure_director(&mut owner);
+    let director = owner.id(DIRECTOR_CREATE, json!({"name":"Other director"}));
+    owner.idle(&director);
+    let mut bound = world.agent_client(&director);
+    let first = create_params(&director, 1, FIRST);
+    let query = status_params(&director, 1);
+    let version = "SELECT value FROM meta WHERE key='schema_version'";
+    assert_eq!(owner.ok(PROJECT_CREATE_STATUS, query.clone()), Value::Null);
+    reject(&mut bound, PROJECT_CREATE, first.clone());
+    reject(&mut bound, PROJECT_CREATE_STATUS, query.clone());
+    reject(
+        &mut owner,
+        PROJECT_CREATE,
+        create_params(&director, 3, "   \n"),
+    );
+    assert_eq!(
+        owner.ok(AGENTS_LIST, json!({})).as_array().unwrap().len(),
+        2
+    );
+    assert_ne!(
+        sql(&world, version),
+        json!([["4"]]),
+        "no durable create yet"
+    );
+
+    let first_gate = hold(&world, FIRST, "Private first conclusion.");
+    let second_gate = hold(&world, SECOND, "Private second conclusion.");
+    // Use independent owner connections: a retry racing the initial create
+    // returns the original receipt, not a second worker or a second prompt.
+    let barrier = Barrier::new(2);
+    let run = || {
+        let mut client = world.client();
+        barrier.wait();
+        client.ok(PROJECT_CREATE, first.clone())
+    };
+    let receipt = std::thread::scope(|scope| {
+        let initial = scope.spawn(run);
+        let retry = run();
+        assert_eq!(initial.join().unwrap(), retry);
+        retry
+    });
+    assert_eq!(receipt["directorId"], director);
+    assert_eq!(receipt["operationId"], operation(1));
+    assert_eq!(owner.ok(PROJECT_CREATE_STATUS, query.clone()), receipt);
+    assert_eq!(
+        owner.ok(PROJECT_CREATE_STATUS, status_params(&general, 1)),
+        Value::Null
+    );
+    reject(
+        &mut owner,
+        PROJECT_CREATE,
+        create_params(&director, 1, SECOND),
+    );
+    let another = owner.ok(PROJECT_CREATE, create_params(&director, 2, SECOND));
+    let lead = id(&receipt, "leadId");
+    let other = id(&another, "leadId");
+    assert_ne!(lead, other);
+    assert_ne!(receipt["name"], another["name"]);
+    for title in [&receipt["name"], &another["name"]] {
+        let title = title.as_str().unwrap();
+        assert!(
+            !title.is_empty() && title.chars().count() <= 96,
+            "{title:?}"
+        );
+        assert!(
+            !title
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '/' | '\\')),
+            "{title:?}"
+        );
+    }
+    let first_release = first_gate.wait_for_peer();
+    let second_release = second_gate.wait_for_peer();
+    let mut planner = world.agent_client(&lead);
+    for (method, request) in [
+        (AGENTS_GET, json!({"id":other})),
+        (AGENTS_SEND, send(&other, "Cross-project mutation")),
+        (AGENTS_RESULT, json!({"id":other})),
+        (AGENTS_WAIT, json!({"ids":[other],"timeoutMs":0})),
+        (PROJECT_CREATE_STATUS, query.clone()),
+    ] {
+        reject(&mut planner, method, request);
+    }
+    assert_eq!(
+        sql(&world, version),
+        json!([["4"]]),
+        "downgrade fence in durable registry"
+    );
+    let mut revisions = Vec::new();
+    for agent in [&lead, &other] {
+        let row = owner.row(agent);
+        let handling = authority(&mut owner, agent);
+        assert_eq!(row["parentId"], director);
+        assert_eq!(row["role"], "worker");
+        assert_eq!(row["lightweightNameRevision"], 1);
+        assert!(row["workspaceId"].is_null());
+        assert_eq!(handling["leadId"], *agent);
+        assert_eq!(handling["directorId"], director);
+        assert_eq!(handling["handler"], "owner");
+        assert_eq!(handling["revision"], 1);
+        assert_eq!(row["projectAuthority"], handling);
+        revisions.push(handling["revision"].as_u64().unwrap());
+        reject(
+            &mut bound,
+            AGENTS_SEND,
+            send(agent, "Bypass the owner hold"),
+        );
+    }
+    assert_eq!(
+        owner.ok(AGENTS_LIST, json!({})).as_array().unwrap().len(),
+        4
+    );
+    let initial = launch(&world, &lead, 1);
+    let independent = launch(&world, &other, 1);
+    assert_discussion(&initial, &director);
+    assert_discussion(&independent, &director);
+    assert_ne!(arg(&initial, "--session"), arg(&independent, "--session"));
+    first_release.release();
+    second_release.release();
+    for (agent, text, output) in [
+        (&lead, FIRST, "Private first conclusion."),
+        (&other, SECOND, "Private second conclusion."),
+    ] {
+        settled(&mut owner, agent, 1, output);
+        let input = model_inputs(&world, agent, 1);
+        assert_eq!(input.len(), 1, "{input:?}");
+        assert_eq!(input[0]["message"], text);
+        assert_eq!(input[0]["_meta"]["demi"]["origin"], "human");
+    }
+    assert_eq!(
+        bound.ok(AGENTS_WAIT, json!({"timeoutMs":0}))["deliveries"],
+        json!([])
+    );
+    assert!(model_inputs(&world, &general, 1).is_empty());
+    assert!(model_inputs(&world, &director, 1).is_empty());
+
+    let rename = json!({"directorId":director,"leadId":lead,"expectedNameRevision":1,"name":"Export research"});
+    reject(&mut bound, PROJECT_RENAME, rename.clone());
+    let renamed = owner.ok(PROJECT_RENAME, rename.clone());
+    assert_eq!(renamed["name"], "Export research");
+    assert_eq!(renamed["nameRevision"], 2);
+    let mut stale = rename;
+    stale["name"] = json!("Must not overwrite");
+    reject(&mut owner, PROJECT_RENAME, stale);
+    assert_eq!(owner.row(&lead)["name"], "Export research");
+    assert_eq!(authority(&mut owner, &lead)["revision"], revisions[0]);
+    assert_eq!(owner.row(&other)["lightweightNameRevision"], 1);
+    assert_eq!(authority(&mut owner, &other)["revision"], revisions[1]);
+
+    let denied = reject(&mut owner, ATTACH_BEGIN, json!({"id":lead,"force":true}));
+    assert!(
+        denied["message"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("workspace"),
+        "{denied}"
+    );
+    owner.ok(AGENTS_STOP, json!({"id":lead,"mode":"park"}));
+    owner.ok(AGENTS_STOP, json!({"id":other,"mode":"park"}));
+    world.assert_script_exit(&lead, 1);
+    world.assert_script_exit(&other, 1);
+    world.restart();
+    let mut owner = world.client();
+    assert_eq!(owner.ok(PROJECT_CREATE_STATUS, query), receipt);
+    assert_eq!(owner.ok(PROJECT_CREATE, first), receipt);
+    assert_eq!(owner.row(&lead)["lifecycle"]["state"], "parked");
+    assert_eq!(owner.row(&lead)["name"], "Export research");
+    reject(&mut owner, ATTACH_BEGIN, json!({"id":lead}));
+    assert!(!launch_receipt(&world, &lead, 2).exists());
+    assert!(!launch_receipt(&world, &other, 2).exists());
+
+    world.expect_prompt(NEXT, "Discussion continued without a workspace.");
+    owner.ok(AGENTS_SEND, send_held(&lead, revisions[0], NEXT));
+    settled(
+        &mut owner,
+        &lead,
+        2,
+        "Discussion continued without a workspace.",
+    );
+    let resumed = launch(&world, &lead, 2);
+    assert_discussion(&resumed, &director);
+    assert_eq!(arg(&resumed, "--session"), arg(&initial, "--session"));
+    assert_eq!(resumed["cwd"], initial["cwd"]);
+    let inputs = model_inputs(&world, &lead, 2);
+    assert_eq!(inputs.len(), 1, "no replay: {inputs:?}");
+    assert_eq!(inputs[0]["message"], NEXT);
+    owner.ok(AGENTS_STOP, json!({"id":lead,"mode":"park"}));
+    world.assert_script_exit(&lead, 2);
+    reject(&mut owner, AGENTS_REMOVE, json!({"id":other}));
+    assert_eq!(
+        owner.ok(PROJECT_CREATE_STATUS, status_params(&director, 2)),
+        another
+    );
+    assert_eq!(sql(&world, version), json!([["4"]]));
+}
+
+fn isolated(repo: &Path, task: &str, base: &str) -> Value {
+    json!({"role":"worker", "cwd":repo, "task":task, "workspace":{"kind":"isolated","base":base}})
+}
+
+fn commit(world: &World, repo: &Path, revset: &str) -> String {
+    world.jj(
+        repo,
+        &[
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            revset,
+            "-T",
+            "commit_id",
+        ],
+    )
+}
+
+fn assert_implementation(
+    world: &World,
+    row: &Value,
+    repo: &Path,
+    lead: &str,
+    base: &str,
+) -> PathBuf {
+    let child = id(row, "id");
+    assert_eq!(row["parentId"], lead);
+    assert_eq!(row["workspaceCreator"], child);
+    assert_eq!(row["workspaceProjectLead"], child);
+    assert_eq!(row["projectAuthority"]["leadId"], lead);
+    assert!(row["lightweightNameRevision"].is_null());
+    assert!(row["workspaceId"].is_string());
+    assert!(row["jjWorkspace"].is_string());
+    assert_eq!(row["workspaceBase"], base);
+    let path = fs::canonicalize(id(row, "cwd")).unwrap();
+    assert_ne!(path, fs::canonicalize(repo).unwrap());
+    assert!(
+        path.starts_with(fs::canonicalize(world.path("home/data/demi/workspaces")).unwrap()),
+        "{path:?}"
+    );
+    let witness = launch(world, &child, 1);
+    assert_eq!(witness["parent"], lead);
+    assert_eq!(witness["cwd"], json!(path));
+    assert_eq!(
+        witness["base"], base,
+        "exact JJ parent before the harness handled input"
+    );
+    assert!(
+        witness["marker"].is_null() || witness["marker"] == "",
+        "{witness}"
+    );
+    assert_eq!(arg(&witness, "--mcp").as_deref(), Some("fixture-only"));
+    for full in ["edit", "write", "bash", "dispatch"] {
+        assert!(
+            tools(&witness).contains(full),
+            "{full} unavailable: {witness}"
+        );
+    }
+    assert!(!tools(&witness).contains("request_workspace"));
+    path
+}
+
+#[test]
+fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch() {
+    const DISCUSS: &str = "Inspect options and explain the implementation plan.";
+    const IMPLEMENT: &str = "Update the export only in an isolated checkout.";
+    const CHILD_RESULT: &str = "The isolated implementation is ready.";
+    const NEXT: &str = "Check the alternate output as a follow-up.";
+    const NEXT_RESULT: &str = "The alternate output agrees.";
+    const RETURN_NOTE: &str = "Coordinate this project again; no publish.";
+    let world = world("");
+    let repo = world.init_repo("source", "seed.txt", "base\n", true);
+    let other_repo = world.init_repo("foreign", "seed.txt", "unrelated\n", true);
+    let main = commit(&world, &repo, "main");
+    assert_eq!(main.len(), 40);
+    let mut owner = world.client();
+    let director = ensure_director(&mut owner);
+    let gate = hold(&world, DISCUSS, "Private planning conclusion.");
+    let creation = owner.ok(PROJECT_CREATE, create_params(&director, 4, DISCUSS));
+    let lead = id(&creation, "leadId");
+    let release = gate.wait_for_peer();
+    let revision = authority(&mut owner, &lead)["revision"].as_u64().unwrap();
+    let mut planner = world.agent_client(&lead);
+    let mut bound_director = world.agent_client(&director);
+    let workspace_count = "SELECT COUNT(*) FROM workspaces";
+
+    let valid = isolated(&repo, IMPLEMENT, "main");
+    let nested = repo.join("archive/app");
+    fs::create_dir_all(&nested).unwrap();
+    let mut nested_request = valid.clone();
+    nested_request["cwd"] = json!(nested);
+    let refusal = reject(&mut planner, AGENTS_SPAWN, nested_request);
+    assert!(
+        refusal["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("exact JJ checkout root")),
+        "{refusal}"
+    );
+    for (field, value) in [
+        ("workspace", Value::Null),
+        ("workspace", json!({"kind":"shared"})),
+        ("cwd", json!("relative")),
+        ("cwd", json!(world.path("work"))),
+        ("cwd", json!(world.path("missing"))),
+        ("task", json!(" \n ")),
+        ("task", Value::Null),
+        ("role", json!("director")),
+        ("name", json!("not-the-native-tool")),
+        ("parentId", json!(director)),
+        ("origin", json!("human")),
+        ("harness", json!("pi")),
+        ("model", json!("fixture/alternate")),
+        ("thinking", json!("minimal")),
+        ("tools", json!("bash")),
+        ("mcp", json!({"kind":"inherit"})),
+        ("env", json!({"DEMI_LIGHTWEIGHT_LEAD":""})),
+        ("env", json!({"BASH_ENV":"/outside"})),
+        ("noQueue", json!(true)),
+        ("unexpected", json!("unknown launch field")),
+    ] {
+        let mut request = valid.clone();
+        request[field] = value;
+        reject(&mut planner, AGENTS_SPAWN, request);
+    }
+    let mut missing_cwd = valid.clone();
+    missing_cwd.as_object_mut().unwrap().remove("cwd");
+    reject(&mut planner, AGENTS_SPAWN, missing_cwd);
+    for base in ["", "missing_bookmark", "root()", "main | @"] {
+        reject(&mut planner, AGENTS_SPAWN, isolated(&repo, IMPLEMENT, base));
+    }
+    reject(
+        &mut planner,
+        AGENTS_SEND,
+        send(&director, "Route around owner"),
+    );
+    reject(&mut planner, AGENTS_RESULT, json!({"id":director}));
+    reject(
+        &mut planner,
+        AGENTS_WAIT,
+        json!({"ids":[director],"timeoutMs":0}),
+    );
+    reject(&mut planner, AGENTS_GET, json!({"id":director}));
+    reject(&mut owner, ATTACH_BEGIN, json!({"id":lead,"force":true}));
+    assert_eq!(sql(&world, workspace_count), json!([[0]]));
+    assert_eq!(
+        owner.ok(AGENTS_LIST, json!({})).as_array().unwrap().len(),
+        2
+    );
+
+    world.expect_prompt(IMPLEMENT, CHILD_RESULT);
+    let child = planner.id(AGENTS_SPAWN, valid.clone());
+    settled(&mut owner, &child, 1, CHILD_RESULT);
+    let child_row = owner.row(&child);
+    let path = assert_implementation(&world, &child_row, &repo, &lead, &main);
+    let delivery = planner.ok(AGENTS_WAIT, json!({"ids":[child],"timeoutMs":0}));
+    assert_eq!(delivery["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(delivery["deliveries"][0]["workerId"], child);
+    assert_eq!(delivery["deliveries"][0]["parentId"], lead);
+    assert_eq!(delivery["deliveries"][0]["text"], CHILD_RESULT);
+    assert_eq!(
+        bound_director.ok(AGENTS_WAIT, json!({"timeoutMs":0}))["deliveries"],
+        json!([])
+    );
+    let visible = planner.ok(AGENTS_LIST, json!({}));
+    assert_eq!(visible.as_array().unwrap().len(), 2, "{visible}");
+    assert_eq!(planner.row(&child)["id"], child);
+    reject(
+        &mut planner,
+        AGENTS_SPAWN,
+        isolated(&path, IMPLEMENT, "main"),
+    );
+    let mut join = valid;
+    join["workspace"] = json!({"kind":"join","workspace_id":child_row["workspaceId"]});
+    reject(&mut planner, AGENTS_SPAWN, join);
+
+    let mut implementer = world.agent_client(&child);
+    let request = json!({"role":"worker", "cwd":other_repo, "workspace":{"kind":"shared"}});
+    reject(&mut implementer, AGENTS_SPAWN, request);
+    let link = path.join("escape");
+    std::os::unix::fs::symlink(&other_repo, &link).unwrap();
+    let request = json!({"role":"worker", "cwd":link, "workspace":{"kind":"shared"}});
+    reject(&mut implementer, AGENTS_SPAWN, request);
+    fs::remove_file(link).unwrap();
+    assert_eq!(sql(&world, workspace_count), json!([[1]]));
+    assert_eq!(
+        owner.ok(AGENTS_LIST, json!({})).as_array().unwrap().len(),
+        3
+    );
+
+    // A placed worker retains ordinary nested dispatch inside its managed
+    // workspace, but the planner cannot navigate this grandchild's lane.
+    let nested = implementer.id(AGENTS_SPAWN, json!({"role":"worker", "cwd":path}));
+    let nested_row = owner.idle(&nested);
+    assert_eq!(nested_row["parentId"], child);
+    assert_eq!(nested_row["workspaceId"], child_row["workspaceId"]);
+    reject(
+        &mut planner,
+        AGENTS_SEND,
+        send(&nested, "Reach past implementer"),
+    );
+    reject(&mut planner, AGENTS_GET, json!({"id":nested}));
+    reject(&mut planner, AGENTS_RESULT, json!({"id":nested}));
+    reject(
+        &mut planner,
+        AGENTS_WAIT,
+        json!({"ids":[nested],"timeoutMs":0}),
+    );
+
+    let native = format_agent_message(&id(&creation, "name"), &AgentId(lead.clone()), NEXT);
+    world.expect_prompt(&native, NEXT_RESULT);
+    planner.ok(AGENTS_SEND, send(&child, NEXT));
+    settled(&mut owner, &child, 2, NEXT_RESULT);
+    assert_eq!(
+        planner.ok(AGENTS_RESULT, json!({"id":child}))["text"],
+        NEXT_RESULT
+    );
+    assert_eq!(
+        planner.ok(AGENTS_WAIT, json!({"timeoutMs":0}))["deliveries"][0]["text"],
+        NEXT_RESULT
+    );
+    assert_eq!(
+        model_inputs(&world, &child, 1).len(),
+        2,
+        "reuse, not redispatch"
+    );
+    assert!(!launch_receipt(&world, &child, 2).exists());
+
+    let handback = |n| {
+        json!({"leadId":lead,"directorId":director,"expectedRevision":revision,
+        "operationId":operation(n),"expectedOutcomeId":null,"note":RETURN_NOTE})
+    };
+    let blocked = owner.ok(PROJECT_HANDBACK, handback(5));
+    assert_eq!(blocked["disposition"]["status"], "refused", "{blocked}");
+    assert_eq!(authority(&mut owner, &lead)["handler"], "owner");
+    release.release();
+    settled(&mut owner, &lead, 1, "Private planning conclusion.");
+    let note = format!(
+        "Project handback confirmed. You coordinate lead {lead} again. No additional approval is implied.\n\nOwner's next instruction:\n{RETURN_NOTE}"
+    );
+    let mut exchange = pi_text_exchange(&note, "Handoff noted.");
+    exchange["expect"]["streamingBehavior"] = json!("followUp");
+    world.expect_case("director", vec![exchange]);
+    let returned = owner.ok(PROJECT_HANDBACK, handback(6));
+    assert_eq!(returned["disposition"]["status"], "applied", "{returned}");
+    settled(&mut owner, &director, 1, "Handoff noted.");
+    assert_eq!(authority(&mut owner, &lead)["handler"], "director");
+    assert_eq!(
+        owner.ok(PROJECT_CREATE_STATUS, status_params(&director, 4)),
+        creation,
+        "historical create receipt does not imply a current owner hold"
+    );
+    assert_eq!(
+        sql(&world, "SELECT value FROM meta WHERE key='schema_version'"),
+        json!([["4"]]),
+        "Handback does not lower the downgrade fence"
+    );
+    assert_eq!(
+        bound_director.ok(AGENTS_RESULT, json!({"id":lead})),
+        Value::Null
+    );
+    assert_eq!(
+        bound_director.ok(AGENTS_RESULT, json!({"id":child})),
+        Value::Null
+    );
+    assert_eq!(
+        bound_director.ok(AGENTS_WAIT, json!({"timeoutMs":0}))["deliveries"],
+        json!([])
+    );
+    assert_eq!(
+        model_inputs(&world, &director, 1).len(),
+        1,
+        "only explicit Handback note"
+    );
+    assert_eq!(
+        model_inputs(&world, &lead, 1).len(),
+        1,
+        "no synthetic planning continuation"
+    );
+    assert!(!launch_receipt(&world, &lead, 2).exists());
+    reject(&mut owner, ATTACH_BEGIN, json!({"id":lead}));
+}
+
+#[test]
+fn explicit_resume_of_parked_first_path_uses_no_command_catalogue() {
+    resume_first_path(false);
+}
+
+#[test]
+fn explicit_resume_of_unwritten_path_after_allocated_launch_uses_no_command_catalogue() {
+    resume_first_path(true);
+}
+
+fn resume_first_path(fail_first_launch: bool) {
+    const BLOCK: &str = "Hold the only worker slot.";
+    const OPEN: &str = "  /tmp/example with spaces\n\nPlan the change.  ";
+    let world = world("\n[limits]\nmax_running = 1\n");
+    let mut owner = world.client();
+    let director = ensure_director(&mut owner);
+    let gate = hold(&world, BLOCK, "Released the worker slot.");
+    let blocker = owner.id(
+        AGENTS_SPAWN,
+        json!({"role":"worker","cwd":world.path("."),"task":BLOCK}),
+    );
+    let release = gate.wait_for_peer();
+    owner.until(&blocker, "occupy the only worker slot", |row| {
+        row["status"] == "thinking"
+    });
+    let lead = id(
+        &owner.ok(PROJECT_CREATE, create_params(&director, 10, OPEN)),
+        "leadId",
+    );
+    assert_eq!(owner.row(&lead)["lifecycle"]["state"], "queued");
+    owner.ok(AGENTS_STOP, json!({"id":lead,"mode":"park"}));
+    let parked = owner.row(&lead);
+    assert_eq!(parked["lifecycle"]["state"], "parked");
+    assert_eq!(parked["held"], 1);
+    assert!(!launch_receipt(&world, &lead, 1).exists());
+    release.release();
+    settled(&mut owner, &blocker, 1, "Released the worker slot.");
+
+    let generation = if fail_first_launch {
+        // Opening the journal fails AFTER allocating generation 1, but
+        // before Pi gets a writer or a prompt. Remove only this obstruction.
+        let journal = world.agent_dir(&lead).join("events.1.log");
+        fs::create_dir_all(&journal).unwrap();
+        let error = reject(&mut owner, AGENTS_RESUME, json!({"id":lead}));
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("launch journal"),
+            "{error}"
+        );
+        let failed = owner.row(&lead);
+        assert_eq!(failed["lifecycle"]["state"], "failed");
+        assert_eq!(failed["held"], 1);
+        assert!(!launch_receipt(&world, &lead, 1).exists());
+        fs::remove_dir(journal).unwrap();
+        2
+    } else {
+        1
+    };
+    world.expect_prompt(OPEN, "Received the exact opening.");
+    owner.ok(AGENTS_RESUME, json!({"id":lead}));
+    settled(&mut owner, &lead, 1, "Received the exact opening.");
+    let input = model_inputs(&world, &lead, generation);
+    assert_eq!(input.len(), 1);
+    assert_eq!(input[0]["message"], OPEN);
+    assert_eq!(input[0]["_meta"]["demi"]["origin"], "human");
+    let journal = fs::read_to_string(
+        world
+            .agent_dir(&lead)
+            .join(format!("events.{generation}.log")),
+    )
+    .unwrap();
+    assert!(
+        !journal.lines().any(|line| {
+            let mut fields = line.splitn(4, '\t');
+            fields.nth(1) == Some("i")
+                && fields
+                    .nth(1)
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .is_some_and(|payload| payload["type"] == "get_commands")
+        }),
+        "verified opening should never consult the command catalogue: {journal}"
+    );
+}
+
+#[test]
+fn queued_implementation_does_not_start_until_exact_pin_and_path_are_admitted() {
+    const BLOCK: &str = "Hold the repository writer slot.";
+    const DISCUSS: &str = "Consider two isolated changes.";
+    const FAIL: &str = "Do not launch into an unverified pre-existing directory.";
+    const WORK: &str = "Start from the original bookmark commit.";
+    let world = world("\n[limits]\nwriters_per_repo = 1\n");
+    let repo = world.init_repo("queue", "seed.txt", "first base\n", true);
+    world.jj(
+        &repo,
+        &[
+            "config",
+            "set",
+            "--repo",
+            "revset-aliases.'trunk()'",
+            "main",
+        ],
+    );
+    let base = commit(&world, &repo, "main");
+    assert_eq!(commit(&world, &repo, "trunk()"), base);
+    let mut owner = world.client();
+    let director = ensure_director(&mut owner);
+    let lead_gate = hold(&world, DISCUSS, "Planning complete.");
+    let lead = id(
+        &owner.ok(PROJECT_CREATE, create_params(&director, 7, DISCUSS)),
+        "leadId",
+    );
+    let lead_release = lead_gate.wait_for_peer();
+    let blocker_gate = hold(&world, BLOCK, "Writer finished its turn.");
+    let blocker = owner.id(AGENTS_SPAWN, isolated(&repo, BLOCK, "main"));
+    let blocker_release = blocker_gate.wait_for_peer();
+    owner.until(&blocker, "hold the only repo writer slot", |row| {
+        row["lifecycle"]["state"] == "running" && row["status"] == "thinking"
+    });
+    let mut planner = world.agent_client(&lead);
+    world.expect_prompt(WORK, "Used the old exact pin.");
+    let fail = planner.id(AGENTS_SPAWN, isolated(&repo, FAIL, "main"));
+    let succeed = planner.id(
+        AGENTS_SPAWN,
+        json!({"role":"worker","task":WORK,"cwd":repo,"workspace":{"kind":"isolated"}}),
+    );
+    for child in [&fail, &succeed] {
+        let row = owner.row(child);
+        assert_eq!(row["lifecycle"]["state"], "queued");
+        assert_eq!(row["workspaceBase"], base);
+        assert!(
+            !Path::new(&id(&row, "cwd")).exists(),
+            "no allocation before admission: {row}"
+        );
+        assert!(!launch_receipt(&world, child, 1).exists());
+    }
+    let occupied = PathBuf::from(id(&owner.row(&fail), "cwd"));
+    fs::create_dir_all(&occupied).unwrap();
+    let keep = occupied.join("keep.txt");
+    fs::write(&keep, "do not delete\n").unwrap();
+    fs::write(repo.join("seed.txt"), "different base\n").unwrap();
+    world.jj(&repo, &["commit", "-m", "Move main after dispatch"]);
+    world.jj(&repo, &["bookmark", "set", "main", "-r", "@-"]);
+    assert_ne!(commit(&world, &repo, "main"), base);
+
+    blocker_release.release();
+    settled(&mut owner, &blocker, 1, "Writer finished its turn.");
+    let failed = owner.until(&fail, "refuse occupied isolated path", |row| {
+        row["lifecycle"]["state"] == "failed"
+    });
+    assert_eq!(failed["cwd"], json!(occupied));
+    assert_eq!(fs::read_to_string(keep).unwrap(), "do not delete\n");
+    assert!(failed["jjWorkspace"].is_null(), "{failed}");
+    assert!(
+        !launch_receipt(&world, &fail, 1).exists(),
+        "no launch in an unverified or fallback checkout"
+    );
+    assert!(!world.agent_dir(&fail).join("events.1.log").exists());
+    settled(&mut owner, &succeed, 1, "Used the old exact pin.");
+    let path = assert_implementation(&world, &owner.row(&succeed), &repo, &lead, &base);
+    assert_eq!(
+        fs::read_to_string(path.join("seed.txt")).unwrap(),
+        "first base\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("seed.txt")).unwrap(),
+        "different base\n"
+    );
+    assert_eq!(model_inputs(&world, &succeed, 1).len(), 1);
+    // Drain the one success route before releasing the planning exchange.
+    let delivery = planner.ok(AGENTS_WAIT, json!({"ids":[succeed],"timeoutMs":0}));
+    assert_eq!(delivery["deliveries"][0]["text"], "Used the old exact pin.");
+    lead_release.release();
+    settled(&mut owner, &lead, 1, "Planning complete.");
+}

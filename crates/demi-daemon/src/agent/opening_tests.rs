@@ -1,0 +1,224 @@
+use super::connected_actor::ConnectedActor;
+use super::*;
+use crate::daemon::test_support::{install_handle, lightweight_opening, scratch_daemon};
+
+const PATH_OPENING: &str = "  /tmp/example file\n\n  Plan with me.  ";
+
+#[tokio::test]
+async fn stop_ahead_of_promotion_keeps_exact_opening_and_fifo_followup() {
+    stop_ahead_of_promotion(false).await;
+}
+
+#[tokio::test]
+async fn stop_ahead_of_resume_promotion_keeps_opening_after_a_failed_generation() {
+    stop_ahead_of_promotion(true).await;
+}
+
+/// Hold the actor's mailbox so Stop is demonstrably in front of the drainer's
+/// command but neither has run yet. The forbidden fake harness panics on argv.
+async fn stop_ahead_of_promotion(failed_launch: bool) {
+    let (_tmp, d) = scratch_daemon();
+    let (rec, intent) = lightweight_opening(&d, "planning", PATH_OPENING);
+    let id = rec.id.clone();
+    if failed_launch {
+        let _gate = d.admission.lock().unwrap();
+        let seq = d.reg.reserve_opening(&id, &intent).unwrap().unwrap();
+        let claimed = d.reg.claim_opening(&id, seq).unwrap().unwrap();
+        d.reg.insert_launch(&id, 1).unwrap();
+        d.hold_unstarted(&rec, claimed, true).unwrap();
+        d.reg
+            .set_lifecycle(
+                &id,
+                &Lifecycle::Failed {
+                    message: "launch journal unavailable".into(),
+                },
+            )
+            .unwrap();
+        let mut resumed = LaunchIntent::default();
+        resumed.merge_held(d.reg.held_prompts(&id).unwrap());
+        d.reg.schedule(&id, None, Some(&resumed), true).unwrap();
+    }
+    let followup = "second owner text\n  ";
+    assert!(
+        d.add_queued_prompt(
+            &id,
+            Prompt {
+                text: followup.into(),
+                mode: SendMode::FollowUp,
+                origin: Origin::Human
+            }
+        )
+        .unwrap()
+    );
+    let mut handle = start(d.clone(), id.clone(), Boot::Dormant);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    handle.tx = tx.clone();
+    install_handle(&d, id.clone(), handle);
+    let (reply, receipt) = oneshot::channel();
+    tx.send(Cmd::Stop {
+        mode: StopMode::Kill,
+        reply,
+    })
+    .unwrap();
+    d.drain_queue();
+    assert_eq!(
+        d.reg.require_agent(&id).unwrap().lifecycle,
+        Lifecycle::Starting
+    );
+    assert!(d.reg.queue().unwrap().is_empty());
+    assert!(
+        !d.add_queued_prompt(
+            &id,
+            Prompt {
+                text: "too late".into(),
+                mode: SendMode::Auto,
+                origin: Origin::Human
+            }
+        )
+        .unwrap()
+    );
+    let mut actor = Actor::new(d.clone(), id.clone(), Arc::default());
+    actor.command(rx.try_recv().unwrap()).await;
+    receipt.await.unwrap().unwrap();
+    let admitted = rx.try_recv().unwrap();
+    assert!(matches!(admitted, Cmd::AdmittedOpening { .. }));
+    actor.command(admitted).await;
+    let held = d.reg.held_prompts(&id).unwrap();
+    assert_eq!(
+        held.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+        [PATH_OPENING, followup]
+    );
+    assert!(held.iter().all(|p| p.origin == Origin::Human));
+    assert_eq!(
+        d.reg.latest_launch(&id).unwrap().map(|l| l.n),
+        failed_launch.then_some(1)
+    );
+    assert!(
+        d.owner_row(&d.reg.require_agent(&id).unwrap())
+            .unwrap()
+            .held_recovery
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn shutdown_after_reservation_holds_it_without_claiming() {
+    let (_tmp, d) = scratch_daemon();
+    let (rec, intent) = lightweight_opening(&d, "planning", PATH_OPENING);
+    let seq = d.reg.reserve_opening(&rec.id, &intent).unwrap().unwrap();
+    d.begin_shutdown();
+    let mut actor = Actor::new(d.clone(), rec.id.clone(), Arc::default());
+    actor
+        .command(Cmd::AdmittedOpening {
+            seq,
+            boundary: None,
+        })
+        .await;
+    actor.shutdown().await;
+    assert_eq!(d.reg.held_prompts(&rec.id).unwrap()[0].text, PATH_OPENING);
+    assert!(d.reg.claim_opening(&rec.id, seq).unwrap().is_none());
+    assert!(d.reg.latest_launch(&rec.id).unwrap().is_none());
+    assert!(matches!(
+        d.reg.require_agent(&rec.id).unwrap().lifecycle,
+        Lifecycle::Failed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn closing_preserves_only_unwritten_human_opening_inputs_in_order() {
+    let slash = "/tmp/a second path";
+    let tail = "one last detail";
+    let prompt = |text: &str, origin| Prompt {
+        text: text.into(),
+        mode: SendMode::Auto,
+        origin,
+    };
+    for (index, phase) in [
+        "before staging",
+        "staged",
+        "possible write",
+        "all journaled",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut world = ConnectedActor::new(&format!("opening-{index}"));
+        let actor = &mut world.actor;
+        if phase == "before staging" {
+            actor.d.begin_shutdown();
+        }
+        actor.stage_project_opening(LaunchIntent {
+            prompt: Some(prompt(PATH_OPENING, Origin::Human)),
+            followups: vec![
+                prompt(slash, Origin::Human),
+                prompt("not owner text", Origin::Director),
+                prompt(tail, Origin::Human),
+            ],
+        });
+        if matches!(phase, "possible write" | "all journaled") {
+            actor.pump_staged_input();
+        }
+        if phase == "all journaled" {
+            actor
+                .control_response(
+                    "request-1".into(),
+                    Ok(demi_adapters::driver::ControlResponse::Commands(vec![])),
+                )
+                .await;
+            actor.pump_staged_input();
+        }
+        actor.d.begin_shutdown();
+        actor.abort_input("daemon is shutting down");
+        actor.abort_input("daemon is shutting down again");
+        let held = actor.d.reg.held_prompts(&actor.id).unwrap();
+        let texts: Vec<_> = held.iter().map(|p| p.text.as_str()).collect();
+        assert!(held.iter().all(|p| p.origin == Origin::Human));
+        if phase == "all journaled" {
+            assert!(held.is_empty());
+        } else if phase == "possible write" {
+            // The original prompt was journaled; the read-only catalogue
+            // command being journaled cannot consume its followup text.
+            assert_eq!(texts, [slash, tail]);
+            assert!(actor.awaiting_input);
+            assert!(
+                world
+                    .encoded
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|cmd| matches!(cmd, HarnessCommand::GetCommands))
+            );
+        } else {
+            assert_eq!(
+                texts,
+                [PATH_OPENING, slash, tail],
+                "{phase}: save exactly once in FIFO order"
+            );
+            assert!(!actor.awaiting_input);
+            assert!(
+                crate::journal::read_log(&world.journal, 0)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn opening_path_is_staged_as_prompt_without_waiting_for_catalogue() {
+    let mut world = ConnectedActor::new("opening-path");
+    world.actor.stage_project_opening(LaunchIntent {
+        prompt: Some(Prompt {
+            text: PATH_OPENING.into(),
+            mode: SendMode::Auto,
+            origin: Origin::Human,
+        }),
+        followups: vec![],
+    });
+    world.actor.pump_staged_input();
+    let encoded = world.encoded.lock().unwrap();
+    assert!(
+        matches!(encoded.as_slice(), [HarnessCommand::Send { text, mode: SendMode::Auto, origin: Origin::Human }] if text == PATH_OPENING)
+    );
+    assert!(world.actor.awaiting_input);
+}

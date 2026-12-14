@@ -102,6 +102,14 @@ fn issue_summary<'a>(origins: impl Iterator<Item = (&'a RecoveryOrigin, bool)>) 
                 "model scope unavailable",
                 "Read the model picker failure in Issue details.",
             ),
+            RecoveryOrigin::ProjectCreate(..) => (
+                "project start not confirmed",
+                "Check start from the original director’s Project Desk. Demi does not retry it.",
+            ),
+            RecoveryOrigin::HeldRecovery(..) => (
+                "held recovery not confirmed",
+                "Choose Check held recovery in the exact lead’s Overview. Demi does not retry it.",
+            ),
             RecoveryOrigin::TopicSend(..) => (
                 "discussion send not confirmed",
                 "Check the exact topic’s history. Demi does not retry it.",

@@ -4017,13 +4017,18 @@ fn choose_project_chat(terminal: &mut TuiPty, name: &str) {
     });
     let x = project_pill(terminal).unwrap();
     terminal.send(format!("\x1b[<0;{x};1M\x1b[<0;{x};1m").as_bytes());
+    let desk_heading = |t: &TuiPty| {
+        t.screen_rows()
+            .iter()
+            .any(|row| row.starts_with("Project desk ") && row.trim_end().ends_with("Esc back"))
+    };
     terminal.wait_for(
         &format!("Project desk row for {name} and open action"),
         WAIT,
         |t| {
-            t.shown("Project desk")
+            desk_heading(t)
                 && t.shown("Enter open")
-                && t.screen_rows().iter().any(|row| matches_row(row))
+                && t.screen_rows().iter().any(|r| matches_row(r))
         },
     );
     // Move the keyboard selection toward that witness and wait for each
@@ -4046,8 +4051,7 @@ fn choose_project_chat(terminal: &mut TuiPty, name: &str) {
     terminal.send(b"\r");
     let overview = format!("{name} / Overview");
     terminal.wait_for("chat or its exact project overview", WAIT, |t| {
-        (addressed_to(t, name) && !t.shown("Enter open"))
-            || (t.shown(&overview) && t.shown("l lead"))
+        (addressed_to(t, name) && !desk_heading(t)) || (t.shown(&overview) && t.shown("l lead"))
     });
     if terminal.shown(&overview) {
         terminal.send(b"l");

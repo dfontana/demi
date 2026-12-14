@@ -87,7 +87,9 @@ impl Cmd {
         let panel_ok = PanelGate::Allow;
         match self {
             // A trusted launch reservation is executed before either fence.
-            Self::Admitted { .. } => Policy::new(Allow, panel_ok, Unsupported),
+            Self::Admitted { .. } | Self::AdmittedOpening { .. } => {
+                Policy::new(Allow, panel_ok, Unsupported)
+            }
             // Panel dispatch itself considers the fence according to query kind.
             Self::Panel { .. } => {
                 Policy::new(AttachGate::PanelUnavailable, panel_ok, Unsupported).passive()
@@ -128,6 +130,7 @@ impl Cmd {
             | Self::SendTopic { .. }
             | Self::SendDirectorTopic { .. }
             | Self::Dequeue { .. }
+            | Self::RecoverHeld { .. }
             | Self::Configure { .. }
             | Self::Control { .. }
             | Self::Deliver { .. } => Policy::new(lease, fenced, Unsupported),
@@ -199,6 +202,9 @@ impl Cmd {
                 let _ = reply.send(Err(super::topics::TopicSendError::Refused(reason.into())));
             }
             Self::Interrupt { reply } | Self::Dequeue { reply } => reply_error(reply, reason),
+            Self::RecoverHeld { reply, .. } => {
+                let _ = reply.send(Err(reason.into()));
+            }
             Self::Deliver { reply, .. }
             | Self::RetireDirector { reply }
             | Self::Respond { reply, .. }
@@ -238,7 +244,7 @@ impl Actor {
     }
 
     pub(super) async fn command(&mut self, envelope: Cmd) {
-        let (c, guarded, mut rejected) = match envelope {
+        let (c, guarded, rejected) = match envelope {
             Cmd::Rpc {
                 command,
                 require_eligible,
@@ -253,16 +259,44 @@ impl Actor {
                 .send(AdmissionRejection::Skipped(reason));
             return;
         }
-        if let Cmd::Admitted { intent, boundary } = c {
+        use super::launch::LaunchPrompts;
+        let (intent, boundary, prompts) = match c {
+            Cmd::Admitted { intent, boundary } => (Some(intent), boundary, LaunchPrompts::All),
+            Cmd::AdmittedOpening { seq, boundary } => {
+                let claimed = {
+                    let _gate = self.d.admission.lock().unwrap();
+                    if self.d.closing() {
+                        return;
+                    }
+                    self.d.reg.claim_opening(&self.id, seq)
+                };
+                let intent = match claimed {
+                    Ok(intent) => intent,
+                    // No committed claim means Stop/reconcile can still hold the input.
+                    Err(e) => {
+                        eprintln!("demid: {}: could not claim project opening: {e}", self.id);
+                        return;
+                    }
+                };
+                (intent, boundary, LaunchPrompts::Opening)
+            }
+            c => return self.command_admitted(c, policy, guarded, rejected).await,
+        };
+        if let Some(intent) = intent {
             self.launch_coordination = boundary;
-            if let Err(e) = self
-                .execute_launch(intent, super::launch::LaunchPrompts::All)
-                .await
-            {
+            if let Err(e) = self.execute_launch(intent, prompts).await {
                 self.fail(e);
             }
-            return;
         }
+    }
+
+    async fn command_admitted(
+        &mut self,
+        c: Cmd,
+        policy: Policy,
+        guarded: bool,
+        mut rejected: Option<oneshot::Sender<AdmissionRejection>>,
+    ) {
         // Even refused control work breaks continuous idleness; a Tree skip
         // or passive transcript/panel traffic does not.
         if !policy.passive {

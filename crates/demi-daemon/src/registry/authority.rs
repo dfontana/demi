@@ -407,7 +407,8 @@ impl Registry {
                 if authority.handler == ProjectHandler::Owner {
                     // An older demid must not reopen and ignore a live or
                     // historical authority boundary.
-                    tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version'", [SCHEMA_VERSION])?;
+                    // Newer schemas may enforce additional launch policy.
+                    tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value=?2", [SCHEMA_VERSION, super::SCHEMA_VERSION])?;
                     tx.execute("UPDATE project_transfers SET note_state='unconfirmed',note=NULL
                         WHERE lead_id=?1 AND note_state='queued'", [&lead.0])?;
                     tx.execute("UPDATE project_answer_notes SET note_state='unconfirmed',note=NULL

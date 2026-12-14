@@ -29,6 +29,15 @@ pub(super) struct StashTarget {
     visit: u64,
 }
 
+pub(super) fn is_prompt_stash_key(key: KeyEvent) -> bool {
+    let alt = KeyModifiers::ALT;
+    // Legacy Alt+Shift+S and kitty alternate key reports.
+    matches!(key.code, CrosstermKeyCode::Char('s' | 'S'))
+        && (key.modifiers == (alt | KeyModifiers::CONTROL)
+            || key.modifiers == (alt | KeyModifiers::SHIFT)
+            || (key.code == CrosstermKeyCode::Char('S') && key.modifiers == alt))
+}
+
 fn is_shortcut_press(key: KeyEvent) -> bool {
     key.kind == KeyEventKind::Press && key.modifiers.is_empty()
 }
@@ -171,7 +180,7 @@ impl App {
         if self.try_open_context_help(key) {
             return;
         }
-        if self.active_topic_key(key) {
+        if self.active_topic_key(key) || self.topic_read_only() {
             return;
         }
         let focus = self.focus;
@@ -323,7 +332,9 @@ impl App {
                         if menu == LeaderMenu::Project {
                             self.key_leave_project_command_target();
                         }
-                        if self.review_letter(self.input_owner()) == Some(key.code) {
+                        if self.review_letter(self.input_owner()) == Some(key.code)
+                            || (action == LeaderAction::StartProject && self.project_prompt_page())
+                        {
                             self.review_suffix_down = Some(key.code);
                         }
                         return result;
@@ -351,6 +362,9 @@ impl App {
     }
 
     pub(super) fn global_shortcuts_available(&self) -> bool {
+        if self.project_prompt_page() {
+            return self.project_prompt_shortcuts();
+        }
         if self.key_desk_is_open() {
             return !self.key_desk_topic_entry_active();
         }
@@ -426,6 +440,11 @@ impl App {
         {
             if self.topic_id().is_some() {
                 self.notice(Severity::Info, "Review the director’s queue in General");
+                return true;
+            }
+            if let Some(id) = self.selected.clone()
+                && self.route_recover_held(&id, key.kind == KeyEventKind::Press)
+            {
                 return true;
             }
             match self.selected.clone() {
@@ -804,9 +823,36 @@ impl App {
                     | A::Notice
             );
         }
+        if self.project_prompt_page() {
+            return matches!(
+                action,
+                A::Quit | A::Issues | A::Open(LeaderMenu::Chat) | A::Stash | A::Notice
+            );
+        }
+        if self.topic_read_only() {
+            return matches!(
+                action,
+                A::Desk
+                    | A::Directors
+                    | A::Updates
+                    | A::Inbox
+                    | A::Issues
+                    | A::Quit
+                    | A::Open(LeaderMenu::Chat)
+                    | A::Notice
+                    | A::Latest
+            );
+        }
         match action {
             A::ToggleActivity => self.topic_id().is_none() && !self.key_desk_is_open(),
-            A::StartTopic => self.can_start_general_topic(),
+            A::StartProject => self.can_start_project_from_general(),
+            A::NewTopic
+                if self
+                    .key_project_target()
+                    .is_some_and(|id| !self.project_accepts_director_discussion(&id)) =>
+            {
+                false
+            }
             A::WorkDirectly | A::SetAside if self.key_owner_handles_project() => false,
             A::HandBack => self.key_owner_handles_project(),
             A::CheckHandler => self.key_project_status_label().is_some(),
@@ -834,7 +880,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|leader| leader.notice.is_some()),
             A::ToggleActivity => self.chat_presentation_available(),
-            A::StartTopic => self.can_start_general_topic(),
+            A::StartProject => self.can_start_project_from_general(),
             A::Identity | A::Active => addressed && self.key_integrated_action_available(action),
             A::Model | A::Thinking => addressed && current && !self.mutation_pending(),
             A::Mcp => {
@@ -870,7 +916,7 @@ impl App {
             }
             A::Issues => self.open_issues(),
             A::ToggleActivity => self.toggle_chat(),
-            A::StartTopic => self.start_director_discussion(None),
+            A::StartProject => self.open_project_prompt(),
             A::Quit => self.key_open_exit(),
             A::Latest => {
                 if !self.jump_topic_to_latest() {
@@ -967,7 +1013,15 @@ impl App {
     }
 
     fn stash_key_target(&self) -> Option<StashTarget> {
-        if !self.has_addressed_chat()
+        if let Some((root, visit)) = self.project_prompt_stash_scope() {
+            return Some(StashTarget {
+                scope: DraftScope::NewProject(root),
+                revision: 0,
+                visit,
+            });
+        }
+        if self.topic_read_only()
+            || !self.has_addressed_chat()
             || !self.key_chat_controls_visible()
             || self.editor_agent != self.selected
         {
@@ -981,25 +1035,17 @@ impl App {
     }
 
     fn toggle_stash_key(&mut self, target: Option<StashTarget>) {
-        if self.input_owner() != InputOwner::Pane
-            || target.is_none()
-            || target != self.stash_key_target()
-        {
+        if target.is_none() || target != self.stash_key_target() {
             self.notice(Severity::Warning, "Draft context changed; stash cancelled");
-        } else {
+        } else if self.input_owner() == InputOwner::Desk && self.project_prompt_page() {
+            self.stash_project_prompt();
+        } else if self.input_owner() == InputOwner::Pane {
             self.stash_current_prompt();
         }
     }
 
     fn route_prompt_stash(&mut self, key: KeyEvent) -> bool {
-        let alt = KeyModifiers::ALT;
-        // Legacy Alt+Shift+S and kitty alternate keys can arrive as uppercase
-        // S; crossterm drops the explicit Shift bit for kitty's alternate code.
-        if !matches!(key.code, CrosstermKeyCode::Char('s' | 'S'))
-            || !(key.modifiers == (alt | KeyModifiers::CONTROL)
-                || key.modifiers == (alt | KeyModifiers::SHIFT)
-                || (key.code == CrosstermKeyCode::Char('S') && key.modifiers == alt))
-        {
+        if !is_prompt_stash_key(key) {
             return false;
         }
         // Modifier alias for the immediate operation from the composer;
@@ -1179,7 +1225,8 @@ impl App {
                 }
                 // `/model ` or `/thinking `: open the picker as soon as the
                 // space is typed; esc keeps the draft for typed arguments.
-                if text.strip_suffix(' ') == Some(before.as_str())
+                if self.slash_catalog_supported(&id)
+                    && text.strip_suffix(' ') == Some(before.as_str())
                     && self.editor.is_inserting()
                     && let Some(name) = text.strip_prefix('/').and_then(|t| t.strip_suffix(' '))
                     && !name.contains(char::is_whitespace)
@@ -1259,6 +1306,9 @@ impl App {
             self.notice(Severity::Warning, NO_AGENT_SELECTED);
             return true;
         };
+        if !self.slash_catalog_supported(&id) {
+            return false;
+        }
         let Some(commands) = self.commands.get(&id) else {
             self.request_catalog();
             self.dirty = true;
@@ -1291,15 +1341,20 @@ impl App {
         submission.authority_checked = true;
         let text = &submission.text;
         let id = &submission.id;
+        let catalog_supported = self.slash_catalog_supported(id);
         if text.trim_start().starts_with('!') {
             self.notice(
                 Severity::Warning,
-                "Pi shell commands are attach-only; use `space a a`",
+                if catalog_supported {
+                    "Pi shell commands are attach-only; use `space a a`"
+                } else {
+                    "Shell commands are unavailable on the discussion lead"
+                },
             );
             self.dirty = true;
             return;
         }
-        let slash = if let Some((name, arguments)) = slash_parts(text) {
+        let slash = if catalog_supported && let Some((name, arguments)) = slash_parts(text) {
             let Some(commands) = self.commands.get(id) else {
                 if !self.request_catalog() {
                     self.slash_submission_not_attempted("host worker unavailable");
@@ -1494,6 +1549,9 @@ impl App {
     /// Focus the input ready to type, as `i` promises: an input left in
     /// Normal or Select mode is put back in Insert, as Helix's `i` would.
     pub(super) fn focus_input(&mut self) {
+        if self.topic_read_only() {
+            return;
+        }
         self.focus = Focus::Input;
         if !self.editor.is_inserting() {
             self.editor.handle_key(KeyEvent::new(
@@ -1665,7 +1723,11 @@ impl App {
         if body.chars().any(char::is_whitespace) {
             return None;
         }
-        let commands = self.commands.get(self.selected.as_ref()?)?;
+        let id = self.selected.as_ref()?;
+        if !self.slash_catalog_supported(id) {
+            return None;
+        }
+        let commands = self.commands.get(id)?;
         let mut matches: Vec<_> = commands
             .iter()
             .filter(|command| command.name.starts_with(body))
@@ -1748,7 +1810,7 @@ impl App {
             .filter(|_| agent.role == Role::Director);
         let cwd = launch.unwrap_or(&agent.cwd);
         let text = self.editor.text();
-        if is_slash_command_prefix(&text) {
+        if self.slash_catalog_supported(selected) && is_slash_command_prefix(&text) {
             return None;
         }
         // A recalled message is resent as it was until the owner edits it.

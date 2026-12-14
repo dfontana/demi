@@ -1,5 +1,7 @@
 //! One serialized admission gate for dispatch, relaunch and attach. Queued
 //! intents are durable; admission discards the intent before external work.
+//! A lightweight project's opening stays durable through the reservation
+//! so that Stop can win before the actor claims it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -258,11 +260,16 @@ impl Daemon {
                 } else {
                     None
                 };
-                self.reg.clear_admission(&id, &Lifecycle::Starting)?;
                 let handle = self.handle(&id)?;
+                let command = if let Some(seq) = self.reg.reserve_opening(&id, &intent)? {
+                    Cmd::AdmittedOpening { seq, boundary }
+                } else {
+                    self.reg.clear_admission(&id, &Lifecycle::Starting)?;
+                    Cmd::Admitted { intent, boundary }
+                };
                 handle
                     .tx
-                    .send(Cmd::Admitted { intent, boundary })
+                    .send(command)
                     .map_err(|_| "agent task ended".to_owned())?;
                 self.publish_row(&id);
             }
@@ -286,10 +293,12 @@ impl Daemon {
         } else {
             Lifecycle::Parked { auto: None }
         };
-        if let Some(intent) = self.queued_intent(id)? {
-            self.hold_unstarted(&rec, intent, false)?;
+        if !self.reg.hold_opening(id, &rec.lifecycle, &lifecycle)? {
+            if let Some(intent) = self.queued_intent(id)? {
+                self.hold_unstarted(&rec, intent, false)?;
+            }
+            self.reg.clear_admission(id, &lifecycle)?;
         }
-        self.reg.clear_admission(id, &lifecycle)?;
         self.publish_row(id);
         Ok(true)
     }

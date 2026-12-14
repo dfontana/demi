@@ -43,7 +43,7 @@ impl Actor {
         // Intent is committed before interrupt, stdin close, or zmx spawn.
         let dir = self.d.cfg.paths.agent_dir(&self.id);
         let committed = crate::util::private_dirs(&dir)
-            .and_then(|()| attach::argv(&self.d.cfg, &rec, false).map(|_| ()))
+            .and_then(|()| attach::argv(&self.d.cfg, &rec, false, false).map(|_| ()))
             .and_then(|()| {
                 self.attach.lease = Some(Lease::new(&self.d.cfg, &rec, force));
                 self.save_attach().inspect_err(|_| self.attach.lease = None)
@@ -73,10 +73,13 @@ impl Actor {
     /// committed lease.
     async fn attach_admit(&mut self) -> std::result::Result<Admit, AttachBeginError> {
         use AttachBeginError::NotAdmitted;
+        let rec = self.record().map_err(NotAdmitted)?;
+        if attach::lightweight_profile(&self.d, &rec).map_err(NotAdmitted)? {
+            return Err(NotAdmitted(attach::LIGHTWEIGHT_ATTACH_REFUSAL.into()));
+        }
         let agent_id = self.id.0.clone();
         if let Some(l) = &self.attach.lease {
             if l.status.state == LeaseState::Attached {
-                let rec = self.record().map_err(NotAdmitted)?;
                 return Ok(Admit::Reply(l.result(&self.d.cfg, &rec)));
             }
             if l.active() {
@@ -96,7 +99,6 @@ impl Actor {
         if self.stopping.is_some() {
             return Err(NotAdmitted("agent is stopping".into()));
         }
-        let rec = self.record().map_err(NotAdmitted)?;
         // Refuse every failed agent (send/resume refuse only a failed
         // workspace and otherwise relaunch): a failed attach would turn it
         // into a parked one and erase why it failed.

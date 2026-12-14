@@ -44,6 +44,7 @@ fn topic_tag(id: &TopicId) -> String {
 pub(in crate::app) enum DraftScope {
     Chat(AgentId),
     Topic(AgentId, TopicId),
+    NewProject(AgentId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,6 +350,15 @@ impl App {
         .then_some(topic)
     }
 
+    pub(in crate::app) fn topic_read_only(&self) -> bool {
+        self.active_topic().is_some_and(|topic| {
+            topic
+                .lead
+                .as_ref()
+                .is_none_or(|lead| !self.project_accepts_director_discussion(lead))
+        })
+    }
+
     pub(in crate::app) fn topic_id(&self) -> Option<&TopicId> {
         self.active_topic().map(|topic| &topic.id)
     }
@@ -371,6 +381,7 @@ impl App {
         match self.current_prompt_scope()? {
             DraftScope::Chat(id) => self.prompt_stashes.get(&id),
             DraftScope::Topic(_, id) => self.desk.topics.stashes.get(&id),
+            DraftScope::NewProject(_) => None,
         }
     }
 
@@ -440,6 +451,7 @@ impl App {
             DraftScope::Topic(_, id) => {
                 toggle(self.desk.topics.stashes.entry(id), &mut self.editor)
             }
+            DraftScope::NewProject(_) => return,
         };
         if let Err((severity, message)) = result {
             self.notice(severity, message);
@@ -569,7 +581,11 @@ impl App {
                 Row::new(
                     RowId::Topic(topic.id.clone()),
                     safe_inline(&topic.title),
-                    format!("Topic {}", topic_tag(&topic.id)),
+                    if self.project_accepts_director_discussion(lead) {
+                        format!("Topic {}", topic_tag(&topic.id))
+                    } else {
+                        "Read only".into()
+                    },
                     if self.topic_draft_present(&topic.id) {
                         "Topic draft held"
                     } else if self.desk.topics.stashes.contains_key(&topic.id) {
@@ -609,6 +625,9 @@ impl App {
     }
 
     pub(super) fn topic_overview_line(&self, lead: &AgentId) -> &'static str {
+        if !self.project_accepts_director_discussion(lead) {
+            return "Discuss in the lead chat";
+        }
         if self.director_topics_available() {
             return self.director_topics_status(Some(lead));
         }
@@ -648,8 +667,12 @@ impl App {
         let Some(lead) = self.desk_project_target() else {
             return;
         };
+        if !self.project_accepts_director_discussion(&lead) {
+            self.notice(Severity::Info, "Discuss in the lead chat · l lead");
+            return;
+        }
         if self.director_topics_available() {
-            self.start_director_discussion(Some(lead));
+            self.start_director_discussion(lead);
         } else {
             self.desk_open(Page::NewTopic(lead), None, true);
             self.clear_topic_subject();
@@ -777,6 +800,9 @@ impl App {
     }
 
     fn create_desk_topic(&mut self, lead: &AgentId) {
+        if !self.project_accepts_director_discussion(lead) {
+            return;
+        }
         let Some(scope) = self.topic_scope_for(lead) else {
             return;
         };
@@ -1139,6 +1165,9 @@ impl App {
     }
 
     fn submit_topic(&mut self, topic: ActiveTopic) {
+        if self.topic_read_only() {
+            return;
+        }
         let text = self.editor.text();
         if text.trim().is_empty() || text.len() > MAX_TOPIC_TEXT_BYTES {
             self.notice(
@@ -1446,14 +1475,13 @@ impl App {
             || topic.subject.clone(),
             |lead| format!("{} / {}", self.desk_agent_label(lead, 20), topic.subject),
         );
-        self.desk_line(
-            frame,
-            take_rows(&mut area, 1),
-            &title,
-            &format!("Topic {}", topic_tag(&topic.id)),
-            false,
-            None,
-        );
+        let read_only = self.topic_read_only();
+        let badge = if read_only {
+            "Read only".into()
+        } else {
+            format!("Topic {}", topic_tag(&topic.id))
+        };
+        self.desk_line(frame, take_rows(&mut area, 1), &title, &badge, false, None);
         let mut painted_decision = None;
         if area.height > 4 {
             let decisions = topic.lead.as_ref().map_or_else(Vec::new, |lead| {
@@ -1476,14 +1504,12 @@ impl App {
                     Rect::new(part.right() - width, part.y, width, 1),
                 ));
             }
-            self.desk_line(
-                frame,
-                part,
-                &format!("To {root_name} · same session"),
-                &label,
-                false,
-                None,
-            );
+            let address = if read_only {
+                format!("History with {root_name}")
+            } else {
+                format!("To {root_name} · same session")
+            };
+            self.desk_line(frame, part, &address, &label, false, None);
         }
         if area.is_empty() {
             return true;

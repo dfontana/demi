@@ -12,14 +12,16 @@ export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<voi
   if (!agentId || !socketPath) return;
 
   // Pi supplies TypeBox. Resolve schemas before binding any session hooks.
-  const { registerDemiTools } = await import("./tools.ts");
+  const { registerDemiTools, registerLightweightGate } = await import("./tools.ts");
+  const lightweightLead = process.env.DEMI_LIGHTWEIGHT_LEAD === "1";
+  if (lightweightLead) registerLightweightGate(pi);
   const rawLaunch = process.env.DEMI_PANEL_LAUNCH;
   const launch = rawLaunch && /^[1-9][0-9]{0,9}$/.test(rawLaunch) ? Number(rawLaunch) : undefined;
   let closed = false;
   let rpcSession: ExtensionContext | undefined;
-  const client = createBridgeClient({ socketPath, agentId, panelLaunch: () => rpcSession ? launch : undefined,
+  const client = createBridgeClient({ socketPath, agentId, panelLaunch: () => !lightweightLead && rpcSession ? launch : undefined,
     log: (message) => process.stderr.write(`${message}\n`) });
-  if (validPanelLaunch(launch)) registerNativePanels(pi, client, launch);
+  if (!lightweightLead && validPanelLaunch(launch)) registerNativePanels(pi, client, launch);
   const role = process.env.DEMI_ROLE;
   registerProjectOrigin(pi, role === "director" || role === "worker");
   pi.on("session_start", (_event, ctx) => {
@@ -40,6 +42,6 @@ export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<voi
   });
   registerRolePrompt(pi, process.env, agentId, (id, deadline) =>
     client.callWith(method.AGENTS_GET, { id }, { deadline }).then(({ row }) => row));
-  registerDemiTools(pi, client, role === "director", process.env.DEMI_ARTIFACT_STAGE);
+  registerDemiTools(pi, client, role === "director", process.env.DEMI_ARTIFACT_STAGE, lightweightLead);
   registerAckedPush(pi, client);
 }

@@ -51,6 +51,11 @@ impl App {
             .or_else(|| self.key_unrooted_target())
     }
 
+    pub(super) fn key_workspace_target(&self) -> Option<AgentId> {
+        self.desk_implementation_target()
+            .or_else(|| self.key_project_target())
+    }
+
     pub(super) fn key_direct_scope(&self) -> Option<(String, String)> {
         self.direct_leader_scope()
     }
@@ -88,7 +93,12 @@ impl App {
         match action {
             A::Desk => self.has_projects_control(),
             A::Updates | A::SetAsideList => self.desk_root().is_some(),
-            A::NewTopic => self.link.connected && self.desk_project_target().is_some(),
+            A::NewTopic => {
+                self.link.connected
+                    && self
+                        .desk_project_target()
+                        .is_some_and(|lead| self.project_accepts_director_discussion(&lead))
+            }
             A::SetAside => self
                 .desk_project_target()
                 .and_then(|id| self.direct_ready_authority(&id))
@@ -98,7 +108,9 @@ impl App {
             A::CheckHandler => self.key_project_status_label().is_some(),
             A::LookAtLead => self.desk_project_target().is_some(),
             A::Identity | A::Active => self.chat_detail_available(),
-            A::Workspace => self.key_project_target().is_some(),
+            A::Workspace => self
+                .key_workspace_target()
+                .is_some_and(|id| self.project_accepts_director_discussion(&id)),
             _ => unreachable!("not an integrated leader action"),
         }
     }
@@ -111,6 +123,7 @@ impl App {
         self.agents.iter().any(|row| {
             Some(&row.id) == self.selected.as_ref()
                 && row.harness == HarnessId::Pi
+                && row.lightweight_name_revision.is_none()
                 && row.lifecycle == Lifecycle::Running
         })
     }
@@ -157,7 +170,7 @@ impl App {
     pub(super) fn key_project_reader_available(&self, action: LeaderAction) -> bool {
         match action {
             LeaderAction::Review => self
-                .key_project_target()
+                .key_workspace_target()
                 .and_then(|id| self.review_workspace(&id))
                 .is_some(),
             LeaderAction::Artifacts => self.key_artifacts_target().is_some(),
@@ -168,7 +181,7 @@ impl App {
     pub(super) fn key_project_reader(&mut self, action: LeaderAction) -> Option<HostAction> {
         match action {
             LeaderAction::Review => {
-                let id = self.key_project_target()?;
+                let id = self.key_workspace_target()?;
                 self.open_project_external_review(&id)
             }
             LeaderAction::Artifacts => {
@@ -234,7 +247,9 @@ impl App {
             A::Identity => self.open_identity_usage(),
             A::Active => self.open_active_tree(),
             A::Workspace => {
-                if let Some(lead) = self.key_project_target() {
+                if let Some(lead) = self.key_workspace_target()
+                    && self.project_accepts_director_discussion(&lead)
+                {
                     self.open_workspace_identity(&lead);
                 }
             }

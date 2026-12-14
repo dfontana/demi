@@ -163,9 +163,45 @@ pub(crate) fn revoke(cfg: &Config, id: &AgentId, lease: &Lease) -> Result<Return
     Ok(outcome)
 }
 
+pub(crate) const LIGHTWEIGHT_ATTACH_REFUSAL: &str = "a lightweight planning lead has no workspace; attach to a placed implementation worker instead";
+
+/// Resolve the durable loadout for every writer generation. The reserved
+/// planning cwd alone never grants authority or loads the ordinary profile.
+pub(crate) fn lightweight_profile(d: &Daemon, rec: &AgentRecord) -> Result<bool> {
+    let planning = d.cfg.paths.agent_dir(&rec.id).join("planning");
+    let marked = d.reg.is_lightweight_lead(&rec.id)?;
+    if marked {
+        if rec.cwd != planning || rec.workspace_id.is_some() || rec.spec.workspace.is_some() {
+            return Err("lightweight planning lead has inconsistent workspace placement".into());
+        }
+    } else if rec.cwd.starts_with(&planning)
+        || std::fs::canonicalize(&rec.cwd)
+            .is_ok_and(|p| p.starts_with(crate::util::canonicalize_or_keep(&planning)))
+    {
+        return Err("reserved planning directory has no lightweight lead marker".into());
+    }
+    Ok(marked)
+}
+
 /// The harness argv for `rec`, headless or for the interactive TUI.
-pub(crate) fn argv(cfg: &Config, rec: &AgentRecord, headless: bool) -> Result<Vec<String>> {
+pub(crate) fn argv(
+    cfg: &Config,
+    rec: &AgentRecord,
+    headless: bool,
+    lightweight_lead: bool,
+) -> Result<Vec<String>> {
+    if lightweight_lead {
+        if !headless {
+            return Err(LIGHTWEIGHT_ATTACH_REFUSAL.into());
+        }
+        if !cfg.harness.supports_lightweight() {
+            return Err(
+                "the configured harness launcher does not support lightweight planning".into(),
+            );
+        }
+    }
     cfg.harness.argv(&Launch {
+        lightweight_lead,
         agent: &rec.id,
         role: rec.role,
         session: &rec.session_ref,
@@ -193,6 +229,7 @@ pub(crate) fn env(
     rec: &AgentRecord,
     headless: bool,
     places: &crate::config::Places,
+    lightweight_lead: bool,
 ) -> Result<BTreeMap<String, String>> {
     let mut env = rec.spec.env.clone();
     let ignored: Vec<_> = env
@@ -259,6 +296,10 @@ pub(crate) fn env(
             .unwrap_or_default(),
     );
     env.insert(env::PANEL_LAUNCH.into(), String::new());
+    env.insert(
+        env::LIGHTWEIGHT_LEAD.into(),
+        if lightweight_lead { "1" } else { "" }.into(),
+    );
     env.insert(env::HEADLESS.into(), if headless { "1" } else { "" }.into());
     Ok(env)
 }
@@ -449,8 +490,10 @@ pub(crate) async fn create(
     places: &crate::config::Places,
 ) -> Result<()> {
     let cfg = &d.cfg;
+    let profile = lightweight_profile(d, rec)?;
+    let child_argv = argv(cfg, rec, false, profile)?;
     crate::paths::private_dir(&cfg.paths.zmx_dir())?;
-    let mut env = env(cfg, rec, false, places)?;
+    let mut env = env(cfg, rec, false, places, profile)?;
     d.artifacts.stage_env(&rec.id, &mut env).await;
     let unset = unset(cfg, places, &env);
     // The helper takes the same lock as the RPC shim: one writer at a time.
@@ -459,7 +502,7 @@ pub(crate) async fn create(
         &writer::lock_path(&cfg.paths.agent_dir(&rec.id)),
         &lease.exit,
         &lease.authority(),
-        argv(cfg, rec, false)?,
+        child_argv,
     );
     let mut c = zmx(cfg)?;
     for name in &unset {
@@ -644,7 +687,7 @@ mod tests {
             cache: Some(cache.clone()),
             ..Default::default()
         };
-        let resolved = env(&d.cfg, &rec, true, &places).unwrap();
+        let resolved = env(&d.cfg, &rec, true, &places, false).unwrap();
         assert_eq!(resolved[env::CACHE_DIR], cache.display().to_string());
         assert_eq!(
             resolved[env::SCRATCH_DIR],
@@ -733,7 +776,7 @@ mod tests {
             // Demi's actual identity still wins over dispatch's environment.
             rec.spec.env.insert("DEMI_ROLE".into(), "spoof".into());
             for headless in [true, false] {
-                let env = env(&d.cfg, &rec, headless, &Default::default()).unwrap();
+                let env = env(&d.cfg, &rec, headless, &Default::default(), false).unwrap();
                 assert_eq!(env["DEMI_ROLE"], expected_role);
                 assert_eq!(env["DEMI_AGENT_ID"], rec.id.0);
                 assert_eq!(env["DEMI_HEADLESS"], if headless { "1" } else { "" });

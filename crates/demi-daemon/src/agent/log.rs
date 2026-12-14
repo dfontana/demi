@@ -120,14 +120,14 @@ impl Actor {
     }
 
     pub(super) fn abort_input(&mut self, error: &str) {
-        let Some(conn) = self.conn.as_mut() else {
-            return;
-        };
-        let (pipe, staged) = conn.abort_input();
-        self.fail_write_receipts(pipe, error);
-        // These frames never entered the journal or the pipe. Don't confuse
-        // their definite refusal with a missing reply to an attempted write.
-        self.fail_write_receipts(staged, InputError::Closed.message());
+        let aborted = self.conn.as_mut().map(super::Stdio::abort_input);
+        // The actor tracks the ordered opening input independently of
+        // catalogue queries and receipts, only up to real prompt journaling.
+        self.hold_opening_input();
+        if let Some((pipe, staged)) = aborted {
+            self.fail_write_receipts(pipe, error);
+            self.fail_write_receipts(staged, InputError::Closed.message());
+        }
     }
 
     pub(super) fn fail_write_receipts(&mut self, tags: Vec<WriteTag>, error: &str) {

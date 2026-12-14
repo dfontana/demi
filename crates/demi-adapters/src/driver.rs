@@ -65,6 +65,10 @@ pub trait Harness: Debug + Send + Sync {
     fn direct_pi(&self) -> bool {
         false
     }
+    /// This adapter supports a fail-closed, tool-restricted planning launch.
+    fn supports_lightweight(&self) -> bool {
+        false
+    }
     /// The session a new agent starts on.
     fn new_session(&self, agent: &AgentId) -> SessionRef;
     /// The harness argv for one launch. Prepares what the launch needs on
@@ -108,6 +112,8 @@ pub struct Launch<'a> {
     pub exclude_tools: &'a [String],
     /// MCP selection resolved at dispatch (M2-09).
     pub mcp: Option<&'a McpSel>,
+    /// A workspace-free project coordinator, deliberately restricted for every launch.
+    pub lightweight_lead: bool,
     /// Driven over stdio (true) or the interactive TUI.
     pub headless: bool,
 }

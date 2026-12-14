@@ -32,6 +32,9 @@ pub(super) async fn dispatch(
             .map_err(refused)?),
         DIRECTOR_TOPIC_SEND => {
             let p: DirectorTopicSendParams = params(input)?;
+            d.reg
+                .check_writable_desk_send(&p)
+                .map_err(transaction_write_error)?;
             let director = p.director_id.clone();
             ok(ask(d, &director, |reply| Cmd::SendDirectorTopic {
                 params: p,
@@ -42,19 +45,15 @@ pub(super) async fn dispatch(
         DIRECTOR_TOPIC_RENAME => {
             let topic = d
                 .reg
-                .rename_director_topic(params(input)?)
+                .rename_director_topic_on_desk(params(input)?)
                 .map_err(transaction_write_error)?;
             d.publish_replayed_row(&topic.director_id);
             ok(topic)
         }
-        DIRECTOR_TOPIC_LINK => {
-            let topic = d
-                .reg
-                .link_director_topic(params(input)?)
-                .map_err(transaction_write_error)?;
-            d.publish_replayed_row(&topic.director_id);
-            ok(topic)
-        }
+        DIRECTOR_TOPIC_LINK => Err(no_effect(
+            NoEffect::Refused,
+            "director discussions are read-only",
+        )),
         PROJECT_TOPICS => ok(d.reg.project_topics(params(input)?).map_err(refused)?),
         PROJECT_TOPIC_CREATE => {
             let topic = d.reg.create_topic(params(input)?).map_err(refused)?;

@@ -65,6 +65,138 @@ impl Peer {
     }
 }
 
+#[tokio::test]
+async fn dormant_owner_recovery_is_exact_non_replaying_and_separate_from_live_dequeue() {
+    use crate::admission::Prompt;
+    use crate::daemon::test_support::{daemon, lightweight_opening};
+    use demi_protocol::daemon::{InterruptResult, SendMode};
+
+    let (tmp, d) = scratch_daemon();
+    let (lead, _) = lightweight_opening(&d, "planning", "first opening");
+    let id = lead.id;
+    let mut owner = Peer::new(&d, "tui", None).await;
+    let mut bound = Peer::new(&d, "bridge", Some(&id)).await;
+    let target = json!({"id":id});
+    let _: Value = owner
+        .result(rpc_method::AGENTS_STOP, json!({"id":id,"mode":"park"}))
+        .await;
+    let parked: AgentDetail = owner.result(rpc_method::AGENTS_GET, target.clone()).await;
+    assert_eq!(parked.row.held, 1);
+    let batch = parked.row.held_recovery.unwrap();
+    let unowned_view: AgentDetail = bound.result(rpc_method::AGENTS_GET, target.clone()).await;
+    assert!(unowned_view.row.held_recovery.is_none());
+    let request = |batch: &str, revision| json!({"id":id,"authority":{"leadId":id,"revision":revision},"expectedHeldRecovery":batch});
+    bound
+        .refusal(rpc_method::PROJECT_RECOVER_HELD, request(&batch, 1))
+        .await;
+    owner
+        .refusal(rpc_method::PROJECT_RECOVER_HELD, request(&batch, 0))
+        .await;
+    assert!(
+        owner
+            .call(rpc_method::AGENTS_DEQUEUE, target.clone())
+            .await
+            .error
+            .is_some()
+    );
+    assert_eq!(d.reg.held_prompts(&id).unwrap()[0].text, "first opening");
+
+    // An old dormant action can't clear live input, even with a matching
+    // batch. The writer fence also wins when the public row looks dormant.
+    d.reg.set_lifecycle(&id, &Lifecycle::Running).unwrap();
+    owner
+        .refusal(rpc_method::PROJECT_RECOVER_HELD, request(&batch, 1))
+        .await;
+    d.reg
+        .set_lifecycle(&id, &Lifecycle::Parked { auto: None })
+        .unwrap();
+    let dir = d.cfg.paths.agent_dir(&id);
+    crate::util::private_dirs(&dir).unwrap();
+    let lock = crate::writer::try_lock(&dir).unwrap();
+    crate::writer::arm(&lock, &dir, "headless-1").unwrap();
+    drop(lock);
+    owner
+        .refusal(rpc_method::PROJECT_RECOVER_HELD, request(&batch, 1))
+        .await;
+    let lock = crate::writer::try_lock(&dir).unwrap();
+    crate::writer::resolve(&lock, &dir, "headless-1", crate::writer::Proof::NoSpawn).unwrap();
+    drop(lock);
+
+    let prompt = |text: &str, origin| Prompt {
+        text: text.into(),
+        mode: SendMode::Auto,
+        origin,
+    };
+    d.reg
+        .set_held_prompts(&id, &[prompt("same count, different batch", Origin::Human)])
+        .unwrap();
+    owner
+        .refusal(rpc_method::PROJECT_RECOVER_HELD, request(&batch, 1))
+        .await;
+    d.reg
+        .set_held_prompts(
+            &id,
+            &[
+                prompt("  verbatim owner\n", Origin::Human),
+                prompt("keep other held mail", Origin::Director),
+            ],
+        )
+        .unwrap();
+    let parked: AgentDetail = owner.result(rpc_method::AGENTS_GET, target).await;
+    let token = parked.row.held_recovery.unwrap();
+    let now = request(&token, 1);
+    let absent: Option<InterruptResult> = owner
+        .result(rpc_method::PROJECT_RECOVER_HELD_STATUS, now.clone())
+        .await;
+    assert!(absent.is_none());
+    assert_eq!(d.reg.held_prompts(&id).unwrap().len(), 2);
+    // Send an admitted action, wait for the durable commit, then lose its
+    // reply deliberately. The reconnect status check cannot mutate anything.
+    owner
+        .write(rpc_method::PROJECT_RECOVER_HELD, now.clone())
+        .await;
+    let exact = serde_json::from_value(now.clone()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while d.reg.held_recovery_status(&exact).unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(owner);
+    let reloaded = daemon(tmp.path());
+    let mut owner = Peer::new(&reloaded, "tui", None).await;
+    let mut bound = Peer::new(&reloaded, "bridge", Some(&id)).await;
+    let detail: Value = owner.result(rpc_method::AGENTS_GET, json!({"id":id})).await;
+    assert_eq!(detail["row"]["lastHeldRecovery"], now);
+    let agent_detail: Value = bound.result(rpc_method::AGENTS_GET, json!({"id":id})).await;
+    assert!(agent_detail["row"].get("lastHeldRecovery").is_none());
+    bound
+        .refusal(rpc_method::PROJECT_RECOVER_HELD_STATUS, now.clone())
+        .await;
+    let absent: Option<InterruptResult> = owner
+        .result(rpc_method::PROJECT_RECOVER_HELD_STATUS, request(&token, 0))
+        .await;
+    assert!(absent.is_none());
+    let absent: Option<InterruptResult> = owner
+        .result(rpc_method::PROJECT_RECOVER_HELD_STATUS, request(&batch, 1))
+        .await;
+    assert!(absent.is_none());
+    for _ in 0..2 {
+        let result: Option<InterruptResult> = owner
+            .result(rpc_method::PROJECT_RECOVER_HELD_STATUS, now.clone())
+            .await;
+        assert_eq!(result.unwrap().cleared, ["  verbatim owner\n"]);
+    }
+    owner.refusal(rpc_method::PROJECT_RECOVER_HELD, now).await;
+    let held = d.reg.held_prompts(&id).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].text, "keep other held mail");
+    assert_eq!(held[0].origin, Origin::Director);
+    assert!(d.reg.latest_launch(&id).unwrap().is_none());
+    assert!(d.reg.queue().unwrap().is_empty());
+}
+
 struct Tree {
     root: AgentRecord,
     lead: AgentRecord,

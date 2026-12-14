@@ -103,6 +103,8 @@ pub(super) struct ExitPlan {
     stashes: Vec<(AgentId, String)>,
     scoped_drafts: Vec<(String, String)>,
     topic_checks: Vec<String>,
+    project_create_checks: Vec<(AgentId, String)>,
+    held_recovery_checks: Vec<demi_protocol::project::ProjectRecoverHeldParams>,
     review_notes: usize,
     handback_notes: Vec<AgentId>,
     transfers: Vec<(AgentId, String, TransferExitState)>,
@@ -158,6 +160,19 @@ impl ExitPlan {
                 self.topic_checks.len()
             ));
             lines.push("Local checks lost; verify before retry.".into());
+        }
+        if !self.project_create_checks.is_empty() {
+            lines.push(format!(
+                "Local project start checks lost ({}).",
+                self.project_create_checks.len()
+            ));
+        }
+        if !self.held_recovery_checks.is_empty() {
+            lines.push(format!(
+                "Local held recovery checks lost ({}).",
+                self.held_recovery_checks.len()
+            ));
+            lines.push("If committed: see lead Overview.".into());
         }
         if self.review_notes > 0 {
             lines.push(format!(
@@ -336,6 +351,9 @@ impl App {
             .map_or(state.as_str(), |(status, _)| status);
         let mut text = match operation {
             AgentOperation::Attach => {
+                if row.lightweight_name_revision.is_some() {
+                    return Err("Attach is unavailable on the discussion lead. Select the implementation worker.".into());
+                }
                 if row.harness != HarnessId::Pi {
                     return Err(format!(
                         "Attach to {name} unavailable: this is not a Pi agent"
@@ -444,6 +462,7 @@ impl App {
         let topic_bound = self.bound_topic().is_some();
         let mut scoped_drafts = self.exit_topic_drafts();
         scoped_drafts.extend(self.exit_request_drafts());
+        scoped_drafts.extend(self.exit_project_prompt_drafts());
         let mut drafts: Vec<_> = self
             .drafts
             .iter()
@@ -481,6 +500,8 @@ impl App {
             attached,
             scoped_drafts,
             topic_checks: self.exit_unconfirmed_topic_operations(),
+            project_create_checks: self.exit_project_create_checks(),
+            held_recovery_checks: self.exit_held_recovery_checks(),
             review_notes: self.staged_review_notes.len(),
             handback_notes: self.exit_handback_notes(),
             transfers: self.exit_project_transfers(),
@@ -800,6 +821,8 @@ mod tests {
             stashes: vec![(lead.clone(), long.clone())],
             scoped_drafts: vec![("topic".into(), long.clone())],
             topic_checks: vec!["topic-op".into()],
+            project_create_checks: vec![(lead.clone(), "project-op".into())],
+            held_recovery_checks: Vec::new(),
             review_notes: 8,
             handback_notes: vec![lead.clone()],
             transfers: [

@@ -21,6 +21,7 @@ mod desk_authority;
 mod history;
 mod hydration;
 mod jj;
+mod lightweight;
 mod panels;
 mod project_conversations;
 mod test_support;

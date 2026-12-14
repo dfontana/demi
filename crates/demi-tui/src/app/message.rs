@@ -61,6 +61,8 @@ impl Severity {
 pub(super) enum RecoveryOrigin {
     Send(AgentId),
     TopicSend(AgentId, String), // director and exact operation
+    ProjectCreate(AgentId, String),
+    HeldRecovery(AgentId, String),
     Answer(AgentId, RequestId),
     Panel(AgentId),
     Attach(AgentId),
@@ -75,6 +77,8 @@ impl RecoveryOrigin {
         let action = match self {
             Self::Send(id) => format!("send to {}", target(id)),
             Self::TopicSend(id, _) => format!("discussion send to {}", target(id)),
+            Self::ProjectCreate(id, _) => format!("project start under {}", target(id)),
+            Self::HeldRecovery(id, _) => format!("held recovery for {}", target(id)),
             Self::Answer(id, _) => format!("answer {}’s request", target(id)),
             Self::Panel(id) => format!("panel on {}", target(id)),
             Self::Attach(id) => format!("attach to {}", target(id)),
@@ -117,6 +121,10 @@ impl Recovery {
             };
         }
         Some(match self.origin {
+            RecoveryOrigin::ProjectCreate(..) => "Check project start in Desk",
+            RecoveryOrigin::HeldRecovery(..) => {
+                "Choose Check held recovery in the exact lead’s Overview."
+            }
             RecoveryOrigin::Send(_) => "Inspect the transcript and queue before sending again.",
             RecoveryOrigin::TopicSend(..) => {
                 "Check the exact topic’s history. Demi does not retry it."
@@ -381,6 +389,20 @@ impl App {
             summary: format!("{}{}", severity.prefix(), message_text(&summary)),
             detail: message_text(&detail),
         });
+    }
+
+    pub(super) fn resolve_project_create_issue(&mut self, director: &AgentId, operation: &str) {
+        self.message.issues.retain(|issue| {
+            !matches!(&issue.origin, RecoveryOrigin::ProjectCreate(target, op) if target == director && op == operation)
+        });
+        self.dirty = true;
+    }
+
+    pub(super) fn resolve_held_recovery_issue(&mut self, lead: &AgentId, token: &str) {
+        self.message.issues.retain(|issue| {
+            !matches!(&issue.origin, RecoveryOrigin::HeldRecovery(target, batch) if target == lead && batch == token)
+        });
+        self.dirty = true;
     }
 
     pub(super) fn resolve_topic_send_issue(&mut self, director: &AgentId, operation: &str) {
@@ -670,7 +692,7 @@ impl App {
     }
 }
 
-fn message_text(text: &str) -> String {
+pub(super) fn message_text(text: &str) -> String {
     // Literal text only; retain newlines but not terminal or bidi controls.
     text.split('\n')
         .map(|line| safe_inline(&plain_text(line.strip_suffix('\r').unwrap_or(line))))

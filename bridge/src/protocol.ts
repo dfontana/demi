@@ -1183,6 +1183,11 @@ export interface AgentRow {
   parentId?: AgentId | null;
   /** Current branch coordination, present only for a verified project. */
   projectAuthority?: ProjectAuthority | null;
+  /**
+   * Present only for lightweight leads. This is a rename fence, not the
+   * branch's coordination epoch or an authority grant.
+   */
+  lightweightNameRevision?: number | null;
   depth: number;
   harness: HarnessId;
   model?: string | null;
@@ -1223,6 +1228,16 @@ export interface AgentRow {
    * are queued: Demi delivers them with the agent's next send or resume.
    */
   held?: number;
+  /**
+   * Owner-only fence for a recoverable batch on a dormant lightweight lead.
+   * Not an authority grant or a receipt.
+   */
+  heldRecovery?: string | null;
+  /**
+   * Owner-only handle for explicitly checking the latest committed recovery
+   * after reconnect. Contains no text and is not a current authority grant.
+   */
+  lastHeldRecovery?: ProjectRecoverHeldParams | null;
 }
 
 export type Role2 =
@@ -1324,6 +1339,23 @@ export interface ExtensionWidget {
   key: string;
   lines: string[];
   placement: WidgetPlacement;
+}
+
+/**
+ * Take only the exact recoverable dormant batch advertised on this owner row.
+ * Never clears a live harness queue or starts a launch. The same identity
+ * reads its historical receipt without mutating anything. Missing status
+ * does not prove recovery was refused or that a retry would be safe.
+ */
+export interface ProjectRecoverHeldParams {
+  id: AgentId;
+  authority: AuthorityFence;
+  expectedHeldRecovery: string;
+}
+
+export interface AuthorityFence {
+  leadId: AgentId;
+  revision: number;
 }
 
 export interface IdParams {
@@ -1628,11 +1660,6 @@ export type SendMode =
   | "steer" | "follow_up"
   /** Steer when busy, start a turn when idle. */
   | "auto";
-
-export interface AuthorityFence {
-  leadId: AgentId;
-  revision: number;
-}
 
 /**
  * `agents.result`: the agent's last settled turn. Returns `AgentResult`, or

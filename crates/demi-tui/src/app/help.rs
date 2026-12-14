@@ -83,7 +83,7 @@ pub(super) enum LeaderAction {
     Latest,
     LookAtLead,
     NewTopic,
-    StartTopic,
+    StartProject,
     WorkDirectly,
     HandBack,
     CheckHandler,
@@ -142,7 +142,7 @@ impl LeaderMenu {
 
         const ROOT: &[LeaderBinding] = &[
             B::new('w', Action::Desk, "Project desk"),
-            B::new('n', Action::StartTopic, "New topic"),
+            B::new('n', Action::StartProject, "New project"),
             B::new('g', Action::Directors, "Directors"),
             B::new('i', Action::Inbox, "Inbox"),
             B::new('u', Action::Updates, "Updates"),
@@ -167,7 +167,7 @@ impl LeaderMenu {
         ];
         const PROJECT: &[LeaderBinding] = &[
             B::new('l', Action::LookAtLead, "Look at lead"),
-            B::new('n', Action::NewTopic, "New topic"),
+            B::new('n', Action::NewTopic, "New discussion"),
             B::new('d', Action::WorkDirectly, "Work directly…"),
             B::new('h', Action::HandBack, "Hand back…"),
             B::new('c', Action::CheckHandler, "Handler status"),
@@ -373,6 +373,14 @@ impl App {
                     |id| format!("Artifacts · {}", self.agent_label(&id, 20)),
                 )
             }
+            A::Review | A::Workspace
+                if self.key_workspace_target() != self.key_project_target() =>
+            {
+                self.key_workspace_target().map_or_else(
+                    || binding.label.to_owned(),
+                    |id| format!("{} · {}", binding.label, self.agent_label(&id, 20)),
+                )
+            }
             A::Board => self.key_board_target().map_or_else(
                 || binding.label.to_owned(),
                 |id| format!("Agent board · {}", self.agent_label(&id, 20)),
@@ -417,18 +425,29 @@ impl App {
         if let Some(updates) = self.desk_updates_help() {
             return updates;
         }
-        if let Some(topic_link) = self.desk_topic_link_help() {
-            return topic_link;
+        if let Some(prompt) = self.project_prompt_help() {
+            return prompt;
+        }
+        if self.lightweight_overview() {
+            return (
+                "Project Overview",
+                &[
+                    ("l", "Discuss in the lead chat"),
+                    ("Enter", "Open selected lead or worker"),
+                    ("r", "Rename this project"),
+                    ("h", "Review Hand back if you handle it"),
+                    ("Esc", "Back to Desk"),
+                ],
+            );
         }
         if self.key_desk_is_open() && self.director_topics_available() {
             return (
                 "Project Desk",
                 &[
                     ("j k · ↑↓", "Select a row"),
-                    ("Enter", "Open row / review link"),
-                    ("n", "New topic on Desk or Overview"),
-                    ("r", "Rename the selected topic"),
-                    ("l", "Review link for an unlinked director topic"),
+                    ("Enter", "Open the selected row"),
+                    ("n", "New project on Desk · discussion in Overview"),
+                    ("r", "Rename project or its discussion"),
                     ("Esc", "Back"),
                 ],
             );
@@ -444,6 +463,15 @@ impl App {
             );
         }
         match self.focus {
+            Focus::Transcript if self.topic_read_only() => (
+                "Legacy discussion · read only",
+                &[
+                    ("j k · ↑↓", "Scroll"),
+                    ("p", "Load older exchanges"),
+                    ("r", "Refresh history"),
+                    ("Esc", "Back to Desk or Overview"),
+                ],
+            ),
             Focus::Transcript if self.topic_id().is_some() => (
                 "Topic",
                 &[
@@ -482,6 +510,23 @@ impl App {
                     ("Esc", "Leave current layer"),
                 ],
             ),
+            Focus::Input
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| !self.slash_catalog_supported(id)) =>
+            {
+                (
+                    "Discussion lead composer",
+                    &[
+                        ("Enter", "Send to the lead"),
+                        ("Ctrl+j", "Newline"),
+                        ("Space c s", "Stash / restore in Normal"),
+                        ("Space p h", "Review Hand back in Normal"),
+                        ("Esc", "Leave current layer"),
+                    ],
+                )
+            }
             Focus::Input => (
                 "Composer",
                 &[

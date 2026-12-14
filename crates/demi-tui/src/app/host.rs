@@ -21,7 +21,10 @@ use demi_protocol::daemon::{
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
-use demi_protocol::project::{LeadRepliesParams, LeadReplyHistoryPage};
+use demi_protocol::project::{
+    LeadRepliesParams, LeadReplyHistoryPage, ProjectCreateParams, ProjectCreateStatusParams,
+    ProjectCreated, ProjectRenameParams, ProjectRenamed,
+};
 use demi_protocol::topics::{
     AckUpdatesParams, ObservedUpdate, ProjectTopic, ProjectUpdate, ProjectUpdatesParams,
     TopicCreateParams, TopicHistoryPage, TopicHistoryParams, TopicScope, TopicSendParams,
@@ -40,6 +43,7 @@ pub struct Snapshot {
     pub notification_settings: NotificationSettings,
     pub project_authority_available: bool,
     pub director_topics_available: bool,
+    pub lightweight_projects_available: bool,
 }
 
 /// On-demand read-only board operations. They deliberately stay outside the
@@ -73,6 +77,11 @@ pub enum DeskRead {
     History(TopicHistoryParams),
     DirectorTopics(demi_protocol::topics::DirectorTopicsParams),
     DirectorHistory(demi_protocol::topics::DirectorTopicHistoryParams),
+    ProjectCreateStatus(ProjectCreateStatusParams),
+    HeldRecoveryStatus {
+        params: demi_protocol::project::ProjectRecoverHeldParams,
+        historical: bool,
+    },
 }
 
 pub enum DeskReadResult {
@@ -81,6 +90,8 @@ pub enum DeskReadResult {
     Topics(Vec<ProjectTopic>),
     History(TopicHistoryPage),
     DirectorTopics(demi_protocol::topics::DirectorTopicsPage),
+    ProjectCreateStatus(Option<ProjectCreated>),
+    HeldRecoveryStatus(Option<InterruptResult>),
 }
 
 #[derive(Debug, Clone)]
@@ -88,13 +99,14 @@ pub enum DeskWrite {
     Acknowledge(AckUpdatesParams),
     Create(TopicCreateParams),
     RenameTopic(demi_protocol::topics::DirectorTopicRenameParams),
-    LinkTopic(demi_protocol::topics::DirectorTopicLinkParams),
+    RenameProject(ProjectRenameParams),
 }
 
 pub enum DeskWriteResult {
     Acknowledged(Vec<ObservedUpdate>),
     Created(ProjectTopic),
     DirectorTopic(demi_protocol::topics::DirectorTopic),
+    ProjectRenamed(ProjectRenamed),
 }
 
 /// Presence sender tied to a usable subscription. Only the input tick (or a
@@ -241,6 +253,14 @@ pub trait Host {
     fn interrupt(&mut self, id: &AgentId) -> OperationResult<InterruptResult>;
     /// Returns the queued messages taken back; the running turn continues.
     fn dequeue(&mut self, id: &AgentId) -> OperationResult<InterruptResult>;
+    fn recover_held(
+        &mut self,
+        _: demi_protocol::project::ProjectRecoverHeldParams,
+    ) -> OperationResult<InterruptResult> {
+        Err(OperationError::NotAttempted(
+            "Held project recovery unavailable".into(),
+        ))
+    }
     /// Park or kill; returns the agent's lifecycle afterwards, since stopping
     /// an agent that isn't running may change nothing.
     fn stop(&mut self, id: &AgentId, mode: StopMode) -> OperationResult<Lifecycle>;
@@ -338,6 +358,11 @@ pub enum TreeReceipt {
 /// Each call uses a fresh connection. No calls or retries on the command
 /// worker's connection, which remains available for browsing.
 pub trait ReceiptTransport: Send + Sync + 'static {
+    fn project_create(&self, _: ProjectCreateParams) -> OperationResult<ProjectCreated> {
+        Err(OperationError::NotAttempted(
+            "Lightweight projects unavailable".into(),
+        ))
+    }
     fn topic_send(&self, _: TopicSendParams) -> OperationResult<Disposition> {
         Err(OperationError::NotAttempted(
             "Topic send unavailable".into(),

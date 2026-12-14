@@ -18,6 +18,9 @@ pub const RUNTIME_DIR: &str = "DEMI_RUNTIME_DIR";
 pub const PARENT_ID: &str = "DEMI_PARENT_ID";
 /// `1` for a headless launch, empty when attached.
 pub const HEADLESS: &str = "DEMI_HEADLESS";
+/// `1` for a restricted lightweight lead; empty for an ordinary launch.
+/// Demi derives it from the durable agent identity, not dispatched env.
+pub const LIGHTWEIGHT_LEAD: &str = "DEMI_LIGHTWEIGHT_LEAD";
 /// Writer generation for live headless panel registration; empty when attached.
 pub const PANEL_LAUNCH: &str = "DEMI_PANEL_LAUNCH";
 /// The agent's cache directory (DESIGN §4). A launch without one removes any

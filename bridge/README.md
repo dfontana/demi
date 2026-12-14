@@ -4,6 +4,12 @@ Demi loads this extension only in its own Pi processes. There is no separate ext
 
 Demi's `/model` picker asks the live, target agent's RPC bridge for its resolved Pi model scope. The additive `bridge.modelScope` query and `bridge.modelScopeReply` are scoped to that connection; they do not change the protocol version or affect other bridge operations. A missing, outdated or unresponsive bridge makes the picker unavailable; it never falls back to the provider catalogue. A Pi process surviving a daemon upgrade still has its old extension until reloaded or relaunched. The `demi data models` CLI and `/thinking` picker keep their existing behavior.
 
+## Lightweight-project leads
+
+For these headless leads, Demi launches Pi without discovered extensions (including built-ins) or MCP, declines project-local trust, and selects only native `read`/`ls` and the bridge's workspace request and implementer coordination tools. The bridge also blocks other and nested model tool calls and rejects Pi's native shell RPC. The daemon remains responsible for admitting a verified isolated implementation worker and authorizing coordination. The discussion lead never takes on the worker's tools or attaches to interactive Pi.
+
+This is a model tool and launch policy, not an OS sandbox. Demi still uses the configured Pi executable and its user model/auth settings. Models that need a separately loaded provider extension are not available in this profile. Custom launchers are trusted to honor Pi's flags; conflicting explicit Pi tool, session, or resource arguments in the configured command prefix are refused. Pi-managed startup of owner-configured packages is distinct from the model tool policy. See [upstream integration notes](../docs/REFERENCE.md#pi-rpc).
+
 ## Generated contracts and checks
 
 The Rust method catalogue is authoritative. Export bridge-facing methods or notifications through the Rust schema generator; do not edit `src/protocol.ts` or the checked-in schema by hand. The schema describes tolerant Rust readers, not a guarantee that writers omit fields marked optional. `cargo test --workspace --locked` checks the generated snapshots and runs the Node tests (Node 22.19+).
@@ -32,3 +38,5 @@ node bridge/node_modules/typescript/bin/tsc -p bridge
 Use TypeScript 5.4 or newer, Node types for the supported Node version, and the Pi package and TypeBox version being checked. The compiler check emits nothing and is separate from the Node runtime tests. Missing dependencies are errors, not a skipped check.
 
 Run `node --experimental-strip-types --test bridge/test/pi.journeys.ts` with the Pi 1.6.0 SDK and its matching Pi AI package provisioned under `bridge/node_modules`. The journeys import those packages, not the `pi` executable on `PATH`. The SDK journeys use a scripted provider and disposable Unix peer: no credentials or live model calls. They exercise Pi's extension behavior, not the real daemon or terminal; Rust integration tests exercise those paths with scripted Pi/zmx peers.
+
+To check the restricted tool surface and ordinary model configuration against a local Pi CLI, run `DEMI_TEST_PI_CLI="$(command -v pi)" node --experimental-strip-types --test bridge/test/lightweight.pi.ts`. It uses a disposable configuration, runs Pi offline, and never submits a model prompt. The check has been exercised with Pi 1.6.0 and 1.10.0; that is not a claim about every Pi version.

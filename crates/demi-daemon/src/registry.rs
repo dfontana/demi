@@ -4,6 +4,8 @@
 mod boards;
 mod chat;
 pub(crate) mod lead_replies;
+mod lightweight;
+mod opening;
 mod project_updates;
 mod result_sources;
 mod topics;
@@ -485,16 +487,21 @@ impl Registry {
             };
             if !matches!(
                 version.as_deref(),
-                Some(SCHEMA_VERSION | authority::SCHEMA_VERSION)
+                Some(SCHEMA_VERSION | authority::SCHEMA_VERSION | lightweight::SCHEMA_VERSION)
             ) {
                 return Err(format!(
-                    "incompatible registry schema {} at {} (expected {SCHEMA_VERSION}); \
+                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}); \
                      no automatic migration or reset. See docs/OPERATIONS.md before switching versions",
                     version.as_deref().unwrap_or("unknown"),
-                    path.display()
+                    path.display(),
+                    authority::SCHEMA_VERSION,
+                    lightweight::SCHEMA_VERSION
                 ));
             }
-            if version.as_deref() == Some(authority::SCHEMA_VERSION) {
+            if matches!(
+                version.as_deref(),
+                Some(authority::SCHEMA_VERSION | lightweight::SCHEMA_VERSION)
+            ) {
                 conn.prepare(
                     "SELECT a.revision, r.receipt, p.lead_id FROM project_authority a
                     CROSS JOIN project_transfers r CROSS JOIN project_private_results p
@@ -503,6 +510,10 @@ impl Registry {
                 .map_err(ctx(
                     "incompatible registry: missing project authority ledger",
                 ))?;
+            }
+            if version.as_deref() == Some(lightweight::SCHEMA_VERSION) {
+                conn.prepare("SELECT l.name_revision, cr.lead_id, cr.intent_digest FROM lightweight_leads l CROSS JOIN lightweight_creates cr LIMIT 0")
+                    .map_err(ctx("incompatible registry: missing lightweight project ledger"))?;
             }
             // A version marker alone cannot turn a partial ledger into a
             // fresh one. Refuse before creating any dependent views or indexes.
@@ -528,6 +539,10 @@ impl Registry {
         tx.execute_batch(chat::DDL).map_err(ctx("chat schema"))?;
         tx.execute_batch(authority::DDL)
             .map_err(ctx("project authority schema"))?;
+        tx.execute_batch(lightweight::DDL)
+            .map_err(ctx("lightweight project schema"))?;
+        tx.execute_batch(opening::DDL)
+            .map_err(ctx("lightweight opening schema"))?;
         tx.execute_batch(boards::DDL).map_err(ctx("board schema"))?;
         tx.execute_batch(boards::REPO_DDL)
             .map_err(ctx("repo board schema"))?;
@@ -1140,9 +1155,21 @@ impl Registry {
         &self,
     ) -> Result<Vec<(AgentId, Option<PathBuf>, crate::admission::LaunchIntent)>> {
         self.with(|c| {
-            let mut st = c.prepare("SELECT agent_id, repo_root, intent FROM admissions WHERE intent IS NOT NULL ORDER BY seq")?;
-            st.query_map([], |r| Ok((AgentId(r.get(0)?), r.get::<_, Option<String>>(1)?.map(PathBuf::from),
-                from_json(&r.get::<_, String>(2)?)?)))?.collect()
+            let mut st = c.prepare(
+                "SELECT a.agent_id, a.repo_root, a.intent FROM admissions a
+                WHERE a.intent IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM agents r JOIN lightweight_leads l ON l.lead_id=r.id
+                    WHERE r.id=a.agent_id AND r.lifecycle=?1
+                ) ORDER BY a.seq",
+            )?;
+            st.query_map([to_json(&Lifecycle::Starting)], |r| {
+                Ok((
+                    AgentId(r.get(0)?),
+                    r.get::<_, Option<String>>(1)?.map(PathBuf::from),
+                    from_json(&r.get::<_, String>(2)?)?,
+                ))
+            })?
+            .collect()
         })
     }
 
@@ -1156,8 +1183,10 @@ impl Registry {
     ) -> Result<bool> {
         self.with_tx(|tx| {
             let updated = tx.execute(
-                "UPDATE admissions SET intent = ?1 WHERE agent_id = ?2 AND intent IS NOT NULL",
-                params![to_json(intent), id.0],
+                "UPDATE admissions SET intent = ?1 WHERE agent_id = ?2 AND intent IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM agents r JOIN lightweight_leads l ON l.lead_id=r.id
+                     WHERE r.id=?2 AND r.lifecycle=?3)",
+                params![to_json(intent), id.0, to_json(&Lifecycle::Starting)],
             )? != 0;
             if updated && take_held {
                 tx.execute("DELETE FROM held_prompts WHERE agent_id = ?1", [&id.0])?;
@@ -1168,15 +1197,7 @@ impl Registry {
 
     /// Messages a stopped queued agent still holds (`cancel_queued`).
     pub(crate) fn held_prompts(&self, id: &AgentId) -> Result<Vec<crate::admission::Prompt>> {
-        self.with(|c| {
-            c.query_row(
-                "SELECT prompts FROM held_prompts WHERE agent_id = ?1",
-                [&id.0],
-                |r| from_json(&r.get::<_, String>(0)?),
-            )
-            .optional()
-            .map(Option::unwrap_or_default)
-        })
+        self.with(|c| opening::held_on(c, id))
     }
 
     /// Replace the held messages; an empty list deletes the row.
@@ -1185,17 +1206,7 @@ impl Registry {
         id: &AgentId,
         prompts: &[crate::admission::Prompt],
     ) -> Result<()> {
-        self.with(|c| {
-            if prompts.is_empty() {
-                c.execute("DELETE FROM held_prompts WHERE agent_id = ?1", [&id.0])
-            } else {
-                c.execute(
-                    "INSERT OR REPLACE INTO held_prompts(agent_id, prompts) VALUES (?1, ?2)",
-                    params![id.0, to_json(&prompts)],
-                )
-            }
-            .map(drop)
-        })
+        self.with_tx(|tx| Ok(Self::set_held_on(tx, id, prompts)?))
     }
 
     pub(crate) fn clear_admission(&self, id: &AgentId, lifecycle: &Lifecycle) -> Result<()> {
@@ -1300,6 +1311,17 @@ impl Registry {
             }
             Ok(())
         })
+    }
+
+    fn reported_model(&self, id: &AgentId) -> Option<String> {
+        self.live
+            .lock()
+            .unwrap()
+            .get(id)?
+            .reported
+            .as_ref()?
+            .model
+            .clone()
     }
 
     /// Record what the harness says it is using; returns whether it changed.
@@ -1499,6 +1521,13 @@ impl Registry {
                 && primary.is_none()
             {
                 return Err("the primary director identity is missing; refusing director removal".into());
+            }
+            // A dormant peer can be removed while a client creates a lead.
+            // The outer daemon check alone cannot prevent an orphan here.
+            if agent.as_ref().is_some_and(AgentRecord::is_root_director)
+                && tx.query_row("SELECT EXISTS(SELECT 1 FROM agents a JOIN lightweight_leads l ON l.lead_id=a.id WHERE a.parent_id=?1)", [&id.0], |r| r.get::<_, bool>(0))?
+            {
+                return Err("the director still has children; remove them first".into());
             }
             tx.execute(
                 "DELETE FROM request_routes WHERE request_id IN
@@ -1865,12 +1894,19 @@ impl Registry {
             .workspace_id
             .as_ref()
             .is_some_and(|id| self.stale.lock().unwrap().contains(id));
+        let (name, lightweight_name_revision) = self.lightweight_name(&a.id)?.map_or_else(
+            || (a.name.clone(), None),
+            |(name, revision)| (name, Some(revision)),
+        );
         Ok(AgentRow {
             id: a.id.clone(),
-            name: a.name.clone(),
+            name,
             role: a.role,
             parent_id: a.parent_id.clone(),
             project_authority: self.authority(&a.id)?,
+            lightweight_name_revision,
+            held_recovery: None,
+            last_held_recovery: None,
             depth: a.depth,
             harness: a.harness.clone(),
             model: reported

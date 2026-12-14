@@ -9,6 +9,8 @@ mod idle_park;
 mod launch;
 mod lease;
 mod log;
+#[cfg(test)]
+mod opening_tests;
 mod policy;
 #[cfg(test)]
 mod refusal_tests;
@@ -122,6 +124,10 @@ pub enum Cmd {
         intent: LaunchIntent,
         boundary: Option<crate::authority::Permit>,
     },
+    AdmittedOpening {
+        seq: i64,
+        boundary: Option<crate::authority::Permit>,
+    },
     /// RPC admission reports a proven rejection separately from the command's
     /// existing receipt, which can fail or be lost even after a mutation.
     Rpc {
@@ -166,6 +172,11 @@ pub enum Cmd {
     /// Replies with the texts cleared from the harness's queue; the turn runs on.
     Dequeue {
         reply: oneshot::Sender<Result<InterruptResult>>,
+    },
+    /// Confirms only a dormant lightweight lead's durable, unsent batch.
+    RecoverHeld {
+        params: demi_protocol::project::ProjectRecoverHeldParams,
+        reply: oneshot::Sender<std::result::Result<InterruptResult, crate::registry::TxError>>,
     },
     /// The owner's escape hatch for a stuck lease.
     AttachRelease {
@@ -416,6 +427,9 @@ struct Actor {
     /// Active suffix of durable held_prompts, owned by this live writer only.
     /// The earlier prefix (including after a restart) requires Send or Resume.
     compaction_queued: usize,
+    /// Exact opening launch's accepted Human input, up to each prompt's
+    /// first possible write. Ordinals stay stable through slash preflights.
+    opening_input: Vec<Option<Prompt>>,
     transcript: Transcript,
     cursor: Option<Cursor>,
     last_seq: u64,
@@ -652,6 +666,7 @@ impl Actor {
             codec: None,
             conn: None,
             compaction_queued: 0,
+            opening_input: Vec::new(),
             transcript: Transcript::default(),
             cursor: None,
             last_seq: 0,
@@ -791,6 +806,21 @@ impl Actor {
     }
 
     async fn shutdown(&mut self) {
+        if self.conn.is_none() {
+            let _gate = self.d.admission.lock().unwrap();
+            if let Err(e) = self.d.reg.hold_opening(
+                &self.id,
+                &Lifecycle::Starting,
+                &Lifecycle::Failed {
+                    message: "demid stopped before the agent started".into(),
+                },
+            ) {
+                eprintln!(
+                    "demid: {}: could not hold unclaimed project opening: {e}",
+                    self.id
+                );
+            }
+        }
         self.rpc_live.store(false, Ordering::Relaxed);
         self.abort_input("daemon is shutting down");
         let deadline = Instant::now() + SHUTDOWN_GRACE;
@@ -893,7 +923,7 @@ impl Actor {
                 let panel_available = !fenced && !self.attach.awaiting_hydrate;
                 crate::panel::dispatch(&self.d, target, *query, self.launch, live, panel_available);
             }
-            Cmd::Admitted { .. } | Cmd::Rpc { .. } => unreachable!(),
+            Cmd::Admitted { .. } | Cmd::AdmittedOpening { .. } | Cmd::Rpc { .. } => unreachable!(),
             Cmd::Deliver {
                 mut text,
                 requests,
@@ -953,6 +983,17 @@ impl Actor {
                 }
             }
             Cmd::Dequeue { reply } => self.dequeue(reply).await,
+            Cmd::RecoverHeld { params, reply } => {
+                let result = if self.conn.is_some() || self.stopping.is_some() {
+                    Err(
+                        "held recovery is only available before a writer starts or after it stops"
+                            .into(),
+                    )
+                } else {
+                    self.d.recover_held(&self.id, params)
+                };
+                let _ = reply.send(result);
+            }
             Cmd::AttachRelease { reply } => {
                 let _ = reply.send(self.attach_release().await);
             }

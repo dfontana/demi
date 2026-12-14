@@ -137,6 +137,37 @@ pub(crate) fn record(id: AgentId) -> AgentRecord {
     }
 }
 
+pub(crate) fn lightweight_opening(d: &Daemon, id: &str, text: &str) -> (AgentRecord, LaunchIntent) {
+    let director = director_record("test root".into());
+    d.reg.insert_agent(&director).unwrap();
+    let mut lead = record(id.into());
+    lead.parent_id = Some(director.id.clone());
+    lead.spec.parent_id.clone_from(&lead.parent_id);
+    lead.lifecycle = Lifecycle::Queued;
+    lead.run_status = RunStatus::Starting;
+    let intent = LaunchIntent {
+        prompt: Some(Prompt {
+            text: text.into(),
+            origin: Origin::Human,
+            mode: demi_protocol::daemon::SendMode::Auto,
+        }),
+        followups: vec![],
+    };
+    d.reg
+        .insert_lightweight_project(
+            &demi_protocol::project::ProjectCreateParams {
+                director_id: director.id,
+                operation_id: ulid(),
+                text: text.into(),
+            },
+            &mut lead,
+            &intent,
+            None,
+        )
+        .unwrap();
+    (lead, intent)
+}
+
 pub(crate) fn question(id: &str, agent: &AgentId, at: u64) -> InteractionRequest {
     serde_json::from_value(json!({
         "id":id, "agentId":agent, "createdAt":at, "nativeId":format!("ui-{id}"),

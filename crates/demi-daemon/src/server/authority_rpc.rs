@@ -48,6 +48,7 @@ pub(super) fn authority_mutation(method: &str) -> bool {
             | rpc_method::AGENTS_CONTROL
             | rpc_method::AGENTS_INTERRUPT
             | rpc_method::AGENTS_DEQUEUE
+            | rpc_method::PROJECT_RECOVER_HELD
             | rpc_method::AGENTS_STOP
             | rpc_method::AGENTS_PARK_IDLE
             | rpc_method::AGENTS_UNPARK
@@ -77,6 +78,11 @@ pub(super) fn admit_rpc(
     };
     let legacy_cli = kind == Some(ClientKind::Cli);
     match method {
+        rpc_method::PROJECT_RECOVER_HELD => {
+            require_authority_owner(kind, caller)?;
+            let p: demi_protocol::project::ProjectRecoverHeldParams = params(p.clone())?;
+            permits.push(grant(&p.id, Action::Mutate)?);
+        }
         rpc_method::AGENTS_SEND => {
             let p: AuthorityParams<SendParams> = params(p.clone())?;
             permits.push(grant(

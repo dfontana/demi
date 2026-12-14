@@ -24,6 +24,8 @@ use tokio::time::{Duration, timeout};
 /// send retains its last prompt for the caller's correlated receipt.
 pub(super) enum LaunchPrompts {
     All,
+    /// Exact creation prompt, validated against the restricted Pi profile.
+    Opening,
     /// Wake without taking held owner input. Used by external delivery
     /// and explicit Tree Unpark; neither is a Send or Resume.
     PreserveHeld,
@@ -122,51 +124,87 @@ impl Actor {
         mut intent: LaunchIntent,
         prompts: LaunchPrompts,
     ) -> Result<()> {
-        self.d.require_open()?;
         // A queued stop can cancel a reservation before this command arrives.
         let rec = self.record()?;
         if rec.lifecycle != Lifecycle::Starting {
             return Ok(());
         }
+        let reserved_opening = matches!(prompts, LaunchPrompts::Opening);
         let resume_notice = prompts.take_sender_prompt(&mut intent);
         // Until this returns, no task or held prompt has been submitted. A
         // refused launch and a failed workspace preflight have the same retry boundary.
         let start = async {
+            self.d.require_open()?;
+            // A Resume can reclaim the exact verified text after a queued
+            // stop or an unsuccessful launch which consumed a generation.
+            let opening = reserved_opening || self.d.reg.matches_opening(&self.id, &intent)?;
             self.prepare_workspace().await?;
             self.prepare_workspace_for_turn().await?;
             self.launch().await?;
             // A promptless launch is idle. Also publish idle before the first slash
             // preflight so refusal can't strand the row in Starting.
-            if intent
-                .prompt
-                .as_ref()
-                .is_none_or(|p| p.text.trim_start().starts_with('/'))
+            if !opening
+                && intent
+                    .prompt
+                    .as_ref()
+                    .is_none_or(|p| p.text.trim_start().starts_with('/'))
             {
                 self.set_run_status(RunStatus::Idle)?;
                 self.d.publish_row(&self.id);
             }
-            Ok::<_, String>(())
+            Ok::<_, String>(opening)
         };
-        if let Err(error) = start.await {
-            // The synchronous sender retries its own text. Keep only the
-            // original interruption notice, which Failed won't regenerate.
-            if let Some(text) = resume_notice {
-                intent.merge_held(vec![Prompt {
-                    text,
-                    mode: demi_protocol::daemon::SendMode::Auto,
-                    origin: demi_protocol::meta::Origin::Demi,
-                }]);
+        let opening = match start.await {
+            Ok(opening) => opening,
+            Err(error) => {
+                // The synchronous sender retries its own text. Keep only the
+                // original interruption notice, which Failed won't regenerate.
+                if let Some(text) = resume_notice {
+                    intent.merge_held(vec![Prompt {
+                        text,
+                        mode: demi_protocol::daemon::SendMode::Auto,
+                        origin: demi_protocol::meta::Origin::Demi,
+                    }]);
+                }
+                let _gate = self.d.admission.lock().unwrap();
+                self.d.hold_unstarted(&rec, intent, true).map_err(|hold| {
+                    format!("{error}; could not preserve unsubmitted prompts: {hold}")
+                })?;
+                return Err(error);
             }
-            let _gate = self.d.admission.lock().unwrap();
-            self.d.hold_unstarted(&rec, intent, true).map_err(|hold| {
-                format!("{error}; could not preserve unsubmitted prompts: {hold}")
-            })?;
-            return Err(error);
-        }
-        for prompt in intent.prompt.into_iter().chain(intent.followups) {
-            self.send_running(prompt, Disposition::Sent, None, InputPolicy::Staged);
+        };
+        if opening {
+            self.stage_project_opening(intent);
+        } else {
+            for prompt in intent.prompt.into_iter().chain(intent.followups) {
+                self.send_running(prompt, Disposition::Sent, None, InputPolicy::Staged);
+            }
         }
         Ok(())
+    }
+
+    pub(super) fn stage_project_opening(&mut self, mut intent: LaunchIntent) {
+        use demi_protocol::meta::Origin;
+        let Some(prompt) = intent.prompt.take() else {
+            return;
+        };
+        self.opening_input = std::iter::once(Some(prompt.clone()))
+            .chain(
+                intent
+                    .followups
+                    .iter()
+                    .map(|p| (p.origin == Origin::Human).then(|| p.clone())),
+            )
+            .collect();
+        self.send_project_opening(prompt);
+        for (i, prompt) in intent.followups.into_iter().enumerate() {
+            if self.d.closing() || self.transport_error.is_some() {
+                // The actor will hold the ordered, unwritten Human subset.
+                break;
+            }
+            let index = (prompt.origin == Origin::Human).then_some(i + 1);
+            self.send_running_input(prompt, Disposition::Sent, None, InputPolicy::Staged, index);
+        }
     }
 
     /// A capacity-queued relaunch owns its complete intent. Only an explicit
@@ -216,6 +254,7 @@ impl Actor {
     /// Persist launch n+1, then start a guard with pipes owned by this actor.
     pub(super) async fn launch(&mut self) -> Result<()> {
         let rec = self.record()?;
+        let lightweight_lead = attach::lightweight_profile(&self.d, &rec)?;
         let workspace_guard = self.d.lock_launch_workspace(&rec).await?;
         let pending_board = self.d.reg.has_pending_board_grant(&self.id)?;
         let board_store = if pending_board {
@@ -226,7 +265,11 @@ impl Actor {
         self.fail_controls(PI_EXITED_BEFORE_REPLY);
         let cfg = &self.d.cfg;
         let agent_dir = cfg.paths.agent_dir(&self.id);
-        crate::util::private_dirs(&agent_dir)?;
+        if self.d.reg.is_lightweight_lead(&self.id)? {
+            self.d.prepare_planning_cwd(&rec)?;
+        } else {
+            crate::util::private_dirs(&agent_dir)?;
+        }
 
         if self.d.writer_busy(&self.id)? {
             return Err(
@@ -234,11 +277,13 @@ impl Actor {
             );
         }
         let n = self.launch + 1;
-        let argv = attach::argv(cfg, &rec, true)?;
+        let argv = attach::argv(cfg, &rec, true, lightweight_lead)?;
         let places = crate::cache::places(&self.d, &rec).await?;
-        let mut env = attach::env(cfg, &rec, true, &places)?;
-        self.d.artifacts.stage_env(&rec.id, &mut env).await;
-        env.insert(demi_protocol::env::PANEL_LAUNCH.into(), n.to_string());
+        let mut env = attach::env(cfg, &rec, true, &places, lightweight_lead)?;
+        if !lightweight_lead {
+            self.d.artifacts.stage_env(&rec.id, &mut env).await;
+            env.insert(demi_protocol::env::PANEL_LAUNCH.into(), n.to_string());
+        }
         let unset = attach::unset(cfg, &places, &env);
         let env: Vec<_> = env.into_iter().collect();
         let manifest = json!({

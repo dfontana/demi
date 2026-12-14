@@ -8,6 +8,7 @@ mod desk;
 mod direct;
 mod feedback_layout;
 mod general;
+mod held_recovery;
 mod help;
 mod history_step;
 mod host;
@@ -151,6 +152,9 @@ fn workspace_header_label(agent: &AgentRow) -> Option<String> {
 }
 
 fn has_header_location(agent: &AgentRow) -> bool {
+    if agent.lightweight_name_revision.is_some() {
+        return true;
+    }
     agent.role != Role::Director
         && (agent.workspace_id.is_some()
             || agent.jj_workspace.is_some()
@@ -1046,6 +1050,7 @@ struct App {
     command_lane: sync::CommandLane,
     send_wait: Option<sync::SendWait>,
     outbox: outbox::Outbox,
+    held_recovery: held_recovery::HeldRecovery,
     next_receipt: u64,
     mutation_progress: Option<sync::Progress>,
     compacting: std::collections::BTreeMap<AgentId, sync::CompactionWait>,
@@ -1132,6 +1137,7 @@ impl Default for App {
             command_lane: Default::default(),
             send_wait: None,
             outbox: Default::default(),
+            held_recovery: Default::default(),
             next_receipt: 0,
             mutation_progress: None,
             compacting: Default::default(),
@@ -1647,6 +1653,18 @@ impl App {
 
     /// Printed after the terminal is restored when `q` left an attach behind.
     fn exit_notice(&self) -> Option<String> {
+        let mut notes = self.exit_project_create_checks().into_iter().map(|(root, operation)| {
+            format!("demi: unconfirmed project start under {root}, operation {operation}. Quit did not cancel or resend it. Exact status checks are local to this TUI; reopening does not restore them. Check the original director’s Desk for a project before starting again. Keep these IDs for diagnosis.")
+        }).collect::<Vec<_>>();
+        notes.extend(self.exit_held_recovery_checks().into_iter().map(|params| format!(
+            "demi: local held recovery check lost for lead {}, batch {}, authority revision {}. Quit did not retry it. If recovery committed and is the latest one, open Recovered input in that lead’s Overview to read it without changing the draft.",
+            params.id, params.expected_held_recovery, params.authority.revision,
+        )));
+        notes.extend(self.exit_attach_notice());
+        (!notes.is_empty()).then(|| notes.join("\n"))
+    }
+
+    fn exit_attach_notice(&self) -> Option<String> {
         let pending = self.action.as_ref()?;
         let name = self.agent_name(&pending.agent);
         let id = &pending.agent.0;
@@ -1712,6 +1730,7 @@ impl App {
         let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
         let footer = Rect::new(area.x, area.y.saturating_add(body.height), area.width, 1);
         self.hit_rects = HitRects::default();
+        self.clear_recover_held_paint();
         self.direct_clear_composer_paint();
         self.begin_desk_update_frame();
         self.invalidate_chat_paint();
@@ -1922,6 +1941,12 @@ impl App {
             );
             return notice;
         };
+        if self.project_prompt_page() {
+            let feedback = PaneFeedback::collect(self, false, false);
+            let notice = feedback.draw_strip(frame, &mut area, 5);
+            self.draw_project_desk(frame, area);
+            return notice;
+        }
         self.configure_chat(&agent, usize::from(area.width.saturating_sub(2)));
         self.editor
             .set_viewport_width(editor::composer_content_width(area.width));
@@ -1969,6 +1994,11 @@ impl App {
             self.draw_project_desk(frame, area);
             return notice;
         }
+        if self.topic_read_only() {
+            let notice = feedback.draw_strip(frame, &mut area, 3);
+            self.draw_topic_transcript(frame, area);
+            return notice;
+        }
         let protected_transcript = if self.panels.active() || area.height >= 8 {
             viewport_min
         } else {
@@ -1982,7 +2012,7 @@ impl App {
                 .max(editor_min)
                 .min(area.height),
         );
-        let (above, below) = around_input(&agent);
+        let (mut above, below) = around_input(&agent);
         let budget = area
             .height
             .saturating_sub(room_for_transcript + editor_height);
@@ -1994,6 +2024,18 @@ impl App {
         let input = take_rows(&mut area, editor_height);
         if !self.draw_topic_transcript(frame, transcript) {
             self.draw_transcript(frame, transcript);
+        }
+        if above_height > 0 && self.show_recover_held_hint(&agent.id) {
+            let hint = Line::styled(
+                format!("Held by Demi: {} · Alt+↑ recover", agent.held),
+                theme::ACCENT,
+            );
+            if hint.width() <= usize::from(above_area.width)
+                && let Some(last) = above.last_mut()
+            {
+                *last = hint;
+                self.paint_recover_held(&agent.id);
+            }
         }
         let skip = above.len().saturating_sub(usize::from(above_height));
         frame.render_widget(Paragraph::new(above[skip..].to_vec()), above_area);
@@ -2026,7 +2068,7 @@ impl App {
             if let Some(cursor) = cursor {
                 frame.set_cursor_position(cursor);
             }
-            if self.topic_id().is_none() {
+            if self.topic_id().is_none() && self.slash_catalog_supported(&agent.id) {
                 self.draw_slash_popup(frame, area, feedback.scoped_picker.as_ref())
             } else {
                 None

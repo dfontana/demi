@@ -552,7 +552,11 @@ impl App {
             }
             lines.push(wrap::truncate(Line::from(cells), width));
         }
-        if lines.len() < usize::from(area.height) && super::has_header_location(agent) {
+        if lines.len() < usize::from(area.height)
+            && let Some(stage) = self.lightweight_stage_label(&agent.id)
+        {
+            lines.push(wrap::truncate(Line::styled(stage, theme::MUTED), width));
+        } else if lines.len() < usize::from(area.height) && super::has_header_location(agent) {
             let workspace = super::workspace_header_label(agent);
             let location = location_line(
                 workspace.as_deref(),

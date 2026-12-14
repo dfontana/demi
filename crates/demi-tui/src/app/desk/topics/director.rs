@@ -2,8 +2,8 @@
 //! a display association never supplies a project authority or wire address.
 use super::*;
 use demi_protocol::topics::{
-    DirectorTopicLinkParams, DirectorTopicRenameParams, DirectorTopicStart, DirectorTopicsPage,
-    DirectorTopicsParams, TopicOrigin, TopicScopeV2,
+    DirectorTopicRenameParams, DirectorTopicStart, DirectorTopicsPage, DirectorTopicsParams,
+    TopicOrigin, TopicScopeV2,
 };
 use std::collections::BTreeMap;
 
@@ -18,10 +18,7 @@ struct LocalTopic {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::app::desk) enum TopicEdit {
-    Rename(DirectorTopicRenameParams),
-    Link(DirectorTopicLinkParams),
-}
+pub(in crate::app::desk) struct TopicEdit(pub(in crate::app::desk) DirectorTopicRenameParams);
 
 #[derive(Default)]
 pub(super) struct DirectorTopics {
@@ -49,16 +46,6 @@ impl App {
 
     pub(in crate::app) fn director_topics_available(&self) -> bool {
         self.desk.topics.director.supported
-    }
-
-    pub(in crate::app) fn can_start_general_topic(&self) -> bool {
-        self.director_topics_available()
-            && self.link.state == Link::Up
-            && !self.desk_is_open()
-            && self.active_topic().is_none()
-            && matches!(self.focus, Focus::Transcript | Focus::Input)
-            && self.selected.is_some()
-            && self.selected == self.desk_root()
     }
 
     pub(in crate::app) fn load_director_topics(&mut self, root: &AgentId) {
@@ -181,13 +168,7 @@ impl App {
             && self.desk.root.as_ref() == Some(&root)
             && matches!(
                 self.desk.page(),
-                Some(
-                    Page::Projects
-                        | Page::Overview(_)
-                        | Page::RenameTopic(_, _)
-                        | Page::LinkTopic(_)
-                        | Page::ConfirmTopicLink(_, _)
-                )
+                Some(Page::Projects | Page::Overview(_) | Page::RenameTopic(_, _))
             )
         {
             self.invalidate_desk_paint();
@@ -273,7 +254,11 @@ impl App {
                 Row::new(
                     RowId::Topic(topic.id.clone()),
                     safe_inline(&topic.title),
-                    format!("Topic {}", topic_tag(&topic.id)),
+                    if !self.director_topic_writable(topic) {
+                        "Read only".into()
+                    } else {
+                        format!("Topic {}", topic_tag(&topic.id))
+                    },
                     detail,
                 )
             })
@@ -405,7 +390,11 @@ impl App {
             .retain(|_, local| &local.id != id);
     }
 
-    pub(in crate::app) fn start_director_discussion(&mut self, project: Option<AgentId>) {
+    pub(super) fn start_director_discussion(&mut self, lead: AgentId) {
+        if !self.project_accepts_director_discussion(&lead) {
+            return;
+        }
+        let project = Some(lead);
         if !self.director_topics_available() || self.link.state != Link::Up {
             self.notice(
                 Severity::Warning,
@@ -481,6 +470,10 @@ impl App {
     }
 
     pub(super) fn director_send_route(&mut self, topic: &ActiveTopic) -> Option<TopicSendRoute> {
+        let lead_id = topic.lead.clone()?;
+        if !self.project_accepts_director_discussion(&lead_id) {
+            return None;
+        }
         if !self.director_topics_available() {
             self.notice(
                 Severity::Warning,
@@ -511,9 +504,7 @@ impl App {
             local.session_guard = Some(session_guard.clone());
             Some(DirectorTopicStart {
                 session_guard,
-                origin: topic.lead.clone().map_or(TopicOrigin::Director, |lead_id| {
-                    TopicOrigin::Project { lead_id }
-                }),
+                origin: TopicOrigin::Project { lead_id },
             })
         } else {
             None
@@ -671,125 +662,27 @@ impl App {
             .filter(|topic| self.director_topic_belongs_to(topic, project))
     }
 
+    fn director_topic_writable(&self, topic: &DirectorTopic) -> bool {
+        Self::origin_lead(&topic.origin)
+            .is_some_and(|lead| self.project_accepts_director_discussion(lead))
+    }
+
     pub(in crate::app::desk) fn can_rename_selected_topic(&self) -> bool {
-        self.painted_selected_topic().is_some()
-    }
-
-    pub(in crate::app::desk) fn can_link_selected_topic(&self) -> bool {
-        self.painted_selected_topic().is_some_and(Self::linkable)
-    }
-
-    fn linkable(topic: &DirectorTopic) -> bool {
-        topic.origin == TopicOrigin::Director && topic.linked_lead_id.is_none()
+        self.painted_selected_topic()
+            .is_some_and(|topic| self.director_topic_writable(topic))
     }
 
     pub(in crate::app::desk) fn open_topic_rename(&mut self) {
-        let Some(topic) = self.painted_selected_topic().cloned() else {
+        let Some(topic) = self
+            .painted_selected_topic()
+            .filter(|topic| self.director_topic_writable(topic))
+            .cloned()
+        else {
             return;
         };
         self.desk_open(Page::RenameTopic(topic.id, topic.title.clone()), None, true);
         self.clear_topic_subject();
         self.desk.topics.subject.set_text(&topic.title);
-    }
-
-    pub(in crate::app::desk) fn open_topic_link_picker(&mut self) {
-        let Some(topic) = self
-            .painted_selected_topic()
-            .filter(|topic| Self::linkable(topic))
-        else {
-            return;
-        };
-        self.desk_open(Page::LinkTopic(topic.id.clone()), None, true);
-        self.clear_topic_subject();
-    }
-
-    pub(in crate::app::desk) fn topic_link_rows(&self, id: &TopicId) -> Vec<Row> {
-        let Some(topic) = self
-            .desk_current_topic(id)
-            .filter(|topic| Self::linkable(topic))
-        else {
-            return Vec::new();
-        };
-        self.agents
-            .iter()
-            .filter(|row| self.desk_verified_lead(&topic.director_id, &row.id))
-            .map(|row| {
-                Row::new(
-                    RowId::Lead(row.id.clone()),
-                    self.desk_agent_label(&row.id, 28),
-                    "",
-                    "Verified project",
-                )
-            })
-            .collect()
-    }
-
-    pub(in crate::app::desk) fn review_topic_link(&mut self, topic_id: TopicId, lead: AgentId) {
-        let Some(topic) = self
-            .desk_current_topic(&topic_id)
-            .filter(|topic| Self::linkable(topic))
-        else {
-            return;
-        };
-        if self.desk_verified_lead(&topic.director_id, &lead) {
-            self.desk_open(Page::ConfirmTopicLink(topic_id, lead), None, true);
-        }
-    }
-
-    pub(in crate::app::desk) fn topic_link_review(
-        &self,
-        id: &TopicId,
-        lead: &AgentId,
-    ) -> Option<(String, String)> {
-        let topic = self
-            .desk_current_topic(id)
-            .filter(|topic| Self::linkable(topic))?;
-        self.desk_verified_lead(&topic.director_id, lead)
-            .then(|| (safe_inline(&topic.title), self.desk_agent_label(lead, 29)))
-    }
-
-    pub(in crate::app::desk) fn draw_topic_link_review(
-        &mut self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        id: &TopicId,
-        lead: &AgentId,
-    ) {
-        let lines = if let Some((title, project)) = self.topic_link_review(id, lead) {
-            vec![
-                Line::raw(format!("Topic: {title}")),
-                Line::raw(format!("Project: {project}")),
-                Line::raw("Show this discussion under the project."),
-                Line::raw("Recipient and history stay the same."),
-            ]
-        } else {
-            vec![Line::raw("This topic or project is no longer available.")]
-        };
-        let lines: Vec<_> = lines
-            .into_iter()
-            .flat_map(|line| demi_render::wrap::wrap_line(line, usize::from(area.width)))
-            .collect();
-        frame.render_widget(Paragraph::new(lines), area);
-    }
-
-    pub(in crate::app::desk) fn confirm_topic_link(&mut self, id: TopicId, lead: AgentId) {
-        let Some(topic) = self
-            .desk_current_topic(&id)
-            .filter(|topic| Self::linkable(topic))
-        else {
-            return;
-        };
-        if self.desk.page() != Some(&Page::ConfirmTopicLink(id.clone(), lead.clone()))
-            || !self.desk_verified_lead(&topic.director_id, &lead)
-        {
-            return;
-        }
-        self.queue_topic_edit(TopicEdit::Link(DirectorTopicLinkParams {
-            director_id: topic.director_id.clone(),
-            topic_id: id,
-            lead_id: Some(lead),
-            expected_lead_id: None,
-        }));
     }
 
     pub(super) fn rename_title_changed(&self) -> bool {
@@ -801,7 +694,10 @@ impl App {
     }
 
     pub(super) fn rename_desk_topic(&mut self, id: &TopicId, expected_title: String) {
-        let Some(topic) = self.desk_current_topic(id) else {
+        let Some(topic) = self
+            .desk_current_topic(id)
+            .filter(|topic| self.director_topic_writable(topic))
+        else {
             return;
         };
         if topic.title != expected_title {
@@ -822,7 +718,7 @@ impl App {
             );
             return;
         }
-        self.queue_topic_edit(TopicEdit::Rename(DirectorTopicRenameParams {
+        self.queue_topic_edit(TopicEdit(DirectorTopicRenameParams {
             director_id: topic.director_id.clone(),
             topic_id: id.clone(),
             title,
@@ -845,10 +741,7 @@ impl App {
             );
             return;
         }
-        let request = match &edit {
-            TopicEdit::Rename(params) => DeskWrite::RenameTopic(params.clone()),
-            TopicEdit::Link(params) => DeskWrite::LinkTopic(params.clone()),
-        };
+        let request = DeskWrite::RenameTopic(edit.0.clone());
         if self.queue(Work::DeskWrite(request)) {
             self.desk.topics.director.pending = Some((edit, self.desk.topics.subject_visit));
         }
@@ -868,30 +761,14 @@ impl App {
             .is_some_and(|(pending, visit)| {
                 pending == edit && visit == self.desk.topics.subject_visit
             });
-        let (root, id, page) = match &edit {
-            TopicEdit::Rename(p) => (
-                &p.director_id,
-                &p.topic_id,
-                Page::RenameTopic(p.topic_id.clone(), p.expected_title.clone()),
-            ),
-            TopicEdit::Link(p) => (
-                &p.director_id,
-                &p.topic_id,
-                Page::ConfirmTopicLink(
-                    p.topic_id.clone(),
-                    p.lead_id.clone().expect("only link offered"),
-                ),
-            ),
-        };
+        let p = &edit.0;
+        let root = &p.director_id;
+        let page = Page::RenameTopic(p.topic_id.clone(), p.expected_title.clone());
         let result = result.and_then(|topic| {
             if &topic.director_id == root
-                && &topic.id == id
-                && match &edit {
-                    TopicEdit::Rename(p) => topic.title == p.title,
-                    TopicEdit::Link(p) => {
-                        topic.origin == TopicOrigin::Director && topic.linked_lead_id == p.lead_id
-                    }
-                }
+                && topic.id == p.topic_id
+                && topic.title == p.title
+                && Self::origin_lead(&topic.origin).is_some()
             {
                 Ok(())
             } else {
@@ -909,17 +786,8 @@ impl App {
                     && self.desk.page() == Some(&page)
                 {
                     self.desk_back();
-                    if matches!(edit, TopicEdit::Link(_)) {
-                        self.desk_back();
-                    }
                 }
-                self.notice(
-                    Severity::Info,
-                    match edit {
-                        TopicEdit::Rename(_) => "Discussion renamed",
-                        TopicEdit::Link(_) => "Discussion linked · recipient unchanged",
-                    },
-                );
+                self.notice(Severity::Info, "Discussion renamed");
             }
             Err(error) => self.desk_write_error(
                 "topic change",

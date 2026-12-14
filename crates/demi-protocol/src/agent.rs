@@ -355,6 +355,10 @@ pub struct AgentRow {
     /// Current branch coordination, present only for a verified project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_authority: Option<crate::authority::ProjectAuthority>,
+    /// Present only for lightweight leads. This is a rename fence, not the
+    /// branch's coordination epoch or an authority grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lightweight_name_revision: Option<u64>,
     pub depth: u8,
     pub harness: HarnessId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -404,6 +408,14 @@ pub struct AgentRow {
     /// are queued: Demi delivers them with the agent's next send or resume.
     #[serde(default, skip_serializing_if = "crate::is_default")]
     pub held: u32,
+    /// Owner-only fence for a recoverable batch on a dormant lightweight lead.
+    /// Not an authority grant or a receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_recovery: Option<String>,
+    /// Owner-only handle for explicitly checking the latest committed recovery
+    /// after reconnect. Contains no text and is not a current authority grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_held_recovery: Option<crate::project::ProjectRecoverHeldParams>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
