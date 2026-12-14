@@ -47,6 +47,9 @@ enum Page {
     ConfirmAside(AgentId),
     ChooseCommand,
     NewTopic(AgentId),
+    RenameTopic(TopicId, String),
+    LinkTopic(TopicId),
+    ConfirmTopicLink(TopicId, AgentId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +109,7 @@ enum Action {
     Updates,
     Acknowledge(AckKind, AckUpdatesParams),
     ConfirmAside(AgentId),
+    ConfirmTopicLink(TopicId, AgentId),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -199,6 +203,22 @@ impl App {
                     )),
                 }),
             ),
+            request @ (DeskWrite::RenameTopic(_) | DeskWrite::LinkTopic(_)) => {
+                let edit = match request {
+                    DeskWrite::RenameTopic(params) => topics::TopicEdit::Rename(params),
+                    DeskWrite::LinkTopic(params) => topics::TopicEdit::Link(params),
+                    _ => unreachable!(),
+                };
+                self.complete_topic_edit(
+                    edit,
+                    result.and_then(|result| match result {
+                        DeskWriteResult::DirectorTopic(topic) => Ok(topic),
+                        _ => Err(OperationError::Unconfirmed(
+                            "Wrong topic change receipt".into(),
+                        )),
+                    }),
+                );
+            }
         }
     }
 
@@ -279,8 +299,41 @@ impl App {
             && !matches!(self.focus, Focus::Inbox | Focus::Board | Focus::Artifacts)
     }
 
+    pub(super) fn desk_topic_link_help(
+        &self,
+    ) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
+        if !self.desk_is_open() {
+            return None;
+        }
+        match self.desk.page()? {
+            Page::LinkTopic(id) if self.topic_link_rows(id).is_empty() => {
+                Some(("Link to a project", &[("Esc", "Back")]))
+            }
+            Page::LinkTopic(_) => Some((
+                "Link to a project",
+                &[
+                    ("j k · ↑↓", "Select a verified project"),
+                    ("Enter", "Review the project link"),
+                    ("Esc", "Back"),
+                ],
+            )),
+            Page::ConfirmTopicLink(..) => Some((
+                "Link topic review",
+                &[
+                    ("y", "Link without changing the recipient"),
+                    ("Esc", "Back without linking"),
+                ],
+            )),
+            _ => None,
+        }
+    }
+
     pub(super) fn desk_topic_entry_active(&self) -> bool {
-        self.desk_is_open() && matches!(self.desk.page(), Some(Page::NewTopic(_)))
+        self.desk_is_open()
+            && matches!(
+                self.desk.page(),
+                Some(Page::NewTopic(_) | Page::RenameTopic(_, _))
+            )
     }
 
     fn desk_context_target(&self) -> Option<AgentId> {
@@ -291,7 +344,10 @@ impl App {
                 | Page::ConfirmAside(lead)
                 | Page::NewTopic(lead)
                 | Page::Progress(lead, _) => lead.clone(),
-                Page::ChooseCommand => return None,
+                Page::ChooseCommand
+                | Page::RenameTopic(_, _)
+                | Page::LinkTopic(_)
+                | Page::ConfirmTopicLink(_, _) => return None,
                 _ => match self.desk.selected()? {
                     RowId::Lead(lead) | RowId::Progress(lead, _) => lead.clone(),
                     RowId::Chat(agent) => self.project_lead_for(&root, agent)?,
@@ -307,7 +363,7 @@ impl App {
         {
             lead.clone()
         } else if let Some(topic) = self.active_topic() {
-            topic.lead.clone()
+            topic.lead.clone()?
         } else {
             self.project_lead_for(&root, self.selected.as_ref()?)?
         };
@@ -324,10 +380,9 @@ impl App {
 
     pub(super) fn desk_location_label(&self) -> Option<String> {
         if let Some(topic) = self.active_topic() {
-            return Some(format!(
-                "{} / {}",
-                self.agent_name(&topic.lead),
-                topic.subject
+            return Some(topic.lead.as_ref().map_or_else(
+                || topic.subject.clone(),
+                |lead| format!("{} / {}", self.agent_name(lead), topic.subject),
             ));
         }
         match self.desk.page().filter(|_| self.desk_is_open())? {
@@ -338,6 +393,8 @@ impl App {
             Page::Updates => Some("Updates".into()),
             Page::Aside | Page::ConfirmAside(_) => Some("Set aside".into()),
             Page::ChooseCommand => Some("Choose project".into()),
+            Page::RenameTopic(_, _) => Some("Rename topic".into()),
+            Page::LinkTopic(_) | Page::ConfirmTopicLink(_, _) => Some("Link topic".into()),
         }
     }
 
@@ -385,6 +442,7 @@ impl App {
         let root = self.desk_root();
         if let Some(root) = &root {
             self.refresh_desk_updates(root);
+            self.load_director_topics(root);
         }
         let row = self
             .desk_context_target()
@@ -474,7 +532,10 @@ impl App {
     }
 
     fn desk_back(&mut self) {
-        if matches!(self.desk.page(), Some(Page::NewTopic(_))) {
+        if matches!(
+            self.desk.page(),
+            Some(Page::NewTopic(_) | Page::RenameTopic(_, _) | Page::ConfirmTopicLink(_, _))
+        ) {
             self.clear_topic_subject();
         }
         self.desk.pages.pop();
@@ -597,6 +658,9 @@ impl App {
                 self.agent_name(root),
                 "Owner and director conversation",
             ));
+            if self.director_topics_available() {
+                rows.extend(self.director_topic_rows(None));
+            }
         }
         let tree = self.chat_rows();
         let mut hidden = 0;
@@ -767,6 +831,7 @@ impl App {
                 rows
             }
             Some(Page::Updates) => self.desk_updates_rows(),
+            Some(Page::LinkTopic(id)) => self.topic_link_rows(id),
             _ => Vec::new(),
         }
     }
@@ -780,6 +845,11 @@ impl App {
         }
         match id {
             RowId::General(id) | RowId::Chat(id) => self.desk_open_chat(id),
+            RowId::Lead(lead) if matches!(page, Page::LinkTopic(_)) => {
+                if let Page::LinkTopic(id) = page {
+                    self.review_topic_link(id, lead);
+                }
+            }
             RowId::Lead(lead) if page == Page::ChooseCommand => {
                 let Some(root) = self.desk.root.clone() else {
                     return;
@@ -826,6 +896,7 @@ impl App {
                 self.acknowledge_desk_updates(kind, params);
             }
             Action::ConfirmAside(lead) => self.confirm_desk_aside(lead),
+            Action::ConfirmTopicLink(id, lead) => self.confirm_topic_link(id, lead),
             _ => {}
         }
         self.dirty = true;
@@ -882,6 +953,19 @@ impl App {
                         }
                     }
                 }
+                KeyCode::Char('y')
+                    if matches!(self.desk.page(), Some(Page::ConfirmTopicLink(..))) =>
+                {
+                    // A different key is deliberate even on legacy terminals:
+                    // Enter may repeat across the picker → review redraw.
+                    if let Some(Page::ConfirmTopicLink(id, lead)) = self.desk.page().cloned()
+                        && self.desk.hits.iter().any(|hit| {
+                            hit.action == Action::ConfirmTopicLink(id.clone(), lead.clone())
+                        })
+                    {
+                        self.confirm_topic_link(id, lead);
+                    }
+                }
                 KeyCode::Enter => {
                     if let Some(Page::ConfirmAside(lead)) = self.desk.page().cloned()
                         && self
@@ -905,8 +989,18 @@ impl App {
                 {
                     self.look_at_project_lead()
                 }
+                KeyCode::Char('n')
+                    if self.desk.page() == Some(&Page::Projects)
+                        && self.director_topics_available() =>
+                {
+                    self.start_director_discussion(None);
+                }
                 KeyCode::Char('n') if matches!(self.desk.page(), Some(Page::Overview(_))) => {
                     self.new_project_topic()
+                }
+                KeyCode::Char('r') if self.can_rename_selected_topic() => self.open_topic_rename(),
+                KeyCode::Char('l') if self.can_link_selected_topic() => {
+                    self.open_topic_link_picker()
                 }
                 KeyCode::Char('d' | 'h') if matches!(self.desk.page(), Some(Page::Overview(_))) => {
                     if let Some(lead) = self.desk_context_target() {
@@ -1016,6 +1110,9 @@ impl App {
             Page::ChooseCommand => "Choose project for commands".to_owned(),
             Page::ConfirmAside(lead) => format!("Set {} aside?", self.agent_name(lead)),
             Page::NewTopic(lead) => format!("{} / New discussion", self.agent_name(lead)),
+            Page::RenameTopic(_, _) => "Rename discussion".into(),
+            Page::LinkTopic(_) => "Link to a project".into(),
+            Page::ConfirmTopicLink(_, _) => "Confirm project link".into(),
         };
         let top = take_rows(&mut area, 1);
         self.desk_line(frame, top, &title, "Esc back", false, Some(Action::Back));
@@ -1032,8 +1129,12 @@ impl App {
         let content_height = area.height - foot_height - draft_height;
         let content = take_rows(&mut area, content_height);
         let excerpt_painted = match &page {
-            Page::NewTopic(lead) => {
-                self.draw_desk_subject(frame, content, lead);
+            Page::NewTopic(_) | Page::RenameTopic(_, _) => {
+                self.draw_desk_subject(frame, content, matches!(page, Page::RenameTopic(_, _)));
+                false
+            }
+            Page::ConfirmTopicLink(id, lead) => {
+                self.draw_topic_link_review(frame, content, id, lead);
                 false
             }
             Page::ConfirmAside(lead) => {
@@ -1066,7 +1167,11 @@ impl App {
                     self.desk_line(
                         frame,
                         Rect::new(area.x + third, area.y, third, 1),
-                        "n topic",
+                        if self.local_topic_has_text(Some(lead)) {
+                            "n resume"
+                        } else {
+                            "n topic"
+                        },
                         "",
                         false,
                         Some(Action::NewTopic(lead.clone())),
@@ -1080,14 +1185,45 @@ impl App {
                         intent.map(|intent| Action::Handoff(lead.clone(), intent)),
                     );
                 }
-                Page::Projects => self.desk_line(
-                    frame,
-                    area,
-                    "↑↓ move · Enter open · ←→ tree",
-                    "Updates",
-                    false,
-                    Some(Action::Updates),
-                ),
+                Page::Projects => {
+                    if self.director_topics_available()
+                        && self.desk.root.is_some()
+                        && area.width >= 30
+                    {
+                        let start = if self.local_topic_has_text(None) {
+                            "n resume"
+                        } else {
+                            "n topic"
+                        };
+                        let actions = if self.can_link_selected_topic() {
+                            "r rename · l link"
+                        } else if self.can_rename_selected_topic() {
+                            "r rename"
+                        } else {
+                            "Enter open · ←→"
+                        };
+                        let hint = format!("{start} · {actions}");
+                        let right = Rect::new(area.right() - 7, area.y, 7, 1);
+                        self.desk_line(
+                            frame,
+                            Rect::new(area.x, area.y, area.width - 8, 1),
+                            &hint,
+                            "",
+                            false,
+                            None,
+                        );
+                        self.desk_line(frame, right, "Updates", "", false, Some(Action::Updates));
+                    } else {
+                        self.desk_line(
+                            frame,
+                            area,
+                            "↑↓ move · Enter open · ←→ tree",
+                            "Updates",
+                            false,
+                            Some(Action::Updates),
+                        );
+                    }
+                }
                 Page::Updates | Page::Progress(_, _) => {
                     self.draw_desk_update_footer(frame, area, &page, excerpt_painted);
                 }
@@ -1103,7 +1239,26 @@ impl App {
                     false,
                     Some(Action::ConfirmAside(lead.clone())),
                 ),
-                Page::NewTopic(_) => {}
+                Page::ConfirmTopicLink(id, lead) => {
+                    if area.width >= 6
+                        && self.topic_link_review(id, lead).is_some()
+                        && !self.is_topic_metadata_pending()
+                    {
+                        self.desk_line(
+                            frame,
+                            Rect::new(area.x, area.y, 6, 1),
+                            "y link",
+                            "",
+                            false,
+                            Some(Action::ConfirmTopicLink(id.clone(), lead.clone())),
+                        );
+                    }
+                }
+                Page::LinkTopic(_) if self.desk.selection_visible => {
+                    self.desk_line(frame, area, "Enter review link", "", false, None)
+                }
+                Page::LinkTopic(_) => {}
+                Page::NewTopic(_) | Page::RenameTopic(_, _) => {}
             }
         }
         if self
@@ -1280,7 +1435,12 @@ impl App {
         {
             let row = &rows[i];
             let action = match row.id {
+                RowId::Lead(_) if matches!(page, Page::LinkTopic(_)) => "Enter review link",
                 RowId::Lead(_) => "Enter overview",
+                RowId::Topic(_) if self.can_link_selected_topic() => {
+                    "Enter open · r rename · l link"
+                }
+                RowId::Topic(_) if self.can_rename_selected_topic() => "Enter open · r rename",
                 RowId::Topic(_) => "Enter topic with director",
                 RowId::Decision(_) => "Enter review request",
                 RowId::Chat(_) => "Enter view chat",
@@ -1297,7 +1457,9 @@ impl App {
             let empty = match page {
                 Page::Updates => self.desk_updates_empty(),
                 Page::Aside => "No projects set aside.",
-                Page::ChooseCommand => "No registered projects for this director.",
+                Page::ChooseCommand | Page::LinkTopic(_) => {
+                    "No verified projects for this director."
+                }
                 Page::Overview(_) => "No discussions yet. Press n to start one.",
                 _ => "No chats here yet.",
             };

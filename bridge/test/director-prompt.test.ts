@@ -26,13 +26,15 @@ test("director and worker share scoped owner authority without sharing roles", a
   const worker = roleSection({ DEMI_ROLE: "worker", DEMI_PARENT_ID: "d1" }, "w1", async () => offline());
   assert.equal(worker.key, "demi_worker");
 
-  const [directorRole, directorCoordination, triage, projectHold, authority] = (await director.resolve()).split("\n\n");
+  const [directorRole, directorCoordination, projectNaming, triage, projectHold, authority] = (await director.resolve()).split("\n\n");
   const [workerRole, handoff, workerCoordination, workerAuthority] = (await worker.resolve()).split("\n\n");
   assert.match(directorRole!, /director of this Demi conversation/);
   assert.match(workerRole!, /Demi worker.*Your parent is id d1/);
   assert.match(handoff!, /full pinned base.*full snapshotted tip/);
   assert.equal(workerCoordination, directorCoordination);
   assert.match(directorCoordination!, /worker ID and turn/);
+  assert.match(projectNaming!, /short, human-readable name for the owner's intended outcome/);
+  assert.match(projectNaming!, /does not identify or relink a discussion/);
   assert.match(triage!, /canonical Inbox.*Answer Once.*not a new request or a transfer/);
   assert.match(projectHold!, /Continue the other projects.*explicit daemon-confirmed handback.*not a transcript or blanket approval/);
   assert.equal(workerAuthority, authority);

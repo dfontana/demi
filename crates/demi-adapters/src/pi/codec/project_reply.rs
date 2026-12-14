@@ -37,7 +37,7 @@ enum Phase {
 pub(super) enum ReplySource {
     Project(ProjectReplyContext),
     Topic {
-        link: demi_protocol::topics::TopicLink,
+        link: demi_protocol::topics::TopicLinkV2,
         opening_id: String,
     },
 }
@@ -45,7 +45,12 @@ pub(super) enum ReplySource {
 struct Reply {
     id: String,
     timestamp: u64,
-    text: [u8; 32],
+    text_blocks: [u8; 32],
+}
+
+struct TerminalText {
+    stream: [u8; 32],
+    blocks: [u8; 32],
 }
 
 impl ProjectReply {
@@ -126,15 +131,15 @@ impl ProjectReply {
                 match message["stopReason"].as_str()? {
                     "toolUse" => Phase::Open,
                     "stop" => {
-                        let text_digest = terminal_text(message)?;
+                        let terminal = terminal_text(message)?;
                         let observed: [u8; 32] = text.finalize().into();
-                        if observed != text_digest {
+                        if observed != terminal.stream {
                             return None;
                         }
                         Phase::Final(Reply {
                             id: message_id?.to_owned(),
                             timestamp,
-                            text: text_digest,
+                            text_blocks: terminal.blocks,
                         })
                     }
                     _ => return None,
@@ -190,11 +195,12 @@ fn fingerprint(msg: &Value) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn terminal_text(message: &Value) -> Option<[u8; 32]> {
+fn terminal_text(message: &Value) -> Option<TerminalText> {
     if message["role"] != "assistant" || message["stopReason"] != "stop" {
         return None;
     }
-    let mut digest = Sha256::new();
+    let mut stream = Sha256::new();
+    let mut blocks = Sha256::new();
     let mut nonempty = false;
     for block in message["content"].as_array()? {
         match block["type"].as_str()? {
@@ -202,12 +208,20 @@ fn terminal_text(message: &Value) -> Option<[u8; 32]> {
             "text" => {
                 let text = block["text"].as_str()?;
                 nonempty |= !text.trim().is_empty();
-                digest.update(text.as_bytes());
+                stream.update(text.as_bytes());
+                // Stream chunks need not match native content boundaries.
+                // The terminal records, however, must agree on every block:
+                // ["ab", "cd"] is not the same reply as ["a", "bcd"].
+                blocks.update((text.len() as u64).to_be_bytes());
+                blocks.update(text.as_bytes());
             }
             _ => return None,
         }
     }
-    nonempty.then(|| digest.finalize().into())
+    nonempty.then(|| TerminalText {
+        stream: stream.finalize().into(),
+        blocks: blocks.finalize().into(),
+    })
 }
 
 fn verify_manifest(
@@ -230,7 +244,7 @@ fn verify_manifest(
     };
     if fingerprint(user) != opening
         || assistant["timestamp"].as_u64() != Some(final_reply.timestamp)
-        || terminal_text(assistant) != Some(final_reply.text)
+        || terminal_text(assistant)?.blocks != final_reply.text_blocks
     {
         return None;
     }

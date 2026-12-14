@@ -102,6 +102,10 @@ fn issue_summary<'a>(origins: impl Iterator<Item = (&'a RecoveryOrigin, bool)>) 
                 "model scope unavailable",
                 "Read the model picker failure in Issue details.",
             ),
+            RecoveryOrigin::TopicSend(..) => (
+                "discussion send not confirmed",
+                "Check the exact topic’s history. Demi does not retry it.",
+            ),
             RecoveryOrigin::Mutation(..) if !needs_check => {
                 ("operation issue", "Read the explanation in Issue details.")
             }

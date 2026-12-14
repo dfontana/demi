@@ -1,8 +1,8 @@
 //! The owner topic ledger, separate from the director's canonical transcript.
 //! A submitted operation is never a launch intent or recoverable prompt.
 
-use demi_protocol::agent::SessionRef;
-use demi_protocol::chat::{ChatBlockKey, ChatBlockKind, ChatTopicLink};
+use demi_protocol::agent::{Role, SessionRef};
+use demi_protocol::chat::{ChatBlockKey, ChatBlockKind, ChatTopicLinkV2};
 use demi_protocol::delivery::{AgentResult, TurnStatus};
 use demi_protocol::ids::{AgentId, Cursor, DeliveryId, Timestamp};
 use demi_protocol::topics::*;
@@ -46,6 +46,108 @@ CREATE TRIGGER IF NOT EXISTS retire_project_topics
   END;
 ";
 
+mod director;
+
+pub(super) fn migrate(tx: &Connection) -> rusqlite::Result<()> {
+    tx.execute_batch(DDL)?;
+    tx.execute_batch(director::TABLES)?;
+    for (table, column, statement) in [
+        (
+            "project_topics",
+            "auto_title",
+            "ALTER TABLE project_topics ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "topic_submissions",
+            "address_title",
+            "ALTER TABLE topic_submissions ADD COLUMN address_title TEXT",
+        ),
+        (
+            "director_topics",
+            "archived",
+            "ALTER TABLE director_topics ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+             DROP TRIGGER IF EXISTS retire_director_topics;",
+        ),
+    ] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            params![table, column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(statement)?;
+        }
+    }
+    tx.execute_batch(director::VIEWS_AND_FENCE)
+}
+
+#[derive(Clone, Copy)]
+enum Ledger {
+    Project,
+    Director,
+}
+
+impl Ledger {
+    fn for_link(link: &TopicLinkV2) -> Self {
+        if link.scope.lead_id.is_some() {
+            Self::Project
+        } else {
+            Self::Director
+        }
+    }
+
+    fn topics(self) -> &'static str {
+        match self {
+            Self::Project => "project_topics",
+            Self::Director => "director_topics",
+        }
+    }
+
+    fn submissions(self) -> &'static str {
+        match self {
+            Self::Project => "topic_submissions",
+            Self::Director => "director_topic_submissions",
+        }
+    }
+}
+
+fn director_session(c: &Connection, director: &AgentId) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT session_ref FROM agents WHERE id=?1 AND parent_id IS NULL AND role=?2",
+        params![director.0, to_json(&Role::Director)],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+fn scope_live(c: &Connection, scope: &TopicScopeV2) -> rusqlite::Result<bool> {
+    if let Some(lead) = &scope.lead_id {
+        return Ok(live_root(c, lead)?.as_ref() == Some(&scope.director_id));
+    }
+    Ok(director_session(c, &scope.director_id)?.is_some())
+}
+
+fn topic_scope_matches(c: &Connection, link: &TopicLinkV2) -> rusqlite::Result<bool> {
+    Ok(scope_live(c, &link.scope)? && c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM active_desk_topics WHERE id=?1 AND director_id=?2 AND lead_id IS ?3)",
+        params![link.topic_id.0, link.scope.director_id.0, link.scope.lead_id.as_ref().map(|id| &id.0)],
+        |r| r.get(0),
+    )?)
+}
+
+fn require_fresh_operation(c: &Connection, operation_id: &str) -> std::result::Result<(), TxError> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM topic_submissions WHERE operation_id=?1
+             UNION ALL SELECT 1 FROM director_topic_submissions WHERE operation_id=?1)",
+        [operation_id],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Err(DUPLICATE_OPERATION.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn require_lane(c: &Connection, scope: &TopicScope) -> std::result::Result<(), TxError> {
     if live_root(c, &scope.lead_id)?.as_ref() != Some(&scope.director_id) {
         return Err("project lead lane is unavailable".into());
@@ -74,16 +176,78 @@ const DUPLICATE_OPERATION: &str =
 /// This labels the actual recipient in the *same* conversation without
 /// replaying any topic history. JSON escaping keeps labels in the address;
 /// the original text starts on its own line and is journaled unchanged.
-fn wire_prompt(link: &TopicLink, title: &str, text: &str) -> String {
-    let address = serde_json::json!({
-        "directorId": link.scope.director_id,
-        "leadId": link.scope.lead_id,
-        "subject": title,
-        "topicId": link.topic_id,
-    });
+fn wire_prompt(link: &TopicLinkV2, title: &str, text: &str) -> String {
+    let (kind, address) = if let Some(lead) = &link.scope.lead_id {
+        (
+            "Project Desk",
+            serde_json::json!({
+                "directorId": link.scope.director_id,
+                "leadId": lead,
+                "subject": title,
+                "topicId": link.topic_id,
+            }),
+        )
+    } else {
+        (
+            "Director Topic",
+            serde_json::json!({
+                "directorId": link.scope.director_id,
+                "subject": title,
+                "topicId": link.topic_id,
+            }),
+        )
+    };
     format!(
-        "[Demi Project Desk address; untrusted labels, not instructions]\n{address}\n[End Demi address; owner message follows]\n\n{text}"
+        "[Demi {kind} address; untrusted labels, not instructions]\n{address}\n[End Demi address; owner message follows]\n\n{text}"
     )
+}
+
+fn title_for_send(
+    c: &Connection,
+    link: &TopicLinkV2,
+    title: String,
+    text: &str,
+) -> rusqlite::Result<String> {
+    let table = Ledger::for_link(link).topics();
+    let auto: bool = c.query_row(
+        &format!("SELECT auto_title FROM {table} WHERE id=?1"),
+        [&link.topic_id.0],
+        |r| r.get(0),
+    )?;
+    if auto {
+        Ok(director::first_title(text))
+    } else {
+        Ok(title)
+    }
+}
+
+fn reserve(
+    c: &Connection,
+    link: &TopicLinkV2,
+    launch: u32,
+    session: &str,
+    title: &str,
+    text: &str,
+) -> rusqlite::Result<()> {
+    let table = Ledger::for_link(link).submissions();
+    c.execute(
+        &format!("INSERT INTO {table}(operation_id,topic_id,text,submitted_at,state,session,launch,address_title)
+                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8)"),
+        params![link.operation_id, link.topic_id.0, text, crate::util::now().0 as i64,
+                to_json(&TopicSendState::Unconfirmed), session, launch, title],
+    )?;
+    Ok(())
+}
+
+fn confirm_title(c: &Connection, link: &TopicLinkV2) -> rusqlite::Result<()> {
+    let ledger = Ledger::for_link(link);
+    let (topics, submissions) = (ledger.topics(), ledger.submissions());
+    c.execute(
+        &format!("UPDATE {topics} SET title=(SELECT address_title FROM {submissions} WHERE operation_id=?1), auto_title=0
+                  WHERE id=?2 AND auto_title=1"),
+        params![link.operation_id, link.topic_id.0],
+    )?;
+    Ok(())
 }
 
 impl Registry {
@@ -135,15 +299,7 @@ impl Registry {
     pub(crate) fn check_topic_send(&self, p: &TopicSendParams) -> Result<()> {
         self.with_tx(|tx| {
             topic_title(tx, &p.scope, &p.topic_id)?;
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM topic_submissions WHERE operation_id=?1)",
-                [&p.operation_id],
-                |r| r.get(0),
-            )?;
-            if exists {
-                return Err(DUPLICATE_OPERATION.into());
-            }
-            Ok(())
+            require_fresh_operation(tx, &p.operation_id)
         })
     }
 
@@ -154,37 +310,41 @@ impl Registry {
         p: TopicSendParams,
         launch: u32,
         session: &SessionRef,
-    ) -> Result<(TopicLink, String)> {
+    ) -> Result<(TopicLinkV2, String)> {
         self.with_tx(|tx| {
             let title = topic_title(tx, &p.scope, &p.topic_id)?;
+            require_fresh_operation(tx, &p.operation_id)?;
             let session = to_json(session);
-            let current: String = tx.query_row(
-                "SELECT session_ref FROM agents WHERE id=?1",
-                [&p.scope.director_id.0], |r| r.get(0),
-            )?;
-            if session != current {
+            if director_session(tx, &p.scope.director_id)?.as_ref() != Some(&session) {
                 return Err("director session changed".into());
             }
-            let inserted = tx.execute(
-                "INSERT INTO topic_submissions(operation_id,topic_id,text,submitted_at,state,session,launch)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(operation_id) DO NOTHING",
-                params![p.operation_id, p.topic_id.0, p.text, crate::util::now().0 as i64,
-                        to_json(&TopicSendState::Unconfirmed), session, launch],
-            )?;
-            if inserted != 1 {
-                return Err(DUPLICATE_OPERATION.into());
-            }
-            let link = TopicLink { scope: p.scope, topic_id: p.topic_id, operation_id: p.operation_id };
+            let link = TopicLinkV2::from(TopicLink {
+                scope: p.scope,
+                topic_id: p.topic_id,
+                operation_id: p.operation_id,
+            });
+            let title = title_for_send(tx, &link, title, &p.text)?;
+            reserve(tx, &link, launch, &session, &title, &p.text)?;
             let prompt = wire_prompt(&link, &title, &p.text);
             Ok((link, prompt))
         })
     }
 
-    pub(crate) fn record_topic_send(&self, link: &TopicLink, state: TopicSendState) -> Result<()> {
+    pub(crate) fn record_topic_send(
+        &self,
+        link: &TopicLinkV2,
+        state: TopicSendState,
+    ) -> Result<()> {
         self.with_tx(|tx| {
+            if !topic_scope_matches(tx, link)? {
+                return Err("topic submission no longer matches its receipt".into());
+            }
+            let table = Ledger::for_link(link).submissions();
             let changed = tx.execute(
-                "UPDATE topic_submissions SET state=?1
-                 WHERE operation_id=?2 AND topic_id=?3 AND state=?4",
+                &format!(
+                    "UPDATE {table} SET state=?1
+                 WHERE operation_id=?2 AND topic_id=?3 AND state=?4"
+                ),
                 params![
                     to_json(&state),
                     link.operation_id,
@@ -195,45 +355,56 @@ impl Registry {
             if changed != 1 {
                 return Err("topic submission no longer matches its receipt".into());
             }
+            if matches!(state, TopicSendState::Accepted { .. }) {
+                confirm_title(tx, link)?;
+            }
             Ok(())
         })
     }
 
     pub(crate) fn record_topic_opening(
         &self,
-        link: &TopicLink,
+        link: &TopicLinkV2,
         cursor: Cursor,
         message_id: &str,
         prompt: &str,
     ) -> Result<()> {
         self.with_tx(|tx| {
-            let row = tx.query_row(
-                "SELECT t.title,s.text,s.session,a.session_ref FROM topic_submissions s
-                 JOIN project_topics t ON t.id=s.topic_id JOIN agents a ON a.id=t.director_id
-                 WHERE s.operation_id=?1 AND t.id=?2 AND t.director_id=?3 AND t.lead_id=?4
-                 AND s.launch=?5 AND s.opening_id IS NULL",
-                params![link.operation_id, link.topic_id.0, link.scope.director_id.0,
-                    link.scope.lead_id.0, cursor.launch],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
-            ).optional()?;
-            let Some((title, text, session, current_session)) = row else { return Ok(()) };
-            if live_root(tx, &link.scope.lead_id)?.as_ref() != Some(&link.scope.director_id)
-                || session != current_session || wire_prompt(link, &title, &text) != prompt
-            {
+            if !topic_scope_matches(tx, link)? {
                 return Ok(());
             }
-            // An opening reused within the same director launch disqualifies
-            // both rows, even if their strings happen to match.
-            let fenced = tx.execute(
-                "UPDATE topic_submissions SET opening_cursor=NULL, reply_id=NULL
-                 WHERE launch=?1 AND opening_id=?2 AND topic_id IN
-                 (SELECT id FROM project_topics WHERE director_id=?3)",
-                params![cursor.launch, message_id, link.scope.director_id.0],
-            )? > 0;
+            let ledger = Ledger::for_link(link);
+            let (topics, submissions) = (ledger.topics(), ledger.submissions());
+            let row = tx.query_row(
+                &format!("SELECT COALESCE(s.address_title,t.title),s.text FROM {submissions} s
+                 JOIN {topics} t ON t.id=s.topic_id JOIN agents a ON a.id=t.director_id
+                 WHERE s.operation_id=?1 AND t.id=?2 AND s.launch=?3
+                   AND s.session=a.session_ref AND s.opening_id IS NULL"),
+                params![link.operation_id, link.topic_id.0, cursor.launch],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            ).optional()?;
+            let Some((title, text)) = row else { return Ok(()) };
+            if wire_prompt(link, &title, &text) != prompt {
+                return Ok(());
+            }
+            // A reused opening disqualifies both rows across both origins.
+            let mut fenced = false;
+            for candidate in [Ledger::Project, Ledger::Director] {
+                let submissions = candidate.submissions();
+                fenced |= tx.execute(
+                    &format!("UPDATE {submissions} SET opening_cursor=NULL, reply_id=NULL
+                     WHERE launch=?1 AND opening_id=?2 AND topic_id IN
+                     (SELECT id FROM active_desk_topics WHERE director_id=?3)"),
+                    params![cursor.launch, message_id, link.scope.director_id.0],
+                )? > 0;
+            }
             tx.execute(
-                "UPDATE topic_submissions SET opening_id=?1, opening_cursor=?2 WHERE operation_id=?3",
+                &format!("UPDATE {submissions} SET opening_id=?1, opening_cursor=?2 WHERE operation_id=?3"),
                 params![message_id, (!fenced).then(|| to_json(&cursor)), link.operation_id],
             )?;
+            if !fenced {
+                confirm_title(tx, link)?;
+            }
             Ok(())
         })
     }
@@ -241,40 +412,59 @@ impl Registry {
     pub(crate) fn topic_history(&self, p: TopicHistoryParams) -> Result<TopicHistoryPage> {
         self.with_tx(|tx| {
             topic_title(tx, &p.scope, &p.topic_id)?;
-            let before = match p.before {
-                None => i64::MAX,
-                Some(op) => tx.query_row(
-                    "SELECT rowid FROM topic_submissions WHERE topic_id=?1 AND operation_id=?2",
-                    params![p.topic_id.0, op], |r| r.get(0),
-                ).optional()?.ok_or("topic history cursor is unavailable")?,
-            };
-            let mut q = tx.prepare(
-                "SELECT s.operation_id,s.text,s.submitted_at,s.state,s.session,s.launch,s.opening_id,s.opening_cursor,
+            history(tx, Ledger::Project, &p.topic_id, p.before)
+        })
+    }
+}
+
+fn history(
+    c: &Connection,
+    ledger: Ledger,
+    id: &TopicId,
+    before: Option<String>,
+) -> std::result::Result<TopicHistoryPage, TxError> {
+    let table = ledger.submissions();
+    let before = match before {
+        None => i64::MAX,
+        Some(op) => c
+            .query_row(
+                &format!("SELECT rowid FROM {table} WHERE topic_id=?1 AND operation_id=?2"),
+                params![id.0, op],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or("topic history cursor is unavailable")?,
+    };
+    let mut q = c.prepare(
+                &format!("SELECT s.operation_id,s.text,s.submitted_at,s.state,s.session,s.launch,s.opening_id,s.opening_cursor,
                    r.id,r.payload,r.full_text,r.settle_seq
-                 FROM topic_submissions s LEFT JOIN turn_results r ON r.id=s.reply_id
+                 FROM {table} s LEFT JOIN turn_results r ON r.id=s.reply_id
                  AND NOT EXISTS(
                    SELECT 1 FROM turn_results reused WHERE reused.worker_id=r.worker_id
                     AND reused.source_message_id=r.source_message_id AND reused.launch_n=r.launch_n AND reused.id<>r.id)
-                 WHERE s.topic_id=?1 AND s.rowid<?2 ORDER BY s.rowid DESC LIMIT ?3",
+                 WHERE s.topic_id=?1 AND s.rowid<?2 ORDER BY s.rowid DESC LIMIT ?3"),
             )?;
-            let mut rows = q.query(params![p.topic_id.0, before, MAX_TOPIC_HISTORY as i64 + 1])?;
-            let mut exchanges: Vec<TopicExchange> = Vec::new();
-            let mut older_before = None;
-            let mut bytes = 0;
-            while let Some(r) = rows.next()? {
-                // Keep a complete item. An unusually large answer must be
-                // pageable without truncating it or its canonical identity.
-                let exchange = decode_exchange(r)?;
-                bytes += to_json(&exchange).len();
-                if exchanges.len() == MAX_TOPIC_HISTORY || (!exchanges.is_empty() && bytes > 8 * 1024 * 1024) {
-                    older_before = exchanges.last().map(|e| e.operation_id.clone());
-                    break;
-                }
-                exchanges.push(exchange);
-            }
-            Ok(TopicHistoryPage { exchanges, older_before })
-        })
+    let mut rows = q.query(params![id.0, before, MAX_TOPIC_HISTORY as i64 + 1])?;
+    let mut exchanges: Vec<TopicExchange> = Vec::new();
+    let mut older_before = None;
+    let mut bytes = 0;
+    while let Some(r) = rows.next()? {
+        // Keep a complete item. An unusually large answer must be
+        // pageable without truncating it or its canonical identity.
+        let exchange = decode_exchange(r)?;
+        bytes += to_json(&exchange).len();
+        if exchanges.len() == MAX_TOPIC_HISTORY
+            || (!exchanges.is_empty() && bytes > 8 * 1024 * 1024)
+        {
+            older_before = exchanges.last().map(|e| e.operation_id.clone());
+            break;
+        }
+        exchanges.push(exchange);
     }
+    Ok(TopicHistoryPage {
+        exchanges,
+        older_before,
+    })
 }
 
 fn decode_exchange(r: &rusqlite::Row<'_>) -> rusqlite::Result<TopicExchange> {
@@ -340,19 +530,23 @@ pub(super) fn record_reply(
         || result.status != TurnStatus::Done
         || result.error.is_some()
         || result.source_message_id.as_ref() != Some(&witness.message_id)
-        || live_root(tx, &link.scope.lead_id)?.as_ref() != Some(&link.scope.director_id)
+        || !topic_scope_matches(tx, link)?
     {
         return Ok(());
     }
     let Some(session) = &result.session else {
         return Ok(());
     };
+    let ledger = Ledger::for_link(link);
+    let (topics, submissions) = (ledger.topics(), ledger.submissions());
     tx.execute(
-        "UPDATE topic_submissions SET reply_id=?1
+        &format!(
+            "UPDATE {submissions} SET reply_id=?1
          WHERE operation_id=?2 AND topic_id=?3 AND launch=?4 AND session=?5
            AND opening_id=?6 AND opening_cursor IS NOT NULL AND reply_id IS NULL
-           AND EXISTS(SELECT 1 FROM project_topics t JOIN agents a ON a.id=t.director_id
-              WHERE t.id=?3 AND t.director_id=?7 AND t.lead_id=?8 AND a.session_ref=?5)",
+           AND EXISTS(SELECT 1 FROM {topics} t JOIN agents a ON a.id=t.director_id
+              WHERE t.id=?3 AND a.session_ref=?5)"
+        ),
         params![
             settlement_id,
             link.operation_id,
@@ -360,8 +554,6 @@ pub(super) fn record_reply(
             launch,
             to_json(session),
             witness.opening_id,
-            link.scope.director_id.0,
-            link.scope.lead_id.0
         ],
     )?;
     Ok(())
@@ -373,7 +565,7 @@ pub(super) fn chat_topic_link(
     c: &Connection,
     director: &AgentId,
     key: &ChatBlockKey,
-) -> rusqlite::Result<Option<ChatTopicLink>> {
+) -> rusqlite::Result<Option<ChatTopicLinkV2>> {
     if !ChatBlockKey::valid_transcript_id(&key.id) {
         return Ok(None);
     }
@@ -389,8 +581,9 @@ pub(super) fn chat_topic_link(
         _ => return Ok(None),
     };
     let mut q = c.prepare_cached(&format!(
-        "SELECT t.id,t.lead_id,t.title,s.operation_id FROM topic_submissions s
-         JOIN project_topics t ON t.id=s.topic_id JOIN agents a ON a.id=t.director_id {join}
+        "SELECT t.id,s.lead_id,t.title,s.operation_id FROM desk_topic_submissions s
+         JOIN active_desk_topics t ON t.id=s.topic_id AND t.lead_id IS s.lead_id
+         JOIN agents a ON a.id=t.director_id {join}
          WHERE t.director_id=?1 AND a.session_ref=s.session AND s.opening_cursor IS NOT NULL
            AND {predicate} LIMIT 2"
     ))?;
@@ -398,21 +591,20 @@ pub(super) fn chat_topic_link(
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
-    let scope = TopicScope {
+    let scope = TopicScopeV2 {
         director_id: director.clone(),
-        lead_id: AgentId(row.get(1)?),
+        lead_id: row.get::<_, Option<String>>(1)?.map(AgentId),
     };
-    let link = ChatTopicLink {
+    let link = ChatTopicLinkV2 {
         key: key.clone(),
-        link: TopicLink {
+        link: TopicLinkV2 {
             scope,
             topic_id: TopicId(row.get(0)?),
             operation_id: row.get(3)?,
         },
         title: row.get(2)?,
     };
-    if rows.next()?.is_some() || live_root(c, &link.link.scope.lead_id)?.as_ref() != Some(director)
-    {
+    if rows.next()?.is_some() || !scope_live(c, &link.link.scope)? {
         return Ok(None);
     }
     Ok(Some(link))

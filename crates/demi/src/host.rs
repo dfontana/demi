@@ -100,6 +100,16 @@ fn require_owner_authority(client: &Client, paths: &Paths) -> CallResult<()> {
     Ok(())
 }
 
+fn require_director_topics(client: &Client) -> CallResult<()> {
+    if client.has_capability(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY) {
+        Ok(())
+    } else {
+        Err(CallError::not_attempted(
+            "Director topics require a newer daemon",
+        ))
+    }
+}
+
 fn require_topics(client: &Client) -> CallResult<()> {
     if client.has_capability(demi_protocol::topics::TOPICS_CAPABILITY) {
         Ok(())
@@ -150,6 +160,21 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
                 demi_protocol::daemon::method::PROJECT_TOPIC_SEND,
                 &params,
                 "decode discussion send receipt",
+            )
+            .map_err(operation_error)
+    }
+
+    fn director_topic_send(
+        &self,
+        params: demi_protocol::topics::DirectorTopicSendParams,
+    ) -> OperationResult<Disposition> {
+        let mut client = self.connect()?;
+        require_director_topics(&client).map_err(operation_error)?;
+        client
+            .request(
+                demi_protocol::daemon::method::DIRECTOR_TOPIC_SEND,
+                &params,
+                "decode director topic send receipt",
             )
             .map_err(operation_error)
     }
@@ -324,6 +349,7 @@ impl demi_tui::Host for TuiHost {
             requests,
             notification_settings: client.notification_settings(),
             project_authority_available: require_owner_authority(client, &self.paths).is_ok(),
+            director_topics_available: require_director_topics(client).is_ok(),
         })
     }
 
@@ -429,6 +455,20 @@ impl demi_tui::Host for TuiHost {
                 Q::History(params) => c
                     .request(PROJECT_TOPIC_HISTORY, &params, "decode discussion history")
                     .map(R::History),
+                Q::DirectorTopics(params) => {
+                    require_director_topics(c)?;
+                    c.request(DIRECTOR_TOPICS, &params, "decode director topics")
+                        .map(R::DirectorTopics)
+                }
+                Q::DirectorHistory(params) => {
+                    require_director_topics(c)?;
+                    c.request(
+                        DIRECTOR_TOPIC_HISTORY,
+                        &params,
+                        "decode director topic history",
+                    )
+                    .map(R::History)
+                }
             }
         })
     }
@@ -452,6 +492,20 @@ impl demi_tui::Host for TuiHost {
                         "decode discussion creation receipt",
                     )
                     .map(R::Created),
+                Q::RenameTopic(params) => {
+                    require_director_topics(c)?;
+                    c.request(
+                        DIRECTOR_TOPIC_RENAME,
+                        &params,
+                        "decode topic rename receipt",
+                    )
+                    .map(R::DirectorTopic)
+                }
+                Q::LinkTopic(params) => {
+                    require_director_topics(c)?;
+                    c.request(DIRECTOR_TOPIC_LINK, &params, "decode topic link receipt")
+                        .map(R::DirectorTopic)
+                }
             }
         })
     }
@@ -464,6 +518,25 @@ impl demi_tui::Host for TuiHost {
                 &params,
                 "decode chat state",
             )
+        })
+    }
+
+    fn chat_state_v2(
+        &mut self,
+        params: ChatStateParams,
+    ) -> Result<demi_protocol::chat::ChatStateV2> {
+        self.rpc(|c| {
+            require_quiet_chat(c)?;
+            if require_director_topics(c).is_ok() {
+                c.request(
+                    method::CHAT_STATE_V2,
+                    &params,
+                    "decode chat state with director topics",
+                )
+            } else {
+                c.request::<_, ChatState>(method::CHAT_STATE, &params, "decode legacy chat state")
+                    .map(Into::into)
+            }
         })
     }
 

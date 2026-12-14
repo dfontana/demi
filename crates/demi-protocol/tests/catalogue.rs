@@ -16,7 +16,7 @@ fn catalogue_covers_connection_and_normal_server_handlers() {
             let (constant, _) = line.trim().split_once(": \"")?;
             constant
                 .chars()
-                .all(|c| c.is_ascii_uppercase() || c == '_')
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
                 .then_some(constant)
         })
         .collect();

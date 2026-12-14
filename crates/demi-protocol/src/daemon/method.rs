@@ -57,9 +57,15 @@ methods! {
     PROJECT_TOPIC_CREATE: "project.topicCreate", TopicCreateParams => ProjectTopic;
     PROJECT_TOPIC_HISTORY: "project.topicHistory", TopicHistoryParams => TopicHistoryPage;
     PROJECT_TOPIC_SEND: "project.topicSend", TopicSendParams => Disposition;
+    DIRECTOR_TOPICS: "director.topics", DirectorTopicsParams => DirectorTopicsPage;
+    DIRECTOR_TOPIC_HISTORY: "director.topicHistory", DirectorTopicHistoryParams => TopicHistoryPage;
+    DIRECTOR_TOPIC_SEND: "director.topicSend", DirectorTopicSendParams => Disposition;
+    DIRECTOR_TOPIC_RENAME: "director.topicRename", DirectorTopicRenameParams => DirectorTopic;
+    DIRECTOR_TOPIC_LINK: "director.topicLink", DirectorTopicLinkParams => DirectorTopic;
     PROJECT_UPDATE_CHECKPOINTS: "project.updateCheckpoints", ProjectUpdatesParams => Vec<ProjectUpdate>;
     PROJECT_ACK_UPDATES: "project.ackUpdates", AckUpdatesParams => Vec<ObservedUpdate>;
     CHAT_STATE: "chat.state", ChatStateParams => ChatState;
+    CHAT_STATE_V2: "chat.stateV2", ChatStateParams => ChatStateV2;
     CHAT_SET_PRESENTATION: "chat.setPresentation", SetChatPresentationParams => Empty;
     CHAT_SET_BLOCK_SEEN: "chat.setBlockSeen", SetChatBlockSeenParams => Empty;
     AGENTS_LIST: "agents.list", Empty => Vec<AgentRow>;

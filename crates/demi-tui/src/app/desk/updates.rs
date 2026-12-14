@@ -88,8 +88,9 @@ impl App {
     pub(in crate::app) fn refresh_visible_desk_updates(&mut self) {
         if let Some(root) = self.desk_root() {
             self.refresh_desk_updates(&root);
+            self.load_director_topics(&root);
         }
-        if let Some(lead) = self.active_topic().map(|topic| topic.lead.clone()) {
+        if let Some(lead) = self.active_topic().and_then(|topic| topic.lead.clone()) {
             self.load_desk_topics(&lead);
         }
         self.refresh_active_topic(false);
@@ -783,6 +784,20 @@ impl App {
                 result.and_then(|r| match r {
                     R::History(page) => Ok(page),
                     _ => Err("Wrong topic history response".into()),
+                }),
+            ),
+            Q::DirectorTopics(params) => self.director_topics_loaded(
+                params,
+                result.and_then(|r| match r {
+                    R::DirectorTopics(page) => Ok(page),
+                    _ => Err("Wrong director topics response".into()),
+                }),
+            ),
+            Q::DirectorHistory(params) => self.director_topic_history_loaded(
+                params,
+                result.and_then(|r| match r {
+                    R::History(page) => Ok(page),
+                    _ => Err("Wrong director topic history response".into()),
                 }),
             ),
         }

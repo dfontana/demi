@@ -775,6 +775,7 @@ impl App {
         }
         match action {
             A::ToggleActivity => self.topic_id().is_none() && !self.key_desk_is_open(),
+            A::StartTopic => self.can_start_general_topic(),
             A::WorkDirectly | A::SetAside if self.key_owner_handles_project() => false,
             A::HandBack => self.key_owner_handles_project(),
             A::CheckHandler => self.key_project_status_label().is_some(),
@@ -802,6 +803,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|leader| leader.notice.is_some()),
             A::ToggleActivity => self.chat_presentation_available(),
+            A::StartTopic => self.can_start_general_topic(),
             A::Identity | A::Active => addressed && self.key_integrated_action_available(action),
             A::Model | A::Thinking => addressed && current && !self.mutation_pending(),
             A::Mcp => {
@@ -837,6 +839,7 @@ impl App {
             }
             A::Issues => self.open_issues(),
             A::ToggleActivity => self.toggle_chat(),
+            A::StartTopic => self.start_director_discussion(None),
             A::Quit => self.key_open_exit(),
             A::Latest => {
                 if !self.jump_topic_to_latest() {

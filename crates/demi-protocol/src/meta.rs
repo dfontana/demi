@@ -94,6 +94,10 @@ pub struct DemiMeta {
     /// Witnessed opening of a topic prompt, not an authority or lane proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_origin: Option<crate::topics::TopicLink>,
+    /// Witness for an immutable director origin. Project openings continue
+    /// to use `topicOrigin` so historical readers see their original bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_origin_v2: Option<crate::topics::TopicLinkV2>,
     /// Text inputs that want a multi-line editor (Pi `editor` dialogs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multiline: Option<bool>,
@@ -114,6 +118,25 @@ pub struct DemiMeta {
 }
 
 impl DemiMeta {
+    /// Normalize the witness without accepting mixed or misplaced origins.
+    pub fn topic_link(&self) -> Option<crate::topics::TopicLinkV2> {
+        match (&self.topic_origin, &self.topic_origin_v2) {
+            (Some(link), None) => Some(link.clone().into()),
+            (None, Some(link)) if link.scope.lead_id.is_none() => Some(link.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn set_topic_link(&mut self, link: crate::topics::TopicLinkV2) {
+        if link.scope.lead_id.is_some() {
+            self.topic_origin = link.into_project();
+            self.topic_origin_v2 = None;
+        } else {
+            self.topic_origin = None;
+            self.topic_origin_v2 = Some(link);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }

@@ -7,7 +7,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton::Left, Mouse
 use demi_protocol::acp::{ContentBlock, ContentChunk, MessageId, SessionUpdate, TextContent};
 use demi_protocol::agent::AgentRow;
 use demi_protocol::chat::{
-    ChatBlockKind, ChatBlockState, ChatLeadLink, ChatLeadState, ChatState, SetChatBlockSeenParams,
+    ChatBlockKind, ChatBlockState, ChatLeadLink, ChatLeadState, ChatStateV2 as ChatState,
+    SetChatBlockSeenParams,
 };
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::Timestamp;

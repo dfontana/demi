@@ -52,7 +52,7 @@ pub(super) struct SendWait {
     pub clear_revision: Option<u64>,
     chat: Option<super::Submission>,
     topic: Option<(
-        demi_protocol::topics::TopicScope,
+        super::TopicSendRoute,
         demi_protocol::topics::TopicId,
         String,
     )>,
@@ -337,6 +337,7 @@ impl App {
             Ok(mut snapshot) => {
                 let before = self.registry_address();
                 self.direct_snapshot(snapshot.project_authority_available);
+                self.set_director_topics_available(snapshot.director_topics_available);
                 // Keep the established baseline out of the replacement/replay
                 // window, then account for the final request set once.
                 let known_requests = self.inbox.known_requests.take();
@@ -683,6 +684,9 @@ impl App {
                     && self.desk_root().as_ref() == Some(root)
                 {
                     self.refresh_desk_updates(root);
+                    if root == &row.id && (self.desk_is_open() || self.active_topic().is_some()) {
+                        self.load_director_topics(root);
+                    }
                 }
                 if self
                     .agents
@@ -1374,13 +1378,27 @@ impl App {
                 let key = self.register_send(&submission);
                 worker.spawn_receipt(
                     move |transport| {
-                        if let Some((scope, topic_id, operation_id)) = submission.topic {
-                            transport.topic_send(demi_protocol::topics::TopicSendParams {
-                                scope,
-                                topic_id,
-                                operation_id,
-                                text: submission.text,
-                            })
+                        if let Some((route, topic_id, operation_id)) = submission.topic {
+                            match route {
+                                super::TopicSendRoute::Legacy(scope) => {
+                                    transport.topic_send(demi_protocol::topics::TopicSendParams {
+                                        scope,
+                                        topic_id,
+                                        operation_id,
+                                        text: submission.text,
+                                    })
+                                }
+                                super::TopicSendRoute::Director { director, create } => transport
+                                    .director_topic_send(
+                                        demi_protocol::topics::DirectorTopicSendParams {
+                                            director_id: director,
+                                            topic_id,
+                                            operation_id,
+                                            text: submission.text,
+                                            create,
+                                        },
+                                    ),
+                            }
                         } else {
                             transport.send_with_authority(
                                 submission.id,

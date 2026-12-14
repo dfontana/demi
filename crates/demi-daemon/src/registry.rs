@@ -213,6 +213,7 @@ impl LaunchRecord {
 
 /// Why a `with_tx` body failed: SQL (reported like `with`) or a refusal kept
 /// as written. Either rolls the transaction back.
+#[derive(Debug)]
 pub(crate) enum TxError {
     Sql(rusqlite::Error),
     Refused(String),
@@ -523,8 +524,7 @@ impl Registry {
             .map_err(ctx("turn result schema"))?;
         tx.execute_batch(lead_replies::DDL)
             .map_err(ctx("lead reply schema"))?;
-        tx.execute_batch(topics::DDL)
-            .map_err(ctx("project topics schema"))?;
+        topics::migrate(&tx).map_err(ctx("topic schema"))?;
         tx.execute_batch(chat::DDL).map_err(ctx("chat schema"))?;
         tx.execute_batch(authority::DDL)
             .map_err(ctx("project authority schema"))?;

@@ -167,7 +167,7 @@ pub enum Output {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicReplyWitness {
-    pub link: demi_protocol::topics::TopicLink,
+    pub link: demi_protocol::topics::TopicLinkV2,
     pub opening_id: String,
     pub message_id: String,
 }

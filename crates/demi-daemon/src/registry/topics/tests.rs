@@ -3,6 +3,8 @@ use crate::daemon::test_support::{director_record, record, temp_registry};
 use crate::registry::AgentRecord;
 use demi_adapters::driver::{Settlement, TopicReplyWitness};
 
+mod director;
+
 fn project(reg: &Registry) -> (AgentRecord, TopicScope) {
     let director = director_record("director".into());
     let mut lead = record("lead".into());

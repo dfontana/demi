@@ -885,6 +885,123 @@ fn only_exact_history_receipt_recovers_uncertain_topic_draft_without_consuming_e
 }
 
 #[test]
+fn director_first_send_does_not_retry_without_the_exact_receipt() {
+    use crate::app::TopicSendRoute;
+    use demi_protocol::topics::{
+        DirectorTopicHistoryParams, DirectorTopicsPage, DirectorTopicsParams, TopicOrigin,
+    };
+
+    let mut app = populated();
+    app.set_director_topics_available(true);
+    app.start_director_discussion(None);
+    app.paste("Keep this draft");
+    let id = app.topic_id().unwrap().clone();
+    app.key(key(KeyCode::Enter));
+    assert!(app.pending.is_none()); // no session proof, no send
+    app.director_topics_loaded(
+        DirectorTopicsParams {
+            director_id: "director".into(),
+        },
+        Ok(DirectorTopicsPage {
+            topics: vec![],
+            session_guard: "exact session guard".into(),
+        }),
+    );
+    app.key(key(KeyCode::Enter));
+    let Some(Work::Send(first)) = app.pending.take() else {
+        panic!("missing first send")
+    };
+    let Some((
+        TopicSendRoute::Director {
+            director,
+            create: Some(start),
+        },
+        topic,
+        op,
+    )) = first.topic.as_ref()
+    else {
+        panic!("missing exact create route")
+    };
+    assert_eq!(director.0, "director");
+    assert_eq!(start.origin, TopicOrigin::Director);
+    assert_eq!(start.session_guard, "exact session guard");
+    assert_eq!(topic, &id);
+    let receipt = app.register_send(&first);
+    app.complete_receipt(Receipt::Sent {
+        key: receipt,
+        id: "director".into(),
+        result: Err(OperationError::Unconfirmed("connection lost".into())),
+    });
+    app.key(key(KeyCode::Enter));
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "Keep this draft");
+
+    // No visible reservation is not grounds for replay. A new start slot
+    // opens only on explicit n; the original remains a separate review row.
+    app.start_director_discussion(None);
+    assert_ne!(app.topic_id(), Some(&id));
+    assert!(app.editor.text().is_empty());
+    app.key(key(KeyCode::Esc));
+    app.key(key(KeyCode::Esc));
+    app.key(key(KeyCode::Esc));
+    assert_eq!(
+        app.desk.selected(),
+        Some(&RowId::General("director".into()))
+    );
+    assert!(paint(&mut app, 54, 28).contains("Unconfirmed discussion"));
+    app.key(key(KeyCode::Down));
+    paint(&mut app, 54, 28);
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.topic_id(), Some(&id));
+    app.key(key(KeyCode::Char('i')));
+    assert_eq!(app.editor.text(), "Keep this draft");
+    assert!(
+        app.exit_topic_drafts()
+            .iter()
+            .any(|(_, label)| label.contains("Unconfirmed"))
+    );
+
+    use crate::app::message::{RecoveryOrigin, Severity};
+    let unrelated = RecoveryOrigin::Send("director".into());
+    app.recovery(
+        unrelated.clone(),
+        Severity::Error,
+        "Separate uncertainty",
+        "Unrelated send",
+    );
+    let params = DirectorTopicHistoryParams {
+        director_id: "director".into(),
+        topic_id: id,
+        before: None,
+    };
+    let page = |operation_id| TopicHistoryPage {
+        exchanges: vec![TopicExchange {
+            operation_id,
+            submitted_at: Timestamp(1),
+            text: "Keep this draft".into(),
+            state: TopicSendState::Accepted {
+                disposition: Disposition::Sent,
+            },
+            opening: None,
+            reply: None,
+        }],
+        older_before: None,
+    };
+    app.director_topic_history_loaded(params.clone(), Ok(page("different operation".into())));
+    assert_eq!(app.editor.text(), "Keep this draft");
+    assert_eq!(app.issue_origins().count(), 2);
+    app.director_topic_history_loaded(params, Ok(page(op.clone())));
+    assert!(app.editor.text().is_empty());
+    assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
+    assert!(app.pending.is_none()); // read-side reconciliation never resends
+    app.paste("New deliberate message");
+    app.key(key(KeyCode::Enter));
+    assert!(
+        matches!(app.pending.take(), Some(Work::Send(next)) if matches!(next.topic, Some((TopicSendRoute::Director { create: None, .. }, _, _))))
+    );
+}
+
+#[test]
 fn late_topic_creation_does_not_open_over_a_revisited_subject_form() {
     let mut app = populated();
     app.open_project_desk();

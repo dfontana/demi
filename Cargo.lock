@@ -844,6 +844,8 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "unicode-segmentation",
+ "unicode-width 0.2.2",
  "url",
 ]
 

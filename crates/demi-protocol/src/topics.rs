@@ -11,14 +11,16 @@ use crate::daemon::Disposition;
 use crate::ids::{AgentId, Cursor, DeliveryId, Timestamp, string_id};
 
 pub const TOPICS_CAPABILITY: &str = "project.topics.v1";
+pub const DIRECTOR_TOPICS_CAPABILITY: &str = "director.topics.v2";
 pub const MAX_TOPICS_PER_PROJECT: usize = 128;
 pub const MAX_TOPIC_TITLE_BYTES: usize = 160;
+pub const MAX_AUTO_TOPIC_TITLE_COLUMNS: usize = 48;
 pub const MAX_TOPIC_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_TOPIC_HISTORY: usize = 16;
 pub const MAX_UPDATE_ACK_BATCH: usize = 128;
 
 string_id!(
-    /// A daemon-issued topic ID, never reused for a new discussion.
+    /// Stable topic ULID, never reused for a new discussion.
     TopicId
 );
 
@@ -71,6 +73,138 @@ pub struct TopicLink {
     pub scope: TopicScope,
     pub topic_id: TopicId,
     pub operation_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind",
+    deny_unknown_fields
+)]
+pub enum TopicOrigin {
+    Director,
+    Project { lead_id: AgentId },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorTopic {
+    pub director_id: AgentId,
+    pub id: TopicId,
+    pub title: String,
+    pub origin: TopicOrigin,
+    /// Mutable association for a director-origin topic only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_lead_id: Option<AgentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectorTopicsParams {
+    pub director_id: AgentId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectorTopicsPage {
+    pub topics: Vec<DirectorTopic>,
+    /// Opaque version of the registered director session, not authority.
+    pub session_guard: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectorTopicHistoryParams {
+    pub director_id: AgentId,
+    pub topic_id: TopicId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectorTopicStart {
+    pub session_guard: String,
+    pub origin: TopicOrigin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectorTopicSendParams {
+    pub director_id: AgentId,
+    pub topic_id: TopicId,
+    pub operation_id: String,
+    pub text: String,
+    /// A local blank topic becomes durable with its first reserved send.
+    /// When supplied, even an existing topic must match the session and origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create: Option<DirectorTopicStart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectorTopicRenameParams {
+    pub director_id: AgentId,
+    pub topic_id: TopicId,
+    /// Exact title from the owner read that opened this edit.
+    pub expected_title: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectorTopicLinkParams {
+    pub director_id: AgentId,
+    pub topic_id: TopicId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_id: Option<AgentId>,
+    /// An exact precondition; omitted means there must be no current link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_lead_id: Option<AgentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TopicScopeV2 {
+    pub director_id: AgentId,
+    /// The immutable project origin, never the current association.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_id: Option<AgentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TopicLinkV2 {
+    pub scope: TopicScopeV2,
+    pub topic_id: TopicId,
+    pub operation_id: String,
+}
+
+impl From<TopicLink> for TopicLinkV2 {
+    fn from(link: TopicLink) -> Self {
+        Self {
+            scope: TopicScopeV2 {
+                director_id: link.scope.director_id,
+                lead_id: Some(link.scope.lead_id),
+            },
+            topic_id: link.topic_id,
+            operation_id: link.operation_id,
+        }
+    }
+}
+
+impl TopicLinkV2 {
+    pub fn into_project(self) -> Option<TopicLink> {
+        Some(TopicLink {
+            scope: TopicScope {
+                director_id: self.scope.director_id,
+                lead_id: self.scope.lead_id?,
+            },
+            topic_id: self.topic_id,
+            operation_id: self.operation_id,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

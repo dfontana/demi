@@ -966,15 +966,18 @@ impl PiCodec {
                 } else {
                     origin
                 };
+                let mut meta = DemiMeta {
+                    origin,
+                    project_result,
+                    coordination_notice: notice.filter(|_| origin == Some(Origin::Demi)),
+                    ..Default::default()
+                };
+                if let Some(link) = topic_origin {
+                    meta.set_topic_link(link);
+                }
                 let chunk = ContentChunk::new(text_block(text))
                     .message_id(message_id.clone())
-                    .meta(with_meta(&DemiMeta {
-                        origin,
-                        project_result,
-                        topic_origin,
-                        coordination_notice: notice.filter(|_| origin == Some(Origin::Demi)),
-                        ..Default::default()
-                    }));
+                    .meta(with_meta(&meta));
                 Self::update(out, SessionUpdate::UserMessageChunk(chunk));
                 // Attached images follow the text as their own entries.
                 for image in images_of(&m["content"]) {
@@ -1469,15 +1472,9 @@ impl PiCodec {
                 )]
             }
             HarnessCommand::SendTopic { text, link } => {
-                let mut prompt = self.prompt(
-                    text,
-                    SendMode::FollowUp,
-                    Origin::Human,
-                    DemiMeta {
-                        topic_origin: Some(link.clone()),
-                        ..Default::default()
-                    },
-                );
+                let mut meta = DemiMeta::default();
+                meta.set_topic_link(link.clone());
+                let mut prompt = self.prompt(text, SendMode::FollowUp, Origin::Human, meta);
                 // The topic has no restorable slot in Pi's queue. Refuse if
                 // another Pi run starts before this idle prompt reaches it.
                 prompt.as_object_mut().unwrap().remove("streamingBehavior");

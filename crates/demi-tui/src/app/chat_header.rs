@@ -609,7 +609,7 @@ impl App {
         }
         let target = self.desk_project_target()?;
         let visible = if let Some(topic) = self.active_topic() {
-            topic.lead.clone()
+            topic.lead.clone()?
         } else {
             self.project_lead_for(&self.desk_root()?, id)?
         };

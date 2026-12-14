@@ -6,8 +6,8 @@ use std::collections::HashSet;
 
 use demi_protocol::chat::{
     ChatBlockKey, ChatBlockKind, ChatBlockState, ChatLeadLink, ChatLeadState, ChatState,
-    ChatStateParams, MAX_CHAT_KEYS, MAX_CHAT_RECENT_LEAD_REPLIES, SetChatBlockSeenParams,
-    SetChatPresentationParams,
+    ChatStateParams, ChatStateV2, ChatTopicLink, MAX_CHAT_KEYS, MAX_CHAT_RECENT_LEAD_REPLIES,
+    SetChatBlockSeenParams, SetChatPresentationParams,
 };
 use demi_protocol::delivery::TurnStatus;
 use demi_protocol::ids::{AgentId, DeliveryId};
@@ -174,6 +174,26 @@ impl Registry {
     /// Read durable preference and exact key receipts, plus the selected
     /// lead's exact matches and newest bounded fallback page.
     pub(crate) fn chat_state(&self, p: &ChatStateParams) -> Result<ChatState> {
+        let state = self.chat_state_v2(p)?;
+        Ok(ChatState {
+            all_activity: state.all_activity,
+            blocks: state.blocks,
+            lead: state.lead,
+            topic_links: state
+                .topic_links
+                .into_iter()
+                .filter_map(|row| {
+                    Some(ChatTopicLink {
+                        key: row.key,
+                        link: row.link.into_project()?,
+                        title: row.title,
+                    })
+                })
+                .collect(),
+        })
+    }
+
+    pub(crate) fn chat_state_v2(&self, p: &ChatStateParams) -> Result<ChatStateV2> {
         if p.keys.len() > MAX_CHAT_KEYS {
             return Err(format!(
                 "at most {MAX_CHAT_KEYS} chat keys may be requested"
@@ -245,7 +265,7 @@ impl Registry {
             } else {
                 None
             };
-            Ok(ChatState {
+            Ok(ChatStateV2 {
                 all_activity,
                 blocks,
                 topic_links,

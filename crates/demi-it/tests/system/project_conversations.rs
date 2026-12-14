@@ -8,6 +8,7 @@ use crate::{common, pty};
 use common::{BIN, Client, PiGate, WAIT, World, ensure_director, pi_text_exchange, wait};
 use pty::{ESC, TuiPty};
 
+mod director_topics;
 mod topic_origins;
 
 const LEAD: &str = "Atlas";

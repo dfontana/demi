@@ -60,6 +60,7 @@ impl Severity {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RecoveryOrigin {
     Send(AgentId),
+    TopicSend(AgentId, String), // director and exact operation
     Answer(AgentId, RequestId),
     Panel(AgentId),
     Attach(AgentId),
@@ -73,6 +74,7 @@ impl RecoveryOrigin {
         let target = |id| safe_inline(&app.agent_name(id));
         let action = match self {
             Self::Send(id) => format!("send to {}", target(id)),
+            Self::TopicSend(id, _) => format!("discussion send to {}", target(id)),
             Self::Answer(id, _) => format!("answer {}’s request", target(id)),
             Self::Panel(id) => format!("panel on {}", target(id)),
             Self::Attach(id) => format!("attach to {}", target(id)),
@@ -116,6 +118,9 @@ impl Recovery {
         }
         Some(match self.origin {
             RecoveryOrigin::Send(_) => "Inspect the transcript and queue before sending again.",
+            RecoveryOrigin::TopicSend(..) => {
+                "Check the exact topic’s history. Demi does not retry it."
+            }
             RecoveryOrigin::Answer(..) => {
                 "Check the original request in Inbox before answering again."
             }
@@ -376,6 +381,13 @@ impl App {
             summary: format!("{}{}", severity.prefix(), message_text(&summary)),
             detail: message_text(&detail),
         });
+    }
+
+    pub(super) fn resolve_topic_send_issue(&mut self, director: &AgentId, operation: &str) {
+        self.message.issues.retain(|issue| {
+            !matches!(&issue.origin, RecoveryOrigin::TopicSend(target, op) if target == director && op == operation)
+        });
+        self.dirty = true;
     }
 
     pub(super) fn recovery_reminders(

@@ -3,14 +3,16 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton::Left, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton::Left, MouseEventKind,
+};
 use demi_protocol::daemon::{Disposition, SendMode};
 use demi_protocol::ids::{AgentId, RequestId};
 pub(in crate::app) use demi_protocol::topics::TopicId;
 use demi_protocol::topics::{
-    MAX_TOPIC_HISTORY, MAX_TOPIC_TEXT_BYTES, MAX_TOPIC_TITLE_BYTES, ProjectTopic,
-    TopicCreateParams, TopicExchange, TopicHistoryPage, TopicHistoryParams, TopicScope,
-    TopicSendState,
+    DirectorTopic, DirectorTopicHistoryParams, MAX_TOPIC_HISTORY, MAX_TOPIC_TEXT_BYTES,
+    MAX_TOPIC_TITLE_BYTES, ProjectTopic, TopicCreateParams, TopicExchange, TopicHistoryPage,
+    TopicHistoryParams, TopicScope, TopicSendState,
 };
 use demi_render::{theme, wrap::wrap_selectable};
 use ratatui::Frame;
@@ -20,12 +22,16 @@ use ratatui::widgets::Paragraph;
 
 use super::{App, Focus, Page, Row, RowId, safe_inline};
 use crate::app::host::{DeskRead, DeskWrite};
-use crate::app::message::Severity;
+use crate::app::message::{RecoveryOrigin, Severity};
 use crate::app::{
-    AgentDraft, ExternalEditorTarget, Link, OperationError, OperationResult, Submission, take_rows,
+    AgentDraft, ExternalEditorTarget, Link, OperationError, OperationResult, Submission,
+    TopicSendRoute, take_rows,
 };
 use crate::editor::{self, Editor, Outcome, StashedPrompt, SubmitKind};
 use crate::worker::{Work, Worker};
+
+mod director;
+pub(super) use director::TopicEdit;
 
 const TOPIC_WINDOW: usize = MAX_TOPIC_HISTORY * 8;
 
@@ -37,23 +43,27 @@ fn topic_tag(id: &TopicId) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::app) enum DraftScope {
     Chat(AgentId),
-    Topic(TopicScope, TopicId),
+    Topic(AgentId, TopicId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::app) struct ActiveTopic {
     pub(in crate::app) director: AgentId,
-    pub(in crate::app) lead: AgentId,
+    /// Immutable project origin, not a director topic's display association.
+    pub(in crate::app) lead: Option<AgentId>,
     pub(in crate::app) id: TopicId,
     pub(in crate::app) subject: String,
+    linked_lead: Option<AgentId>,
+    return_lead: Option<AgentId>,
+    v2: bool,
 }
 
 impl ActiveTopic {
-    fn scope(&self) -> TopicScope {
-        TopicScope {
+    fn legacy_scope(&self) -> Option<TopicScope> {
+        Some(TopicScope {
             director_id: self.director.clone(),
-            lead_id: self.lead.clone(),
-        }
+            lead_id: self.lead.clone()?,
+        })
     }
 }
 
@@ -237,6 +247,7 @@ pub(super) struct Topics {
     stashes: HashMap<TopicId, StashedPrompt>,
     list_due: VecDeque<TopicScope>,
     history_due: VecDeque<TopicHistoryParams>,
+    director: director::DirectorTopics,
     lists: HashMap<TopicScope, Result<Vec<ProjectTopic>, String>>,
     history: HashMap<TopicId, History>,
     subject: Editor,
@@ -248,9 +259,37 @@ pub(super) struct Topics {
 }
 
 impl App {
+    pub(in crate::app) fn exit_unconfirmed_topic_operations(&self) -> Vec<String> {
+        let mut operations: Vec<_> = self
+            .desk
+            .topics
+            .unconfirmed
+            .values()
+            .flatten()
+            .map(|(id, _)| id.clone())
+            .collect();
+        operations.sort();
+        operations
+    }
+
     pub(in crate::app) fn exit_topic_drafts(&self) -> Vec<(String, String)> {
         let state = &self.desk.topics;
         let label = |id: &TopicId| {
+            if let Some(title) = self
+                .known_director_topic(id)
+                .map(|topic| topic.title.as_str())
+                .or_else(|| {
+                    state
+                        .active
+                        .as_ref()
+                        .filter(|topic| topic.v2 && &topic.id == id)
+                        .map(|topic| topic.subject.as_str())
+                })
+                .or_else(|| self.local_topic_title(id))
+            {
+                let title = demi_render::wrap::truncate(Line::raw(safe_inline(title)), 18);
+                return format!("{title} · {}", topic_tag(id));
+            }
             state
                 .lists
                 .values()
@@ -302,7 +341,11 @@ impl App {
     pub(in crate::app) fn active_topic(&self) -> Option<&ActiveTopic> {
         let topic = self.desk.topics.active.as_ref()?;
         (self.selected.as_ref() == Some(&topic.director)
-            && self.desk_verified_lead(&topic.director, &topic.lead))
+            && self.director_root_for(&topic.director).as_ref() == Some(&topic.director)
+            && topic
+                .lead
+                .as_ref()
+                .is_none_or(|lead| self.desk_verified_lead(&topic.director, lead)))
         .then_some(topic)
     }
 
@@ -314,7 +357,7 @@ impl App {
         let agent = self.editor_agent.as_ref()?;
         self.active_topic()
             .filter(|topic| self.desk.topics.bound.as_ref() == Some(&topic.id))
-            .map(|topic| DraftScope::Topic(topic.scope(), topic.id.clone()))
+            .map(|topic| DraftScope::Topic(topic.director.clone(), topic.id.clone()))
             .or_else(|| {
                 self.desk
                     .topics
@@ -339,8 +382,10 @@ impl App {
         self.bound_topic()
             .and_then(|id| self.desk.topics.unconfirmed.get(id))
             .and_then(|rows| {
-                rows.iter()
-                    .find(|(_, revision)| *revision == self.editor_revision)
+                rows.iter().find(|(_, revision)| {
+                    self.active_topic().is_some_and(|topic| topic.v2)
+                        || *revision == self.editor_revision
+                })
             })
             .map(|(operation, _)| operation.as_str())
     }
@@ -479,6 +524,12 @@ impl App {
     }
 
     pub(super) fn load_desk_topics(&mut self, lead: &AgentId) {
+        if self.director_topics_available() {
+            if let Some(root) = self.desk_root() {
+                self.load_director_topics(&root);
+            }
+            return;
+        }
         if let Some(scope) = self.topic_scope_for(lead)
             && !self.desk.topics.list_due.contains(&scope)
         {
@@ -490,6 +541,9 @@ impl App {
         if let Some(params) = self.desk.topics.history_due.pop_front() {
             return Some(Work::DeskRead(DeskRead::History(params)));
         }
+        if let Some(work) = self.director_topic_work() {
+            return Some(work);
+        }
         self.desk
             .topics
             .list_due
@@ -498,6 +552,9 @@ impl App {
     }
 
     pub(super) fn desk_topic_rows(&self, lead: &AgentId) -> Vec<Row> {
+        if self.director_topics_available() {
+            return self.director_topic_rows(Some(lead));
+        }
         let Some(scope) = self.topic_scope_for(lead) else {
             return Vec::new();
         };
@@ -538,6 +595,9 @@ impl App {
     }
 
     pub(super) fn desk_topic_drafts_present(&self, lead: &AgentId) -> bool {
+        if self.director_topics_available() {
+            return self.director_topic_has_draft(Some(lead));
+        }
         self.topic_scope_for(lead)
             .and_then(|scope| self.desk.topics.lists.get(&scope)?.as_ref().ok())
             .is_some_and(|items| {
@@ -549,6 +609,9 @@ impl App {
     }
 
     pub(super) fn topic_overview_line(&self, lead: &AgentId) -> &'static str {
+        if self.director_topics_available() {
+            return self.director_topics_status(Some(lead));
+        }
         let Some(scope) = self.topic_scope_for(lead) else {
             return "Project no longer registered";
         };
@@ -585,8 +648,12 @@ impl App {
         let Some(lead) = self.desk_project_target() else {
             return;
         };
-        self.desk_open(Page::NewTopic(lead), None, true);
-        self.clear_topic_subject();
+        if self.director_topics_available() {
+            self.start_director_discussion(Some(lead));
+        } else {
+            self.desk_open(Page::NewTopic(lead), None, true);
+            self.clear_topic_subject();
+        }
     }
 
     pub(super) fn clear_topic_subject(&mut self) {
@@ -603,7 +670,10 @@ impl App {
     }
 
     pub(in crate::app) fn desk_subject_paste(&mut self, text: &str) {
-        if self.desk_topic_entry_active() && !self.topic_create_pending_here() {
+        if self.desk_topic_entry_active()
+            && !self.topic_create_pending_here()
+            && !self.is_topic_metadata_pending()
+        {
             let value = text.split_whitespace().collect::<Vec<_>>().join(" ");
             self.desk.topics.subject.paste(&value);
             self.dirty = true;
@@ -611,7 +681,8 @@ impl App {
     }
 
     pub(super) fn desk_subject_key(&mut self, key: KeyEvent) {
-        let Some(Page::NewTopic(lead)) = self.desk.page().cloned() else {
+        let Some(page @ (Page::NewTopic(_) | Page::RenameTopic(_, _))) = self.desk.page().cloned()
+        else {
             return;
         };
         if key.kind == KeyEventKind::Release {
@@ -621,12 +692,25 @@ impl App {
             self.desk_back();
             return;
         }
-        if self.topic_create_pending_here() {
+        if self.topic_create_pending_here() || self.is_topic_metadata_pending() {
             return;
         }
-        if key.code == KeyCode::Enter && key.kind == KeyEventKind::Press && key.modifiers.is_empty()
+        if matches!(page, Page::RenameTopic(_, _))
+            && key.code == KeyCode::Char('u')
+            && key.modifiers == KeyModifiers::CONTROL
         {
-            self.create_desk_topic(&lead);
+            self.desk.topics.subject.set_text("");
+        } else if key.code == KeyCode::Enter
+            && key.kind == KeyEventKind::Press
+            && key.modifiers.is_empty()
+        {
+            match page {
+                Page::NewTopic(lead) => self.create_desk_topic(&lead),
+                Page::RenameTopic(id, expected_title) => {
+                    self.rename_desk_topic(&id, expected_title)
+                }
+                _ => {}
+            }
         } else if key.code != KeyCode::Enter {
             match self.desk.topics.subject.handle_key(key) {
                 Outcome::Yank(text) => self.yank(text),
@@ -641,12 +725,19 @@ impl App {
         &mut self,
         frame: &mut Frame<'_>,
         mut area: Rect,
-        _lead: &AgentId,
+        rename: bool,
     ) {
-        let lines = [
-            Line::raw("Same director session; separate draft."),
-            Line::raw("No worker launch or chat message."),
-        ];
+        let lines = if rename {
+            [
+                Line::raw("Choose a new display title."),
+                Line::raw("The discussion and its history stay the same."),
+            ]
+        } else {
+            [
+                Line::raw("Same director session; separate draft."),
+                Line::raw("No worker launch or chat message."),
+            ]
+        };
         let lines: Vec<_> = lines
             .into_iter()
             .flat_map(|line| demi_render::wrap::wrap_line(line, usize::from(area.width)))
@@ -658,8 +749,14 @@ impl App {
             take_rows(&mut area, 1);
         }
         if area.height > 1 {
-            let label = if self.topic_create_pending_here() {
+            let label = if self.is_topic_metadata_pending() {
+                "Saving title…"
+            } else if self.topic_create_pending_here() {
                 "Creating discussion…"
+            } else if self.rename_title_changed() {
+                "Title changed · Esc to review"
+            } else if rename {
+                "Title · Enter save · Ctrl+u clear"
             } else {
                 "Subject · Enter create"
             };
@@ -673,6 +770,7 @@ impl App {
         if let Some(cursor) = cursor
             && self.input_owner() == crate::app::InputOwner::Desk
             && !self.topic_create_pending_here()
+            && !self.is_topic_metadata_pending()
         {
             frame.set_cursor_position(cursor);
         }
@@ -778,6 +876,10 @@ impl App {
     }
 
     pub(super) fn desk_activate_topic(&mut self, id: &TopicId) {
+        if self.director_topics_available() {
+            self.activate_director_topic(id);
+            return;
+        }
         let Some(Page::Overview(lead)) = self.desk.page() else {
             return;
         };
@@ -803,18 +905,32 @@ impl App {
         if !self.desk_verified_lead(&topic.scope.director_id, &topic.scope.lead_id) {
             return;
         }
+        let lead = topic.scope.lead_id;
+        self.open_topic_editor(
+            ActiveTopic {
+                director: topic.scope.director_id,
+                lead: Some(lead.clone()),
+                id: topic.id,
+                subject: safe_inline(&topic.title),
+                linked_lead: None,
+                return_lead: Some(lead),
+                v2: false,
+            },
+            false,
+        );
+    }
+
+    fn open_topic_editor(&mut self, topic: ActiveTopic, inserting: bool) {
         self.close_desk();
         self.leave_project_command_target();
         self.clear_active_topic();
-        self.selected = Some(topic.scope.director_id.clone());
-        self.desk.topics.active = Some(ActiveTopic {
-            director: topic.scope.director_id,
-            lead: topic.scope.lead_id,
-            id: topic.id,
-            subject: safe_inline(&topic.title),
-        });
+        self.selected = Some(topic.director.clone());
+        self.desk.topics.active = Some(topic);
         self.focus = Focus::Transcript;
         self.sync_editor_agent();
+        if inserting {
+            self.focus_input();
+        }
         self.project_layout_only();
         self.refresh_active_topic(false);
         self.dirty = true;
@@ -824,27 +940,38 @@ impl App {
         let Some(topic) = self.active_topic().cloned() else {
             return;
         };
-        self.request_topic_history(topic.scope(), topic.id, older);
+        if topic.v2 {
+            if !self.is_local_director_topic(&topic.id)
+                || self.desk.topics.unconfirmed.contains_key(&topic.id)
+            {
+                self.request_director_history(topic.director, topic.id, older);
+            } else if !older {
+                self.load_director_topics(&topic.director);
+            }
+        } else if let Some(scope) = topic.legacy_scope() {
+            self.request_topic_history(scope, topic.id, older);
+        }
     }
 
-    fn request_topic_history(&mut self, scope: TopicScope, topic_id: TopicId, older: bool) {
-        let before = if older {
-            let Some(history) = self.desk.topics.history.get(&topic_id) else {
-                return;
-            };
+    fn history_boundary(&mut self, topic_id: &TopicId, older: bool) -> Option<Option<String>> {
+        Some(if older {
+            let history = self.desk.topics.history.get(topic_id)?;
             if history.exchanges.len() >= TOPIC_WINDOW {
                 self.notice(
                     Severity::Info,
                     "Topic history window is full; latest refreshes it",
                 );
-                return;
+                return None;
             }
-            let Some(before) = &history.before else {
-                return;
-            };
-            Some(before.clone())
+            Some(history.before.clone()?)
         } else {
             None
+        })
+    }
+
+    fn request_topic_history(&mut self, scope: TopicScope, topic_id: TopicId, older: bool) {
+        let Some(before) = self.history_boundary(&topic_id, older) else {
+            return;
         };
         let request = TopicHistoryParams {
             scope,
@@ -866,11 +993,39 @@ impl App {
         {
             return;
         }
+        self.accept_topic_history(
+            &params.scope.director_id,
+            params.topic_id,
+            params.before,
+            result,
+        );
+    }
+
+    pub(super) fn director_topic_history_loaded(
+        &mut self,
+        params: DirectorTopicHistoryParams,
+        result: Result<TopicHistoryPage, String>,
+    ) {
+        if self.link.state == Link::Up
+            && self.director_topics_available()
+            && self.director_root_for(&params.director_id).as_ref() == Some(&params.director_id)
+        {
+            self.accept_topic_history(&params.director_id, params.topic_id, params.before, result);
+        }
+    }
+
+    fn accept_topic_history(
+        &mut self,
+        director: &AgentId,
+        topic_id: TopicId,
+        before: Option<String>,
+        result: Result<TopicHistoryPage, String>,
+    ) {
         let history = self
             .desk
             .topics
             .history
-            .entry(params.topic_id.clone())
+            .entry(topic_id.clone())
             .or_default();
         let page = match result {
             Ok(page) => page,
@@ -880,13 +1035,14 @@ impl App {
                 return;
             }
         };
-        if params.before.is_some() && params.before != history.before {
+        if before.is_some() && before != history.before {
             return;
         }
         history.error = None;
         history.ready = true;
         let mut confirmed = Vec::new();
-        if let Some(waiting) = self.desk.topics.unconfirmed.get_mut(&params.topic_id) {
+        let mut resolved = Vec::new();
+        if let Some(waiting) = self.desk.topics.unconfirmed.get_mut(&topic_id) {
             waiting.retain(|(operation, revision)| {
                 // Even if the new page can't join the pinned reading window,
                 // its exact operation rows are valid receipt evidence.
@@ -897,8 +1053,12 @@ impl App {
                     .find(|row| &row.operation_id == operation)
                     .map(|row| &row.state)
                 {
-                    Some(TopicSendState::Refused) => false,
+                    Some(TopicSendState::Refused) => {
+                        resolved.push(operation.clone());
+                        false
+                    }
                     Some(TopicSendState::Accepted { disposition }) => {
+                        resolved.push(operation.clone());
                         confirmed.push((*revision, *disposition));
                         false
                     }
@@ -906,7 +1066,7 @@ impl App {
                 }
             });
         }
-        if params.before.is_none() {
+        if before.is_none() {
             history.merge_latest(page);
         } else {
             let mut ids = history
@@ -926,8 +1086,13 @@ impl App {
                 page.older_before
             };
         }
+        for operation in resolved {
+            self.finish_unresolved_topic(&topic_id);
+            self.resolve_topic_send_issue(director, &operation);
+        }
         for (revision, disposition) in confirmed {
-            self.clear_topic_draft_after_send(&params.topic_id, revision);
+            self.finish_local_director_topic(&topic_id);
+            self.clear_topic_draft_after_send(&topic_id, revision);
             self.notice(
                 Severity::Info,
                 if disposition == Disposition::Queued {
@@ -1015,18 +1180,42 @@ impl App {
             SendMode::Auto,
             self.editor_revision,
         );
-        submission.topic = Some((topic.scope(), topic.id, operation_id));
+        let route = if topic.v2 {
+            let Some(route) = self.director_send_route(&topic) else {
+                return;
+            };
+            route
+        } else {
+            let Some(scope) = topic.legacy_scope() else {
+                return;
+            };
+            TopicSendRoute::Legacy(scope)
+        };
+        submission.topic = Some((route, topic.id, operation_id));
         self.queue(Work::Send(submission));
     }
 
     pub(in crate::app) fn complete_topic_send(
         &mut self,
-        target: (TopicScope, TopicId, String),
+        target: (TopicSendRoute, TopicId, String),
         revision: Option<u64>,
         result: OperationResult<Disposition>,
     ) {
-        let (scope, id, operation_id) = target;
-        self.request_topic_history(scope.clone(), id.clone(), false);
+        let (route, id, operation_id) = target;
+        match &route {
+            TopicSendRoute::Legacy(scope) => {
+                self.request_topic_history(scope.clone(), id.clone(), false);
+            }
+            TopicSendRoute::Director { director, .. } => {
+                if result.is_ok() {
+                    self.finish_local_director_topic(&id);
+                }
+                if result.is_ok() || matches!(result, Err(OperationError::Unconfirmed(_))) {
+                    self.request_director_history(director.clone(), id.clone(), false);
+                }
+                self.load_director_topics(director);
+            }
+        }
         match result {
             Ok(Disposition::Sent | Disposition::Relaunched) => {
                 if let Some(revision) = revision {
@@ -1049,23 +1238,36 @@ impl App {
                     "Discussion message queued · check its history for delivery",
                 );
             }
-            Err(error) => {
-                if matches!(&error, OperationError::Unconfirmed(_))
-                    && let Some(revision) = revision
-                {
+            Err(OperationError::Unconfirmed(error)) => {
+                if let Some(revision) = revision {
                     self.desk
                         .topics
                         .unconfirmed
-                        .entry(id)
+                        .entry(id.clone())
                         .or_default()
                         .push((operation_id.clone(), revision));
                 }
-                self.desk_write_error(
-                    "discussion send",
-                    scope.director_id,
-                    error,
-                    &format!("Inspect the discussion ({operation_id}). Demi did not retry."),
+                if matches!(
+                    route,
+                    TopicSendRoute::Director {
+                        create: Some(_),
+                        ..
+                    }
+                ) {
+                    self.move_to_unresolved_topic(&id);
+                }
+                self.recovery(
+                    RecoveryOrigin::TopicSend(route.director().clone(), operation_id.clone()),
+                    Severity::Error,
+                    "Discussion send not confirmed",
+                    format!(
+                        "{error}\n\nDirector ID: {}\nTopic ID: {}\nOperation ID: {operation_id}\n\nInspect this discussion. Demi did not retry.",
+                        route.director(), id.0
+                    ),
                 );
+            }
+            Err(error) => {
+                self.desk_write_error("discussion send", route.director().clone(), error, "")
             }
         }
     }
@@ -1090,7 +1292,19 @@ impl App {
             KeyCode::Esc if key.kind == KeyEventKind::Press => {
                 self.clear_active_topic();
                 self.sync_editor_agent();
-                self.open_project_overview(topic.lead);
+                if let Some(lead) = topic.return_lead
+                    && self.desk_verified_lead(&topic.director, &lead)
+                {
+                    self.open_project_overview(lead);
+                } else {
+                    let row = if self.is_local_director_topic(&topic.id) {
+                        RowId::General(topic.director)
+                    } else {
+                        RowId::Topic(topic.id)
+                    };
+                    self.open_project_desk();
+                    self.desk.select(Some(row));
+                }
             }
             KeyCode::Char('i') if key.kind == KeyEventKind::Press => self.focus_input(),
             KeyCode::Char('r') if key.kind == KeyEventKind::Press => {
@@ -1149,11 +1363,11 @@ impl App {
     }
 
     fn open_topic_decision(&mut self, topic: &ActiveTopic, id: &RequestId) {
-        if self
-            .desk_requests(&topic.director, Some(&topic.lead))
-            .iter()
-            .any(|row| row.id == RowId::Decision(id.clone()))
-        {
+        if topic.lead.as_ref().is_some_and(|lead| {
+            self.desk_requests(&topic.director, Some(lead))
+                .iter()
+                .any(|row| row.id == RowId::Decision(id.clone()))
+        }) {
             self.open_desk_decision(id);
         } else {
             self.notice(Severity::Info, "That decision is no longer open");
@@ -1228,10 +1442,9 @@ impl App {
             return true;
         }
         let root_name = self.desk_agent_label(&topic.director, 22);
-        let title = format!(
-            "{} / {}",
-            self.desk_agent_label(&topic.lead, 20),
-            topic.subject
+        let title = topic.lead.as_ref().map_or_else(
+            || topic.subject.clone(),
+            |lead| format!("{} / {}", self.desk_agent_label(lead, 20), topic.subject),
         );
         self.desk_line(
             frame,
@@ -1243,8 +1456,11 @@ impl App {
         );
         let mut painted_decision = None;
         if area.height > 4 {
-            let decisions = self.desk_requests(&topic.director, Some(&topic.lead));
+            let decisions = topic.lead.as_ref().map_or_else(Vec::new, |lead| {
+                self.desk_requests(&topic.director, Some(lead))
+            });
             let label = match decisions.len() {
+                0 if topic.return_lead.is_none() => "Esc desk".into(),
                 0 => "Esc overview".into(),
                 1 => "Inbox · Enter".into(),
                 n => format!("Project Inbox {n}"),
@@ -1272,6 +1488,8 @@ impl App {
         if area.is_empty() {
             return true;
         }
+        let local_hint = (topic.v2 && self.is_local_director_topic(&topic.id))
+            .then(|| self.local_director_topic_hint(&topic));
         let history = self
             .desk
             .topics
@@ -1298,7 +1516,9 @@ impl App {
         }
         if history.exchanges.is_empty() && history.error.is_none() {
             status(
-                if history.ready {
+                if let Some(hint) = local_hint {
+                    hint
+                } else if history.ready {
                     "No messages in this discussion yet."
                 } else {
                     "Loading discussion history…"

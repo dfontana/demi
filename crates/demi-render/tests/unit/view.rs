@@ -298,21 +298,27 @@ fn general(v: &mut TranscriptView, director: &str, lead: &str, raw: bool) {
     )));
 }
 
-fn topic_link(kind: ChatBlockKind, message: &str) -> ChatTopicLink {
-    use demi_protocol::topics::{TopicId, TopicLink, TopicScope};
+fn topic_link(kind: ChatBlockKind, message: &str) -> ChatTopicLinkV2 {
+    use demi_protocol::topics::{TopicLinkV2, TopicScopeV2};
     let ProjectResultProvenance { root_id, lead_id } = lane();
-    ChatTopicLink {
+    ChatTopicLinkV2 {
         key: ChatBlockKey::from_transcript(kind, message.into()).unwrap(),
-        link: TopicLink {
-            scope: TopicScope {
+        link: TopicLinkV2 {
+            scope: TopicScopeV2 {
                 director_id: root_id,
-                lead_id,
+                lead_id: Some(lead_id),
             },
-            topic_id: TopicId("topic".into()),
+            topic_id: "topic".into(),
             operation_id: "operation".into(),
         },
         title: "CSV headers".into(),
     }
+}
+
+fn director_topic_link(kind: ChatBlockKind, message: &str) -> ChatTopicLinkV2 {
+    let mut claim = topic_link(kind, message);
+    claim.link.scope.lead_id = None;
+    claim
 }
 
 #[test]
@@ -396,6 +402,78 @@ fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_read
             .1;
     }
     assert_eq!(all.matches("Keep both headers.").count(), 1); // The saved fold remains intact.
+}
+
+#[test]
+fn director_origin_compacts_the_exact_typed_pair_without_requiring_a_lead() {
+    // The same transcript ID in two domains isn't a duplicate. Identical
+    // visible text under a different ID isn't evidence of a second reply.
+    let opening = director_topic_link(ChatBlockKind::User, "shared-id");
+    let answer = director_topic_link(ChatBlockKind::Assistant, "shared-id");
+    let unrelated = director_topic_link(ChatBlockKind::Assistant, "project-reply");
+    let entries = [
+        msg(
+            true,
+            "shared-id",
+            "Check the CSV headers?",
+            DemiMeta {
+                origin: Some(Origin::Human),
+                ..Default::default()
+            },
+        ),
+        msg(
+            false,
+            "shared-id",
+            "Keep both headers.",
+            DemiMeta::default(),
+        ),
+        msg(
+            false,
+            "different",
+            "Keep both headers.",
+            DemiMeta::default(),
+        ),
+        reply("project-reply", "older-source", "Independent reply."),
+    ];
+    let mut v = TranscriptView::from_entries(&entries);
+    v.set_director_conversation(true);
+    general(&mut v, "Demi", "Atlas", false);
+    v.set_topic_links(
+        &[opening.clone(), answer, unrelated]
+            .into_iter()
+            .map(|claim| (claim.key.clone(), claim))
+            .collect(),
+    );
+    let caption = "Enter Topic · Director / CSV headers";
+    let quiet = plain(&v.snapshot_lines(78)).join("\n");
+    assert_eq!(quiet.matches(caption).count(), 1, "{quiet}");
+    assert!(quiet.contains("Demi · re Atlas") && quiet.contains("Independent reply."));
+
+    v.general_scope(Some((&lane().root_id, "Demi", HashMap::new(), false)));
+    let quiet = plain(&v.snapshot_lines(78)).join("\n");
+    assert_eq!(quiet.matches(caption).count(), 1, "{quiet}");
+    assert_eq!(quiet.matches("Keep both headers.").count(), 1, "{quiet}");
+    assert!(!quiet.contains("Check the CSV headers?"));
+    let (row, target) = v.general_link(0).unwrap();
+    assert_eq!(target, &GeneralLink::Topic(opening.link));
+    assert!(v.click(row) && v.focused == Some(0));
+    assert!((1..4).all(|id| v.general_link(id).is_none()));
+
+    general(&mut v, "Demi", "Atlas", true);
+    let all = plain(&v.snapshot_lines(78)).join("\n");
+    assert!(!all.contains("Enter Topic"));
+    assert!(all.contains("Check the CSV headers?"));
+    assert_eq!(all.matches("Keep both headers.").count(), 2, "{all}");
+    assert!(all.contains("Demi · re Atlas"));
+    assert!(v.general_link(0).is_none());
+
+    general(&mut v, "Demi", "Atlas", false);
+    assert!(plain(&v.snapshot_lines(78)).join("\n").contains(caption));
+    v.set_topic_links(&HashMap::new());
+    let withdrawn = plain(&v.snapshot_lines(78)).join("\n");
+    assert!(!withdrawn.contains("Enter Topic"));
+    assert!(withdrawn.contains("Check the CSV headers?"));
+    assert_eq!(withdrawn.matches("Keep both headers.").count(), 2);
 }
 
 fn notice(kind: CoordinationNoticeKind) -> DemiMeta {
@@ -557,15 +635,23 @@ fn coordination_notices_fail_open_outside_the_exact_unambiguous_quiet_user_sourc
 
 #[test]
 fn director_quiet_fails_open_on_unverified_ambiguous_and_foreign_topic_keys() {
-    let hint = topic_link(ChatBlockKind::User, "claimed");
+    use demi_protocol::topics::{TopicLink, TopicScope};
     let reused = topic_link(ChatBlockKind::Assistant, "reused");
     let mut foreign = topic_link(ChatBlockKind::Assistant, "foreign");
     foreign.link.scope.director_id = "someone-else".into();
     let mut conflicts = topic_link(ChatBlockKind::Assistant, "conflicts");
     conflicts.link.topic_id = "another-topic".into();
+    let ProjectResultProvenance { root_id, lead_id } = lane();
     let human = DemiMeta {
         origin: Some(Origin::Human),
-        topic_origin: Some(hint.link.clone()),
+        topic_origin: Some(TopicLink {
+            scope: TopicScope {
+                director_id: root_id,
+                lead_id,
+            },
+            topic_id: "topic".into(),
+            operation_id: "operation".into(),
+        }),
         ..Default::default()
     };
     let entries = [
@@ -607,6 +693,71 @@ fn director_quiet_fails_open_on_unverified_ambiguous_and_foreign_topic_keys() {
         "Partial log",
     ] {
         assert!(text.contains(body), "missing {body}");
+    }
+}
+
+#[test]
+fn director_origin_fails_open_on_foreign_mistyped_duplicate_and_conflicting_proof() {
+    let human = DemiMeta {
+        origin: Some(Origin::Human),
+        ..Default::default()
+    };
+    let annotated = director_topic_link(ChatBlockKind::User, "annotation-only");
+    let entries = [
+        msg(false, "foreign", "Foreign director", DemiMeta::default()),
+        msg(
+            true,
+            "annotation-only",
+            "No current ledger witness",
+            DemiMeta {
+                topic_origin_v2: Some(annotated.link),
+                ..human.clone()
+            },
+        ),
+        msg(true, "mistyped", "Wrong witness kind", human.clone()),
+        msg(true, "duplicate", "Original opening", human.clone()),
+        msg(true, "duplicate", "Reused opening ID", DemiMeta::default()),
+        msg(false, "paired", "Reply to duplicate", DemiMeta::default()),
+        msg(true, "mixed-opening", "Director opening", human),
+        msg(false, "mixed-answer", "Project reply", DemiMeta::default()),
+    ];
+    let mut foreign = director_topic_link(ChatBlockKind::Assistant, "foreign");
+    foreign.link.scope.director_id = "another-director".into();
+    foreign.link.operation_id = "foreign-operation".into();
+    let mut mistyped = director_topic_link(ChatBlockKind::Assistant, "mistyped");
+    mistyped.link.operation_id = "mistyped-operation".into();
+    let duplicate = director_topic_link(ChatBlockKind::User, "duplicate");
+    let paired = director_topic_link(ChatBlockKind::Assistant, "paired");
+    let mut mixed_opening = director_topic_link(ChatBlockKind::User, "mixed-opening");
+    let mut mixed_answer = topic_link(ChatBlockKind::Assistant, "mixed-answer");
+    mixed_opening.link.operation_id = "mixed-operation".into();
+    mixed_answer.link.operation_id = mixed_opening.link.operation_id.clone();
+    let mut links: HashMap<_, _> = [foreign, duplicate, paired, mixed_opening, mixed_answer]
+        .into_iter()
+        .map(|claim| (claim.key.clone(), claim))
+        .collect();
+    // Even a hit under the right map key must match the witness key itself.
+    links.insert(
+        ChatBlockKey::from_transcript(ChatBlockKind::User, "mistyped".into()).unwrap(),
+        mistyped,
+    );
+    let mut v = TranscriptView::from_entries(&entries);
+    v.set_director_conversation(true);
+    general(&mut v, "Demi", "Atlas", false);
+    v.set_topic_links(&links);
+    let text = plain(&v.snapshot_lines(78)).join("\n");
+    assert!(!text.contains("Enter Topic"), "{text}");
+    for body in [
+        "Foreign director",
+        "No current ledger witness",
+        "Wrong witness kind",
+        "Original opening",
+        "Reused opening ID",
+        "Reply to duplicate",
+        "Director opening",
+        "Project reply",
+    ] {
+        assert!(text.contains(body), "missing {body}\n{text}");
     }
 }
 

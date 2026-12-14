@@ -83,7 +83,7 @@ fn chat_write_error(error: ChatWriteError) -> RpcError {
     }
 }
 
-fn transfer_write_error(error: TxError) -> RpcError {
+fn transaction_write_error(error: TxError) -> RpcError {
     match error {
         TxError::Refused(reason) => no_effect(NoEffect::Refused, reason),
         TxError::Sql(error) => refused(format!("registry: {error}")),
@@ -883,6 +883,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         capabilities.push(chat::CAPABILITY.into());
         capabilities.push(authority::AUTHORITY_CAPABILITY.into());
         capabilities.push(demi_protocol::topics::TOPICS_CAPABILITY.into());
+        capabilities.push(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY.into());
         capabilities.push(demi_protocol::daemon::TREE_ELIGIBILITY_CAPABILITY.into());
         capabilities.push(demi_protocol::daemon::TREE_PARK_CAPABILITY.into());
     }
@@ -1338,6 +1339,7 @@ async fn call(
     if matches!(
         method,
         rpc_method::CHAT_STATE
+            | rpc_method::CHAT_STATE_V2
             | rpc_method::CHAT_SET_PRESENTATION
             | rpc_method::CHAT_SET_BLOCK_SEEN
     ) && !is_owner_client(caller_kind, caller_id.as_ref())
@@ -1377,7 +1379,7 @@ async fn call(
                 .coordination
                 .transfer(d, Transfer::Take(&p))
                 .await
-                .map_err(transfer_write_error)?)
+                .map_err(transaction_write_error)?)
         }
         rpc_method::PROJECT_HANDBACK => {
             require_authority_owner(caller_kind, caller_id.as_ref())?;
@@ -1396,8 +1398,13 @@ async fn call(
                 .coordination
                 .transfer(d, Transfer::Handback(&p))
                 .await
-                .map_err(transfer_write_error)?)
+                .map_err(transaction_write_error)?)
         }
+        rpc_method::DIRECTOR_TOPICS => topic(p).await,
+        rpc_method::DIRECTOR_TOPIC_HISTORY => topic(p).await,
+        rpc_method::DIRECTOR_TOPIC_SEND => topic(p).await,
+        rpc_method::DIRECTOR_TOPIC_RENAME => topic(p).await,
+        rpc_method::DIRECTOR_TOPIC_LINK => topic(p).await,
         rpc_method::PROJECT_TOPICS => topic(p).await,
         rpc_method::PROJECT_TOPIC_CREATE => topic(p).await,
         rpc_method::PROJECT_TOPIC_HISTORY => topic(p).await,
@@ -1423,6 +1430,10 @@ async fn call(
         rpc_method::CHAT_STATE => {
             let p = params::<ChatStateParams>(p)?;
             ok(d.reg.chat_state(&p).map_err(refused)?)
+        }
+        rpc_method::CHAT_STATE_V2 => {
+            let p = params::<ChatStateParams>(p)?;
+            ok(d.reg.chat_state_v2(&p).map_err(refused)?)
         }
         rpc_method::CHAT_SET_PRESENTATION => {
             let p = params::<SetChatPresentationParams>(p)?;
@@ -2563,8 +2574,15 @@ mod tests {
             let caps = hello["capabilities"].as_array().unwrap();
             assert!(!caps.contains(&json!(chat::CAPABILITY)));
             assert!(!caps.contains(&json!(demi_protocol::topics::TOPICS_CAPABILITY)));
+            assert!(!caps.contains(&json!(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY)));
             for method in [
                 rpc_method::CHAT_STATE,
+                rpc_method::CHAT_STATE_V2,
+                rpc_method::DIRECTOR_TOPICS,
+                rpc_method::DIRECTOR_TOPIC_HISTORY,
+                rpc_method::DIRECTOR_TOPIC_SEND,
+                rpc_method::DIRECTOR_TOPIC_RENAME,
+                rpc_method::DIRECTOR_TOPIC_LINK,
                 rpc_method::CHAT_SET_PRESENTATION,
                 rpc_method::CHAT_SET_BLOCK_SEEN,
                 rpc_method::PROJECT_NEW_LEAD_REPLIES,
@@ -2642,6 +2660,26 @@ mod tests {
         .result
         .unwrap();
         assert_eq!(listed, json!([topic]));
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY))
+        );
+        let desk = rpc(
+            &mut client,
+            json!({"jsonrpc":"2.0","id":110,"method":rpc_method::DIRECTOR_TOPICS,
+            "params":{"directorId":root.id}}),
+        )
+        .await
+        .result
+        .unwrap();
+        assert!(desk["sessionGuard"].is_string());
+        assert_eq!(
+            desk["topics"],
+            json!([{"directorId":root.id,"id":topic["id"],
+            "title":"Release timing","origin":{"kind":"project","leadId":lead.id}}])
+        );
         let updates = rpc(
             &mut client,
             json!({"jsonrpc":"2.0","id":12,"method":rpc_method::PROJECT_UPDATE_CHECKPOINTS,

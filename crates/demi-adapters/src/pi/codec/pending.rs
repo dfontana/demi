@@ -113,7 +113,10 @@ impl PendingPrompts {
             Prompt {
                 text: r["message"].as_str().map(str::to_owned),
                 origin: serde_json::from_value(r["_meta"]["demi"]["origin"].clone()).ok(),
-                topic: !r["_meta"]["demi"]["topicOrigin"].is_null(),
+                // Even an untrusted topic annotation must not restore the
+                // addressed prompt into General. Witnessing checks its type.
+                topic: !r["_meta"]["demi"]["topicOrigin"].is_null()
+                    || !r["_meta"]["demi"]["topicOriginV2"].is_null(),
                 follow_up: match r["streamingBehavior"].as_str() {
                     Some("followUp") => Some(true),
                     // The older recorded RPC also uses `now` for steer.

@@ -72,6 +72,7 @@ pub(super) struct ExitPlan {
     drafts: Vec<(AgentId, String)>,
     stashes: Vec<(AgentId, String)>,
     scoped_drafts: Vec<(String, String)>,
+    topic_checks: Vec<String>,
     review_notes: usize,
     handback_notes: Vec<AgentId>,
     transfers: Vec<(AgentId, String, TransferExitState)>,
@@ -120,6 +121,13 @@ impl ExitPlan {
                 ),
                 width,
             ));
+        }
+        if !self.topic_checks.is_empty() {
+            lines.push(format!(
+                "Unconfirmed topic sends: {}.",
+                self.topic_checks.len()
+            ));
+            lines.push("Local checks lost; verify before retry.".into());
         }
         if self.review_notes > 0 {
             lines.push(format!(
@@ -355,6 +363,7 @@ impl App {
             check
                 && match origin {
                     RecoveryOrigin::Mutation(_, id)
+                    | RecoveryOrigin::TopicSend(id, _)
                     | RecoveryOrigin::Attach(id)
                     | RecoveryOrigin::Send(id) => id == &row.id,
                     _ => false,
@@ -424,6 +433,7 @@ impl App {
             stashes,
             attached,
             scoped_drafts,
+            topic_checks: self.exit_unconfirmed_topic_operations(),
             review_notes: self.staged_review_notes.len(),
             handback_notes: self.exit_handback_notes(),
             transfers: self.exit_project_transfers(),
@@ -730,6 +740,7 @@ mod tests {
             drafts: vec![(lead.clone(), long.clone())],
             stashes: vec![(lead.clone(), long.clone())],
             scoped_drafts: vec![("topic".into(), long.clone())],
+            topic_checks: vec!["topic-op".into()],
             review_notes: 8,
             handback_notes: vec![lead.clone()],
             transfers: [
@@ -746,6 +757,16 @@ mod tests {
             operation: Some(long),
         };
         let lines = plan.lines(40);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Unconfirmed topic sends: 1.")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "Local checks lost; verify before retry.")
+        );
         assert!(lines.iter().any(|l| l.starts_with("Unsaved stashes (1):")));
         assert!(
             lines

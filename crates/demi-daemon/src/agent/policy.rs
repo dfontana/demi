@@ -126,6 +126,7 @@ impl Cmd {
             ),
             Self::Send { .. }
             | Self::SendTopic { .. }
+            | Self::SendDirectorTopic { .. }
             | Self::Dequeue { .. }
             | Self::Configure { .. }
             | Self::Control { .. }
@@ -194,7 +195,7 @@ impl Cmd {
         // a decision to differently typed replies; policy is above.
         match self {
             Self::Send { reply, .. } => reply_error(reply, reason),
-            Self::SendTopic { reply, .. } => {
+            Self::SendTopic { reply, .. } | Self::SendDirectorTopic { reply, .. } => {
                 let _ = reply.send(Err(super::topics::TopicSendError::Refused(reason.into())));
             }
             Self::Interrupt { reply } | Self::Dequeue { reply } => reply_error(reply, reason),

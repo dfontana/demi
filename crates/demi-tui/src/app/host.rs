@@ -39,6 +39,7 @@ pub struct Snapshot {
     pub requests: Vec<InteractionRequest>,
     pub notification_settings: NotificationSettings,
     pub project_authority_available: bool,
+    pub director_topics_available: bool,
 }
 
 /// On-demand read-only board operations. They deliberately stay outside the
@@ -70,6 +71,8 @@ pub enum DeskRead {
     },
     Topics(TopicScope),
     History(TopicHistoryParams),
+    DirectorTopics(demi_protocol::topics::DirectorTopicsParams),
+    DirectorHistory(demi_protocol::topics::DirectorTopicHistoryParams),
 }
 
 pub enum DeskReadResult {
@@ -77,17 +80,21 @@ pub enum DeskReadResult {
     Excerpt(LeadReplyHistoryPage),
     Topics(Vec<ProjectTopic>),
     History(TopicHistoryPage),
+    DirectorTopics(demi_protocol::topics::DirectorTopicsPage),
 }
 
 #[derive(Debug, Clone)]
 pub enum DeskWrite {
     Acknowledge(AckUpdatesParams),
     Create(TopicCreateParams),
+    RenameTopic(demi_protocol::topics::DirectorTopicRenameParams),
+    LinkTopic(demi_protocol::topics::DirectorTopicLinkParams),
 }
 
 pub enum DeskWriteResult {
     Acknowledged(Vec<ObservedUpdate>),
     Created(ProjectTopic),
+    DirectorTopic(demi_protocol::topics::DirectorTopic),
 }
 
 /// Presence sender tied to a usable subscription. Only the input tick (or a
@@ -204,6 +211,12 @@ pub trait Host {
     }
     fn chat_state(&mut self, _: ChatStateParams) -> Result<ChatState, String> {
         Err("Quiet Chat state unavailable".into())
+    }
+    fn chat_state_v2(
+        &mut self,
+        params: ChatStateParams,
+    ) -> Result<demi_protocol::chat::ChatStateV2, String> {
+        self.chat_state(params).map(Into::into)
     }
     fn set_chat_block_seen(&mut self, _: SetChatBlockSeenParams) -> OperationResult<()> {
         Err(OperationError::NotAttempted(
@@ -328,6 +341,14 @@ pub trait ReceiptTransport: Send + Sync + 'static {
     fn topic_send(&self, _: TopicSendParams) -> OperationResult<Disposition> {
         Err(OperationError::NotAttempted(
             "Topic send unavailable".into(),
+        ))
+    }
+    fn director_topic_send(
+        &self,
+        _: demi_protocol::topics::DirectorTopicSendParams,
+    ) -> OperationResult<Disposition> {
+        Err(OperationError::NotAttempted(
+            "Director topic send unavailable".into(),
         ))
     }
     fn send(&self, id: AgentId, text: String, mode: SendMode) -> OperationResult<Disposition>;

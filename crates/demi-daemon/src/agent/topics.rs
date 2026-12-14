@@ -7,9 +7,11 @@ use demi_adapters::command::HarnessCommand;
 use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::daemon::Disposition;
-use demi_protocol::ids::Cursor;
+use demi_protocol::ids::{AgentId, Cursor};
 use demi_protocol::meta::DemiMeta;
-use demi_protocol::topics::{MAX_TOPIC_TEXT_BYTES, TopicLink, TopicSendParams, TopicSendState};
+use demi_protocol::topics::{
+    DirectorTopicSendParams, MAX_TOPIC_TEXT_BYTES, TopicLinkV2, TopicSendParams, TopicSendState,
+};
 use tokio::sync::oneshot;
 
 use crate::admission::LaunchIntent;
@@ -30,7 +32,7 @@ pub enum TopicSendError {
 pub(crate) type SendReply = oneshot::Sender<std::result::Result<Disposition, TopicSendError>>;
 
 pub(super) struct PendingTopic {
-    pub link: TopicLink,
+    pub link: TopicLinkV2,
     pub disposition: Disposition,
     pub reply: SendReply,
 }
@@ -41,36 +43,41 @@ impl PendingTopic {
     }
 }
 
+fn canonical_ulid(id: &str) -> bool {
+    let id = id.as_bytes();
+    id.len() == 26
+        && matches!(id[0], b'0'..=b'7')
+        && id
+            .iter()
+            .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(b))
+}
+
 impl Actor {
-    async fn prepare_topic_send(&mut self, p: &TopicSendParams) -> Result<Disposition> {
-        if p.scope.director_id != self.id {
+    fn validate_topic_input(&self, director: &AgentId, operation: &str, text: &str) -> Result<()> {
+        if director != &self.id {
             return Err("topic recipient changed".into());
         }
-        let id = p.operation_id.as_bytes();
-        if id.len() != 26
-            || !matches!(id[0], b'0'..=b'7')
-            || !id
-                .iter()
-                .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(b))
-        {
+        if !canonical_ulid(operation) {
             return Err("send requires a canonical ULID operation ID".into());
         }
-        if p.text.trim().is_empty() || p.text.len() > MAX_TOPIC_TEXT_BYTES {
+        if text.trim().is_empty() || text.len() > MAX_TOPIC_TEXT_BYTES {
             return Err(format!(
                 "topic message must be nonblank and at most {MAX_TOPIC_TEXT_BYTES} bytes"
             ));
         }
-        if p.text.trim_start().starts_with('/') {
+        if text.trim_start().starts_with('/') {
             return Err("topic messages are conversation text, not slash commands".into());
         }
-        self.d.require_open()?;
-        self.d.reg.check_topic_send(p)?;
+        self.d.require_open()
+    }
+
+    async fn prepare_topic_writer(&mut self, allow_wake: bool) -> Result<Disposition> {
         if self.stopping.is_some() {
             return Err("the director is stopping".into());
         }
         if self.conn.is_none() {
             let rec = self.record()?;
-            if !matches!(rec.lifecycle, Lifecycle::Parked { .. }) {
+            if !allow_wake || !matches!(rec.lifecycle, Lifecycle::Parked { .. }) {
                 return Err("topic recipient has no running writer; start or resume the director explicitly".into());
             }
             if !self
@@ -99,13 +106,50 @@ impl Actor {
 
     pub(super) async fn send_topic(&mut self, p: TopicSendParams, reply: SendReply) {
         let prepared = async {
-            let disposition = self.prepare_topic_send(&p).await?;
-            // Check the same target once more after any awaited preparation.
+            self.validate_topic_input(&p.scope.director_id, &p.operation_id, &p.text)?;
+            self.d.reg.check_topic_send(&p)?;
+            let disposition = self.prepare_topic_writer(true).await?;
             let session = self.record()?.session_ref;
             let (link, text) = self.d.reg.begin_topic_send(p, self.launch, &session)?;
-            Ok::<_, String>((disposition, link, text))
+            Ok((disposition, link, text))
         }
         .await;
+        self.write_topic(prepared, reply).await;
+    }
+
+    pub(super) async fn send_director_topic(
+        &mut self,
+        p: DirectorTopicSendParams,
+        reply: SendReply,
+    ) {
+        let prepared = async {
+            self.validate_topic_input(&p.director_id, &p.operation_id, &p.text)?;
+            if !canonical_ulid(&p.topic_id.0) {
+                return Err("send requires a canonical ULID topic ID".into());
+            }
+            self.d.reg.check_director_topic_send(&p)?;
+            let session = self.record()?.session_ref;
+            // v2 never wakes, starts, or creates a session on the side.
+            let disposition = self.prepare_topic_writer(false).await?;
+            let open_or_create = p.create.is_some();
+            let (link, text) = self
+                .d
+                .reg
+                .begin_director_topic_send(p, self.launch, &session)?;
+            if open_or_create {
+                self.d.publish_replayed_row(&self.id);
+            }
+            Ok((disposition, link, text))
+        }
+        .await;
+        self.write_topic(prepared, reply).await;
+    }
+
+    async fn write_topic(
+        &mut self,
+        prepared: Result<(Disposition, TopicLinkV2, String)>,
+        reply: SendReply,
+    ) {
         match prepared {
             Err(error) => {
                 let _ = reply.send(Err(TopicSendError::Refused(error)));
@@ -161,7 +205,7 @@ impl Actor {
         let SessionUpdate::UserMessageChunk(chunk) = update else {
             return;
         };
-        let Some(link) = DemiMeta::read(chunk.meta.as_ref()).topic_origin else {
+        let Some(link) = DemiMeta::read(chunk.meta.as_ref()).topic_link() else {
             return;
         };
         let (Some(id), ContentBlock::Text(text)) = (&chunk.message_id, &chunk.content) else {

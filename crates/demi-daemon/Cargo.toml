@@ -31,6 +31,8 @@ rustix = { workspace = true, features = ["event", "process", "stdio", "system"] 
 anyhow = "=1.0.104"
 base64.workspace = true
 sha2.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
 getrandom = "=0.4.3"
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.0", default-features = false, features = ["http1", "server"] }

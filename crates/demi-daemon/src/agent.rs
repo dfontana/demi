@@ -155,6 +155,10 @@ pub enum Cmd {
         params: demi_protocol::topics::TopicSendParams,
         reply: topics::SendReply,
     },
+    SendDirectorTopic {
+        params: demi_protocol::topics::DirectorTopicSendParams,
+        reply: topics::SendReply,
+    },
     /// Replies with the texts cleared from the harness's queue.
     Interrupt {
         reply: oneshot::Sender<Result<InterruptResult>>,
@@ -940,6 +944,9 @@ impl Actor {
                 reply,
             } => self.send(Prompt { text, mode, origin }, reply).await,
             Cmd::SendTopic { params, reply } => self.send_topic(params, reply).await,
+            Cmd::SendDirectorTopic { params, reply } => {
+                self.send_director_topic(params, reply).await
+            }
             Cmd::Interrupt { reply } => {
                 if let Err(e) = self.interrupt(Some(reply), guarded).await {
                     eprintln!("demid: {}: interrupt: {e}", self.id);

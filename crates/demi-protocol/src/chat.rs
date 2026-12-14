@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, DeliveryId};
 use crate::project::LeadReplyHistoryItem;
-use crate::topics::TopicLink;
+use crate::topics::{TopicLink, TopicLinkV2};
 
 /// Advertised by owner CLI/TUI connections that support durable Quiet Chat.
 pub const CAPABILITY: &str = "chat.quiet.v1";
@@ -95,6 +95,47 @@ pub struct ChatTopicLink {
     pub key: ChatBlockKey,
     pub link: TopicLink,
     pub title: String,
+}
+
+/// Owner state with authoritative topic links for both immutable origins.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatStateV2 {
+    pub all_activity: bool,
+    pub blocks: Vec<ChatBlockState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topic_links: Vec<ChatTopicLinkV2>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<ChatLeadState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTopicLinkV2 {
+    pub key: ChatBlockKey,
+    pub link: TopicLinkV2,
+    pub title: String,
+}
+
+impl From<ChatTopicLink> for ChatTopicLinkV2 {
+    fn from(link: ChatTopicLink) -> Self {
+        Self {
+            key: link.key,
+            link: link.link.into(),
+            title: link.title,
+        }
+    }
+}
+
+impl From<ChatState> for ChatStateV2 {
+    fn from(state: ChatState) -> Self {
+        Self {
+            all_activity: state.all_activity,
+            blocks: state.blocks,
+            topic_links: state.topic_links.into_iter().map(Into::into).collect(),
+            lead: state.lead,
+        }
+    }
 }
 
 /// State of one exact requested block.

@@ -205,7 +205,7 @@ pub(super) struct ProjectPrompt {
     id: String,
     text: String,
     provenance: Option<ProjectResultProvenance>,
-    topic: Option<demi_protocol::topics::TopicLink>,
+    topic: Option<demi_protocol::topics::TopicLinkV2>,
     notice: Option<CoordinationNotice>,
     phase: Phase,
     system: Option<u64>,
@@ -213,7 +213,7 @@ pub(super) struct ProjectPrompt {
 
 pub(super) struct ProjectOpening {
     pub(super) provenance: Option<ProjectResultProvenance>,
-    pub(super) topic: Option<demi_protocol::topics::TopicLink>,
+    pub(super) topic: Option<demi_protocol::topics::TopicLinkV2>,
     pub(super) notice: Option<CoordinationNotice>,
     pub(super) system: Option<u64>,
 }
@@ -246,7 +246,10 @@ impl ProjectPrompt {
         attempt: u32,
     ) -> Option<Self> {
         let meta: DemiMeta = serde_json::from_value(r["_meta"]["demi"].clone()).ok()?;
-        let topic = meta.topic_origin;
+        let topic = meta.topic_link();
+        if topic.is_none() && (meta.topic_origin.is_some() || meta.topic_origin_v2.is_some()) {
+            return None;
+        }
         if !r["images"].is_null()
             || (topic.is_none()
                 && !matches!(r["streamingBehavior"].as_str(), Some("steer" | "followUp")))
@@ -266,7 +269,8 @@ impl ProjectPrompt {
             && (provenance.is_some()
                 || meta.origin != Some(Origin::Human)
                 || &link.scope.director_id != root
-                || &link.scope.lead_id == root
+                || link.scope.lead_id.as_ref() == Some(root)
+                || meta.project_reply_to.is_some()
                 || !r["streamingBehavior"].is_null())
         {
             return None;

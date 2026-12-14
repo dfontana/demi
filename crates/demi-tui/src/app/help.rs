@@ -83,6 +83,7 @@ pub(super) enum LeaderAction {
     Latest,
     LookAtLead,
     NewTopic,
+    StartTopic,
     WorkDirectly,
     HandBack,
     CheckHandler,
@@ -141,6 +142,7 @@ impl LeaderMenu {
 
         const ROOT: &[LeaderBinding] = &[
             B::new('w', Action::Desk, "Project desk"),
+            B::new('n', Action::StartTopic, "New topic"),
             B::new('g', Action::Directors, "Directors"),
             B::new('i', Action::Inbox, "Inbox"),
             B::new('u', Action::Updates, "Updates"),
@@ -415,6 +417,22 @@ impl App {
         if let Some(updates) = self.desk_updates_help() {
             return updates;
         }
+        if let Some(topic_link) = self.desk_topic_link_help() {
+            return topic_link;
+        }
+        if self.key_desk_is_open() && self.director_topics_available() {
+            return (
+                "Project Desk",
+                &[
+                    ("j k · ↑↓", "Select a row"),
+                    ("Enter", "Open row / review link"),
+                    ("n", "New topic on Desk or Overview"),
+                    ("r", "Rename the selected topic"),
+                    ("l", "Review link for an unlinked director topic"),
+                    ("Esc", "Back"),
+                ],
+            );
+        }
         if self.key_desk_is_open() {
             return (
                 "Project Desk",
@@ -434,7 +452,7 @@ impl App {
                     ("p", "Load older exchanges"),
                     ("r", "Refresh history"),
                     ("Space c l", "Jump to latest in topic"),
-                    ("Esc", "Project overview"),
+                    ("Esc", "Back to Desk or Overview"),
                 ],
             ),
             Focus::Transcript => (
@@ -449,6 +467,19 @@ impl App {
                     ("Space c l", "Jump to latest"),
                     ("Space v", "Show Quiet / All"),
                     ("Ctrl+c", "Interrupt named agent"),
+                ],
+            ),
+            Focus::Input if self.topic_id().is_some() => (
+                "Topic composer",
+                &[
+                    ("i", "Enter Insert"),
+                    ("v", "Editor Select"),
+                    ("Ctrl+g", "Edit in $EDITOR"),
+                    ("Ctrl+j", "Newline"),
+                    ("Enter", "Send to this topic"),
+                    ("Space c s", "Stash / restore now · Normal"),
+                    ("Alt+⇧+s · Alt+Ctrl+s", "Same stash"),
+                    ("Esc", "Leave current layer"),
                 ],
             ),
             Focus::Input => (
@@ -524,7 +555,10 @@ impl App {
         if self.focus == Focus::Input && self.chat_presentation_available() {
             entries.push(("Space v", "Show Quiet / All"));
         }
-        if !self.key_desk_is_open() && !matches!(self.focus, Focus::Board | Focus::Artifacts) {
+        if self.topic_id().is_none()
+            && !self.key_desk_is_open()
+            && !matches!(self.focus, Focus::Board | Focus::Artifacts)
+        {
             entries.extend([("Tab / Shift+Tab", "Next / previous focus")]);
         }
         entries.push(("Space", "Open commands ›"));

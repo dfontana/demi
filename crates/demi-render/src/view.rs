@@ -7,7 +7,7 @@ pub use crate::project::{GeneralLink, fold_marker};
 use crate::selection::{CopyRow, Row, selected_text_from};
 use crate::theme;
 use crate::wrap::{truncate, wrap_rows, wrap_rows_indent};
-use demi_protocol::chat::{ChatBlockKey, ChatTopicLink};
+use demi_protocol::chat::{ChatBlockKey, ChatTopicLinkV2};
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::AgentId;
 use ratatui::style::Style;
@@ -137,7 +137,7 @@ pub struct TranscriptView {
     // Typed projection evidence stays beside stable transcript item IDs.
     project_activity: HashMap<ItemId, Activity>,
     project_sources: SourceIndex,
-    topic_links: HashMap<ChatBlockKey, ChatTopicLink>,
+    topic_links: HashMap<ChatBlockKey, ChatTopicLinkV2>,
     general: Option<Scope>,
     director_conversation: bool,
     coordination_labels: HashMap<AgentId, String>,
@@ -498,8 +498,8 @@ impl TranscriptView {
         }
     }
 
-    /// Install authoritative links from chat.state, not raw prompt metadata.
-    pub fn set_topic_links(&mut self, links: &HashMap<ChatBlockKey, ChatTopicLink>) {
+    /// Install authoritative links from chat state readback, not raw prompt metadata.
+    pub fn set_topic_links(&mut self, links: &HashMap<ChatBlockKey, ChatTopicLinkV2>) {
         if &self.topic_links != links {
             self.topic_links.clone_from(links);
             self.project_sources = SourceIndex::new(&self.project_activity, &self.topic_links);

@@ -5,12 +5,12 @@ use crate::model::{ItemBody, ItemId, Tool, ToolOut};
 use crate::selection::{CopyRow, Row};
 use crate::theme;
 use crate::wrap::{wrap_rows, wrap_rows_indent};
-use demi_protocol::chat::{ChatBlockKey, ChatBlockKind, ChatTopicLink};
+use demi_protocol::chat::{ChatBlockKey, ChatBlockKind, ChatTopicLinkV2};
 use demi_protocol::ids::AgentId;
 use demi_protocol::meta::{
     CoordinationNotice, CoordinationNoticeKind, ProjectReplyContext, ProjectResultProvenance,
 };
-use demi_protocol::topics::TopicLink;
+use demi_protocol::topics::TopicLinkV2;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::collections::{HashMap, HashSet};
@@ -33,7 +33,7 @@ pub(crate) struct Scope {
 /// A presentation-only control. Opening it does not change any receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GeneralLink {
-    Topic(TopicLink),
+    Topic(TopicLinkV2),
     Updates { director: AgentId },
 }
 
@@ -122,7 +122,7 @@ pub(crate) enum Projection {
 }
 
 struct TopicRows {
-    link: TopicLink,
+    link: TopicLinkV2,
     opening: Option<ItemId>,
     reply: Option<ItemId>,
     ambiguous: bool,
@@ -139,7 +139,7 @@ pub(crate) struct SourceIndex {
 impl SourceIndex {
     pub fn new(
         activities: &HashMap<ItemId, Activity>,
-        topic_links: &HashMap<ChatBlockKey, ChatTopicLink>,
+        topic_links: &HashMap<ChatBlockKey, ChatTopicLinkV2>,
     ) -> Self {
         let mut index = Self::default();
         let mut first = HashMap::new();
@@ -182,7 +182,7 @@ impl SourceIndex {
         index
     }
 
-    fn topic(&self, scope: &Scope, id: ItemId, link: &TopicLink) -> Option<bool> {
+    fn topic(&self, scope: &Scope, id: ItemId, link: &TopicLinkV2) -> Option<bool> {
         let rows = self.topic_operations.get(&link.operation_id)?;
         if rows.ambiguous
             || rows.opening.zip(rows.reply).is_some_and(|(a, b)| a >= b)
@@ -191,9 +191,13 @@ impl SourceIndex {
                 .flatten()
                 .any(|row| self.duplicate_keys.contains(&row))
             || link.scope.director_id != scope.root
-            || link.scope.lead_id == scope.root
-            // A retired branch has no live Topic route; leave the archive visible.
-            || !scope.leads.contains_key(&link.scope.lead_id)
+            // A project origin still needs a live direct lead. A director origin
+            // belongs to the verified director alone, even if linked later.
+            || link
+                .scope
+                .lead_id
+                .as_ref()
+                .is_some_and(|lead| lead == &scope.root || !scope.leads.contains_key(lead))
         {
             return None;
         }
@@ -276,7 +280,7 @@ impl<'a> Groups<'a> {
         id: ItemId,
         activity: Option<&Activity>,
         conversation: bool,
-        topic_links: &HashMap<ChatBlockKey, ChatTopicLink>,
+        topic_links: &HashMap<ChatBlockKey, ChatTopicLinkV2>,
     ) -> Projection {
         let (Some(scope), Some(activity)) = (scope, activity) else {
             return Projection::Native;
@@ -309,10 +313,15 @@ impl<'a> Groups<'a> {
             return if already_linked {
                 Projection::LinkedReply
             } else {
+                let origin = claim
+                    .link
+                    .scope
+                    .lead_id
+                    .as_ref()
+                    .map_or_else(|| "Director".to_owned(), |lead| scope.child_label(lead));
                 Projection::Link {
                     label: format!(
-                        "Enter Topic · {} / {}",
-                        scope.child_label(&claim.link.scope.lead_id),
+                        "Enter Topic · {origin} / {}",
                         display_name(&claim.title, "Discussion")
                     ),
                     target: GeneralLink::Topic(claim.link.clone()),

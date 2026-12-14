@@ -5,8 +5,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use demi_protocol::acp::{ContentBlock, SessionUpdate};
 use demi_protocol::agent::{AgentRow, Lifecycle, Role, RunStatus};
 use demi_protocol::chat::{
-    ChatBlockKey, ChatBlockKind, ChatLeadState, ChatState, ChatStateParams, ChatTopicLink,
-    SetChatBlockSeenParams, SetChatPresentationParams,
+    ChatBlockKey, ChatBlockKind, ChatLeadState, ChatStateParams, ChatStateV2 as ChatState,
+    ChatTopicLinkV2 as ChatTopicLink, SetChatBlockSeenParams, SetChatPresentationParams,
 };
 use demi_protocol::event::TranscriptEntry;
 use demi_protocol::ids::{AgentId, DeliveryId};
@@ -115,8 +115,9 @@ fn topic_opening_keys(entries: &[TranscriptEntry]) -> HashSet<ChatBlockKey> {
             let SessionUpdate::UserMessageChunk(chunk) = &entry.update else {
                 return None;
             };
+            let meta = DemiMeta::read(chunk.meta.as_ref());
             if !matches!(&chunk.content, ContentBlock::Text(t) if !t.text.trim().is_empty())
-                || DemiMeta::read(chunk.meta.as_ref()).topic_origin.is_none()
+                || meta.topic_origin.is_some() == meta.topic_origin_v2.is_some()
             {
                 return None;
             }
@@ -433,7 +434,7 @@ impl App {
                 self.project_layout_only();
                 match painted.2 {
                     GeneralLink::Topic(link) => {
-                        if !self.open_topic_link(&link.scope, &link.topic_id) {
+                        if !self.open_topic_link_v2(&link.scope, &link.topic_id) {
                             self.notice(Severity::Info, "This topic is no longer available");
                         }
                     }
@@ -1133,7 +1134,7 @@ mod tests {
         };
         let claim = |key| ChatTopicLink {
             key,
-            link: link.clone(),
+            link: link.clone().into(),
             title: "Exact topic".into(),
         };
         let forged =
@@ -1231,7 +1232,7 @@ mod tests {
                     .iter()
                     .map(|key| ChatTopicLink {
                         key: key.clone(),
-                        link: link.clone(),
+                        link: link.clone().into(),
                         title: topic.title.clone(),
                     })
                     .collect()

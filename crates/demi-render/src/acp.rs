@@ -246,6 +246,7 @@ pub(crate) fn project_activity(entry: &TranscriptEntry) -> Option<Activity> {
                 && meta.project_result.is_none()
                 && meta.project_reply_to.is_none()
                 && meta.topic_origin.is_none()
+                && meta.topic_origin_v2.is_none()
         });
         Some(Activity::Source {
             key,

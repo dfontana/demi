@@ -494,12 +494,26 @@ pub(crate) struct Submission {
     pub(crate) authority: Option<demi_protocol::authority::AuthorityFence>,
     authority_checked: bool,
     held_review: Option<outbox::HeldWitness>,
-    topic: Option<(
-        demi_protocol::topics::TopicScope,
-        demi_protocol::topics::TopicId,
-        String,
-    )>,
+    topic: Option<(TopicSendRoute, demi_protocol::topics::TopicId, String)>,
     catalogued_prompt: bool,
+}
+
+#[derive(Clone)]
+enum TopicSendRoute {
+    Legacy(demi_protocol::topics::TopicScope),
+    Director {
+        director: AgentId,
+        create: Option<demi_protocol::topics::DirectorTopicStart>,
+    },
+}
+
+impl TopicSendRoute {
+    fn director(&self) -> &AgentId {
+        match self {
+            Self::Legacy(scope) => &scope.director_id,
+            Self::Director { director, .. } => director,
+        }
+    }
 }
 
 impl Submission {

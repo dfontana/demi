@@ -6,6 +6,8 @@
 //! probe replies. An exchange's `emit` list holds `reply` fields (correlated
 //! to the request), raw `record`s, and optional `wait` sockets before
 //! deferred output. `disconnect` ends the process after its records.
+//! A topic-address fixture may use `$TOPIC_ULID` for a fresh client ID.
+//! The rest of the request is still exact and output records echo that ID.
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -44,7 +46,62 @@ enum Output {
     Wait(PathBuf),
 }
 
+const TOPIC_ULID: &str = "$TOPIC_ULID";
+
 impl Exchange {
+    fn topic_parts(&self) -> Option<(&str, &str)> {
+        self.expect["message"].as_str()?.split_once(TOPIC_ULID)
+    }
+
+    fn matches(&self, request: &Value) -> bool {
+        let Some((prefix, suffix)) = self.topic_parts() else {
+            return self.expect == *request;
+        };
+        let Some(id) = Self::topic_id(request, prefix, suffix) else {
+            return false;
+        };
+        if id.len() != 26
+            || !matches!(id.as_bytes()[0], b'0'..=b'7')
+            || !id
+                .bytes()
+                .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+        {
+            return false;
+        }
+        let mut normalized = request.clone();
+        normalized["message"] = self.expect["message"].clone();
+        self.expect == normalized
+    }
+
+    fn topic_id<'a>(request: &'a Value, prefix: &str, suffix: &str) -> Option<&'a str> {
+        request["message"]
+            .as_str()?
+            .strip_prefix(prefix)?
+            .strip_suffix(suffix)
+    }
+
+    fn bind_topic(&mut self, request: &Value) {
+        fn bind(value: &mut Value, id: &str) {
+            match value {
+                Value::String(text) if text.contains(TOPIC_ULID) => {
+                    *text = text.replace(TOPIC_ULID, id)
+                }
+                Value::Object(map) => map.values_mut().for_each(|value| bind(value, id)),
+                Value::Array(items) => items.iter_mut().for_each(|value| bind(value, id)),
+                _ => {}
+            }
+        }
+        let Some((prefix, suffix)) = self.topic_parts() else {
+            return;
+        };
+        let id = Self::topic_id(request, prefix, suffix).expect("matched topic address");
+        for output in &mut self.emit {
+            if let Output::Record(value) = output {
+                bind(value, id);
+            }
+        }
+    }
+
     fn write(outputs: &[Output], request: &Value, out: &Mutex<impl Write>) -> io::Result<()> {
         let mut out = out.lock().unwrap();
         for output in outputs {
@@ -120,6 +177,14 @@ fn validate(script: &Script) -> Result<(), String> {
         let Some(kind) = step.expect.get("type").and_then(Value::as_str) else {
             return Err("expected a request object with a string type".into());
         };
+        if let Some((prefix, suffix)) = step.topic_parts()
+            && (kind != "prompt"
+                || !prefix.ends_with("\"topicId\":\"")
+                || !suffix.starts_with('"')
+                || suffix.contains(TOPIC_ULID))
+        {
+            return Err("$TOPIC_ULID must occupy one prompt address topicId field".into());
+        }
         if step.expect.get("_meta").is_some()
             || (kind != "extension_ui_response" && step.expect.get("id").is_some())
         {
@@ -256,21 +321,27 @@ fn drive_requests(
             fields.remove("id");
         }
         fields.remove("_meta");
-        let (step, reusable) = if steps.front().is_some_and(|step| step.expect == expected) {
+        let (mut step, reusable) = if steps.front().is_some_and(|step| step.matches(&expected)) {
             (steps.pop_front().unwrap(), false)
         } else if let Some(step) = script.reusable.iter().find(|step| step.expect == expected) {
             (step.clone(), true)
-        } else if !ordered && steps.is_empty() && !consumed.contains(&expected) {
-            let matches = |case: &Vec<Exchange>| case[0].expect == expected;
+        } else if !ordered && steps.is_empty() {
+            let matches = |case: &Vec<Exchange>| {
+                case[0].matches(&expected) && !consumed.contains(&case[0].expect)
+            };
             if !cases.iter().any(matches) {
                 let updated = reload()?;
                 validate(&updated)?;
                 cases = updated.cases;
             }
-            let Some(index) = cases.iter().position(matches) else {
+            let mut indices = cases.iter().enumerate().filter(|(_, case)| matches(case));
+            let Some((index, _)) = indices.next() else {
                 return Err(format!("unexpected RPC {expected}; no declared case"));
             };
-            consumed.push(expected);
+            if indices.next().is_some() {
+                return Err(format!("ambiguous case for {expected}"));
+            }
+            consumed.push(cases[index][0].expect.clone());
             steps = cases.swap_remove(index).into();
             (steps.pop_front().unwrap(), false)
         } else {
@@ -282,6 +353,7 @@ fn drive_requests(
             ));
         };
         let disconnect = step.disconnect;
+        step.bind_topic(&request);
         emit(step, request, reusable)?;
         if disconnect {
             break;
