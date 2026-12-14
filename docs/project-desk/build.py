@@ -216,6 +216,7 @@ order = [
     "Outbox",
     "Reading",
     "Desk",
+    "Projects",
     "Topics",
     "Direct",
     "Inbox",
@@ -240,7 +241,8 @@ grouptitles = {
     "Keys": "Leader & keys",
     "Issues": "Issue triage",
     "Desk": "Project desk",
-    "Topics": "Director topics",
+    "Projects": "Lightweight projects",
+    "Topics": "Historical director discussion · read-only",
     "Chat": "General & usage",
     "Activity": "Working chat",
     "Outbox": "Message delivery",
@@ -404,7 +406,7 @@ def screenbuf(k):
             val = e(t)
             cells.append(
                 a(dest, val, cl, title(dest))
-                if dest
+                if dest and meta[k]["g"] != "Topics"
                 else f'<span class="{cl}">' + val + "</span>"
             )
         body.append('<div class="row">' + "".join(cells) + "</div>")
@@ -515,7 +517,7 @@ def begin(k):
         )
         for dest, t, cats in [
             ("general", "General", ["Chat"]),
-            ("desk", "Desk", ["Desk", "Topics", "Direct", "Names"]),
+            ("desk", "Desk", ["Desk", "Projects", "Topics", "Direct", "Names"]),
             (
                 "xbusy",
                 "Activity",
@@ -553,7 +555,7 @@ def render(k):
     m = meta[k]
     g = m["g"]
     source = offline_sources.get(k, k)
-    pair = m.get("pair")
+    pair = None if g == "Topics" else m.get("pair")
     items = m["actions"]
     tr = g == "Issues" and (
         any(i[0] == "d" for i in items)
@@ -601,6 +603,9 @@ def render(k):
             + "</div>"
         )
         actclass = "triage"
+    elif g == "Topics":
+        buttons = '<span class="retired">Historical capture · captured controls are read-only and not simulated.</span>'
+        actclass = "historical"
     elif k in book:
         buttons = "".join(btn(i, j, v, "") for i, j, v in items)
         actclass = "menuactions"
@@ -617,7 +622,14 @@ def render(k):
         link1 = a("keymap", "Full keymap →")
     if pair:
         link1 = a(pair, "Proposed view →" if g == "Today" else "Compare with today →")
-    note = "Recorded TUI" if g == "Today" else "Proposal"
+    note = "Recorded TUI" if g == "Today" else "Historical capture · read only" if g == "Topics" else "Proposal"
+    simulation = (
+        "Offline fixture · terminal capture."
+        if g == "Today"
+        else "Historical capture · no retired controls are simulated."
+        if g == "Topics"
+        else "Tap the links to simulate keys. No live effects."
+    )
     return (
         begin(k)
         + screenbuf(k)
@@ -625,7 +637,7 @@ def render(k):
     <div class="review"><div class="actions {actclass}">{buttons}</div>{aside}
     <div class="shortnote"><div class="cap">{e(gt(g))} / {note}</div><p>{e(m["caption"])}</p><p>{e(m["note"])}</p></div>
     <div class="links">{link1} {a("plan", "Build plan")} {a("general", "Home")}</div>
-    <div class="miniprint">{width}×{height} cells · {"Offline fixture · terminal capture." if g == "Today" else "Tap the links to simulate keys. No live effects."}</div></div></section>"""
+    <div class="miniprint">{width}×{height} cells · {simulation}</div></div></section>"""
     )
 
 
@@ -694,7 +706,9 @@ def listing():
         (
             "01 / Daily use",
             [
-                ("directorzero", "Director topic → rename → link a project"),
+                ("newproject", "New project → explicit submission"),
+                ("startunconfirmed", "Unconfirmed start → exact status check"),
+                ("implementation", "Open an implementation worker chat"),
                 ("general", "General → Desk → handback"),
                 ("updates", "Triage project progress"),
                 ("xbusy", "Who is working?"),
@@ -724,6 +738,13 @@ def listing():
                 ("workspace", "Workspace → review → feedback"),
                 ("agentboard", "Agent and repository boards"),
                 ("artifacts", "Find a published review"),
+            ],
+        ),
+        (
+            "04 / Historical captures · read only",
+            [
+                ("directorzero", "Old director-topic creation, rename & link"),
+                ("directorhistory", "Historical director-topic evidence"),
             ],
         ),
     ]
@@ -764,7 +785,17 @@ def listing():
             group(
                 gt(g),
                 [
-                    (k, e(named.get(k, title(k))))
+                    (
+                        k,
+                        e(
+                            named.get(
+                                k,
+                                "Historical · " + title(k)
+                                if g == "Topics"
+                                else title(k),
+                            )
+                        ),
+                    )
                     for k in (showissues if g == "Issues" else groups[g])
                 ],
             )
@@ -848,12 +879,20 @@ def keyref():
             ],
         ),
         (
-            "Director topics",
+            "New lightweight project",
             [
-                ("Space n", "Start from General", "directorblank"),
-                ("n", "Start from top-level Desk", "directorblank"),
-                ("r", "Rename selected topic", "directorrename"),
-                ("l", "Pick a project to link", "directorlink"),
+                ("Space n", "Open a local draft from General", "newproject"),
+                ("n", "Open a local draft at top of Desk", "newproject"),
+                ("Enter", "Explicitly submit the first prompt", "startreceipt"),
+                ("Enter", "Check the same unconfirmed operation", "startunconfirmed"),
+            ],
+        ),
+        (
+            "Regular project discussion",
+            [
+                ("n", "Start from a regular project Overview", "newtopic"),
+                ("Space p n", "Start from its exact project chat", "newtopic"),
+                ("r", "Rename a project-origin discussion", "topic2"),
             ],
         ),
         (
@@ -904,7 +943,7 @@ def keyref():
         "What owns a key?",
         "The frontmost dialog or panel goes first. In Insert, Select, an unfinished editor command or a text answer, Space is local. In a picker, Tab completes. In the issue reader, Tab traverses reminders. In a panel, Space applies only the offered toggle on the visible row; Enter in its filter just enters the list. A cancellable job can offer c. No leader competes for these keystrokes.",
         "Space starts at a fresh Normal boundary: on the transcript, in a focused Normal composer for supported commands such as Space v, or from a non-editing list with no local Space action. While open, show the prefix, scope and available next keys. No timeout during reading. Backspace goes up one level, Esc cancels the whole prefix, and an unknown key stays in the menu. Abort on target drift.",
-        "Local accelerators stay local: n creates a director inside Directors and starts a director topic at the top of Desk. On a director topic row, r edits the title and l opens the project picker. In the project overview l inspects the lead, n starts a project topic and d previews direct work. In the direct Desk row h previews handback. Ctrl+s saves the handback note to preview, not to chat. Read-only lists keep their refresh and back keys; offer only valid leader actions there.",
+        "Local accelerators stay local: n creates a peer director in Directors and opens New project at the top of Desk; Space n opens the same local draft from General. Only explicit Enter submits the first prompt. A regular project's Overview n or exact project chat Space p n starts its project-origin discussion. A lightweight lead already has its owner-held discussion chat and must not create or send a second director topic. Existing director-origin records are read-only history. In a lightweight Overview, Enter opens the exact implementation worker chat; only then use Space p w/e for that worker. A highlighted row alone does not retarget a command. In the direct Desk row h previews handback. Ctrl+s saves the handback note to preview, not to chat. Read-only lists keep their refresh and back keys; offer only valid leader actions there.",
         "In Inbox, ↑↓ selects, PgUp/PgDn scroll the question, [ and ] change non-text requests, and Alt+←/→ works across forms. Ordinary booleans may keep y/n; permissions require a visible deliberate choice. Ctrl+x declines. Esc backs out one layer; a provider-defined custom answer that declines on Esc must say so.",
     )
     return out
@@ -1055,10 +1094,12 @@ def design():
         + a("source", "See the styled Update detail →"),
     )
     out += rule(
-        "06 · Start a topic before a project",
-        "From General, <b>Space n</b> opens a blank topic with the same director; <b>n</b> at the top of <b>Space w</b> does the same. Type immediately. Opening doesn’t save a topic or send anything; return to reuse an unsent local draft for the same origin. The first explicit send creates the topic, and the first accepted message supplies the title. Sending leaves the composer in Insert. Press <b>Esc</b> before <b>Space w</b>, then use <b>r</b> on the topic row to edit the label without changing its identity. Opening a saved topic focuses its transcript.",
-        "On a director topic row, <b>l</b> opens a picker of existing projects for that director. Press <b>Enter</b> to choose the project for review, then press <b>y</b> to link. Holding Enter cannot confirm the link. The topic remains on Desk and its history is also reachable from the project overview without launching work, changing the recipient or transferring authority. The project overview’s own <b>n</b> and <b>Space p n</b> still start a project topic. "
-        + a("directorzero", "Try it from zero projects →"),
+        "06 · New projects, project discussions & history",
+        "From General, <b>Space n</b> opens a local unsent New project composer; <b>n</b> at the top of <b>Space w</b> opens the same draft. Opening saves nothing. Only the first explicit Enter submits the original prompt and creates an owner-held lead under the exact director, without a director turn or repository workspace. A creation receipt proves the lead exists, not that the initial prompt was delivered. An uncertain start can be checked only with the same exact opaque operation ID while its originating TUI still holds it; that read never resubmits. The local First prompt copy is read-only. No automatic rerun or conversion occurs. For held-input recovery, use Alt+Up when the exact project chat offers `Alt+↑ recover`; it returns text to that lead's draft without starting a writer or sending. After a lost response, **Check held recovery** reads only the original receipt: present returns text to the same draft; missing remains unknown. It never re-arms. **Recovered input** is latest committed returned text, read-only after TUI restart and not proof about a specific unresolved operation. No typed-ID flow exists.",
+        "Regular existing projects retain project-origin discussions from Overview <b>n</b> or the exact chat's <b>Space p n</b>. A lightweight lead's owner-held chat is its project discussion; it must not create or send a second director topic. Historical director-origin rows remain read-only; the retired create, rename and link captures below are preserved for reference, with their old controls disabled in this guide. For implementation, open the exact worker chat from the lightweight Overview using <b>Enter</b>, then use <b>Space p w</b> or <b>Space p e</b>. Highlighting alone does not retarget a command. "
+        + a("newproject", "Open New project →")
+        + " · "
+        + a("directorzero", "Historical director-topic capture →"),
     )
     out += rule(
         "07 · Five reference grids",

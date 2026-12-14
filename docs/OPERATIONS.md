@@ -30,12 +30,13 @@ already sent.
 | I want to… | Before → now |
 | --- | --- |
 | Add a director | `Space g` then `n`. Optional repository-board access is in the creation dialog. |
-| Start a director discussion | `Space n` in General, or `n` on the top page of `Space w`. From a project's Overview, `n` starts a project discussion. See [topic commands and send evidence](PROJECT-TOPICS.md). |
+| Start an owner-led project | `Space n` in General, or `n` on the top page of `Space w`, opens a local **New project** draft; Enter explicitly submits it. Opening alone creates no record or session. See [lightweight projects](../README.md#owner-led-projects). |
+| Start a project discussion | On a regular existing project, use `n` in its Overview or `Space p n` from its exact chat. A lightweight lead's own chat is its project discussion; it does not offer a second director-topic send. Existing director-origin discussions are read-only. See [project discussions and send evidence](PROJECT-TOPICS.md). |
 | See projects, workers or progress | `Space w` → still `Space w`, now the Desk; Enter opens a project's overview, → reveals its workers. `Space u` shows Updates; `Space p f` finds set-aside projects. |
 | Change activity view or read a recent notice | `v` / `m` → `Space v` / `Space c n` (when a fresh notice is available). `Space c l` goes to the latest chat output, not Issues. |
-| Inspect the addressed session or its MCP routes | `Space c u` opens **Identity & usage**; `Space c p` opens the [native MCP manager](PANELS.md) when available. Pi still defines the `/model` scope. `Space p w` is the selected **project lead's** workspace, not the director's. |
+| Inspect the addressed session or its MCP routes | `Space c u` opens **Identity & usage**; `Space c p` opens the [native MCP manager](PANELS.md) when available. Pi still defines the `/model` scope. On a lightweight project, press `Enter` on the exact worker in Overview to open its chat, then use `Space p w`; a highlighted row alone does not retarget commands. |
 | Stash or restore a draft | In Normal mode, `Space c s` toggles the exact chat or topic draft immediately, with no popup or Enter. It restores only into an empty composer and keeps both drafts if both slots are filled. Modifier shortcuts still work. Stashes aren't saved when the TUI exits. |
-| Review work or copy an artifact link | `Space e` / `Space a` → `Space p e` / `Space p a`. External review verifies the original lead and its workspace. Artifacts use the highlighted Desk project or the addressed chat subtree as shown. Boards still use `Space b a` (agent) or `Space b r` (repo). |
+| Review work or copy an artifact link | `Space e` / `Space a` → `Space p e` / `Space p a`. For a lightweight project, open the exact implementation worker chat from Overview with `Enter`, then use `Space p e`; highlighting a worker does not retarget review. Artifacts use the highlighted Desk project or addressed chat subtree as shown. Boards still use `Space b a` (agent) or `Space b r` (repo). |
 | Manage one session | `Space a` opens Agent. Open Attach/rejoin with `a`, Resume with `r`, Park with `p`, Wake with `w`, or Compact with `c`. To confirm, press that letter again on the review (e.g. `Space a p`, then `p`). Kill `Space a k` still requires Enter; Delete `Space a d` keeps its separate choices and review. |
 | Manage a branch of sessions | `Space t` scopes to the addressed agent and its registered descendants. Resume `r`, Park `p`, Wake `w`, and Compact `c` confirm with the same letter after review. Interrupt `Space t x` still requires Enter. Wake is promptless; held text needs a deliberate Send or Resume. |
 | Set a project aside | `Space p s` reviews hiding the exact project locally; `s` confirms. Work and handling do not change. `Space p f` shows the set-aside list. |
@@ -84,7 +85,10 @@ boards; page with `--limit` and the returned `--after` cursor.
 ## Check before retrying
 
 For **Work directly** or **Hand back**, confirm the exact project and wait
-for the daemon's operation receipt and authority revision. **Look at lead**,
+for the daemon's operation receipt and authority revision. On a lightweight
+project, the coordinator lead remains the owner interaction point across
+Hand back; it does not switch the current session to the implementation
+worker or resume one synthetically. **Look at lead**,
 changing focus, and answering once in Inbox don't transfer authority. An
 owner may answer the exact open Inbox request while the project is delegated;
 that answer does not make the owner the branch handler or authorize chat
@@ -116,9 +120,34 @@ unknown. Keep this TUI open if you need to check an exact unconfirmed attempt:
 quit loses its local check ID and staged handback notes, but doesn't cancel a
 submitted transfer. A recent success banner may be reopened from the Chat menu
 with `Space c n` while available; it is only a summary. Don't repeat an
-uncertain transfer, send or answer on the strength of a timeout. Check the
-exact topic's history for a topic send; an unlinked answer in General is not
-automatically part of that topic. See [topic and update evidence](PROJECT-TOPICS.md).
+uncertain transfer, project create, discussion send or answer on the strength
+of a timeout. For **New project**, a creation receipt proves only that the lead
+was created; it is not proof that the original prompt reached the lead. Check
+the actual lead chat and held input before sending anything again. If this TUI
+still holds an unconfirmed start, its composer/Desk cue checks status using the
+same exact opaque Operation ID; this is a read, not a new creation attempt. A
+missing receipt does not prove refusal. The ID and director are shown in the
+local Check reminder for diagnosis, but this status-check key exists only in
+that TUI lifetime: quitting restores neither the check nor a typed-ID lookup.
+If creation succeeded, the durable lead appears in the Desk after restart. Do
+not create a second attempt because the local check or receipt is gone; Demi
+does not automatically rerun or convert the original prompt. A local **First
+prompt** copy is read-only and available only in that TUI, not a delivery
+receipt.
+
+When the exact project chat shows `Alt+↑ recover`, pressing it uses the row's
+opaque held-batch marker to return unsent text to that lead's draft. It does
+not start a worker, send the text or take from a live harness queue. If the
+reply is lost, use **Check held recovery** in Overview rather than retrying:
+it reads only the original receipt. A present receipt returns the text to the
+exact draft; a missing receipt remains unknown. The check never re-arms or
+resends. **Recovered input** shows the latest confirmed copy read-only across
+TUI restarts, but does not prove the outcome of a particular unresolved
+operation. There is no typed-ID flow, and agent rows do not show receipt
+bodies. For an uncertain regular
+project-discussion send, inspect that exact topic's history; a message in
+General is not part of it. See [project discussion and update
+evidence](PROJECT-TOPICS.md).
 
 In General, **Quiet** compacts exactly witnessed native Answer Once and
 handback notes; **All** shows the original text. `Space v` switches between
@@ -363,13 +392,18 @@ in tuicr rather than opening a missing name. No cleanup deletes tuicr data.
 
 ## Upgrade an existing runtime
 
-**Before the first Take:** back up the quiesced registry, session data,
-workspaces and review bundles. The Project Desk daemon adds its tables to an
-existing **Registry 2** without replacing agents or rewriting Pi history.
-The first successful **Work directly** records format **3** so an older
-runtime cannot reopen the live registry while ignoring authority. Handing
-back does not lower that marker. Use the matching new binary thereafter;
-don't downgrade the live registry, edit its marker or discard its ledger.
+**Before the first Work directly or New project:** back up the quiesced
+registry, session data, workspaces and review bundles. The Project Desk
+runtime adds its tables to existing **Registry 2** and **Registry 3** state
+without replacing agents or rewriting Pi history. Merely opening the new
+runtime does not raise the marker. The first persisted lightweight project
+creation atomically records **Registry 4** and its durable create receipt;
+renaming or handing back never lowers that marker. After that write, older
+runtimes refuse the registry rather than ignoring lightweight-project state.
+Use the matching new binary thereafter; do not downgrade the live registry,
+edit its marker or discard its ledgers. Take a consistent backup before the
+first create so rollback, if required, uses a separate restored copy rather
+than the live Registry 4 file.
 A new TUI talking to an older Protocol 9 daemon doesn't gain authority or
 topic operations by opening the Desk. Stop the old daemon and restart with
 the new binary; a client upgrade alone doesn't replace a running daemon

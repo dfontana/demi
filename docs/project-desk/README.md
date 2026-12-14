@@ -18,9 +18,22 @@ python3 docs/project-desk/build.py --out "$preview"
 Open the printed `index.html` path directly in a browser. No daemon, server, live
 provider, external font download, or JavaScript is needed. Tap the action links
 to simulate keys. **Map** indexes the flows; **Space**, **Issues**, **Keys**,
-and **Design** are good starting points. In **Map → Daily use**, try **Director
-topic → rename → link a project** to start with no projects and follow the same
-discussion into a project overview. Switch widths without leaving the example.
+and **Design** are good starting points. In **Map → Daily use**, try **New
+project → owner-held discussion → implementation worker chat**. The opening
+screen is a local unsent draft; subsequent fixtures distinguish the exact
+creation-status check and receipt from prompt delivery, then open the actual
+implementation worker chat before using its workspace/review commands. The
+**Historical director discussions** area preserves old create/link screens as
+dated read-only reference, not as current controls. Switch widths without
+leaving the example.
+
+**Scope:** this reference follows the verified runtime/TUI behavior for
+project creation, status-only checks, regular-project discussions, handback
+previews and isolated implementation placement. The exact start Operation ID
+is opaque and can be checked only by the originating TUI while it holds the
+attempt; a status read never resubmits. A creation receipt proves project
+creation, not delivery of the original prompt. For held-input recovery and its
+read-back, follow the [operator instructions](../OPERATIONS.md#check-before-retrying).
 The phone reference is 54 columns by 28 rows with a keyboard open. Start at
 **Keys** for same-key reviews (`Space q q`, Project Set aside, Agent and Tree);
 open **Updates → Cedar → Update detail** to see Markdown styling on phone and
@@ -34,9 +47,12 @@ on the lifetime of any hosted link.
 
 ## Update a discussion
 
-* `scenes/<area>/<id>.json` is one interactive state. Edit its title, caption,
-  behavior note, optional comparison (`pair`), actions, and terminal rows. Each
-  action is `[key hint, label, destination ID]`. Keep IDs stable. For a new
+* `scenes/<area>/<id>.json` is one reference state. Edit its title, caption,
+  behavior note, optional comparison (`pair`), actions, and terminal rows. Keep
+  historical `scenes/today` captures and legacy director-topic screens intact;
+  label obsolete interactions as historical/read-only rather than current
+  commands, and never make retired controls clickable in the generated guide.
+  Each action is `[key hint, label, destination ID]`. Keep IDs stable. For a new
   scene, add its path in `gallery.json` in the desired reading order. A
   two-step action opens a review first and confirms on a fresh press of the
   same key (for example, `Space q` then `q`, or `Space a p p` for Park). Keep
