@@ -1,7 +1,7 @@
 {
   "title": "Atlas overview",
   "caption": "Enter opens the workstream, not an implicit private chat. Two different conversations can exist about Atlas. Pick a topic with Demi or inspect Mira’s session.",
-  "note": "The selected session above is still Demi’s. A project overview does not sum the director and lead costs. Q17 remains the same request in all views.",
+  "note": "The selected session is still Demi’s. Press n for a blank project topic; r on a topic row edits the title. Q17 remains the same request.",
   "pair": "",
   "actions": [
     [
@@ -59,7 +59,7 @@
       "",
       " {pine-on-f2e9e1-bold:thread} Enter  Topic {}                          {pine-bold:watch}l  View Mira",
       "",
-      "{muted}l lead · n topic · d direct · Esc desk"
+      "{muted}l lead · n topic · r title · d · Esc"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}            {pine-bold:usage}to Demi",
@@ -101,7 +101,7 @@
       "",
       " {pine-on-f2e9e1-bold:thread} Enter  Topic {}            {pine-bold:watch}l  View Mira",
       "",
-      "{muted}l lead · n topic · d direct · Esc desk"
+      "{muted}l lead · n topic · r title · d · Esc"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}            {pine-bold:usage}to Demi",
@@ -125,7 +125,7 @@
       "",
       "",
       " {pine-on-f2e9e1-bold:thread} Enter  Topic {}            {pine-bold:watch}l  View Mira",
-      "{muted}l lead · n topic · d direct · Esc desk"
+      "{muted}l lead · n topic · r title · d · Esc"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}            {muted:all}Quiet · idle",
@@ -151,7 +151,7 @@
       "╭─{pine-bold} overview · choose a conversation {}───────────────────────────────────────────╮",
       "│                                                                              │",
       "╰────────────────────────────────────────────────────────────────────────{ink-dim} VIEW {}╯",
-      "{muted}l lead · n topic · d direct · Esc desk"
+      "{muted}l lead · n topic · r title · d · Esc"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}                                                    {muted:all}Quiet · idle",
@@ -177,7 +177,7 @@
       "╭─{pine-bold} overview · choose a conversation {}───────────────────────────────────────────────────────────────────────────────────╮",
       "│                                                                                                                      │",
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} VIEW {}╯",
-      "{muted}l lead · n topic · d direct · Esc desk"
+      "{muted}l lead · n topic · r title · d · Esc"
     ]
   }
 }

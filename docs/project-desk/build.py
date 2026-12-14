@@ -216,6 +216,7 @@ order = [
     "Outbox",
     "Reading",
     "Desk",
+    "Topics",
     "Direct",
     "Inbox",
     "Names",
@@ -239,10 +240,11 @@ grouptitles = {
     "Keys": "Leader & keys",
     "Issues": "Issue triage",
     "Desk": "Project desk",
+    "Topics": "Director topics",
     "Chat": "General & usage",
     "Activity": "Working chat",
     "Outbox": "Message delivery",
-    "Reading": "Reading & receipts",
+    "Reading": "Transcript folding",
     "Return": "Returning to Demi",
     "Names": "Long names",
     "Direct": "Direct work & handback",
@@ -452,6 +454,8 @@ def begin(k):
             "review": "Review stack",
             "project": "Atlas",
             "newtopic": "New topic",
+            "directordesk": "Empty Desk",
+            "directorfirst": "First message",
             "thread": "Atlas topic",
             "general": "General",
             "endpi": "Writer returned",
@@ -483,7 +487,7 @@ def begin(k):
         )
         for dest, t, cats in [
             ("general", "General", ["Chat"]),
-            ("desk", "Desk", ["Desk", "Direct", "Names"]),
+            ("desk", "Desk", ["Desk", "Topics", "Direct", "Names"]),
             (
                 "xbusy",
                 "Activity",
@@ -662,6 +666,7 @@ def listing():
         (
             "01 / Daily use",
             [
+                ("directorzero", "Director topic → rename → link a project"),
                 ("general", "General → Desk → handback"),
                 ("updates", "Triage project progress"),
                 ("xbusy", "Who is working?"),
@@ -794,8 +799,8 @@ def keyref():
             [
                 ("j k · ↑↓", "Scroll", "xscroll"),
                 (", .", "Step blocks", "touch"),
-                ("Enter", "Read / fold or expand", "tool"),
-                ("Click", "Read marker on release", "uncertainread"),
+                ("Enter", "Fold or expand selected block", "tool"),
+                ("Click ▾ / ▸", "Toggle fold on release", "touch"),
                 ("Drag", "Select and copy", "touch"),
                 ("Space c l", "Jump to latest", "xbusy"),
             ],
@@ -804,8 +809,17 @@ def keyref():
             "Updates · Space u",
             [
                 ("a", "Acknowledge selected progress", "cedar"),
-                ("a", "Acknowledge open excerpt", "source"),
+                ("a", "Acknowledge project from detail", "source"),
                 ("b", "Acknowledge visible progress · list only", "updates"),
+            ],
+        ),
+        (
+            "Director topics",
+            [
+                ("Space n", "Start from General", "directorblank"),
+                ("n", "Start from top-level Desk", "directorblank"),
+                ("r", "Rename selected topic", "directorrename"),
+                ("l", "Pick a project to link", "directorlink"),
             ],
         ),
         (
@@ -856,7 +870,7 @@ def keyref():
         "What owns a key?",
         "The frontmost dialog or panel goes first. In Insert, Select, an unfinished editor command or a text answer, Space is local. In a picker, Tab completes. In the issue reader, Tab traverses reminders. In a panel, Space applies only the offered toggle on the visible row; Enter in its filter just enters the list. A cancellable job can offer c. No leader competes for these keystrokes.",
         "Space starts at a fresh Normal boundary: on the transcript, in a focused Normal composer for supported commands such as Space v, or from a non-editing list with no local Space action. While open, show the prefix, scope and available next keys. No timeout during reading. Backspace goes up one level, Esc cancels the whole prefix, and an unknown key stays in the menu. Abort on target drift.",
-        "Local accelerators stay local: n creates a director inside Directors. In the project overview l inspects the lead, n starts a topic and d previews direct work. In the direct Desk row h previews handback. Ctrl+s saves the handback note to preview, not to chat. Read-only lists keep their refresh and back keys; offer only valid leader actions there.",
+        "Local accelerators stay local: n creates a director inside Directors and starts a director topic at the top of Desk. On a director topic row, r edits the title and l opens the project picker. In the project overview l inspects the lead, n starts a project topic and d previews direct work. In the direct Desk row h previews handback. Ctrl+s saves the handback note to preview, not to chat. Read-only lists keep their refresh and back keys; offer only valid leader actions there.",
         "In Inbox, ↑↓ selects, PgUp/PgDn scroll the question, [ and ] change non-text requests, and Alt+←/→ works across forms. Ordinary booleans may keep y/n; permissions require a visible deliberate choice. Ctrl+x declines. Esc backs out one layer; a provider-defined custom answer that declines on Esc must say so.",
     )
     return out
@@ -995,17 +1009,23 @@ def design():
         + a("take", "Transfer →"),
     )
     out += rule(
-        "05 · Four distinct states",
-        "<b>Inbox</b> holds requests. <b>Updates</b> groups routine progress. <b>New</b> belongs to a specific lead reply. <b>Issues</b> records local failures and checks. Do not use one read flag for all four. A direct reply, owner prompt, tool and decision keep separate targets.",
-        "In <b>Space u</b>, <b>a</b> acknowledges only the selected visible progress row or open excerpt and advances on confirmation. <b>b</b> acknowledges all visible progress from the list only. Both leave decisions and read state alone; newer progress remains. "
+        "05 · Three independent signals",
+        "<b>Inbox</b> holds decisions. <b>Updates</b> is the only progress count: one entry per project, regardless of message count. <b>Issues</b> holds local diagnostics and checks. None of them indicates who is working or promises a connection.",
+        "In <b>Space u</b>, <b>a</b> acknowledges the selected project’s displayed progress or the progress shown in its open detail. <b>b</b> acknowledges visible progress from the list only. Neither touches decisions, diagnostics or folds; newer progress remains. "
         + a("updates", "Try Updates →"),
-        "Keep the transcript anchored during incoming work. Resize, opening a menu and acknowledging progress are never evidence that a lead result was read. A full source receipt requires exact, complete content witnessed in the focused chat. "
+        "Keep the transcript anchored during incoming work. <b>▾</b> means expanded and <b>▸</b> means collapsed. Folding, unfolding and browsing do not create or clear progress. A fold controls only the chosen block in General or the source chat; topic exchanges have no fold controls. "
         + a("xscroll", "History →")
         + " · "
         + a("issues", "Triage →"),
     )
     out += rule(
-        "06 · Five reference grids",
+        "06 · Start a topic before a project",
+        "From General, <b>Space n</b> opens a blank topic with the same director; <b>n</b> at the top of <b>Space w</b> does the same. Type immediately. Opening doesn’t save a topic or send anything; return to reuse an unsent local draft for the same origin. The first explicit send creates the topic, and the first accepted message supplies the title. Sending leaves the composer in Insert. Press <b>Esc</b> before <b>Space w</b>, then use <b>r</b> on the topic row to edit the label without changing its identity. Opening a saved topic focuses its transcript.",
+        "On a director topic row, <b>l</b> opens a picker of existing projects for that director. Press <b>Enter</b> to choose the project for review, then press <b>y</b> to link. Holding Enter cannot confirm the link. The topic remains on Desk and its history is also reachable from the project overview without launching work, changing the recipient or transferring authority. The project overview’s own <b>n</b> and <b>Space p n</b> still start a project topic. "
+        + a("directorzero", "Try it from zero projects →"),
+    )
+    out += rule(
+        "07 · Five reference grids",
         "Phone 54×28 matches the reported iPhone 15 Pro Termius session with the keyboard open. Tall 40×40 and Tight 40×22 are narrower stress tests; Compact 80×24 and Wide 120×24 cover desktop. These are fixtures, not hardcoded device breakpoints.",
         "Preserve the focused target, caret, draft, form answer, visibility and scroll anchor on resize. Recompute hit regions. Keep Ctrl and Alt shortcuts. The browser navigation, size buttons and action strips are only for this design review. They are not permanent terminal chrome.",
     )
@@ -1036,9 +1056,9 @@ def plan():
     )
     out += rule(
         "3 · Desk & attention",
-        "Keep General a conversation, not a feed. Link compact project topics, drafts and decisions by stable identity. Preserve independent states for progress, explicit read/fold, tool expansion, source receipts and request answers. Durable project context is not a new harness session.",
+        "Keep General a conversation, not a feed. Use stable topic identity for history and drafts; title and project association are labels, not routing keys. Check the exact director and verified project when linking. Preserve independent states for progress, message folds, tool expansion and request answers. Topics do not create harness sessions.",
         "Use separate UI slots for active input, stash, known queue, held messages and unconfirmed operations. The Desk filter cannot pause or hide owner obligations. No replay on client restart.",
-        "Test progress acknowledgment against the exact displayed item(s): advance only after confirmation, keep newer progress, and leave decisions and read state unchanged.",
+        "Test acknowledgment against each displayed project cutoff: advance only after confirmation, keep newer progress, and leave decisions, issues and transcript folds unchanged.",
     )
     out += rule(
         "4 · Coordination authority",
@@ -1052,7 +1072,7 @@ def plan():
     )
     out += rule(
         "Evidence & limits",
-        "Proposed terminal states are Ratatui TestBackend cell renders. Today compares real Demi PTY captures with offline scripted Pi; names, usage and sample projects are illustrative. The proposed sweep uses a locally generated animated PNG sized to the actual rule run. Today captures remain static. Links model transitions, not a live dispatcher. No credential, network, clipboard or destructive operation is triggered by a mock.",
+        "Proposed terminal states are terminal-cell fixtures, including edited Ratatui TestBackend renders. Today compares real Demi PTY captures with offline scripted Pi; names, usage and sample projects are illustrative. The proposed sweep uses a locally generated animated PNG sized to the actual rule run. Today captures remain static. Links model transitions, not a live dispatcher. No credential, network, clipboard or destructive operation is triggered by a mock.",
         "Source anchors: README.md, docs/DESIGN.md §§3, 5, 8, 10, 12; docs/PANELS.md; docs/OPERATIONS.md; crates/demi-tui/src/app/{keys,help,message,issue_export,tree}.rs; crates/demi-tui/src/editor/DIVERGENCES.md. Implementation still needs contract, snapshot, PTY and real-device testing.",
     )
     return out

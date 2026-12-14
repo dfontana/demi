@@ -1,7 +1,7 @@
 {
   "title": "Demi idle · workers active",
   "caption": "The director is idle. Vale and Kit are working. Mira is waiting on the owner, so neither she nor her question contributes to the two.",
-  "note": "This breakdown belongs to the selected director, not every director on the machine. No new notifications or receipts. The activity rule still refers to the underlying chat.",
+  "note": "This breakdown belongs to the selected director, not every director on the machine. It adds no notifications or progress counts. The activity rule still refers to the underlying chat.",
   "pair": "",
   "actions": [
     [

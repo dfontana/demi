@@ -1,6 +1,6 @@
 {
   "title": "Project menu",
-  "caption": "Use a project command only with a named target. In General, request a project choice first. Selecting a project never dispatches, transfers or marks anything read.",
+  "caption": "Use a project command only with a named target. In General, request a project choice first. Selecting a project never dispatches, transfers or acknowledges progress.",
   "note": "This version is for a delegated project. Compare the owner-handled menu: Hand back replaces Work directly, and Set aside disappears. External review needs the original eligible lead.",
   "pair": "",
   "actions": [

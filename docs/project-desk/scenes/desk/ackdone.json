@@ -1,7 +1,7 @@
 {
   "title": "No remaining progress",
   "caption": "The acknowledgment is confirmed. There is no remaining progress to select; the Atlas decision is still open.",
-  "note": "No lead reply was marked read. Esc returns to the same General draft.",
+  "note": "No transcript fold or Issue changed. Esc returns to the same General draft.",
   "pair": "",
   "actions": [
     [

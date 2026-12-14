@@ -1,17 +1,17 @@
 {
   "title": "Start a topic",
-  "caption": "Give the discussion a subject. A project thread addresses the director even when the prompt mentions a lead. Its draft is separate from General and other topics.",
-  "note": "The explicit project and topic ID do the routing. Inferring it from “CSV” or the name of a repo would be ambiguous.",
+  "caption": "From the project overview, n opens a blank project topic with Demi. Type immediately; this example shows the first message ready to send, not a title field.",
+  "note": "Opening does not save a topic. Esc returns to Normal and keeps the draft; press Esc twice more to get back to Atlas overview. The first accepted message supplies the title.",
   "pair": "",
   "actions": [
     [
       "Enter",
-      "Open topic",
+      "Send example message",
       "topic2"
     ],
     [
-      "Esc",
-      "Cancel",
+      "Esc ×3",
+      "Back to Atlas",
       "project"
     ]
   ],
@@ -23,7 +23,7 @@
       " {muted}Demi handling{}                                  {iris-bold:all}Quiet",
       " {thin}────────────────────────────────────────────────────",
       "",
-      "  {pine-bold}New discussion{}                               {muted}Atlas",
+      "  {pine-bold}Untitled discussion{}                            {muted}Atlas",
       "",
       "  A topic with Demi. Same session, separate draft.    ",
       "  {muted}This won’t launch a new worker.",
@@ -42,9 +42,9 @@
       "",
       "",
       "",
-      "{pine-bold}Subject · not chat{} {line}───────────────────────────────────",
-      "Rollback plan{ink-on-pine} ",
-      "{muted}INSERT  Enter create · Esc cancel"
+      "{pine-bold}To Demi{} {line}──────────────────────────────────────────────",
+      "Plan a safe rollback{ink-on-pine} ",
+      "{muted}INSERT  Enter send · Esc normal"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usage}to Demi",
@@ -53,7 +53,7 @@
       " {muted}Demi handling{}                    {iris-bold:all}Quiet",
       " {thin}──────────────────────────────────────",
       "",
-      "  {pine-bold}New discussion{}                 {muted}Atlas",
+      "  {pine-bold}Untitled discussion{}              {muted}Atlas",
       "",
       "  A topic with Demi. Same session,      ",
       "  separate draft.                       ",
@@ -84,9 +84,9 @@
       "",
       "",
       "",
-      "{pine-bold}Subject · not chat{} {line}─────────────────────",
-      "Rollback plan{ink-on-pine} ",
-      "{muted}INSERT  Enter create · Esc cancel"
+      "{pine-bold}To Demi{} {line}────────────────────────────────",
+      "Plan a safe rollback{ink-on-pine} ",
+      "{muted}INSERT  Enter send · Esc normal"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usage}to Demi",
@@ -94,7 +94,7 @@
       " {muted:usage}ctx {:usage}42k/200k  ·  21%{}           {ink-bold:usage}$3.4217",
       " {muted}Demi handling{}                    {iris-bold:all}Quiet",
       " {thin}──────────────────────────────────────",
-      "  {pine-bold}New discussion{}                 {muted}Atlas",
+      "  {pine-bold}Untitled discussion{}              {muted}Atlas",
       "  A topic with Demi. Same session,      ",
       "  separate draft.                       ",
       "",
@@ -108,20 +108,20 @@
       "",
       "",
       "",
-      "{pine-bold}Subject · not chat{} {line}─────────────────────",
-      "Rollback plan{ink-on-pine} ",
-      "{muted}INSERT  Enter create · Esc cancel"
+      "{pine-bold}To Demi{} {line}────────────────────────────────",
+      "Plan a safe rollback{ink-on-pine} ",
+      "{muted}INSERT  Enter send · Esc normal"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}            {muted:all}Quiet · idle",
       " {muted:usage}ctx {:usage}42k/200k · 21%{faint}  ·  {ink-bold:usage}$3.4217{muted:usage}  ·  ↓84.1k ↑5.2k{}                  {muted:thread}Demi handling",
-      " {pine-bold}New discussion{muted}  Atlas · to Demi{}                                    {muted:project}Esc  cancel",
+      " {pine-bold}Untitled discussion{muted}  Atlas · to Demi{}                                {muted}Esc  normal",
       " {thin}──────────────────────────────────────────────────────────────────────────────",
       "",
       "",
-      "  {pine-bold}Subject  {faint}────────────────────────────────────────────────────────────────────",
+      "  {pine-bold}Message  {faint}───────────────────────────────────────────────────────────────────",
       "  {pine}╭──────────────────────────────────────────────────────────────────────────╮",
-      "  {pine}│{} Rollback plan{ink-on-pine} {}                                                           {pine}│",
+      "  {pine}│{} Plan a safe rollback{ink-on-pine} {}                                                      {pine}│",
       "  {pine}╰──────────────────────────────────────────────────────────────────────────╯",
       "",
       "",
@@ -134,20 +134,20 @@
       "",
       "",
       "",
-      "{pine-bold}Subject · not chat{} {line}─────────────────────────────────────────────────────────────",
+      "{pine-bold}To Demi{} {line}────────────────────────────────────────────────────────────────────────",
       "",
-      "{muted}INSERT  Enter create · Esc cancel"
+      "{muted}INSERT  Enter send · Esc normal"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}                                                    {muted:all}Quiet · idle",
       " {muted:usage}ctx {:usage}42k/200k · 21%{faint}  ·  {ink-bold:usage}$3.4217{muted:usage}  ·  ↓84.1k ↑5.2k{}                                                          {muted:thread}Demi handling",
-      " {pine-bold}New discussion{muted}  Atlas · to Demi{}                                                                            {muted:project}Esc  cancel",
+      " {pine-bold}Untitled discussion{muted}  Atlas · to Demi{}                                                                        {muted}Esc  normal",
       " {thin}──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
       "",
-      "  {pine-bold}Subject  {faint}────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "  {pine-bold}Message  {faint}───────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "  {pine}╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮",
-      "  {pine}│{} Rollback plan{ink-on-pine} {}                                                                                                   {pine}│",
+      "  {pine}│{} Plan a safe rollback{ink-on-pine} {}                                                                                              {pine}│",
       "  {pine}╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
       "",
       "",
@@ -160,9 +160,9 @@
       "",
       "",
       "",
-      "{pine-bold}Subject · not chat{} {line}─────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "{pine-bold}To Demi{} {line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
-      "{muted}INSERT  Enter create · Esc cancel"
+      "{muted}INSERT  Enter send · Esc normal"
     ]
   }
 }

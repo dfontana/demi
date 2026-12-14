@@ -1,7 +1,7 @@
 {
   "title": "Connection restored",
   "caption": "Return to the same director and conversation if they still exist. Do not make the owner hunt for the recipient again.",
-  "note": "Preserving focus is not a read receipt. Confirmed sender, request and delivery identity still govern the next action.",
+  "note": "Preserving focus does not acknowledge progress. Confirmed sender, request and delivery identity still govern the next action.",
   "pair": "",
   "actions": [
     [

@@ -29,7 +29,8 @@ operation already sent.
 
 | I want to… | Before → now |
 | --- | --- |
-| Add a director | `Space n` → `Space g` then `n`. Optional repository-board access is in the creation dialog. |
+| Add a director | `Space g` then `n`. Optional repository-board access is in the creation dialog. |
+| Start a director discussion | `Space n` in General, or `n` on the top page of `Space w`. From a project's Overview, `n` starts a project discussion. See [topic commands and send evidence](PROJECT-TOPICS.md). |
 | See projects, workers or progress | `Space w` → still `Space w`, now the Desk; Enter opens a project's overview, → reveals its workers. `Space u` shows Updates; `Space p f` finds set-aside projects. |
 | Change activity view or read a recent notice | `v` / `m` → `Space v` / `Space c n` (when a fresh notice is available). `Space c l` goes to the latest chat output, not Issues. |
 | Inspect the addressed session or its MCP routes | `Space c u` opens **Identity & usage**; `Space c p` opens the [native MCP manager](PANELS.md) when available. Pi still defines the `/model` scope. `Space p w` is the selected **project lead's** workspace, not the director's. |

@@ -18,8 +18,10 @@ python3 docs/project-desk/build.py --out "$preview"
 Open the printed `index.html` path directly in a browser. No daemon, server, live
 provider, external font download, or JavaScript is needed. Tap the action links
 to simulate keys. **Map** indexes the flows; **Space**, **Issues**, **Keys**,
-and **Design** are good starting points. Switch widths without leaving the
-example. The phone reference is 54 columns by 28 rows with a keyboard open.
+and **Design** are good starting points. In **Map → Daily use**, try **Director
+topic → rename → link a project** to start with no projects and follow the same
+discussion into a project overview. Switch widths without leaving the example.
+The phone reference is 54 columns by 28 rows with a keyboard open.
 
 The local build also produces the complete static review bundle. Rebuild into a
 new empty directory when sharing a revision. Publish only the resulting files
@@ -39,7 +41,7 @@ on the lifetime of any hosted link.
   `{pine-bold:issues}Issues{}  3 open`. The right edge is padded automatically.
   `moving` is reserved for an animated run of horizontal rule cells.
   Use single-cell characters, not literal braces or terminal escapes. The
-  snapshots record the reviewed Ratatui cells, not a second implementation of
+  grids are design fixtures in terminal cells, not a second implementation of
   the app or a terminal emulator.
 * `gallery.json` defines the five viewport keys, style triples and chapter
   membership. `leader.json` gives the visible menu vocabulary; destinations

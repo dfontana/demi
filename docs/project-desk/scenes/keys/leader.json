@@ -10,6 +10,11 @@
       "desk"
     ],
     [
+      "n",
+      "New director topic",
+      "directorblank"
+    ],
+    [
       "g",
       "Directors",
       "roots"
@@ -104,7 +109,7 @@
       "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}               {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
       "",
       "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}               {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
-      "",
+      "{pine-on-f2e9e1-bold:directorblank} n {} {:directorblank}New director topic",
       "{muted:general}Esc cancel{}                             {pine-bold:keymap}? Key reference",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}───────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
@@ -146,7 +151,7 @@
       "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}        {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
       "",
       "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}        {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
-      "",
+      "{pine-on-f2e9e1-bold:directorblank} n {} {:directorblank}New director topic",
       "{muted:general}Esc cancel{}                        {pine-bold:keymap}? Keys",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}─────────────────────{} {iris-bold:xteamidle}Draft kept",
@@ -170,7 +175,7 @@
       "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}       {pine-on-f2e9e1-bold:omenu} a {} {ink-bold:omenu}Agent ›",
       "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}        {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
       "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}        {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
-      "",
+      "{pine-on-f2e9e1-bold:directorblank} n {} {:directorblank}New director topic",
       "{muted:general}Esc cancel{}                        {pine-bold:keymap}? Keys",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}─────────────────────{} {iris-bold:xteamidle}Draft kept",
@@ -196,7 +201,7 @@
       "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}                           {pine-on-f2e9e1-bold:omenu} a {} {ink-bold:omenu}Agent ›",
       "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}                            {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
       "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}                            {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
-      "",
+      "{pine-on-f2e9e1-bold:directorblank} n {} {:directorblank}New director topic",
       "{muted:general}Esc cancel{}                                                       {pine-bold:keymap}? Key reference",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}─────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}Draft kept",
@@ -222,7 +227,7 @@
       "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}                                   {pine-on-f2e9e1-bold:omenu} a {} {ink-bold:omenu}Agent ›",
       "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}                                    {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
       "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}                                    {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
-      "",
+      "{pine-on-f2e9e1-bold:directorblank} n {} {:directorblank}New director topic",
       "{muted:general}Esc cancel{}                                                                                               {pine-bold:keymap}? Key reference",
       "",
       "{pine-bold:usage}To Demi{} {line:moving}─────────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}Draft kept",

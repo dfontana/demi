@@ -1,16 +1,16 @@
 {
   "title": "A second discussion",
-  "caption": "Same project and director, separate discussion. The unresolved CSV question stays reachable; its history does not interrupt the rollback plan.",
+  "caption": "The first accepted message supplies the title. The composer stays in Insert after sending. The CSV question is still in Inbox.",
   "note": "New messages are filed by topic ID. If the director receives mixed evidence without a reliable link, keep it visible and unassigned.",
   "pair": "",
   "actions": [
     [
-      "Esc",
+      "Esc ×3",
       "Back to project",
       "project"
     ],
     [
-      "Space i",
+      "Esc · Space i",
       "Inbox",
       "inbox"
     ]
@@ -23,10 +23,10 @@
       " {muted}Demi handling{}                                  {iris-bold:all}Quiet",
       " {thin}────────────────────────────────────────────────────",
       "",
-      "  {pine-bold}Atlas / Rollback plan{}                          {muted}T14",
+      "  {pine-bold}Atlas / Plan a safe rollback{}                     {muted}T14",
       "",
       "",
-      "  {muted}New discussion · no replies",
+      "  {rose-bold}Plan a safe rollback",
       "",
       "",
       "  {pine-bold:thread}Other topic: CSV headers · Q17  ›",
@@ -43,7 +43,7 @@
       "",
       "",
       "{pine-bold:usage}To Demi · T14{} {line:moving}──────────────────────────────{} {iris-bold:xteamidle}2 workers",
-      "How do we roll this back safely?{ink-on-pine} ",
+      "{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}               {pine-bold:xmcp}MCP 2 on"
     ],
     "p": [
@@ -53,10 +53,10 @@
       " {muted}Demi handling{}                    {iris-bold:all}Quiet",
       " {thin}──────────────────────────────────────",
       "",
-      "  {pine-bold}Atlas / Rollback plan{}            {muted}T14",
+      "  {pine-bold}Atlas / Plan a safe rollback{}       {muted}T14",
       "",
       "",
-      "  {muted}New discussion · no replies",
+      "  {rose-bold}Plan a safe rollback",
       "",
       "",
       "  {pine-bold:thread}Other topic: CSV headers · Q17  ›",
@@ -85,7 +85,7 @@
       "",
       "",
       "{pine-bold:usage}To Demi · T14{} {line:moving}────────────────{} {iris-bold:xteamidle}2 workers",
-      "How do we roll this back safely?{ink-on-pine} ",
+      "{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{} {pine-bold:xmcp}MCP 2 on"
     ],
     "k": [
@@ -94,8 +94,8 @@
       " {muted:usage}ctx {:usage}42k/200k  ·  21%{}           {ink-bold:usage}$3.4217",
       " {muted}Demi handling{}                    {iris-bold:all}Quiet",
       " {thin}──────────────────────────────────────",
-      "  {pine-bold}Atlas / Rollback plan{}            {muted}T14",
-      "  {muted}New discussion · no replies",
+      "  {pine-bold}Atlas / Plan a safe rollback{}       {muted}T14",
+      "  {rose-bold}Plan a safe rollback",
       "  {pine-bold:thread}Other topic: CSV headers · Q17  ›",
       "",
       "",
@@ -109,19 +109,19 @@
       "",
       "",
       "{pine-bold:usage}To Demi · T14{} {line:moving}────────────────{} {iris-bold:xteamidle}2 workers",
-      "How do we roll this back safely?{ink-on-pine} ",
+      "{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{} {pine-bold:xmcp}MCP 2 on"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}            {muted:all}Quiet · idle",
       " {muted:usage}ctx {:usage}42k/200k · 21%{faint}  ·  {ink-bold:usage}$3.4217{muted:usage}  ·  ↓84.1k ↑5.2k{}                  {muted:thread}Demi handling",
-      " {pine-bold}General › Atlas / Rollback plan{muted}  T14{}                              {muted:project}Esc  project",
+      " {pine-bold}General › Atlas / Plan a safe rollback{muted}  T14{}                        {muted}Esc  normal",
       " {thin}──────────────────────────────────────────────────────────────────────────────",
       "",
       "",
       "",
       "",
-      "  {muted}New discussion · no messages yet",
+      "  {rose-bold}Plan a safe rollback",
       "",
       "",
       "",
@@ -135,19 +135,19 @@
       "",
       "",
       "{pine-bold:usage}To Demi · T14{} {line:moving}────────────────────────────────────────────────────────{} {iris-bold:xteamidle}2 workers",
-      "How do we roll this back safely?{ink-on-pine} ",
+      "{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}                                         {pine-bold:xmcp}MCP 2 on"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}                                                    {muted:all}Quiet · idle",
       " {muted:usage}ctx {:usage}42k/200k · 21%{faint}  ·  {ink-bold:usage}$3.4217{muted:usage}  ·  ↓84.1k ↑5.2k{}                                                          {muted:thread}Demi handling",
-      " {pine-bold}General › Atlas / Rollback plan{muted}  T14{}                                                                      {muted:project}Esc  project",
+      " {pine-bold}General › Atlas / Plan a safe rollback{muted}  T14{}                                                                {muted}Esc  normal",
       " {thin}──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
       "",
       "",
       "",
-      "  {muted}New discussion · no messages yet",
+      "  {rose-bold}Plan a safe rollback",
       "",
       "",
       "",
@@ -161,7 +161,7 @@
       "",
       "",
       "{pine-bold:usage}To Demi · T14{} {line:moving}────────────────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xteamidle}2 workers",
-      "How do we roll this back safely?{ink-on-pine} ",
+      "{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}                                                                                 {pine-bold:xmcp}MCP 2 on"
     ]
   }

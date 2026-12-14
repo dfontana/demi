@@ -1,12 +1,12 @@
 {
   "title": "Cedar excerpt",
   "caption": "A digest is not proof. Expand Cedar’s row for time-ordered evidence; the latest successful run doesn’t erase the failed attempt.",
-  "note": "Press a for this excerpt only. A confirmed acknowledgment advances to the next progress item; browsing or acknowledging the excerpt does not change New.",
+  "note": "Press a to acknowledge Cedar’s displayed progress. Opening the detail leaves Updates unchanged. Only confirmed acknowledgment advances to the next item.",
   "pair": "",
   "actions": [
     [
       "a",
-      "Acknowledge Cedar excerpt",
+      "Acknowledge Cedar",
       "beaconsource"
     ],
     [
@@ -44,7 +44,7 @@
       "",
       " {pine-on-f2e9e1-bold:cedar} Esc  Updates ",
       "",
-      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack excerpt{}"
+      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack project{}"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -86,7 +86,7 @@
       "",
       " {pine-on-f2e9e1-bold:cedar} Esc  Updates ",
       "",
-      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack excerpt{}"
+      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack project{}"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:updates} Updates 2 ",
@@ -110,7 +110,7 @@
       "",
       "",
       " {pine-on-f2e9e1-bold:cedar} Esc  Updates ",
-      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack excerpt{}"
+      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack project{}"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}          {muted:all}Quiet · idle",
@@ -119,7 +119,7 @@
       " {thin}──────────────────────────────────────────────────────────────────────────────",
       "",
       "  {pine-bold}09:13 · Kit  {faint}──────────────────────────────────────────────{}  {muted}turn 4 · result",
-      " {rgb56949f}│ {rose}Unread{muted} · {ink-bold}Kit{muted}  ·  Cedar",
+      " {rgb56949f}│ {pine-bold}▾ {ink-bold}Kit{muted}  ·  Cedar",
       " {rgb56949f}│ {}Retry passed on Linux and macOS. No changes needed.                          ",
       "",
       "",
@@ -136,7 +136,7 @@
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                            │",
       "╰────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack excerpt{}"
+      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack project{}"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}                                                  {muted:all}Quiet · idle",
@@ -145,7 +145,7 @@
       " {thin}──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
       "  {pine-bold}09:13 · Kit  {faint}──────────────────────────────────────────────────────────────────────────────────────{}  {muted}turn 4 · result",
-      " {rgb56949f}│ {rose}Unread{muted} · {ink-bold}Kit{muted}  ·  Cedar",
+      " {rgb56949f}│ {pine-bold}▾ {ink-bold}Kit{muted}  ·  Cedar",
       " {rgb56949f}│ {}Retry passed on Linux and macOS. No changes needed.                                                                  ",
       "",
       "",
@@ -162,7 +162,7 @@
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                                                                    │",
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack excerpt{}"
+      "{pine-bold:cedar}Esc updates{} · {pine-bold:beaconsource}a ack project{}"
     ]
   }
 }

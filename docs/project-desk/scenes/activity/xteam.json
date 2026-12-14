@@ -1,7 +1,7 @@
 {
   "title": "Demi and workers active",
   "caption": "Inspect the selected director’s tree without opening a chat. Work, current handler and questions are different facts.",
-  "note": "This is a proposed read-only breakdown, not another Inbox. Selection, scrolling and closing have no effect on work, ownership or receipts. The activity rule still refers to the underlying chat.",
+  "note": "This is a proposed read-only breakdown, not another Inbox. Selection, scrolling and closing have no effect on work, ownership or transcript folds. The activity rule still refers to the underlying chat.",
   "pair": "",
   "actions": [
     [

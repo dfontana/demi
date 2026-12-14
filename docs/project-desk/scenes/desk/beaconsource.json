@@ -1,12 +1,12 @@
 {
   "title": "Beacon excerpt",
-  "caption": "Beacon is next. Press a to acknowledge only this excerpt. There is no batch action in an excerpt.",
-  "note": "After confirmation, with no other progress left, return to Updates. Neither acknowledgment changes a lead reply’s read state.",
+  "caption": "Beacon is next. Press a to acknowledge only Beacon’s displayed progress. There is no batch action in an excerpt.",
+  "note": "After confirmation, with no other progress left, return to Updates. Acknowledgment changes no transcript fold.",
   "pair": "",
   "actions": [
     [
       "a",
-      "Acknowledge Beacon excerpt",
+      "Acknowledge Beacon",
       "ackdone"
     ],
     [
@@ -44,7 +44,7 @@
       "",
       " {pine-on-f2e9e1-bold:beacon} Esc  Updates ",
       "",
-      "{pine-bold:beacon}Esc updates{} · {pine-bold:ackdone}a ack excerpt{}"
+      "{pine-bold:beacon}Esc updates{} · {pine-bold:ackdone}a ack project{}"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:beacon} Updates 1 ",
@@ -86,7 +86,7 @@
       "",
       " {pine-on-f2e9e1-bold:beacon} Esc  Updates ",
       "",
-      "{pine-bold:beacon}Esc updates{} · {pine-bold:ackdone}a ack excerpt{}"
+      "{pine-bold:beacon}Esc updates{} · {pine-bold:ackdone}a ack project{}"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}   {ink-on-f2e9e1-bold:inbox} ◆ 1 {} {pine-on-f2e9e1-bold:beacon} Updates 1 ",
@@ -110,7 +110,7 @@
       "",
       "",
       " {pine-on-f2e9e1-bold:beacon} Esc  Updates ",
-      "{pine-bold:beacon}Esc updates{} · {pine-bold:ackdone}a ack excerpt{}"
+      "{pine-bold:beacon}Esc updates{} · {pine-bold:ackdone}a ack project{}"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}          {muted:all}Quiet · idle",
@@ -119,7 +119,7 @@
       " {thin}──────────────────────────────────────────────────────────────────────────────",
       "",
       "  {pine-bold}09:10 · Noor  {faint}─────────────────────────────────────────────{}  {muted}turn 2 · result",
-      " {rgb56949f}│ {rose}Unread{muted} · {ink-bold}Noor{muted}  ·  Beacon",
+      " {rgb56949f}│ {pine-bold}▾ {ink-bold}Noor{muted}  ·  Beacon",
       " {rgb56949f}│ {}Preview built. Waiting on the Atlas headers decision.",
       "",
       "",
@@ -136,7 +136,7 @@
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                            │",
       "╰────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{pine-bold:beacon}Esc updates{} · {pine-bold:ackdone}a ack excerpt{}"
+      "{pine-bold:beacon}Esc updates{} · {pine-bold:ackdone}a ack project{}"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}                                                  {muted:all}Quiet · idle",
@@ -145,7 +145,7 @@
       " {thin}──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
       "  {pine-bold}09:10 · Noor  {faint}─────────────────────────────────────────────────────────────────────────────────────{}  {muted}turn 2 · result",
-      " {rgb56949f}│ {rose}Unread{muted} · {ink-bold}Noor{muted}  ·  Beacon",
+      " {rgb56949f}│ {pine-bold}▾ {ink-bold}Noor{muted}  ·  Beacon",
       " {rgb56949f}│ {}Preview built. Waiting on the Atlas headers decision.",
       "",
       "",
@@ -162,7 +162,7 @@
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                                                                    │",
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{pine-bold:beacon}Esc updates{} · {pine-bold:ackdone}a ack excerpt{}"
+      "{pine-bold:beacon}Esc updates{} · {pine-bold:ackdone}a ack project{}"
     ]
   }
 }

@@ -15,6 +15,11 @@
       "desk"
     ],
     [
+      "Esc · Space n",
+      "New director topic",
+      "directorblank"
+    ],
+    [
       "Esc · Space u",
       "Updates",
       "updates"
@@ -150,7 +155,7 @@
       "",
       " {rose-bold}Can we show the preview at noon?",
       "",
-      " {gutter}│ {rose}Unread{muted} · {ink-bold}Demi{muted}  ·  09:06",
+      " {gutter}│ {pine-bold}▾ {ink-bold}Demi{muted}  ·  09:06",
       " {gutter}│ {}Yes, if Beacon gets the CSV headers by 11. I’ll track the cutoff.            ",
       " {gutter}│ ",
       " {gutter}│ {ink-bold}Atlas{} is checking compatibility. Cedar’s CI retry can run in parallel.       ",
@@ -176,7 +181,7 @@
       "",
       " {rose-bold}Can we show the preview at noon?",
       "",
-      " {gutter}│ {rose}Unread{muted} · {ink-bold}Demi{muted}  ·  09:06",
+      " {gutter}│ {pine-bold}▾ {ink-bold}Demi{muted}  ·  09:06",
       " {gutter}│ {}Yes, if Beacon gets the CSV headers by 11. I’ll track the cutoff.                                                    ",
       " {gutter}│ ",
       " {gutter}│ {ink-bold}Atlas{} is checking compatibility. Cedar’s CI retry can run in parallel.                                               ",

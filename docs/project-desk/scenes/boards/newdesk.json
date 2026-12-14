@@ -1,6 +1,6 @@
 {
   "title": "Independent chat",
-  "caption": "Switching directors changes the entire tree, receipts and model telemetry. Do not merge the new conversation with the previous one.",
+  "caption": "Switching directors changes the entire tree, attention signals and model telemetry. Do not merge the new conversation with the previous one.",
   "note": "The old director can remain busy. Only confirmed activity in the selected tree may animate the composer.",
   "pair": "",
   "actions": [

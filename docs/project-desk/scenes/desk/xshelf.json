@@ -1,7 +1,7 @@
 {
   "title": "Cedar is running",
-  "caption": "A set-aside project can remain busy. This filter distinguishes activity, new replies and local drafts without making another Inbox.",
-  "note": "Bring back only changes visibility. Inspecting the list never marks the source read. This is not a change to the existing session-local prompt stash. The activity rule still refers to the underlying chat.",
+  "caption": "A set-aside project can remain busy. This filter distinguishes activity and local drafts without adding a progress badge.",
+  "note": "Bring back only changes visibility. Inspecting the list does not affect Updates. This is not a change to the existing session-local prompt stash. The activity rule still refers to the underlying chat.",
   "pair": "",
   "actions": [
     [

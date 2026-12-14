@@ -1,6 +1,6 @@
 {
   "title": "Set Cedar aside",
-  "caption": "A separate proposal for whole conversations. Move Cedar out of the active list without pausing Kit, hiding requests, changing the handler or clearing unread replies.",
+  "caption": "A separate proposal for whole conversations. Move Cedar out of the active list without pausing Kit, hiding requests, changing the handler or acknowledging progress.",
   "note": "Call this “Set aside” on the Desk and reserve “Stash” for text. An owner-handled project stays pinned until handback; unanswered requests stay in Inbox. This is a view preference, not Park. The activity rule still refers to the underlying chat.",
   "pair": "",
   "actions": [

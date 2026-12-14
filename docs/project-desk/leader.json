@@ -4,6 +4,7 @@
     "label": "Leader",
     "commands": {
       "w": "Project desk",
+      "n": "New director topic",
       "g": "Directors",
       "i": "Inbox",
       "u": "Updates",

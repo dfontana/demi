@@ -1,7 +1,7 @@
 {
   "title": "Visible batch acknowledged",
   "caption": "b acknowledges the Cedar 09:13 and Beacon 09:10 results visible on the list. Cedar 09:15 arrived later and is still pending.",
-  "note": "Only the displayed progress was included. Q17, New and read state are unchanged.",
+  "note": "Only the displayed progress was included. Q17, Issues and transcript folds are unchanged.",
   "pair": "",
   "actions": [
     [
