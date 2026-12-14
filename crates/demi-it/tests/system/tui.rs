@@ -1365,7 +1365,7 @@ fn chat_mode(terminal: &TuiPty, mode: &str) -> bool {
         .any(|row| row.starts_with("To ") && row.split_whitespace().last() == Some(mode))
 }
 
-fn sweep_cells<'a>(terminal: &'a TuiPty, activity: &str) -> Option<Vec<&'a Cell>> {
+fn composer_rule_cells<'a>(terminal: &'a TuiPty, activity: &str) -> Option<Vec<&'a Cell>> {
     // Read the glyphs and ANSI colors painted on the named composer rule,
     // not escape traffic or changing text elsewhere in the terminal.
     let prefix = format!(" {activity} ");
@@ -1377,7 +1377,7 @@ fn sweep_cells<'a>(terminal: &'a TuiPty, activity: &str) -> Option<Vec<&'a Cell>
             let width = line
                 .strip_prefix(&prefix)?
                 .chars()
-                .take_while(|ch| matches!(ch, '─' | '╼' | '━' | '●'))
+                .take_while(|ch| matches!(ch, '─' | '·' | '•' | '●'))
                 .count();
             let start = prefix.width();
             (width >= 4).then(|| {
@@ -1388,24 +1388,36 @@ fn sweep_cells<'a>(terminal: &'a TuiPty, activity: &str) -> Option<Vec<&'a Cell>
         })
 }
 
-fn comet_tail(cells: &[&Cell], border: Color, ink: Color) -> Option<usize> {
-    let tail = cells.iter().position(|c| c.contents() == "╼")?;
+fn echo_frame(cells: &[&Cell], border: Color, ink: Color, bold: bool) -> Option<String> {
+    if cells.iter().all(|c| c.contents() == "─") {
+        return None;
+    }
+    assert!(cells.len() >= 7);
+    let mut frame = String::new();
     for (i, cell) in cells.iter().enumerate() {
-        let offset = (i + cells.len() - tail) % cells.len();
-        let expected = ["╼", "━", "●"]
-            .get(offset)
-            .map_or(("─", border), |&glyph| (glyph, ink));
-        assert_eq!((cell.contents(), cell.fgcolor()), expected, "rule cell {i}");
+        let glyph = cell.contents();
+        if i < 7 {
+            assert!(matches!(glyph, "·" | "•" | "●"), "echo cell {i}: {glyph}");
+            assert_eq!((cell.fgcolor(), cell.bold()), (ink, bold), "echo cell {i}");
+            frame.push_str(glyph);
+        } else {
+            assert_eq!(
+                (glyph, cell.fgcolor(), cell.bold()),
+                ("─", border, false),
+                "rule cell {i}"
+            );
+        }
         assert!(
             !cell.is_wide() && !cell.is_wide_continuation(),
             "rule cell {i}"
         );
     }
-    Some(tail)
+    assert!(frame.chars().eq(frame.chars().rev()), "echo frame: {frame}");
+    Some(frame)
 }
 
 fn static_rule(terminal: &TuiPty, activity: &str) -> bool {
-    sweep_cells(terminal, activity).is_some_and(|cells| {
+    composer_rule_cells(terminal, activity).is_some_and(|cells| {
         cells
             .iter()
             .all(|cell| cell.contents() == "─" && cell.fgcolor() == cells[0].fgcolor())
@@ -1414,14 +1426,16 @@ fn static_rule(terminal: &TuiPty, activity: &str) -> bool {
 
 fn animates(terminal: &mut TuiPty, peer: &ScriptedPeer, activity: &str, message: &str) {
     terminal.wait_for("named working composer rule", Duration::from_secs(8), |t| {
-        sweep_cells(t, activity).is_some() && (message.is_empty() || t.shown(message))
+        composer_rule_cells(t, activity)
+            .is_some_and(|cells| echo_frame(&cells, Color::Idx(2), Color::Default, true).is_some())
+            && (message.is_empty() || t.shown(message))
     });
     let writes = peer.writes_len();
     let end = Instant::now() + Duration::from_millis(450);
     let mut frames = std::collections::HashSet::new();
     while Instant::now() < end {
         terminal.collect(Duration::from_millis(30));
-        let cells = sweep_cells(terminal, activity).unwrap_or_else(|| {
+        let cells = composer_rule_cells(terminal, activity).unwrap_or_else(|| {
             panic!(
                 "working rule for {activity:?} vanished:\n{}",
                 terminal.screen()
@@ -1432,15 +1446,15 @@ fn animates(terminal: &mut TuiPty, peer: &ScriptedPeer, activity: &str, message:
             "{}",
             terminal.screen()
         );
-        let tail = comet_tail(&cells, Color::Idx(2), Color::Default).unwrap_or_else(|| {
+        let frame = echo_frame(&cells, Color::Idx(2), Color::Default, true).unwrap_or_else(|| {
             panic!(
-                "working rule {activity:?} has no comet:\n{}",
+                "working rule {activity:?} has no echo:\n{}",
                 terminal.screen()
             )
         });
-        frames.insert(tail);
+        frames.insert(frame);
     }
-    assert!(frames.len() >= 2, "composer sweep did not advance");
+    assert!(frames.len() >= 2, "composer echo did not advance");
     assert_eq!(
         peer.writes_len(),
         writes,
@@ -1467,33 +1481,49 @@ fn stays_stopped(terminal: &mut TuiPty, rule: &str, message: &str) {
 }
 
 #[test]
-fn composer_comet_wraps_with_distinct_normal_and_insert_ink() {
-    // A narrow composer lets the real animation wrap quickly, with room
-    // left for the ordinary Quit confirmation after sampling both modes.
-    let (world, peer, mut terminal) = adversarial_world("spinner", 28, 28);
-    peer.push_row(json!({"id":"w1","name":"w1","role":"director","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
-    for (key, mode, border, ink) in [
-        (b"i".as_slice(), "INSERT", Color::Idx(2), Color::Default),
-        (pty::ESC, "NORMAL", Color::Idx(6), Color::Idx(2)),
-    ] {
-        terminal.send(key);
-        terminal.wait_for("comet wraps in the focused composer mode", WAIT, |t| {
-            if t.footer().split_whitespace().next() != Some(mode) {
-                return false;
-            }
-            let Some(cells) = sweep_cells(t, "w1 thinking") else {
-                return false;
-            };
-            assert_eq!(cells.len(), 15);
-            comet_tail(&cells, border, ink).is_some_and(|tail| tail + 3 > cells.len())
-        });
+fn composer_echo_stays_beside_the_label_with_distinct_normal_and_insert_ink() {
+    for width in [28, 54, 120] {
+        let (world, peer, mut terminal) = adversarial_world("spinner", 28, width);
+        peer.push_row(json!({"id":"w1","name":"w1","role":"director","depth":0,"harness":"pi","cwd":world.runtime(),"lifecycle":{"state":"running"},"status":"thinking","openRequests":0}));
+        for (key, mode, border, ink, bold) in [
+            (
+                b"i".as_slice(),
+                "INSERT",
+                Color::Idx(2),
+                Color::Default,
+                true,
+            ),
+            (pty::ESC, "NORMAL", Color::Idx(6), Color::Idx(2), false),
+        ] {
+            terminal.send(key);
+            terminal.wait_for(
+                "two anchored echo frames in the focused composer mode",
+                WAIT,
+                {
+                    let mut first = None;
+                    move |t| {
+                        if t.footer().split_whitespace().next() != Some(mode) {
+                            return false;
+                        }
+                        let Some(cells) = composer_rule_cells(t, "w1 thinking") else {
+                            return false;
+                        };
+                        assert_eq!(cells.len(), usize::from(width) - " w1 thinking ".width());
+                        let Some(frame) = echo_frame(&cells, border, ink, bold) else {
+                            return false;
+                        };
+                        first.get_or_insert_with(|| frame.clone()) != &frame
+                    }
+                },
+            );
+        }
+        assert!(peer.sent().is_empty() && peer.interrupts().is_empty());
+        quit_case(&world, &mut terminal);
     }
-    assert!(peer.sent().is_empty() && peer.interrupts().is_empty());
-    quit_case(&world, &mut terminal);
 }
 
 #[test]
-fn composer_sweep_animates_for_confirmed_tree_work_not_pending_requests() {
+fn composer_echo_animates_for_confirmed_tree_work_not_pending_requests() {
     let (world, peer, mut terminal) = adversarial_world("spinner", 28, 110);
     terminal.wait_for("command catalog", Duration::from_secs(8), |_| {
         peer.call_count("agents.commands") > 0
@@ -1529,7 +1559,7 @@ fn composer_sweep_animates_for_confirmed_tree_work_not_pending_requests() {
     // The thinking row queued a chat-state read behind the pending Send.
     // Gone progress alone does not mean the peer has finished that read.
     terminal.wait_for("turn remains active after the chat refresh", WAIT, |t| {
-        sweep_cells(t, "w1 thinking").is_some()
+        composer_rule_cells(t, "w1 thinking").is_some()
             && !t.shown("Sending to w1")
             && chat_mode(t, "Quiet")
     });

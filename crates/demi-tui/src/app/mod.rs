@@ -121,7 +121,6 @@ fn deliberate_input(event: &Event) -> bool {
         _ => false,
     }
 }
-const SWEEP_INTERVAL: Duration = Duration::from_millis(90);
 const COPY_TOAST_DURATION: Duration = Duration::from_secs(2);
 /// The toast a mouse-selection copy shows.
 const COPY_TOAST: &str = "Copied!";
@@ -232,19 +231,6 @@ fn draw_popup(
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(Text::from(lines)).block(block), area);
     Some((area, first))
-}
-
-/// Schedule an active periodic tick. Returns true only when the deadline is due.
-fn periodic_tick_due(next_tick: &mut Option<Instant>, now: Instant, interval: Duration) -> bool {
-    let Some(next) = next_tick else {
-        *next_tick = Some(now + interval);
-        return false;
-    };
-    if now < *next {
-        return false;
-    }
-    *next_tick = Some(now + interval);
-    true
 }
 
 /// A foreground command handed back by the action thread.
@@ -1066,8 +1052,7 @@ struct App {
     tree_run: Option<tree_ops::TreeRun>,
     queued_operations: Vec<operations::AgentPlan>,
     composer_chrome: composer_chrome::ComposerChrome,
-    sweep_frame: usize,
-    sweep_next_tick: Option<Instant>,
+    work_echo: composer_chrome::WorkEcho,
     reduce_motion: bool,
     action: Option<PendingAction>,
     interrupt_during_attach: bool,
@@ -1153,8 +1138,7 @@ impl Default for App {
             tree_run: None,
             queued_operations: Vec::new(),
             composer_chrome: composer_chrome::ComposerChrome::default(),
-            sweep_frame: 0,
-            sweep_next_tick: None,
+            work_echo: Default::default(),
             reduce_motion: std::env::var("DEMI_REDUCE_MOTION").is_ok_and(|value| value == "1"),
             action: None,
             interrupt_during_attach: false,
@@ -1428,21 +1412,34 @@ impl App {
         self.inbox.bell_enabled && self.visible && self.selected.as_ref() != Some(agent)
     }
 
-    fn tick_sweep(&mut self, now: Instant) -> bool {
-        if self.reduce_motion
-            || !self.visible
-            || self.composer_chrome.ink == 0
-            || self.composer_chrome.recipient != self.selected
-            || self.confirmed_composer_activity().is_none()
-        {
-            self.sweep_next_tick = None;
-            return std::mem::take(&mut self.sweep_frame) != 0;
-        }
-        if !periodic_tick_due(&mut self.sweep_next_tick, now, SWEEP_INTERVAL) {
+    fn work_echo_painted(&self) -> bool {
+        self.visible
+            && self.composer_chrome.echo_cells > 0
+            && self.composer_chrome.recipient == self.selected
+    }
+
+    fn work_echo_wait(&self, now: Instant) -> Option<Duration> {
+        self.work_echo_painted()
+            .then(|| self.work_echo.until_step(now))
+            .flatten()
+    }
+
+    fn tick_work_echo(&mut self, now: Instant) -> bool {
+        let painted = self.work_echo_painted();
+        if !painted && !self.work_echo.started() {
             return false;
         }
-        self.sweep_frame = composer_chrome::resize_rule(self.sweep_frame, self.composer_chrome.ink);
-        true
+        // Losing spare cells hides the motion, not the underlying work.
+        // Keep this exact recipient's epoch without scheduling paint ticks.
+        let active = if !self.reduce_motion
+            && self.visible
+            && self.confirmed_composer_activity().is_some()
+        {
+            self.selected.as_ref()
+        } else {
+            None
+        };
+        self.work_echo.tick(now, active, painted)
     }
 
     fn expire_copy_toast(&mut self, now: Instant) -> bool {
@@ -1454,7 +1451,7 @@ impl App {
     }
 
     fn tick_visual_deadlines(&mut self, now: Instant) {
-        self.dirty |= self.tick_sweep(now);
+        self.dirty |= self.tick_work_echo(now);
         self.dirty |= self.expire_copy_toast(now);
         self.dirty |= self.expire_message(now);
     }
@@ -1469,9 +1466,9 @@ impl App {
         self.chat_header.clear_picker_hits();
         self.invalidate_desk_paint();
         self.invalidate_topic_paint();
-        self.composer_chrome = Default::default();
-        self.sweep_next_tick = None;
-        self.sweep_frame = 0;
+        // Invalidate the mouse target immediately, but keep the Echo phase
+        // through the resize. The next paint recalculates how many cells fit.
+        self.composer_chrome.activity_hit = Rect::default();
         self.message.invalidate_hits();
         self.outbox.invalidate_paint();
         if let Some(dialog) = &mut self.remove {
@@ -1543,12 +1540,21 @@ impl App {
                     })
                     .map_err(|e| format!("draw TUI: {e}"))?;
                 images.map_err(|e| format!("draw images: {e}"))?;
+                if self.work_echo_painted()
+                    && let Some(recipient) = &self.selected
+                {
+                    self.work_echo.start(recipient, Instant::now());
+                }
                 self.dirty = false;
             }
 
-            let mut events = late_reply.expire(Instant::now());
+            let now = Instant::now();
+            let mut events = late_reply.expire(now);
             if events.is_empty() {
-                if !event::poll(EVENT_POLL).map_err(|e| format!("read terminal event: {e}"))? {
+                let wait = self.work_echo_wait(now).unwrap_or(EVENT_POLL);
+                if !event::poll(EVENT_POLL.min(wait))
+                    .map_err(|e| format!("read terminal event: {e}"))?
+                {
                     continue;
                 }
                 let event = event::read().map_err(|e| format!("read terminal event: {e}"))?;

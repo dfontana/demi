@@ -61,11 +61,13 @@ upgrade; browsing and folding don't acknowledge progress.
 On terminals that don't report key releases, pause briefly between presses of
 the same acknowledgment key; a stream of repeats is ignored.
 
-While an agent is thinking, a three-cell `╼━●` sweep moves rightward across
-the composer edge. As before, set `DEMI_REDUCE_MOTION=1` in the TUI client's
-environment to stop it. Compact address tags are stable within a TUI session and
-help distinguish similar labels; use the full agent ID for shell commands
-and handoffs.
+When there’s confirmed work, a pulse of dots beside the composer’s activity
+label repeats every 0.8 seconds. It uses at most seven spare cells; it crops
+symmetrically when only four to six cells are free and disappears below four.
+The rest of the rule stays still. Set `DEMI_REDUCE_MOTION=1` in the TUI client's
+environment to keep the status text without the pulse. Compact address tags
+are stable within a TUI session and help distinguish similar labels; use the
+full agent ID for shell commands and handoffs.
 
 A wheel report (including a swipe your terminal sends as a wheel report)
 moves the highlight one item in lists such as Directors, the Desk, Updates,

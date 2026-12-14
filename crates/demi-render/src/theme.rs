@@ -47,9 +47,9 @@ const DAWN_OVERLAY: Color = Color::Rgb(242, 233, 225);
 const DAWN_TEXT: Color = Color::Rgb(87, 82, 121);
 pub const FOOTER_BADGE: Style = Style::new().fg(DAWN_TEXT).bg(DAWN_OVERLAY);
 /// Green ink against the Normal (cyan) or unfocused (default) rule.
-pub const WORK_SWEEP: Style = Style::new().fg(Color::Green);
+pub const WORK_ECHO: Style = Style::new().fg(Color::Green);
 /// Use the terminal text colour instead when Insert already has a green rule.
-pub const WORK_SWEEP_INSERT: Style = Style::new().fg(Color::Reset).add_modifier(Modifier::BOLD);
+pub const WORK_ECHO_INSERT: Style = Style::new().fg(Color::Reset).add_modifier(Modifier::BOLD);
 pub const CODE: Style = ACCENT;
 /// The owner's turns and agent names; also the editor's normal-mode label.
 pub const OWNER: Style = ACCENT.add_modifier(Modifier::BOLD);

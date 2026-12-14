@@ -18,16 +18,90 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
-const WORK_COMET: [&str; 3] = ["╼", "━", "●"];
+pub(super) const ECHO_INTERVAL: Duration = Duration::from_millis(50);
+const ECHO_WIDTH: usize = 7;
+const ECHO_FRAMES: [&str; 16] = [
+    "··●●●··",
+    "·•●●●•·",
+    "·•●●●•·",
+    "•●●•●●•",
+    "•●●•●●•",
+    "●●●·●●●",
+    "●●•·•●●",
+    "●●•·•●●",
+    "●•···•●",
+    "●•···•●",
+    "●·····●",
+    "•·····•",
+    "•··•··•",
+    "···•···",
+    "··•●•··",
+    "··•●•··",
+];
+
+#[derive(Default)]
+pub(super) struct WorkEcho {
+    epoch: Option<(AgentId, Instant)>,
+    frame: usize,
+}
+
+impl WorkEcho {
+    pub(super) fn started(&self) -> bool {
+        self.epoch.is_some()
+    }
+
+    pub(super) fn start(&mut self, recipient: &AgentId, now: Instant) {
+        self.epoch.get_or_insert_with(|| (recipient.clone(), now));
+    }
+
+    pub(super) fn tick(&mut self, now: Instant, active: Option<&AgentId>, painted: bool) -> bool {
+        let previous = self.frame;
+        if self
+            .epoch
+            .as_ref()
+            .is_some_and(|(id, _)| Some(id) != active)
+        {
+            self.epoch = None;
+        }
+        if let Some(recipient) = active.filter(|_| painted) {
+            self.start(recipient, now);
+        }
+        self.frame = if let Some((_, start)) = &self.epoch {
+            // Share one epoch across polls and widths. A slow draw skips to
+            // the current frame instead of delaying the cycle or replaying it.
+            let steps = now.duration_since(*start).as_nanos() / ECHO_INTERVAL.as_nanos();
+            (steps % ECHO_FRAMES.len() as u128) as usize
+        } else {
+            0
+        };
+        painted && ECHO_FRAMES[self.frame] != ECHO_FRAMES[previous]
+    }
+
+    pub(super) fn until_step(&self, now: Instant) -> Option<Duration> {
+        let (_, start) = self.epoch.as_ref()?;
+        let elapsed = now.duration_since(*start);
+        let offset = elapsed.as_nanos() % ECHO_INTERVAL.as_nanos();
+        Some(ECHO_INTERVAL - Duration::from_nanos(offset as u64))
+    }
+
+    fn glyphs(&self, cells: usize) -> String {
+        ECHO_FRAMES[self.frame]
+            .chars()
+            .skip((ECHO_WIDTH - cells) / 2)
+            .take(cells)
+            .collect()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ComposerChrome {
     pub recipient: Option<AgentId>,
     paint_focus: Option<Focus>,
     pub activity_hit: Rect,
-    pub ink: usize,
+    pub echo_cells: usize,
 }
 
 impl App {
@@ -240,30 +314,28 @@ impl App {
             spans.extend(labels.spans);
             spans.push(Span::styled(" ", border));
         }
-        // Wrap the comet within the spare rule cells, never through a label.
-        let sweep = if working && blank >= 4 {
-            self.composer_chrome.ink = blank;
-            (!self.reduce_motion).then(|| {
-                let style = if border == theme::OK {
-                    theme::WORK_SWEEP_INSERT
-                } else {
-                    theme::WORK_SWEEP
-                };
-                (self.sweep_frame % blank, style)
-            })
+        // Use the first spare cells after the label. Keep the center of the
+        // symmetric design at narrow widths; never move through the rule.
+        let echo_cells = if working && !self.reduce_motion {
+            match blank {
+                0..=3 => 0,
+                4 => 3,
+                5..=6 => 5,
+                _ => ECHO_WIDTH,
+            }
         } else {
-            None
+            0
         };
-        for cell in 0..blank {
-            let (glyph, style) = sweep
-                .and_then(|(tail, style)| {
-                    WORK_COMET
-                        .get((cell + blank - tail) % blank)
-                        .map(|&glyph| (glyph, style))
-                })
-                .unwrap_or(("─", border));
-            spans.push(Span::styled(glyph, style));
+        self.composer_chrome.echo_cells = echo_cells;
+        if echo_cells > 0 {
+            let style = if border == theme::OK {
+                theme::WORK_ECHO_INSERT
+            } else {
+                theme::WORK_ECHO
+            };
+            spans.push(Span::styled(self.work_echo.glyphs(echo_cells), style));
         }
+        spans.push(Span::styled("─".repeat(blank - echo_cells), border));
         spans.push(Span::styled(stash, theme::ACCENT));
         frame
             .buffer_mut()
@@ -423,8 +495,4 @@ impl App {
         }
         Some(hints)
     }
-}
-
-pub(super) fn resize_rule(frame: usize, ink: usize) -> usize {
-    if ink == 0 { 0 } else { (frame % ink + 1) % ink }
 }

@@ -1073,50 +1073,93 @@ fn composer_send_failure_and_connection_loss_preserve_unconfirmed_recovery() {
 }
 
 #[test]
-fn sweep_ticks_at_fixed_intervals_and_stops_for_stale_muted_or_waiting_rows() {
+fn echo_ticks_on_absolute_phase_and_stops_for_stale_muted_or_waiting_rows() {
     let start = Instant::now();
+    let ms = Duration::from_millis;
     let mut app = nested_app();
     app.reduce_motion = false;
     app.link.state = Link::Up;
-    assert!(!app.tick_sweep(start));
+    assert!(!app.tick_work_echo(start));
 
     app.agents[1].status = RunStatus::Thinking;
     let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
-    terminal.draw(|frame| app.draw(frame)).unwrap();
     let paint = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
-        buffer
-            .content()
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| matches!(c.symbol(), "╼" | "━" | "●"))
-            .map(|(i, c)| (i % 54, i / 54, c.symbol().to_owned(), c.fg))
-            .collect::<Vec<_>>()
+        let y = app.hit_rects.input_rect.y;
+        let mut echo = (0..buffer.area.width)
+            .rev()
+            .map(|x| (x, buffer[(x, y)].symbol()))
+            .take_while(|(_, glyph)| matches!(*glyph, "─" | "·" | "•" | "●"))
+            .filter(|(_, glyph)| *glyph != "─")
+            .map(|(x, glyph)| (x, glyph.to_owned()))
+            .collect::<Vec<_>>();
+        echo.reverse();
+        echo
     };
     let first = paint(&mut app, &mut terminal);
-    let y = usize::from(app.hit_rects.input_rect.y);
-    let tail = 54 - app.composer_chrome.ink;
-    assert_eq!(
-        first,
-        [
-            (tail, y, "╼".into(), Color::Green),
-            (tail + 1, y, "━".into(), Color::Green),
-            (tail + 2, y, "●".into(), Color::Green),
-        ]
+    let first_x = first[0].0;
+    assert!(!app.tick_work_echo(start));
+    assert_eq!(app.work_echo.until_step(start + ms(19)), Some(ms(31)));
+    let frames = [
+        "··●●●··",
+        "·•●●●•·",
+        "·•●●●•·",
+        "•●●•●●•",
+        "•●●•●●•",
+        "●●●·●●●",
+        "●●•·•●●",
+        "●●•·•●●",
+        "●•···•●",
+        "●•···•●",
+        "●·····●",
+        "•·····•",
+        "•··•··•",
+        "···•···",
+        "··•●•··",
+        "··•●•··",
+        "··●●●··",
+    ];
+    let expect_frame = |app: &mut App, terminal: &mut Terminal<TestBackend>, frame: &str| {
+        assert_eq!(
+            paint(app, terminal),
+            (first_x..)
+                .zip(frame.chars().map(|c| c.to_string()))
+                .collect::<Vec<_>>()
+        );
+    };
+    for (step, &frame) in frames.iter().enumerate() {
+        // The one irregularly late poll must not shift subsequent deadlines.
+        let offset = if step == 1 {
+            assert!(!app.tick_work_echo(start + ms(49)));
+            27
+        } else {
+            0
+        };
+        let changed = app.tick_work_echo(start + ms(50 * step as u64 + offset));
+        assert_eq!(changed, step > 0 && frame != frames[step - 1]);
+        expect_frame(&mut app, &mut terminal, frame);
+    }
+    // A long pause enters the current step directly, and resize retains it.
+    assert!(app.tick_work_echo(start + ms(1457)));
+    assert_eq!(app.work_echo.until_step(start + ms(1457)), Some(ms(43)));
+    terminal.backend_mut().resize(8, 28);
+    app.terminal_resized();
+    assert!(!app.tick_work_echo(start + ms(1461)));
+    assert!(paint(&mut app, &mut terminal).is_empty());
+    assert_eq!(app.work_echo_wait(start + ms(1461)), None);
+    assert!(
+        !app.tick_work_echo(start + ms(1661)),
+        "hidden Echo cannot request a redraw"
     );
-    assert!(!app.tick_sweep(start));
-    assert!(!app.tick_sweep(start + SWEEP_INTERVAL - Duration::from_millis(1)));
-    assert!(app.tick_sweep(start + SWEEP_INTERVAL));
-    assert_eq!(
-        paint(&mut app, &mut terminal),
-        first
-            .into_iter()
-            .map(|(x, y, glyph, fg)| (x + 1, y, glyph, fg))
-            .collect::<Vec<_>>()
-    );
+    terminal.backend_mut().resize(54, 28);
+    app.terminal_resized();
+    assert!(!app.tick_work_echo(start + ms(1661)));
+    expect_frame(&mut app, &mut terminal, frames[1]);
+    assert_eq!(app.work_echo_wait(start + ms(1661)), Some(ms(39)));
     app.reduce_motion = true;
-    assert!(app.tick_sweep(start + 2 * SWEEP_INTERVAL)); // resets phase
+    assert!(app.tick_work_echo(start + ms(1680))); // resets phase
+    assert_eq!(app.work_echo_wait(start + ms(1680)), None);
     assert!(paint(&mut app, &mut terminal).is_empty());
     app.reduce_motion = false;
     app.agents[1].status = RunStatus::WaitingInput;
@@ -1137,6 +1180,8 @@ fn sweep_ticks_at_fixed_intervals_and_stops_for_stale_muted_or_waiting_rows() {
         paint(&mut app, &mut terminal).is_empty(),
         "lag is not current evidence"
     );
+    app.lost("Disconnected: test; reconnecting…".into());
+    assert!(paint(&mut app, &mut terminal).is_empty());
 }
 
 #[test]
@@ -4258,8 +4303,7 @@ fn inbox_badge_is_static_and_not_duplicated() {
         let view = screen(&mut app, width, 22);
         assert_eq!(view.matches("◆ Inbox 1").count(), 1, "{view}");
         assert!(!view.contains("□0"), "{view}");
-        let after = Instant::now() + SWEEP_INTERVAL;
-        assert!(!app.tick_sweep(after), "a request isn't work");
+        assert!(!app.tick_work_echo(Instant::now()), "a request isn't work");
     }
 }
 

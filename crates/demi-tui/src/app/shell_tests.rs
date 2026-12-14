@@ -11,7 +11,7 @@ use demi_protocol::ids::Timestamp;
 use demi_protocol::topics::{ProjectTopic, ProjectUpdate, ProjectUpdatesParams, TopicScope};
 use demi_render::model::{Item, ItemBody};
 use ratatui::backend::TestBackend;
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier};
 use serde_json::json;
 
 fn fixture() -> App {
@@ -352,7 +352,7 @@ fn handler_for_a_retained_command_scope_never_labels_a_different_chat() {
 }
 
 #[test]
-fn pending_labels_share_the_sweep_only_with_confirmed_work() {
+fn pending_labels_share_echo_only_with_confirmed_work() {
     let mut app = fixture();
     app.agents.truncate(1);
     let id: AgentId = "root".into();
@@ -363,37 +363,36 @@ fn pending_labels_share_the_sweep_only_with_confirmed_work() {
         SendMode::Auto,
         0
     ))));
-    let sweep_and_label = |app: &mut App, label: &str, moving: bool| {
+    let echo_and_label = |app: &mut App, label: &str, moving: bool| {
         let buffer = paint(app, 54, 28);
         let y = app.hit_rects.input_rect.y;
         let rule: String = (0..54).map(|x| buffer[(x, y)].symbol()).collect();
         let ink: Vec<_> = (0..54)
             .map(|x| &buffer[(x, y)])
-            .filter(|cell| matches!(cell.symbol(), "╼" | "━" | "●"))
-            .map(|cell| (cell.symbol(), cell.fg))
+            .filter(|cell| matches!(cell.symbol(), "·" | "•" | "●"))
             .collect();
         assert!(rule.contains(label), "{rule}");
         if moving {
             assert_eq!(
-                ink,
-                [
-                    ("╼", Color::Reset),
-                    ("━", Color::Reset),
-                    ("●", Color::Reset)
-                ]
+                ink.iter().map(|c| c.symbol()).collect::<String>(),
+                "··●●●··"
+            );
+            assert!(
+                ink.iter()
+                    .all(|c| c.fg == Color::Reset && c.modifier == Modifier::BOLD)
             );
         } else {
             assert!(ink.is_empty(), "{rule}");
         }
     };
-    sweep_and_label(&mut app, "Sending to Demi…", false);
+    echo_and_label(&mut app, "Sending to Demi…", false);
     app.agents[0].status = RunStatus::Tool;
-    sweep_and_label(&mut app, "Sending to Demi…", true);
+    echo_and_label(&mut app, "Sending to Demi…", true);
     app.reduce_motion = true;
-    sweep_and_label(&mut app, "Sending to Demi…", false);
+    echo_and_label(&mut app, "Sending to Demi…", false);
     app.reduce_motion = false;
     app.link.snapshot_inflight = true;
-    sweep_and_label(&mut app, "Sending to Demi…", false);
+    echo_and_label(&mut app, "Sending to Demi…", false);
     app.link.snapshot_inflight = false;
     app.pending = None;
     let _ = app.queue(Work::Interrupt(id.clone()));
@@ -402,7 +401,7 @@ fn pending_labels_share_the_sweep_only_with_confirmed_work() {
         interrupting.contains("Interrupting Demi…"),
         "{interrupting}"
     );
-    assert!(app.composer_chrome.ink > 0);
+    assert_eq!(app.composer_chrome.echo_cells, 7);
     app.recovery(
         message::RecoveryOrigin::Send(id),
         message::Severity::Warning,
@@ -410,19 +409,18 @@ fn pending_labels_share_the_sweep_only_with_confirmed_work() {
         "Socket closed",
     );
     assert!(screen(&mut app, 54, 28).contains("Send not confirmed"));
-    assert_eq!(app.composer_chrome.ink, 0);
+    assert_eq!(app.composer_chrome.echo_cells, 0);
 }
 
 #[test]
-fn composer_sweep_keeps_the_label_and_requires_four_spare_cells() {
+fn composer_echo_crops_in_place_without_touching_labels_stash_or_rest_of_rule() {
     let mut app = fixture();
-    app.sweep_frame = 3;
     let agent = app.agents[0].clone();
     let feedback = PaneFeedback {
         input: Some(Line::raw("Go")),
         ..PaneFeedback::default()
     };
-    for (width, expected, ink) in [(7, " Go ───", 0), (8, " Go ━●─╼", 4)] {
+    let paint_rule = |app: &mut App, width| {
         let area = Rect::new(0, 0, width, 2);
         let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
         terminal
@@ -430,10 +428,58 @@ fn composer_sweep_keeps_the_label_and_requires_four_spare_cells() {
                 app.draw_composer_rule(frame, area, &agent, &feedback, None, theme::ACCENT);
             })
             .unwrap();
-        let buffer = terminal.backend().buffer();
-        let rule: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
-        assert_eq!(rule, expected);
-        assert_eq!(app.composer_chrome.ink, ink);
+        terminal.backend().buffer().clone()
+    };
+    for (width, echo, stashed) in [
+        (7, "", false),
+        (8, "●●●", false),
+        (9, "·●●●·", false),
+        (10, "·●●●·", false),
+        (11, "··●●●··", false),
+        (12, "··●●●··", false),
+        (54, "··●●●··", true),
+        (120, "··●●●··", true),
+    ] {
+        if stashed && !app.has_current_stash() {
+            app.stash_current_prompt();
+            assert!(app.has_current_stash());
+        }
+        let cells = echo.chars().count() as u16;
+        app.reduce_motion = false;
+        let animated = paint_rule(&mut app, width);
+        assert_eq!(app.composer_chrome.echo_cells, usize::from(cells));
+        app.reduce_motion = true;
+        let still = paint_rule(&mut app, width);
+        assert_eq!(app.composer_chrome.echo_cells, 0);
+        assert_eq!(
+            (0..4)
+                .map(|x| animated[(x, 0)].symbol())
+                .collect::<String>(),
+            " Go "
+        );
+        assert_eq!(
+            (4..4 + cells)
+                .map(|x| animated[(x, 0)].symbol())
+                .collect::<String>(),
+            echo
+        );
+        for x in 0..width {
+            if (4..4 + cells).contains(&x) {
+                assert_eq!(animated[(x, 0)].fg, Color::Green);
+                assert_eq!(animated[(x, 0)].modifier, Modifier::empty());
+                assert_eq!(still[(x, 0)].symbol(), "─");
+            } else {
+                assert_eq!(animated[(x, 0)], still[(x, 0)], "width {width}, column {x}");
+            }
+        }
+        if stashed {
+            assert!(
+                (0..width)
+                    .map(|x| animated[(x, 0)].symbol())
+                    .collect::<String>()
+                    .ends_with(" ● Stashed ")
+            );
+        }
     }
 }
 
