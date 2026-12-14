@@ -5262,12 +5262,13 @@ fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
             json!({"disposition":"handled"}),
         )
     };
-    world.expect_case(
-        "worker",
-        vec![receive(demi_protocol::envelope::format_requests(&[
-            question,
-        ]))],
-    );
+    let relay = world.pi_gate("Branch handled Deep's routed question");
+    let mut routed = receive(demi_protocol::envelope::format_requests(&[question]));
+    routed["emit"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"wait":relay.path()}));
+    world.expect_case("worker", vec![routed]);
     world.expect_case("worker", vec![receive(format!(
         "<agent-result id=\"{deep}\" name=\"Deep\" turn=\"1\" status=\"aborted\">\n\n</agent-result>"
     ))]);
@@ -5280,9 +5281,29 @@ fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
     terminal.wait_for("open question reached TUI", WAIT, |t| {
         t.output_contains(&title_marker(1))
     });
+    // The question count can paint before the routed delivery wakes Branch.
+    // Parked and idle are both skips, but a change to the reviewed reason
+    // correctly invalidates the plan. Witness Branch's new row in this TUI.
+    relay.release();
+    owner.idle(&branch);
+    terminal.send(b" w");
+    wait_shown(&mut terminal, "Project desk");
+    terminal.send(b"\x1b[C");
+    terminal.wait_for("awakened Branch is painted idle in the Desk", WAIT, |t| {
+        t.screen_rows().iter().any(|row| {
+            row.trim_start().starts_with("└ Branch ") && row.trim_end().ends_with(" idle")
+        })
+    });
+    terminal.send(b"\x1b[D");
+    wait_shown(&mut terminal, "▸ Lead");
+    terminal.send(pty::ESC);
+    terminal.wait_for("Desk closes back to Lead's unchanged draft", WAIT, |t| {
+        !t.shown("Project desk") && addressed_to(t, "Lead") && t.shown("Lead draft")
+    });
     terminal.send(b" tx");
     review_operation(&mut terminal, "Interrupt tree at Lead", "Enter interrupt");
     wait_shown(&mut terminal, "1 candidate(s), 2 skipped");
+    wait_shown(&mut terminal, "Skip: Branch · no observed active work");
     terminal.key(b"\x1b[27u");
     wait_recipient(&mut terminal, "Lead");
     assert_eq!(owner.row(&deep)["openRequests"], 1);
