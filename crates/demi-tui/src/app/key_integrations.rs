@@ -2,13 +2,19 @@
 use super::App;
 use super::help::{AgentAction, LeaderAction};
 use super::host::{HostAction, TreeOperation};
-use super::operations::AgentOperation;
+use super::operations::{AgentOperation, AgentPlan};
+use super::tree_ops::{TreeJob, TreeScope};
 use demi_protocol::{
     agent::{HarnessId, Lifecycle, Role},
-    authority::ProjectHandler,
     ids::AgentId,
     interaction::InteractionRequest,
 };
+
+#[derive(PartialEq, Eq)]
+pub(super) enum SessionPlan {
+    Agent(AgentPlan),
+    Tree(TreeJob),
+}
 
 impl App {
     pub(super) fn key_agent_label(&self, id: &AgentId, width: usize) -> String {
@@ -99,10 +105,7 @@ impl App {
                         .desk_project_target()
                         .is_some_and(|lead| self.project_accepts_director_discussion(&lead))
             }
-            A::SetAside => self
-                .desk_project_target()
-                .and_then(|id| self.direct_ready_authority(&id))
-                .is_some_and(|a| a.handler == ProjectHandler::Director),
+            A::SetAside => self.desk_aside_target().is_some(),
             A::WorkDirectly => self.can_work_directly(),
             A::HandBack => self.can_hand_back(),
             A::CheckHandler => self.key_project_status_label().is_some(),
@@ -130,10 +133,6 @@ impl App {
 
     pub(super) fn key_open_mcp(&mut self) {
         self.open_mcp_manager();
-    }
-
-    pub(super) fn key_open_exit(&mut self) {
-        self.open_exit_review();
     }
 
     pub(super) fn key_board_target(&self) -> Option<AgentId> {
@@ -220,15 +219,36 @@ impl App {
         self.agent_plan(agent_operation, false).is_ok()
     }
 
-    pub(super) fn key_agent_action(&mut self, operation: AgentAction) {
-        match operation {
-            AgentAction::Attach => self.open_attach_review(),
-            AgentAction::Resume => self.open_resume_review(),
-            AgentAction::Compact => self.open_compact_review(),
-            AgentAction::Park => self.open_park_review(),
-            AgentAction::Kill => self.open_kill_review(),
-            AgentAction::Wake => self.invoke_wake(),
-            AgentAction::Delete => self.open_remove(),
+    pub(super) fn session_plan(&self, action: LeaderAction) -> Option<Result<SessionPlan, String>> {
+        use AgentAction as A;
+        let (tree, scope) = match action {
+            LeaderAction::Tree(op) => (op, TreeScope::Subtree),
+            LeaderAction::Agent(A::Park) => (TreeOperation::Park, TreeScope::Selected),
+            LeaderAction::Agent(A::Wake) => (TreeOperation::Unpark, TreeScope::Selected),
+            LeaderAction::Agent(A::Compact) => (TreeOperation::Compact, TreeScope::Selected),
+            LeaderAction::Agent(action @ (A::Attach | A::Resume | A::Kill)) => {
+                let operation = match action {
+                    A::Attach => AgentOperation::Attach,
+                    A::Resume => AgentOperation::Resume,
+                    A::Kill => AgentOperation::Kill,
+                    _ => unreachable!(),
+                };
+                return Some(self.agent_plan(operation, false).map(SessionPlan::Agent));
+            }
+            _ => return None,
+        };
+        Some(
+            self.tree_job(tree, scope)
+                .map(SessionPlan::Tree)
+                .map_err(String::from),
+        )
+    }
+
+    pub(super) fn invoke_session_plan(&mut self, plan: Result<SessionPlan, String>) {
+        match plan {
+            Ok(SessionPlan::Agent(plan)) => self.invoke_agent_plan(plan),
+            Ok(SessionPlan::Tree(plan)) => self.invoke_tree_job(plan),
+            Err(reason) => self.notice(super::message::Severity::Warning, reason),
         }
     }
 

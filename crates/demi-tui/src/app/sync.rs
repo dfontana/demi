@@ -89,6 +89,7 @@ pub(super) enum ProgressDialog {
 pub(super) struct Progress {
     pub owner: ProgressOwner,
     pub text: String,
+    exit_risk: bool,
 }
 
 impl App {
@@ -103,12 +104,14 @@ impl App {
                 .map(|(id, _)| Progress {
                     owner: ProgressOwner::Pane,
                     text: format!("Compacting {}…", self.agent_name(id)),
+                    exit_risk: true,
                 }),
         );
         if let Some(text) = self.tree_progress() {
             progress.push(Progress {
                 owner: ProgressOwner::Pane,
                 text,
+                exit_risk: true,
             });
         }
         if let Some(action) = &self.action {
@@ -122,6 +125,7 @@ impl App {
             progress.push(Progress {
                 owner: ProgressOwner::Pane,
                 text,
+                exit_risk: false, // Attach has its own exit inventory.
             });
         }
         progress
@@ -221,7 +225,29 @@ impl App {
             }
             _ => return None,
         };
-        Some(Progress { owner, text })
+        let exit_risk = !matches!(
+            work,
+            Work::Models { cycle: false, .. }
+                | Work::Control {
+                    action: AgentControl::SessionStats | AgentControl::GetSessionName,
+                    ..
+                }
+        );
+        Some(Progress {
+            owner,
+            text,
+            exit_risk,
+        })
+    }
+
+    pub(super) fn exit_pending_operation(&self) -> Option<String> {
+        let mut operations = self.operation_progress();
+        // More than one receipt path can be active; keep this choice stable.
+        operations.sort_by(|a, b| a.text.cmp(&b.text));
+        operations
+            .into_iter()
+            .find(|p| p.exit_risk)
+            .map(|p| super::board::safe_inline(&p.text))
     }
 
     pub(super) fn pending_submission_notice(&mut self) {

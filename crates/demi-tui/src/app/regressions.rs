@@ -2087,15 +2087,7 @@ fn agent_leader_uses_the_visible_recipient_and_never_the_hidden_chat() {
         type_text(&mut app, " a");
         assert_eq!(leader_menu(&app), Some(LeaderMenu::Agent));
         assert!(app.key(key('a')).is_none());
-        assert!(app.action.is_none(), "opening attach is read-only");
-        let review = screen(&mut app, 54, 28);
-        assert!(
-            review.contains("Attach to Pi · agent-b"),
-            "{focus:?}: {review}"
-        );
-        app.key(code(CrosstermKeyCode::Enter));
-        assert!(app.action.is_none(), "Enter does not accept attach");
-        app.key(key('a'));
+        assert!(app.quit_confirmation.is_none());
         assert_eq!(
             app.action.as_ref().unwrap().request,
             Some(HostAction::Attach("agent-b".into()))
@@ -2285,85 +2277,86 @@ fn leader_tree_without_a_valid_selection_fails_closed() {
 }
 
 #[test]
-fn intervening_text_disarms_letter_confirmation_and_owns_the_tail() {
+fn intervening_text_disarms_held_resume_and_owns_the_tail() {
     let mut app = app();
     app.focus = Focus::Input;
     app.key(code(CrosstermKeyCode::Esc));
     app.editor.set_text("keep this draft");
-    type_text(&mut app, " ap");
-    assert!(screen(&mut app, 54, 28).contains("p park"));
-    // `Space a p` can be the start of " a project plan" in the wrong pane.
-    type_text(&mut app, "roject plan");
+    app.agents[0].held = 1;
+    app.agents[0].lifecycle = Lifecycle::Interrupted { reason: None };
+    type_text(&mut app, " ar");
     let text = screen(&mut app, 54, 28);
     assert!(
-        text.contains("Review disarmed") && !text.contains("p park"),
+        text.contains("r resume") && text.contains("Held by Demi: 1"),
         "{text}"
     );
-    app.key(key('p'));
+    type_text(&mut app, "andom phrase");
+    let text = screen(&mut app, 54, 28);
+    assert!(
+        text.contains("Review disarmed") && !text.contains("r resume"),
+        "{text}"
+    );
+    app.key(key('r'));
     assert!(app.pending.is_none() && app.quit_confirmation.is_some());
     assert_eq!(app.editor.text(), "keep this draft");
     app.key(code(CrosstermKeyCode::Esc));
-    type_text(&mut app, " ap");
+    type_text(&mut app, " ar");
     screen(&mut app, 54, 28);
-    app.key(key('p'));
-    assert!(matches!(app.pending, Some(Work::Tree(job)) if job.operation == TreeOperation::Park));
+    app.key(key('r'));
+    assert!(
+        matches!(app.pending, Some(Work::Resume { ids, repair: true }) if ids == [AgentId::from("agent-a")])
+    );
 }
 
 #[test]
-fn lagged_registry_cannot_accept_a_painted_agent_or_tree_review() {
-    for chord in [" aa", " tp"] {
+fn lagged_registry_cannot_execute_agent_or_tree_chord() {
+    for chord in [" a", " t"] {
         let (mut app, tx) = super::test_support::connected_app();
-        // The Tree Park fixture needs a registered worker, not a director.
         app.agents[0].role = Role::Worker;
         type_text(&mut app, chord);
-        let text = screen(&mut app, 54, 28);
-        assert!(
-            text.contains("a attach") || text.contains("p park"),
-            "{text}"
-        );
-        tx.send(Feed::Note(Notification::Lagged)).unwrap();
-        app.key(key(chord.chars().last().unwrap()));
-        assert!(app.action.is_none() && app.pending.is_none());
-        assert!(screen(&mut app, 54, 28).contains("Scope or state changed"));
-        app.key(code(CrosstermKeyCode::Esc));
-        type_text(&mut app, " q");
         screen(&mut app, 54, 28);
-        app.key(key('q'));
+        tx.send(Feed::Note(Notification::Lagged)).unwrap();
+        app.key(key(if chord == " a" { 'a' } else { 'p' }));
+        assert!(app.action.is_none() && app.pending.is_none());
+        assert!(screen(&mut app, 54, 28).contains("Context changed"));
+        type_text(&mut app, " q");
         assert!(app.quit, "quitting does not require a registry");
     }
 }
 
 #[test]
-fn stale_letter_review_keeps_owning_the_next_key_after_repaint() {
-    let mut app = app();
-    app.focus = Focus::Input;
-    app.key(code(CrosstermKeyCode::Esc));
-    app.editor.set_text("keep this draft");
-    type_text(&mut app, " ac");
-    assert!(screen(&mut app, 54, 28).contains("c compact"));
-    app.agents[0].status = RunStatus::Thinking;
-    let text = screen(&mut app, 54, 28);
-    assert!(text.contains("Scope or state changed") && !text.contains("c compact"));
-    app.key(key('c'));
-    app.key(key('w'));
-    assert!(app.quit_confirmation.is_some() && app.pending.is_none());
-    assert_eq!(app.editor.text(), "keep this draft");
-    assert!(app.editor.accepts_global_shortcuts());
-    app.key(code(CrosstermKeyCode::Esc));
-    assert!(app.quit_confirmation.is_none());
+fn tree_chord_will_not_admit_newly_eligible_or_reparented_members() {
+    for drift in ["eligibility", "membership"] {
+        let mut app = app();
+        app.agents[1].status = RunStatus::Thinking;
+        app.agents[1].parent_id = Some("agent-a".into());
+        type_text(&mut app, " t");
+        assert!(screen(&mut app, 54, 28).contains("Compact idle"));
+        if drift == "eligibility" {
+            app.agents[1].status = RunStatus::Idle;
+        } else {
+            app.agents[1].parent_id = None;
+        }
+        app.key(key('c'));
+        assert!(app.leader.is_none() && app.quit_confirmation.is_none() && app.pending.is_none());
+        assert!(app.notice_text().contains("command cancelled"));
+    }
 }
 
 #[test]
-fn held_review_suffix_cannot_fall_through_into_the_composer() {
+fn attach_suffix_cannot_repeat_or_fall_through_into_the_composer() {
     let mut app = app();
     app.focus = Focus::Input;
     app.key(code(CrosstermKeyCode::Esc));
     app.editor.set_text("keep this draft");
-    type_text(&mut app, " aa");
-    assert!(screen(&mut app, 54, 28).contains("a attach"));
+    type_text(&mut app, " a");
     app.key(repeat(CrosstermKeyCode::Char('a')));
     assert!(app.action.is_none());
-    app.key(code(CrosstermKeyCode::Esc));
+    app.key(key('a'));
+    assert!(
+        matches!(&app.action.as_ref().unwrap().request, Some(HostAction::Attach(id)) if id.0 == "agent-a")
+    );
+    assert!(app.quit_confirmation.is_none());
     app.key(repeat(CrosstermKeyCode::Char('a')));
     assert_eq!(app.editor.mode(), Mode::Normal);
     assert_eq!(app.editor.text(), "keep this draft");
@@ -2376,35 +2369,79 @@ fn held_review_suffix_cannot_fall_through_into_the_composer() {
 }
 
 #[test]
-fn held_input_does_not_bar_reviewed_idle_park_or_compact() {
+fn held_input_does_not_bar_immediate_idle_park_or_compact() {
     let mut app = app();
     app.agents[0].held = 2;
-    for (key_ch, action, visible) in [
-        ('p', TreeOperation::Park, "p park"),
-        ('c', TreeOperation::Compact, "c compact"),
-    ] {
+    for (key_ch, action) in [('p', TreeOperation::Park), ('c', TreeOperation::Compact)] {
         app.key(key(' '));
         app.key(key('a'));
         app.key(key(key_ch));
-        let preview = screen(&mut app, 54, 28);
-        assert!(
-            preview.contains(visible)
-                && preview
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .contains("held input"),
-            "{preview}"
-        );
-        app.key(code(CrosstermKeyCode::Enter));
-        assert!(app.pending.is_none(), "Enter is not the shown acceptance");
-        app.key(key(key_ch));
+        assert!(app.quit_confirmation.is_none());
         assert!(
             matches!(app.pending.take(), Some(Work::Tree(job)) if job.operation == action && job.root == AgentId::from("agent-a"))
         );
-        assert_eq!(app.agents[0].held, 2, "the review does not send held input");
+        assert_eq!(app.agents[0].held, 2, "neither action sends held input");
         app.clear_mutation_progress();
     }
+}
+
+#[test]
+fn tree_resume_checks_held_input_on_all_and_only_eligible_members() {
+    let mut app = app();
+    let mut eligible = tree_agent("b", "eligible child", Some("agent-a"));
+    eligible.lifecycle = Lifecycle::Interrupted { reason: None };
+    eligible.held = 3;
+    let mut ineligible = tree_agent("c", "parked child", Some("b"));
+    ineligible.lifecycle = Lifecycle::Parked { auto: None };
+    ineligible.held = 4;
+    app.agents.extend([eligible, ineligible]);
+    type_text(&mut app, " tr");
+    app.key(key('r'));
+    assert!(
+        app.pending.is_none(),
+        "unpainted accept cannot release held input"
+    );
+    let text = screen(&mut app, 40, 22);
+    for cue in [
+        "Resume tree at agent-a",
+        "eligible child · 3 held",
+        "r resume",
+    ] {
+        assert!(text.contains(cue), "{cue}: {text}");
+    }
+    assert!(!text.contains("parked child"));
+    app.agents
+        .iter_mut()
+        .find(|row| row.id.0 == "b")
+        .unwrap()
+        .held = 2;
+    app.key(key('r'));
+    assert!(
+        app.pending.is_none(),
+        "new held inventory requires another chord"
+    );
+    app.key(code(CrosstermKeyCode::Esc));
+    type_text(&mut app, " tr");
+    screen(&mut app, 40, 22);
+    app.key(key('r'));
+    assert!(
+        matches!(&app.pending, Some(Work::Tree(job)) if job.targets.len() == 1 && job.targets[0].0.0 == "b")
+    );
+    app.pending = None;
+    app.clear_mutation_progress();
+    app.agents
+        .iter_mut()
+        .find(|row| row.id.0 == "b")
+        .unwrap()
+        .held = 0;
+    type_text(&mut app, " tr");
+    assert!(
+        app.quit_confirmation.is_none(),
+        "ineligible held input doesn't require review"
+    );
+    assert!(
+        matches!(&app.pending, Some(Work::Tree(job)) if job.targets.len() == 1 && job.targets[0].0.0 == "b")
+    );
 }
 
 #[test]
@@ -2536,7 +2573,7 @@ fn interrupt_tree_confirmation_is_visible_fixed_and_never_retargets() {
     let receipt = screen(&mut app, 100, 24);
     for outcome in [
         "working child · interrupt requested",
-        "compacting · skipped at review",
+        "compacting · skipped at selection",
         "waiting grandchild · not confirmed",
     ] {
         assert!(receipt.contains(outcome), "{receipt}");
@@ -2969,9 +3006,7 @@ fn leader_targeted_resume_and_park_keep_the_selected_subject() {
         }
         type_text(&mut app, " a");
         app.key(key(ch));
-        assert!(app.pending.is_none(), "review must not dispatch");
-        screen(&mut app, 54, 28);
-        app.key(key(ch));
+        assert!(app.quit_confirmation.is_none());
         match (ch, app.pending) {
             ('r', Some(Work::Resume { ids, repair: true })) => {
                 assert_eq!(ids, [AgentId::from("agent-b")]);
@@ -2996,8 +3031,6 @@ fn operations_wake_freezes_one_selected_id_and_is_case_sensitive() {
         app.selected = Some("agent-b".into());
         app.key(key(' '));
         app.key(key('a'));
-        app.key(event);
-        screen(&mut app, 54, 28);
         app.key(event);
         app.selected = Some("agent-a".into());
         assert!(app.quit_confirmation.is_none());
@@ -3211,8 +3244,7 @@ fn nested_leader_renders_only_the_current_menu() {
         "{operations}"
     );
     assert!(app.key(key('a')).is_none());
-    assert!(screen(&mut app, 80, 24).contains("Attach to Pi · agent-a"));
-    app.key(code(CrosstermKeyCode::Esc));
+    assert!(screen(&mut app, 80, 24).contains("Attach to agent-a: queued locally"));
     assert!(app.leader.is_none());
     assert!(!screen(&mut app, 80, 24).contains("Space a · Agent"));
 
@@ -3225,7 +3257,7 @@ fn nested_leader_renders_only_the_current_menu() {
         "{boards}"
     );
     assert!(
-        !boards.contains("Attach") && !boards.contains("Delete"),
+        !boards.contains("Attach to Pi") && !boards.contains("Delete"),
         "{boards}"
     );
     app.key(key('a'));
@@ -6671,6 +6703,15 @@ fn a_stray_printable_burst_cannot_accept_quit_even_after_repaint() {
 }
 
 #[test]
+fn clean_quit_does_not_require_a_review_for_running_or_attached_agents() {
+    let mut app = app();
+    app.agents[0].status = RunStatus::Thinking;
+    app.agents[1].lifecycle = Lifecycle::Attached;
+    type_text(&mut app, " q");
+    assert!(app.quit && app.quit_confirmation.is_none());
+}
+
+#[test]
 fn quit_confirmation_requires_a_visible_deliberate_q() {
     let mut app = nested_app();
     app.focus = Focus::Input;
@@ -6841,7 +6882,7 @@ fn attach_phase_changes_invalidate_quit_context_before_keyboard_or_pointer_accep
 #[test]
 fn quit_cannot_accept_on_typed_repeat_and_defers_to_a_panel() {
     let mut app = nested_app();
-    type_text(&mut app, " q");
+    type_text(&mut app, " ");
     screen(&mut app, 54, 28);
     app.key(repeat(CrosstermKeyCode::Char('q')));
     assert!(!app.quit);
@@ -7277,7 +7318,7 @@ fn stop_completion_distinguishes_transitions_from_noops_and_refusals() {
 }
 
 #[test]
-fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
+fn lifecycle_keys_confirm_kill_and_report_immediate_park_and_tree_resume() {
     let (events, rx) = mpsc::channel();
     let worker = Worker::start(FakeHost {
         events,
@@ -7301,14 +7342,9 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     app.key(key(' '));
     app.key(key('a'));
     app.key(key('p'));
-    let review = screen(&mut app, 54, 28);
-    assert!(
-        review.contains("Waiting for the current command."),
-        "{review}"
-    );
-    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.quit_confirmation.is_none());
+    assert!(app.notice_text().contains("Another action is in progress"));
     assert!(app.pending.is_none());
-    app.key(code(CrosstermKeyCode::Esc));
     app.command_lane = sync::CommandLane::Idle;
     assert_eq!(rx.try_iter().filter(|e| *e == "stop").count(), 1);
     assert!(!rx.try_iter().any(|e| e == "interrupt"));
@@ -7338,8 +7374,7 @@ fn lifecycle_keys_confirm_kill_park_and_report_resume_tree() {
     app.selected = Some(director.id.clone());
     app.agents = vec![a, b, limited, director, stopped, parked, peer];
     type_text(&mut app, " tr");
-    screen(&mut app, 54, 28);
-    app.key(key('r'));
+    assert!(app.quit_confirmation.is_none());
     assert!(matches!(&app.pending, Some(Work::Tree(job))
         if job.operation == TreeOperation::Resume && job.size == 6 && job.targets.iter().map(|(id, _)| id.0.as_str()).eq(["agent-d", "agent-b", "agent-c", "agent-a"])));
     pump_until(&mut app, &worker, |a| {

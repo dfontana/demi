@@ -55,8 +55,8 @@ impl App {
     ) -> Option<HostAction> {
         let owner = self.input_owner();
         if self.review_suffix_down == Some(key.code) && key.kind == KeyEventKind::Repeat {
-            // An accepted or cancelled review can expose the composer or
-            // Desk before the terminal finishes reporting a held letter.
+            // A completed chord or review can expose the composer or Desk
+            // before the terminal finishes reporting a held suffix.
             return None;
         }
         if is_shortcut_press(key) && self.review_letter(owner) == Some(key.code) {
@@ -137,9 +137,7 @@ impl App {
             InputOwner::Picker => self.picker_key(key),
             InputOwner::Help => self.help_key(key),
             InputOwner::Desk => {
-                if self.desk_aside_review_open() {
-                    self.desk_aside_key(key);
-                } else if self.try_open_leader(key) || self.try_open_context_help(key) {
+                if self.try_open_leader(key) || self.try_open_context_help(key) {
                     self.interrupt_desk_update_controls();
                 } else {
                     self.handle_project_key(key);
@@ -164,7 +162,6 @@ impl App {
             InputOwner::Confirmation if !self.outbox.review_open() => {
                 self.quit_confirmation.as_ref()?.kind.accept_action()
             }
-            InputOwner::Desk if self.desk_aside_review_open() => super::desk::ASIDE_ACCEPT,
             _ => return None,
         };
         match accept {
@@ -236,6 +233,17 @@ impl App {
 
     fn leader_key(&mut self, key: KeyEvent) -> Option<HostAction> {
         use CrosstermKeyCode as K;
+        let menu = self.leader.as_ref()?.menu;
+        let action = menu
+            .bindings()
+            .iter()
+            .find(|binding| is_shortcut_press(key) && key.code == K::Char(binding.key))
+            .map(|binding| binding.action);
+        if action.is_some_and(LeaderAction::is_lifecycle_suffix) {
+            // Suppress explicit repeat events even when registry drift cancels
+            // the chord and leaves another input owner underneath.
+            self.review_suffix_down = Some(key.code);
+        }
         if key.code == K::Esc && is_shortcut_press(key) {
             self.cancel_leader();
             return None;
@@ -262,7 +270,6 @@ impl App {
             }
         }
         let leader = self.leader.as_mut()?;
-        let menu = leader.menu;
         if !self.hit_rects.leader.is_empty() && key.modifiers.is_empty() {
             let delta = match key.code {
                 K::Up => -1,
@@ -291,13 +298,29 @@ impl App {
             }
             return None;
         }
-        let action = menu
-            .bindings()
-            .iter()
-            .find(|binding| is_shortcut_press(key) && key.code == K::Char(binding.key))
-            .map(|binding| binding.action);
         if let Some(action) = action.filter(|&a| self.leader_action_visible(a)) {
+            let session_plan = self.session_plan(action);
+            if let Some(plan) = &session_plan
+                && !self
+                    .leader
+                    .as_ref()?
+                    .session_plans
+                    .iter()
+                    .any(|(a, before)| *a == action && before == plan)
+            {
+                self.cancel_leader();
+                self.notice(
+                    Severity::Warning,
+                    "Session scope or state changed; command cancelled",
+                );
+                return None;
+            }
             if self.leader_action_available(action) {
+                if let Some(plan) = session_plan {
+                    self.clear_leader();
+                    self.invoke_session_plan(plan);
+                    return None;
+                }
                 match action {
                     LeaderAction::Open(LeaderMenu::Project) => {
                         if self.key_project_target().is_some() {
@@ -660,10 +683,19 @@ impl App {
             },
             |leader| (leader.anchor, leader.stash_target, leader.notice),
         );
+        let session_plans = menu
+            .bindings()
+            .iter()
+            .filter_map(|binding| {
+                let action = binding.action;
+                self.session_plan(action).map(|plan| (action, plan))
+            })
+            .collect();
         self.leader = Some(LeaderState {
             menu,
             anchor,
             stash_target,
+            session_plans,
             notice,
             scroll: 0,
             hint: None,
@@ -917,7 +949,7 @@ impl App {
             A::Issues => self.open_issues(),
             A::ToggleActivity => self.toggle_chat(),
             A::StartProject => self.open_project_prompt(),
-            A::Quit => self.key_open_exit(),
+            A::Quit => self.request_quit(),
             A::Latest => {
                 if !self.jump_topic_to_latest() {
                     self.project_layout_only();
@@ -932,8 +964,8 @@ impl App {
             A::Board => self.key_open_agent_board(),
             A::RepoBoards => self.key_open_repo_boards(),
             A::Artifacts | A::Review => return self.key_project_reader(action),
-            A::Agent(operation) => self.key_agent_action(operation),
-            A::Tree(operation) => self.invoke_tree(operation),
+            A::Agent(super::help::AgentAction::Delete) => self.open_remove(),
+            A::Agent(_) | A::Tree(_) => unreachable!("handled by the session plan"),
             A::Desk
             | A::Updates
             | A::Identity

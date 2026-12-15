@@ -24,10 +24,7 @@ use super::host::{DeskWrite, DeskWriteResult};
 use super::inbox::{compact_tail, request_message};
 use super::message::RecoveryOrigin;
 use super::message::Severity;
-use super::operations::ReviewAccept;
-use super::{
-    App, Focus, InputOwner, OperationError, OperationResult, ReviewDisarmed, scroll_into_view,
-};
+use super::{App, Focus, InputOwner, OperationError, OperationResult, scroll_into_view};
 use crate::worker::Work;
 
 mod project_start;
@@ -40,7 +37,6 @@ mod updates;
 
 use demi_protocol::authority::{ProjectAuthority, ProjectHandler};
 
-pub(super) const ASIDE_ACCEPT: ReviewAccept = ReviewAccept::Letter('s', "set aside");
 pub(super) use topics::DraftScope;
 use topics::TopicId;
 use updates::AckKind;
@@ -52,10 +48,6 @@ enum Page {
     Updates,
     Progress(AgentId, DeliveryId),
     Aside,
-    ConfirmAside {
-        plan: AsidePlan,
-        disarmed: Option<ReviewDisarmed>,
-    },
     ChooseCommand,
     NewTopic(AgentId),
     RenameTopic(TopicId, String),
@@ -121,17 +113,10 @@ enum Action {
     NewTopic(AgentId),
     Updates,
     Acknowledge(AckKind, AckUpdatesParams),
-    ConfirmAside(AsidePlan),
     NewProject(AgentId),
     ProjectPrompt(project_start::PromptAction),
     DoneProjectPrompt(project_start::PromptAction),
     RenameProject(AgentId, AgentId, u64),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AsidePlan {
-    authority: ProjectAuthority,
-    label: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -348,7 +333,6 @@ impl App {
                 Page::Overview(lead) | Page::NewTopic(lead) | Page::Progress(lead, _) => {
                     lead.clone()
                 }
-                Page::ConfirmAside { plan, .. } => plan.authority.lead_id.clone(),
                 Page::ChooseCommand
                 | Page::RenameTopic(_, _)
                 | Page::NewProject
@@ -396,7 +380,7 @@ impl App {
                 Some(self.agent_name(lead))
             }
             Page::Updates => Some("Updates".into()),
-            Page::Aside | Page::ConfirmAside { .. } => Some("Set aside".into()),
+            Page::Aside => Some("Set aside".into()),
             Page::ChooseCommand => Some("Choose project".into()),
             Page::RenameTopic(_, _) => Some("Rename topic".into()),
             Page::NewProject => Some("New project".into()),
@@ -408,15 +392,16 @@ impl App {
         let lead = self.desk_context_target()?;
         let root = self.desk_root()?;
         let authority = self.desk_authority_token(&lead);
+        let name = self.agent_name(&lead);
         let token = format!(
-            "{}:{}:{}:{:?}:{:?}",
+            "{}:{}:{}:{:?}:{:?}:{name:?}",
             root,
             lead,
             authority,
             self.desk.page(),
             self.topic_id()
         );
-        Some((token, self.agent_name(&lead)))
+        Some((token, name))
     }
 
     fn desk_open(&mut self, page: Page, selected: Option<RowId>, nested: bool) {
@@ -485,75 +470,21 @@ impl App {
         self.desk_open(Page::Aside, None, true);
     }
 
-    fn desk_aside_plan(&self, lead: &AgentId) -> Option<AsidePlan> {
+    pub(super) fn desk_aside_target(&self) -> Option<AgentId> {
         self.session_snapshot_ready().ok()?;
         let root = self.desk_root()?;
-        let authority = self.direct_ready_authority(lead)?;
-        (authority.handler == ProjectHandler::Director
-            && authority.director_id == root
-            && self.desk_verified_lead(&root, lead))
-        .then(|| AsidePlan {
-            authority,
-            label: self.operation_label(lead, 24),
-        })
+        let lead = self.desk_context_target()?; // already checked against the root
+        let authority = self.direct_ready_authority(&lead)?;
+        (authority.handler == ProjectHandler::Director && authority.director_id == root)
+            .then_some(lead)
     }
 
     pub(super) fn set_aside_project(&mut self) {
-        let Some(lead) = self.desk_context_target() else {
+        // The Leader rechecked the exact Desk scope and authority after
+        // draining push events. This only changes a local filter.
+        let Some(lead) = self.desk_aside_target() else {
             return;
         };
-        if let Some(plan) = self.desk_aside_plan(&lead) {
-            self.desk_open(
-                Page::ConfirmAside {
-                    plan,
-                    disarmed: None,
-                },
-                None,
-                true,
-            );
-        } else {
-            self.notice(Severity::Info, "A project stays on the Desk until its handler is confirmed and it has been handed back");
-        }
-    }
-
-    pub(super) fn desk_aside_review_open(&self) -> bool {
-        self.desk_is_open() && matches!(self.desk.page(), Some(Page::ConfirmAside { .. }))
-    }
-
-    fn refresh_desk_aside(&mut self) {
-        if let Some(Page::ConfirmAside {
-            plan,
-            disarmed: None,
-        }) = self.desk.page()
-            && self.desk_aside_plan(&plan.authority.lead_id).as_ref() != Some(plan)
-        {
-            self.disarm_desk_aside(ReviewDisarmed::State);
-        }
-    }
-
-    fn disarm_desk_aside(&mut self, reason: ReviewDisarmed) {
-        if let Some((Page::ConfirmAside { disarmed, .. }, _)) = self.desk.pages.last_mut() {
-            disarmed.get_or_insert(reason);
-            self.invalidate_desk_paint();
-        }
-    }
-
-    fn confirm_desk_aside(&mut self, plan: AsidePlan) {
-        let lead = plan.authority.lead_id.clone();
-        if !self.drain_feed() {
-            return;
-        }
-        self.refresh_desk_aside();
-        if !self.desk_is_open()
-            || !matches!(self.desk.page(), Some(Page::ConfirmAside { plan: current, disarmed: None }) if *current == plan)
-            || !self
-                .desk
-                .hits
-                .iter()
-                .any(|hit| matches!(&hit.action, Action::ConfirmAside(painted) if *painted == plan))
-        {
-            return;
-        }
         self.desk.aside.insert(lead.clone());
         self.open_project_desk();
         self.desk.select(Some(RowId::Aside));
@@ -1065,7 +996,6 @@ impl App {
             Action::Acknowledge(kind, params) => {
                 self.acknowledge_desk_updates(kind, params);
             }
-            Action::ConfirmAside(plan) => self.confirm_desk_aside(plan),
             Action::NewProject(root)
                 if self.desk.root.as_ref() == Some(&root)
                     && self.desk.page() == Some(&Page::Projects) =>
@@ -1083,30 +1013,6 @@ impl App {
             _ => {}
         }
         self.dirty = true;
-    }
-
-    pub(super) fn desk_aside_key(&mut self, key: KeyEvent) {
-        if key.kind != KeyEventKind::Press {
-            return;
-        }
-        if ASIDE_ACCEPT.disarms(key) {
-            self.disarm_desk_aside(ReviewDisarmed::Input);
-            return;
-        }
-        if !key.modifiers.is_empty() {
-            return;
-        }
-        self.desk.press = None;
-        if key.code == KeyCode::Esc {
-            self.desk_back();
-        } else if key.code == ASIDE_ACCEPT.key()
-            && let Some(Page::ConfirmAside {
-                plan,
-                disarmed: None,
-            }) = self.desk.page()
-        {
-            self.confirm_desk_aside(plan.clone());
-        }
     }
 
     pub(super) fn handle_project_key(&mut self, key: KeyEvent) -> bool {
@@ -1281,7 +1187,6 @@ impl App {
         frame.render_widget(Clear, area);
         self.hit_rects.transcript_hidden = true;
         self.desk.pane = area;
-        self.refresh_desk_aside();
         self.desk.hits.clear();
         self.desk.selection_visible = false;
         let Some(page) = self.desk.page().cloned() else {
@@ -1298,7 +1203,6 @@ impl App {
             Page::Updates => "Updates".to_owned(),
             Page::Progress(lead, _) => format!("Updates / {}", self.agent_name(lead)),
             Page::ChooseCommand => "Choose project for commands".to_owned(),
-            Page::ConfirmAside { plan, .. } => format!("Set {} aside?", plan.label),
             Page::NewTopic(lead) => format!("{} / New discussion", self.agent_name(lead)),
             Page::RenameTopic(_, _) => "Rename discussion".into(),
             Page::NewProject => "New project".into(),
@@ -1329,7 +1233,6 @@ impl App {
         );
         let content_height = area.height - foot_height - draft_height - rename_height;
         let content = take_rows(&mut area, content_height);
-        let mut aside_painted = None;
         let excerpt_painted = match &page {
             Page::NewTopic(_) | Page::RenameTopic(_, _) => {
                 self.draw_desk_subject(frame, content, matches!(page, Page::RenameTopic(_, _)));
@@ -1337,18 +1240,6 @@ impl App {
             }
             Page::NewProject | Page::RenameProject(..) => {
                 self.draw_project_prompt(frame, content, &page);
-                false
-            }
-            Page::ConfirmAside { plan, disarmed } => {
-                if let Some(reason) = disarmed {
-                    frame.render_widget(
-                        Paragraph::new(reason.label("Review"))
-                            .wrap(ratatui::widgets::Wrap { trim: false }),
-                        content,
-                    );
-                } else {
-                    aside_painted = self.draw_desk_aside(frame, content, plan);
-                }
                 false
             }
             Page::Progress(lead, id) => self.draw_desk_progress(frame, content, lead, id),
@@ -1468,21 +1359,6 @@ impl App {
                 Page::ChooseCommand => {
                     self.desk_line(frame, area, "Enter actions", "", false, None)
                 }
-                Page::ConfirmAside { .. } => {
-                    let button = ASIDE_ACCEPT.label();
-                    if let Some(plan) = aside_painted
-                        && usize::from(area.width) >= button.len()
-                    {
-                        self.desk_line(
-                            frame,
-                            Rect::new(area.x, area.y, button.len() as u16, 1),
-                            &button,
-                            "",
-                            false,
-                            Some(Action::ConfirmAside(plan)),
-                        );
-                    }
-                }
                 Page::NewTopic(_)
                 | Page::RenameTopic(_, _)
                 | Page::NewProject
@@ -1497,37 +1373,6 @@ impl App {
         {
             self.desk.press = None;
         }
-    }
-
-    fn draw_desk_aside(
-        &self,
-        frame: &mut Frame<'_>,
-        area: Rect,
-        plan: &AsidePlan,
-    ) -> Option<AsidePlan> {
-        if area.is_empty() {
-            return None;
-        }
-        let review = [
-            format!("Hide {} from the active list.", plan.label),
-            "Work continues. The handler does not change.".into(),
-            "Requests stay in Inbox. Progress stays in Updates. Drafts stay with the project."
-                .into(),
-        ];
-        let lines: Vec<_> = review
-            .into_iter()
-            .flat_map(|line| demi_render::wrap::wrap_line(Line::raw(line), area.width.into()))
-            .collect();
-        let fits = lines.len() <= usize::from(area.height);
-        frame.render_widget(
-            if fits {
-                Paragraph::new(lines)
-            } else {
-                Paragraph::new("Resize or Esc to cancel")
-            },
-            area,
-        );
-        fits.then(|| plan.clone())
     }
 
     fn draw_desk_rows(&mut self, frame: &mut Frame<'_>, mut area: Rect, page: &Page) {

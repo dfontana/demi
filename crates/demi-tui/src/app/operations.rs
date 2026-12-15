@@ -1,5 +1,5 @@
-//! Owner lifecycle reviews. A review binds to the rendered facts, not to
-//! whatever happens to be selected when confirmation or a pointer release arrives.
+//! Owner lifecycle commands and consequential reviews. Both bind to exact
+//! local facts; a review additionally needs a painted accept action.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::{AgentRow, HarnessId, Lifecycle};
@@ -15,10 +15,12 @@ use ratatui::{
 
 use super::board::safe_inline;
 use super::direct::TransferExitState;
-use super::host::{HostAction, TreeOperation};
+use super::host::HostAction;
 use super::message::{RecoveryOrigin, Severity};
 use super::tree::lifecycle_name;
-use super::{App, AttachPhase, Confirmation, ConfirmationKind, NO_AGENT_SELECTED, ReviewDisarmed};
+use super::{
+    App, AttachPhase, Confirmation, ConfirmationKind, Focus, NO_AGENT_SELECTED, ReviewDisarmed,
+};
 use crate::worker::Work;
 
 #[derive(Clone, Copy)]
@@ -61,20 +63,21 @@ pub(super) enum AgentOperation {
 #[derive(PartialEq, Eq)]
 pub(super) struct AgentPlan {
     operation: AgentOperation,
+    focus: Focus,
     id: AgentId,
     name: String,
     lifecycle: Lifecycle,
     project: Vec<AgentId>,
+    held: u32,
     text: Vec<String>,
 }
 
 impl AgentPlan {
     fn accept_action(&self) -> ReviewAccept {
-        match (self.operation, &self.lifecycle) {
-            (AgentOperation::Attach, Lifecycle::Attached) => ReviewAccept::Letter('a', "rejoin Pi"),
-            (AgentOperation::Attach, _) => ReviewAccept::Letter('a', "attach"),
-            (AgentOperation::Resume, _) => ReviewAccept::Letter('r', "resume"),
-            (AgentOperation::Kill, _) => ReviewAccept::Enter("kill"),
+        match self.operation {
+            AgentOperation::Resume => ReviewAccept::Letter('r', "resume"),
+            AgentOperation::Kill => ReviewAccept::Enter("kill"),
+            AgentOperation::Attach => unreachable!("Attach does not open a review"),
         }
     }
 
@@ -109,11 +112,24 @@ pub(super) struct ExitPlan {
     handback_notes: Vec<AgentId>,
     transfers: Vec<(AgentId, String, TransferExitState)>,
     attach: Option<(AgentId, String, AttachPhase)>,
-    attached: Vec<(AgentId, String)>,
     operation: Option<String>,
 }
 
 impl ExitPlan {
+    fn needs_review(&self) -> bool {
+        !self.drafts.is_empty()
+            || !self.stashes.is_empty()
+            || !self.scoped_drafts.is_empty()
+            || !self.topic_checks.is_empty()
+            || !self.project_create_checks.is_empty()
+            || !self.held_recovery_checks.is_empty()
+            || self.review_notes > 0
+            || !self.handback_notes.is_empty()
+            || !self.transfers.is_empty()
+            || self.attach.is_some()
+            || self.operation.is_some()
+    }
+
     fn lines(&self, width: usize) -> Vec<String> {
         let mut lines = vec![
             "Quit Demi?".into(),
@@ -216,15 +232,9 @@ impl ExitPlan {
                 exit_label(safe_inline(name), width / 2)
             ));
         }
-        if !self.attached.is_empty() {
-            lines.push(format!(
-                "{} Pi writer(s) stay attached.",
-                self.attached.len()
-            ));
-        }
         if let Some(operation) = &self.operation {
             lines.push(exit_label(format!("Operation pending: {operation}"), width));
-            lines.push("Quit is not cancellation.".into());
+            lines.push("Local receipt lost; quit won't cancel.".into());
         }
         lines
     }
@@ -263,14 +273,7 @@ impl ConfirmationKind {
     }
 
     fn can_accept_while_pending(&self) -> bool {
-        matches!(
-            self,
-            Self::Quit(_)
-                | Self::Agent(AgentPlan {
-                    operation: AgentOperation::Attach,
-                    ..
-                })
-        )
+        matches!(self, Self::Quit(_))
     }
 }
 
@@ -284,7 +287,7 @@ impl App {
             return Err("Session operations are unavailable while offline");
         }
         if self.link.lists_due || self.link.snapshot_inflight {
-            return Err("Agent registry is refreshing; review again after it loads");
+            return Err("Agent registry is refreshing; try again after it loads");
         }
         Ok(())
     }
@@ -294,26 +297,33 @@ impl App {
         self.agents.iter().find(|row| row.id == *id)
     }
 
-    pub(super) fn open_attach_review(&mut self) {
-        self.open_agent_review(AgentOperation::Attach);
-    }
-    pub(super) fn open_resume_review(&mut self) {
-        self.open_agent_review(AgentOperation::Resume);
-    }
-    pub(super) fn open_kill_review(&mut self) {
-        self.open_agent_review(AgentOperation::Kill);
-    }
-    pub(super) fn open_compact_review(&mut self) {
-        self.invoke_one_tree_target(TreeOperation::Compact);
-    }
-    pub(super) fn open_park_review(&mut self) {
-        self.invoke_one_tree_target(TreeOperation::Park);
+    pub(super) fn invoke_agent_plan(&mut self, plan: AgentPlan) {
+        if plan.operation == AgentOperation::Kill || plan.held > 0 {
+            self.open_operation_review(ConfirmationKind::Agent(plan));
+        } else {
+            self.queue_agent_plan(plan);
+        }
     }
 
-    fn open_agent_review(&mut self, operation: AgentOperation) {
-        match self.agent_plan(operation, false) {
-            Ok(plan) => self.open_operation_review(ConfirmationKind::Agent(plan)),
-            Err(reason) => self.notice(Severity::Warning, reason),
+    fn queue_agent_plan(&mut self, plan: AgentPlan) {
+        let id = plan.id.clone();
+        let queued = match plan.operation {
+            AgentOperation::Attach => {
+                self.start_action(HostAction::Attach(id));
+                self.action.is_some()
+            }
+            AgentOperation::Resume => self.queue(Work::Resume {
+                ids: vec![id],
+                repair: true,
+            }),
+            AgentOperation::Kill => self.queue(Work::Stop {
+                id,
+                mode: StopMode::Kill,
+                before: Some(plan.lifecycle.clone()),
+            }),
+        };
+        if queued {
+            self.queued_operations.push(plan);
         }
     }
 
@@ -324,6 +334,15 @@ impl App {
     ) -> Result<AgentPlan, String> {
         self.session_snapshot_ready()?;
         let row = self.reviewed_row().ok_or(NO_AGENT_SELECTED)?;
+        if self
+            .agents
+            .iter()
+            .filter(|candidate| candidate.id == row.id)
+            .count()
+            != 1
+        {
+            return Err("Agent registration is ambiguous; no action taken".into());
+        }
         let name = self.operation_label(&row.id, 24);
         let mut project = Vec::new();
         let mut parent = row.parent_id.as_ref();
@@ -368,27 +387,7 @@ impl App {
                 ) {
                     return Err(format!("Attach to {name} unavailable while {state}"));
                 }
-                let mut lines = if row.lifecycle == Lifecycle::Attached {
-                    vec![format!("Rejoin Pi · {name}"), format!("{scope} · writer: Pi"),
-                        "The attach lease already belongs to Pi. Rejoin, then quit Pi to return the writer.".into(),
-                        "Ctrl+\\ detaches only (your terminal may intercept it). Project handling is unchanged.".into()]
-                } else {
-                    let mut lines = vec![format!("Attach to Pi · {name}"), format!("{scope} · {state}"),
-                        "Request the exclusive writer after outstanding work settles. Any local draft stays here.".into(),
-                        "Ctrl+\\ detaches only (your terminal may intercept it). Quit Pi to return the writer.".into(),
-                        "This does not transfer project handling.".into()];
-                    if row.open_requests > 0 {
-                        lines.push(format!(
-                            "{} open request(s): answer in Inbox while attach waits.",
-                            row.open_requests
-                        ));
-                    }
-                    lines
-                };
-                if let Some(handler) = self.direct_handler_label(&row.id) {
-                    lines.insert(2, format!("Project: {handler}"));
-                }
-                lines
+                Vec::new()
             }
             AgentOperation::Resume => {
                 if matches!(
@@ -400,9 +399,13 @@ impl App {
                 ) {
                     return Err(format!("Resume {name} unavailable while {state}"));
                 }
-                vec![format!("Resume · {name}"), format!("{scope} · {state}"),
-                    "Explicit targeted resume may repair the writer or workspace and release held input. Wake is promptless.".into(),
-                    format!("Held by Demi: {}. External work and writer readiness are checked by the daemon.", row.held)]
+                vec![
+                    format!("Resume · {name}"),
+                    format!("{scope} · {state}"),
+                    format!("Resume may release held input. Held by Demi: {}.", row.held),
+                    "Targeted Resume may repair the writer or workspace. Wake is promptless."
+                        .into(),
+                ]
             }
             AgentOperation::Kill => {
                 if !matches!(
@@ -424,16 +427,18 @@ impl App {
                     .into(),
             );
         }
-        if self.issue_categories().any(|(origin, check)| {
-            check
-                && match origin {
-                    RecoveryOrigin::Mutation(_, id)
-                    | RecoveryOrigin::TopicSend(id, _)
-                    | RecoveryOrigin::Attach(id)
-                    | RecoveryOrigin::Send(id) => id == &row.id,
-                    _ => false,
-                }
-        }) {
+        if operation != AgentOperation::Attach
+            && self.issue_categories().any(|(origin, check)| {
+                check
+                    && match origin {
+                        RecoveryOrigin::Mutation(_, id)
+                        | RecoveryOrigin::TopicSend(id, _)
+                        | RecoveryOrigin::Attach(id)
+                        | RecoveryOrigin::Send(id) => id == &row.id,
+                        _ => false,
+                    }
+            })
+        {
             text.push(
                 "This agent has an unconfirmed operation. Check it in Issues before retrying."
                     .into(),
@@ -450,10 +455,16 @@ impl App {
         }
         Ok(AgentPlan {
             operation,
+            focus: self.focus,
             id: row.id.clone(),
             name: row.name.clone(),
             lifecycle: row.lifecycle.clone(),
             project,
+            held: if operation == AgentOperation::Resume {
+                row.held
+            } else {
+                0
+            },
             text,
         })
     }
@@ -485,19 +496,12 @@ impl App {
             .keys()
             .map(|id| (id.clone(), self.agent_name(id)))
             .collect();
-        let mut attached: Vec<_> = self
-            .agents
-            .iter()
-            .filter(|row| row.lifecycle == Lifecycle::Attached)
-            .map(|row| (row.id.clone(), row.name.clone()))
-            .collect();
-        for list in [&mut drafts, &mut stashes, &mut attached] {
+        for list in [&mut drafts, &mut stashes] {
             list.sort_by(|(left, _), (right, _)| left.0.cmp(&right.0));
         }
         ExitPlan {
             drafts,
             stashes,
-            attached,
             scoped_drafts,
             topic_checks: self.exit_unconfirmed_topic_operations(),
             project_create_checks: self.exit_project_create_checks(),
@@ -512,16 +516,17 @@ impl App {
                     a.attach_phase()?,
                 ))
             }),
-            operation: self
-                .mutation_progress
-                .as_ref()
-                .map(|p| safe_inline(&p.text))
-                .or_else(|| self.tree_progress()),
+            operation: self.exit_pending_operation(),
         }
     }
 
-    pub(super) fn open_exit_review(&mut self) {
-        self.open_operation_review(ConfirmationKind::Quit(self.exit_plan()));
+    pub(super) fn request_quit(&mut self) {
+        let plan = self.exit_plan();
+        if plan.needs_review() {
+            self.open_operation_review(ConfirmationKind::Quit(plan));
+        } else {
+            self.quit = true;
+        }
     }
 
     pub(super) fn open_operation_review(&mut self, kind: ConfirmationKind) {
@@ -541,7 +546,10 @@ impl App {
         let valid = match &confirm.kind {
             ConfirmationKind::Quit(previous) => {
                 let current = self.exit_plan();
-                if *previous != current {
+                if !current.needs_review() {
+                    self.cancel_confirmation();
+                    self.notice(Severity::Info, "Nothing local at risk now; Space q quits.");
+                } else if *previous != current {
                     self.quit_confirmation =
                         Some(Confirmation::new(ConfirmationKind::Quit(current)));
                     self.dirty = true;
@@ -611,27 +619,7 @@ impl App {
         match confirm.kind {
             ConfirmationKind::Quit(_) => self.quit = true,
             ConfirmationKind::Tree(job) => self.queue_tree(job),
-            ConfirmationKind::Agent(plan) => {
-                let id = plan.id.clone();
-                let queued = match plan.operation {
-                    AgentOperation::Attach => {
-                        self.start_action(HostAction::Attach(id));
-                        self.action.is_some()
-                    }
-                    AgentOperation::Resume => self.queue(Work::Resume {
-                        ids: vec![id],
-                        repair: true,
-                    }),
-                    AgentOperation::Kill => self.queue(Work::Stop {
-                        id,
-                        mode: StopMode::Kill,
-                        before: Some(plan.lifecycle.clone()),
-                    }),
-                };
-                if queued {
-                    self.queued_operations.push(plan);
-                }
-            }
+            ConfirmationKind::Agent(plan) => self.queue_agent_plan(plan),
         }
         self.dirty = true;
     }
@@ -652,8 +640,8 @@ impl App {
         )
     }
 
-    /// Check the last local facts again before a reviewed operation leaves the
-    /// mailbox. The existing RPC/actor still arbitrates effective readiness.
+    /// Check the last local facts again before an exact lifecycle operation
+    /// leaves the mailbox. The RPC/actor still arbitrates effective readiness.
     pub(super) fn allow_reviewed_dispatch(&mut self, work: &Work) -> bool {
         if let Some(index) = self
             .queued_operations
@@ -661,7 +649,7 @@ impl App {
             .position(|plan| plan.matches_work(work))
         {
             let plan = self.queued_operations.remove(index);
-            if self.agent_plan(plan.operation, true).as_ref() != Ok(&plan) {
+            if !self.drain_feed() || self.agent_plan(plan.operation, true).as_ref() != Ok(&plan) {
                 if plan.operation == AgentOperation::Attach {
                     self.action = None;
                 }
@@ -791,16 +779,22 @@ mod tests {
     #[test]
     fn lifecycle_sheets_are_full_width_and_do_not_consume_the_editor() {
         for (width, height) in [(40, 22), (54, 28), (40, 40), (80, 24), (120, 24)] {
-            for (open, text) in [
-                (App::open_attach_review as fn(&mut App), "Attach to Pi"),
-                (App::open_compact_review, "Compact agent-a"),
-                (App::open_park_review, "Park agent-a"),
-                (App::open_kill_review, "Kill agent-a"),
-                (App::open_exit_review, "Quit Demi?"),
-            ] {
+            for text in ["Resume", "Kill agent-a", "Quit Demi?"] {
                 let mut app = app();
                 app.editor.set_text("preserve this draft");
-                open(&mut app);
+                match text {
+                    "Resume" => {
+                        app.agents[0].lifecycle = Lifecycle::Interrupted { reason: None };
+                        app.agents[0].held = 1;
+                        app.invoke_agent_plan(
+                            app.agent_plan(AgentOperation::Resume, false).unwrap(),
+                        );
+                    }
+                    "Kill agent-a" => {
+                        app.invoke_agent_plan(app.agent_plan(AgentOperation::Kill, false).unwrap())
+                    }
+                    _ => app.request_quit(),
+                }
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|f| app.draw(f)).unwrap();
                 let review = app.quit_confirmation.as_ref().unwrap();
@@ -835,7 +829,6 @@ mod tests {
             .map(|(i, state)| (AgentId(format!("lead-{i}")), format!("op-{i}"), state))
             .collect(),
             attach: Some((lead.clone(), long.clone(), AttachPhase::Ready)),
-            attached: vec![(lead, long.clone())],
             operation: Some(long),
         };
         let lines = plan.lines(40);
@@ -869,20 +862,34 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_attach_checks_the_same_agent_again_before_dispatch() {
+    fn attach_checks_the_same_agent_again_before_dispatch() {
         let mut app = app();
-        app.open_attach_review();
-        let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
-        terminal.draw(|f| app.draw(f)).unwrap();
-        app.confirmation_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.invoke_agent_plan(app.agent_plan(AgentOperation::Attach, false).unwrap());
+        assert!(app.quit_confirmation.is_none());
         let work = Work::Action(app.action.as_mut().unwrap().request.take().unwrap());
         app.agents[0].lifecycle = Lifecycle::Attached;
         assert!(
             !app.allow_reviewed_dispatch(&work),
-            "new lease state needs new review"
+            "a new lease state needs a fresh chord"
         );
         assert!(app.action.is_none());
         assert_eq!(app.selected, Some("agent-a".into()));
+    }
+
+    #[test]
+    fn resume_will_not_dispatch_after_held_input_appears_in_the_feed() {
+        let (mut app, tx) = crate::app::test_support::connected_app();
+        app.agents[0].lifecycle = Lifecycle::Interrupted { reason: None };
+        app.invoke_agent_plan(app.agent_plan(AgentOperation::Resume, false).unwrap());
+        let work = app.pending.take().unwrap();
+        let mut row = app.agents[0].clone();
+        row.held = 1;
+        tx.send(crate::worker::Feed::Note(
+            demi_protocol::daemon::Notification::Row(row),
+        ))
+        .unwrap();
+        assert!(!app.allow_reviewed_dispatch(&work));
+        assert!(app.quit_confirmation.is_none());
     }
 
     #[test]
@@ -925,6 +932,20 @@ mod tests {
                 _ => unreachable!(),
             };
             assert!(app.notice_text().contains(outcome), "{}", app.notice_text());
+            if state == LeaseState::Resuming {
+                assert!(
+                    app.issue_categories().any(|(origin, check)| {
+                        check && matches!(origin, RecoveryOrigin::Attach(id) if id.0 == "agent-a")
+                    }),
+                    "the informational rejoin Check remains in Issues"
+                );
+            }
+            app.editor.set_text("");
+            app.request_quit();
+            assert!(
+                app.quit && app.quit_confirmation.is_none(),
+                "no local attach intent or draft remains after {state:?}"
+            );
         }
     }
 }

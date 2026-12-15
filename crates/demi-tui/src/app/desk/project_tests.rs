@@ -420,7 +420,7 @@ fn quit_review_warns_before_losing_a_pending_start_check() {
         app.exit_project_create_checks(),
         vec![(key.director_id, key.operation_id)]
     );
-    app.open_exit_review();
+    app.request_quit();
     for (w, h) in [(40, 22), (54, 28)] {
         let view = paint(&mut app, w, h);
         assert!(
@@ -802,7 +802,7 @@ fn quit_explains_local_held_checks_and_durable_latest_recovery() {
     let mut app = app();
     let lead = dormant_lead(&mut app, "in flight");
     app.held_recovery.in_flight = Some(held_params(&lead, "in flight"));
-    app.open_exit_review();
+    app.request_quit();
     let view = paint(&mut app, 40, 22);
     assert!(
         view.contains("Local held recovery checks lost")

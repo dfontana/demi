@@ -721,7 +721,7 @@ fn composer_presentation_keeps_draft_history_and_transcript_reading_state() {
     let revision = app.editor_revision;
     assert_eq!(app.history_pos, Some(("deep".into(), 0)));
 
-    app.key_open_exit();
+    app.request_quit();
     key(&mut app, KeyCode::Char(' '));
     key(&mut app, KeyCode::Char('v'));
     assert!(app.quit_confirmation.is_some() && app.leader.is_none());

@@ -47,6 +47,10 @@ pub(super) struct LeaderState {
     pub(super) menu: LeaderMenu,
     pub(super) anchor: LeaderAnchor,
     pub(super) stash_target: Option<StashTarget>,
+    pub(super) session_plans: Vec<(
+        LeaderAction,
+        Result<super::key_integrations::SessionPlan, String>,
+    )>,
     pub(super) notice: Option<String>,
     pub(super) scroll: u16,
     pub(super) hint: Option<String>,
@@ -96,6 +100,29 @@ pub(super) enum LeaderAction {
     Tree(TreeOperation),
     Board,
     RepoBoards,
+}
+
+impl LeaderAction {
+    pub(super) fn is_lifecycle_suffix(self) -> bool {
+        matches!(
+            self,
+            Self::Quit
+                | Self::SetAside
+                | Self::Agent(
+                    AgentAction::Attach
+                        | AgentAction::Resume
+                        | AgentAction::Park
+                        | AgentAction::Wake
+                        | AgentAction::Compact
+                )
+                | Self::Tree(
+                    TreeOperation::Resume
+                        | TreeOperation::Park
+                        | TreeOperation::Unpark
+                        | TreeOperation::Compact
+                )
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -153,7 +180,7 @@ impl LeaderMenu {
             B::new('b', Action::Open(LeaderMenu::Boards), "Boards ›"),
             B::new('a', Action::Open(LeaderMenu::Agent), "Agent ›"),
             B::new('t', Action::Open(LeaderMenu::Tree), "Tree ›"),
-            B::new('q', Action::Quit, "Quit TUI…"),
+            B::new('q', Action::Quit, "Quit TUI"),
         ];
         const CHAT: &[LeaderBinding] = &[
             B::new('u', Action::Identity, "Identity & usage"),
@@ -171,7 +198,7 @@ impl LeaderMenu {
             B::new('d', Action::WorkDirectly, "Work directly…"),
             B::new('h', Action::HandBack, "Hand back…"),
             B::new('c', Action::CheckHandler, "Handler status"),
-            B::new('s', Action::SetAside, "Set aside…"),
+            B::new('s', Action::SetAside, "Set aside"),
             B::new('f', Action::SetAsideList, "Set aside list"),
             B::new('a', Action::Artifacts, "Artifacts"),
             B::new('e', Action::Review, "External review"),
@@ -182,20 +209,20 @@ impl LeaderMenu {
             B::new('r', Action::RepoBoards, "Repo boards"),
         ];
         const AGENT: &[LeaderBinding] = &[
-            B::new('a', Action::Agent(One::Attach), "Attach to Pi…"),
-            B::new('r', Action::Agent(One::Resume), "Resume…"),
-            B::new('c', Action::Agent(One::Compact), "Compact…"),
-            B::new('p', Action::Agent(One::Park), "Park…"),
-            B::new('w', Action::Agent(One::Wake), "Wake…"),
+            B::new('a', Action::Agent(One::Attach), "Attach to Pi"),
+            B::new('r', Action::Agent(One::Resume), "Resume"),
+            B::new('c', Action::Agent(One::Compact), "Compact"),
+            B::new('p', Action::Agent(One::Park), "Park"),
+            B::new('w', Action::Agent(One::Wake), "Wake (no prompt)"),
             B::new('k', Action::Agent(One::Kill), "Kill…"),
             B::new('d', Action::Agent(One::Delete), "Delete…"),
         ];
         const TREE: &[LeaderBinding] = &[
             B::new('x', Action::Tree(TreeOperation::Interrupt), "Interrupt…"),
-            B::new('r', Action::Tree(TreeOperation::Resume), "Resume eligible…"),
-            B::new('c', Action::Tree(TreeOperation::Compact), "Compact idle…"),
-            B::new('p', Action::Tree(TreeOperation::Park), "Park idle…"),
-            B::new('w', Action::Tree(TreeOperation::Unpark), "Wake parked…"),
+            B::new('r', Action::Tree(TreeOperation::Resume), "Resume eligible"),
+            B::new('c', Action::Tree(TreeOperation::Compact), "Compact idle"),
+            B::new('p', Action::Tree(TreeOperation::Park), "Park idle"),
+            B::new('w', Action::Tree(TreeOperation::Unpark), "Wake parked"),
         ];
         match self {
             Self::Root => ROOT,
@@ -380,6 +407,15 @@ impl App {
                     || binding.label.to_owned(),
                     |id| format!("{} · {}", binding.label, self.agent_label(&id, 20)),
                 )
+            }
+            A::Agent(AgentAction::Attach)
+                if self.selected.as_ref().is_some_and(|id| {
+                    self.agents
+                        .iter()
+                        .any(|row| row.id == *id && row.lifecycle == Lifecycle::Attached)
+                }) =>
+            {
+                "Rejoin Pi".into()
             }
             A::Board => self.key_board_target().map_or_else(
                 || binding.label.to_owned(),

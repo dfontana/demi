@@ -1588,8 +1588,6 @@ impl App {
                             && !mouse.modifiers.is_empty()
                         {
                             confirm.pressed_accept = false;
-                        } else if !mouse.modifiers.is_empty() && self.desk_aside_review_open() {
-                            self.invalidate_desk_paint();
                         } else {
                             self.mouse(mouse.kind, mouse.column, mouse.row);
                         }

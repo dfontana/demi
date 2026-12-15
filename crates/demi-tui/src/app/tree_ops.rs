@@ -31,26 +31,6 @@ impl TreeOperation {
             Self::Unpark => "unpark",
         }
     }
-
-    fn effect(self) -> &'static str {
-        match self {
-            Self::Resume => {
-                "Resume interrupted or rate-limited sessions. Held input may be released; no targeted repair."
-            }
-            Self::Interrupt => {
-                "Request interruption of active work, not writer shutdown. Compaction is excluded."
-            }
-            Self::Compact => {
-                "Ask idle writers to compact context. Drafts and held input are not sent."
-            }
-            Self::Park => {
-                "Release idle worker writers. Keep sessions and held input; do not interrupt a turn."
-            }
-            Self::Unpark => {
-                "Start previously launched parked workers without a prompt. Held input stays held."
-            }
-        }
-    }
 }
 
 /// Uses the registry rows, not navigation's grouping, search or fold state.
@@ -62,7 +42,7 @@ fn subtree<'a>(rows: &'a [AgentRow], root: &'a AgentRow) -> Vec<&'a AgentRow> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TreeScope {
+pub(super) enum TreeScope {
     Subtree,
     Selected,
 }
@@ -74,20 +54,22 @@ struct ReviewedMember {
     name: String,
     shown: String,
     skip: Option<&'static str>,
+    // Only an eligible Resume target can release held input.
+    held: u32,
 }
 
-/// The registry scope and visible eligibility at the moment of review.
+/// The exact registry scope and eligible targets captured by the chord.
 #[derive(PartialEq, Eq)]
 pub(crate) struct TreeJob {
     scope: TreeScope,
     pub(super) operation: TreeOperation,
+    focus: super::Focus,
     pub(super) root: AgentId,
     pub(super) name: String,
     shown_root: String,
     pub(super) size: usize,
     pub(super) targets: Vec<(AgentId, String)>,
     members: Vec<ReviewedMember>,
-    selected_state: Option<String>,
 }
 
 impl TreeJob {
@@ -112,43 +94,49 @@ impl TreeJob {
         match self.operation {
             TreeOperation::Interrupt => Enter("interrupt"),
             TreeOperation::Resume => Letter('r', "resume"),
-            TreeOperation::Compact => Letter('c', "compact"),
-            TreeOperation::Park => Letter('p', "park"),
-            TreeOperation::Unpark => Letter('w', "wake"),
+            _ => unreachable!("routine Tree commands do not open a review"),
         }
     }
 
     pub(super) fn review_lines(&self) -> Vec<String> {
         let mut lines = vec![self.label()];
-        match self.scope {
-            TreeScope::Selected => {
-                lines.push(format!(
-                    "Only this agent · {}",
-                    self.selected_state.as_deref().unwrap_or("")
-                ));
+        lines.push(format!(
+            "Anchor + descendants · {} candidate(s), {} skipped",
+            self.targets.len(),
+            self.size - self.targets.len()
+        ));
+        if self.operation == TreeOperation::Resume {
+            let held = self.members.iter().filter(|m| m.held > 0);
+            let count = held.clone().count();
+            lines.push(format!(
+                "Resume may release held input on {count} agent(s)."
+            ));
+            for member in held.take(3) {
+                lines.push(format!("{} · {} held", member.shown, member.held));
             }
-            TreeScope::Subtree => {
-                lines.push(format!(
-                    "Anchor + descendants · {} candidate(s), {} skipped",
-                    self.targets.len(),
-                    self.size - self.targets.len()
-                ));
-                for (kind, eligible) in [("Apply", true), ("Skip", false)] {
-                    let items = self.members.iter().filter(|m| m.skip.is_none() == eligible);
-                    let count = items.clone().count();
-                    for member in items.take(2) {
-                        let reason = member
-                            .skip
-                            .map_or(String::new(), |skip| format!(" · {skip}"));
-                        lines.push(format!("{kind}: {}{reason}", member.shown));
-                    }
-                    if count > 2 {
-                        lines.push(format!("{kind}: +{} more", count - 2));
-                    }
+            if count > 3 {
+                lines.push(format!("+{} more with held input", count - 3));
+            }
+            lines.push("No targeted repair. Local drafts stay here.".into());
+        } else {
+            for (kind, eligible) in [("Apply", true), ("Skip", false)] {
+                let items = self.members.iter().filter(|m| m.skip.is_none() == eligible);
+                let count = items.clone().count();
+                for member in items.take(2) {
+                    let reason = member
+                        .skip
+                        .map_or(String::new(), |skip| format!(" · {skip}"));
+                    lines.push(format!("{kind}: {}{reason}", member.shown));
+                }
+                if count > 2 {
+                    lines.push(format!("{kind}: +{} more", count - 2));
                 }
             }
+            lines.push(
+                "Request interruption of active work, not writer shutdown. Compaction is excluded."
+                    .into(),
+            );
         }
-        lines.push(self.operation.effect().into());
         lines.push("Daemon rechecks input and writer readiness before applying.".into());
         lines
     }
@@ -175,34 +163,24 @@ pub(super) struct TreeRun {
 }
 
 impl App {
-    pub(super) fn invoke_tree(&mut self, operation: TreeOperation) {
-        self.invoke_scoped_tree(operation, TreeScope::Subtree);
-    }
-
-    pub(super) fn invoke_wake(&mut self) {
-        self.invoke_one_tree_target(TreeOperation::Unpark);
-    }
-
-    pub(super) fn invoke_one_tree_target(&mut self, operation: TreeOperation) {
-        self.invoke_scoped_tree(operation, TreeScope::Selected);
-    }
-
-    fn invoke_scoped_tree(&mut self, operation: TreeOperation, scope: TreeScope) {
-        match self.review_tree_job(operation, scope) {
-            Ok(job) if job.targets.is_empty() => {
-                let reason = if scope == TreeScope::Selected {
-                    job.members[0].skip.unwrap_or("ineligible").to_owned()
-                } else {
-                    format!("no candidates ({} skipped)", job.size)
-                };
-                self.notice(Severity::Info, format!("{}: {reason}", job.label()));
-            }
-            Ok(job) => self.open_operation_review(ConfirmationKind::Tree(job)),
-            Err(reason) => self.notice(Severity::Warning, reason),
+    pub(super) fn invoke_tree_job(&mut self, job: TreeJob) {
+        if job.targets.is_empty() {
+            let reason = if job.scope == TreeScope::Selected {
+                job.members[0].skip.unwrap_or("ineligible").to_owned()
+            } else {
+                format!("no candidates ({} skipped)", job.size)
+            };
+            self.notice(Severity::Info, format!("{}: {reason}", job.label()));
+        } else if job.operation == TreeOperation::Interrupt
+            || job.members.iter().any(|m| m.held > 0)
+        {
+            self.open_operation_review(ConfirmationKind::Tree(job));
+        } else {
+            self.queue_tree(job);
         }
     }
 
-    fn review_tree_job(
+    pub(super) fn tree_job(
         &self,
         operation: TreeOperation,
         scope: TreeScope,
@@ -231,12 +209,20 @@ impl App {
         }
         let members: Vec<_> = rows
             .iter()
-            .map(|row| ReviewedMember {
-                id: row.id.clone(),
-                parent: row.parent_id.clone(),
-                name: row.name.clone(),
-                shown: self.operation_label(&row.id, 20),
-                skip: self.tree_skip_reason(operation, row),
+            .map(|row| {
+                let skip = self.tree_skip_reason(operation, row);
+                ReviewedMember {
+                    id: row.id.clone(),
+                    parent: row.parent_id.clone(),
+                    name: row.name.clone(),
+                    shown: self.operation_label(&row.id, 20),
+                    held: if operation == TreeOperation::Resume && skip.is_none() {
+                        row.held
+                    } else {
+                        0
+                    },
+                    skip,
+                }
             })
             .collect();
         let size = rows.len();
@@ -249,30 +235,16 @@ impl App {
                 .map(named_target)
                 .collect()
         };
-        let selected_state = (scope == TreeScope::Selected).then(|| match operation {
-            TreeOperation::Unpark => format!("parked · {} held", root.held),
-            TreeOperation::Compact => root
-                .usage
-                .as_ref()
-                .and_then(|usage| usage.context.as_ref())
-                .and_then(|context| {
-                    context
-                        .used
-                        .map(|used| format!("idle · context {used} / {} tokens", context.window))
-                })
-                .unwrap_or_else(|| "idle".to_owned()),
-            _ => status_label(root).to_owned(),
-        });
         Ok(TreeJob {
             scope,
             operation,
+            focus: self.focus,
             root: root.id.clone(),
             name: root.name.clone(),
             shown_root: self.operation_label(&root.id, 24),
             size,
             targets,
             members,
-            selected_state,
         })
     }
 
@@ -319,7 +291,7 @@ impl App {
     }
 
     pub(super) fn tree_job_is_current(&self, job: &TreeJob) -> bool {
-        self.review_tree_job(job.operation, job.scope).as_ref() == Ok(job)
+        self.tree_job(job.operation, job.scope).as_ref() == Ok(job)
     }
 
     pub(super) fn queue_tree(&mut self, job: TreeJob) {
@@ -334,7 +306,7 @@ impl App {
 
     pub(super) fn dispatch_tree(&mut self, worker: &Worker, job: TreeJob) {
         self.clear_mutation_progress();
-        if !self.tree_job_is_current(&job) {
+        if !self.drain_feed() || !self.tree_job_is_current(&job) {
             self.notice(
                 Severity::Warning,
                 format!(
@@ -387,7 +359,7 @@ impl App {
                 .filter_map(|member| {
                     member
                         .skip
-                        .map(|reason| format!("{} · skipped at review: {reason}", member.shown))
+                        .map(|reason| format!("{} · skipped at selection: {reason}", member.shown))
                 })
                 .collect(),
             remaining: job.targets.iter().cloned().collect(),
