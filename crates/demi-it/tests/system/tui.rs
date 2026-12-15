@@ -2555,7 +2555,7 @@ fn quitting_before_an_attach_is_dispatched_does_not_claim_a_writer_handoff() {
     wait_shown(&mut terminal, "Attach to w1: queued locally");
     assert!(peer.begins().is_empty());
     terminal.key(b" q");
-    wait_shown(&mut terminal, "quit drops the unsent request.");
+    wait_shown(&mut terminal, "Quit drops the unsent request.");
     terminal.key(b"\r");
     assert!(terminal.shown("Quit Demi?"), "Enter is not quit");
     wait_shown(&mut terminal, "q quit TUI");
