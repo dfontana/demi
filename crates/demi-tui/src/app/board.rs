@@ -986,34 +986,20 @@ fn body_lines(body: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-pub(super) fn safe_inline(text: &str) -> String {
-    let mut out = String::new();
-    for ch in text.chars() {
-        if ch.is_control() || is_bidi_control(ch) {
-            out.push_str(&format!("\\u{{{:04x}}}", ch as u32));
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
+pub(super) use crate::literal::safe_inline;
 
 fn safe_body_line(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
         match ch {
             '\t' => out.push_str("    "),
-            ch if ch.is_control() || is_bidi_control(ch) => {
+            ch if crate::literal::inline_control(ch) => {
                 out.push_str(&format!("\\u{{{:04x}}}", ch as u32));
             }
             ch => out.push(ch),
         }
     }
     out
-}
-
-fn is_bidi_control(ch: char) -> bool {
-    matches!(ch as u32, 0x061c | 0x200e..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069)
 }
 
 #[cfg(test)]

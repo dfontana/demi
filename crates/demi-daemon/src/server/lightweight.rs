@@ -134,6 +134,64 @@ mod tests {
     use crate::registry::WorkspaceState;
 
     #[tokio::test]
+    async fn opts_capability_is_owner_only_and_does_not_replace_legacy_creation() {
+        use demi_adapters::pi::PiHarness;
+        let (_temp, mut d) = scratch_daemon();
+        let root = director_record("root".into());
+        d.reg.insert_agent(&root).unwrap();
+        for argv in [vec!["pi"], vec!["pi", "--provider=selected"]] {
+            let conflict = argv.len() > 1;
+            let cfg = &mut Arc::get_mut(&mut d).unwrap().cfg;
+            cfg.harness = Arc::new(PiHarness {
+                command: argv.into_iter().map(str::to_owned).collect(),
+                data: cfg.paths.data.clone(),
+            });
+            for client in [
+                json!({"client":"tui"}),
+                json!({"client":"bridge","agentId":root.id}),
+            ] {
+                let is_owner = client["client"] == "tui";
+                let mut request = client;
+                request["protocolVersion"] = json!(PROTOCOL_VERSION);
+                let info: DaemonInfo =
+                    serde_json::from_value(hello(&d, request).unwrap().0).unwrap();
+                let has = |capability: &str| info.capabilities.iter().any(|s| s == capability);
+                assert_eq!(has(project::LIGHTWEIGHT_PROJECTS_CAPABILITY), is_owner);
+                assert_eq!(
+                    has(project::PROJECT_LAUNCH_OPTIONS_CAPABILITY),
+                    is_owner && !conflict
+                );
+            }
+            let lookup = json!({"directorId":root.id});
+            assert_eq!(
+                call(
+                    &d,
+                    rpc_method::PROJECT_LAUNCH_OPTIONS,
+                    lookup.clone(),
+                    None,
+                    Some(ClientKind::Tui)
+                )
+                .await
+                .is_ok(),
+                !conflict
+            );
+            assert!(
+                call(
+                    &d,
+                    rpc_method::PROJECT_LAUNCH_OPTIONS,
+                    lookup,
+                    Some(root.id.clone()),
+                    Some(ClientKind::Bridge)
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert_eq!(d.reg.agents().unwrap().len(), 1);
+        assert!(d.reg.queue().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn lightweight_guard_allows_only_the_fixed_spawn_shape_and_bound_coordination() {
         let (_temp, d) = scratch_daemon();
         let director = director_record("director".into());
@@ -149,6 +207,8 @@ mod tests {
                     director_id: director.id.clone(),
                     operation_id: crate::util::ulid(),
                     text: "Plan this project".into(),
+                    model: None,
+                    thinking: None,
                 },
                 &mut planning,
                 &crate::admission::LaunchIntent::default(),

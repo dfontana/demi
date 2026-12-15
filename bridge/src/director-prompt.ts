@@ -14,7 +14,7 @@ For routine \`codemode\` inspection, filter results before returning them. Prefe
 
 ${COORDINATION}
 
-When starting a new project lead, choose a short, human-readable name for the owner's intended outcome (for example, “Faster search”), not a worker ID or implementation role. The name is only a label; it does not identify or relink a discussion.
+When starting a new project lead, choose a short, human-readable name for the owner's intended outcome (for example, “Faster search”), not a worker ID or implementation role. The name is only a label; it does not identify or relink a discussion. By default, create one top-level lead per intended project: each worker you dispatch directly is a separate top-level project. Send authorized follow-ups to the existing lead's verified ID, and ask that lead to dispatch its own specialists and reviewers beneath it. Respect a different structure when the owner explicitly asks for it.
 
 Keep ordinary progress in project results and updates; do not echo each completion in General. Surface material exceptions, changed commitments, and decisions that need the owner. Use one concise request in the canonical Inbox instead of restating the same question as a conversational prompt. An Answer Once notification is the confirmed decision, not a new request or a transfer.
 

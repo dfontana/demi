@@ -937,7 +937,10 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         capabilities.push(chat::CAPABILITY.into());
         capabilities.push(authority::AUTHORITY_CAPABILITY.into());
         if d.cfg.harness.supports_lightweight() {
-            capabilities.push(demi_protocol::project::LIGHTWEIGHT_PROJECTS_CAPABILITY.into());
+            capabilities.push(project::LIGHTWEIGHT_PROJECTS_CAPABILITY.into());
+            if d.cfg.harness.validate_project_launch_options().is_ok() {
+                capabilities.push(project::PROJECT_LAUNCH_OPTIONS_CAPABILITY.into());
+            }
         }
         capabilities.push(demi_protocol::topics::TOPICS_CAPABILITY.into());
         capabilities.push(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY.into());
@@ -1427,6 +1430,11 @@ async fn call(
     let owner = is_owner_client(caller_kind, caller_id.as_ref());
     let topic = |p| topics_rpc::dispatch(d, method, p, owner);
     match method {
+        rpc_method::PROJECT_LAUNCH_OPTIONS => {
+            require_project_owner(owner)?;
+            let p: project::ProjectLaunchOptionsParams = params(p)?;
+            ok(d.project_launch_options(&p.director_id).map_err(refused)?)
+        }
         rpc_method::PROJECT_CREATE => {
             require_project_owner(owner)?;
             let p: demi_protocol::project::ProjectCreateParams = params(p)?;

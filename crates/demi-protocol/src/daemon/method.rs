@@ -47,6 +47,7 @@ methods! {
     DIRECTOR_NEW: "director.new", Empty => SpawnResult;
     DIRECTOR_CREATE: "director.create", DirectorCreateParams => SpawnResult;
     DIRECTOR_REPOS: "director.repos", Empty => Vec<DirectorRepo>;
+    PROJECT_LAUNCH_OPTIONS: "project.launchOptions", ProjectLaunchOptionsParams => ProjectLaunchOptions;
     PROJECT_CREATE: "project.create", ProjectCreateParams => ProjectCreated;
     PROJECT_CREATE_STATUS: "project.createStatus", ProjectCreateStatusParams => Option<ProjectCreated>;
     PROJECT_RENAME: "project.rename", ProjectRenameParams => ProjectRenamed;

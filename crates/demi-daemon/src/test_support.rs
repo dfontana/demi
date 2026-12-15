@@ -159,6 +159,8 @@ pub(crate) fn lightweight_opening(d: &Daemon, id: &str, text: &str) -> (AgentRec
                 director_id: director.id,
                 operation_id: ulid(),
                 text: text.into(),
+                model: None,
+                thinking: None,
             },
             &mut lead,
             &intent,

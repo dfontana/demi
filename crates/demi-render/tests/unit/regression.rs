@@ -770,8 +770,9 @@ fn thinking_is_a_one_row_expandable_tool_style_row() {
     );
     // The body replaces the one-row gist, so the opening shows once.
     assert_eq!(rows.matches("The user mentions").count(), 1, "{rows}");
-    assert_eq!(v.hit(2), Some(Hit::Tool(2)));
-    assert!(v.click(2));
+    assert_eq!(v.scroll, 2);
+    assert_eq!(v.hit(0), Some(Hit::Tool(2)));
+    assert!(v.click(0));
     assert!(!v.expanded.contains(&2));
 }
 

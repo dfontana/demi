@@ -125,6 +125,70 @@ async fn shutdown_after_reservation_holds_it_without_claiming() {
 }
 
 #[tokio::test]
+async fn explicit_project_options_rechecked_on_admission_hold_exact_opening() {
+    use crate::daemon::test_support::{director_record, record};
+    use demi_adapters::pi::PiHarness;
+    use demi_protocol::project::ProjectCreateParams;
+
+    let (_tmp, mut d) = scratch_daemon();
+    let root = director_record("director".into());
+    d.reg.insert_agent(&root).unwrap();
+    let mut lead = record("explicit".into());
+    lead.lifecycle = Lifecycle::Queued;
+    lead.parent_id = Some(root.id.clone());
+    lead.cwd = d.cfg.paths.agent_dir(&lead.id).join("planning");
+    lead.spec.cwd = lead.cwd.clone();
+    let opening = Prompt {
+        text: PATH_OPENING.into(),
+        mode: SendMode::Auto,
+        origin: Origin::Human,
+    };
+    let intent = LaunchIntent {
+        prompt: Some(opening.clone()),
+        followups: vec![],
+    };
+    let p = ProjectCreateParams {
+        director_id: root.id,
+        operation_id: crate::util::ulid(),
+        text: opening.text.clone(),
+        model: Some("exact/model".into()),
+        thinking: None,
+    };
+    let (created, _) = d
+        .reg
+        .insert_lightweight_project(&p, &mut lead, &intent, None)
+        .unwrap();
+    let cfg = &mut Arc::get_mut(&mut d).unwrap().cfg;
+    cfg.harness = Arc::new(PiHarness {
+        command: vec!["pi".into(), "--provider".into(), "changed".into()],
+        data: cfg.paths.data.clone(),
+    });
+    let seq = d.reg.reserve_opening(&lead.id, &intent).unwrap().unwrap();
+    let mut actor = Actor::new(d.clone(), lead.id.clone(), Arc::default());
+    actor
+        .command(Cmd::AdmittedOpening {
+            seq,
+            boundary: None,
+        })
+        .await;
+    assert!(
+        matches!(actor.record().unwrap().lifecycle, Lifecycle::Failed { message } if message.contains("overrides are unavailable"))
+    );
+    assert!(d.reg.latest_launch(&lead.id).unwrap().is_none());
+    let held = d.reg.held_prompts(&lead.id).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].text, opening.text);
+    assert!(
+        d.owner_row(&actor.record().unwrap())
+            .unwrap()
+            .held_recovery
+            .is_some()
+    );
+    assert_eq!(d.create_lightweight_project(p).await.unwrap(), created);
+    assert_eq!(d.reg.held_prompts(&lead.id).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn closing_preserves_only_unwritten_human_opening_inputs_in_order() {
     let slash = "/tmp/a second path";
     let tail = "one last detail";
@@ -201,6 +265,112 @@ async fn closing_preserves_only_unwritten_human_opening_inputs_in_order() {
                     .is_empty()
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn send_cannot_consume_held_opening_from_failed_writer_with_output_to_drain() {
+    let mut world = ConnectedActor::new("planning");
+    let actor = &mut world.actor;
+    let opening = Prompt {
+        text: PATH_OPENING.into(),
+        mode: SendMode::Auto,
+        origin: Origin::Human,
+    };
+    actor
+        .d
+        .reg
+        .set_held_prompts(&actor.id, std::slice::from_ref(&opening))
+        .unwrap();
+    actor.fail_transport("model confirmation failed; no prompt sent".into());
+    assert!(
+        actor.conn.is_some(),
+        "the failed writer has not yet drained/reaped"
+    );
+    let (reply, response) = oneshot::channel();
+    actor
+        .send(
+            Prompt {
+                text: "send while draining".into(),
+                ..opening
+            },
+            reply,
+        )
+        .await;
+    assert!(
+        response
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("writer input is closed")
+    );
+    let held = actor.d.reg.held_prompts(&actor.id).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].text, PATH_OPENING);
+    assert!(world.encoded.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn explicit_project_model_checks_only_the_correlated_writer_state() {
+    use crate::daemon::test_support::FakeDriver;
+    use crate::journal::Journal;
+    use demi_adapters::driver::{ControlResponse, Output};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let expected = "owner/exact";
+    for model in [Some(expected), Some("different/provider"), None] {
+        let mut world = ConnectedActor::new("planning");
+        let (stdin, peer_in) = tokio::io::duplex(64);
+        let (stdout, mut peer_out) = tokio::io::duplex(64);
+        world.actor.conn = Some(Stdio::new(
+            Journal::create(&world.journal.with_extension("state")).unwrap(),
+            stdin,
+            stdout,
+            tokio::io::empty(),
+        ));
+        let state = |id: &str, model: Option<&str>| Output::Control {
+            request_id: id.into(),
+            result: Ok(ControlResponse::SessionState {
+                model: model.map(str::to_owned),
+                thinking: Some("low".into()),
+                session_name: None,
+            }),
+        };
+        world.actor.codec = Some(Box::new(FakeDriver {
+            encoded: world.encoded.clone(),
+            outputs: vec![
+                state("unrelated", Some(expected)),
+                state("request-0", model),
+            ],
+            ..FakeDriver::default()
+        }));
+        let verify = world.actor.confirm_launch_model(expected);
+        let reply = async {
+            let mut line = String::new();
+            BufReader::new(peer_in).read_line(&mut line).await.unwrap();
+            assert_eq!(line, "line-0\n");
+            peer_out.write_all(b"state\n").await.unwrap();
+        };
+        let (verified, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(verify, reply)
+        })
+        .await
+        .unwrap();
+        if model == Some(expected) {
+            verified.unwrap();
+        } else {
+            let error = verified.unwrap_err();
+            assert!(error.contains("not requested model owner/exact; no prompt sent"));
+        }
+        let row = world
+            .actor
+            .d
+            .reg
+            .row(&world.actor.record().unwrap())
+            .unwrap();
+        assert_eq!(row.model.as_deref(), model);
+        assert_eq!(row.thinking.as_deref(), Some("low"));
+        assert_eq!(*world.encoded.lock().unwrap(), [HarnessCommand::GetState]);
     }
 }
 

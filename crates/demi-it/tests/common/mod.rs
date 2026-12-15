@@ -514,9 +514,15 @@ pub fn pi_capture(capture: &str, direction: &str, matches: impl Fn(&Value) -> bo
 
 /// Static telemetry replies used where a test is not exercising this data.
 pub fn pi_telemetry() -> Value {
+    pi_model_telemetry("fixture/wire", "minimal")
+}
+
+/// As above, but attest the exact model and thinking level chosen by this fake writer.
+pub fn pi_model_telemetry(model: &str, thinking: &str) -> Value {
+    let (provider, id) = model.split_once('/').unwrap();
     json!([
         {"expect":{"type":"get_state"},"emit":[{"reply":{"success":true,"data":{
-            "model":{"provider":"fixture","id":"wire"},"thinkingLevel":"minimal",
+            "model":{"provider":provider,"id":id},"thinkingLevel":thinking,
             "isStreaming":false,"isCompacting":false,"pendingMessageCount":0
         }}}]},
         {"expect":{"type":"get_commands"},"emit":[{"reply":{"success":true,"data":{"commands":[]}}}]},

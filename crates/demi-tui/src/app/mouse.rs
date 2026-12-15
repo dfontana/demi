@@ -128,17 +128,7 @@ impl App {
             InputOwner::ChatPicker => {
                 self.chat_header_mouse(kind, at);
             }
-            InputOwner::Picker => {
-                if let Some(delta) = wheel.filter(|_| self.hit_rects.picker.contains(at))
-                    && let Some(picker) = &mut self.popup.picker
-                {
-                    picker.index = picker
-                        .index
-                        .saturating_add_signed(delta.signum())
-                        .min(picker.options.len().saturating_sub(1));
-                    self.dirty = true;
-                }
-            }
+            InputOwner::Picker => self.model_picker_mouse(kind, at, wheel),
             InputOwner::Help => {
                 self.transcript_drag = None;
                 if let Some(delta) = wheel.filter(|_| self.hit_rects.help.contains(at)) {
@@ -159,6 +149,52 @@ impl App {
             }
             InputOwner::Desk => self.desk_mouse(kind, at),
             InputOwner::Pane => self.pane_mouse(kind, at, wheel, now),
+        }
+    }
+
+    fn model_picker_mouse(&mut self, kind: MouseEventKind, at: Position, wheel: Option<isize>) {
+        let Some(picker) = &mut self.popup.picker else {
+            return;
+        };
+        let row = self
+            .hit_rects
+            .picker_rows
+            .filter(|(rows, _)| rows.contains(at))
+            .map(|(rows, start)| {
+                (
+                    ratatui::layout::Rect::new(rows.x, at.y, rows.width, 1),
+                    start + usize::from(at.y - rows.y),
+                )
+            });
+        let reviewed = row.filter(|&(_, index)| {
+            self.hit_rects.project_picker_choice == Some(index) && picker.index == index
+        });
+        let old_press = picker.project_press.take();
+        if let Some(delta) = wheel.filter(|_| self.hit_rects.picker.contains(at)) {
+            picker.index = picker
+                .index
+                .saturating_add_signed(delta.signum())
+                .min(picker.options.len().saturating_sub(1));
+            self.dirty = true;
+        } else {
+            match kind {
+                MouseEventKind::Down(Left) => {
+                    if let Some((_, index)) = row.filter(|(_, index)| *index < picker.options.len())
+                    {
+                        // A new highlight shows its exact identity first. A
+                        // fresh press/release on that painted row can choose.
+                        picker.project_press = reviewed;
+                        picker.index = index;
+                        self.dirty = true;
+                    }
+                }
+                MouseEventKind::Up(Left) if old_press.is_some() && reviewed == old_press => {
+                    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+                    self.picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+                MouseEventKind::Moved => picker.project_press = old_press,
+                _ => {}
+            }
         }
     }
 
@@ -231,33 +267,7 @@ impl App {
             self.inbox_wheel(at, delta);
             return;
         }
-        if let Some((popup, start)) = self
-            .hit_rects
-            .slash_popup
-            .filter(|(area, _)| area.contains(at))
-        {
-            if matches!(kind, MouseEventKind::Down(Left)) || wheel.is_some() {
-                let count = match self.at_matches() {
-                    Some((_, _, AtState::Ready(matches))) => matches.len(),
-                    Some(_) => 0,
-                    None => self.slash_matches().map_or(0, |m| m.len()),
-                };
-                if let Some(delta) = wheel.map(isize::signum) {
-                    // Even a one-row popup must be able to reach every match.
-                    let last = count.saturating_sub(1);
-                    let index = self.popup.slash_index.min(last);
-                    if index.saturating_add_signed(delta).min(last) != index {
-                        self.step_popup(delta, count);
-                    }
-                } else {
-                    let row = y.saturating_sub(popup.y + 1) as usize;
-                    if row < popup.height.saturating_sub(2) as usize && start + row < count {
-                        self.popup.slash_index = start + row;
-                        self.popup.slash_chosen = true;
-                    }
-                }
-                self.dirty = true;
-            }
+        if self.completion_popup_mouse(kind, at) {
             return;
         }
         match kind {
@@ -307,14 +317,45 @@ impl App {
                     if delta < 0 {
                         self.scroll_up(delta.unsigned_abs());
                     } else {
-                        self.project_layout_only();
-                        self.transcript.view.scroll =
-                            self.transcript.view.scroll.saturating_add_signed(delta);
+                        self.scroll_down(delta as usize);
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    pub(super) fn completion_popup_mouse(&mut self, kind: MouseEventKind, at: Position) -> bool {
+        let Some((popup, start)) = self
+            .hit_rects
+            .slash_popup
+            .filter(|(area, _)| area.contains(at))
+        else {
+            return false;
+        };
+        let wheel = wheel_delta(kind);
+        if matches!(kind, MouseEventKind::Down(Left)) || wheel.is_some() {
+            let count = match self.at_matches() {
+                Some((_, _, AtState::Ready(matches))) => matches.len(),
+                Some(_) => 0,
+                None => self.slash_matches().map_or(0, |m| m.len()),
+            };
+            if let Some(delta) = wheel.map(isize::signum) {
+                let last = count.saturating_sub(1);
+                let index = self.popup.slash_index.min(last);
+                if index.saturating_add_signed(delta).min(last) != index {
+                    self.step_popup(delta, count);
+                }
+            } else if at.y > popup.y || self.project_prompt_root().is_none() {
+                let row = usize::from(at.y.saturating_sub(popup.y + 1));
+                if row < usize::from(popup.height.saturating_sub(2)) && start + row < count {
+                    self.popup.slash_index = start + row;
+                    self.popup.slash_chosen = true;
+                }
+            }
+            self.dirty = true;
+        }
+        true
     }
 
     /// Drag/release is captured even outside the transcript, never activating another pane.
@@ -406,6 +447,24 @@ impl App {
                 .contains(Position::new(x, y))
     }
 
+    pub(super) fn scroll_down(&mut self, rows: usize) {
+        self.project_layout_only();
+        let view = &mut self.transcript.view;
+        // While backing out of a short tail, allow a return to the heading,
+        // but never scroll farther into blank space.
+        let bottom = self.transcript.previous_max;
+        let limit = if view.scroll > bottom {
+            view.focused_row().unwrap_or(view.scroll).max(view.scroll)
+        } else {
+            bottom
+        };
+        if view.scroll < limit || view.scroll == bottom {
+            view.align_heading = false;
+            view.scroll = view.scroll.saturating_add(rows).min(limit);
+        }
+        self.dirty = true;
+    }
+
     /// Scrolling up past the top fetches the preceding page.
     pub(super) fn scroll_up(&mut self, rows: usize) {
         self.project_layout_only();
@@ -417,6 +476,7 @@ impl App {
             self.transcript.older_due = true;
             self.dirty = true;
         }
+        self.transcript.view.align_heading = false;
         self.transcript.view.scroll = self.transcript.view.scroll.saturating_sub(rows);
     }
 }

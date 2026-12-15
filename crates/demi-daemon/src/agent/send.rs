@@ -648,6 +648,11 @@ impl Actor {
                 }
                 disposition = Disposition::Relaunched;
             } else {
+                // A failed writer can still own its connection while stdout
+                // drains. Never take durable held input after stdin closes.
+                if !self.conn.as_ref().is_some_and(Stdio::accepts_input) {
+                    return Err("writer input is closed; wait for it to stop before sending".into());
+                }
                 let runtime = self.runtime();
                 if runtime.compaction_blocks_live_send() {
                     self.queue_for_compaction(prompt.clone())?;

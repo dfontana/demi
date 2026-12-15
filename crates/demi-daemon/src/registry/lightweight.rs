@@ -18,6 +18,9 @@ use crate::{admission::LaunchIntent, util::Result};
 mod tests;
 
 pub(super) const SCHEMA_VERSION: &str = "4";
+// Older daemons must not relaunch a configured lead without checking its
+// exact model selection. Advance only when an override commits.
+pub(super) const OPTIONS_SCHEMA_VERSION: &str = "5";
 pub(crate) const MAX_NAME_BYTES: usize = 160;
 const MAX_AUTO_NAME_COLUMNS: usize = 48;
 
@@ -34,6 +37,14 @@ CREATE TABLE IF NOT EXISTS lightweight_creates(
     lead_id TEXT UNIQUE NOT NULL,
     intent_digest TEXT NOT NULL,
     name TEXT NOT NULL
+);
+-- Only explicit selections enter this additive ledger. The original digest
+-- remains text-only for opening reserve/recovery and for v0.0.4 receipts.
+CREATE TABLE IF NOT EXISTS lightweight_create_options(
+    operation_id TEXT PRIMARY KEY NOT NULL REFERENCES lightweight_creates(operation_id),
+    model TEXT,
+    thinking TEXT,
+    CHECK (model IS NOT NULL OR thinking IS NOT NULL)
 );
 ";
 
@@ -126,13 +137,34 @@ fn automatic_name(c: &Connection, prompt: &str) -> Write<String> {
     unreachable!("a registry cannot contain every numeric suffix")
 }
 
-fn receipt_on(
-    c: &Connection,
-    operation_id: &str,
-) -> rusqlite::Result<Option<(ProjectCreated, String)>> {
-    c.query_row("SELECT director_id,lead_id,name,intent_digest FROM lightweight_creates WHERE operation_id=?1", [operation_id], |r| {
-        Ok((ProjectCreated { director_id: AgentId(r.get(0)?), lead_id: AgentId(r.get(1)?), operation_id: operation_id.to_owned(), name: r.get(2)? }, r.get(3)?))
-    }).optional()
+struct CreateReceipt {
+    created: ProjectCreated,
+    digest: String,
+    model: Option<String>,
+    thinking: Option<String>,
+}
+
+fn receipt_on(c: &Connection, operation_id: &str) -> rusqlite::Result<Option<CreateReceipt>> {
+    c.query_row(
+        "SELECT c.director_id,c.lead_id,c.name,c.intent_digest,o.model,o.thinking
+         FROM lightweight_creates c LEFT JOIN lightweight_create_options o USING(operation_id)
+         WHERE c.operation_id=?1",
+        [operation_id],
+        |r| {
+            Ok(CreateReceipt {
+                created: ProjectCreated {
+                    director_id: AgentId(r.get(0)?),
+                    lead_id: AgentId(r.get(1)?),
+                    operation_id: operation_id.to_owned(),
+                    name: r.get(2)?,
+                },
+                digest: r.get(3)?,
+                model: r.get(4)?,
+                thinking: r.get(5)?,
+            })
+        },
+    )
+    .optional()
 }
 
 fn replay_on(
@@ -140,13 +172,17 @@ fn replay_on(
     p: &ProjectCreateParams,
     digest: &str,
 ) -> Write<Option<ProjectCreated>> {
-    let Some((receipt, expected)) = receipt_on(c, &p.operation_id)? else {
+    let Some(receipt) = receipt_on(c, &p.operation_id)? else {
         return Ok(None);
     };
-    if receipt.director_id != p.director_id || expected != digest {
+    if receipt.created.director_id != p.director_id
+        || receipt.digest != digest
+        || receipt.model != p.model
+        || receipt.thinking != p.thinking
+    {
         return Err("project create operation belongs to a different intent".into());
     }
-    Ok(Some(receipt))
+    Ok(Some(receipt.created))
 }
 
 fn intent_digest(p: &ProjectCreateParams) -> String {
@@ -168,9 +204,63 @@ impl Registry {
     ) -> Result<Option<ProjectCreated>> {
         self.with(|c| {
             Ok(receipt_on(c, &p.operation_id)?
-                .map(|(receipt, _)| receipt)
+                .map(|receipt| receipt.created)
                 .filter(|receipt| receipt.director_id == p.director_id))
         })
+    }
+
+    /// Missing means a legacy/default launch. A record indicates explicit
+    /// options; its bool says whether an exact model must be confirmed. The
+    /// distinction survives a refused writer generation and director drift.
+    pub(crate) fn explicit_project_model_check(&self, lead: &AgentId) -> Result<Option<bool>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT o.model IS NOT NULL FROM lightweight_creates c
+                 JOIN lightweight_create_options o USING(operation_id) WHERE c.lead_id=?1",
+                [&lead.0],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    /// Preserve the director's chosen native model by default, not a
+    /// different provider the restricted writer might choose when discovery
+    /// is turned off. This is recorded metadata: never query or wake it.
+    pub(crate) fn lightweight_default_model(&self, root: &AgentRecord) -> Option<String> {
+        root.spec.model.clone().or_else(|| {
+            (root.lifecycle == demi_protocol::agent::Lifecycle::Running)
+                .then(|| self.reported_model(&root.id))
+                .flatten()
+                .filter(|s| {
+                    s.split_once('/')
+                        .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
+                        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+                })
+        })
+    }
+
+    /// Reuse exact registered tree membership and the daemon's last native
+    /// reports. No model lookup, profile activation or session file scan.
+    pub(crate) fn lightweight_model_hints(&self, root: &AgentRecord) -> Result<Vec<String>> {
+        use demi_protocol::project::valid_project_model;
+        let candidates: Vec<AgentRecord> = self.with(|c| {
+            let mut stmt = c.prepare(
+                "WITH RECURSIVE branch(id) AS (
+                    SELECT ?1 UNION SELECT agents.id FROM agents JOIN branch ON agents.parent_id=branch.id
+                 ) SELECT agents.* FROM agents JOIN branch USING(id) ORDER BY agents.created_at DESC, agents.id",
+            )?;
+            stmt.query_map([&root.id.0], AgentRecord::from_row)?.collect()
+        })?;
+        let mut unique = std::collections::BTreeSet::new();
+        Ok(candidates
+            .into_iter()
+            .filter(|a| a.harness == root.harness)
+            .flat_map(|a| [self.reported_model(&a.id), a.model, a.spec.model])
+            .flatten()
+            .filter(|model| valid_project_model(model) && unique.insert(model.clone()))
+            .take(128)
+            .collect())
     }
 
     pub(crate) fn insert_lightweight_project(
@@ -193,17 +283,11 @@ impl Registry {
             if max_depth.is_some_and(|max| lead.depth > max) {
                 return Err("maximum dispatch depth exceeded (a project lead requires depth 1)".into());
             }
-            // Preserve the director's chosen native model, not a different
-            // provider the restricted writer might choose after discovery is
-            // turned off. Never query or wake the director for this hint.
-            lead.spec.model = root.spec.model.or_else(|| {
-                (root.lifecycle == demi_protocol::agent::Lifecycle::Running)
-                    .then(|| self.reported_model(&root.id)).flatten()
-                    .filter(|selection| selection.split_once('/').is_some_and(|(provider, model)|
-                        !provider.is_empty() && !model.is_empty() && !selection.chars().any(|c| c.is_control() || c.is_whitespace())))
-            }).or_else(|| lead.spec.model.take());
+            lead.spec.model = p.model.clone().or_else(|| self.lightweight_default_model(&root))
+                .or_else(|| lead.spec.model.take());
             lead.model.clone_from(&lead.spec.model);
-            lead.spec.thinking = root.spec.thinking.or_else(|| lead.spec.thinking.take());
+            lead.spec.thinking = p.thinking.clone().or(root.spec.thinking)
+                .or_else(|| lead.spec.thinking.take());
             let name = automatic_name(tx, &p.text)?;
             lead.name = name.clone();
             lead.spec.name = Some(name.clone());
@@ -212,7 +296,12 @@ impl Registry {
             tx.execute("INSERT INTO project_authority(lead_id,director_id,revision,held) VALUES(?1,?2,1,1)", params![lead.id.0, p.director_id.0])?;
             tx.execute("INSERT INTO lightweight_leads(lead_id,name_revision) VALUES(?1,1)", [&lead.id.0])?;
             tx.execute("INSERT INTO lightweight_creates(operation_id,director_id,lead_id,intent_digest,name) VALUES(?1,?2,?3,?4,?5)", params![p.operation_id, p.director_id.0, lead.id.0, digest, name])?;
-            tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value<>?1", [SCHEMA_VERSION])?;
+            if p.model.is_some() || p.thinking.is_some() {
+                tx.execute("INSERT INTO lightweight_create_options(operation_id,model,thinking) VALUES(?1,?2,?3)", params![p.operation_id, p.model, p.thinking])?;
+                tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value<>?1", [OPTIONS_SCHEMA_VERSION])?;
+            } else {
+                tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value IN (?2,?3)", params![SCHEMA_VERSION, super::SCHEMA_VERSION, super::authority::SCHEMA_VERSION])?;
+            }
             Ok((ProjectCreated { director_id: p.director_id.clone(), lead_id: lead.id.clone(), operation_id: p.operation_id.clone(), name }, true))
         })
     }

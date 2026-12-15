@@ -13,7 +13,9 @@ use demi_protocol::envelope::format_agent_message;
 use demi_protocol::ids::AgentId;
 use serde_json::{Value, json};
 
-use crate::common::{BIN, Client, PiGate, World, ensure_director, pi_text_exchange, sql, wait};
+use crate::common::{
+    BIN, Client, PiGate, World, ensure_director, pi_model_telemetry, pi_text_exchange, sql, wait,
+};
 
 const LOADOUT: &str = r#"
 [defaults]
@@ -187,23 +189,66 @@ fn settled(owner: &mut Client, agent: &str, turn: u32, text: &str) -> Value {
     result
 }
 
-fn model_inputs(world: &World, id: &str, generation: u32) -> Vec<Value> {
+fn native_journal(world: &World, id: &str, generation: u32) -> Vec<(bool, Value)> {
     fs::read_to_string(world.agent_dir(id).join(format!("events.{generation}.log")))
         .unwrap()
-        .lines()
+        // A live writer may still be appending the last record.
+        .split_inclusive('\n')
+        .take_while(|line| line.ends_with('\n'))
         .filter_map(|line| {
-            let fields: Vec<_> = line.splitn(4, '\t').collect();
-            if fields.get(1) != Some(&"i") {
-                return None;
-            }
-            let value: Value = serde_json::from_str(fields[3]).unwrap();
-            matches!(
-                value["type"].as_str(),
-                Some("prompt" | "steer" | "follow_up")
-            )
+            let mut fields = line.splitn(4, '\t');
+            let incoming = match fields.nth(1)? {
+                "i" => true,
+                "o" => false,
+                _ => return None,
+            };
+            Some((incoming, serde_json::from_str(fields.nth(1)?).unwrap()))
+        })
+        .collect()
+}
+
+fn model_inputs(world: &World, id: &str, generation: u32) -> Vec<Value> {
+    native_journal(world, id, generation)
+        .into_iter()
+        .filter_map(|(incoming, value)| {
+            (incoming
+                && matches!(
+                    value["type"].as_str(),
+                    Some("prompt" | "steer" | "follow_up")
+                ))
             .then_some(value)
         })
         .collect()
+}
+
+fn check_model_probe_before_prompt(world: &World, lead: &str, actual: &str) {
+    let frames = native_journal(world, lead, 1);
+    let (provider, model_id) = actual.split_once('/').unwrap();
+    let probe = frames
+        .iter()
+        .position(|(incoming, frame)| {
+            *incoming && frame["type"] == "get_state" && frame["id"].is_string()
+        })
+        .expect("the writer must receive a correlated state probe");
+    let reply = frames
+        .iter()
+        .position(|(incoming, frame)| {
+            !incoming
+                && frame["command"] == "get_state"
+                && frame["id"] == frames[probe].1["id"]
+                && frame["data"]["model"] == json!({"provider":provider,"id":model_id})
+        })
+        .expect("the same writer must report its actual exact identity");
+    assert!(probe < reply);
+    if let Some(first_prompt) = frames
+        .iter()
+        .position(|(incoming, frame)| *incoming && frame["type"] == "prompt")
+    {
+        assert!(
+            reply < first_prompt,
+            "prompt was journaled before verification"
+        );
+    }
 }
 
 #[test]
@@ -408,6 +453,99 @@ fn owner_creation_is_atomic_exact_and_durable_without_replaying_discussion() {
         another
     );
     assert_eq!(sql(&world, version), json!([["4"]]));
+}
+
+#[test]
+fn explicit_project_model_requires_the_exact_reported_provider_before_the_opening() {
+    const MODEL: &str = "fixture-choice/planning/v1";
+    const TEXT: &str = "  Plan the release\n\nKeep both sign-offs.  ";
+    const REPLY: &str = "Both sign-offs kept.";
+    const VERSION: &str = "SELECT value FROM meta WHERE key='schema_version'";
+
+    // The fake can either attest the exact pair or report the same model ID
+    // from a different provider. Thinking is intentionally clamped by Pi.
+    for actual in [MODEL, "other-provider/planning/v1"] {
+        let mut world = world("");
+        let mut owner = world.client();
+        let root = ensure_director(&mut owner);
+        let initial = launch(&world, &root, 1);
+        let matches = actual == MODEL;
+        let reusable = pi_model_telemetry(actual, "medium");
+        world.scripted(json!({"reusable": reusable, "cases": []}));
+        if matches {
+            world.expect_prompt(TEXT, REPLY);
+        }
+        let mut params = create_params(&root, 25, TEXT);
+        params["model"] = json!(MODEL);
+        params["thinking"] = json!("high");
+        let query = status_params(&root, 25);
+        let receipt = owner.ok(PROJECT_CREATE, params.clone());
+        let lead = id(&receipt, "leadId");
+        assert_eq!(receipt["directorId"], root);
+        assert_eq!(owner.ok(PROJECT_CREATE_STATUS, query.clone()), receipt);
+        assert_eq!(owner.ok(PROJECT_CREATE, params.clone()), receipt);
+        for (field, changed) in [("model", "other-provider/planning/v1"), ("thinking", "off")] {
+            let mut different = params.clone();
+            different[field] = json!(changed);
+            reject(&mut owner, PROJECT_CREATE, different);
+        }
+        assert_eq!(sql(&world, VERSION), json!([["5"]]));
+
+        let born = launch(&world, &lead, 1);
+        assert_discussion(&born, &root);
+        assert_eq!(arg(&born, "--model").as_deref(), Some(MODEL));
+        assert_eq!(arg(&born, "--thinking").as_deref(), Some("high"));
+        assert_ne!(arg(&initial, "--model").as_deref(), Some(MODEL));
+        assert_ne!(arg(&initial, "--thinking").as_deref(), Some("high"));
+        if matches {
+            settled(&mut owner, &lead, 1, REPLY);
+            owner.ok(AGENTS_STOP, json!({"id":lead,"mode":"park"}));
+            world.assert_script_exit(&lead, 1);
+            let inputs = model_inputs(&world, &lead, 1);
+            assert_eq!(inputs.len(), 1, "{inputs:?}");
+            assert_eq!(inputs[0]["message"], TEXT);
+        } else {
+            // A different provider is not a delivery. Recover only the
+            // advertised unwritten batch; neither recovery nor an identical
+            // create/status check starts another writer or replays that text.
+            let failed = world.until(
+                receipt["name"].as_str().unwrap(),
+                "dormant with held input",
+                |row| row["lifecycle"]["state"] == "failed" && row["heldRecovery"].is_string(),
+            );
+            assert_eq!(failed["held"], 1);
+            let reason = failed["lifecycle"]["message"].as_str().unwrap();
+            assert!(
+                reason.contains(MODEL) && reason.contains(actual),
+                "{reason}"
+            );
+            assert!(model_inputs(&world, &lead, 1).is_empty());
+            let recovery = json!({
+                "id":lead,
+                "authority":{"leadId":lead,"revision":authority(&mut owner, &lead)["revision"]},
+                "expectedHeldRecovery":failed["heldRecovery"]
+            });
+            let returned = owner.ok(PROJECT_RECOVER_HELD, recovery.clone());
+            assert_eq!(returned["cleared"], json!([TEXT]));
+            assert_eq!(owner.ok(PROJECT_RECOVER_HELD_STATUS, recovery), returned);
+            let recovered = owner.row(&lead);
+            assert_eq!(recovered["held"].as_u64().unwrap_or_default(), 0);
+            assert!(recovered["heldRecovery"].is_null());
+        }
+        check_model_probe_before_prompt(&world, &lead, actual);
+        assert!(model_inputs(&world, &root, 1).is_empty());
+        assert!(!launch_receipt(&world, &root, 2).exists());
+
+        world.restart();
+        let mut owner = world.client();
+        assert_eq!(owner.ok(PROJECT_CREATE_STATUS, query), receipt);
+        assert_eq!(owner.ok(PROJECT_CREATE, params), receipt);
+        assert_eq!(
+            owner.ok(AGENTS_LIST, json!({})).as_array().unwrap().len(),
+            2
+        );
+        assert!(!launch_receipt(&world, &lead, 2).exists());
+    }
 }
 
 fn isolated(repo: &Path, task: &str, base: &str) -> Value {

@@ -10,6 +10,22 @@ use crate::ids::{AgentId, DeliveryId};
 pub const CAPABILITY: &str = "project.lead-replies.v1";
 pub const HISTORY_CAPABILITY: &str = "project.lead-reply-history.v1";
 pub const LIGHTWEIGHT_PROJECTS_CAPABILITY: &str = "project.lightweight.v1";
+pub const PROJECT_LAUNCH_OPTIONS_CAPABILITY: &str = "project.launch-options.v1";
+
+/// A literal provider and model ID, not a Pi pattern or a CLI flag. Model
+/// IDs may themselves contain slashes (for example on hosted routers).
+/// This checks syntax only: only the actual writer can confirm selection.
+pub fn valid_project_model(value: &str) -> bool {
+    fn component(s: &str, extra: &[u8]) -> bool {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+    }
+    value.len() <= 256
+        && value.split_once('/').is_some_and(|(provider, id)| {
+            component(provider, b"-_.") && id.split('/').all(|part| component(part, b"-_.:@+"))
+        })
+}
 
 /// Create a direct lead under the exact selected director. Opening a draft
 /// is entirely local; only its first explicit ordinary prompt reaches here.
@@ -20,6 +36,36 @@ pub struct ProjectCreateParams {
     /// Fresh client-generated ULID. Never reuse it for a different intent.
     pub operation_id: String,
     pub text: String,
+    /// Explicit provider/id for the new restricted writer only. Requires the
+    /// launch-options capability. Absent keeps the daemon's normal default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Explicit launch thinking level. Absent keeps the normal default; the
+    /// harness can clamp even an explicitly requested level to its model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+}
+
+/// Inspect local defaults for the exact draft recipient without opening a writer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectLaunchOptionsParams {
+    pub director_id: AgentId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectLaunchOptions {
+    /// What the daemon would pass absent an override at the time of this read.
+    /// Missing means no daemon selection, not an inferred harness default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking: Option<String>,
+    /// Previously recorded or configured exact IDs, not an availability list.
+    pub observed_models: Vec<String>,
+    /// Launch syntax supported by the adapter, not this model's live scope.
+    pub thinking_levels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -107,6 +153,59 @@ pub struct LeadReplyHistoryItem {
     #[serde(flatten)]
     pub reply: LeadReply,
     pub seen: bool,
+}
+
+#[cfg(test)]
+mod launch_options_tests {
+    use super::*;
+    use serde_json::{from_value, json, to_value};
+
+    #[test]
+    fn legacy_create_shape_is_unchanged_and_overrides_are_explicit() {
+        let mut wire = json!({"directorId":"root", "operationId":"op", "text":"  exact\n"});
+        let legacy: ProjectCreateParams = from_value(wire.clone()).unwrap();
+        assert_eq!(
+            (legacy.model.as_ref(), legacy.thinking.as_ref()),
+            (None, None)
+        );
+        assert_eq!(to_value(legacy).unwrap(), wire);
+        wire["model"] = json!("router/family/version:variant");
+        wire["thinking"] = json!("off");
+        let explicit: ProjectCreateParams = from_value(wire.clone()).unwrap();
+        assert_eq!(to_value(explicit).unwrap(), wire);
+        wire["workspace"] = json!({"kind":"shared"});
+        assert!(from_value::<ProjectCreateParams>(wire).is_err());
+    }
+
+    #[test]
+    fn only_literal_model_ids_are_candidates() {
+        for allowed in [
+            "provider/model",
+            "router/provider/family-v1:variant",
+            "p/family@20250101",
+        ] {
+            assert!(valid_project_model(allowed), "{allowed:?}");
+        }
+        for invalid in [
+            "",
+            "bare",
+            "/model",
+            "provider/",
+            "router/a//b",
+            "--provider/model",
+            "router/-model",
+            "provider/model *",
+            "provider/family*",
+            "provider/model\n--tool",
+            "provider/family\u{202e}",
+        ] {
+            assert!(!valid_project_model(invalid), "{invalid:?}");
+        }
+        assert!(!valid_project_model(&format!(
+            "provider/{}",
+            "a".repeat(256)
+        )));
+    }
 }
 
 /// `project.leadReplyHistory` returns tracked replies newest first, including

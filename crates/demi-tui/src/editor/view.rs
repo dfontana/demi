@@ -117,7 +117,9 @@ fn mode_line(editor: &Editor) -> Line<'static> {
         Mode::Select => theme::EDITOR_SELECT_MODE,
     };
     match editor.prompt() {
-        Some(prompt) => Line::from(format!(" s/ {prompt}█ ")).left_aligned(),
+        Some(prompt) => {
+            Line::from(format!(" s/ {}█ ", crate::literal::safe_inline(prompt))).left_aligned()
+        }
         None => Line::styled(format!(" {label} "), label_style).right_aligned(),
     }
 }

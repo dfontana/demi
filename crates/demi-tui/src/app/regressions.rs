@@ -3405,6 +3405,7 @@ fn transcript_ignores_page_keys_and_retains_row_scrolling() {
     let mut app = app();
     app.focus = Focus::Transcript;
     app.transcript.view.scroll = 10;
+    app.transcript.previous_max = 20;
     for event in [
         code(CrosstermKeyCode::PageUp),
         code(CrosstermKeyCode::PageDown),

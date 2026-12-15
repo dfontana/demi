@@ -9,9 +9,13 @@ use demi_protocol::project::{
 };
 
 use super::*;
-use crate::app::InputOwner;
+use crate::app::{InputOwner, PickerKind};
+
+mod launch;
+
 use crate::app::host::{DeskRead, DeskReadResult};
 use crate::editor::{self, Editor, Outcome, StashedPrompt, SubmitKind};
+pub(in crate::app) use launch::project_draft_slash;
 
 // Local recovery only: never persist this private text or grow a second log.
 const FIRST_PROMPT_COPIES: usize = 32;
@@ -21,18 +25,40 @@ pub(super) struct Projects {
     supported: bool,
     visit: u64,
     drafts: HashMap<AgentId, Draft>,
-    first_prompts: VecDeque<(ProjectCreated, String)>,
+    first_prompts: VecDeque<FirstPromptCopy>,
     rename: Editor,
     renaming: Option<(ProjectRenameParams, u64)>,
     status_due: Option<ProjectCreateStatusParams>,
+    launch_options: launch::OptionsRead,
 }
 
 #[derive(Default)]
 struct Draft {
     editor: Editor,
-    stash: Option<StashedPrompt>,
+    revision: u64,
+    stash: Option<(StashedPrompt, LaunchChoice)>,
+    launch: LaunchChoice,
     attempt: Option<Attempt>,
     error: Option<(&'static str, String)>,
+    feedback: Option<(Severity, String)>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct LaunchChoice {
+    model: Option<String>,
+    thinking: Option<String>,
+}
+
+impl LaunchChoice {
+    fn inherits(&self) -> bool {
+        self.model.is_none() && self.thinking.is_none()
+    }
+}
+
+struct FirstPromptCopy {
+    receipt: ProjectCreated,
+    text: String,
+    launch: LaunchChoice,
 }
 
 enum Attempt {
@@ -50,7 +76,7 @@ pub(super) struct PromptAction {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Intent {
-    Send(String),
+    Send(String, LaunchChoice, u64),
     Check(String),
     Open(AgentId, String),
     Rename(AgentId, u64, String),
@@ -100,6 +126,8 @@ impl App {
         };
         self.desk_open(Page::NewProject, None, top_desk);
         if self.project_prompt_root() == Some(&root) {
+            self.dismiss_pickers();
+            self.reset_project_completion();
             let draft = self.desk.lightweight.drafts.entry(root).or_default();
             if draft.attempt.is_none() {
                 enter_insert(&mut draft.editor);
@@ -107,10 +135,56 @@ impl App {
         }
     }
 
-    fn project_prompt_root(&self) -> Option<&AgentId> {
+    pub(in crate::app) fn project_prompt_root(&self) -> Option<&AgentId> {
         (self.desk_is_open() && self.desk.page() == Some(&Page::NewProject))
             .then_some(self.desk.root.as_ref())
             .flatten()
+    }
+
+    pub(in crate::app) fn project_draft_editor(&self) -> Option<(&Editor, u64)> {
+        let draft = self
+            .desk
+            .lightweight
+            .drafts
+            .get(self.project_prompt_root()?)?;
+        draft
+            .attempt
+            .is_none()
+            .then_some((&draft.editor, draft.revision))
+    }
+
+    pub(in crate::app) fn project_draft_edit(&mut self, edit: impl FnOnce(&mut Editor)) {
+        let Some(root) = self.project_prompt_root().cloned() else {
+            return;
+        };
+        if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root)
+            && draft.attempt.is_none()
+        {
+            edit(&mut draft.editor);
+            draft.revision += 1;
+            draft.feedback = None;
+            self.reset_popup_choice();
+            self.dirty = true;
+        }
+    }
+
+    fn project_draft_feedback(&mut self, severity: Severity, text: impl Into<String>) {
+        let text = text.into();
+        if let Some(root) = self.project_prompt_root().cloned()
+            && let Some(draft) = self.desk.lightweight.drafts.get_mut(&root)
+            && draft.attempt.is_none()
+        {
+            draft.feedback = Some((severity, text.clone()));
+        }
+        self.notice(severity, text);
+    }
+
+    fn reset_project_completion(&mut self) {
+        self.reset_popup_choice();
+        self.popup.at_dismissed = None;
+        self.popup.path_tab_wait = None;
+        self.popup.listings.clear();
+        self.popup.at_ranked = None;
     }
 
     pub(in crate::app) fn project_prompt_page(&self) -> bool {
@@ -124,15 +198,20 @@ impl App {
     pub(super) fn leave_project_prompt_page(&mut self) {
         match self.desk.page() {
             Some(Page::NewProject) => {
+                self.reset_project_completion();
+                self.dismiss_pickers();
+                self.desk.lightweight.launch_options.clear();
                 if let Some(root) = &self.desk.root
                     && let Some(draft) = self.desk.lightweight.drafts.get_mut(root)
                 {
+                    draft.feedback = None;
                     if let Some(Attempt::Created(_, auto_visit)) = draft.attempt.as_mut() {
                         *auto_visit = None;
                     }
                     if draft.attempt.is_none()
                         && draft.stash.is_none()
                         && draft.editor.text().is_empty()
+                        && draft.launch.inherits()
                     {
                         self.desk.lightweight.drafts.remove(root);
                     }
@@ -158,7 +237,11 @@ impl App {
                 attempt: Some(Attempt::Created(..)),
                 ..
             }) => "n open project",
-            Some(draft) if !draft.editor.text().is_empty() || draft.stash.is_some() => {
+            Some(draft)
+                if !draft.editor.text().is_empty()
+                    || draft.stash.is_some()
+                    || !draft.launch.inherits() =>
+            {
                 "n resume project draft"
             }
             _ => "n new project",
@@ -196,9 +279,10 @@ impl App {
             .drafts
             .get_mut(&root)
             .expect("scope has draft");
-        let (severity, message) = if draft.editor.text().is_empty() {
-            if let Some(stash) = draft.stash.take() {
+        let (severity, message) = if draft.editor.text().is_empty() && draft.launch.inherits() {
+            if let Some((stash, launch)) = draft.stash.take() {
                 draft.editor.restore_prompt(stash);
+                draft.launch = launch;
                 (Severity::Info, "Project draft restored")
             } else {
                 (Severity::Info, "Nothing to stash")
@@ -206,22 +290,31 @@ impl App {
         } else if draft.stash.is_some() {
             (
                 Severity::Warning,
-                "Both drafts kept · restore into an empty editor",
+                "Both drafts kept · restore into an empty draft with inherited options",
             )
         } else {
-            draft.stash = draft.editor.stash_prompt();
-            (Severity::Info, "Project draft stashed")
+            if let Some(prompt) = draft.editor.stash_prompt() {
+                draft.stash = Some((prompt, std::mem::take(&mut draft.launch)));
+                (Severity::Info, "Project draft stashed")
+            } else {
+                (Severity::Info, "No prompt to stash · launch choices kept")
+            }
         };
-        self.notice(severity, message);
+        draft.revision += 1;
+        self.reset_project_completion();
+        self.project_draft_feedback(severity, message);
+    }
+
+    pub(in crate::app) fn cancel_project_prompt_pointer(&mut self) {
+        if self.project_prompt_page() {
+            self.desk.press = None;
+        }
     }
 
     pub(in crate::app) fn project_prompt_paste(&mut self, text: &str) -> bool {
-        if let Some(root) = self.project_prompt_root().cloned() {
-            if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root)
-                && draft.attempt.is_none()
-            {
-                draft.editor.paste(text);
-            }
+        self.cancel_project_prompt_pointer();
+        if self.project_prompt_root().is_some() {
+            self.project_draft_edit(|editor| editor.paste(text));
         } else if self.project_prompt_page() {
             if self.desk.lightweight.renaming.is_none() {
                 self.desk.lightweight.rename.paste(
@@ -259,8 +352,19 @@ impl App {
                 Some((
                     "New project",
                     &[
-                        ("Enter", "Send to start a project"),
-                        ("Ctrl+j", "Newline"),
+                        ("Enter", "Send to start this project"),
+                        ("Ctrl+j / Shift+Enter", "Newline · local Helix editing"),
+                        ("Ctrl+g", "Open the local $EDITOR"),
+                        (
+                            "/model · /thinking",
+                            "Choose launch preferences, not live settings",
+                        ),
+                        ("… inherit", "Clear a draft override, even offline"),
+                        (
+                            "Space c m/t",
+                            "Choose model/thinking without altering the prompt",
+                        ),
+                        ("@path", "Complete from the TUI launch folder"),
                         ("Esc", "Normal, then back · draft kept"),
                         ("Space c s", "Stash / restore in Normal"),
                         ("Space q", "Quit TUI in Normal"),
@@ -285,7 +389,7 @@ impl App {
             Page::NewProject => {
                 let draft = self.desk.lightweight.drafts.get(root)?;
                 match &draft.attempt {
-                    None => Intent::Send(draft.editor.text()),
+                    None => Intent::Send(draft.editor.text(), draft.launch.clone(), draft.revision),
                     Some(Attempt::Held(key, None)) => Intent::Check(key.operation_id.clone()),
                     Some(Attempt::Created(created, _)) => {
                         Intent::Open(created.lead_id.clone(), created.operation_id.clone())
@@ -316,25 +420,47 @@ impl App {
             );
             return;
         }
+        let send_painted =
+            self.desk.hits.iter().any(
+                |hit| matches!(&hit.action, Action::ProjectPrompt(painted) if painted == &action),
+            );
         let root = action.root;
         match action.intent {
-            Intent::Send(text) => {
+            Intent::Send(text, launch, _) => {
                 if text.trim().is_empty() {
                     return;
                 }
                 if text.len() > demi_protocol::topics::MAX_TOPIC_TEXT_BYTES
                     || text.trim_start().starts_with('!')
                 {
-                    self.notice(
+                    self.project_draft_feedback(
                         Severity::Warning,
                         "Use a prompt of at most 64 KiB, not a shell command · draft kept",
                     );
                     return;
                 }
-                // Do not invoke a slash command or assume a slash-prefixed
-                // token is one. The daemon knows its configured harness's catalog.
+                if self.run_project_slash(&text) {
+                    return;
+                }
+                if !launch.inherits() && !self.project_launch_options_supported() {
+                    self.project_draft_feedback(
+                        Severity::Warning,
+                        "Explicit launch choices unavailable · draft kept; nothing sent",
+                    );
+                    return;
+                }
                 if !self.project_start_online(&root) {
-                    self.notice(Severity::Warning, "Project start unavailable · draft kept");
+                    self.project_draft_feedback(
+                        Severity::Warning,
+                        "Project start unavailable · draft kept",
+                    );
+                    return;
+                }
+                if !send_painted {
+                    self.project_draft_feedback(
+                        Severity::Warning,
+                        "Project send not visible · review the draft and press Enter again",
+                    );
                     return;
                 }
                 let operation_id = match crate::operation_id::new_id() {
@@ -352,6 +478,8 @@ impl App {
                     director_id: root.clone(),
                     operation_id: key.operation_id.clone(),
                     text,
+                    model: launch.model,
+                    thinking: launch.thinking,
                 };
                 if self.queue(Work::ProjectCreate(params)) {
                     let draft = self
@@ -362,6 +490,7 @@ impl App {
                         .expect("action has draft");
                     draft.attempt = Some(Attempt::Waiting(key, action.visit));
                     draft.error = None;
+                    draft.feedback = None;
                 }
             }
             Intent::Check(operation_id) => {
@@ -426,7 +555,7 @@ impl App {
         }
     }
 
-    pub(super) fn project_prompt_key(&mut self, key: KeyEvent) -> bool {
+    pub(super) fn project_prompt_key(&mut self, key: KeyEvent, worker: Option<&Worker>) -> bool {
         if !self.project_prompt_page() {
             return false;
         }
@@ -447,22 +576,37 @@ impl App {
             return true;
         }
         let root = self.project_prompt_root().cloned();
-        let editor = if let Some(root) = root {
+        if self.project_draft_editor().is_some() && self.route_project_completion(key) {
+            return true;
+        }
+        let result = if let Some(draft) = root.as_ref().and_then(|root| {
             self.desk
                 .lightweight
                 .drafts
-                .get_mut(&root)
+                .get_mut(root)
                 .filter(|d| d.attempt.is_none())
-                .map(|d| &mut d.editor)
-        } else {
-            self.desk
-                .lightweight
-                .renaming
-                .is_none()
-                .then_some(&mut self.desk.lightweight.rename)
-        };
-        let result = if let Some(editor) = editor {
-            editor.handle_key(key)
+        }) {
+            let before = (
+                draft.editor.text(),
+                draft.editor.cursor_offset(),
+                draft.editor.is_inserting(),
+            );
+            let result = draft.editor.handle_key(key);
+            if (
+                draft.editor.text(),
+                draft.editor.cursor_offset(),
+                draft.editor.is_inserting(),
+            ) != before
+            {
+                draft.revision += 1;
+                if draft.editor.text() != before.0 {
+                    draft.feedback = None;
+                }
+                self.reset_popup_choice();
+            }
+            result
+        } else if root.is_none() && self.desk.lightweight.renaming.is_none() {
+            self.desk.lightweight.rename.handle_key(key)
         } else if press && key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Enter => Outcome::Submit(SubmitKind::Default),
@@ -479,6 +623,9 @@ impl App {
                 }
             }
             Outcome::Escape if press => self.desk_back(),
+            Outcome::ExternalEditor if press && root.is_some() => {
+                self.edit_unsent_project_externally(worker)
+            }
             Outcome::Yank(text) => self.yank(text),
             _ => {}
         }
@@ -486,8 +633,40 @@ impl App {
         true
     }
 
+    fn edit_unsent_project_externally(&mut self, worker: Option<&Worker>) {
+        let Some((root, visit)) = self.project_prompt_stash_scope() else {
+            return;
+        };
+        let Some((editor, revision)) = self.project_draft_editor() else {
+            return;
+        };
+        let original = editor.text();
+        self.redraw_after_external = true;
+        let result = self.run_external_editor(&original, worker);
+        if !self.drain_feed()
+            || self.input_owner() != InputOwner::Desk
+            || self.project_prompt_root() != Some(&root)
+            || self.desk.lightweight.visit != visit
+            || self.project_draft_editor().map(|(_, rev)| rev) != Some(revision)
+        {
+            self.notice(
+                Severity::Warning,
+                "Project context changed · local editor result not applied",
+            );
+            return;
+        }
+        match result {
+            Ok(text) if text != original => {
+                self.project_draft_edit(|editor| editor.set_text(&text))
+            }
+            Ok(_) => {}
+            Err(error) => self.project_draft_feedback(Severity::Error, error),
+        }
+    }
+
     pub(in crate::app) fn project_status_worker_closed(&mut self) {
         self.desk.lightweight.status_due = None;
+        self.desk.lightweight.launch_options.clear();
         for draft in self.desk.lightweight.drafts.values_mut() {
             if let Some(Attempt::Held(_, checking)) = &mut draft.attempt {
                 *checking = None;
@@ -505,9 +684,11 @@ impl App {
 
     pub(in crate::app) fn project_create_dispatchable(&self, params: &ProjectCreateParams) -> bool {
         self.project_start_online(&params.director_id)
+            && ((params.model.is_none() && params.thinking.is_none()) || self.project_launch_options_supported())
             && self.desk.lightweight.drafts.get(&params.director_id).is_some_and(|d| {
                 matches!(&d.attempt, Some(Attempt::Waiting(key, _)) if key.operation_id == params.operation_id)
                     && d.editor.text() == params.text
+                    && d.launch.model == params.model && d.launch.thinking == params.thinking
             })
     }
 
@@ -617,8 +798,13 @@ impl App {
         if copies.len() == FIRST_PROMPT_COPIES {
             copies.pop_front();
         }
-        copies.push_back((created.clone(), draft.editor.text()));
+        copies.push_back(FirstPromptCopy {
+            receipt: created.clone(),
+            text: draft.editor.text(),
+            launch: std::mem::take(&mut draft.launch),
+        });
         draft.editor = Editor::default();
+        draft.revision += 1;
         draft.attempt = Some(Attempt::Created(created, visit));
         self.resolve_project_create_issue(&key.director_id, &key.operation_id);
         // The exact pushed row may have arrived before the receipt or may
@@ -685,31 +871,75 @@ impl App {
         root: &AgentId,
         lead: &AgentId,
     ) -> Option<(&ProjectCreated, &str)> {
-        let (receipt, text) = self
+        let copy = self.project_first_prompt_copy(root, lead)?;
+        Some((&copy.receipt, &copy.text))
+    }
+
+    fn project_first_prompt_copy(
+        &self,
+        root: &AgentId,
+        lead: &AgentId,
+    ) -> Option<&FirstPromptCopy> {
+        let copy = self
             .desk
             .lightweight
             .first_prompts
             .iter()
-            .find(|(receipt, _)| &receipt.lead_id == lead)?;
+            .find(|copy| &copy.receipt.lead_id == lead)?;
+        let receipt = &copy.receipt;
         (&receipt.lead_id == lead
             && &receipt.director_id == root
             && self.desk_verified_lead(root, lead)
             && self
                 .desk_row_agent(lead)
                 .is_some_and(|r| r.lightweight_name_revision.is_some()))
-        .then_some((receipt, text.as_str()))
+        .then_some(copy)
     }
 
     pub(super) fn open_project_first_prompt(&mut self, lead: &AgentId) {
         let Some(root) = self.desk.root.as_ref() else {
             return;
         };
-        let Some((receipt, text)) = self.project_first_prompt(root, lead) else {
+        let Some(copy) = self.project_first_prompt_copy(root, lead) else {
             return;
         };
+        let FirstPromptCopy {
+            receipt,
+            text,
+            launch,
+        } = copy;
         let title = self.agent_name(lead);
+        let launch_details = if launch.inherits() {
+            String::new()
+        } else {
+            let requested_model = launch.model.as_deref().unwrap_or("Inherit");
+            let requested_thinking = launch.thinking.as_deref().unwrap_or("Inherit");
+            let mut details = format!(
+                "\n\nRequested model: {requested_model}\nRequested thinking: {requested_thinking}"
+            );
+            if self.project_start_online(root)
+                && let Some(row) = self.desk_row_agent(lead)
+            {
+                if let Lifecycle::Failed { message } = &row.lifecycle {
+                    details.push_str(&format!("\nLead failed: {}", safe_inline(message)));
+                } else if matches!(row.lifecycle, Lifecycle::Running)
+                    && row.status != demi_protocol::agent::RunStatus::Starting
+                {
+                    // Distinguish the current record from the launch request;
+                    // this is not proof of opening delivery or subsequent use.
+                    let model = row.model.as_deref().unwrap_or("Not recorded");
+                    let thinking = row.thinking.as_deref().unwrap_or("Not recorded");
+                    details.push_str(&format!(
+                        "\nCurrent lead record: {} · {}",
+                        safe_inline(model),
+                        safe_inline(thinking)
+                    ));
+                }
+            }
+            details
+        };
         self.message.open_notice_snapshot(crate::app::message::message_text(&format!(
-            "First prompt for {title}\n\nCreated under {}. This receipt does not confirm delivery. Check the lead’s chat and held input before sending anything again.\n\nOperation ID: {}\n\nLocal read-only copy:\n{text}",
+            "First prompt for {title}\n\nCreated under {}. This receipt does not confirm delivery. Check the lead’s chat and held input before sending anything again.\n\nOperation ID: {}{launch_details}\n\nLocal read-only copy:\n{text}",
             receipt.director_id, receipt.operation_id,
         )));
         self.dirty = true;
@@ -835,7 +1065,7 @@ impl App {
         let mut local = Vec::new();
         for (root, draft) in &self.desk.lightweight.drafts {
             let name = self.desk_agent_label(root, 16);
-            if !draft.editor.text().is_empty() {
+            if !draft.editor.text().is_empty() || !draft.launch.inherits() {
                 local.push((
                     format!("project draft:{}", root.0),
                     format!("{name} · project draft"),
@@ -877,6 +1107,165 @@ impl App {
         keys
     }
 
+    fn draw_unsent_project(&mut self, frame: &mut Frame<'_>, mut area: Rect, root: &AgentId) {
+        let current = self.project_start_online(root);
+        let draft = &self.desk.lightweight.drafts[root];
+        let labels = self.launch_labels(&draft.launch);
+        let action = (self.input_owner() == InputOwner::Desk)
+            .then(|| self.project_prompt_action())
+            .flatten();
+        let stashed = draft.stash.is_some();
+        let has_choice = !draft.launch.inherits();
+        let available = self.project_launch_controls_available();
+        let stale_choices = has_choice && !self.project_launch_options_supported();
+        let (state, style) = if stale_choices {
+            ("Launch choices unavailable · draft kept", theme::ATTENTION)
+        } else if let Some((error, _)) = draft.error.as_ref() {
+            (*error, theme::ATTENTION)
+        } else if !current {
+            ("Offline or refreshing · draft kept", theme::MUTED)
+        } else {
+            ("Unsent · no workspace or session", theme::MUTED)
+        };
+        draw_desk_note(frame, take_rows(&mut area, 1), Line::styled(state, style));
+        if area.height >= 7 {
+            let notice = draft
+                .error
+                .as_ref()
+                .map(|(_, detail)| Line::styled(detail.clone(), theme::ATTENTION));
+            let feedback = draft.feedback.as_ref().map(|(severity, detail)| {
+                let style = match severity {
+                    Severity::Info => theme::MUTED,
+                    Severity::Warning => theme::ATTENTION,
+                    Severity::Error => theme::ERROR,
+                };
+                Line::from(crate::app::surface::literal(detail, style))
+            });
+            for ((kind, label, command), value) in [
+                (PickerKind::Model, "Model", "/model"),
+                (PickerKind::Thinking, "Thinking", "/thinking"),
+            ]
+            .into_iter()
+            .zip(labels)
+            {
+                let row = take_rows(&mut area, 1);
+                let width = usize::from(row.width);
+                let value = if !self.project_launch_options_supported() && !has_choice {
+                    "Inherit · options unavailable".to_owned()
+                } else {
+                    value
+                };
+                let line = Line::from(vec![
+                    Span::styled(format!("{label}: "), theme::ACCENT),
+                    Span::styled(value, theme::OWNER),
+                ]);
+                let command = if available && width > line.width() + command.width() {
+                    command
+                } else {
+                    ""
+                };
+                let mut line = demi_render::wrap::truncate(line, width);
+                if !command.is_empty() {
+                    line.spans.extend([
+                        Span::raw(" ".repeat(width.saturating_sub(line.width() + command.width()))),
+                        Span::styled(command, theme::FOOTER_BADGE),
+                    ]);
+                }
+                draw_desk_note(frame, row, line);
+                if available && width >= label.width() + 3 {
+                    self.desk.hits.push(Hit {
+                        area: row,
+                        action: Action::ProjectLaunch(
+                            root.clone(),
+                            self.desk.lightweight.visit,
+                            kind,
+                        ),
+                    });
+                }
+            }
+            let reset = stale_choices.then(|| {
+                Line::styled(
+                    "Clear with /model inherit or /thinking inherit",
+                    theme::MUTED,
+                )
+            });
+            if let Some(notice) = feedback.or(reset).or(notice)
+                && area.height >= 5
+            {
+                let lines = demi_render::wrap::wrap_line(notice, usize::from(area.width));
+                let rows = lines.len().min(2) as u16;
+                frame.render_widget(Paragraph::new(lines), take_rows(&mut area, rows));
+            }
+        }
+        if area.is_empty() {
+            return;
+        }
+        // Empty transcript, then the same bounded, bottom-fixed editor used
+        // by General. Reserve enough blank space for the shared popup.
+        let width = editor::composer_content_width(area.width);
+        let draft = self
+            .desk
+            .lightweight
+            .drafts
+            .get_mut(root)
+            .expect("editable draft");
+        draft.editor.set_viewport_width(width);
+        let desired = editor::composer_desired_height(
+            &draft.editor,
+            area.width,
+            crate::app::EDITOR_MAX_CONTENT_ROWS,
+        );
+        let mode = editor::composer_mode(&draft.editor);
+        let controls = u16::from(area.height >= 3);
+        let reserve = if area.height >= 8 { 4 } else { 0 };
+        let height = desired
+            .min(area.height.saturating_sub(controls + reserve))
+            .max(1)
+            .min(area.height);
+        let blank_rows = area.height.saturating_sub(height + controls);
+        let transcript = take_rows(&mut area, blank_rows);
+        self.hit_rects.transcript_inner = transcript;
+        let input = take_rows(&mut area, height);
+        self.paint_composer_editor(frame, input, true);
+        if self.input_owner() == InputOwner::Desk
+            && let Some(hint) = self.draw_slash_popup(frame, input, None)
+            && input.height >= 2
+        {
+            draw_desk_note(frame, Rect::new(input.x, input.y, input.width, 1), hint);
+        }
+        if controls != 0 {
+            let width = usize::from(area.width);
+            let button = if current && !stale_choices {
+                "Enter send"
+            } else {
+                ""
+            };
+            let hint = if stashed { " · Stashed" } else { "" };
+            let line = Line::from([mode.spans, vec![Span::styled(hint, theme::ACCENT)]].concat());
+            let action_width = u16::try_from(button.width() + 1).unwrap_or(0);
+            let button_visible =
+                !button.is_empty() && width > line.width() + usize::from(action_width);
+            let left = Rect::new(
+                area.x,
+                area.y,
+                area.width
+                    .saturating_sub(if button_visible { action_width } else { 0 }),
+                1,
+            );
+            draw_desk_note(frame, left, line);
+            if button_visible {
+                self.desk_line(
+                    frame,
+                    Rect::new(left.right(), area.y, action_width, 1),
+                    button,
+                    "",
+                    false,
+                    action.map(Action::ProjectPrompt),
+                );
+            }
+        }
+    }
+
     pub(super) fn draw_project_prompt(
         &mut self,
         frame: &mut Frame<'_>,
@@ -898,6 +1287,10 @@ impl App {
             _ => return,
         };
         self.desk_line(frame, take_rows(&mut area, 1), &info, "", false, None);
+        if self.project_draft_editor().is_some() {
+            self.draw_unsent_project(frame, area, &root);
+            return;
+        }
         let current = self.project_start_online(&root);
         let action = self.project_prompt_action();
         let owns_input = self.input_owner() == InputOwner::Desk;

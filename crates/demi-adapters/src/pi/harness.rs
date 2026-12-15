@@ -75,13 +75,13 @@ fn validate_lightweight_command(command: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+const LAUNCH_THINKING_LEVELS: &[&str] =
+    &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
 /// Validate Pi's exact, case-sensitive launch thinking levels. Pure policy:
 /// config validation needs neither a configured command nor a live process.
 pub fn validate_thinking(level: &str) -> Result<(), String> {
-    if matches!(
-        level,
-        "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-    ) {
+    if LAUNCH_THINKING_LEVELS.contains(&level) {
         Ok(())
     } else {
         Err(format!("unsupported Pi thinking level `{level}`"))
@@ -185,6 +185,23 @@ impl Harness for PiHarness {
     }
     fn supports_lightweight(&self) -> bool {
         validate_lightweight_command(&self.command).is_ok()
+    }
+    fn validate_project_launch_options(&self) -> Result<(), String> {
+        validate_lightweight_command(&self.command)?;
+        // In particular, Pi binds --api-key to the resolved provider. Never
+        // pair a new selection with an inline credential or a fixed override.
+        if self.command.iter().skip(1).any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some("--api-key" | "--provider" | "--model" | "--thinking")
+            )
+        }) {
+            return Err("the configured Pi launcher fixes credentials or model/thinking; project launch overrides are unavailable".into());
+        }
+        Ok(())
+    }
+    fn launch_thinking_levels(&self) -> &'static [&'static str] {
+        LAUNCH_THINKING_LEVELS
     }
     fn validate_thinking(&self, level: &str) -> Result<(), String> {
         validate_thinking(level)
@@ -448,6 +465,14 @@ pub(super) fn control_response(response: &super::PiResponse) -> Option<Output> {
                 model: response.data["model"]
                     .as_object()
                     .and_then(|_| model_info(&response.data["model"]))
+                    // Demi's selection format splits at the first slash.
+                    // A slash in a raw provider would collide with a valid
+                    // nested model ID and cannot confirm that selection.
+                    .filter(|model| {
+                        !model.provider.is_empty()
+                            && !model.provider.contains('/')
+                            && !model.id.is_empty()
+                    })
                     .map(|model| format!("{}/{}", model.provider, model.id)),
                 thinking: response.data["thinkingLevel"].as_str().map(str::to_owned),
                 session_name: response.data["sessionName"].as_str().map(str::to_owned),
@@ -892,6 +917,32 @@ mod tests {
                     },
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn state_never_confirms_an_ambiguous_provider_model_pair() {
+        let h = harness(Path::new("/nonexistent"));
+        for (provider, id, expected) in [
+            ("router", "vendor/model", Some("router/vendor/model")),
+            ("router/vendor", "model", None),
+            ("", "router/model", None),
+            ("router", "", None),
+        ] {
+            let mut driver = h.driver(AgentId::from("a"), 1, PathBuf::from("/repo"));
+            let probe = driver
+                .encode(&HarnessCommand::GetState)
+                .unwrap()
+                .lines
+                .remove(0);
+            driver.decode_input(probe.as_bytes(), Timestamp(1));
+            let reply = json!({"type":"response", "id":"d1", "command":"get_state", "success":true,
+                "data":{"isStreaming": false, "model":{"provider":provider,"id":id}, "thinkingLevel":"low"}});
+            assert!(matches!(
+                driver.decode(reply.to_string().as_bytes(), Timestamp(2)).as_slice(),
+                [Output::Probed, Output::Control {result: Ok(ControlResponse::SessionState {model, thinking, ..}), ..}]
+                if model.as_deref() == expected && thinking.as_deref() == Some("low")
+            ));
         }
     }
 

@@ -50,6 +50,8 @@ pub(crate) fn display_grapheme(
         display
     } else if grapheme == "\t" {
         " ".repeat(width)
+    } else if grapheme.chars().any(crate::literal::inline_control) {
+        format!("�{}", " ".repeat(width.saturating_sub(1)))
     } else if grapheme.width() == 0 {
         format!("◌{grapheme}")
     } else {

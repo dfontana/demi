@@ -5,7 +5,8 @@ use crate::app::test_support::row;
 use crate::app::{Link, sync::CommandLane};
 use crate::worker::Receipt;
 use demi_protocol::project::{
-    ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectRenamed,
+    ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectLaunchOptions,
+    ProjectRenamed,
 };
 
 fn app() -> App {
@@ -32,6 +33,7 @@ fn esc(app: &mut App) {
 }
 fn create(app: &mut App, text: &str) -> (ProjectCreateParams, ProjectCreateStatusParams) {
     app.paste(text);
+    paint(app, 54, 28);
     enter(app);
     let Some(Work::ProjectCreate(params)) = app.pending.take() else {
         panic!("expected exact create")
@@ -108,6 +110,334 @@ fn new_project_is_local_scoped_and_stashable_at_phone_sizes() {
         );
         assert!(app.pending.is_none());
     }
+}
+
+fn finish_launch_hints(app: &mut App) {
+    app.set_project_launch_options_available(true);
+    let Work::DeskRead(request @ DeskRead::ProjectLaunchOptions { .. }) = app
+        .project_launch_options_work()
+        .expect("read-only launch hints")
+    else {
+        panic!("not a launch hints read");
+    };
+    app.desk_read_done(
+        request,
+        Ok(DeskReadResult::ProjectLaunchOptions(ProjectLaunchOptions {
+            default_model: Some("fake/default".into()),
+            default_thinking: Some("medium".into()),
+            thinking_levels: vec!["off".into(), "medium".into(), "xhigh".into()],
+            observed_models: vec!["fake/recent".into(), "fake/default".into()],
+        })),
+    );
+}
+
+#[test]
+fn local_shared_pickers_freeze_options_on_enter_not_selection() {
+    for (cols, rows) in [(40, 22), (54, 28), (40, 40), (80, 24), (120, 24)] {
+        let mut app = app();
+        app.editor.set_text("General belongs to another scope");
+        keys(&mut app, " n");
+        finish_launch_hints(&mut app);
+        let page = paint(&mut app, cols, rows);
+        assert!(
+            page.contains("Inherit") && page.contains("fake/default") && page.contains("Thinking"),
+            "{page}"
+        );
+        assert!(app.presence().focused_agent_id.is_none());
+        keys(&mut app, "/model");
+        assert!(paint(&mut app, cols, rows).contains("Choose a project launch model"));
+        enter(&mut app);
+        assert!(paint(&mut app, cols, rows).contains("fake/recent"));
+        assert!(app.pending.is_none());
+        app.paste("fake/my/exact-model");
+        assert!(paint(&mut app, cols, rows).contains("fake/my/exact-model"));
+        enter(&mut app);
+        assert!(app.pending.is_none());
+        assert_eq!(app.project_draft_editor().unwrap().0.text(), "");
+        app.paste(" Plan this project.  \n\nKeep punctuation: * ** [x](#link) ");
+        esc(&mut app);
+        keys(&mut app, " ct");
+        assert!(paint(&mut app, cols, rows).contains("Choose launch thinking"));
+        app.key(key(KeyCode::Down)); // Inherit -> off
+        paint(&mut app, cols, rows);
+        enter(&mut app);
+        assert!(app.pending.is_none());
+        assert_eq!(app.editor.text(), "General belongs to another scope");
+        let first = paint(&mut app, cols, rows);
+        assert!(first.contains("Request · off"), "{first}");
+        assert!(first.contains("Request · fake/my/exact-model"), "{first}");
+        enter(&mut app);
+        let Some(Work::ProjectCreate(params)) = app.pending.take() else {
+            panic!("exact create")
+        };
+        assert_eq!(params.model.as_deref(), Some("fake/my/exact-model"));
+        assert_eq!(params.thinking.as_deref(), Some("off"));
+        assert_eq!(
+            params.text,
+            " Plan this project.  \n\nKeep punctuation: * ** [x](#link) "
+        );
+        assert!(app.project_create_dispatchable(&params));
+        let tampered = ProjectCreateParams {
+            model: Some("fake/default".into()),
+            ..params.clone()
+        };
+        assert!(!app.project_create_dispatchable(&tampered));
+        app.set_project_launch_options_available(false);
+        assert!(!app.project_create_dispatchable(&params));
+    }
+}
+
+#[test]
+fn launch_picker_fits_real_choices_and_shows_the_exact_long_model() {
+    for (width, height) in [(40, 22), (54, 28)] {
+        let mut app = app();
+        keys(&mut app, " n");
+        finish_launch_hints(&mut app);
+        let shared = format!("fake/{}", "common".repeat(17));
+        let first = format!("{shared}/north-zebra");
+        let second = format!("{shared}/south-wolf");
+        app.paste("/model");
+        paint(&mut app, width, height);
+        enter(&mut app);
+        let page = paint(&mut app, width, height);
+        assert!(
+            page.contains("Choose launch model") && page.contains("Inherit"),
+            "{page}"
+        );
+        assert_eq!(app.hit_rects.picker.width, width);
+        assert!(app.hit_rects.picker.height <= 7); // three real rows + outline and keys
+        app.paste(&second);
+        let page = paint(&mut app, width, height);
+        let joined: String = page
+            .chars()
+            .filter(|ch| !ch.is_whitespace() && *ch != '│')
+            .collect();
+        assert!(
+            joined.contains(&second) && !joined.contains(&first),
+            "{page}"
+        );
+        assert!(app.hit_rects.project_picker_choice.is_some());
+        app.terminal_resized();
+        paint(&mut app, width, 6);
+        enter(&mut app);
+        assert!(
+            app.popup.picker.is_some(),
+            "must see exact untruncated ID first"
+        );
+        paint(&mut app, width, height);
+        let (rows, _) = app.hit_rects.picker_rows.unwrap();
+        app.mouse(MouseEventKind::Down(MouseButton::Left), rows.x + 1, rows.y);
+        app.mouse(MouseEventKind::Drag(MouseButton::Left), rows.x + 1, rows.y);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), rows.x + 1, rows.y);
+        assert!(app.popup.picker.is_some());
+        app.mouse(MouseEventKind::Down(MouseButton::Left), rows.x + 1, rows.y);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), rows.x + 1, rows.y);
+        assert!(app.popup.picker.is_none());
+        assert!(app.pending.is_none());
+        app.paste("A retained body");
+        app.set_project_launch_options_available(false);
+        esc(&mut app);
+        keys(&mut app, " cm");
+        assert!(paint(&mut app, width, height).contains("Inherit"));
+        enter(&mut app); // explicitly clear the override without editing the body
+        assert!(app.pending.is_none());
+        assert_eq!(
+            app.project_draft_editor().unwrap().0.text(),
+            "A retained body"
+        );
+    }
+}
+
+#[test]
+fn project_control_feedback_is_themed_in_desk_not_general() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = app();
+    app.editor.set_text("Do not leak General into this draft");
+    keys(&mut app, " n");
+    app.paste("/compact");
+    enter(&mut app);
+    let mut terminal = Terminal::new(TestBackend::new(40, 22)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let row = (0..22)
+        .find(|&y| {
+            let text: String = (0..40).map(|x| buffer[(x, y)].symbol()).collect();
+            text.starts_with("Command not run: no project session")
+        })
+        .expect("the project-local command refusal is painted");
+    assert_eq!(buffer[(0, row)].fg, theme::ATTENTION.fg.unwrap());
+    assert_eq!(app.editor.text(), "Do not leak General into this draft");
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn launch_choices_and_late_hints_stay_in_their_exact_visit_and_scope() {
+    let mut app = app();
+    let first_id = app.selected.clone();
+    let mut peer = row("peer");
+    peer.role = Role::Director;
+    app.agents.push(peer);
+    keys(&mut app, " n");
+    app.set_project_launch_options_available(true);
+    let Some(Work::DeskRead(old)) = app.project_launch_options_work() else {
+        panic!("on-demand hints")
+    };
+    esc(&mut app);
+    esc(&mut app);
+    keys(&mut app, " n");
+    app.desk_read_done(old, Err("old request must not appear".into()));
+    finish_launch_hints(&mut app);
+    app.paste("/model fake/special");
+    enter(&mut app);
+    paint(&mut app, 40, 22);
+    enter(&mut app);
+    assert!(app.pending.is_none());
+    app.paste("P1 body");
+    esc(&mut app);
+    keys(&mut app, " cs");
+    assert!(paint(&mut app, 40, 22).contains("Stashed"));
+    esc(&mut app);
+    app.selected = Some("peer".into());
+    app.sync_editor_agent();
+    app.focus = Focus::Transcript;
+    keys(&mut app, " n");
+    assert!(app.project_draft_editor().unwrap().0.text().is_empty());
+    finish_launch_hints(&mut app);
+    assert!(!paint(&mut app, 40, 22).contains("fake/special"));
+    esc(&mut app);
+    esc(&mut app);
+    app.selected = first_id;
+    app.sync_editor_agent();
+    app.focus = Focus::Transcript;
+    keys(&mut app, " n");
+    esc(&mut app);
+    keys(&mut app, " cs");
+    assert_eq!(app.project_draft_editor().unwrap().0.text(), "P1 body");
+    assert!(paint(&mut app, 40, 22).contains("fake/special"));
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn local_completion_inserts_an_absolute_reference_without_sending() {
+    use crate::app::Listing;
+    use crate::files::{Entry, Source};
+    let mut app = app();
+    let launch = std::path::PathBuf::from("/tui launch");
+    app.popup.launch_dir = Some(launch.clone());
+    keys(&mut app, " n");
+    app.paste("Read @rea");
+    app.popup.listings.insert(
+        Source::Walk(launch),
+        Listing::Ready(vec![
+            Entry {
+                path: "reading notes.md".into(),
+            },
+            Entry {
+                path: "read\"bad.md".into(),
+            },
+        ]),
+    );
+    let page = paint(&mut app, 54, 28);
+    assert!(
+        page.contains("reading notes.md") && !page.contains("bad.md"),
+        "{page}"
+    );
+    enter(&mut app);
+    assert!(app.pending.is_none());
+    assert_eq!(
+        app.project_draft_editor().unwrap().0.text(),
+        "Read @\"/tui launch/reading notes.md\" "
+    );
+    let tap = MouseEventKind::Down(MouseButton::Left);
+    let layout = app.hit_rects.input_rect;
+    app.mouse(tap, layout.x + 1, layout.y);
+    assert!(app.pending.is_none());
+    paint(&mut app, 54, 28);
+    enter(&mut app);
+    assert!(matches!(app.pending, Some(Work::ProjectCreate(_))));
+}
+
+#[test]
+fn first_send_requires_a_visible_exact_draft_and_a_fresh_gesture() {
+    let mut app = app();
+    keys(&mut app, " n");
+    app.paste("First prompt · no invisible send");
+    let tiny = paint(&mut app, 54, 6);
+    assert!(!tiny.contains("Enter send"));
+    enter(&mut app);
+    assert!(app.pending.is_none());
+    esc(&mut app);
+    paint(&mut app, 54, 28);
+    let button = app
+        .desk
+        .hits
+        .iter()
+        .find(|hit| matches!(hit.action, Action::ProjectPrompt(_)))
+        .unwrap()
+        .area;
+    app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
+    keys(&mut app, "?");
+    assert!(app.help);
+    esc(&mut app);
+    paint(&mut app, 54, 28);
+    app.mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y);
+    assert!(app.pending.is_none());
+    // A changed draft is not the intent painted at the last button.
+    app.paste(" updated");
+    enter(&mut app);
+    assert!(app.pending.is_none());
+    paint(&mut app, 54, 28);
+    enter(&mut app);
+    assert!(matches!(app.pending, Some(Work::ProjectCreate(_))));
+}
+
+#[test]
+fn unsupported_slash_never_falls_through_to_a_start_or_general() {
+    for text in [
+        "/compact",
+        " \t/mcp",
+        "/skill:unknown argument",
+        "!echo hello",
+        "/model fake/x",
+    ] {
+        let mut app = app();
+        keys(&mut app, " n");
+        app.paste(text);
+        paint(&mut app, 40, 22);
+        enter(&mut app);
+        assert!(app.pending.is_none(), "{text}");
+        assert!(app.popup.picker.is_none(), "{text}");
+        assert_eq!(app.project_draft_editor().unwrap().0.text(), text);
+        assert!(app.editor.text().is_empty());
+        if text == "/compact" {
+            assert!(paint(&mut app, 40, 22).contains("Command not run: no project session"));
+        }
+    }
+}
+
+#[test]
+fn external_editor_targets_only_the_unsent_draft() {
+    let mut app = app();
+    app.editor.set_text("Unrelated General input");
+    keys(&mut app, " n");
+    app.paste("Original");
+    app.external_editor = |_, text| Ok(format!("{text} edited"));
+    app.key(KeyEvent::new(
+        KeyCode::Char('g'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    assert_eq!(
+        app.project_draft_editor().unwrap().0.text(),
+        "Original edited"
+    );
+    app.dismiss_project_desk();
+    assert_eq!(app.editor.text(), "Unrelated General input");
+    app.open_project_prompt();
+    assert_eq!(
+        app.project_draft_editor().unwrap().0.text(),
+        "Original edited"
+    );
+    assert!(app.pending.is_none());
 }
 
 #[test]
@@ -215,6 +545,7 @@ fn definite_refusal_shows_wrapped_reason_and_keeps_editable_draft() {
         }
     }
     app.paste(" updated");
+    paint(&mut app, 54, 28);
     enter(&mut app);
     assert!(
         matches!(app.pending.take(), Some(Work::ProjectCreate(p)) if p.text.ends_with(" updated"))

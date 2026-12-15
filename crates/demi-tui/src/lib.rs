@@ -7,6 +7,7 @@ mod clipboard;
 mod editor;
 mod files;
 mod graphics;
+mod literal;
 mod operation_id;
 mod terminal;
 mod worker;

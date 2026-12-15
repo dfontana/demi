@@ -398,6 +398,9 @@ impl App {
                 self.direct_snapshot(snapshot.project_authority_available);
                 self.set_director_topics_available(snapshot.director_topics_available);
                 self.set_lightweight_projects_available(snapshot.lightweight_projects_available);
+                self.set_project_launch_options_available(
+                    snapshot.project_launch_options_available,
+                );
                 // Keep the established baseline out of the replacement/replay
                 // window, then account for the final request set once.
                 let known_requests = self.inbox.known_requests.take();
@@ -448,6 +451,7 @@ impl App {
     /// The subscription is gone: subscribe again from the last cursor.
     pub(super) fn lost(&mut self, status: String) {
         self.direct_disconnected();
+        self.project_launch_disconnected();
         self.invalidate_artifacts();
         self.dismiss_panel();
         self.cancel_chat_intent();
@@ -1183,6 +1187,8 @@ impl App {
             Some(Work::Snapshot)
         } else if let Some(work) = self.project_create_status_work() {
             Some(work)
+        } else if let Some(work) = self.project_launch_options_work() {
+            Some(work)
         } else if let Some(work) = self.take_direct_read() {
             Some(work)
         } else if !self.mutation_pending()
@@ -1190,6 +1196,7 @@ impl App {
         {
             Some(work)
         } else if self.commands_due
+            && !self.project_prompt_page()
             && !self.panels.active()
             && let Some(id) = self.selected.clone()
         {
@@ -2366,12 +2373,18 @@ impl App {
         };
         match result {
             Ok(models) => {
-                let mut picker = Picker::new(id, kind, models, query, self.editor_revision);
-                picker.leader_scope = leader_scope;
+                let mut picker = Picker::new(id.clone(), kind, models, query, self.editor_revision);
+                if let super::PickerTarget::Chat {
+                    leader_scope: scope,
+                    ..
+                } = &mut picker.target
+                {
+                    *scope = leader_scope.map(Box::new);
+                }
                 if picker.all_options.is_empty() {
                     match kind {
                         PickerKind::Model => self.operation_issue(
-                            RecoveryOrigin::ModelScope(picker.agent),
+                            RecoveryOrigin::ModelScope(id),
                             Severity::Warning,
                             "No Pi scoped models; configure enabledModels in Pi",
                             "Set enabledModels in Pi settings, then relaunch this agent so Pi resolves its model scope again.",

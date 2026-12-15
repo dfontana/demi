@@ -28,6 +28,7 @@ mod remove;
 mod review;
 #[cfg(test)]
 mod stash_tests;
+mod surface;
 mod sync;
 mod text;
 mod tree;
@@ -88,6 +89,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 use crate::clipboard::{SystemClipboard, TextClipboard};
 use crate::files::{Entry, Query, Source};
@@ -379,6 +381,7 @@ struct TranscriptContext {
     scroll: usize,
     anchor: Option<(ViewportKey, isize)>,
     follow_bottom: bool,
+    align_heading: bool,
 }
 
 impl TranscriptContext {
@@ -419,7 +422,8 @@ impl TranscriptContext {
             focused: view.focused.and_then(key),
             scroll: view.scroll,
             anchor: anchor.and_then(|(id, offset)| Some((key(id)?, offset))),
-            follow_bottom: view.scroll >= previous_max,
+            follow_bottom: !view.align_heading && view.scroll == previous_max,
+            align_heading: view.align_heading,
         }
     }
 
@@ -459,6 +463,7 @@ impl TranscriptContext {
             .focused
             .as_ref()
             .and_then(|key| indices.get(key).copied());
+        view.align_heading = self.align_heading && view.focused.is_some();
         view.scroll = self.scroll;
         let had_anchor = self.anchor.is_some();
         let anchor = self.anchor.and_then(|(key, offset)| {
@@ -571,8 +576,23 @@ struct PickerOption {
     name: String,
 }
 
+enum PickerTarget {
+    Chat {
+        agent: AgentId,
+        revision: u64,
+        leader_scope: Option<Box<LeaderAnchor>>,
+    },
+    NewProject {
+        root: AgentId,
+        visit: u64,
+        revision: u64,
+        slash: bool,
+        allow_custom: bool,
+    },
+}
+
 struct Picker {
-    agent: AgentId,
+    target: PickerTarget,
     kind: PickerKind,
     /// The unfiltered choices; model query changes always rank from this list.
     all_options: Vec<PickerOption>,
@@ -581,9 +601,7 @@ struct Picker {
     query: String,
     index: usize,
     unfiltered_index: usize,
-    revision: u64,
-    /// Menu search stays local; slash search is part of the editor draft.
-    leader_scope: Option<LeaderAnchor>,
+    project_press: Option<(Rect, usize)>,
 }
 
 impl Picker {
@@ -620,14 +638,32 @@ impl Picker {
                 models.thinking,
             ),
         };
+        Self::for_options(
+            PickerTarget::Chat {
+                agent,
+                revision,
+                leader_scope: None,
+            },
+            kind,
+            all_options,
+            current.as_deref(),
+            query,
+        )
+    }
+
+    fn for_options(
+        target: PickerTarget,
+        kind: PickerKind,
+        all_options: Vec<PickerOption>,
+        current: Option<&str>,
+        query: String,
+    ) -> Self {
         let query = if kind == PickerKind::Model {
             query
         } else {
             String::new()
         };
-        let options = rank_model_options(&all_options, &query);
         let unfiltered_index = current
-            .as_deref()
             .and_then(|current| {
                 all_options
                     .iter()
@@ -639,16 +675,41 @@ impl Picker {
         } else {
             0
         };
-        Self {
-            agent,
+        let mut picker = Self {
+            target,
             kind,
             all_options,
-            options,
+            options: Vec::new(),
             query,
             index,
             unfiltered_index,
-            revision,
-            leader_scope: None,
+            project_press: None,
+        };
+        picker.refresh_options();
+        picker
+    }
+
+    fn refresh_options(&mut self) {
+        self.options = rank_model_options(&self.all_options, &self.query);
+        let exact = self.query.trim();
+        if matches!(
+            self.target,
+            PickerTarget::NewProject {
+                allow_custom: true,
+                ..
+            }
+        ) && self.kind == PickerKind::Model
+            && demi_protocol::project::valid_project_model(exact)
+            && !self.options.iter().any(|option| option.value == exact)
+        {
+            self.options.insert(
+                0,
+                PickerOption {
+                    value: exact.to_owned(),
+                    detail: Some("Custom · not verified".into()),
+                    name: exact.to_owned(),
+                },
+            );
         }
     }
 
@@ -657,7 +718,7 @@ impl Picker {
             return;
         }
         self.query = query;
-        self.options = rank_model_options(&self.all_options, &self.query);
+        self.refresh_options();
         self.index = if self.query.trim().is_empty() {
             self.unfiltered_index
         } else {
@@ -895,9 +956,12 @@ struct HitRects {
     input_rect: Rect,
     /// Where the popup was drawn and its first row's match index.
     slash_popup: Option<(Rect, usize)>,
+    project_completion_choice: Option<usize>,
+    project_picker_choice: Option<usize>,
     help: Rect,
     leader: Rect,
     picker: Rect,
+    picker_rows: Option<(Rect, usize)>,
     inbox_list: Rect,
     inbox_prompt: Rect,
     inbox_choices: Rect,
@@ -1283,7 +1347,11 @@ impl App {
     fn presence(&self) -> TuiPresenceParams {
         TuiPresenceParams {
             visible: self.visible,
-            focused_agent_id: self.selected.clone(),
+            focused_agent_id: if self.project_prompt_root().is_some() {
+                None
+            } else {
+                self.selected.clone()
+            },
         }
     }
 
@@ -1467,6 +1535,9 @@ impl App {
         self.project_layout_only();
         self.panels.reset_review();
         self.hit_rects = HitRects::default();
+        if let Some(picker) = &mut self.popup.picker {
+            picker.project_press = None;
+        }
         self.transcript_drag = None;
         self.chat_header.clear_buttons();
         self.chat_header.clear_picker_hits();
@@ -1823,17 +1894,15 @@ impl App {
             height,
         );
         let block = Block::bordered()
-            .title(" Create peer director ")
+            .title(Line::styled(" Create peer director ", theme::ACCENT))
             .border_style(theme::ACCENT);
         let inner = block.inner(modal);
         let name = board::safe_inline(&dialog.name);
         let selected = dialog.checked.len();
         let mut lines = vec![Line::from(vec![
             Span::styled("Name: ", theme::ACCENT),
-            Span::raw(format!(
-                "{name}{}",
-                if dialog.repo_focused { "" } else { "▏" }
-            )),
+            Span::styled(name, theme::OWNER),
+            Span::styled(if dialog.repo_focused { "" } else { "▏" }, theme::OK),
         ])];
         if let Some((severity, issue)) = &dialog.issue {
             lines.push(form_issue(*severity, issue));
@@ -1852,33 +1921,49 @@ impl App {
         }
         if dialog.repo_focused {
             match dialog.repos.as_ref() {
-                None => lines.push(Line::from("Checking verified repositories…")),
+                None => lines.push(Line::styled(
+                    "Checking verified repositories…",
+                    theme::ACCENT,
+                )),
                 Some(Err(error)) => lines.push(form_issue(message::Severity::Error, error)),
                 Some(Ok(repos)) if repos.is_empty() => {
-                    lines.push(Line::from("No verified repositories available."));
+                    lines.push(Line::styled(
+                        "No verified repositories available.",
+                        theme::MUTED,
+                    ));
                 }
                 Some(Ok(_)) => {}
             }
         }
-        let keys = if inner.width >= 27 {
-            "Enter creates · Esc cancels"
-        } else {
-            "Enter · Esc back"
-        };
         if lines.len() < usize::from(inner.height) {
-            lines.push(Line::from(keys));
+            let room = inner.width >= 27;
+            lines.push(Line::from(vec![
+                Span::styled("Enter", theme::ACCENT),
+                Span::styled(if room { " creates · " } else { " · " }, theme::MUTED),
+                Span::styled("Esc", theme::ACCENT),
+                Span::styled(if room { " cancels" } else { " back" }, theme::MUTED),
+            ]));
         }
         if lines.len() + 2 < usize::from(inner.height) {
-            lines.push(Line::from(if selected == 0 {
-                "Repository associations: none".into()
-            } else {
-                format!("Repository associations: {selected} selected")
-            }));
-            lines.push(Line::from(if dialog.repo_focused {
-                "↑/↓ move · Space toggles · Tab name"
-            } else {
-                "Tab chooses repositories (optional)"
-            }));
+            lines.push(Line::from(vec![
+                Span::styled("Repository associations: ", theme::ACCENT),
+                Span::styled(
+                    if selected == 0 {
+                        "none".into()
+                    } else {
+                        format!("{selected} selected")
+                    },
+                    theme::OWNER,
+                ),
+            ]));
+            lines.push(Line::styled(
+                if dialog.repo_focused {
+                    "↑/↓ move · Space toggles · Tab name"
+                } else {
+                    "Tab chooses repositories (optional)"
+                },
+                theme::MUTED,
+            ));
         }
         if dialog.repo_focused
             && let Some(Ok(repos)) = &dialog.repos
@@ -1901,15 +1986,24 @@ impl App {
                 } else {
                     "[ ]"
                 };
-                let label = match &repo.workspace_path {
-                    Some(path) => format!(
-                        "{mark} {} · {}",
-                        board::safe_inline(&repo.repo_root),
-                        board::safe_inline(path)
+                let mut spans = vec![
+                    Span::styled(
+                        format!("{mark} "),
+                        if dialog.checked.contains(&repo.key) {
+                            theme::OK
+                        } else {
+                            theme::MUTED
+                        },
                     ),
-                    None => format!("{mark} {}", board::safe_inline(&repo.repo_root)),
-                };
-                let line = Line::from(label);
+                    Span::styled(board::safe_inline(&repo.repo_root), theme::OWNER),
+                ];
+                if let Some(path) = &repo.workspace_path {
+                    spans.push(Span::styled(
+                        format!(" · {}", board::safe_inline(path)),
+                        theme::MUTED,
+                    ));
+                }
+                let line = Line::from(spans);
                 lines.push(if i == dialog.repo_cursor {
                     line.style(theme::HIGHLIGHT)
                 } else {
@@ -1928,13 +2022,21 @@ impl App {
             .and_then(|id| self.agents.iter().find(|a| &a.id == id))
             .cloned()
         else {
-            let block = Block::bordered().title(" Demi ");
+            let block = Block::bordered()
+                .title(Line::styled(" Demi ", theme::ACCENT))
+                .border_style(theme::MUTED);
             let mut inner = block.inner(area);
             frame.render_widget(block, area);
             let feedback = PaneFeedback::collect(self, false, false);
             let notice = feedback.draw_strip(frame, &mut inner, 0);
             frame.render_widget(
-                Paragraph::new("No agents yet. Dispatch one with `demi agent dispatch`."),
+                Paragraph::new(demi_render::wrap::wrap_line(
+                    Line::from(vec![
+                        Span::styled("No agents yet · ", theme::MUTED),
+                        Span::styled("demi agent dispatch", theme::ACCENT),
+                    ]),
+                    usize::from(inner.width),
+                )),
                 inner,
             );
             return notice;
@@ -2059,22 +2161,38 @@ impl App {
         if self.topic_id().is_none() {
             self.direct_paint_composer(&agent.id);
         }
-        let border = input_border(self.focus, &self.editor);
-        let cursor = editor::draw_composer(&self.editor, area, frame.buffer_mut(), border);
-        let active = self.composer_owns_input();
-        let completion = if active {
-            if let Some(cursor) = cursor {
-                frame.set_cursor_position(cursor);
-            }
-            if self.topic_id().is_none() && self.slash_catalog_supported(&agent.id) {
-                self.draw_slash_popup(frame, area, feedback.scoped_picker.as_ref())
-            } else {
-                None
-            }
+        let border = self.paint_composer_editor(frame, area, false);
+        let completion = if self.composer_owns_input()
+            && self.topic_id().is_none()
+            && self.slash_catalog_supported(&agent.id)
+        {
+            self.draw_slash_popup(frame, area, feedback.scoped_picker.as_ref())
         } else {
             None
         };
         self.draw_composer_rule(frame, area, agent, feedback, completion, border);
+    }
+
+    /// Shared editor surface, never confers address, writer, or send authority.
+    fn paint_composer_editor(
+        &mut self,
+        frame: &mut ratatui::Frame<'_>,
+        area: Rect,
+        project: bool,
+    ) -> Style {
+        let (editor, focus, active) = if project {
+            let (editor, _) = self.project_draft_editor().expect("editable project draft");
+            (editor, Focus::Input, self.input_owner() == InputOwner::Desk)
+        } else {
+            (&self.editor, self.focus, self.composer_owns_input())
+        };
+        let border = input_border(focus, editor);
+        let cursor = editor::draw_composer(editor, area, frame.buffer_mut(), border);
+        if active && let Some(cursor) = cursor {
+            frame.set_cursor_position(cursor);
+        }
+        self.hit_rects.input_rect = area;
+        border
     }
 
     /// Commands matching a `/prefix` draft, or paths matching an `@` query,
@@ -2087,9 +2205,12 @@ impl App {
     ) -> Option<Line<'static>> {
         let top = self.hit_rects.transcript_inner.y;
         let height = POPUP_ROWS.min(usize::from(input.y.saturating_sub(top).saturating_sub(2)));
-        let (title, rows, fallback) = if self.popup.deferred_slash.as_ref().is_some_and(|draft| {
-            self.selected.as_ref() == Some(&draft.id) && self.editor_revision == draft.revision
-        }) {
+        let project = self.project_prompt_root().is_some();
+        let mut selectable = true;
+        let (title, rows, fallback) = if !project
+            && self.popup.deferred_slash.as_ref().is_some_and(|draft| {
+                self.selected.as_ref() == Some(&draft.id) && self.editor_revision == draft.revision
+            }) {
             let line = Line::styled("Will run once loaded if unchanged", theme::ACCENT);
             (
                 " Loading commands · Esc cancels ",
@@ -2113,12 +2234,21 @@ impl App {
                 AtState::Ready(matches) if !matches.is_empty() => {
                     " Files · ↑/↓ choose · tab/enter insert · esc close "
                 }
-                _ => " Files · Enter as typed · esc close ",
+                _ => {
+                    selectable = false;
+                    if project && matches!(state, AtState::Loading) {
+                        " Files · listing · Esc closes "
+                    } else {
+                        " Files · Enter as typed · esc close "
+                    }
+                }
             };
             let (rows, fallback) = match state {
                 AtState::Loading => {
                     let text = if self.path_tab_waiting() {
                         "No path yet · listing files…"
+                    } else if project {
+                        "Listing files… · Esc to send as typed"
                     } else {
                         "Listing files… · Enter as typed"
                     };
@@ -2149,7 +2279,11 @@ impl App {
                             style,
                         )
                     }),
-                    Line::raw("Files · ↑/↓ choose"),
+                    if project {
+                        Line::styled("Files hidden · resize or Esc", theme::ATTENTION)
+                    } else {
+                        Line::raw("Files · ↑/↓ choose")
+                    },
                 ),
             };
             (title, rows, fallback)
@@ -2157,6 +2291,7 @@ impl App {
             let mut title = " Commands · ↑/↓ choose · tab complete · enter run ";
             let (rows, fallback) = match self.slash_matches() {
                 Some(matches) if matches.is_empty() => {
+                    selectable = false;
                     let line = Line::raw("No matching command");
                     ((0, vec![line.clone()]), line)
                 }
@@ -2170,9 +2305,14 @@ impl App {
                             Span::styled(format!(" {description}"), theme::MUTED),
                         ])
                     }),
-                    Line::raw("Commands · ↑/↓ choose"),
+                    if project {
+                        Line::styled("Commands hidden · type exact name", theme::ATTENTION)
+                    } else {
+                        Line::raw("Commands · ↑/↓ choose")
+                    },
                 ),
-                None if self.editor.is_inserting()
+                None if !project
+                    && self.editor.is_inserting()
                     && is_slash_command_prefix(&self.editor.text()) =>
                 {
                     if let Some(error) = self
@@ -2201,10 +2341,18 @@ impl App {
             };
             (title, rows, fallback)
         };
-        if height > 0 {
-            self.hit_rects.slash_popup = draw_popup(frame, input, top, title, rows);
+        let painted = if height > 0 {
+            draw_popup(frame, input, top, title, rows)
+        } else {
+            None
+        };
+        if !project || selectable {
+            self.hit_rects.slash_popup = painted;
         }
-        self.hit_rects.slash_popup.is_none().then_some(fallback)
+        if project && selectable && painted.is_some() {
+            self.hit_rects.project_completion_choice = Some(self.popup.slash_index);
+        }
+        painted.is_none().then_some(fallback)
     }
 
     fn draw_agent_header(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect, agent: &AgentRow) {
@@ -2292,7 +2440,7 @@ impl App {
         let view = &mut self.transcript.view;
         view.graphics = self.transcript.kitty;
         let was_at_bottom = self.transcript.restore_follow_bottom.take().unwrap_or(
-            self.transcript.older_step.is_none() && view.scroll >= self.transcript.previous_max,
+            self.transcript.older_step.is_none() && view.scroll == self.transcript.previous_max,
         );
         let width = usize::from(inner.width);
         // A resize must not move the logical anchor just because earlier
@@ -2304,13 +2452,25 @@ impl App {
         });
         view.prepare(width);
         let max_scroll = view.max_scroll(usize::from(inner.height));
-        if was_at_bottom {
+        // Navigation may leave blank rows below a short final reply. That is
+        // not the live tail. Keep its heading even when it coincides with it.
+        if let Some(row) = view.focused_row().filter(|_| view.align_heading) {
+            view.scroll = row;
+        } else if was_at_bottom {
             view.scroll = max_scroll;
         } else {
+            let padded = view.scroll > self.transcript.previous_max;
             if let Some(anchor) = anchor {
                 view.restore_anchor(anchor);
             }
-            view.scroll = view.scroll.min(max_scroll);
+            // A manual upward step out of trailing space must move one step,
+            // not snap backwards by an entire viewport.
+            let limit = if padded {
+                view.max_scroll(1)
+            } else {
+                max_scroll
+            };
+            view.scroll = view.scroll.min(limit);
         }
         self.transcript.previous_max = max_scroll;
     }
@@ -2319,16 +2479,74 @@ impl App {
         let Some(picker) = &self.popup.picker else {
             return;
         };
-        let original = centered_rect(PICKER_WIDTH_PERCENT, PICKER_HEIGHT_PERCENT, area);
-        let height = original.height.max(4).min(area.height);
-        let modal = Rect::new(
-            original.x,
-            area.y + (area.height - height) / 2,
-            original.width,
-            height,
-        );
+        let project = matches!(picker.target, PickerTarget::NewProject { .. });
+        let count = picker.options.len();
+        let width = usize::from(area.width.saturating_sub(2));
+        // A clipped list label may collide with another full provider/id.
+        // Review the exact value and source before accepting Enter.
+        let preview = picker
+            .options
+            .get(picker.index)
+            .filter(|option| {
+                project
+                    && picker.kind == PickerKind::Model
+                    && width > 0
+                    && !option.value.is_empty()
+                    && option.value.width()
+                        + option.detail.as_deref().map_or(0, UnicodeWidthStr::width)
+                        + 4
+                        > width
+            })
+            .map(|option| {
+                (
+                    demi_render::wrap::wrap_line(
+                        Line::from(surface::literal(&option.value, theme::OWNER)),
+                        width,
+                    ),
+                    option.detail.as_deref().unwrap_or("Not verified"),
+                )
+            });
+        let modal = if project {
+            // The unborn chat uses the same full-width approach as command
+            // completion. Clear whole rows, including their old labels.
+            let wanted =
+                4 + count.max(1) + preview.as_ref().map_or(0, |(lines, _)| lines.len() + 1);
+            let top_fence = area.y.saturating_add(3);
+            let mut anchor = self.hit_rects.input_rect.y;
+            // At phone height a large existing draft needn't make an exact
+            // long ID unselectable. Allow the review to cover its editor.
+            if preview.as_ref().is_some_and(|(lines, _)| {
+                lines.len() + 6 > usize::from(anchor.saturating_sub(top_fence))
+            }) {
+                anchor = area.bottom().saturating_sub(1);
+            }
+            let above_input = anchor.saturating_sub(top_fence);
+            if above_input >= 4 {
+                let height = wanted.min(above_input.into()) as u16;
+                Rect::new(area.x, anchor - height, area.width, height)
+            } else {
+                let height = wanted.min(area.height.into()) as u16;
+                Rect::new(
+                    area.x,
+                    area.y + (area.height - height) / 2,
+                    area.width,
+                    height,
+                )
+            }
+        } else {
+            let original = centered_rect(PICKER_WIDTH_PERCENT, PICKER_HEIGHT_PERCENT, area);
+            let height = original.height.max(4).min(area.height);
+            Rect::new(
+                original.x,
+                area.y + (area.height - height) / 2,
+                original.width,
+                height,
+            )
+        };
         frame.render_widget(Clear, modal);
         let title = match picker.kind {
+            PickerKind::Model if project => " Choose launch model · hints ".into(),
+            PickerKind::Thinking if project => " Choose launch thinking ".into(),
             PickerKind::Model if !picker.query.is_empty() => format!(
                 " Choose model · search: {} · ↑/↓ move · enter select · esc cancel ",
                 board::safe_inline(&picker.query)
@@ -2338,15 +2556,40 @@ impl App {
                 " Choose thinking level · ↑/↓ move · enter select · esc cancel ".into()
             }
         };
-        let count = picker.options.len();
         let block = Block::default()
-            .title(title)
+            .title(Line::styled(title, theme::ACCENT))
             .borders(Borders::ALL)
             .border_style(theme::ACCENT);
-        let inner = block.inner(modal);
+        let mut inner = block.inner(modal);
         frame.render_widget(block, modal);
         if inner.is_empty() {
             return;
+        }
+        if project && inner.height >= 3 {
+            let guidance = match picker.kind {
+                PickerKind::Model if !picker.query.is_empty() => Line::from(vec![
+                    Span::styled("Search: ", theme::ACCENT),
+                    Span::styled(board::safe_inline(&picker.query), theme::OWNER),
+                ]),
+                PickerKind::Model => Line::styled("Search or enter provider/id", theme::MUTED),
+                PickerKind::Thinking => {
+                    Line::styled("Launch request · may be adjusted", theme::MUTED)
+                }
+            };
+            frame.render_widget(Paragraph::new(guidance), take_rows(&mut inner, 1));
+            inner.height -= 1;
+            let footer = Rect::new(inner.x, inner.bottom(), inner.width, 1);
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("↑↓", theme::ACCENT),
+                    Span::styled(" move · ", theme::MUTED),
+                    Span::styled("Enter/tap", theme::ACCENT),
+                    Span::styled(" choose · ", theme::MUTED),
+                    Span::styled("Esc", theme::ACCENT),
+                    Span::styled(" back", theme::MUTED),
+                ])),
+                footer,
+            );
         }
         if count == 0 {
             let issue = match picker.kind {
@@ -2363,16 +2606,50 @@ impl App {
             );
             return;
         }
+        let mut exact_choice_visible = true;
+        if let Some((exact, provenance)) = preview {
+            let room = inner.height.saturating_sub(2);
+            let lines = exact.len().min(usize::from(room));
+            exact_choice_visible = lines == exact.len() && inner.height >= 3;
+            if lines > 0 {
+                frame.render_widget(
+                    Paragraph::new(exact.into_iter().take(lines).collect::<Vec<_>>()),
+                    take_rows(&mut inner, lines as u16),
+                );
+            }
+            if inner.height >= 2 {
+                let source = if exact_choice_visible {
+                    provenance
+                } else {
+                    "Resize to review full ID"
+                };
+                surface::draw_row(
+                    frame,
+                    take_rows(&mut inner, 1),
+                    Line::from(surface::literal(source, theme::ATTENTION)),
+                );
+            }
+        }
         self.hit_rects.picker = modal;
         let visible = inner.height as usize;
         let start = picker
             .index
             .saturating_sub(visible / 2)
             .min(count.saturating_sub(visible));
+        let mut rows = inner;
+        rows.height = rows.height.min(count.saturating_sub(start) as u16);
+        self.hit_rects.picker_rows = Some((rows, start));
+        if project && exact_choice_visible {
+            self.hit_rects.project_picker_choice = Some(picker.index);
+        }
         let lines = (start..count.min(start.saturating_add(visible)))
             .map(|index| {
                 let option = &picker.options[index];
-                let label = board::safe_inline(&option.value);
+                let label = board::safe_inline(if option.value.is_empty() {
+                    &option.name
+                } else {
+                    &option.value
+                });
                 let detail = board::safe_inline(option.detail.as_deref().unwrap_or_default());
                 let marker = if index == picker.index {
                     theme::SELECTED_GLYPH
@@ -2384,7 +2661,16 @@ impl App {
                 } else {
                     Style::default()
                 };
-                Line::from(format!("{marker} {label}  {detail}")).style(style)
+                if index == picker.index && !project {
+                    Line::from(format!("{marker} {label}  {detail}")).style(style)
+                } else {
+                    Line::from(vec![
+                        Span::styled(format!("{marker} "), theme::ACCENT),
+                        Span::styled(label, theme::OWNER),
+                        Span::styled(format!("  {detail}"), theme::MUTED),
+                    ])
+                    .style(style)
+                }
             })
             .collect::<Vec<_>>();
         frame.render_widget(Paragraph::new(Text::from(lines)), inner);

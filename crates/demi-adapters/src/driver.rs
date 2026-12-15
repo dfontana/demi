@@ -69,6 +69,11 @@ pub trait Harness: Debug + Send + Sync {
     fn supports_lightweight(&self) -> bool {
         false
     }
+    /// A restricted launch can honor owner model/thinking overrides without
+    /// conflicting launcher options. No process or credential inspection.
+    fn validate_project_launch_options(&self) -> Result<(), String> {
+        Err("this harness has no project launch options".into())
+    }
     /// The session a new agent starts on.
     fn new_session(&self, agent: &AgentId) -> SessionRef;
     /// The harness argv for one launch. Prepares what the launch needs on
@@ -87,6 +92,10 @@ pub trait Harness: Debug + Send + Sync {
     /// interactive shell-command syntax).
     fn validate_prompt(&self, _text: &str) -> Result<(), String> {
         Ok(())
+    }
+    /// Known launch thinking syntax, not a specific live model's capabilities.
+    fn launch_thinking_levels(&self) -> &'static [&'static str] {
+        &[]
     }
     /// Validate a launch thinking selection without launching the harness.
     /// No restriction unless a harness defines one.

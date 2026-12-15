@@ -125,6 +125,9 @@ fn cached_classes_preserve_owner_notice_spacing_and_block_hits() {
     assert_eq!(v.focused, Some(3));
     v.focus_step(true, 3);
     assert_eq!(v.focused, Some(5));
+    assert_eq!(v.scroll, 7);
+    v.focus_step(false, 3);
+    assert_eq!(v.scroll, 5);
     assert!(v.click(0));
     assert!(v.expanded.contains(&3));
     assert_eq!(v.hit(usize::MAX), None);

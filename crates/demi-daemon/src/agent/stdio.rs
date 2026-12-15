@@ -118,8 +118,12 @@ impl Stdio {
         }
     }
 
+    pub(super) fn accepts_input(&self) -> bool {
+        !self.closing_input && self.stdin.is_some() && self.reaped.is_none() && !self.wait_failed
+    }
+
     pub fn validate_input(&self, lines: &[String]) -> std::result::Result<usize, InputError> {
-        if self.closing_input || self.stdin.is_none() {
+        if !self.accepts_input() {
             return Err(InputError::Closed);
         }
         let mut bytes = 0usize;

@@ -4,12 +4,60 @@ use super::*;
 use crate::registry::TxError;
 use demi_protocol::agent::SpawnSpec;
 use demi_protocol::daemon::SendMode;
-use demi_protocol::project::{ProjectCreateParams, ProjectCreated};
+use demi_protocol::project::{
+    ProjectCreateParams, ProjectCreated, ProjectLaunchOptions, valid_project_model,
+};
 
 #[cfg(test)]
 mod tests;
 
 impl Daemon {
+    pub(crate) fn project_launch_options(
+        &self,
+        director_id: &AgentId,
+    ) -> Result<ProjectLaunchOptions> {
+        self.cfg.harness.validate_project_launch_options()?;
+        let root = self
+            .reg
+            .agent(director_id)?
+            .filter(|a| a.is_root_director() && a.depth == 0)
+            .ok_or("the selected director is no longer available; reopen the project draft from its director")?;
+        let default_model = self
+            .reg
+            .lightweight_default_model(&root)
+            .or_else(|| self.cfg.defaults.model.clone());
+        let default_thinking = root
+            .spec
+            .thinking
+            .clone()
+            .or_else(|| self.cfg.defaults.thinking.clone());
+        let mut observed_models = Vec::new();
+        if root.harness == self.cfg.harness.id() {
+            observed_models = self.reg.lightweight_model_hints(&root)?;
+        }
+        for model in [default_model.as_ref(), self.cfg.defaults.model.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if valid_project_model(model) && !observed_models.contains(model) {
+                observed_models.push(model.clone());
+            }
+        }
+        let thinking_levels = self
+            .cfg
+            .harness
+            .launch_thinking_levels()
+            .iter()
+            .map(|level| (*level).to_owned())
+            .collect();
+        Ok(ProjectLaunchOptions {
+            default_model,
+            default_thinking,
+            observed_models,
+            thinking_levels,
+        })
+    }
+
     pub(crate) async fn create_lightweight_project(
         self: &Arc<Self>,
         p: ProjectCreateParams,
@@ -27,6 +75,25 @@ impl Daemon {
             self.require_open().map_err(TxError::Refused)?;
             self.validate_lightweight_opening(&p.text)
                 .map_err(TxError::Refused)?;
+            if p.model.is_some() || p.thinking.is_some() {
+                self.cfg
+                    .harness
+                    .validate_project_launch_options()
+                    .map_err(TxError::Refused)?;
+            }
+            if p.model
+                .as_deref()
+                .is_some_and(|model| !valid_project_model(model))
+            {
+                return Err(
+                    "project model must be an exact provider/model ID of at most 256 bytes".into(),
+                );
+            }
+            if let Some(thinking) = &p.thinking {
+                self.cfg.harness.validate_thinking(thinking).map_err(|_| {
+                    TxError::Refused("unsupported project launch thinking level".into())
+                })?;
+            }
             self.check_planning_parent().map_err(TxError::Refused)?;
             let id = AgentId(ulid());
             let parent = self.cfg.paths.agent_dir(&id);

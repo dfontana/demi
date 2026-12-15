@@ -93,6 +93,8 @@ fn lightweight_project_topic_reads_preserve_history_but_neither_send_api_can_wri
             director_id: director.id.clone(),
             operation_id: crate::util::ulid(),
             text: "Planning".into(),
+            model: None,
+            thinking: None,
         },
         &mut lead,
         &crate::admission::LaunchIntent::default(),

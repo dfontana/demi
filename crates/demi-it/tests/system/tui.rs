@@ -2623,10 +2623,23 @@ fn quit_warns_before_losing_the_exact_check_for_an_unconfirmed_project_start() {
     tui.send(b"One project opening\r");
     wait_shown(&mut tui, "Start not confirmed · no resend");
     let requests = peer.params_for("project.create");
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["directorId"], "w1");
-    assert_eq!(requests[0]["text"], "One project opening");
-    assert!(requests[0]["operationId"].is_string());
+    let operation = requests[0]["operationId"]
+        .as_str()
+        .expect("opaque start operation");
+    assert_eq!(
+        requests,
+        [json!({
+            "directorId":"w1", "operationId":operation, "text":"One project opening"
+        })]
+    );
+    // This older peer has no launch-options capability. It still accepts the
+    // unchanged default-only request; ambiguous status never resubmits it.
+    wait_shown(&mut tui, "Enter check status");
+    tui.key(b"\r");
+    assert!(common::wait(|| peer.call_count("project.createStatus") == 1));
+    let checks = [json!({"directorId":"w1", "operationId":operation})];
+    assert_eq!(peer.params_for("project.createStatus"), checks);
+    wait_shown(&mut tui, "Enter check status");
 
     tui.send(b" q");
     review_operation(&mut tui, "Quit Demi?", "q quit TUI");
@@ -2642,7 +2655,7 @@ fn quit_warns_before_losing_the_exact_check_for_an_unconfirmed_project_start() {
     tui.send(b"q");
     assert!(tui.wait_exit(WAIT).success());
     assert_eq!(peer.params_for("project.create"), requests);
-    assert_eq!(peer.call_count("project.createStatus"), 0);
+    assert_eq!(peer.params_for("project.createStatus"), checks);
     assert!(peer.sent().is_empty());
     assert_terminal_restored(&world, &tui);
 }

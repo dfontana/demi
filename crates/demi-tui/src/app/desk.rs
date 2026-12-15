@@ -25,7 +25,7 @@ use super::inbox::{compact_tail, request_message};
 use super::message::RecoveryOrigin;
 use super::message::Severity;
 use super::{App, Focus, InputOwner, OperationError, OperationResult, scroll_into_view};
-use crate::worker::Work;
+use crate::worker::{Work, Worker};
 
 mod project_start;
 #[cfg(test)]
@@ -37,6 +37,7 @@ mod updates;
 
 use demi_protocol::authority::{ProjectAuthority, ProjectHandler};
 
+pub(super) use project_start::project_draft_slash;
 pub(super) use topics::DraftScope;
 use topics::TopicId;
 use updates::AckKind;
@@ -115,6 +116,7 @@ enum Action {
     Acknowledge(AckKind, AckUpdatesParams),
     NewProject(AgentId),
     ProjectPrompt(project_start::PromptAction),
+    ProjectLaunch(AgentId, u64, super::PickerKind),
     DoneProjectPrompt(project_start::PromptAction),
     RenameProject(AgentId, AgentId, u64),
 }
@@ -1009,6 +1011,9 @@ impl App {
                 self.open_project_prompt()
             }
             Action::ProjectPrompt(intent) => self.activate_project_prompt_action(intent),
+            Action::ProjectLaunch(root, visit, kind) => {
+                self.activate_project_launch_control(root, visit, kind)
+            }
             Action::DoneProjectPrompt(intent) => self.finish_created_prompt(intent),
             Action::RenameProject(root, lead, revision)
                 if self.desk.root.as_ref() == Some(&root)
@@ -1021,11 +1026,11 @@ impl App {
         self.dirty = true;
     }
 
-    pub(super) fn handle_project_key(&mut self, key: KeyEvent) -> bool {
+    pub(super) fn handle_project_key(&mut self, key: KeyEvent, worker: Option<&Worker>) -> bool {
         if !self.desk_is_open() {
             return false;
         }
-        if self.project_prompt_key(key) {
+        if self.project_prompt_key(key, worker) {
             return true;
         }
         if self.desk_topic_entry_active() {
@@ -1129,6 +1134,10 @@ impl App {
     }
 
     pub(super) fn desk_mouse(&mut self, kind: MouseEventKind, at: Position) {
+        if self.project_draft_editor().is_some() && self.completion_popup_mouse(kind, at) {
+            self.desk.press = None;
+            return;
+        }
         if let Some(delta) = super::mouse::wheel_delta(kind) {
             // A release after a wheel is not a click, even at a list boundary
             // or if the pointer left the pane before the wheel report.
@@ -1223,7 +1232,7 @@ impl App {
                 rule,
             );
         }
-        let foot_height = u16::from(area.height >= 4);
+        let foot_height = u16::from(area.height >= 4 && !matches!(page, Page::NewProject));
         let draft = self.painted_chat_draft();
         let draft_height =
             u16::from(area.height >= 7 && draft.is_some() && !self.project_prompt_page());

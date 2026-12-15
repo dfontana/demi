@@ -18,19 +18,20 @@ fn mobile(world: &World) -> TuiPty {
 
 fn new_project(tui: &mut TuiPty, keys: &[u8]) {
     tui.key(keys);
-    tui.wait_for("New project in Insert mode", WAIT, |t| {
-        desk_page(t, "New project") && t.shown("Esc normal") && t.shown("Enter send")
+    tui.wait_for("New project with bottom composer in Insert", WAIT, |t| {
+        desk_page(t, "New project") && t.shown("Enter send") && t.shown("INSERT")
     });
 }
 
-// New project uses the Desk's own editor and cursor, not the General
-// composer's bottom-of-terminal row. Check the actual active draft cell.
-fn project_inserting(tui: &TuiPty, expected: &str) -> bool {
+// Read the actual active editor cell, not a suggestion or transcript echo.
+fn project_inserting(tui: &TuiPty, expected_line: &str) -> bool {
+    use unicode_width::UnicodeWidthStr;
+
     desk_page(tui, "New project")
-        && tui.shown("Esc normal")
+        && tui.shown("INSERT")
         && tui.cursor_cell().is_some_and(|(row, col)| {
-            usize::from(col) == expected.len()
-                && tui.screen_rows()[usize::from(row)].trim_end() == expected
+            usize::from(col) == expected_line.width()
+                && tui.screen_rows()[usize::from(row)].trim_end() == expected_line.trim_end()
         })
 }
 
@@ -262,6 +263,146 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_handback_use_the
 }
 
 #[test]
+fn mobile_project_draft_refuses_live_slash_command_with_visible_explanation() {
+    let mut world = World::sandbox();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let mut tui = mobile(&world);
+    new_project(&mut tui, b" n");
+    tui.key(b"/compact");
+    show(&mut tui, "Needs a live session");
+    tui.key(b"\r");
+    tui.wait_for(
+        "visible refusal without consuming the local command",
+        WAIT,
+        |t| t.shown("Command not run:") && project_inserting(t, "/compact"),
+    );
+    assert!(projects(&mut owner).is_empty());
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    assert!(tui.quit().success());
+}
+
+#[test]
+fn mobile_project_picker_and_path_completion_only_edit_until_the_opening_is_sent() {
+    const MODEL: &str = "fixture/plan-only";
+    const NAME: &str = "Plan the review";
+    const ANSWER: &str = "Ready for the review.";
+    let mut world = World::sandbox();
+    world.config("[defaults]\nthinking = 'low'\n");
+    let path = world
+        .path("work")
+        .canonicalize()
+        .unwrap()
+        .join("q notes.md");
+    std::fs::write(&path, "A file reference is not an attachment.").unwrap();
+    let reference = format!("@\"{}\" ", path.display());
+    let final_line = "Keep   this spacing.  ";
+    // Selecting a file inserts a delimiter space. The shared Helix
+    // newline command intentionally trims it; pasted body bytes don't.
+    let opening = format!("  {NAME}\n{}\n{final_line}", reference.trim_end());
+    world.scripted(json!({
+        "reusable":common::pi_model_telemetry(MODEL, "off"),
+        "cases":[[pi_text_exchange(&opening, ANSWER)]]
+    }));
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let before = world.until("director", "reported a model", |r| {
+        r["model"] == "fixture/wire"
+    });
+    let mut tui = mobile(&world);
+    new_project(&mut tui, b" n");
+    tui.wait_for("exact root and local launch hints", WAIT, |t| {
+        t.shown("Under director")
+            && t.shown("Unsent")
+            && t.shown("Model: Inherit")
+            && t.shown("Thinking: Inherit · low")
+    });
+    assert!(project_inserting(&tui, ""));
+    assert!(!addressed_to(&tui, "director"));
+    assert!(projects(&mut owner).is_empty());
+
+    // Use the shared normal-mode editor to replace a draft.
+    tui.paste(b"Replace this draft");
+    tui.key(&[ESC, b"%c"].concat());
+    tui.key(b"/model");
+    show(&mut tui, "Choose a project launch model");
+    tui.key(b"\r");
+    show(&mut tui, "Choose launch model");
+    assert!(tui.shown("Inherit") && tui.shown("fixture/wire"));
+    tui.key(MODEL.as_bytes());
+    show(&mut tui, &format!("› {MODEL}  Custom"));
+    tui.key(b"\r");
+    tui.wait_for("saved local model, empty body", WAIT, |t| {
+        project_inserting(t, "") && t.shown(&format!("Model: Request · {MODEL}"))
+    });
+    assert!(projects(&mut owner).is_empty());
+
+    tui.key(b"/thinking off");
+    tui.wait_for("exact local thinking command in the editor", WAIT, |t| {
+        project_inserting(t, "/thinking off")
+    });
+    tui.key(b"\r");
+    show(&mut tui, "Choose launch thinking");
+    show(&mut tui, "› off");
+    tui.key(b"\r");
+    tui.wait_for("explicit off, not Inherit, with empty body", WAIT, |t| {
+        project_inserting(t, "") && t.shown("Thinking: Request · off")
+    });
+
+    tui.paste(format!("  {NAME}\n@q").as_bytes());
+    show(&mut tui, "q notes.md");
+    tui.key(b"\r");
+    tui.wait_for(
+        "Enter inserted an absolute, quoted reference in the draft",
+        WAIT,
+        |t| project_inserting(t, &reference),
+    );
+    assert!(projects(&mut owner).is_empty());
+    tui.key(b"\n"); // Ctrl+j is newline, not submit.
+    tui.paste(final_line.as_bytes());
+    tui.wait_for("multiline body", WAIT, |t| project_inserting(t, final_line));
+    // The painted field and picker rows are clickable with an existing
+    // body. A row click highlights only; Enter chooses without sending.
+    expand(&mut tui, "Model: Request");
+    show(&mut tui, "Choose launch model");
+    expand(&mut tui, "Inherit  Default:");
+    show(&mut tui, "› Inherit");
+    expand(&mut tui, &format!("{MODEL}  Requested"));
+    show(&mut tui, &format!("› {MODEL}"));
+    tui.key(b"\r");
+    tui.wait_for("mouse selection preserves the existing body", WAIT, |t| {
+        !t.shown("Choose launch model") && project_inserting(t, final_line)
+    });
+    tui.key(b"\x1b[13;1:2u\x1b[13;3:1u"); // Repeat and Alt+Enter are not starts.
+    assert!(projects(&mut owner).is_empty());
+    assert_eq!(
+        common::sql(&world, "SELECT COUNT(*) FROM launches"),
+        json!([[1]])
+    );
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    no_director_topic(&mut owner, &root);
+
+    tui.key(b"\r");
+    wait_recipient(&mut tui, NAME);
+    show(&mut tui, ANSWER);
+    let lead = one_project(&mut owner, &root, NAME);
+    owner.idle(&lead);
+    assert_eq!(owner.row(&lead)["model"], MODEL);
+    assert_eq!(owner.row(&lead)["thinking"], "off");
+    assert_eq!(prompt_inputs(&world, &lead, 1), vec![opening]);
+    let after = owner.row(&root);
+    for field in ["model", "thinking", "lifecycle"] {
+        assert_eq!(after[field], before[field], "director {field} changed");
+    }
+    assert!(!world.agent_dir(&root).join("events.2.log").exists());
+    assert!(prompt_inputs(&world, &root, 1).is_empty());
+    assert!(tui.quit().success());
+    world.check_script_exit(NAME);
+}
+
+#[test]
 fn mobile_creation_is_durable_even_if_pi_drops_the_only_prompt_and_demi_never_replays_it() {
     let mut world = World::sandbox();
     let text = "One uncertain opening";
@@ -358,28 +499,44 @@ fn mobile_depth_refusal_keeps_the_exact_local_draft_without_a_project_or_prompt(
     let mut owner = world.client();
     let root = ensure_director(&mut owner);
     let text = "Do not lose   this draft";
-    let mut tui = mobile(&world);
-    new_project(&mut tui, b" n");
-    tui.paste(text.as_bytes());
-    tui.wait_for("exact unsent text", WAIT, |t| project_inserting(t, text));
-    tui.key(b"\r");
-    tui.wait_for("daemon depth refusal, with the same draft", WAIT, |t| {
-        project_inserting(t, text)
-            && t.shown("Start refused · draft kept")
-            && t.shown("maximum dispatch depth exceeded")
-    });
+    for (rows, cols) in [(22, 40), (40, 40), (28, 54), (24, 80), (24, 120)] {
+        let mut tui = TuiPty::spawn(&world, rows, cols, &[("TERM", "xterm-256color")]);
+        wait_recipient(&mut tui, "director");
+        new_project(&mut tui, b" n");
+        tui.wait_for(
+            "helpful labels and a bottom conversation cursor",
+            WAIT,
+            |t| {
+                t.shown("Under director")
+                    && t.shown("Model: Inherit")
+                    && t.shown("Thinking: Inherit")
+                    && project_inserting(t, "")
+                    && t.cursor_cell()
+                        .is_some_and(|(row, _)| row >= rows.saturating_sub(5))
+            },
+        );
+        tui.paste(text.as_bytes());
+        tui.wait_for("exact unsent text", WAIT, |t| project_inserting(t, text));
+        tui.key(b"\r");
+        tui.wait_for("daemon depth refusal, with the same draft", WAIT, |t| {
+            project_inserting(t, text)
+                && t.shown("Start refused · draft kept")
+                && t.shown("maximum dispatch depth exceeded")
+        });
+        assert!(projects(&mut owner).is_empty());
+        tui.key(&[ESC, ESC].concat());
+        wait_recipient(&mut tui, "director");
+        tui.key(OPEN_PROJECTS);
+        tui.wait_for(DESK, WAIT, |t| desk_page(t, DESK));
+        new_project(&mut tui, b"n");
+        tui.wait_for("refused draft reopens exactly", WAIT, |t| {
+            project_inserting(t, text)
+        });
+        tui.key(&[ESC, ESC].concat());
+        assert!(tui.quit().success());
+    }
     assert!(projects(&mut owner).is_empty());
     no_director_topic(&mut owner, &root);
-    tui.key(&[ESC, ESC].concat());
-    wait_recipient(&mut tui, "director");
-    tui.key(OPEN_PROJECTS);
-    tui.wait_for(DESK, WAIT, |t| desk_page(t, DESK));
-    new_project(&mut tui, b"n");
-    tui.wait_for("refused draft reopens exactly", WAIT, |t| {
-        project_inserting(t, text)
-    });
-    tui.key(&[ESC, ESC].concat());
-    assert!(tui.quit().success());
     assert!(prompt_inputs(&world, &root, 1).is_empty());
     assert_eq!(
         owner.ok("agents.list", json!({})).as_array().unwrap().len(),

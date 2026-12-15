@@ -487,20 +487,30 @@ impl Registry {
             };
             if !matches!(
                 version.as_deref(),
-                Some(SCHEMA_VERSION | authority::SCHEMA_VERSION | lightweight::SCHEMA_VERSION)
+                Some(
+                    SCHEMA_VERSION
+                        | authority::SCHEMA_VERSION
+                        | lightweight::SCHEMA_VERSION
+                        | lightweight::OPTIONS_SCHEMA_VERSION
+                )
             ) {
                 return Err(format!(
-                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}); \
+                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}, {}); \
                      no automatic migration or reset. See docs/OPERATIONS.md before switching versions",
                     version.as_deref().unwrap_or("unknown"),
                     path.display(),
                     authority::SCHEMA_VERSION,
-                    lightweight::SCHEMA_VERSION
+                    lightweight::SCHEMA_VERSION,
+                    lightweight::OPTIONS_SCHEMA_VERSION
                 ));
             }
             if matches!(
                 version.as_deref(),
-                Some(authority::SCHEMA_VERSION | lightweight::SCHEMA_VERSION)
+                Some(
+                    authority::SCHEMA_VERSION
+                        | lightweight::SCHEMA_VERSION
+                        | lightweight::OPTIONS_SCHEMA_VERSION
+                )
             ) {
                 conn.prepare(
                     "SELECT a.revision, r.receipt, p.lead_id FROM project_authority a
@@ -511,9 +521,20 @@ impl Registry {
                     "incompatible registry: missing project authority ledger",
                 ))?;
             }
-            if version.as_deref() == Some(lightweight::SCHEMA_VERSION) {
+            if matches!(
+                version.as_deref(),
+                Some(lightweight::SCHEMA_VERSION | lightweight::OPTIONS_SCHEMA_VERSION)
+            ) {
                 conn.prepare("SELECT l.name_revision, cr.lead_id, cr.intent_digest FROM lightweight_leads l CROSS JOIN lightweight_creates cr LIMIT 0")
                     .map_err(ctx("incompatible registry: missing lightweight project ledger"))?;
+            }
+            if version.as_deref() == Some(lightweight::OPTIONS_SCHEMA_VERSION) {
+                conn.prepare(
+                    "SELECT operation_id, model, thinking FROM lightweight_create_options LIMIT 0",
+                )
+                .map_err(ctx(
+                    "incompatible registry: missing project launch options ledger",
+                ))?;
             }
             // A version marker alone cannot turn a partial ledger into a
             // fresh one. Refuse before creating any dependent views or indexes.

@@ -24,6 +24,7 @@ pub(super) enum PendingControl {
     CompactionPrompt(Prompt),
     Topic(super::topics::PendingTopic),
     Commands(oneshot::Sender<Result<Vec<AgentCommand>>>),
+    LaunchModel(oneshot::Sender<Result<Option<String>>>),
     SendPreflight {
         prompt: Prompt,
         disposition: Disposition,
@@ -53,6 +54,7 @@ fn fail_control(pending: PendingControl, error: String) {
         PendingControl::CompactionPrompt(_) | PendingControl::ProjectOpening(_) => (),
         PendingControl::Topic(pending) => pending.unconfirmed(error),
         PendingControl::Commands(reply) => reply_error(reply, error),
+        PendingControl::LaunchModel(reply) => reply_error(reply, error),
         PendingControl::SendPreflight { reply, .. } => {
             answer(reply, Err(error));
         }
@@ -295,6 +297,9 @@ impl Actor {
                 // `handled` says only that this prompt did not start a run.
                 // Extension-triggered work is tracked by normal lifecycle events.
                 answer(reply, Ok(disposition));
+            }
+            (PendingControl::LaunchModel(reply), ControlResponse::SessionState { model, .. }) => {
+                let _ = reply.send(Ok(model));
             }
             (PendingControl::Commands(reply), ControlResponse::Commands(commands)) => {
                 self.commands = Some(commands.clone());

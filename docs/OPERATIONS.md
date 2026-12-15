@@ -32,10 +32,11 @@ sent.
 | I want to… | Before → now |
 | --- | --- |
 | Add a director | `Space g` then `n`. Optional repository-board access is in the creation dialog. |
-| Start an owner-led project | `Space n` in General, or `n` on the top page of `Space w`, opens a local **New project** draft; Enter explicitly submits it. Opening alone creates no record or session. See [lightweight projects](../README.md#owner-led-projects). |
+| Start an owner-led project | `Space n` in General, or `n` at the top of `Space w`, opens a blank local draft under that exact director; opening creates no project or session. Use `/model` or `/thinking` plus Enter, or Normal-mode `Space c m` / `Space c t`, for draft-local launch preferences. Enter sends only while the exact visible `Enter send` action is present; otherwise the draft stays local. See [lightweight projects](../README.md#owner-led-projects). |
 | Start a project discussion | On a regular existing project, use `n` in its Overview or `Space p n` from its exact chat. A lightweight lead's own chat is its project discussion; it does not offer a second director-topic send. Existing director-origin discussions are read-only. See [project discussions and send evidence](PROJECT-TOPICS.md). |
 | See projects, workers or progress | `Space w` → still `Space w`, now the Desk; Enter opens a project's overview, → reveals its workers. `Space u` shows Updates; `Space p f` finds set-aside projects. |
 | Change activity view or read a recent notice | `v` / `m` → `Space v` / `Space c n` (when a fresh notice is available). `Space c l` goes to the latest chat output, not Issues. |
+| Navigate transcript blocks | `,` / `.` moves the previous/next selectable block heading to the top, including short final links. Alignment follows reflow and older pages; manual scroll and `Space c l` (**Jump to latest**) stay separate. |
 | Inspect the addressed session or its MCP routes | `Space c u` opens **Identity & usage**; `Space c p` opens the [native MCP manager](PANELS.md) when available. Pi still defines the `/model` scope. On a lightweight project, press `Enter` on the exact worker in Overview to open its chat, then use `Space p w`; a highlighted row alone does not retarget commands. |
 | Stash or restore a draft | In Normal mode, `Space c s` toggles the exact chat or topic draft immediately, with no popup or Enter. It restores only into an empty composer and keeps both drafts if both slots are filled. Modifier shortcuts still work. Stashes aren't saved when the TUI exits. |
 | Review work or copy an artifact link | `Space e` / `Space a` → `Space p e` / `Space p a`. For a lightweight project, open the exact implementation worker chat from Overview with `Enter`, then use `Space p e`; highlighting a worker does not retarget review. Artifacts use the highlighted Desk project or addressed chat subtree as shown. Boards still use `Space b a` (agent) or `Space b r` (repo). |
@@ -137,6 +138,8 @@ not create a second attempt because the local check or receipt is gone; Demi
 does not automatically rerun or convert the original prompt. A local **First
 prompt** copy is read-only and available only in that TUI, not a delivery
 receipt.
+
+Launch preferences are requests for the new lead only. Each field independently inherits unless you choose an explicit value. Model rows are configured/default hints or daemon-recorded observations, not a live Pi catalog; a typed exact `provider/model` is syntactically checked but not advertised as available. Thinking choices are launch syntax, not model-specific capabilities. If the actual new writer does not report an explicitly requested model exactly, the lead may exist while its opening prompt remains held; Demi does not fall back to Inherit or create a second lead. Recover or inspect the exact lead and held input before acting again. Explicit thinking is not correlated-verified and Pi may clamp it. If launch-choice support disappears after an explicit choice was saved, the choice and prompt draft remain local; choose `Inherit` in that field's picker to clear it. Demi blocks sending until the unsupported choice is cleared rather than silently downgrading. A one-component leading-slash token such as `/tmp` is reserved or ambiguous; use prose, `@path` or a slash-delimited absolute path for a path prompt. Unsupported daemon/launcher configurations disable explicit choices rather than applying them to the director.
 
 When the exact project chat shows `Alt+↑ recover`, pressing it uses the row's
 opaque held-batch marker to return unsent text to that lead's draft. It does
@@ -416,17 +419,7 @@ in tuicr rather than opening a missing name. No cleanup deletes tuicr data.
 ## Upgrade an existing runtime
 
 **Before the first Work directly or New project:** back up the quiesced
-registry, session data, workspaces and review bundles. The Project Desk
-runtime adds its tables to existing **Registry 2** and **Registry 3** state
-without replacing agents or rewriting Pi history. Merely opening the new
-runtime does not raise the marker. The first persisted lightweight project
-creation atomically records **Registry 4** and its durable create receipt;
-renaming or handing back never lowers that marker. After that write, older
-runtimes refuse the registry rather than ignoring lightweight-project state.
-Use the matching new binary thereafter; do not downgrade the live registry,
-edit its marker or discard its ledgers. Take a consistent backup before the
-first create so rollback, if required, uses a separate restored copy rather
-than the live Registry 4 file.
+registry, session data, workspaces and review bundles. The Project Desk runtime adds its tables to existing **Registry 2** and **Registry 3** state without replacing agents or rewriting Pi history. Merely opening the new runtime does not raise the schema-version marker. A successful default/Inherit lightweight-project create advances an earlier compatible marker to **Registry 4** when needed and records its durable receipt. A successful create carrying an explicit model or thinking choice stores the options ledger and advances the marker to **Registry 5** in that transaction; an options read does not activate Registry 5, and rename or handback neither activates nor lowers it. After a persisted create, older runtimes refuse the newer registry rather than ignoring lightweight-project state. Use the matching new binary thereafter; do not downgrade the live registry, edit its marker or discard its ledgers. Take a consistent backup before the first create so rollback, if required, uses a separate restored copy rather than the live Registry 4 or 5 file.
 A new TUI talking to an older Protocol 9 daemon doesn't gain authority or
 topic operations by opening the Desk. Stop the old daemon and restart with
 the new binary; a client upgrade alone doesn't replace a running daemon

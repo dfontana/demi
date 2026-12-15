@@ -28,6 +28,8 @@ fn creation(director_id: &AgentId, text: &str) -> ProjectCreateParams {
         director_id: director_id.clone(),
         operation_id: crate::util::ulid(),
         text: text.into(),
+        model: None,
+        thinking: None,
     }
 }
 
@@ -257,6 +259,115 @@ fn preserve_native_director_model_only_when_observed_and_not_explicitly_selected
         assert_eq!(a.model.as_deref(), Some(model));
         assert_eq!(a.spec.model.as_deref(), Some(model));
     }
+}
+
+#[test]
+fn explicit_launch_intent_survives_restart_and_defaults_never_lower_schema() {
+    let (dir, reg) = temp_registry();
+    let mut root = director_record("director".into());
+    root.spec.model = Some("root/default".into());
+    root.spec.thinking = Some("high".into());
+    reg.insert_agent(&root).unwrap();
+    let mut opening = creation(&root.id, "  /tmp/project\n\nexact owner text  ");
+    opening.model = Some("router/native/exact".into());
+    opening.thinking = Some("off".into());
+    let mut first = lead("first", &root.id);
+    let prompt = intent(&opening.text);
+    let (receipt, created) = reg
+        .insert_lightweight_project(&opening, &mut first, &prompt, None)
+        .unwrap();
+    assert!(created);
+    assert_eq!(first.model, opening.model);
+    assert_eq!(first.spec.model, opening.model);
+    assert_eq!(first.spec.thinking, opening.thinking);
+    assert_eq!(
+        reg.require_agent(&root.id).unwrap().spec.thinking,
+        root.spec.thinking
+    );
+    assert!(reg.matches_opening(&first.id, &prompt).unwrap());
+    reg.set_launch_selection(&root.id, Some("changed/default"), Some("medium"))
+        .unwrap();
+    drop(reg);
+    let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+    assert_eq!(
+        reg.explicit_project_model_check(&first.id).unwrap(),
+        Some(true)
+    );
+    assert_eq!(reg.require_agent(&first.id).unwrap().model, opening.model);
+    let mut second = lead("retry", &root.id);
+    assert_eq!(
+        reg.insert_lightweight_project(&opening, &mut second, &prompt, None)
+            .unwrap(),
+        (receipt.clone(), false)
+    );
+    for mismatch in [
+        ProjectCreateParams {
+            model: None,
+            ..opening.clone()
+        },
+        ProjectCreateParams {
+            thinking: None,
+            ..opening.clone()
+        },
+        ProjectCreateParams {
+            model: Some("root/default".into()),
+            ..opening.clone()
+        },
+        ProjectCreateParams {
+            thinking: Some("high".into()),
+            ..opening.clone()
+        },
+    ] {
+        assert!(
+            matches!(reg.insert_lightweight_project(&mismatch, &mut second, &prompt, None), Err(TxError::Refused(s)) if s.contains("different intent"))
+        );
+    }
+    assert!(reg.agent(&second.id).unwrap().is_none());
+    assert_eq!(reg.queue().unwrap().len(), 1);
+    let legacy = creation(&root.id, "Separate legacy opening");
+    reg.insert_lightweight_project(&legacy, &mut second, &intent(&legacy.text), None)
+        .unwrap();
+    assert_eq!(reg.explicit_project_model_check(&second.id).unwrap(), None);
+    assert_eq!(second.model.as_deref(), Some("changed/default"));
+    let version: String = reg
+        .with(|c| {
+            c.query_row(
+                "SELECT value FROM meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(version, OPTIONS_SCHEMA_VERSION);
+    reg.remove_agent(&first.id).unwrap();
+    assert_eq!(
+        reg.project_create_status(ProjectCreateStatusParams {
+            director_id: root.id,
+            operation_id: opening.operation_id.clone()
+        })
+        .unwrap(),
+        Some(receipt.clone())
+    );
+    assert_eq!(
+        reg.replayed_lightweight_create(&opening).unwrap(),
+        Some(receipt)
+    );
+    assert_eq!(reg.queue().unwrap().len(), 1);
+}
+
+#[test]
+fn v5_requires_its_options_ledger() {
+    let (dir, reg) = temp_registry();
+    reg.exec(
+        "UPDATE meta SET value=?1 WHERE key='schema_version'",
+        [OPTIONS_SCHEMA_VERSION],
+    )
+    .unwrap();
+    reg.exec("DROP TABLE lightweight_create_options", [])
+        .unwrap();
+    assert!(
+        matches!(Registry::open(&dir.path().join("demi.db")), Err(error) if error.contains("missing project launch options ledger"))
+    );
 }
 
 #[test]

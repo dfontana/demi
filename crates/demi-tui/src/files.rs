@@ -104,7 +104,13 @@ pub(crate) fn at_token(text: &str, cursor: usize) -> Option<AtToken> {
             if typed[1..].contains(&'"') {
                 continue;
             }
-            let end = cursor + usize::from(chars.get(cursor) == Some(&'"'));
+            // Editing inside a quoted path still replaces the whole token,
+            // not just the prefix left of the cursor and an optional quote.
+            let end = chars[cursor..]
+                .iter()
+                .take_while(|&&ch| ch != '\n')
+                .position(|&ch| ch == '"')
+                .map_or(cursor, |close| cursor + close + 1);
             let query = typed[1..].iter().collect();
             return Some(AtToken { start, end, query });
         }
@@ -248,6 +254,18 @@ pub(crate) fn rank(entries: &[Entry], needle: &str) -> Vec<Entry> {
         .collect()
 }
 
+/// Do not complete paths whose spelling cannot safely be represented in
+/// the project draft's `@` token or visually reviewed before sending.
+pub(crate) fn reference_can_complete(query: &Query, entry: &Entry) -> bool {
+    [&query.base, &query.prefix, &entry.path]
+        .iter()
+        .all(|part| {
+            !part
+                .chars()
+                .any(|ch| ch == '"' || crate::literal::inline_control(ch))
+        })
+}
+
 /// What replaces the `@token`, and the cursor's char offset in it: a file
 /// ends with a space; a directory ends with `/` and no space so completion
 /// continues inside it. A path with whitespace is quoted, as in Pi; inside a
@@ -287,6 +305,15 @@ mod tests {
         assert_eq!(token("@done "), None);
         assert_eq!(token("@\"my dir/fi").unwrap().query, "my dir/fi");
         assert_eq!(token("@\"closed\""), None);
+    }
+
+    #[test]
+    fn editing_inside_a_quoted_reference_replaces_its_suffix_and_quote() {
+        let text = "Read @\"src/old draft.md\" and continue";
+        let cursor = "Read @\"src/old".chars().count();
+        let at = at_token(text, cursor).unwrap();
+        assert_eq!(at.query, "src/old");
+        assert_eq!(at.end, "Read @\"src/old draft.md\"".chars().count());
     }
 
     #[test]

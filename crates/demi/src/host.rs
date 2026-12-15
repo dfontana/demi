@@ -28,7 +28,8 @@ use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
 use demi_protocol::project::{
-    LIGHTWEIGHT_PROJECTS_CAPABILITY, ProjectCreateParams, ProjectCreated, ProjectRecoverHeldParams,
+    LIGHTWEIGHT_PROJECTS_CAPABILITY, PROJECT_LAUNCH_OPTIONS_CAPABILITY, ProjectCreateParams,
+    ProjectCreated, ProjectRecoverHeldParams,
 };
 use demi_tui::{
     BoardRead, BoardReadResult, OperationError, OperationResult, TreeOperation, TreeReceipt,
@@ -113,6 +114,16 @@ fn require_lightweight_projects(client: &Client, paths: &Paths) -> CallResult<()
     Ok(())
 }
 
+fn require_project_launch_options(client: &Client, paths: &Paths) -> CallResult<()> {
+    require_lightweight_projects(client, paths)?;
+    if !client.has_capability(PROJECT_LAUNCH_OPTIONS_CAPABILITY) {
+        return Err(CallError::not_attempted(
+            "Explicit project model and thinking require a newer daemon",
+        ));
+    }
+    Ok(())
+}
+
 fn require_director_topics(client: &Client) -> CallResult<()> {
     if client.has_capability(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY) {
         Ok(())
@@ -165,6 +176,9 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
     fn project_create(&self, params: ProjectCreateParams) -> OperationResult<ProjectCreated> {
         let mut client = self.connect()?;
         require_lightweight_projects(&client, &self.0).map_err(operation_error)?;
+        if params.model.is_some() || params.thinking.is_some() {
+            require_project_launch_options(&client, &self.0).map_err(operation_error)?;
+        }
         client
             .request(
                 method::PROJECT_CREATE,
@@ -377,6 +391,8 @@ impl demi_tui::Host for TuiHost {
             director_topics_available: require_director_topics(client).is_ok(),
             lightweight_projects_available: require_lightweight_projects(client, &self.paths)
                 .is_ok(),
+            project_launch_options_available: require_project_launch_options(client, &self.paths)
+                .is_ok(),
         })
     }
 
@@ -461,6 +477,16 @@ impl demi_tui::Host for TuiHost {
         use demi_tui::{DeskRead as Q, DeskReadResult as R};
         let paths = self.paths.clone();
         self.rpc(|c| {
+            if let Q::ProjectLaunchOptions { params, .. } = request {
+                require_project_launch_options(c, &paths)?;
+                return c
+                    .request(
+                        PROJECT_LAUNCH_OPTIONS,
+                        &params,
+                        "decode project launch options",
+                    )
+                    .map(R::ProjectLaunchOptions);
+            }
             if let Q::ProjectCreateStatus(params) = request {
                 require_lightweight_projects(c, &paths)?;
                 return c
@@ -517,7 +543,9 @@ impl demi_tui::Host for TuiHost {
                     )
                     .map(R::History)
                 }
-                Q::ProjectCreateStatus(_) | Q::HeldRecoveryStatus { .. } => unreachable!(),
+                Q::ProjectLaunchOptions { .. }
+                | Q::ProjectCreateStatus(_)
+                | Q::HeldRecoveryStatus { .. } => unreachable!(),
             }
         })
     }

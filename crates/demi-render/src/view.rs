@@ -129,6 +129,8 @@ pub struct TranscriptView {
     pub items: Vec<Item>,
     pub expanded: HashSet<ItemId>,
     pub focused: Option<ItemId>,
+    /// Keyboard navigation pins the heading until the owner scrolls or selects by mouse.
+    pub align_heading: bool,
     pub scroll: usize,
     /// Set when the terminal confirmed kitty graphics: images and complete
     /// Mermaid blocks draw as images. `None` keeps text placeholders.
@@ -785,6 +787,7 @@ impl TranscriptView {
                 .is_some_and(|id| !self.placed.iter().any(|p| p.id == id && p.focusable()))
         {
             self.focused = None;
+            self.align_heading = false;
             if let Some(stamp) = &mut self.stamp {
                 stamp.focused = None;
             }
@@ -977,6 +980,7 @@ impl TranscriptView {
     pub fn click(&mut self, y: usize) -> bool {
         match self.hit(y) {
             Some(Hit::Tool(id)) => {
+                self.align_heading = false;
                 self.focused = Some(id);
                 if !self.placed.iter().any(|p| {
                     p.id == id
@@ -989,6 +993,7 @@ impl TranscriptView {
                 true
             }
             Some(Hit::Item(id)) if self.placed.iter().any(|p| p.id == id && p.focusable()) => {
+                self.align_heading = false;
                 self.focused = Some(id);
                 true
             }
@@ -1017,7 +1022,8 @@ impl TranscriptView {
         };
         if let Some(p) = next.and_then(|i| tools.get(i)) {
             self.focused = Some(p.id);
-            self.reveal_focus(height);
+            self.align_heading = true;
+            self.scroll = p.focus_row();
         }
         self.focused != previous
     }
@@ -1032,23 +1038,18 @@ impl TranscriptView {
         else {
             return false;
         };
+        if height == 0 {
+            return false;
+        }
         self.focused = Some(item.id);
-        self.reveal_focus(height);
+        self.align_heading = true;
+        self.scroll = item.focus_row();
         true
     }
 
-    /// Scroll just enough to show the selected heading.
-    pub fn reveal_focus(&mut self, height: usize) {
-        if let Some(start) = self
-            .focused
-            .and_then(|id| self.chat_heading_row(id).or_else(|| self.item_start(id)))
-        {
-            if start < self.scroll {
-                self.scroll = start;
-            } else if height != 0 && start >= self.scroll.saturating_add(height) {
-                self.scroll = start + 1 - height;
-            }
-        }
+    /// Re-resolve after layout: wrapping, folding and prepends can move the heading.
+    pub fn focused_row(&self) -> Option<usize> {
+        self.highlighted_row
     }
 
     /// The name of the latest tool call still running, if any.

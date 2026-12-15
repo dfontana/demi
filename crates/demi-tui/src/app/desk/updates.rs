@@ -881,6 +881,9 @@ impl App {
         use DeskReadResult as R;
         match request {
             Q::ProjectCreateStatus(params) => self.project_create_status_done(params, result),
+            Q::ProjectLaunchOptions { params, visit } => {
+                self.project_launch_options_done(params, visit, result)
+            }
             Q::HeldRecoveryStatus { params, historical } => self.held_recovery_status_done(
                 &params,
                 historical,

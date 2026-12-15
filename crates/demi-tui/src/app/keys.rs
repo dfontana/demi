@@ -6,7 +6,7 @@ use super::text::{slash_parts, unquote_path};
 use super::{
     App, AtState, DirectorCreateDialog, ExternalEditorTarget, Focus, HISTORY, InputOwner, Listing,
     NO_AGENT_SELECTED, NO_THINKING_LEVELS, PAGE_ROWS, PendingPicker, PickerIntent, PickerKind,
-    Submission, is_slash_command_prefix, may_dequeue, model_query_from_draft,
+    PickerTarget, Submission, is_slash_command_prefix, may_dequeue, model_query_from_draft,
 };
 use crate::editor::{Outcome, SubmitKind};
 use crate::files;
@@ -54,6 +54,12 @@ impl App {
         worker: Option<&Worker>,
     ) -> Option<HostAction> {
         let owner = self.input_owner();
+        if key.kind == KeyEventKind::Press {
+            self.cancel_project_prompt_pointer();
+            if let Some(picker) = &mut self.popup.picker {
+                picker.project_press = None;
+            }
+        }
         if self.review_suffix_down == Some(key.code) && key.kind == KeyEventKind::Repeat {
             // A completed chord or review can expose the composer or Desk
             // before the terminal finishes reporting a held suffix.
@@ -140,7 +146,7 @@ impl App {
                 if self.try_open_leader(key) || self.try_open_context_help(key) {
                     self.interrupt_desk_update_controls();
                 } else {
-                    self.handle_project_key(key);
+                    self.handle_project_key(key, worker);
                 }
             }
             InputOwner::Leader => return self.leader_key(key),
@@ -239,7 +245,10 @@ impl App {
             .iter()
             .find(|binding| is_shortcut_press(key) && key.code == K::Char(binding.key))
             .map(|binding| binding.action);
-        if action.is_some_and(LeaderAction::is_lifecycle_suffix) {
+        if action.is_some_and(LeaderAction::is_lifecycle_suffix)
+            || (self.project_prompt_page()
+                && matches!(action, Some(LeaderAction::Model | LeaderAction::Thinking)))
+        {
             // Suppress explicit repeat events even when registry drift cancels
             // the chord and leaves another input owner underneath.
             self.review_suffix_down = Some(key.code);
@@ -549,7 +558,7 @@ impl App {
         }
     }
 
-    fn picker_key(&mut self, key: KeyEvent) {
+    pub(super) fn picker_key(&mut self, key: KeyEvent) {
         if self.cancel_drifted_leader_model() || self.model_picker_query_key(key) {
             return;
         }
@@ -564,6 +573,12 @@ impl App {
         };
         match code {
             CrosstermKeyCode::Esc => {
+                if matches!(picker.target, PickerTarget::NewProject { .. }) {
+                    if key.kind != KeyEventKind::Press {
+                        return;
+                    }
+                    self.review_suffix_down = Some(key.code);
+                }
                 self.popup.picker = None;
                 self.notice(Severity::Info, "Picker closed; draft retained");
             }
@@ -572,9 +587,40 @@ impl App {
                 picker.index = picker.index.saturating_add(1).min(count.saturating_sub(1));
             }
             CrosstermKeyCode::Enter if count != 0 && key.kind == KeyEventKind::Press => {
+                if matches!(picker.target, PickerTarget::NewProject { .. })
+                    && (self.hit_rects.picker.is_empty()
+                        || self.hit_rects.project_picker_choice != Some(picker.index))
+                {
+                    return;
+                }
                 let picker = self.popup.picker.take().expect("picker open");
                 let selected = &picker.options[picker.index];
-                let agent = self.agent_name(&picker.agent);
+                let (id, revision) = match picker.target {
+                    PickerTarget::NewProject {
+                        root,
+                        visit,
+                        revision,
+                        slash,
+                        ..
+                    } => {
+                        self.choose_project_launch_option(
+                            &root,
+                            visit,
+                            revision,
+                            slash,
+                            picker.kind,
+                            &selected.value,
+                        );
+                        self.review_suffix_down = Some(key.code);
+                        return;
+                    }
+                    PickerTarget::Chat {
+                        agent,
+                        revision,
+                        leader_scope,
+                    } => (agent, leader_scope.is_none().then_some(revision)),
+                };
+                let agent = self.agent_name(&id);
                 let (model, thinking, status) = match picker.kind {
                     PickerKind::Model => (
                         Some(selected.value.clone()),
@@ -589,10 +635,10 @@ impl App {
                 };
                 self.queue_lifecycle(
                     Work::Configure {
-                        id: picker.agent,
+                        id,
                         model,
                         thinking,
-                        revision: picker.leader_scope.is_none().then_some(picker.revision),
+                        revision,
                     },
                     status,
                 );
@@ -630,7 +676,19 @@ impl App {
         let Some(picker) = self.popup.picker.as_mut() else {
             return;
         };
-        if picker.leader_scope.is_some() {
+        if !matches!(
+            picker.target,
+            PickerTarget::Chat {
+                leader_scope: None,
+                ..
+            }
+        ) {
+            if matches!(picker.target, PickerTarget::NewProject { .. }) {
+                self.hit_rects.picker = Default::default();
+                self.hit_rects.picker_rows = None;
+                self.hit_rects.project_picker_choice = None;
+                picker.project_press = None;
+            }
             picker.set_query(query);
             self.dirty = true;
             return;
@@ -641,7 +699,9 @@ impl App {
             self.editor.set_text(&draft);
             self.editor_revision += 1;
         }
-        picker.revision = self.editor_revision;
+        if let PickerTarget::Chat { revision, .. } = &mut picker.target {
+            *revision = self.editor_revision;
+        }
         self.dirty = true;
     }
 
@@ -858,7 +918,13 @@ impl App {
         if self.project_prompt_page() {
             return matches!(
                 action,
-                A::Quit | A::Issues | A::Open(LeaderMenu::Chat) | A::Stash | A::Notice
+                A::Quit
+                    | A::Issues
+                    | A::Open(LeaderMenu::Chat)
+                    | A::Stash
+                    | A::Notice
+                    | A::Model
+                    | A::Thinking
             );
         }
         if self.topic_read_only() {
@@ -914,6 +980,9 @@ impl App {
             A::ToggleActivity => self.chat_presentation_available(),
             A::StartProject => self.can_start_project_from_general(),
             A::Identity | A::Active => addressed && self.key_integrated_action_available(action),
+            A::Model | A::Thinking if self.project_prompt_page() => {
+                self.project_launch_controls_available()
+            }
             A::Model | A::Thinking => addressed && current && !self.mutation_pending(),
             A::Mcp => {
                 addressed && current && self.key_chat_controls_visible() && self.key_mcp_available()
@@ -953,10 +1022,19 @@ impl App {
             A::Latest => {
                 if !self.jump_topic_to_latest() {
                     self.project_layout_only();
+                    self.transcript.view.align_heading = false;
                     self.transcript.view.focused = None;
                     self.transcript.view.scroll = self.transcript.previous_max;
                     self.dirty = true;
                 }
+            }
+            A::Model | A::Thinking if self.project_prompt_page() => {
+                let kind = if action == A::Model {
+                    PickerKind::Model
+                } else {
+                    PickerKind::Thinking
+                };
+                self.open_project_launch_picker(kind, false, "");
             }
             A::Model => self.open_leader_model_picker(),
             A::Thinking => self.cycle_thinking(),
@@ -1026,9 +1104,7 @@ impl App {
     fn transcript_key(&mut self, key: KeyEvent) {
         match key.code {
             CrosstermKeyCode::Char('j') | CrosstermKeyCode::Down => {
-                self.project_layout_only();
-                self.dirty = true;
-                self.transcript.view.scroll = self.transcript.view.scroll.saturating_add(1)
+                self.scroll_down(1);
             }
             CrosstermKeyCode::Char('k') | CrosstermKeyCode::Up => self.scroll_up(1),
             CrosstermKeyCode::Char('.') if key.modifiers.is_empty() => {
@@ -1136,8 +1212,17 @@ impl App {
             .path_tab_wait
             .as_ref()
             .is_some_and(|(id, revision)| {
-                self.selected.as_ref() == Some(id) && self.editor_revision == *revision
+                let (current, rev) = self.completion_revision();
+                current.as_ref() == Some(id) && rev == *revision
             })
+    }
+
+    pub(super) fn route_project_completion(&mut self, event: KeyEvent) -> bool {
+        self.popup.path_tab_wait = None;
+        let plain = event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT;
+        self.route_at_completion(event, plain)
+            || self.route_slash_completion(event, plain)
+            || self.route_slash_tab_completion(event)
     }
 
     fn route_at_completion(&mut self, event: KeyEvent, plain: bool) -> bool {
@@ -1149,12 +1234,18 @@ impl App {
         };
         let matches = match state {
             AtState::Ready(matches) if !matches.is_empty() => matches,
-            // Nothing to choose yet: Enter sends the text as typed.
+            AtState::Loading
+                if self.project_prompt_root().is_some()
+                    && event.code == CrosstermKeyCode::Enter
+                    && event.modifiers.is_empty() =>
+            {
+                self.dirty = true;
+                return true;
+            }
+            // Nothing to choose from on a finished listing: Enter sends as typed.
             _ if event.code == CrosstermKeyCode::Tab && event.modifiers.is_empty() => {
-                self.popup.path_tab_wait = self
-                    .selected
-                    .clone()
-                    .map(|agent| (agent, self.editor_revision));
+                let (scope, revision) = self.completion_revision();
+                self.popup.path_tab_wait = scope.map(|agent| (agent, revision));
                 self.dirty = true;
                 return true;
             }
@@ -1163,7 +1254,11 @@ impl App {
         let count = matches.len();
         match event.code {
             CrosstermKeyCode::Esc => {
-                self.popup.at_dismissed = Some((self.selected.clone(), self.editor_revision));
+                self.popup.at_dismissed = Some(self.completion_revision());
+                if self.project_prompt_root().is_some() {
+                    self.reset_popup_choice();
+                }
+                self.dirty = true;
                 true
             }
             CrosstermKeyCode::Up | CrosstermKeyCode::Down if count > 0 => {
@@ -1180,7 +1275,10 @@ impl App {
             CrosstermKeyCode::Enter | CrosstermKeyCode::Tab
                 if count > 0 && event.modifiers.is_empty() =>
             {
-                if event.code != CrosstermKeyCode::Enter || event.kind == KeyEventKind::Press {
+                if (event.code != CrosstermKeyCode::Enter || event.kind == KeyEventKind::Press)
+                    && (self.project_prompt_root().is_none()
+                        || self.project_completion_is_painted())
+                {
                     self.accept_path(token, query, matches);
                 }
                 true
@@ -1212,7 +1310,9 @@ impl App {
             // prefix (or a bare `/`) waits for a choice instead of guessing.
             CrosstermKeyCode::Enter
                 if event.modifiers.is_empty()
-                    && (event.kind != KeyEventKind::Press || !self.accept_slash_match(false)) =>
+                    && (event.kind != KeyEventKind::Press
+                        || !self.accept_slash_match(false)
+                        || self.project_prompt_root().is_some()) =>
             {
                 self.dirty = true;
                 true
@@ -1236,6 +1336,15 @@ impl App {
     pub(super) fn reset_popup_choice(&mut self) {
         self.popup.slash_index = 0;
         self.popup.slash_chosen = false;
+        if self.project_prompt_root().is_some() {
+            self.hit_rects.slash_popup = None;
+            self.hit_rects.project_completion_choice = None;
+        }
+    }
+
+    fn project_completion_is_painted(&self) -> bool {
+        self.hit_rects.slash_popup.is_some()
+            && self.hit_rects.project_completion_choice == Some(self.popup.slash_index)
     }
 
     fn route_slash_tab_completion(&mut self, event: KeyEvent) -> bool {
@@ -1327,6 +1436,9 @@ impl App {
     }
 
     fn complete_slash_command(&mut self) -> bool {
+        if self.project_prompt_root().is_some() {
+            return self.accept_slash_match(true);
+        }
         let text = self.editor.text();
         let Some(body) = text.strip_prefix('/') else {
             return false;
@@ -1659,20 +1771,21 @@ impl App {
     /// Do not apply a model from a search opened for a changed scope. This
     /// press continues to belong to the picker, not the composer underneath.
     fn cancel_drifted_leader_model(&mut self) -> bool {
-        if self
-            .popup
-            .picker
-            .as_ref()
-            .is_none_or(|p| p.leader_scope.is_none())
-        {
+        if self.popup.picker.as_ref().is_none_or(|p| {
+            !matches!(
+                p.target,
+                PickerTarget::Chat {
+                    leader_scope: Some(_),
+                    ..
+                }
+            )
+        }) {
             return false;
         }
         if self.drain_feed()
             && self.popup.picker.as_ref().is_some_and(|p| {
-                p.leader_scope
-                    .as_ref()
-                    .is_some_and(|scope| self.leader_anchor() == *scope)
-                    && self.editor_revision == p.revision
+                matches!(&p.target, PickerTarget::Chat { leader_scope: Some(scope), revision, .. }
+                    if self.leader_anchor() == **scope && self.editor_revision == *revision)
             })
         {
             return false;
@@ -1747,19 +1860,24 @@ impl App {
     /// when the draft is not a bare command name or the catalog is unloaded.
     /// An exact name comes first; the rest keep the catalog's order.
     pub(super) fn slash_matches(&self) -> Option<Vec<&AgentCommand>> {
-        if self.focus != Focus::Input || !self.editor.is_inserting() {
+        let editor = self.completion_editor()?;
+        if !editor.is_inserting() {
             return None;
         }
-        let text = self.editor.text();
+        let text = editor.text();
         let body = text.strip_prefix('/')?;
         if body.chars().any(char::is_whitespace) {
             return None;
         }
-        let id = self.selected.as_ref()?;
-        if !self.slash_catalog_supported(id) {
-            return None;
-        }
-        let commands = self.commands.get(id)?;
+        let commands = if self.project_prompt_root().is_some() {
+            self.project_draft_commands()
+        } else {
+            let id = self.selected.as_ref()?;
+            if !self.slash_catalog_supported(id) {
+                return None;
+            }
+            self.commands.get(id)?.as_slice()
+        };
         let mut matches: Vec<_> = commands
             .iter()
             .filter(|command| command.name.starts_with(body))
@@ -1779,7 +1897,11 @@ impl App {
         else {
             return false;
         };
-        let body = self.editor.text()[1..].to_owned();
+        let body = self
+            .completion_editor()
+            .expect("matches have editor")
+            .text()[1..]
+            .to_owned();
         let index = self.popup.slash_index.min(matches.len() - 1);
         let name = if matches[0] == body && !self.popup.slash_chosen {
             matches[0].clone()
@@ -1801,6 +1923,20 @@ impl App {
             }
             prefix
         };
+        if self.project_prompt_root().is_some() {
+            // Local slash resolution never falls through to the live editor.
+            let painted = self.project_completion_is_painted();
+            // A fully typed exact local command can act or explain refusal
+            // immediately. Only an inferred suggestion needs popup paint.
+            if !extend && (painted || name == body) {
+                self.run_project_slash(&format!("/{name}"));
+            } else if painted && name != body {
+                self.project_draft_edit(|editor| {
+                    editor.replace(1, body.chars().count() + 1, &name, name.chars().count())
+                });
+            }
+            return true;
+        }
         if !extend
             && let Some(id) = self.selected.clone()
             && self.commands.get(&id).is_some_and(|cs| {
@@ -1820,18 +1956,56 @@ impl App {
         true
     }
 
+    fn completion_editor(&self) -> Option<&crate::editor::Editor> {
+        if self.project_prompt_page() {
+            return self.project_draft_editor().map(|(editor, _)| editor);
+        }
+        (self.focus == Focus::Input).then_some(&self.editor)
+    }
+
+    fn completion_revision(&self) -> (Option<AgentId>, u64) {
+        if let Some((_, revision)) = self.project_draft_editor() {
+            (self.project_prompt_root().cloned(), revision)
+        } else {
+            (self.selected.clone(), self.editor_revision)
+        }
+    }
+
     /// The `@` query at the cursor while the popup may show: Insert mode in
     /// the input, not a slash command, and not closed with Esc since.
     pub(super) fn at_query(&self) -> Option<(AtToken, Query)> {
-        if self.focus != Focus::Input
-            || !self.editor.is_inserting()
-            || self.popup.at_dismissed.as_ref()
-                == Some(&(self.selected.clone(), self.editor_revision))
+        let editor = self.completion_editor()?;
+        if !editor.is_inserting()
+            || self.popup.at_dismissed.as_ref() == Some(&self.completion_revision())
         {
             return None;
         }
+        if self.project_prompt_root().is_some() {
+            if !matches!(self.input_owner(), InputOwner::Desk) {
+                return None;
+            }
+            let cwd = self.popup.launch_dir.as_deref()?;
+            let text = editor.text();
+            if super::desk::project_draft_slash(&text).is_some() {
+                return None;
+            }
+            let token = files::at_token(&text, editor.cursor_offset())?;
+            let mut query = files::parse_query(&token.query, cwd, self.popup.home.as_deref());
+            if let Some(prefix) = query.prefix.strip_prefix("~/") {
+                let home = self.popup.home.as_deref()?.to_str()?;
+                query.prefix = format!("{}/{prefix}", home.trim_end_matches('/'));
+            }
+            cwd.to_str()?;
+            query.anchor(cwd, None);
+            return Some((token, query));
+        }
         let selected = self.selected.as_ref()?;
         let agent = self.agents.iter().find(|a| &a.id == selected)?;
+        if agent.lightweight_name_revision.is_some() {
+            // A created lightweight session has neither a visible path
+            // popup nor a checkout. Do not intercept Enter for hidden paths.
+            return None;
+        }
         // The director's tools resolve relative paths against its empty
         // private cwd, so it completes from the launch directory and gets
         // `~/` or absolute paths.
@@ -1900,7 +2074,10 @@ impl App {
                     AtState::Ready(ranked.clone())
                 }
                 _ => {
-                    let ranked = query.matches(entries);
+                    let mut ranked = query.matches(entries);
+                    if self.project_prompt_root().is_some() {
+                        ranked.retain(|entry| files::reference_can_complete(&query, entry));
+                    }
                     self.popup.at_ranked = Some((query.clone(), ranked.clone()));
                     AtState::Ready(ranked)
                 }
@@ -1920,18 +2097,17 @@ impl App {
         let (text, cursor) = files::insertion(&format!("{}{}", query.base, query.prefix), entry);
         // Whitespace already after the token: consume it rather than
         // doubling it, and step past the inserted space as usual.
+        let Some(editor) = self.completion_editor() else {
+            return;
+        };
         let end = token.end
-            + usize::from(
-                text.ends_with(' ')
-                    && self
-                        .editor
-                        .text()
-                        .chars()
-                        .nth(token.end)
-                        .is_some_and(|c| c == ' '),
-            );
-        self.editor.replace(token.start, end, &text, cursor);
-        self.editor_revision += 1;
-        self.reset_popup_choice();
+            + usize::from(text.ends_with(' ') && editor.text().chars().nth(token.end) == Some(' '));
+        if self.project_prompt_root().is_some() {
+            self.project_draft_edit(|editor| editor.replace(token.start, end, &text, cursor));
+        } else {
+            self.editor.replace(token.start, end, &text, cursor);
+            self.editor_revision += 1;
+            self.reset_popup_choice();
+        }
     }
 }

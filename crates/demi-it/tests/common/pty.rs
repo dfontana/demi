@@ -1117,6 +1117,14 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return;
             }
+            "project.createStatus" if mode == "project-check-on-quit" => {
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .record("project.createStatus", &params);
+                Value::Null
+            }
             "requests.respond" => {
                 shared
                     .state

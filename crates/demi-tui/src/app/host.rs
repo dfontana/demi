@@ -23,7 +23,8 @@ use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::{InteractionRequest, InteractionResponse};
 use demi_protocol::project::{
     LeadRepliesParams, LeadReplyHistoryPage, ProjectCreateParams, ProjectCreateStatusParams,
-    ProjectCreated, ProjectRenameParams, ProjectRenamed,
+    ProjectCreated, ProjectLaunchOptions, ProjectLaunchOptionsParams, ProjectRenameParams,
+    ProjectRenamed,
 };
 use demi_protocol::topics::{
     AckUpdatesParams, ObservedUpdate, ProjectTopic, ProjectUpdate, ProjectUpdatesParams,
@@ -44,6 +45,7 @@ pub struct Snapshot {
     pub project_authority_available: bool,
     pub director_topics_available: bool,
     pub lightweight_projects_available: bool,
+    pub project_launch_options_available: bool,
 }
 
 /// On-demand read-only board operations. They deliberately stay outside the
@@ -78,6 +80,10 @@ pub enum DeskRead {
     DirectorTopics(demi_protocol::topics::DirectorTopicsParams),
     DirectorHistory(demi_protocol::topics::DirectorTopicHistoryParams),
     ProjectCreateStatus(ProjectCreateStatusParams),
+    ProjectLaunchOptions {
+        params: ProjectLaunchOptionsParams,
+        visit: u64,
+    },
     HeldRecoveryStatus {
         params: demi_protocol::project::ProjectRecoverHeldParams,
         historical: bool,
@@ -91,6 +97,7 @@ pub enum DeskReadResult {
     History(TopicHistoryPage),
     DirectorTopics(demi_protocol::topics::DirectorTopicsPage),
     ProjectCreateStatus(Option<ProjectCreated>),
+    ProjectLaunchOptions(ProjectLaunchOptions),
     HeldRecoveryStatus(Option<InterruptResult>),
 }
 

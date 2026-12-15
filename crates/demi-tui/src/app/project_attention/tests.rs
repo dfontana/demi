@@ -202,6 +202,78 @@ fn explicit(app: &mut App) -> SetChatBlockSeenParams {
 }
 
 #[test]
+fn block_steps_paint_the_heading_first_even_after_reflow_and_at_the_tail() {
+    for all in [false, true] {
+        let mut app = rich_app("root");
+        with_entries(
+            &mut app,
+            vec![
+                entry("one", &"earlier words ".repeat(60)),
+                entry(
+                    "two",
+                    &format!("Tall body begins {}", "wrapped words ".repeat(160)),
+                ),
+                entry("three", "Final short reply"),
+            ],
+        );
+        let request = chat_request(&mut app);
+        chat_baseline(&mut app, request, vec![], all);
+        let top = |app: &mut App, width, id, body: &str| {
+            let screen = draw(app, width, 20);
+            let y = usize::from(app.hit_rects.transcript_inner.y);
+            let view = &app.transcript.view;
+            assert_eq!(view.focused, Some(id));
+            assert_eq!(view.chat_heading_row(id), Some(view.scroll));
+            assert!(screen.lines().nth(y).unwrap().contains("▾"), "{screen}");
+            assert!(
+                screen.lines().nth(y + 1).unwrap().contains(body),
+                "{screen}"
+            );
+        };
+        draw(&mut app, 80, 20);
+        key(&mut app, KeyCode::Char(','));
+        top(&mut app, 80, 2, "Final short reply");
+        key(&mut app, KeyCode::Char(','));
+        top(&mut app, 80, 1, "Tall body begins");
+        top(&mut app, 48, 1, "Tall body begins");
+        key(&mut app, KeyCode::Char(','));
+        top(&mut app, 48, 0, "earlier words");
+        key(&mut app, KeyCode::Char('.'));
+        top(&mut app, 48, 1, "Tall body begins");
+        let heading = app.transcript.view.scroll;
+        key(&mut app, KeyCode::Down);
+        draw(&mut app, 48, 20);
+        assert_eq!(app.transcript.view.scroll, heading + 1);
+        let pane = app.hit_rects.transcript_inner;
+        pointer(
+            &mut app,
+            MouseEventKind::ScrollDown,
+            Position::new(pane.x, pane.y),
+        );
+        draw(&mut app, 48, 20);
+        assert!(app.transcript.view.scroll > heading + 1);
+        key(&mut app, KeyCode::Char('.'));
+        top(&mut app, 48, 2, "Final short reply");
+        top(&mut app, 80, 2, "Final short reply");
+        key(&mut app, KeyCode::Char('.'));
+        top(&mut app, 80, 2, "Final short reply");
+        let last = app.transcript.view.scroll;
+        key(&mut app, KeyCode::Up);
+        draw(&mut app, 80, 20);
+        assert_eq!(app.transcript.view.scroll, last - 1);
+        key(&mut app, KeyCode::Down);
+        top(&mut app, 80, 2, "Final short reply");
+        for c in [' ', 'c', 'l'] {
+            key(&mut app, KeyCode::Char(c));
+        }
+        draw(&mut app, 80, 20);
+        assert_eq!(app.transcript.view.focused, None);
+        assert_eq!(app.transcript.view.scroll, app.transcript.previous_max);
+        assert_no_chat_write(&mut app);
+    }
+}
+
+#[test]
 fn focused_reply_and_layout_do_not_queue_passive_work() {
     let mut app = rich_app("lead");
     with_entries(

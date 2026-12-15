@@ -1,3 +1,4 @@
+use super::control::PendingControl;
 use super::ring::Ring;
 use super::send::InputPolicy;
 use super::{Actor, PI_EXITED_BEFORE_REPLY, Stdio};
@@ -13,6 +14,7 @@ use demi_protocol::agent::{Lifecycle, RunStatus, WorkspaceReq};
 use demi_protocol::attach::LeaseState;
 use demi_protocol::daemon::{Disposition, UnparkResult};
 use demi_protocol::ids::Cursor;
+use demi_protocol::project::valid_project_model;
 use demi_protocol::transcript::Transcript;
 use serde_json::json;
 use std::path::PathBuf;
@@ -255,6 +257,24 @@ impl Actor {
     pub(super) async fn launch(&mut self) -> Result<()> {
         let rec = self.record()?;
         let lightweight_lead = attach::lightweight_profile(&self.d, &rec)?;
+        let mut required_model = None;
+        if lightweight_lead
+            && let Some(verify_model) = self.d.reg.explicit_project_model_check(&self.id)?
+        {
+            // A queued or restarted daemon might use a different configured
+            // launcher from the one which admitted the explicit selection.
+            self.d.cfg.harness.validate_project_launch_options()?;
+            if verify_model {
+                required_model = Some(
+                    rec.model
+                        .as_deref()
+                        .filter(|model| valid_project_model(model))
+                        .ok_or(
+                            "invalid explicit project model in the persisted launch selection",
+                        )?,
+                );
+            }
+        }
         let workspace_guard = self.d.lock_launch_workspace(&rec).await?;
         let pending_board = self.d.reg.has_pending_board_grant(&self.id)?;
         let board_store = if pending_board {
@@ -379,14 +399,22 @@ impl Actor {
         }
         self.codec = Some(self.launch_driver(n, rec.cwd));
         self.owner_prompt = None;
+        self.d.reg.clear_live(&self.id);
+        if let Some(expected) = required_model {
+            // No queued, held, opening or direct input can be staged until
+            // this writer confirms its selection. On failure execute_launch
+            // keeps provably unwritten input in the existing held batch.
+            self.confirm_launch_model(expected).await?;
+        }
         self.rpc_live
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.set_run_status(RunStatus::Starting)?;
         self.set_lifecycle(Lifecycle::Running);
-        // Learn the harness's actual model/thinking (its defaults when the
-        // launch chose none). Until it answers, the row shows the selection.
-        self.d.reg.clear_live(&self.id);
-        if let Err(error) = self.write_cmd(HarnessCommand::GetState).await {
+        // Defaults need no exact assertion; keep the normal nonblocking
+        // probe so the row can still display the actual model and thinking.
+        if required_model.is_none()
+            && let Err(error) = self.write_cmd(HarnessCommand::GetState).await
+        {
             eprintln!("demid: {}: state probe: {error}", self.id);
         }
         if self
@@ -398,6 +426,44 @@ impl Actor {
             self.hydrate().await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn confirm_launch_model(&mut self, expected: &str) -> Result<()> {
+        let (reply, mut receipt) = tokio::sync::oneshot::channel();
+        let failure =
+            || format!("project writer did not confirm requested model {expected}; no prompt sent");
+        self.write_control(HarnessCommand::GetState, PendingControl::LaunchModel(reply))
+            .await
+            .map_err(|_| failure())?;
+        let mut shutdown = self.d.shutdown_signal();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let actual = loop {
+            tokio::select! {
+                biased;
+                () = async { let _ = shutdown.wait_for(|closing| *closing).await; } => {
+                    return Err("demid is shutting down".into());
+                }
+                response = &mut receipt => break response.ok().and_then(Result::ok).ok_or_else(failure)?,
+                _ = tokio::time::sleep_until(deadline) => return Err(failure()),
+                event = super::next_pipe(&mut self.conn) => {
+                    self.pipe_event(event).await;
+                    if self.transport_error.is_some() || !self.conn.as_ref().is_some_and(Stdio::accepts_input) {
+                        return Err(failure());
+                    }
+                }
+            }
+        };
+        if actual.as_deref() == Some(expected) {
+            self.d.require_open()
+        } else {
+            let actual = actual
+                .as_deref()
+                .filter(|id| valid_project_model(id))
+                .unwrap_or("no exact provider/model ID");
+            Err(format!(
+                "project writer selected {actual}, not requested model {expected}; no prompt sent"
+            ))
+        }
     }
 
     /// Load only the metadata required to handle a command. No old process

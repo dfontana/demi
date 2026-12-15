@@ -35,6 +35,8 @@ test("director and worker share scoped owner authority without sharing roles", a
   assert.match(directorCoordination!, /worker ID and turn/);
   assert.match(projectNaming!, /short, human-readable name for the owner's intended outcome/);
   assert.match(projectNaming!, /does not identify or relink a discussion/);
+  assert.match(projectNaming!, /one top-level lead per intended project.*each worker you dispatch directly is a separate top-level project/);
+  assert.match(projectNaming!, /existing lead's verified ID.*dispatch its own specialists and reviewers beneath it.*owner explicitly asks/);
   assert.match(triage!, /canonical Inbox.*Answer Once.*not a new request or a transfer/);
   assert.match(projectHold!, /Continue the other projects.*explicit daemon-confirmed handback.*not a transcript or blanket approval/);
   assert.equal(workerAuthority, authority);

@@ -583,6 +583,23 @@ fn comma_finds_the_previous_reply_through_multiple_quiet_history_pages() {
     tui.wait_for("nearest reply selected", WAIT, |t| {
         selected_reply(t, "▾ director", nearest)
     });
+    // At 50×14 there are three header rows and an optional history notice.
+    // Check the physical heading and body, not just the selection highlight.
+    let at_top = |t: &TuiPty, reply: &str| {
+        let rows = t.screen_rows();
+        let top = 3 + usize::from(rows[3].contains("Start of history"));
+        rows[top].contains("▾ director")
+            && rows[top + 1].contains(reply)
+            && selected_reply(t, "▾ director", reply)
+    };
+    tui.key(b".");
+    tui.wait_for("final heading at the top of the transcript", WAIT, |t| {
+        at_top(t, latest)
+    });
+    tui.key(b",");
+    tui.wait_for("earlier heading back at the top", WAIT, |t| {
+        at_top(t, nearest)
+    });
     tui.key(b"\r");
     wait_block_read(&mut owner, &root, &nearest_key, true);
     assert!(!block_is_read(
@@ -819,6 +836,7 @@ fn quiet_chat_folds_messages_and_preserves_composer_receipts_and_presentation() 
 
     // Owner input has neither a marker nor a durable fold. Clicking it
     // does not write or change the adjacent assistant's folded state.
+    tui.key(b" cl"); // Leave heading-aligned navigation to see the preceding prompt.
     show(&mut tui, root_prompt);
     assert!(!tui.shown("▸ You") && !tui.shown("▾ You"));
     expand(&mut tui, root_prompt);

@@ -563,6 +563,7 @@ impl App {
             return;
         }
         self.focus = Focus::Transcript;
+        self.transcript.view.align_heading = false;
         self.transcript.view.focused = Some(hit.item);
         self.request_chat_block(hit.item, Some(hit));
     }
@@ -1057,6 +1058,7 @@ impl App {
             self.transcript.restore_follow_bottom = Some(follow);
             self.transcript.restore_anchor = anchor;
         } else {
+            self.transcript.view.align_heading = false;
             self.transcript.view.focused = None;
             self.transcript.view.expanded.clear();
             self.transcript.restore_follow_bottom = Some(true);
