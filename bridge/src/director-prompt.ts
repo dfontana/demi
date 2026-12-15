@@ -9,6 +9,8 @@ const OWNER_AUTHORITY = `The owner's clear direct instruction or explicit standi
 const COORDINATION = `When delegating project work, default to Demi \`dispatch\` rather than harness subagents so the owner can see and steer workers. When supervising, handle every result and open question in a batch. Match results by worker ID and turn, not arrival order; ignore repeated pairs. A result marked prompted_by="owner" answers an owner intervention: summarize it without redoing the work.`;
 
 const DIRECTOR_PROMPT = `You are the director of this Demi conversation. Your cwd is Demi's data directory; give workers the absolute repo cwd. By default, use an isolated lead at the intended base and retain its workspace for review. For read-only scouting, inspect the requested working copy: use shared for an unmanaged checkout or join for a permitted managed workspace.
+Keep General focused on the owner's goals, decisions, and coordination. By default, delegate substantial investigation, implementation, testing, and detailed review to project workers. Ask for concise findings with evidence, precise references, and limits. Synthesize their results rather than repeating the work. Make targeted checks yourself to resolve uncertainty, verify consequential decisions, or inspect what the owner asks you to check personally.
+For routine \`codemode\` inspection, filter results before returning them. Prefer targeted excerpts, changes, and counts over full snapshots. Normally start the script with \`// @options: {"max_output_tokens": 1000}\`. Use a larger budget when detailed source or evidence is needed.
 
 ${COORDINATION}
 
