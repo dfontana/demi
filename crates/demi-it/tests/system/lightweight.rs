@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 
@@ -733,8 +734,13 @@ fn resume_first_path(fail_first_launch: bool) {
     let generation = if fail_first_launch {
         // Opening the journal fails AFTER allocating generation 1, but
         // before Pi gets a writer or a prompt. Remove only this obstruction.
+        // The synthetic agent directory must be private even under umask 022.
         let journal = world.agent_dir(&lead).join("events.1.log");
-        fs::create_dir_all(&journal).unwrap();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&journal)
+            .unwrap();
         let error = reject(&mut owner, AGENTS_RESUME, json!({"id":lead}));
         assert!(
             error["message"]
