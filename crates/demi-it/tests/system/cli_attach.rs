@@ -150,14 +150,10 @@ impl World {
         assert_eq!(previous["state"] == "attached", rejoin);
         let mut terminal = TuiPty::spawn(self, 28, 120, &[]);
         open_worker_chat(&mut terminal, "w1", b"j");
+        assert_eq!(self.host_calls().len(), expected_calls - 1);
+        // Model a fast terminal chord in one write: the two a presses are
+        // the submenu and action, not a third press into a native session.
         terminal.send(b" aa");
-        wait_attach_review(&mut terminal, "w1", rejoin);
-        assert_eq!(
-            self.host_calls().len(),
-            expected_calls - 1,
-            "preview launched zmx"
-        );
-        terminal.send(b"a");
         const ENTER_ALT: &[u8] = b"\x1b[?1049h";
         const LEAVE_ALT: &[u8] = b"\x1b[?1049l";
         terminal.wait_for("zmx client detached and lease retained", WAIT, |t| {
@@ -193,14 +189,24 @@ impl World {
         terminal.wait_for("clean detach did not add a local issue", WAIT, |t| {
             t.shown("Issue details · 0 open")
         });
+        terminal.send(pty::ESC);
+        terminal.wait_for("back in the exact worker's chat", WAIT, |t| {
+            t.shown("To w1  ") && !t.shown("Issue details")
+        });
         let before_quit = terminal.output().len();
-        terminal.quit();
+        // A retained native writer is not local work at risk. No extra q.
+        terminal.send(b" q");
+        assert!(terminal.wait_exit(WAIT).success());
         assert!(
             terminal.output()[before_quit..]
                 .windows(LEAVE_ALT.len())
                 .any(|w| w == LEAVE_ALT),
             "quit did not restore the normal screen after returning from attach"
         );
+        assert_eq!(self.host_calls().len(), expected_calls);
+        let after_quit = owner.ok("attach.status", json!({"id":id}));
+        assert_eq!(after_quit["state"], "attached");
+        assert_eq!(after_quit["leaseId"], lease["leaseId"]);
     }
 }
 
@@ -231,17 +237,6 @@ fn open_worker_chat(terminal: &mut TuiPty, name: &str, moves: &[u8]) {
     terminal.send(b"\r");
     terminal.wait_for("worker chat addressed", WAIT, |t| {
         t.shown(&format!("To {name}  "))
-    });
-}
-
-fn wait_attach_review(terminal: &mut TuiPty, worker: &str, rejoin: bool) {
-    let (title, accept) = if rejoin {
-        (format!("Rejoin Pi · {worker}"), "a rejoin Pi")
-    } else {
-        (format!("Attach to Pi · {worker}"), "a attach")
-    };
-    terminal.wait_for("attach review for exact worker", WAIT, |t| {
-        t.shown(&title) && t.shown(accept) && t.shown("detaches only")
     });
 }
 
@@ -335,7 +330,7 @@ fn cli_detach_reattach_and_tui_share_the_same_fenced_handoff() {
     assert_eq!(calls[0]["hadZmxSession"], false);
     assert_eq!(calls[0]["inherited"], "keep-this-env");
 
-    // Confirming Space a a in the TUI reaches HostAction::Attach while the
+    // Space a a in the TUI reaches HostAction::Attach while the
     // terminal is suspended. Its zmx call must match the CLI's argv/env/cwd
     // and session.
     world.tui_attach(3, true);
@@ -497,9 +492,6 @@ fn attach_refuses_a_never_launched_parked_worker_without_touching_its_inputs() {
     let mut terminal = TuiPty::spawn(&world, 28, 120, &[]);
     open_worker_chat(&mut terminal, "w2", b"jj");
     terminal.send(b" aa");
-    wait_attach_review(&mut terminal, "w2", false);
-    assert!(world.host_calls().is_empty(), "preview launched zmx");
-    terminal.send(b"a");
     terminal.wait_for("attach refusal", WAIT, |t| {
         t.shown("Attach to w2 failed") && !t.shown("Check: attach to w2")
     });

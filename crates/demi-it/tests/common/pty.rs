@@ -264,18 +264,21 @@ impl TuiPty {
         self.wait_exit(Duration::from_secs(8));
     }
 
-    pub fn confirm_quit(&mut self) {
-        self.send(b" q");
-        self.wait_for("quit confirmation", Duration::from_secs(8), |t| {
-            t.shown("Quit Demi?") && t.shown("q quit TUI")
-        });
-        self.send(b"q");
-    }
-
+    /// Teardown may discard local work if the TUI explicitly warns about
+    /// losing it. Tests of quit itself should send the chord and assert the
+    /// intended immediate exit or warning instead of using this helper.
     pub fn quit(&mut self) -> portable_pty::ExitStatus {
-        self.send(&[ESC, ESC].concat());
-        self.confirm_quit();
-        let status = self.wait_exit(Duration::from_secs(8));
+        self.send(&[ESC, ESC, b" q"].concat());
+        let timeout = Duration::from_secs(8);
+        let end = Instant::now() + timeout;
+        while Instant::now() < end && self.child.try_wait().unwrap().is_none() {
+            if self.shown("Quit Demi?") && self.shown("q quit TUI") {
+                self.send(b"q");
+                break;
+            }
+            self.collect(READ_POLL);
+        }
+        let status = self.wait_exit(end.saturating_duration_since(Instant::now()));
         assert!(
             status.success(),
             "TUI exit: {status}; screen:\n{}",
@@ -590,7 +593,7 @@ impl ScriptedPeer {
         self.with_state(|state| state.calls.clone())
     }
 
-    fn params_for(&self, method: &str) -> Vec<Value> {
+    pub fn params_for(&self, method: &str) -> Vec<Value> {
         self.with_state(|state| state.routed_params(method).cloned().collect())
     }
 
@@ -863,7 +866,14 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                     vec!["boards.v1"]
                 } else if mode == "compact-input" {
                     vec![demi_protocol::daemon::TUI_SETTLED_INPUT_CAPABILITY]
-                } else if mode == "tree-before-park" {
+                } else if mode == "project-check-on-quit" {
+                    vec![
+                        demi_protocol::authority::AUTHORITY_CAPABILITY,
+                        demi_protocol::project::LIGHTWEIGHT_PROJECTS_CAPABILITY,
+                    ]
+                } else if matches!(mode.as_str(), "tree-before-park" | "shortcut-compact")
+                    || mode.starts_with("resume-shortcut-")
+                {
                     vec![demi_protocol::daemon::TREE_ELIGIBILITY_CAPABILITY]
                 } else {
                     Vec::new()
@@ -968,6 +978,22 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
             "agents.compact" if mode == "compact-input" => {
                 wait_flag(&shared, |state| state.released);
                 json!({"tokensBefore":10,"estimatedTokensAfter":2})
+            }
+            "agents.compact" if mode == "shortcut-compact" => {
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .record("agents.compact", &params);
+                json!({"tokensBefore":10,"estimatedTokensAfter":2})
+            }
+            "agents.resume" if mode.starts_with("resume-shortcut-") => {
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .record("agents.resume", &params);
+                json!({})
             }
             "agents.send" => {
                 let lose_first_slash_receipt = {
@@ -1081,6 +1107,16 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 shared.state.lock().unwrap().record("attach.end", &params);
                 json!({"leaseId":"L1","state":"attached","zmxSession":"demi-w1-L1","startedAt":1,"notice":"fake notice"})
             }
+            "project.create" if mode == "project-check-on-quit" => {
+                // An exact operation leaves the TUI, but its receipt is lost.
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .record("project.create", &params);
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
             "requests.respond" => {
                 shared
                     .state
@@ -1101,7 +1137,25 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
 }
 
 fn peer_rows(state: &PeerState) -> Value {
-    if matches!(state.mode.as_str(), "spinner" | "compact-input") {
+    if state.mode.starts_with("resume-shortcut-") {
+        let singleton = state.mode == "resume-shortcut-agent";
+        let child_held = usize::from(state.mode == "resume-shortcut-branch");
+        return json!([
+            {"id":"w1","name":"w1","role":"director","depth":0,
+                "harness":"pi","cwd":state.root,"lifecycle":{"state":if singleton { "interrupted" } else { "running" }},
+                "status":"idle","openRequests":0,"held":usize::from(singleton)},
+            {"id":"w2","name":"HeldChild","role":"worker","depth":1,"parentId":"w1",
+                "harness":"pi","cwd":state.root,"lifecycle":{"state":"interrupted"},
+                "status":"idle","openRequests":0,"held":child_held},
+            {"id":"w3","name":"ParkedChild","role":"worker","depth":1,"parentId":"w1",
+                "harness":"pi","cwd":state.root,"lifecycle":{"state":"parked"},
+                "status":"idle","openRequests":0,"held":2}
+        ]);
+    }
+    if matches!(
+        state.mode.as_str(),
+        "spinner" | "compact-input" | "project-check-on-quit"
+    ) {
         return Value::Array(
             [("w1", "director", 0, None), ("w2", "director", 0, None), ("lead", "worker", 1, Some("w1")), ("deep", "worker", 2, Some("lead"))]
                 .into_iter()
