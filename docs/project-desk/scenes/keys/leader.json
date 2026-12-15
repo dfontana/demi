@@ -1,7 +1,7 @@
 {
   "title": "Leader menu",
-  "caption": "Press Space, then a letter. Space q opens a painted Quit review; a fresh q confirms it, not Enter. The project, agent, tree and board examples below use Atlas to show what changes with scope.",
-  "note": "Space only opens on a fresh Normal boundary. The live menu stays bound to the current target. Backspace steps up. Esc cancels the whole chord. A typo never lands in the prompt; a preview never applies until its advertised action key is pressed again.",
+  "caption": "Press Space, then the command letter. The complete chord acts immediately. Space q quits a clean TUI; only a nonempty local draft or the exact TUI-local operation ID needed for an unsettled handoff/action opens the named Quit review. An empty New project composer, other agents, or an attached Pi alone do not.",
+  "note": "Space opens only on a fresh Normal boundary. Keep the menu bound to the current target. Backspace steps up; Esc cancels the chord. A typo never lands in the prompt. Routine chords do not show redundant confirmation; retained reviews name real consequences.",
   "pair": "",
   "actions": [
     [
@@ -66,7 +66,7 @@
     ],
     [
       "q",
-      "Quit TUI…",
+      "Quit TUI",
       "quit"
     ],
     [
@@ -108,7 +108,7 @@
       "",
       "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}               {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
       "",
-      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}               {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
+      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}               {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI",
       "{pine-on-f2e9e1-bold:newproject} n {} {:newproject}New project",
       "{muted:general}Esc cancel{}                             {pine-bold:keymap}? Key reference",
       "",
@@ -150,7 +150,7 @@
       "",
       "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}        {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
       "",
-      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}        {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
+      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}        {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI",
       "{pine-on-f2e9e1-bold:newproject} n {} {:newproject}New project",
       "{muted:general}Esc cancel{}                        {pine-bold:keymap}? Keys",
       "",
@@ -174,7 +174,7 @@
       "{pine-on-f2e9e1-bold:forms} i {} {:forms}Inbox 2{}         {pine-on-f2e9e1-bold:bmenu} b {} {ink-bold:bmenu}Boards ›",
       "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}       {pine-on-f2e9e1-bold:omenu} a {} {ink-bold:omenu}Agent ›",
       "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}        {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
-      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}        {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
+      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}        {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI",
       "{pine-on-f2e9e1-bold:newproject} n {} {:newproject}New project",
       "{muted:general}Esc cancel{}                        {pine-bold:keymap}? Keys",
       "",
@@ -200,7 +200,7 @@
       "{pine-on-f2e9e1-bold:forms} i {} {:forms}Inbox 2{}                             {pine-on-f2e9e1-bold:bmenu} b {} {ink-bold:bmenu}Boards ›",
       "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}                           {pine-on-f2e9e1-bold:omenu} a {} {ink-bold:omenu}Agent ›",
       "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}                            {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
-      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}                            {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
+      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}                            {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI",
       "{pine-on-f2e9e1-bold:newproject} n {} {:newproject}New project",
       "{muted:general}Esc cancel{}                                                       {pine-bold:keymap}? Key reference",
       "",
@@ -226,7 +226,7 @@
       "{pine-on-f2e9e1-bold:forms} i {} {:forms}Inbox 2{}                                     {pine-on-f2e9e1-bold:bmenu} b {} {ink-bold:bmenu}Boards ›",
       "{pine-on-f2e9e1-bold:updates} u {} {:updates}Updates 2{}                                   {pine-on-f2e9e1-bold:omenu} a {} {ink-bold:omenu}Agent ›",
       "{pine-on-f2e9e1-bold:issues} l {} {:issues}Issues 3{}                                    {pine-on-f2e9e1-bold:tmenu} t {} {ink-bold:tmenu}Tree ›",
-      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}                                    {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI…",
+      "{pine-on-f2e9e1-bold:all} v {} {:all}Show All{}                                    {pine-on-f2e9e1-bold:quit} q {} {:quit}Quit TUI",
       "{pine-on-f2e9e1-bold:newproject} n {} {:newproject}New project",
       "{muted:general}Esc cancel{}                                                                                               {pine-bold:keymap}? Key reference",
       "",

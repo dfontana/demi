@@ -1,6 +1,6 @@
 # Attach: host handoff and recovery
 
-Pi cannot share a session writer between RPC and its interactive UI. Demi pauses its transcript while attached and catches up after Pi exits. Detaching with `Ctrl+\` only closes the zmx client; reattach with `Space a a` or `demi repair attach <agent>`. Use `demi repair attach --id <agent-id>` to select an exact full ID without name or prefix resolution. Quit Pi to give control back. Switching to another session in Pi (for example with `/new` or `/resume`) isn't supported: those files remain in Pi, and Demi resumes its original session. Make persistent model/thinking changes through Demi, not only in the attached UI.
+Pi cannot share a session writer between RPC and its interactive UI. Demi pauses its transcript while attached and catches up after Pi exits. From the owner TUI, `Space a a` starts attach/rejoin directly and shows the existing `Attaching to …` handoff progress. Detaching with `Ctrl+\` only closes the zmx client; reattach with `Space a a` or `demi repair attach <agent>`. Use `demi repair attach --id <agent-id>` to select an exact full ID without name or prefix resolution. Quit Pi to give control back. Switching to another session in Pi (for example with `/new` or `/resume`) isn't supported: those files remain in Pi, and Demi resumes its original session. Make persistent model/thinking changes through Demi, not only in the attached UI.
 
 ## Owner recovery
 

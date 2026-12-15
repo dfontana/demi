@@ -1,7 +1,7 @@
 {
   "title": "Rate limit",
   "caption": "Show a provider deadline only if reported. A harness that is actively retrying can animate; an agent stopped at a limit cannot.",
-  "note": "The owner decides when to resume an interrupted or rate-limited session. Space a r opens the targeted review; a fresh r confirms. Reconnecting or opening the row is not that decision.",
+  "note": "The owner decides when to resume an interrupted or rate-limited session. Space a r resumes directly unless it may release held input; only then does a painted r resume review appear. Reconnecting or opening the row is not that decision.",
   "pair": "",
   "actions": [
     [
@@ -48,7 +48,7 @@
       "",
       "",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Space a r r resume · Space l issues",
+      "{pine-bold}Space a r resume · Space l issues",
       "{muted}Esc back"
     ],
     "p": [
@@ -90,7 +90,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Space a r r resume · Space l issues",
+      "{pine-bold}Space a r resume · Space l issues",
       "{muted}Esc back"
     ],
     "k": [
@@ -114,7 +114,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Space a r r resume · Space l issues",
+      "{pine-bold}Space a r resume · Space l issues",
       "{muted}Esc back"
     ],
     "80": [
@@ -140,7 +140,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Space a r r resume · Space l issues",
+      "{pine-bold}Space a r resume · Space l issues",
       "{muted}Esc back"
     ],
     "120": [
@@ -166,7 +166,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Space a r r resume · Space l issues",
+      "{pine-bold}Space a r resume · Space l issues",
       "{muted}Esc back"
     ]
   }

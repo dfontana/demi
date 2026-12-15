@@ -1,7 +1,7 @@
 {
   "title": "Held, not queued",
   "caption": "The agent is interrupted. Held text is unsent. It is not an active turn, a queued follow-up, or a TUI-local stash.",
-  "note": "Space a r opens the targeted Resume review; a fresh r confirms and can release held work. Reopening the chat, reconnecting and waking a writer without a prompt must not release it.",
+  "note": "This example has held input: Space a r shows Resume · <name> with r resume only because that exact action may release the held text. Without held input to release, Resume is immediate. Reopening the chat, reconnecting and promptless Wake never releases it.",
   "pair": "",
   "actions": [
     [

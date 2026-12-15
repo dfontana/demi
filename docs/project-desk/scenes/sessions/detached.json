@@ -1,12 +1,12 @@
 {
   "title": "Detached, still in Pi",
   "caption": "Do not use a spinning “working” indicator for an attached writer whose live state is unknown.",
-  "note": "Neither leaving the terminal nor changing the project handler grants a second writer. Here Pi is already attached: Space a a opens the Rejoin Pi review, then a confirms returning to that exact session without a second attach. The mock link shows the result of the full sequence.",
+  "note": "Neither leaving the terminal nor changing the project handler grants a second writer. Here Pi is already attached: Space a a directly rejoins that exact session and shows the existing handoff progress; it does not request a second writer or open a redundant review.",
   "pair": "",
   "actions": [
     [
-      "Space a a a",
-      "Review and rejoin Pi",
+      "Space a a",
+      "Rejoin Pi directly",
       "attached"
     ],
     [
@@ -48,7 +48,7 @@
       "",
       "",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Space a a then a · Esc desk",
+      "{pine-bold}Space a a · Esc desk",
       "{muted}Esc back"
     ],
     "p": [
@@ -90,7 +90,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Space a a then a · Esc desk",
+      "{pine-bold}Space a a · Esc desk",
       "{muted}Esc back"
     ],
     "k": [
@@ -114,7 +114,7 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Space a a then a · Esc desk",
+      "{pine-bold}Space a a · Esc desk",
       "{muted}Esc back"
     ],
     "80": [
@@ -140,7 +140,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Space a a then a · Esc desk",
+      "{pine-bold}Space a a · Esc desk",
       "{muted}Esc back"
     ],
     "120": [
@@ -166,7 +166,7 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Space a a then a · Esc desk",
+      "{pine-bold}Space a a · Esc desk",
       "{muted}Esc back"
     ]
   }

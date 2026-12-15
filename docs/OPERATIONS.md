@@ -20,12 +20,14 @@ The optional name affects the primary director, not its Pi `/name` label or peer
 
 ## Find an action after upgrading
 
-Press the keys in sequence, not together. **Space** shows commands for the
+Press keys in sequence, not together. **Space** shows commands for the
 current target; **`?`** shows local keys. Leave Insert first. On a phone or
-SSH client that intercepts modifiers, use the menus and the key shown on the
-review (or its button, where clickable). Check the target, scope and effect
-before confirming. Esc closes a review; it doesn't cancel an operation
-already sent.
+SSH client that intercepts modifiers, use the visible menu and key hints.
+Completing a routine action chord is the command; it does not open a redundant
+review. If Demi shows a consequence review, check its exact target, scope and
+effect, then use the displayed accept key (or button, where clickable). Esc
+closes a review before acceptance; it does not cancel an operation already
+sent.
 
 | I want to… | Before → now |
 | --- | --- |
@@ -37,18 +39,19 @@ already sent.
 | Inspect the addressed session or its MCP routes | `Space c u` opens **Identity & usage**; `Space c p` opens the [native MCP manager](PANELS.md) when available. Pi still defines the `/model` scope. On a lightweight project, press `Enter` on the exact worker in Overview to open its chat, then use `Space p w`; a highlighted row alone does not retarget commands. |
 | Stash or restore a draft | In Normal mode, `Space c s` toggles the exact chat or topic draft immediately, with no popup or Enter. It restores only into an empty composer and keeps both drafts if both slots are filled. Modifier shortcuts still work. Stashes aren't saved when the TUI exits. |
 | Review work or copy an artifact link | `Space e` / `Space a` → `Space p e` / `Space p a`. For a lightweight project, open the exact implementation worker chat from Overview with `Enter`, then use `Space p e`; highlighting a worker does not retarget review. Artifacts use the highlighted Desk project or addressed chat subtree as shown. Boards still use `Space b a` (agent) or `Space b r` (repo). |
-| Manage one session | `Space a` opens Agent. Open Attach/rejoin with `a`, Resume with `r`, Park with `p`, Wake with `w`, or Compact with `c`. To confirm, press that letter again on the review (e.g. `Space a p`, then `p`). Kill `Space a k` still requires Enter; Delete `Space a d` keeps its separate choices and review. |
-| Manage a branch of sessions | `Space t` scopes to the addressed agent and its registered descendants. Resume `r`, Park `p`, Wake `w`, and Compact `c` confirm with the same letter after review. Interrupt `Space t x` still requires Enter. Wake is promptless; held text needs a deliberate Send or Resume. |
-| Set a project aside | `Space p s` reviews hiding the exact project locally; `s` confirms. Work and handling do not change. `Space p f` shows the set-aside list. |
-| Quit the client | `Space q` shows local drafts and pending handoffs; `q` confirms. Enter does not quit. Pi writers aren't stopped by quitting the TUI. |
+| Manage one session | `Space a` opens Agent. `Space a a` attaches/rejoins immediately and shows the existing handoff progress; `Space a r/p/w/c` immediately resumes, parks, wakes, or compacts the exact agent when eligible. Resume shows `Resume · <name>` with `r resume` only when it may release held input. Kill `Space a k` still requires Enter; Delete `Space a d` keeps its separate choices and review. |
+| Manage a branch of sessions | `Space t` scopes to the addressed agent and its registered descendants. `Space t r/p/w/c` immediately acts on eligible members of that exact branch. If Resume may release held input, `Resume tree at <name>` shows a painted `r resume` review naming only the affected eligible members; it does not submit input to skipped or ineligible members. Interrupt `Space t x` still requires Enter. Wake is promptless and never releases held text. |
+| Set a project aside | `Space p s` immediately sets aside the exact project locally and returns to its Desk Set aside row with `… set aside · work continues`. Work and handling do not change. `Space p f` shows the set-aside list. |
+| Quit the client | `Space q` quits a clean TUI immediately. If quitting would lose a nonempty unsent local draft or the exact current-TUI operation ID needed to inspect an unsettled handoff or other unconfirmed action, `Quit Demi?` names that risk and `q quit TUI` accepts it. An empty New project composer alone is not at risk. Other active agents or an already attached Pi alone do not trigger a review. Quitting the TUI never stops Pi writers. |
 
-Repeat the letter as a **separate tap**, not a hold. A different printable
-key disarms a letter-confirmed review; press Esc and reopen it. There is no
-required pause between the two presses. With keyboard protocols that mark
-repeats, holding the key does not confirm. A legacy SSH terminal may send a
-held key as fresh raw bytes, which Demi cannot distinguish from separate
-taps once the review is visible. Take/Handback, answer forms, pickers and
-other actions keep their displayed keys.
+Only a consequence review asks for another key after a command chord. When a
+painted review shows a same-letter accept key (for example, `q quit TUI` or
+`r resume` to release held input), tap that key separately; do not hold it.
+Intervening printable input disarms the review. There is no required timed
+pause. Explicit repeat events do not accept a review, but a legacy SSH
+terminal can report a held key as raw bytes indistinguishable from fast taps.
+Authority/transfer, Delete, Kill/Interrupt and explicit send/retry reviews, as
+well as answer forms and pickers, keep their displayed controls.
 
 In **Updates** (`Space u`), use `a` on a selected visible progress row or in
 its excerpt. The highlight or excerpt advances only after confirmation. The
@@ -203,7 +206,7 @@ painted, still-current review to release the older held input before this
 draft; Esc leaves it held. If the count or lifecycle changes, review again.
 **Wake** is promptless and does not release held input; Park/Wake preserve it. A deliberate Send or targeted
 Resume is the action that can release held messages. On the TUI, targeted
-Resume has its own review (`Space a r` in chat).
+Resume is direct when it does not risk releasing held input; when `Space a r` may release held input, the TUI shows a target-bound `r resume` review first.
 
 ## Uncertain queue changes
 

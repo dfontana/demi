@@ -1,6 +1,6 @@
 {
   "title": "Project menu",
-  "caption": "Use a project command only with a named target. In General, request a project choice first. Space p s opens Project Set aside review; a fresh s confirms the reversible list-only change. Selecting a project never dispatches, transfers or acknowledges progress.",
+  "caption": "Use a project command only with a named target. In General, request a project choice first. Space p s immediately sets aside this exact project and returns to the Desk Set aside row; it does not stop work, change its handler or acknowledge progress.",
   "note": "This version is for a delegated project. Compare the owner-handled menu: Hand back replaces Work directly, and Set aside disappears. Work directly and Hand back keep their separate deliberate review. External review needs the original eligible lead.",
   "pair": "",
   "actions": [
@@ -21,8 +21,8 @@
     ],
     [
       "s",
-      "Set aside…",
-      "xaside"
+      "Set aside",
+      "xhidden"
     ],
     [
       "f",
@@ -83,7 +83,7 @@
       "",
       "{pine-on-f2e9e1-bold:take} d {} {:take}Work directly…{}         {pine-on-f2e9e1-bold:review} e {} {:review}External review",
       "",
-      "{pine-on-f2e9e1-bold:xaside} s {} {:xaside}Set aside…{}             {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
+      "{pine-on-f2e9e1-bold:xhidden} s {} {:xhidden}Set aside{}             {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "",
       "{muted:general}⌫ back · Esc cancel{}                    {pine-bold:keymap}? Key reference",
       "",
@@ -125,7 +125,7 @@
       "",
       "{pine-on-f2e9e1-bold:take} d {} {:take}Work directly…{}  {pine-on-f2e9e1-bold:review} e {} {:review}External review",
       "",
-      "{pine-on-f2e9e1-bold:xaside} s {} {:xaside}Set aside…{}      {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
+      "{pine-on-f2e9e1-bold:xhidden} s {} {:xhidden}Set aside{}      {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "",
       "{muted:general}⌫ back · Esc cancel{}               {pine-bold:keymap}? Keys",
       "",
@@ -149,7 +149,7 @@
       "{pine-on-f2e9e1-bold:watch} l {} {:watch}Look at lead{}    {pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic{}       {pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
       "{pine-on-f2e9e1-bold:take} d {} {:take}Work directly…{}  {pine-on-f2e9e1-bold:review} e {} {:review}External review",
-      "{pine-on-f2e9e1-bold:xaside} s {} {:xaside}Set aside…{}      {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
+      "{pine-on-f2e9e1-bold:xhidden} s {} {:xhidden}Set aside{}      {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "",
       "{muted:general}⌫ back · Esc cancel{}               {pine-bold:keymap}? Keys",
       "",
@@ -175,7 +175,7 @@
       "{pine-on-f2e9e1-bold:watch} l {} {:watch}Look at lead{}                        {pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic{}                           {pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
       "{pine-on-f2e9e1-bold:take} d {} {:take}Work directly…{}                      {pine-on-f2e9e1-bold:review} e {} {:review}External review",
-      "{pine-on-f2e9e1-bold:xaside} s {} {:xaside}Set aside…{}                          {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
+      "{pine-on-f2e9e1-bold:xhidden} s {} {:xhidden}Set aside{}                          {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "",
       "{muted:general}⌫ back · Esc cancel{}                                              {pine-bold:keymap}? Key reference",
       "",
@@ -201,7 +201,7 @@
       "{pine-on-f2e9e1-bold:watch} l {} {:watch}Look at lead{}                                {pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic{}                                   {pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
       "{pine-on-f2e9e1-bold:take} d {} {:take}Work directly…{}                              {pine-on-f2e9e1-bold:review} e {} {:review}External review",
-      "{pine-on-f2e9e1-bold:xaside} s {} {:xaside}Set aside…{}                                  {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
+      "{pine-on-f2e9e1-bold:xhidden} s {} {:xhidden}Set aside{}                                  {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "",
       "{muted:general}⌫ back · Esc cancel{}                                                                                      {pine-bold:keymap}? Key reference",
       "",

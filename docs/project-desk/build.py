@@ -255,7 +255,7 @@ grouptitles = {
     "Boards": "Directors & boards",
     "Review": "Review & artifacts",
     "Sessions": "Session controls",
-    "Today": "Today · PTY captures",
+    "Today": "Historical PTY captures",
     "Drafts": "Stash a prompt",
 }
 
@@ -464,7 +464,6 @@ def begin(k):
             "xattach": "MCP unavailable",
             "xrestart": "MCP restart",
             "xscroll": "Reading history",
-            "xaside": "Set aside",
             "deletefiles": "Check files",
             "xqueued": "Follow-up queued",
             "direct": "Mira",
@@ -714,7 +713,7 @@ def listing():
                 ("xbusy", "Who is working?"),
                 ("files", "Files, paste & external editing"),
                 ("xrestored", "Stash an unsent prompt"),
-                ("xaside", "Set aside a whole chat"),
+                ("xhidden", "Set aside a whole chat"),
                 ("xmcp", "MCP & native panels"),
             ],
         ),
@@ -820,8 +819,8 @@ def keyref():
     )
     out += rule(
         "The big changes",
-        "<b>v → Space v</b> toggles Quiet / All from the transcript or a focused Normal composer, not Insert. <b>m → Space c n</b> reads a fresh notice. <b>q → Space q</b> opens the Quit review; a fresh <b>q</b> confirms it (`Space q q`), not Enter. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
-        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. <b>Space a</b> opens Agent: <b>a</b> Attach, <b>r</b> Resume, <b>p</b> Park, <b>w</b> Wake and <b>c</b> Compact each open a one-agent review; repeat that same letter to confirm, e.g. <b>Space a p p</b> parks and <b>Space a a a</b> attaches. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Tree <b>r/p/w/c</b> also opens a scope review then confirms with the same final key (e.g. <b>Space t p p</b>). Project Set aside is <b>Space p s</b>, then <b>s</b> confirms. No shifted twins.",
+        "<b>v → Space v</b> toggles Quiet / All from the transcript or a focused Normal composer, not Insert. <b>m → Space c n</b> reads a fresh notice. <b>Space q</b> quits a clean TUI immediately; only a nonempty unsent local draft or the exact TUI-local ID needed to inspect an unsettled handoff/operation opens <b>Quit Demi?</b>. An empty New project composer, other active agents, or an attached Pi alone do not; <b>q quit TUI</b> accepts the warning. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
+        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. <b>Space a</b> opens Agent: <b>a</b> attaches/rejoins, <b>r</b> resumes, <b>p</b> parks, <b>w</b> wakes and <b>c</b> compacts immediately when eligible. Resume shows <b>r resume</b> only when it may release held input. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Tree <b>r/p/w/c</b> likewise acts immediately on eligible members of the addressed registered branch; only a Resume that may release held input needs an explicit review. <b>Space p s</b> immediately sets aside the exact project. No shifted twins.",
         "These are proposed replacements, not hidden aliases. Keep Ctrl and Alt where they save time, including on Termius. Direct means immediate <em>in the owning context</em>, not a key that overrides every modal.",
     )
     out += rule(
@@ -829,10 +828,10 @@ def keyref():
         "In Normal, <b>Space c s</b> works on the current chat or topic immediately, just like <b>Alt+Shift+S</b> or <b>Alt+Ctrl+S</b>. No Enter is needed. A draft goes into an empty stash; a stashed draft returns to an empty editor. If both hold text, both are kept. Pending or uncertain sends are left alone.",
     )
     out += rule(
-        "Same-key reviews are deliberately scoped",
-        "<b>Space q</b> paints the Quit review, then a fresh <b>q</b> confirms (`Space q q`, not Enter). <b>Space p s</b> paints Project Set aside, then <b>s</b> confirms (`Space p s s`). In Agent, <b>a/r/p/w/c</b> opens the named Attach/Resume/Park/Wake/Compact review and the same key confirms it; in Tree, <b>r/p/w/c</b> reviews the exact eligible scope and the same key applies it. For example, Park is <b>Space a p p</b>. Opening a preview has no effect; don't add a generic confirmation dialog for immediate actions.",
-        "Only a current, visible review can accept a fresh unmodified confirm press, never an enhanced Repeat event. Disarm on target, selection or eligibility drift. Intervening printable input, including Space, disarms a repeated-letter review until Esc. Do not require a timed pause or treat separated words as confirmation. Legacy byte-only Termius streams cannot always distinguish a hold/repeat from fast deliberate taps: preserve fast consecutive taps and document that limit; never claim every held key can be rejected.",
-        "Keep separate deliberate review for Kill, every Delete variant, tree Interrupt, Work directly / Hand back, Inbox answers and extension-owned effects. Pickers, text editing and unrelated forms keep their own controls. Enter remains navigation or selection where shown—for example choosing a project, revealing a hidden choice, answering a request or folding the selected message. No generic aliasing.",
+        "Routine chords act immediately; keep only real consequence reviews",
+        "A complete action chord runs the named command on its exact current target without another menu or acceptance key. A clean <b>Space q</b>, <b>Space p s</b>, and eligible Agent/Tree Resume, Park, Wake and Compact do not open confirmation screens. Attach/rejoin goes straight to the existing host handoff progress. If Quit would lose a local draft or check ID, show the named loss and require <b>q quit TUI</b>. If Resume may release held input, show only the exact selected/eligible target(s) whose input may be released and require <b>r resume</b>; never include skipped members or submit text to them.",
+        "Keep each command bound to the exact focused target and registered Tree branch. Demi rechecks exact branch membership and displayed eligibility when the menu action is chosen and again before dispatch; a stale scope cannot apply. The daemon keeps its own command-specific guards. Park, Wake, Compact, and Attach are not reviews. Preserve progress/receipt reporting and any actual wait, but never insert a paint pause between chord letters.",
+        "Retain explicit acceptance for Kill, each Delete choice, Tree Interrupt, Work directly / Hand back, Inbox answers, explicit send/retry, and other extension-owned effects. A painted consequence review still requires its displayed fresh accept key, rejects enhanced Repeat events, and is invalidated by target/selection/eligibility drift. Legacy byte-only terminals cannot always distinguish held-key raw bytes from fast taps; document that limit without imposing a timed pause. Enter stays navigation or selection where advertised; do not alias controls.",
     )
     out += '<h3 class="sub">Direct and local</h3><div class="list">'
     for t, items in [
@@ -1128,7 +1127,7 @@ def plan():
     )
     out += rule(
         "2 · Issue reader",
-        "Use an ID-anchored reader, visible successor, Tab traversal, explicit whole-body yank and undo. Dismissal is a direct single-key action, not a new dialog. Preserve separate link status, known failures versus uncertain effects and the safe e export; keep destructive review distinct from same-key confirmations for the specified agent and Tree actions.",
+        "Use an ID-anchored reader, visible successor, Tab traversal, explicit whole-body yank and undo. Dismissal is a direct single-key action, not a new dialog. Preserve separate link status, known failures versus uncertain effects and the safe e export; keep destructive and other real-consequence reviews, but do not model extra confirmation for routine Agent/Tree shortcuts.",
         "Test repeated identical summaries, a newly arrived issue, malformed text, disabled clipboard, unknown OSC 52 delivery, a long body, stale dismissals, holding d, reverse wrap and a stable empty state. Confirm no dismissal initiates external work and no held key repeats an action.",
     )
     out += rule(

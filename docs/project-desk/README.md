@@ -1,9 +1,11 @@
 # Project Desk design reference
 
-The editable source of the unified interactive Project Desk review, including the
-current-at-design-time TUI captures, proposed layouts, controls, and build plan.
-These are discussion fixtures, **not** a report of which behaviors have shipped.
-For operation of the installed app, use the [owner guide](../../README.md).
+The editable source of the unified interactive Project Desk reference, including
+TUI captures, proposed layouts, controls, and build plan. These are discussion
+fixtures, **not** a report that every illustrated behavior has shipped. The
+**Keys** chapter reflects current owner shortcuts; date-stamped `scenes/today`
+captures are historical and may show retired repeat-key prompts. For operation
+of the installed app, use the [owner guide](../../README.md).
 
 ## View it locally
 
@@ -35,7 +37,7 @@ attempt; a status read never resubmits. A creation receipt proves project
 creation, not delivery of the original prompt. For held-input recovery and its
 read-back, follow the [operator instructions](../OPERATIONS.md#check-before-retrying).
 The phone reference is 54 columns by 28 rows with a keyboard open. Start at
-**Keys** for same-key reviews (`Space q q`, Project Set aside, Agent and Tree);
+**Keys** for current direct action chords and the few retained consequence reviews;
 open **Updates → Cedar → Update detail** to see Markdown styling on phone and
 desktop.
 
@@ -52,12 +54,17 @@ on the lifetime of any hosted link.
   historical `scenes/today` captures and legacy director-topic screens intact;
   label obsolete interactions as historical/read-only rather than current
   commands, and never make retired controls clickable in the generated guide.
+  Keep dated pre-change key prompts visibly historical; the current Keys chapter
+  must not link through retired routine confirmations.
   Each action is `[key hint, label, destination ID]`. Keep IDs stable. For a new
   scene, add its path in `gallery.json` in the desired reading order. A
-  two-step action opens a review first and confirms on a fresh press of the
-  same key (for example, `Space q` then `q`, or `Space a p p` for Park). Keep
-  the displayed key, scene action and destination in sync; don't imply Enter
-  is the confirmation unless that interaction explicitly uses Enter.
+  routine action chord executes directly, with no confirmation modal (for
+  example, `Space a p` parks or `Space p s` sets the exact project aside). Keep
+  the displayed key, scene action and destination in sync. Keep reviews only
+  for real consequences: a Quit warning for at-risk local work/operation IDs,
+  `r resume` when held input may be released, and explicit Delete, Kill/Interrupt,
+  authority/transfer or send/retry actions. Don't imply Enter is the accept key
+  unless that interaction explicitly uses Enter.
 * Each screen is an array of rows, one string per terminal line. `{style}`
   changes style, `{style:destination}` adds a local link, `{:destination}`
   uses default ink, and `{}` resets both. For example,
@@ -89,7 +96,7 @@ on the lifetime of any hosted link.
   every declared action destination (including actions not displayed by a
   specialized renderer), and local link targets. Review the affected path on
   phone and desktop too, including the tight 40×22 view. Verify each
-  confirmation's painted target, same-key route and repeat/release behavior,
+  remaining consequence review's painted target, accept key and repeat/release behavior,
   while preserving Enter for navigation and forms that advertise it. Keep
   rendered bundles outside the repo. Preserve baseline PTY references under `scenes/today`
   unless intentionally recording a new comparison with an offline fixture;

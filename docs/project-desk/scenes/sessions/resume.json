@@ -1,18 +1,18 @@
 {
   "title": "Targeted resume",
-  "caption": "Space a r opens this targeted Resume review; a fresh r confirms it, not Enter. Resume must not be confused with promptless Wake or a read-only refresh.",
-  "note": "Name held input, external work and any uncertain operation before the owner acts. Recheck the current agent and accept only a fresh r on this painted review. If blocked, keep the draft and explain the next check.",
+  "caption": "This painted review appears only when the exact target has held input that Resume may release. Otherwise Space a r resumes directly. It is not a second confirmation for ordinary Resume.",
+  "note": "Name only the held input for this exact target. r resume may release that input; it does not send the current editor draft or answer a request. Wake remains promptless and leaves held input alone.",
   "pair": "",
   "actions": [
     [
       "r",
-      "Confirm Resume",
+      "r resume",
       "starting"
     ],
     [
       "Compare",
       "Promptless wake",
-      "wake"
+      "waking"
     ],
     [
       "Esc",
@@ -24,12 +24,12 @@
     "54": [
       "{pine-on-faf4ed-bold-rev} Resume · Mira {}                    {muted}Atlas · interrupted",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Resume with targeted repair?",
+      "{pine-bold}Resume may release held input",
       "This checks the original writer before restarting the ",
       "session.                                              ",
       "",
       "{error-bold}Held by Demi · 1 unsent",
-      "A deliberate Resume may release held input. Wake will ",
+      "r resume releases held input. Wake will ",
       "not.                                                  ",
       "",
       "{muted}Only Mira is targeted.",
@@ -54,7 +54,7 @@
     "p": [
       "{pine-on-faf4ed-bold-rev} Resume · Mira {}      {muted}Atlas · interrupted",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Resume with targeted repair?",
+      "{pine-bold}Resume may release held input",
       "This checks the original writer before  ",
       "restarting the session.                 ",
       "",
@@ -96,7 +96,7 @@
     "k": [
       "{pine-on-faf4ed-bold-rev} Resume · Mira {}      {muted}Atlas · interrupted",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Resume with targeted repair?",
+      "{pine-bold}Resume may release held input",
       "This checks the original writer before  ",
       "restarting the session.                 ",
       "",
@@ -120,11 +120,11 @@
     "80": [
       "{pine-on-faf4ed-bold-rev} Resume · Mira {}                                              {muted}Atlas · interrupted",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Resume with targeted repair?",
+      "{pine-bold}Resume may release held input",
       "This checks the original writer before restarting the session.                  ",
       "",
       "{error-bold}Held by Demi · 1 unsent",
-      "A deliberate Resume may release held input. Wake will not.                      ",
+      "r resume releases held input. Wake will not.                      ",
       "",
       "{muted}Only Mira is targeted.",
       "",
@@ -146,11 +146,11 @@
     "120": [
       "{pine-on-faf4ed-bold-rev} Resume · Mira {}                                                                                      {muted}Atlas · interrupted",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Resume with targeted repair?",
+      "{pine-bold}Resume may release held input",
       "This checks the original writer before restarting the session.                                                          ",
       "",
       "{error-bold}Held by Demi · 1 unsent",
-      "A deliberate Resume may release held input. Wake will not.                                                              ",
+      "r resume releases held input. Wake will not.                                                              ",
       "",
       "{muted}Only Mira is targeted.",
       "",
