@@ -1,0 +1,687 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>One director, different harnesses — Demi's ACP proposal</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f6f5ef;
+      --card: #fffefa;
+      --ink: #182923;
+      --muted: #4d6057;
+      --line: #ccd6cc;
+      --night: #112b25;
+      --mint: #dcf2e4;
+      --moss: #1f634c;
+      --lime: #d5f483;
+      --sand: #f7edcf;
+      --ochre: #735117;
+      --mist: #eaf0f4;
+      --blue: #2a4e65;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); font: 1rem/1.56 system-ui, sans-serif; overflow-wrap: anywhere; }
+    h1, h2, h3, h4, p, figure, dl { margin: 0; }
+    h1, h2, h3, h4 { line-height: 1.14; }
+    h2 { font-size: clamp(1.75rem, 4vw, 2.8rem); letter-spacing: -.037em; }
+    h3 { font-size: 1.26rem; letter-spacing: -.02em; }
+    h4 { font-size: 1.04rem; }
+    h3[id], tbody[id] { scroll-margin-top: 3.75rem; }
+    a { color: var(--moss); text-underline-offset: .22em; }
+    a:hover { text-decoration-thickness: .15em; }
+    a:focus-visible { outline: 3px solid #9a4c17; outline-offset: 4px; }
+    code { font: .91em ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .frame { width: min(100%, 79rem); margin-inline: auto; padding-inline: clamp(1rem, 4vw, 3rem); }
+    .skip { position: absolute; top: .75rem; left: 1rem; z-index: 4; padding: .6rem .9rem; background: var(--lime); color: var(--night); transform: translateY(-160%); }
+    .skip:focus { transform: translateY(0); }
+    .label { font: 700 .76rem/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; letter-spacing: .09em; text-transform: uppercase; }
+    .header {
+      color: #f4faf5;
+      background-color: var(--night);
+      background-image: linear-gradient(#bcebd00c 1px, transparent 1px), linear-gradient(90deg, #bcebd00c 1px, transparent 1px), radial-gradient(ellipse at top right, #27503e, transparent 70%);
+      background-size: 2rem 2rem, 2rem 2rem, 100% 100%;
+    }
+    .mast { display: flex; justify-content: space-between; align-items: center; gap: .75rem 1.5rem; flex-wrap: wrap; padding-block: 1rem; border-bottom: 1px solid #618573; }
+    .brand { display: flex; gap: .65rem; align-items: center; color: #e5f2e9; }
+    .brand strong { display: grid; place-items: center; width: 2rem; height: 2rem; background: var(--lime); color: var(--night); border-radius: .35rem; font-size: 1rem; letter-spacing: 0; }
+    .stamp { color: var(--lime); border: 1px solid #80a16e; border-radius: 2rem; padding: .24rem .65rem; }
+    .hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(14rem, .43fr); align-items: end; gap: clamp(1.45rem, 4vw, 3.5rem); padding-block: clamp(1.9rem, 4.8vw, 4rem); }
+    .hero .label { color: #c1dfcd; }
+    .hero h1 { margin-block: .38rem .9rem; font-size: clamp(2.5rem, 6.1vw, 5.1rem); letter-spacing: -.064em; line-height: 1.01; }
+    .hero h1 span { display: block; color: var(--lime); }
+    .intro { max-width: 54ch; color: #e2efe6; font-size: clamp(1.06rem, 1.8vw, 1.24rem); }
+    .decision { padding: 1.12rem 1.25rem; border: 1px solid #729981; border-top: .24rem solid var(--lime); border-radius: .7rem; background: #18392f; }
+    .decision strong { display: block; margin-block: .35rem; font-size: 1.1rem; }
+    .decision p:last-child { color: #dcebe1; }
+    .jump { border-bottom: 1px solid var(--line); background: var(--card); }
+    .jump .frame { padding-block: .85rem .95rem; }
+    .jump .label { color: var(--muted); }
+    .jump-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .35rem .7rem; list-style: none; margin: .5rem 0 0; padding: 0; }
+    .jump a { display: block; padding: .42rem .65rem; border-radius: .34rem; background: var(--paper); font-size: .91rem; font-weight: 650; }
+    .jump .matrix-link { background: var(--mint); }
+    main section { padding-block: clamp(2rem, 4.3vw, 3.6rem); border-bottom: 1px solid var(--line); scroll-margin-top: 1rem; }
+    .section-head { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .67fr); align-items: end; gap: .6rem 1.8rem; margin-bottom: 1.3rem; }
+    .section-head .label { color: var(--moss); margin-bottom: .38rem; }
+    .section-head > p { color: var(--muted); max-width: 48ch; }
+    .prose { max-width: 76ch; }
+    .prose p + p, .prose li + li, .path li + li { margin-top: .58rem; }
+    .prose h3, .subhead { margin-block: 1.5rem .55rem; }
+    .pair, .triple { display: grid; gap: .95rem; }
+    .pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .triple { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .card, .lane, .topology { border: 1px solid var(--line); border-radius: .78rem; background: var(--card); min-width: 0; padding: clamp(.85rem, 2.5vw, 1.55rem); }
+    .card .label, .lane .label { color: var(--moss); margin-bottom: .42rem; }
+    .card p:not(.label) { margin-top: .45rem; color: var(--muted); }
+    .tier { border-top: .22rem solid var(--moss); }
+    .tier:nth-child(2) { border-top-color: var(--blue); }
+    .tier:nth-child(3) { border-top-color: #a47429; }
+    .callout { margin-top: 1rem; padding: .85rem 1.08rem; background: var(--mint); border-left: .26rem solid var(--moss); border-radius: .25rem .62rem .62rem .25rem; }
+    .callout.caution { background: var(--sand); border-left-color: #a47429; }
+    .callout > p + p { margin-top: .45rem; }
+    .topology + .topology { margin-top: .9rem; }
+    .topology > .node { width: min(100%, 37rem); margin-inline: auto; text-align: center; }
+    .topology .pair { max-width: 59rem; margin-inline: auto; }
+    .node { border: 1px solid var(--line); background: var(--paper); padding: .77rem 1rem; border-radius: .62rem; }
+    .node h3 { margin-block: .1rem .26rem; }
+    .node .label { color: var(--moss); }
+    .node p:last-child { color: var(--muted); }
+    .node.broker { background: var(--night); color: #f4faf5; border-color: var(--night); }
+    .node.broker .label { color: var(--lime); }
+    .node.broker p:last-child { color: #e0eee5; }
+    .node.path-acp { background: var(--mint); border-top: .2rem solid #548b70; }
+    .node.path-pi { background: var(--sand); border-top: .2rem solid #a47429; }
+    .node.path-pi .label { color: var(--ochre); }
+    .edge { display: flex; justify-content: center; align-items: center; gap: .4rem; text-align: center; padding: .41rem .2rem; color: var(--moss); }
+    .edge span { font: 800 1.15rem/1 system-ui, sans-serif; }
+    figcaption { margin-top: .75rem; color: var(--muted); font-size: .92rem; }
+    .facts { margin-block: 1rem 0; }
+    .facts dt { font-weight: 700; }
+    .facts dd { margin: .14rem 0 .67rem; color: var(--muted); }
+    .legend { display: flex; flex-wrap: wrap; gap: .38rem 1rem; list-style: none; padding: 0; margin: .8rem 0 1rem; font-size: .9rem; }
+    .status { display: inline-block; vertical-align: .07em; margin-right: .3em; padding: .13em .48em; border-radius: .26rem; font-size: .83em; font-weight: 750; }
+    .core, .demi { background: var(--mint); color: var(--moss); }
+    .option { background: var(--mist); color: var(--blue); }
+    .native { background: var(--sand); color: var(--ochre); }
+    .mcp { background: #eae9f6; color: #514477; }
+    .matrix-menu { display: flex; flex-wrap: wrap; gap: .4rem .95rem; margin-block: .72rem 1rem; font-size: .93rem; }
+    .matrix { width: 100%; table-layout: fixed; border-spacing: 0; border: 1px solid var(--line); background: var(--card); font-size: .95rem; }
+    .matrix caption { text-align: left; padding: .6rem 0; color: var(--muted); font-size: .9rem; }
+    .matrix thead th { position: sticky; top: 0; z-index: 1; text-align: left; background: var(--night); color: #f4faf5; padding: .6rem .76rem; }
+    .matrix thead th:first-child { width: 17%; }
+    .matrix thead th:nth-child(2) { width: 33%; }
+    .matrix tbody th, .matrix td { text-align: left; vertical-align: top; padding: .7rem .76rem; border-bottom: 1px solid var(--line); }
+    .matrix tbody th { color: var(--ink); font-weight: 750; }
+    .matrix td { color: var(--muted); }
+    .matrix tbody:nth-of-type(even) { background: #f0f3ec; }
+    .matrix tbody + tbody tr:first-child th, .matrix tbody + tbody tr:first-child td { border-top: .15rem solid #8ea59a; }
+    .matrix tbody:last-child tr:last-child th, .matrix tbody:last-child tr:last-child td { border-bottom: 0; }
+    .stack-label { display: none; }
+    .lane { border-top: .24rem solid #a47429; }
+    .lane.acp { border-top-color: var(--moss); }
+    .lane:not(.acp) .label { color: var(--ochre); }
+    .steps, .path { margin-block: .75rem 0; padding-inline-start: 1.5rem; }
+    .steps li { padding-block: .52rem; border-top: 1px solid var(--line); }
+    .steps li::marker, .path li::marker { color: var(--moss); font-weight: 750; }
+    .steps p { color: var(--muted); }
+    pre { margin: .62rem 0 0; padding: .77rem .92rem; border-radius: .55rem; background: var(--night); color: #e4efe7; font: .85rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; white-space: break-spaces; overflow-wrap: anywhere; tab-size: 2; }
+    pre code { display: block; font: inherit; }
+    .sources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .95rem; }
+    .sources ul { margin-block: .72rem 0; padding-inline-start: 1.2rem; }
+    .sources li + li { margin-top: .6rem; }
+    .url { display: block; margin-top: .12rem; color: var(--moss); }
+    .footer .frame { display: flex; justify-content: space-between; gap: .7rem 1.5rem; flex-wrap: wrap; padding-block: 1.22rem; color: var(--muted); }
+    @media (max-width: 65rem) {
+      .triple { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .tier:last-child { grid-column: 1 / -1; }
+    }
+    @media (max-width: 53rem) {
+      .jump-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .matrix, .matrix caption, .matrix tbody, .matrix tr, .matrix th, .matrix td { display: block; }
+      .matrix { border: 0; background: transparent; }
+      .matrix thead { position: absolute; width: 1px; height: 1px; overflow: hidden; margin: -1px; }
+      .matrix thead th { position: static; }
+      .matrix tbody:nth-of-type(even) { background: transparent; }
+      .matrix tbody tr { margin-bottom: .62rem; border: 1px solid var(--line); border-radius: .58rem; background: var(--card); }
+      .matrix tbody th { background: var(--night); color: #f4faf5; border-radius: .5rem .5rem 0 0; }
+      .matrix tbody th, .matrix td { padding: .57rem .78rem; }
+      .matrix tbody + tbody tr:first-child th, .matrix tbody + tbody tr:first-child td { border-top: 0; }
+      .matrix tbody tr td:last-child { border-bottom: 0; }
+      .matrix tbody:last-child tr:last-child td:first-of-type { border-bottom: 1px solid var(--line); }
+      .stack-label { display: block; color: var(--muted); margin-bottom: .19rem; }
+    }
+    @media (max-width: 43rem) {
+      .hero, .section-head, .pair, .triple, .sources { grid-template-columns: minmax(0, 1fr); }
+      .hero { align-items: start; }
+      .decision { max-width: 34rem; }
+      .topology > .node { text-align: left; }
+    }
+    @media print {
+      .header, .node.broker, .decision, pre, .matrix thead th, .matrix tbody th { background: white; color: var(--ink); }
+      .header *, .node.broker p:last-child, .node.broker .label, .decision p:last-child { color: var(--ink); }
+      .jump, .skip, .footer a { display: none; }
+      .matrix thead th { position: static; }
+      .matrix tr, .node, .card, pre { break-inside: avoid; }
+    }
+  </style>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to the proposal</a>
+  <header class="header">
+    <div class="frame">
+      <div class="mast">
+        <p class="brand label"><strong aria-hidden="true">D</strong> Demi / Design proposal</p>
+        <p class="stamp label">Idea · not implemented</p>
+      </div>
+      <div class="hero">
+        <div>
+          <p class="label">Can ACP make Demi a meta-harness?</p>
+          <h1>One director. <span>Different harnesses.</span></h1>
+          <p class="intro">Yes, if “meta-harness” means a dispatcher across real harnesses. No, if it means replacing Pi RPC and its extension without losing behavior. Add the Agent Client Protocol (ACP) as a portable path; keep native Pi where its stronger controls matter.</p>
+        </div>
+        <aside class="decision" aria-label="Recommendation">
+          <p class="label">Recommendation</p>
+          <strong>Add, don't replace.</strong>
+          <p>ACP leaf workers first. Opt into coordination tools next. Aim for projects that don't require Pi, while keeping native integrations for users who need them.</p>
+        </aside>
+      </div>
+    </div>
+  </header>
+
+  <nav class="jump" aria-label="On this page">
+    <div class="frame">
+      <p class="label">Read in order, or jump to the decision you need</p>
+      <ul class="jump-grid" role="list">
+        <li><a href="#proposal">Three integration tiers</a></li>
+        <li><a href="#topology">Architecture &amp; code seams</a></li>
+        <li><a class="matrix-link" href="#capabilities">Matrix A · harness controls</a></li>
+        <li><a class="matrix-link" href="#matrix-demi">Matrix B · Demi features</a></li>
+        <li><a href="#candidates">Six candidate harnesses</a></li>
+        <li><a href="#mixed-tree">Mixed-worker journey</a></li>
+        <li><a href="#turns">Lifecycle &amp; wire traces</a></li>
+        <li><a href="#failure">Worked failure</a></li>
+        <li><a href="#sketch">Capabilities &amp; config examples</a></li>
+        <li><a href="#coordination">MCP tools &amp; authority</a></li>
+        <li><a href="#sequence">Four phases &amp; tests</a></li>
+        <li><a href="#evidence">Source &amp; version notes</a></li>
+      </ul>
+    </div>
+  </nav>
+
+  <main class="frame" id="main">
+    <section id="proposal">
+      <div class="section-head">
+        <div><p class="label">01 / Recommendation</p><h2>Three ways into one dispatcher</h2></div>
+        <p>The harness runs the model, tools, retries, compaction and session history. Demi places work, watches it and routes decisions and results.</p>
+      </div>
+      <div class="triple">
+        <article class="card tier">
+          <p class="label">Tier 1 · ACP baseline</p>
+          <h3>Run a leaf worker</h3>
+          <p>Use one stdio ACP v1 adapter for multiple harnesses. Start the session in a verified workspace, send text, stream what the harness reports, route supported requests and settle on its real turn boundary. No Demi coordination tools inside the leaf are required.</p>
+        </article>
+        <article class="card tier">
+          <p class="label">Tier 2 · ACP + Demi MCP</p>
+          <h3>Let the harness coordinate</h3>
+          <p>Optionally give a qualified harness a launch-scoped Model Context Protocol (MCP) server for dispatch, messaging, waiting and boards. A non-Pi lead or director becomes possible only with a proven role setup and suitable tools and lifecycle.</p>
+        </article>
+        <article class="card tier">
+          <p class="label">Tier 3 · Native enhanced</p>
+          <h3>Keep the controls that matter</h3>
+          <p>Keep Pi RPC plus the extension for native queueing and recovery, handoff and provenance. Add other native controls or documented ACP extensions selectively, behind explicit checks rather than claiming parity for every agent.</p>
+        </article>
+      </div>
+      <p class="callout"><strong>Why not pick just one?</strong> ACP-only would trade away native guarantees we rely on; one native adapter per harness would make the common path expensive to maintain. The hybrid adds a second lifecycle and honest capability gaps. The payoff is the same owner workflow across qualified harnesses, eventually even with no Pi process in the tree. It does not add an agent loop, provider client, tool engine or context manager to Demi.</p>
+    </section>
+
+    <section id="topology">
+      <div class="section-head">
+        <div><p class="label">02 / Control plane</p><h2>Two transports, one daemon</h2></div>
+        <p>Native wire records stay in adapters. The TUI still reads Demi events, requests and results; it never has to speak Pi RPC or ACP.</p>
+      </div>
+      <figure class="topology">
+        <div class="node">
+          <p class="label">Owner surface</p><h3>Demi TUI / CLI</h3>
+          <p>Project Desk, chat, Inbox, workspace and review actions.</p>
+        </div>
+        <p class="edge label"><span aria-hidden="true">↕</span> Demi IPC · owner actions and normalized events</p>
+        <div class="node broker">
+          <p class="label">Daemon</p><h3><code>demid</code></h3>
+          <p>Registry, authority, scheduling, jj placement, writer lifecycle, result routing and history.</p>
+        </div>
+        <p class="edge label"><span aria-hidden="true">↕</span> Select the recorded adapter for the addressed agent</p>
+        <div class="node">
+          <p class="label">Adapter seam</p><h3><code>Harness</code> + <code>Driver</code></h3>
+          <p>Launch preparation and per-launch wire state. Prompts and controls go down; normalized updates, interactions and settlements come back.</p>
+        </div>
+        <p class="edge label"><span aria-hidden="true">↕</span> One writer path per live session</p>
+        <div class="pair">
+          <div class="node path-pi"><p class="label">Native · current</p><h3>Pi RPC + extension</h3><p>Pi in headless RPC mode, with the Demi bridge inside Pi. Keep its explicit session file, native controls and bridge hooks.</p></div>
+          <div class="node path-acp"><p class="label">ACP client · proposed</p><h3>Generic ACP v1 over stdio</h3><p>JSON-RPC to one configured ACP agent per launch: Claude Agent ACP, Antigravity CLI, OpenCode or another qualified profile.</p></div>
+        </div>
+        <figcaption>Forward path. The harness remains the source of session history; Demi's registry and journals record coordination and display evidence, not executable work to replay.</figcaption>
+      </figure>
+      <figure class="topology">
+        <div class="pair">
+          <div class="node path-pi"><p class="label">Reverse path · native</p><h3>Pi calls its bridge tool</h3><p>The in-process extension forwards the supported action to Demi IPC with its bound agent identity.</p></div>
+          <div class="node path-acp"><p class="label">Reverse path · opt-in</p><h3>The ACP agent calls an MCP tool</h3><p>The harness is the MCP client. The local, launch-scoped Demi MCP server forwards the allowed tool call to Demi IPC.</p></div>
+        </div>
+        <p class="edge label"><span aria-hidden="true">↓</span> Coordination action in the caller's launch scope</p>
+        <div class="node broker"><p class="label">Same authority gate</p><h3><code>demid</code> authorizes the exact action</h3><p>Check the registered caller, target, branch and workspace or board grant. Return the result along the same path.</p></div>
+        <figcaption>ACP makes Demi a client of a harness: open sessions, submit turns, receive updates. MCP lets that harness call Demi as a tool server. An MCP endpoint alone cannot drive the harness session; an ACP endpoint alone does not grant any Demi coordination tools.</figcaption>
+      </figure>
+
+      <h3 class="subhead" id="seams">The actual starting point</h3>
+      <div class="pair">
+        <div class="card">
+          <p class="label">Current type · not proof of support</p>
+          <pre><code>#[serde(rename_all = "snake_case")]
+pub enum HarnessId {
+    Pi,
+    Claude,
+    Acp(String),
+}</code></pre>
+          <p><code>crates/demi-protocol/src/agent.rs</code> also declares <code>SessionRef::Pi { session_file }</code>, <code>Claude { session_id, cwd }</code> and <code>Acp { agent, session_id, cwd }</code>. <code>SpawnSpec.harness</code> is optional and separate from <code>model</code>, <code>cwd</code> and <code>workspace</code>. The Claude and ACP variants are placeholders, not usable launches.</p>
+        </div>
+        <div class="card">
+          <p class="label">Current binding</p>
+          <h3>Pi is the only runtime path</h3>
+          <p><code>crates/demi-adapters/src/driver.rs</code> has <code>Harness</code> for session setup, argv and driver creation, and <code>Driver</code> for per-launch encode/decode, requests, readiness and settlement. Its <code>from_env</code> constructs only <code>PiHarness</code>. <code>command.rs</code> defines <code>HarnessCommand</code>; not every command would make sense on every adapter.</p>
+          <p><code>crates/demi-daemon/src/daemon.rs</code> holds one configured harness and rejects a different one at dispatch. Launch, history and controls must follow each agent's recorded profile, not whichever global default is installed today.</p>
+        </div>
+      </div>
+      <div class="prose">
+        <p><code>Cargo.toml</code> pins <code>agent-client-protocol-schema = 1.12.0</code>; <code>crates/demi-protocol/src/lib.rs</code> re-exports <code>v1 as acp</code>. Those are data types, not a transport, an agent SDK or the wire protocol version. <code>event.rs</code> carries <code>AgentEvent::Update(SessionUpdate)</code> beside status, queue and lifecycle-related events; <code>interaction.rs</code> wraps permission and elicitation bodies with exact request identities. <code>Output::Accepted</code> and <code>Output::Settled</code> are already separate adapter signals. Add a bidirectional ACP driver without manufacturing the former or making Pi's events fit ACP.</p>
+        <p><code>bridge/src/tools.ts</code> and <code>boards.ts</code> register Pi's native tools. The generate-from-Rust bridge contract stays thin; a generic ACP driver and optional coordination endpoint do not require embedding a Pi extension in every harness. See the <a href="#evidence">source index</a> for the launch, receipts, topic and attach seams.</p>
+      </div>
+
+      <h3 class="subhead" id="mixed-tree">A mixed-worker journey</h3>
+      <ol class="path prose">
+        <li>The owner names an exact jj repository and asks a <strong>native Pi director</strong> for a parser fix and independent regression tests. It dispatches Claude Code through Claude Agent ACP for the fix and, if qualified, Antigravity CLI through <code>agy acp</code> for tests. This is illustrative, not a tested mix.</li>
+        <li>Demi verifies the repo, pins each exact base and fixes the adapter, loadout and isolated placement at dispatch. At admission it verifies the managed workspace and uses that absolute cwd, without resolving the base again. There is no substitute checkout. A managed workspace is coordination, not an OS sandbox.</li>
+        <li>The director uses Demi worker IDs, not model names, to send, wait and inspect results. The Desk streams reported activity; the Inbox shows supported requests. A busy ACP worker gets a <strong>follow-up queued in Demi</strong>, not a steer into its current turn. No worker needs coordination MCP for this first demonstration.</li>
+        <li>A settled turn creates one immutable result. Delivery and acknowledgement are separate; a lost reply is not a success signal or an instruction to resend. The owner reviews the exact base, tip, tests and limits before authorizing any integration. No native attach or second director is needed.</li>
+      </ol>
+    </section>
+
+    <section id="candidates">
+      <div class="section-head">
+        <div><p class="label">03 / Public evidence</p><h2>Which harness actually speaks ACP?</h2></div>
+        <p>An ACP <strong>agent</strong> serves the session protocol. An ACP <strong>client</strong> drives it (for example Zed, or proposed Demi). A model provider or an MCP server is neither by virtue of offering tools.</p>
+      </div>
+      <div class="triple">
+        <article class="card">
+          <p class="label">Wrapper · 0.117.1</p><h3>Claude Code</h3>
+          <p><code>@agentclientprotocol/claude-agent-acp</code> implements ACP over the Claude Agent SDK. Its standalone bundle includes the Claude CLI; a separately selected CLI needs its own compatible version. This is not evidence that bare <code>claude</code> speaks ACP. Verify permission and persistence behavior on the exact pair.</p>
+          <p><a href="#source-claude">Claude project and manifest</a></p>
+        </article>
+        <article class="card">
+          <p class="label">Built-in agent · 1.5.29</p><h3>Google Antigravity CLI</h3>
+          <p>Google documents <code>agy acp</code> as a stdio ACP v1 server; the registry's bundled binary uses <code>acp --process-per-session</code>. The positive evidence is for Antigravity itself, not a deduction from Gemini CLI or MCP support. Check auth, tool output and reopen.</p>
+          <p><a href="#source-antigravity">Google docs and manifest</a></p>
+        </article>
+        <article class="card">
+          <p class="label">Community wrapper · 0.0.36</p><h3>Pi via <code>pi-acp</code></h3>
+          <p>The community adapter launches an installed <code>pi --mode rpc</code> and translates. This is separate from the installed Pi CLI and Demi's direct RPC + bridge path. Test the wrapper/CLI pair; don't infer native ACP mode, queue recovery, panels or provenance on the strength of the wrapper.</p>
+          <p><a href="#source-pi">Adapter repo and manifest</a></p>
+        </article>
+        <article class="card">
+          <p class="label">Built-in agent · 0.73.0</p><h3>Gemini CLI</h3>
+          <p>The pinned registry and CLI source agree on <code>gemini --acp</code>; <code>--experimental-acp</code> is a deprecated alias in that source. Google documents that free individual and Google AI plan access moved to Antigravity CLI. Keep the Gemini entry as a distinct, versioned candidate, not a promise that the owner's account can use it.</p>
+          <p><a href="#source-gemini">Gemini source, access note and manifest</a></p>
+        </article>
+        <article class="card">
+          <p class="label">Wrapper · 2.15.0</p><h3>Codex via <code>codex-acp</code></h3>
+          <p><code>@agentclientprotocol/codex-acp</code> starts the Codex App Server and translates to stdio ACP. The project documents richer extensions, including steering, but they're not a v1 baseline or evidence of Demi compatibility. Distinguish the adapter from the Codex CLI or an ACP client.</p>
+          <p><a href="#source-codex">Codex adapter docs and manifest</a></p>
+        </article>
+        <article class="card">
+          <p class="label">Built-in agent · 2.5.1</p><h3>OpenCode</h3>
+          <p>OpenCode documents <code>opencode acp</code>: the client launches OpenCode as a stdio ACP agent. Select the v1 profile explicitly, not the separate v2 registry entry. Keep authentication with OpenCode and qualify the exact binary and emitted control behavior.</p>
+          <p><a href="#source-opencode">OpenCode docs and manifest</a></p>
+        </article>
+      </div>
+      <p class="callout caution"><strong>Evidence date:</strong> registry snapshot and published documentation checked against the 2026-12-14 matrix. An upstream <code>initialize</code> probe or a listed feature is not a Demi workflow, login, durability or support test. Pin the qualified profile before use; don't auto-install or infer behavior from whichever package is newest.</p>
+    </section>
+
+    <section id="capabilities">
+      <div class="section-head">
+        <div><p class="label">04 / Matrix A · harness controls</p><h2>What the adapter can carry</h2></div>
+        <p>“Representable in the protocol” is not “this agent emits it.” “No baseline” is not “no adapter could ever do it.” Gate each control separately.</p>
+      </div>
+      <ul class="legend" aria-label="Status legend for both matrices" role="list">
+        <li><span class="status core">Core</span>standard ACP v1 shape</li>
+        <li><span class="status option">Conditional</span>offered, negotiated or verified</li>
+        <li><span class="status demi">Demi</span>daemon-owned, not an ACP feature</li>
+        <li><span class="status mcp">MCP</span>optional coordination tool path</li>
+        <li><span class="status native">Native</span>no portable guarantee</li>
+      </ul>
+      <nav class="matrix-menu" aria-label="Matrix A groups"><a href="#a-session">Session &amp; prompts</a><a href="#a-tools">Tools &amp; decisions</a><a href="#a-config">Config &amp; history</a><a href="#a-controls">Queue, context &amp; UI</a><a href="#matrix-demi">Skip to Matrix B</a></nav>
+      <table class="matrix" role="table">
+        <caption>Matrix A. Native Pi in Demi today versus a generic ACP v1 worker. The proposed path starts with the smallest proven feature set.</caption>
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Feature</th><th role="columnheader" scope="col">Pi RPC + bridge today</th><th role="columnheader" scope="col">ACP v1 · treatment and fallback</th></tr></thead>
+        <tbody id="a-session" role="rowgroup">
+          <tr role="row"><th role="rowheader" scope="row">Cwd / new session</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Launch in the recorded cwd with an explicit <code>--session</code> file path.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status core">Core</span><code>session/new</code> takes an absolute cwd and MCP server list; persist its returned <code>sessionId</code> before prompting. Refuse unresolved placement or binding; don't choose another directory or invent an ID.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Prompt</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Correlated <code>prompt</code> reply can accept before the outer turn settles. Chat and idle-only topic sends have different admission rules.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status core">Core</span><code>session/prompt</code> stays pending through the turn. Text and resource links are baseline; configure other content only if advertised. No early harness receipt.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Streaming text</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Pi message events stream through the codec as normalized chunks.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status core">Core</span><code>session/update</code> with <code>agent_message_chunk</code> is displayable text, not proof that a turn settled or a delivery was consumed.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Reasoning display</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Surface exposed thinking events, with Quiet able to omit routine activity.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span><code>agent_thought_chunk</code> can carry emitted reasoning. Omit it if not provided; don't infer or synthesize it.</td></tr>
+        </tbody>
+        <tbody id="a-tools" role="rowgroup">
+          <tr role="row"><th role="rowheader" scope="row">Tool calls / results</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>The adapter maps native execution start, progress and result events into tool cards.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span><code>tool_call</code> / <code>tool_call_update</code> can report IDs, status, content and optional raw input/output. Display what arrives; no universal output fidelity or obligation for Demi to execute tools. Offer no client filesystem or terminal RPC in the pilot.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Diffs / locations</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Recognize known native tool shapes and render change or location details where the codec has them.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span>Structured tool diff and location fields exist. If an agent sends only text or uses a private patch extension, show the available report and use the separate verified jj review for actual changes.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Permissions</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Supported extension dialogs can reach Inbox; Demi does not intercept every native tool.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status core">Core</span>Route <code>session/request_permission</code> when sent. Return the exact chosen option or cancellation to that request. No auto-approval; absence of a request is not an enforced permission policy.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Structured questions</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Extension UI select, input and confirm map to elicitation, including known custom-answer fallback dialog sequences.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span>Advertise only supported <code>elicitation/create</code> modes. Start with forms; a harness-specific question or URL authentication flow needn't appear as a form. Don't fabricate choices or capture credentials.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Interrupt</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Cancel outstanding dialogs, handle native queue clear and request abort. Queue-clear receipt is not outer settlement.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status core">Core</span><code>session/cancel</code> is a notification. Await the original prompt's terminal response and close/cancel exact pending interactions; loss of the connection leaves the outcome uncertain.</td></tr>
+        </tbody>
+        <tbody id="a-config" role="rowgroup">
+          <tr role="row"><th role="rowheader" scope="row">Slash commands</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span><code>get_commands</code> plus known RPC controls; some commands require native attach. Preserve exact resolved invocation names.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span><code>available_commands_update</code> can give the session's offered commands. Do not forward Pi-only control strings or assume identical slash behavior.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Model</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Pi resolves launch choices; the picker uses <code>ExtensionContext.scopedModels</code>, not the whole installed catalogue.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span>Show the session's offered model option and use <code>session/set_config_option</code> if supported. No shared provider catalogue. If a required model cannot be verified/configured, report it instead of silently substituting one.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Thinking / effort</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Native thinking-level selection is specific to the selected Pi session/model.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span>Some sessions offer a <code>thought_level</code> config option. Use only its choices; names such as <code>xhigh</code> aren't portable. Show unsupported, not a pretend successful change.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Usage / cost</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Native session stats and usage snapshots, where reported.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span><code>usage_update</code> can report context used/size and optional cumulative cost with currency. No universal per-turn bill, provider identity or budget enforcement. Missing values remain unknown.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">History</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Session JSONL is an append-ordered tree. Hydrate the selected ancestry and anchor; journals describe what Demi saw.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span>Advertised <code>loadSession</code> enables <code>session/load</code> to replay history for display; <code>sessionCapabilities.resume</code> enables <code>session/resume</code> to restore context without history replay. Don't submit history as prompts or treat historical updates as fresh decisions or settlements.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Park / reopen</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Park a ready worker with writer proof, keep its file and use guarded relaunch.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span>Test exact-session reopen across process exit on each adapter. A <code>session/close</code> receipt is not a process reap or a recovery proof. Disable auto-park for the pilot; if safe reopen isn't proven, don't offer ordinary park as a reversible action.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">MCP configuration</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Owner's Pi MCP extension convention and enabled-server snapshots; not a deny policy.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span><code>mcpServers</code> carries the approved launch loadout. Stdio is the protocol baseline; HTTP/SSE are advertised separately. Verify the chosen agent's actual behavior; don't import parent secrets, untrusted commands or unapproved servers.</td></tr>
+        </tbody>
+        <tbody id="a-controls" role="rowgroup">
+          <tr role="row"><th role="rowheader" scope="row">Compaction progress</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Native compaction events describe the process; a retry or continuation may still be pending.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status option">Conditional</span>Advertised client support allows compaction updates and summary chunks when sent. Show them as information; missing updates aren't evidence of readiness.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Manual compaction</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span><code>compact</code> has a correlated reply distinct from <code>compaction_end</code>.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status native">Native</span>There is no baseline manual compact RPC. Disable the command unless an exact extension is supported and tested. Don't turn it into an improvised prompt.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Mid-turn steering</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Pi can queue <code>steer</code> for a steering boundary while working.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status native">Native</span>No portable steer on a pending v1 prompt. A private or newer extension may support it; reject the pilot's explicit steer rather than quietly turn it into a follow-up.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Follow-up</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Pi's <code>followUp</code> lane waits for the current task rather than steering it.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status demi">Demi</span>Hold a clearly labelled FIFO outside the harness; after proven readiness on the same live session, send a new prompt. Never queue inside ACP by sending a second prompt early.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Recover queued text</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span><code>queue_update</code>, a correlated <code>clear_queue</code> reply and consumption evidence give recovery only for attributable text.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status demi">Demi</span>Recover only proven never-submitted items from Demi's own queue, to the exact original owner draft. No portable dump/clear of a native queue; submitted or ambiguous text is not restored as unsent.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Native attach</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Yield the headless writer to fresh foreground Pi in zmx, then reconcile and hydrate the original session.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status native">Native</span>Load/resume is not interactive attach or evidence another writer is gone. Keep chat in Demi; no competing native session without explicit adapter-specific handoff proof.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Widgets / panels</th><td role="cell"><span class="stack-label label" aria-hidden="true">Pi today</span>Plain status and line widgets; separate opt-in bridge protocol for native panels. Arbitrary Pi UI factories don't serialize over RPC.</td><td role="cell"><span class="stack-label label" aria-hidden="true">ACP v1</span><span class="status native">Native</span>Standard content, plans and forms render through Demi. Don't simulate private widgets, plugin managers or a native editor; use supported controls or omit them.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="matrix-demi">
+      <div class="section-head">
+        <div><p class="label">05 / Matrix B · Demi features</p><h2>What stays above the adapter</h2></div>
+        <p>Changing the harness does not move the trust boundary. The registry, writer lease and owner authority remain in Demi. <a href="#capabilities">See status legend</a>.</p>
+      </div>
+      <nav class="matrix-menu" aria-label="Matrix B groups"><a href="#b-owner">Owner workflow</a><a href="#b-tools">Agent coordination</a><a href="#b-proof">Roles &amp; evidence</a><a href="#turns">Skip to lifecycle</a></nav>
+      <table class="matrix" role="table">
+        <caption>Matrix B. Core Demi behavior, optional MCP access and guarantees that still need native evidence.</caption>
+        <thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Feature</th><th role="columnheader" scope="col">Pi-backed Demi today</th><th role="columnheader" scope="col">Mixed tree · treatment and fallback</th></tr></thead>
+        <tbody id="b-owner" role="rowgroup">
+          <tr role="row"><th role="rowheader" scope="row">Project Desk</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Project, lead and worker rows with separate progress, requests and issue signals.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status demi">Demi</span>Same Desk and IDs; label harness, pending/readiness and unsupported controls. A chunk or ambiguous stop doesn't qualify a verified project update.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Trees</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Registered parent/child relationships govern routes; Work directly and Hand back govern the exact project handler.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status demi">Demi</span>Keep the exact registry edges and authority revisions. ACP subagent reports or displayed ancestry don't create membership, transfer authority or grant visibility.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">jj workspaces</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Verified placement and full base pin are fixed before queued admission. Only eligible managed-workspace admission snapshots allow automatic stale recovery.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status demi">Demi</span>The ACP cwd comes from that placement, never a claimed path or a moving bookmark re-resolved later. No fallback checkout or deleting directories Demi didn't create. The process still runs with the owner's Unix authority.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Admission</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Capacity, repository writer and launch checks are independent of model choice. A verified blocked native wait can release a headless running slot.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status demi">Demi</span>Keep the same admission policy, with real startup/settlement facts per driver. A pending MCP call or a quiet stream is not proof a slot can be released.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Background work</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Closing the TUI leaves daemon-owned work running. Restart does not adopt an unproved writer or replay its work.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status demi">Demi</span>Drain ACP stdio even without a viewer; maintain the same lease and reconciliation rules. No guarantee across daemon/host loss or logout.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Notifications</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Attention distinguishes open requests and problems from tree-level settled progress.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status demi">Demi</span>Use normalized request and proven terminal state, with existing owner/tree scope. Don't report success from a final-looking chunk, incomplete history or an ambiguous disconnect.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Review</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>External review resolves the verified jj candidate stack; browsing and notes do not land or send changes.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status demi">Demi</span>Unchanged. Use repo/workspace proof and exact endpoints even when tool diffs are absent; an artifact or passing run isn't owner approval to land or push.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Inbox</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Exact request IDs, first accepted answer wins, and answering doesn't transfer the branch.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status option">Conditional</span>Demi can route supported ACP requests; bind the reply to request type, session and launch. Expire or cancel on exit as appropriate; don't answer a newer request because an old form was open.</td></tr>
+        </tbody>
+        <tbody id="b-tools" role="rowgroup">
+          <tr role="row"><th role="rowheader" scope="row">Child dispatch</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Pi's bridge calls daemon dispatch using the registered caller, not a model-supplied parent ID.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status mcp">MCP</span>A native Pi director can use its existing bridge entry point once per-agent adapter selection is implemented. Non-Pi child dispatch needs an authorized coordination path; the leaf pilot cannot spawn children through Demi.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Messaging</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>The owner sends in the TUI; Pi agents use bridge <code>send</code> under scope and native queue semantics.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status mcp">MCP</span>Owner send stays in Demi for any equipped worker. A non-Pi agent's <code>demi_send</code> is optional and daemon-authorized, with follow-up or steer chosen explicitly from the target's capabilities.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Wait / results</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Separate immutable results and reserved routes; bridge <code>wait</code> and <code>result</code> use daemon scope and claim rules.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status mcp">MCP</span>A Pi parent can wait on ACP leaf outcomes. A non-Pi coordinator needs a scoped tool, exact claim/ack semantics and cancellation evidence; keep hold/privacy rules and avoid slot starvation.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Boards</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Pull-only contracts, questions and handoffs on parent/repo boards, with distinct grants.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status mcp">MCP</span>Expose the same scoped reads and posts if wanted. Posting or mentioning an agent is not a wakeup, prompt, notification or approval. A matching cwd isn't a board grant.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Artifact publication</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Bridge-only creator RPC stages a named local bundle and publishes only the listed files.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status mcp">MCP</span>Only after a proven creator launch/stage check and explicit allowlist. Current bridge authorization would need a deliberately equivalent gate. Otherwise keep the worker's review files in the checkout or use an existing authorized publication path; never publish the checkout.</td></tr>
+        </tbody>
+        <tbody id="b-proof" role="rowgroup">
+          <tr role="row"><th role="rowheader" scope="row">Role / system instructions</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>The bridge provides role instructions in Pi's session setup and exposes role-appropriate tools.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status option">Conditional</span>Qualify a harness-native role bootstrap before calling it a lead or director. The pinned v1 <code>systemPrompt</code> capability is experimental; MCP installs callable tools, not role instructions or authority.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Restricted planner</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Lightweight Pi lead has no repo workspace, fixed trusted <code>read</code>/<code>ls</code> and scoped coordination, no edit/exec, MCP, editor or attach.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status native">Native</span>Keep it on Pi unless another harness proves an equivalent fail-closed launch, including the private non-repo cwd and verified isolated implementation child. An ACP mode label, prompt or MCP allowlist can't constrain the agent's native tools. No OS sandbox claim.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Verified attribution</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>Pi RPC director bridge witnesses bind project/topic inputs, replies and certain <code>wait</code> results to exact runs.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status native">Native</span>Daemon sender/turn IDs can still scope delivery. An ACP message ID or trace string does not prove a project/topic association. Leave transcript text visible without its unproved badge or progress attribution.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Delivery acknowledgements</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>A wait reply, correlated headless prompt receipt/consumption and attached bridge ack have different boundaries.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status option">Conditional</span>Don't let a transport send or MCP return impersonate harness acceptance or consumption. Prove the exact claim and resolve ambiguity separately from turn success. No promise of exactly-once delivery across lost replies.</td></tr>
+          <tr role="row"><th role="rowheader" scope="row">Exclusive native handoff</th><td role="cell"><span class="stack-label label" aria-hidden="true">Today</span>One Pi writer at a time. zmx attach is a writer transfer, not a change to who handles the project.</td><td role="cell"><span class="stack-label label" aria-hidden="true">Mixed tree</span><span class="status native">Native</span>Require generation-specific release, an exact same-session foreground launch, and proof on return. No generic handoff from ACP load/resume, a free lock, a missing PID or an idle-looking row.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="turns">
+      <div class="section-head">
+        <div><p class="label">06 / Lifecycle &amp; evidence</p><h2>Acceptance is not settlement</h2></div>
+        <p>Track daemon admission, a harness receipt, actual message consumption, outer-turn settlement and result acknowledgement as different facts.</p>
+      </div>
+      <figure>
+        <div class="pair">
+          <article class="lane">
+            <p class="label">Native · current</p><h3>Pi RPC</h3>
+            <ol class="steps">
+              <li><strong>Address the session.</strong><p>Pi's file path is known before launch. Journal the send with its request ID; don't infer a receipt from a successful write.</p></li>
+              <li><strong>Correlate the early reply.</strong><p><code>started</code> can arrive before <code>agent_start</code>; <code>queued</code> means Pi accepted pending input, not that a user message consumed it. An extension may return <code>handled</code> with no agent run. An idle state probe can race prompt preflight.</p></li>
+              <li><strong>Observe execution without closing early.</strong><p>Pi can publish <code>agent_end</code> then retry or continue after compaction. <code>compaction_end</code> doesn't replace the manual <code>compact</code> receipt. The codec settles on <code>agent_settled</code> and checks errors, rate limits and abort, not just whether text was emitted.</p></li>
+            </ol>
+            <pre aria-label="Pi sample trace"><code>→ {"id":"p17","type":"prompt",
+   "message":"Run the parser tests",
+   "streamingBehavior":"followUp"}
+← {"id":"p17","type":"response",
+   "command":"prompt","success":true,
+   "data":{"disposition":"started"}}
+← agent_start, message updates…
+← agent_end (may retry or compact)
+← {"type":"agent_settled","aborted":false}
+
+If the follow-up was sent while busy:
+← queue_update (text snapshot, not a receipt)
+← reply p17, disposition:"queued"
+← later user message_start (verify which
+   pending lane item was consumed)</code></pre>
+          </article>
+          <article class="lane acp">
+            <p class="label">Portable · proposed</p><h3>ACP v1</h3>
+            <ol class="steps">
+              <li><strong>Handshake, then bind the session.</strong><p><code>initialize</code> negotiates v1; <code>session/new</code> returns the ID. Durably bind it to the adapter, cwd and launch before sending anything. An advertised reopen uses the known ID only.</p></li>
+              <li><strong>One in flight; read both directions.</strong><p>The prompt stays pending, even while updates stream. Agent requests arrive on their own JSON-RPC IDs: route them and answer exactly, or cancel where appropriate. No early receipt.</p></li>
+              <li><strong>Settle on the correlated terminal response.</strong><p><code>end_turn</code> is normal; <code>cancelled</code>, <code>refusal</code>, <code>max_tokens</code> and <code>max_turn_requests</code> are distinct. <code>session/cancel</code> has no response of its own. An error or disconnect isn't proof the turn never ran.</p></li>
+            </ol>
+            <pre aria-label="ACP v1 sample trace"><code>→ initialize #1 {protocolVersion:1,…}
+← #1 {protocolVersion:1, agentCapabilities:…}
+→ session/new #2 {cwd:"/work/parser-fix",
+   mcpServers:[]}
+← #2 {sessionId:"s42", configOptions:…}
+   Demi persists s42 before submitting work
+→ session/prompt #3 {sessionId:"s42", prompt:…}
+← session/update {sessionId:"s42", update:…}
+← session/request_permission #81 {…}
+→ response #81 {outcome:…}
+← #3 {stopReason:"end_turn"}</code></pre>
+          </article>
+        </div>
+        <figcaption>Illustrative traces, not captured sessions. The ACP lane abbreviates JSON-RPC envelopes and payloads; the permission request has its own ID and does not complete the prompt. If cancel wins, look for <code>cancelled</code> on the original prompt response, not a reply to the notification.</figcaption>
+      </figure>
+
+      <div class="pair" style="margin-top: 1rem">
+        <article class="card">
+          <h3>Startup and writer ownership</h3>
+          <p>Persist intent and immutable loadout before external work. Replace Pi's synchronous <code>Harness::new_session()</code> assumption with a pending → bound ACP state, committing the agent profile, opaque session ID, verified cwd and exact launch generation. A lost creation reply leaves an unbound launch to reconcile, not an invitation to probe IDs, adopt an old writer or create a different session silently.</p>
+          <p>At each <code>initialize</code>, advertise only supported client features; record returned protocol version, agent capabilities and available implementation info. Reject an incompatible version; stop for unmet auth and let the owner handle it in the harness. After new/load/resume, use the returned config and track option updates. Decline unimplemented filesystem, terminal and elicitation modes; qualify self-tooling agents first. A documented terminal auth flow is not one Demi can assume it hosts.</p>
+          <p>Ready for a new prompt on an open connection is different from proof of writer release. Do not auto-park ACP at first. Later require same-context reopen tests on that pin, exact writer release, verified placement and no in-flight work, pending deliveries or requests. A journal tail, optional <code>session/close</code>, free lock or vanished PID alone doesn't prove this.</p>
+        </article>
+        <article class="card">
+          <h3>Drafts, queues and acknowledgements</h3>
+          <p>A matching Demi Send receipt can retire the submitted draft revision when Demi has actually accepted ownership of it, for example durably queued. Never clear a newer draft or label it “accepted by ACP” because a pipe write or a first chunk worked. True refusal leaves the draft; uncertainty leaves an operation to check, not an armed retry.</p>
+          <p>Pi has separate steering and follow-up text queues. A native snapshot can precede the queued reply and does not identify prompts on its own. Demi correlates logged mode, position, receipts and user-message events; equal text and ambiguous removals aren't proof. Recover native text only on a correlated clear with attributable ownership.</p>
+          <p>For ACP, busy follow-ups sit in a separate Demi FIFO until proven ready. Recover only items that never crossed into submission. For results, record one immutable fact per <strong>agent + turn</strong>, deduplicated by <strong>agent + launch + settlement sequence</strong>. A wait reservation, its reply/claim boundary, a pushed prompt receipt and queued consumption are different. ACP final outcome or MCP success doesn't retroactively acknowledge another delivery.</p>
+        </article>
+      </div>
+
+      <div class="prose">
+        <h3>Provenance is not a field to copy</h3>
+        <p>Pi's bridge uses RPC-director <code>before_agent_start</code> and <code>agent_start</code> witnesses (private status markers) to bind a launch and attempt. It can mark its own successful top-level <code>wait</code> via the <code>tool_result</code> hook when exact call ID, details and original text survive with one verified live project. The adapter also checks the terminal <code>agent_end.messages</code> and successful <code>agent_settled</code> for an attributable reply. It consults current chat/project binding; attached history, overlapping runs and transcript gaps don't supply that proof. The attached push bridge uses a matching custom <code>message_end</code> as processing evidence, not proof of durable append.</p>
+        <p>On ACP, retain daemon-known origin and exact request/session/launch identities. An optional v1 <code>messageId</code> helps join chunks; a matching string, <code>_meta</code>, a role label or an MCP receipt isn't a Pi provenance witness or ownership grant. Report raw activity when attribution is missing.</p>
+        <h3>Possible future: experimental ACP v2</h3>
+        <p>The draft separates the prompt response carrying a <code>messageId</code> for the inserted user message from <code>state_update</code> foreground states and terminal stop information. Correlation can get better; a message ID isn't a promise of durable retention, and foreground idle can coexist with background activity. It doesn't prove writer release, queue recovery, project authority or exactly-once delivery. The draft also adds message upserts and tool/terminal output chunks; separately gated subagent and session-message reports describe harness-owned work, not Demi-managed dispatch. Neither v2 nor its draft features are a dependency of this proposal or shipped by Demi.</p>
+      </div>
+
+      <aside class="callout caution" aria-label="Worked failure example">
+        <h3 id="failure">Worked failure: the worker edits, then the reply is lost</h3>
+        <p>Demi recorded <code>s42</code>, sent prompt <code>#3</code> and displayed a tool update for a parser edit. A follow-up asking for tests is still queued in Demi. The pipe closes before the prompt reply. The edit might exist; the current turn did not receive a proven terminal response.</p>
+        <p><strong>What the owner sees:</strong> an interrupted or unconfirmed attempt and its partial transcript, not “refused,” “done” or an empty fresh session. The never-submitted follow-up remains separately held. No successful delivery, automatic retry, queue drain, auto-park or second writer based on that disconnect.</p>
+        <p><strong>What to do:</strong> inspect the exact workspace and operation. Obtain generation-specific writer proof. If the pinned agent supports verified same-session reopen, explicitly reopen <code>s42</code> and inspect its context; <code>load</code> history is display only and <code>resume</code> does not re-run the turn. Explicitly decide what further work is needed. If identity or writer ownership can't be established, leave the old session fenced; a separately requested new worker is new work, not “resume.”</p>
+      </aside>
+    </section>
+
+    <section id="sketch">
+      <div class="section-head">
+        <div><p class="label">07 / Design sketch · proposed only</p><h2>Choose capabilities, not brand names</h2></div>
+        <p>These Rust, TOML and JSON snippets show the intended shape. They are not current Demi APIs, config keys or runnable commands.</p>
+      </div>
+      <div class="pair">
+        <article class="card">
+          <p class="label">Illustrative Rust · per-session controls</p>
+          <pre><code>enum PromptAck { EarlyReceipt, TerminalOnly }
+enum FollowUp { Off, DemiFifo, NativeQueue }
+enum QueueRecovery { Off, Unsubmitted, ProvenNative }
+
+struct HarnessCapabilities {
+    prompt_ack: PromptAck,
+    cancel: bool,
+    steer: bool,
+    follow_up: FollowUp,
+    recover_queue: QueueRecovery,
+    native_attach: bool,
+    load_history: bool,
+    reopen: bool,
+    compaction_updates: bool,
+    manual_compact: bool,
+    list_models: bool,
+    set_model: bool,
+    set_thinking: bool,
+    permissions: bool,
+    form_elicitation: bool,
+    restricted_planner: bool,
+}</code></pre>
+          <p>Intersect <strong>adapter implementation</strong>, <strong>negotiated wire/session features</strong> and <strong>verified profile support</strong>. Launch-only features such as planner restrictions and native attach require their own proof, not a capability inferred from a similar-looking setting. Recompute after reopen or config changes.</p>
+          <p>The TUI hides or explains missing controls and shows the queue mode. The daemon revalidates the exact target, authority, current lease, readiness and command policy at execution. A true flag is not a receipt or permission. Phase 1 should move Pi onto this vocabulary without taking away its native guarantees.</p>
+        </article>
+        <article class="card">
+          <p class="label">Illustrative TOML · owner-configured profiles</p>
+          <pre><code>[harnesses.pi]
+transport = "pi_rpc"
+command = "/opt/harnesses/pi/bin/pi"
+
+[harnesses.claude]
+transport = "acp_stdio"
+command = "/opt/harnesses/claude-agent-acp"
+protocol_version = 1
+expected_version = "0.117.1"
+
+[harnesses.opencode]
+transport = "acp_stdio"
+command = "/opt/harnesses/opencode"
+args = ["acp"]
+protocol_version = 1
+expected_version = "2.5.1"</code></pre>
+          <p class="label" style="margin-top: .75rem">Illustrative dispatch JSON · one worker</p>
+          <pre><code>{
+  "task": "Implement the parser fix",
+  "cwd": "/work/parser-repo",
+  "workspace": {"kind": "isolated"},
+  "harness": "acp:claude",
+  "model": "profile-offered-model-id"
+}</code></pre>
+          <p>The model ID is a placeholder for that session, not part of the transport selector. The owner controls executable and argument allowlists; task and repo files don't provide argv. Persist the choice and exact resolved jj base at dispatch, verify the implementation on launch and report drift. Don't assume Pi model, tool or thinking settings apply across profiles.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="coordination">
+      <div class="section-head">
+        <div><p class="label">08 / Proposed coordination interface</p><h2>MCP forwards actions. Demi authorizes them.</h2></div>
+        <p>Optional local stdio process started for the admitted launch, passed in the ACP session's <code>mcpServers</code>. It calls existing Demi coordination APIs; it doesn't run the agent loop.</p>
+      </div>
+      <div class="pair">
+        <article class="card">
+          <h3>Illustrative tool list</h3>
+          <dl class="facts">
+            <dt><code>demi_dispatch</code> · <code>demi_agents</code></dt><dd>Launch approved profiles in a verified placement; list only authorized agents. Derive parent identity from the launch, never caller-provided fields.</dd>
+            <dt><code>demi_send</code></dt><dd>Address an exact agent and explicit mode. Reject unsupported steering and apply the current project handler/fence.</dd>
+            <dt><code>demi_wait</code> · <code>demi_result</code></dt><dd>Scope targets, reserve and correlate the result/claim. Define what happens on disconnect, cancel and a lost reply before giving this tool director capacity privileges.</dd>
+            <dt><code>demi_inbox</code> · <code>demi_answer</code></dt><dd>Show and answer an exact open request in the caller's scope. A delivered notification isn't an answer, and answering doesn't transfer authority.</dd>
+            <dt><code>demi_board_read</code> · <code>demi_board_write</code></dt><dd>Read or post to existing parent/repository grants. Keep boards pull-only.</dd>
+            <dt><code>demi_artifact_publish</code> · <code>demi_artifacts</code></dt><dd>If approved later, verify creator, launch, stage, exact entry and explicitly listed supported files within format and size limits; honor viewer availability, listing scope and key ownership. Do not admit a directory tree or arbitrary files from the repo. No catalog or publication for an unproved creator.</dd>
+          </dl>
+        </article>
+        <article class="card">
+          <h3>Scope is checked at every call</h3>
+          <p>Use a launch-bound identity and lifecycle; reject stale launches and caller-supplied owner or parent impersonation. Don't pass off an MCP connection as a native bridge to inherit its privileges. Keep API grants, subtree checks, verified workspace and board membership, current direct-work holds and admission in <code>demid</code>. A scoped launch is not an OS sandbox.</p>
+          <p>The pilot leaf gets no coordination MCP by default. A qualified lead/director gets the configured subsets of tools for its role and actual project scope, not blanket operator actions. Owners still control handback, authorization to land or publish, and the set of trusted local launch profiles. A bridge or tool result is not owner authorization. Publication tools, where explicitly allowed, are limited to intended files and audience.</p>
+          <p>Don't accept tool-server commands from untrusted workspace files or model text. Keep credentials in the existing harness and don't forward them in loadout snapshots. Optional MCP must not invent the parent's state when no convention supplied it; refuse a required loadout that didn't initialize.</p>
+          <p><strong>MCP does not supply a role prompt, disable native tools, prove blocked wait, deliver a verified project witness or make a planner fail-closed.</strong> Test the harness's real native bootstrap and effective tools. Until then keep the corresponding native Pi role.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="sequence">
+      <div class="section-head">
+        <div><p class="label">09 / Staged path</p><h2>Prove progressively stronger promises</h2></div>
+        <p>Validate the actual owner journey, not just a successful handshake. Each stage can stop without replacing native Pi or claiming ACP parity.</p>
+      </div>
+      <div class="pair">
+        <article class="card tier"><p class="label">Phase 1 · capabilities</p><h3>Make native assumptions explicit</h3><p>Separate per-agent adapter selection, spawn identity, receipts, settlement and gated controls without changing Pi behavior. Exercise native fixtures and daemon/TUI actions: scoped picker, clear-queue recovery, permission/elicitation routing, lease, and displays for unsupported or unconfirmed commands.</p></article>
+        <article class="card tier"><p class="label">Phase 2 · ACP leaf pilot</p><h3>Run a mixed tree, no coordination MCP</h3><p>Run fake Pi and ACP workers concurrently in disposable jj workspaces: version/auth errors, lost session ID, wrong session/launch, duplex request/cancel ordering, duplicate terminal replies, crash after send and never-sent follow-up recovery. Check one recorded result, correct scope, no false idle, no replay and verified placement/fencing. Gate reopen on process-exit and persistence evidence.</p></article>
+        <article class="card tier"><p class="label">Phase 3 · MCP and non-Pi coordination</p><h3>Qualify a non-Pi lead or director</h3><p>Start with an explicit role bootstrap and ordinary, authorized coordination. Prove exact claims across disconnect/cancellation, safe wait slot release, request ownership, board/artifact scoping and direct-work holds. Demonstrate a whole tree without Pi before declaring it optional. Keep restricted planning native Pi until an equivalent fail-closed profile is proven.</p></article>
+        <article class="card tier"><p class="label">Phase 4 · selected native controls / v2</p><h3>Earn richer features independently</h3><p>Add native attach, steering, manual compact or stronger provenance only for tested adapters and compelling owner workflows. Revisit v2 when stable; test message/turn correlation, idle and backward compatibility, not just whether an agent negotiates it.</p></article>
+      </div>
+      <div class="prose">
+        <h3>What would change the decision?</h3>
+        <ul>
+          <li>Which exact adapter and version can safely reopen its context after process exit, with positive writer release and no submitted work repeated?</li>
+          <li>Which permission forms, tool calls, diff details and usage reports survive real runs? Can an ordinary pilot agent work without client-side terminal or filesystem proxies?</li>
+          <li>Can an MCP wait release capacity without losing a result on disconnect or leaking private work to the wrong handler?</li>
+          <li>What UI wording makes “queued in Demi,” “submitted,” “accepted by the harness” and “unconfirmed” unmistakably different? Which native-only action would owners miss most?</li>
+          <li>Which harness can initialize a trustworthy role profile and preserve its session without Pi? What evidence, beyond a prompt or option label, would qualify its restricted planner?</li>
+        </ul>
+        <p>Future implementation validation should replay fixtures and exercise the end-to-end CLI/TUI journey in PTYs with fake harnesses and disposable state. Live authentication and interoperability checks on the exact pins need explicit owner approval. Validate Linux and macOS separately; a hosted build or probe is not a real-Mac interactive check. This proposal did not install, start or authenticate an adapter.</p>
+      </div>
+    </section>
+
+    <section id="evidence">
+      <div class="section-head">
+        <div><p class="label">10 / Evidence &amp; version notes</p><h2>What to recheck before implementation</h2></div>
+        <p>Repository paths are relative to the checkout root. Public references are copyable text, so the hosted review and local file remain usable without external navigation or assets.</p>
+      </div>
+      <div class="sources">
+        <article class="card">
+          <h3>Demi source and contracts</h3>
+          <ul>
+            <li><code>Cargo.toml</code>, <code>crates/demi-protocol/src/lib.rs</code>: exact schema pin and v1 export; <code>agent.rs</code>, <code>event.rs</code>, <code>interaction.rs</code> in the same crate: identities, updates and decision types.</li>
+            <li><code>crates/demi-adapters/src/driver.rs</code> and <code>command.rs</code>: factory and launch/driver seam, <code>Output::Accepted</code> versus <code>Output::Settled</code>, normalized controls. <code>pi/codec.rs</code>, <code>pi/codec/pending.rs</code> and <code>pi/commands.rs</code> under that directory: current handling of queue, settlement and commands.</li>
+            <li><code>crates/demi-daemon/src/daemon.rs</code>, <code>agent/launch.rs</code>, <code>agent/policy.rs</code> in that crate: current single-harness admission, launch and command gates. <code>server.rs</code> and <code>delivery.rs</code> there: caller scope, artifact bridge guard, wait, result routes and acknowledgements.</li>
+            <li><code>bridge/src/tools.ts</code>, <code>boards.ts</code>, <code>director-prompt.ts</code>, <code>project-origin.ts</code>, <code>acked-push.ts</code> under <code>bridge/src/</code>: current tool names, role/project bindings and native message evidence. <code>crates/demi-adapters/src/pi/codec/</code> holds project wait and reply decoding.</li>
+            <li><code>docs/DESIGN.md</code> §§3–11 and <code>docs/REFERENCE.md</code>: transport, writer, lifecycle, workspace and Pi/MCP assumptions. <code>docs/PROJECT-TOPICS.md</code> and <code>crates/demi-daemon/ATTACH.md</code>: exact discussion receipts/provenance and exclusive native writer handoff. <code>docs/OPERATIONS.md</code>: check before retrying, queue uncertainty and artifact review.</li>
+            <li><code>fixtures/pi/README.md</code>, <code>crates/demi-adapters/tests/fixtures/README.md</code> and <code>bridge/README.md</code> distinguish recorded Pi 1.2.0 inputs, crafted supplements and offline SDK journeys. These are evidence for particular versions and behaviors, not live support claims.</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Protocol evidence</h3>
+          <ul>
+            <li>ACP schema crate 1.12.0, v1 types. In the same package source see <code>src/v1/{agent,client,tool_call,elicitation}.rs</code> and gated <code>src/v2/{agent,client}.rs</code>.<code class="url">https://docs.rs/agent-client-protocol-schema/1.12.0/agent_client_protocol_schema/v1/index.html</code></li>
+            <li>v1 overview, negotiation, session IDs, history, MCP and prompt/cancel lifecycle.<code class="url">https://agentclientprotocol.com/protocol/v1/overview</code><code class="url">https://agentclientprotocol.com/protocol/v1/initialization</code><code class="url">https://agentclientprotocol.com/protocol/v1/session-setup</code><code class="url">https://agentclientprotocol.com/protocol/v1/prompt-turn</code></li>
+            <li>v1 optional configuration and structured elicitation.<code class="url">https://agentclientprotocol.com/protocol/v1/session-config-options</code><code class="url">https://agentclientprotocol.com/protocol/v1/elicitation</code></li>
+            <li>v2 preview and its distinct prompt/state contract.<code class="url">https://agentclientprotocol.com/protocol/v2/overview</code></li>
+            <li>Dated upstream matrix (2026-12-14). The manifests below are in the same pinned registry tree; the matrix reflects upstream probes, not Demi tests.<code class="url">https://github.com/agentclientprotocol/registry/blob/d8fac453a35650686a4314162c3b51afdbaaaf72/.protocol-matrix/latest.md</code></li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Candidate sources · Claude, Antigravity, Pi</h3>
+          <ul>
+            <li id="source-claude">Claude Agent ACP: wrapper project and pinned registry entry.<code class="url">https://github.com/agentclientprotocol/claude-agent-acp</code><code class="url">https://github.com/agentclientprotocol/registry/blob/d8fac453a35650686a4314162c3b51afdbaaaf72/claude-acp/agent.json</code></li>
+            <li id="source-antigravity">Google's Antigravity ACP docs and pinned registry entry.<code class="url">https://antigravity.google/docs/ide/extensions/acp/</code><code class="url">https://github.com/agentclientprotocol/registry/blob/d8fac453a35650686a4314162c3b51afdbaaaf72/antigravity-acp/agent.json</code></li>
+            <li id="source-pi">Community Pi ACP adapter, its RPC relationship and pinned registry entry.<code class="url">https://github.com/svkozak/pi-acp</code><code class="url">https://github.com/agentclientprotocol/registry/blob/d8fac453a35650686a4314162c3b51afdbaaaf72/pi-acp/agent.json</code></li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>Candidate sources · Gemini, Codex, OpenCode</h3>
+          <ul>
+            <li id="source-gemini">Gemini CLI flag at tag <code>v0.73.0</code>, upstream access note and pinned registry entry.<code class="url">https://github.com/google-gemini/gemini-cli/blob/v0.73.0/packages/cli/src/config/config.ts</code><code class="url">https://github.com/google-gemini/gemini-cli</code><code class="url">https://github.com/agentclientprotocol/registry/blob/d8fac453a35650686a4314162c3b51afdbaaaf72/gemini/agent.json</code></li>
+            <li id="source-codex">Codex ACP adapter, App Server relationship and pinned registry entry.<code class="url">https://github.com/agentclientprotocol/codex-acp</code><code class="url">https://github.com/agentclientprotocol/registry/blob/d8fac453a35650686a4314162c3b51afdbaaaf72/codex-acp/agent.json</code></li>
+            <li id="source-opencode">OpenCode built-in ACP command and pinned v1 registry entry.<code class="url">https://opencode.ai/docs/acp/</code><code class="url">https://github.com/agentclientprotocol/registry/blob/d8fac453a35650686a4314162c3b51afdbaaaf72/opencode/agent.json</code></li>
+          </ul>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="frame">
+      <p class="label">Demi / Ideas · Standalone proposal</p>
+      <a href="#top">Back to top</a>
+    </div>
+  </footer>
+</body>
+</html>
