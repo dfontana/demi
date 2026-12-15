@@ -92,6 +92,21 @@ impl App {
         self.matching_unconfirmed_chat(&id, self.editor_revision, &self.editor.text())
     }
 
+    pub(super) fn exit_catalogued_send_checks(&self) -> Vec<(AgentId, u64)> {
+        // Ordinary sends only guard their draft revision. A catalogued
+        // prompt still guards an exact match after a history recall.
+        self.outbox
+            .unconfirmed
+            .iter()
+            .filter(|item| {
+                !item.rearmed
+                    && item.submission.catalogued_prompt
+                    && self.agents.iter().any(|row| row.id == item.submission.id)
+            })
+            .map(|item| (item.submission.id.clone(), item.submission.revision))
+            .collect()
+    }
+
     pub(super) fn chat_draft_is_unconfirmed(&self) -> bool {
         self.current_unconfirmed_chat().is_some()
     }

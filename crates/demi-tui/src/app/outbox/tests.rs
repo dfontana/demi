@@ -120,6 +120,38 @@ fn offline_enter_and_dismissing_issue_do_not_rearm_exact_submission() {
 }
 
 #[test]
+fn clearing_a_draft_leaves_only_a_catalogued_exact_match_guard() {
+    for catalogued in [false, true] {
+        let (mut app, _feed) = chat();
+        app.paste("previous input");
+        key(&mut app, KeyCode::Enter);
+        let Some(Work::Send(send)) = &mut app.pending else {
+            panic!("no send")
+        };
+        send.catalogued_prompt = catalogued;
+        finish_send(
+            &mut app,
+            Err(OperationError::Unconfirmed("receipt lost".into())),
+        );
+        assert!(app.chat_draft_is_unconfirmed());
+        key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Char('%'));
+        key(&mut app, KeyCode::Char('d'));
+        assert!(app.editor.text().is_empty());
+        app.request_quit();
+        assert_eq!(app.quit, !catalogued);
+        if catalogued {
+            assert!(screen(&mut app, 40, 22).contains("Local command send checks lost (1)."));
+            key(&mut app, KeyCode::Esc);
+        }
+        // Re-entering exactly the same text is a new ordinary chat draft;
+        // a catalogued prompt intentionally fences even this exact repeat.
+        app.paste("previous input");
+        assert_eq!(app.chat_draft_is_unconfirmed(), catalogued);
+    }
+}
+
+#[test]
 fn ambiguous_stamp_survives_recipient_switch_without_poisoning_another_or_edited_draft() {
     let (mut app, _feed) = chat();
     app.paste("same text");

@@ -4,7 +4,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::{AgentRow, HarnessId, Lifecycle};
 use demi_protocol::daemon::StopMode;
-use demi_protocol::ids::AgentId;
+use demi_protocol::ids::{AgentId, RequestId};
 use demi_render::{theme, wrap};
 use ratatui::{
     Frame,
@@ -15,7 +15,7 @@ use ratatui::{
 
 use super::board::safe_inline;
 use super::direct::TransferExitState;
-use super::host::HostAction;
+use super::host::{DeskWrite, HostAction};
 use super::message::{RecoveryOrigin, Severity};
 use super::tree::lifecycle_name;
 use super::{
@@ -106,6 +106,8 @@ pub(super) struct ExitPlan {
     stashes: Vec<(AgentId, String)>,
     scoped_drafts: Vec<(String, String)>,
     topic_checks: Vec<String>,
+    answer_checks: Vec<RequestId>,
+    catalogue_checks: Vec<(AgentId, u64)>,
     project_create_checks: Vec<(AgentId, String)>,
     held_recovery_checks: Vec<demi_protocol::project::ProjectRecoverHeldParams>,
     review_notes: usize,
@@ -113,6 +115,7 @@ pub(super) struct ExitPlan {
     transfers: Vec<(AgentId, String, TransferExitState)>,
     attach: Option<(AgentId, String, AttachPhase)>,
     operation: Option<String>,
+    queued_desk_change: Option<&'static str>,
 }
 
 impl ExitPlan {
@@ -121,6 +124,8 @@ impl ExitPlan {
             || !self.stashes.is_empty()
             || !self.scoped_drafts.is_empty()
             || !self.topic_checks.is_empty()
+            || !self.answer_checks.is_empty()
+            || !self.catalogue_checks.is_empty()
             || !self.project_create_checks.is_empty()
             || !self.held_recovery_checks.is_empty()
             || self.review_notes > 0
@@ -128,6 +133,7 @@ impl ExitPlan {
             || !self.transfers.is_empty()
             || self.attach.is_some()
             || self.operation.is_some()
+            || self.queued_desk_change.is_some()
     }
 
     fn lines(&self, width: usize) -> Vec<String> {
@@ -176,6 +182,18 @@ impl ExitPlan {
                 self.topic_checks.len()
             ));
             lines.push("Local checks lost; verify before retry.".into());
+        }
+        if !self.answer_checks.is_empty() {
+            lines.push(format!(
+                "Local answer checks lost ({}).",
+                self.answer_checks.len()
+            ));
+        }
+        if !self.catalogue_checks.is_empty() {
+            lines.push(format!(
+                "Local command send checks lost ({}).",
+                self.catalogue_checks.len()
+            ));
         }
         if !self.project_create_checks.is_empty() {
             lines.push(format!(
@@ -231,6 +249,9 @@ impl ExitPlan {
                 "Attach to {}: {consequence}.",
                 exit_label(safe_inline(name), width / 2)
             ));
+        }
+        if let Some(change) = self.queued_desk_change {
+            lines.push(format!("Unsent {change} will be dropped."));
         }
         if let Some(operation) = &self.operation {
             lines.push(exit_label(format!("Operation pending: {operation}"), width));
@@ -504,6 +525,8 @@ impl App {
             stashes,
             scoped_drafts,
             topic_checks: self.exit_unconfirmed_topic_operations(),
+            answer_checks: self.exit_answer_checks(),
+            catalogue_checks: self.exit_catalogued_send_checks(),
             project_create_checks: self.exit_project_create_checks(),
             held_recovery_checks: self.exit_held_recovery_checks(),
             review_notes: self.staged_review_notes.len(),
@@ -517,6 +540,12 @@ impl App {
                 ))
             }),
             operation: self.exit_pending_operation(),
+            queued_desk_change: match self.pending {
+                Some(Work::DeskWrite(DeskWrite::Create(_))) => Some("discussion creation"),
+                Some(Work::DeskWrite(DeskWrite::RenameTopic(_))) => Some("discussion rename"),
+                Some(Work::DeskWrite(DeskWrite::RenameProject(_))) => Some("project rename"),
+                _ => None,
+            },
         }
     }
 
@@ -815,6 +844,8 @@ mod tests {
             stashes: vec![(lead.clone(), long.clone())],
             scoped_drafts: vec![("topic".into(), long.clone())],
             topic_checks: vec!["topic-op".into()],
+            answer_checks: vec!["request".into()],
+            catalogue_checks: Vec::new(),
             project_create_checks: vec![(lead.clone(), "project-op".into())],
             held_recovery_checks: Vec::new(),
             review_notes: 8,
@@ -830,6 +861,7 @@ mod tests {
             .collect(),
             attach: Some((lead.clone(), long.clone(), AttachPhase::Ready)),
             operation: Some(long),
+            queued_desk_change: None,
         };
         let lines = plan.lines(40);
         assert!(
@@ -859,6 +891,31 @@ mod tests {
             .map(|line| wrap::wrap_line(Line::raw(line), 40).len())
             .sum::<usize>();
         assert!(rows <= 19, "body needs {rows} rows inside a 40×22 terminal");
+    }
+
+    #[test]
+    fn quit_warns_if_a_confirmed_project_rename_is_still_queued_locally() {
+        let mut app = app();
+        app.queue(Work::DeskWrite(DeskWrite::RenameProject(
+            demi_protocol::project::ProjectRenameParams {
+                director_id: "director".into(),
+                lead_id: "agent-a".into(),
+                expected_name_revision: 1,
+                name: "New title".into(),
+            },
+        )));
+        app.request_quit();
+        assert!(!app.quit);
+        let (_, lines) = app.operation_review_text(40).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "Unsent project rename will be dropped.")
+        );
+        assert!(matches!(
+            app.pending,
+            Some(Work::DeskWrite(DeskWrite::RenameProject(_)))
+        ));
     }
 
     #[test]

@@ -263,7 +263,7 @@ impl App {
                         ("Ctrl+j", "Newline"),
                         ("Esc", "Normal, then back · draft kept"),
                         ("Space c s", "Stash / restore in Normal"),
-                        ("Space q", "Review quit in Normal"),
+                        ("Space q", "Quit TUI in Normal"),
                     ],
                 ))
             }

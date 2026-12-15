@@ -130,6 +130,29 @@ fn close_status(outcome: CloseOutcome) -> EndedStatus {
     }
 }
 
+/// Defaults come from the open request, not from the owner's local work.
+fn has_local_answer(
+    form: &RequestForm,
+    text: &str,
+    checked: &[String],
+    choice: usize,
+    permission_chosen: bool,
+) -> bool {
+    local_answer_text(form, text)
+        || checked
+            != form
+                .multiple
+                .as_ref()
+                .map(|m| m.default.as_slice())
+                .unwrap_or_default()
+        || choice != form.reject_choice.unwrap_or(0)
+        || permission_chosen != form.reject_choice.is_some()
+}
+
+fn local_answer_text(form: &RequestForm, text: &str) -> bool {
+    !text.is_empty() && text != form.initial_text.as_deref().unwrap_or_default()
+}
+
 fn same_request(a: &InteractionRequest, b: &InteractionRequest) -> bool {
     a.id == b.id
         && a.agent_id == b.agent_id
@@ -236,28 +259,47 @@ impl App {
             .iter()
             .filter(|(id, draft)| {
                 active.is_none_or(|r| &r.id != *id)
-                    && (!draft.editor.text().is_empty()
-                        || !draft.checked.is_empty()
-                        || draft.choice != 0
-                        || draft.permission_chosen)
+                    && has_local_answer(
+                        &RequestForm::from_request(&draft.source),
+                        &draft.editor.text(),
+                        &draft.checked,
+                        draft.choice,
+                        draft.permission_chosen,
+                    )
             })
             .map(|(id, draft)| (format!("answer:{}", id.0), label(&draft.source)))
             .collect();
-        if let Some(source) = active
-            && (!self.inbox.editor.text().is_empty()
-                || !forms.checked.is_empty()
-                || self.inbox.choice_index != 0
-                || forms.permission_chosen)
+        if let (Some(source), Some(form)) = (active, self.inbox.form.as_deref())
+            && has_local_answer(
+                form,
+                &self.inbox.editor.text(),
+                &forms.checked,
+                self.inbox.choice_index,
+                forms.permission_chosen,
+            )
         {
             work.push((format!("answer:{}", source.id.0), label(source)));
         }
-        work.extend(forms.archived.iter().map(|saved| {
-            (
-                format!("saved answer:{}", saved.source.id.0),
-                label(&saved.source),
-            )
-        }));
+        for saved in forms.archived.iter().chain(&forms.ended) {
+            let local = !saved.status.confirmed_here()
+                && local_answer_text(&RequestForm::from_request(&saved.source), &saved.text);
+            let exact = format!("answer:{}", saved.source.id.0);
+            if local && !work.iter().any(|(id, _)| id == &exact) {
+                work.push((exact, label(&saved.source)));
+            }
+        }
         work
+    }
+
+    pub(super) fn exit_answer_checks(&self) -> Vec<RequestId> {
+        let forms = &self.inbox.forms;
+        let mut exact: Vec<_> = forms
+            .uncertain
+            .difference(&forms.retired)
+            .cloned()
+            .collect();
+        exact.sort();
+        exact
     }
 
     pub(super) fn inbox_request_retired(&self, id: &RequestId) -> bool {

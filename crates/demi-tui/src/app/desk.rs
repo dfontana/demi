@@ -404,11 +404,14 @@ impl App {
         Some((token, name))
     }
 
+    fn desk_open_available(&self) -> bool {
+        !self.panels.active()
+            && self.popup.pending_picker.is_none()
+            && self.popup.deferred_slash.is_none()
+    }
+
     fn desk_open(&mut self, page: Page, selected: Option<RowId>, nested: bool) {
-        if self.panels.active()
-            || self.popup.pending_picker.is_some()
-            || self.popup.deferred_slash.is_some()
-        {
+        if !self.desk_open_available() {
             return;
         }
         let root = self.desk_root();
@@ -471,6 +474,9 @@ impl App {
     }
 
     pub(super) fn desk_aside_target(&self) -> Option<AgentId> {
+        if !self.desk_open_available() {
+            return None;
+        }
         self.session_snapshot_ready().ok()?;
         let root = self.desk_root()?;
         let lead = self.desk_context_target()?; // already checked against the root
@@ -773,7 +779,7 @@ impl App {
                 RowId::Aside,
                 "Set aside",
                 aside.to_string(),
-                format!("{hidden} hidden · still working independently"),
+                format!("{hidden} hidden · work continues · Enter open"),
             ));
         }
         if !choose && !shelf && self.director_topics_available() {

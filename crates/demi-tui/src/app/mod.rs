@@ -1164,7 +1164,7 @@ impl Default for App {
     }
 }
 
-/// Run the TUI until the owner confirms quit. A normal quit never stops
+/// Run the TUI until the owner quits. A normal quit never stops
 /// agents; the daemon and shims continue independently.
 pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
     prewarm_common_syntax();

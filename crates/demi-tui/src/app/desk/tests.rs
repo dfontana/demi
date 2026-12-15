@@ -1274,6 +1274,26 @@ fn set_aside_chord_updates_only_the_exact_local_filter() {
 }
 
 #[test]
+fn set_aside_leaves_desk_unchanged_when_a_deferred_slash_owns_input() {
+    let mut app = populated();
+    authority(&mut app, ProjectHandler::Director, 0);
+    app.open_project_desk();
+    app.desk.select(Some(RowId::Lead("lead-a".into())));
+    app.key(key(KeyCode::Char(' ')));
+    app.key(key(KeyCode::Char('p')));
+    app.popup.deferred_slash = Some(crate::app::Submission::new(
+        "director".into(),
+        "/pending".into(),
+        demi_protocol::daemon::SendMode::Auto,
+        app.editor_revision,
+    ));
+    app.key(key(KeyCode::Char('s')));
+    assert!(app.desk.aside.is_empty());
+    assert_eq!(app.desk.selected(), Some(&RowId::Lead("lead-a".into())));
+    assert!(app.popup.deferred_slash.is_some());
+}
+
+#[test]
 fn set_aside_does_not_retarget_on_registry_or_desk_drift() {
     use crate::worker::Feed;
     use demi_protocol::daemon::Notification;

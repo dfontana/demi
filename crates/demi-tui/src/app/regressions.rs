@@ -6712,6 +6712,43 @@ fn clean_quit_does_not_require_a_review_for_running_or_attached_agents() {
 }
 
 #[test]
+fn quit_counts_changed_answers_and_exact_unconfirmed_checks_not_defaults() {
+    for local in ["default", "edited", "unconfirmed", "retired"] {
+        let mut app = app();
+        let who = AgentId::from("agent-a");
+        app.inbox.requests = vec![text_request("exact", "agent-a")];
+        app.clamp_inbox();
+        assert_eq!(app.inbox.editor.text(), "default-exact");
+        match local {
+            "edited" => app.inbox.editor.set_text("my local answer"),
+            "unconfirmed" | "retired" => {
+                app.answer_failed(
+                    who.clone(),
+                    "exact".into(),
+                    OperationError::Unconfirmed("lost receipt".into()),
+                );
+                if local == "retired" {
+                    app.close_inbox_request(
+                        &who,
+                        &"exact".into(),
+                        demi_protocol::interaction::CloseOutcome::Answered,
+                    );
+                }
+            }
+            _ => {}
+        }
+        type_text(&mut app, " q");
+        match local {
+            "edited" => assert!(screen(&mut app, 40, 22).contains("agent-a · answer")),
+            "unconfirmed" => {
+                assert!(screen(&mut app, 40, 22).contains("Local answer checks lost (1)."))
+            }
+            _ => assert!(app.quit && app.quit_confirmation.is_none(), "{local}"),
+        }
+    }
+}
+
+#[test]
 fn quit_confirmation_requires_a_visible_deliberate_q() {
     let mut app = nested_app();
     app.focus = Focus::Input;

@@ -1664,7 +1664,7 @@ impl App {
                         command_failed: false,
                         ..
                     }) => {
-                        self.notice(Severity::Info, format!("Pi still owns {name}'s writer. Rejoin with Space a a; quit Pi there to give it back."));
+                        self.notice(Severity::Info, format!("Rejoin with Space a a. Pi still owns {name}'s writer; quit Pi there to give it back."));
                     }
                     Ok(ActionOutput::Attach {
                         state,
