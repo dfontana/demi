@@ -3,7 +3,7 @@
 //! Looking, selecting, filtering and acknowledging progress do not write
 //! transcript folds or project receipts. Actual mutations cross their own
 //! command paths and are never inferred from a highlight.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
@@ -14,6 +14,7 @@ use demi_protocol::topics::AckUpdatesParams;
 use demi_render::theme;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
@@ -24,9 +25,12 @@ use super::host::{DeskWrite, DeskWriteResult};
 use super::inbox::{compact_tail, request_message};
 use super::message::RecoveryOrigin;
 use super::message::Severity;
+use super::surface;
 use super::{App, Focus, InputOwner, OperationError, OperationResult, scroll_into_view};
 use crate::worker::{Work, Worker};
 
+#[cfg(test)]
+mod compact_tests;
 mod project_start;
 #[cfg(test)]
 mod project_tests;
@@ -34,13 +38,17 @@ mod project_tests;
 mod tests;
 mod topics;
 mod updates;
+mod work_status;
 
-use demi_protocol::authority::{ProjectAuthority, ProjectHandler};
+#[cfg(test)]
+use demi_protocol::authority::ProjectAuthority;
+use demi_protocol::authority::ProjectHandler;
 
 pub(super) use project_start::project_draft_slash;
 pub(super) use topics::DraftScope;
 use topics::TopicId;
 use updates::AckKind;
+use work_status::{BranchWork, DeskWork, WorkSelection};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Page {
@@ -73,8 +81,33 @@ struct Row {
     id: RowId,
     title: String,
     right: String,
+    right_style: Style,
     subtitle: String,
     detail: String,
+    compact: Option<CompactRow>,
+}
+
+#[derive(Default)]
+struct CompactRow {
+    /// For each visible edge from the lead: is there a later sibling?
+    branch: Vec<bool>,
+    disclosure: &'static str,
+    handler: Option<HandlerBadge>,
+    draft: bool,
+    held: bool,
+    /// The selection has details not already apparent in its row.
+    extra_detail: bool,
+    /// Work state when an attention badge occupies the usual status column.
+    state: String,
+    /// Selected producer's process/turn context, separate from the cues below.
+    work_detail: Option<WorkSelection>,
+    wrap_cue: bool,
+}
+
+enum HandlerBadge {
+    Owner,
+    Director(AgentId),
+    Unknown,
 }
 
 impl Row {
@@ -84,16 +117,29 @@ impl Row {
         right: impl Into<String>,
         subtitle: impl Into<String>,
     ) -> Self {
+        let right_style = match id {
+            RowId::Decision(_) => theme::ACCENT.bold(),
+            RowId::Progress(..) => theme::ACCENT,
+            _ => theme::MUTED,
+        };
         Self {
             id,
             title: title.into(),
             right: right.into(),
+            right_style,
             subtitle: subtitle.into(),
             detail: String::new(),
+            compact: None,
         }
     }
 
-    fn with_detail(mut self, detail: String) -> Self {
+    fn with_badge_style(mut self, style: Style) -> Self {
+        self.right_style = style;
+        self
+    }
+
+    fn with_compact(mut self, compact: CompactRow, detail: String) -> Self {
+        self.compact = Some(compact);
         self.detail = detail;
         self
     }
@@ -123,17 +169,17 @@ enum Action {
 
 #[derive(Clone, PartialEq, Eq)]
 enum HandoffAction {
-    Take(ProjectAuthority),
-    Return(ProjectAuthority),
+    Take(super::direct::DirectScope),
+    Return(super::direct::DirectScope),
     Inspect,
 }
 
 impl HandoffAction {
-    fn label(&self) -> &'static str {
+    fn shortcut_and_verb(&self) -> (&'static str, &'static str) {
         match self {
-            Self::Take(_) => "d direct",
-            Self::Return(_) => "h Hand back",
-            Self::Inspect => "d handler",
+            Self::Take(_) => ("Space p h", "Take over"),
+            Self::Return(_) => ("Space p h", "Hand back"),
+            Self::Inspect => ("c", "Check handler"),
         }
     }
 }
@@ -305,8 +351,12 @@ impl App {
             .is_some_and(|row| row.lightweight_name_revision.is_none())
     }
 
+    pub(super) fn project_overview(&self) -> bool {
+        self.desk_is_open() && matches!(self.desk.page(), Some(Page::Overview(_)))
+    }
+
     pub(super) fn lightweight_overview(&self) -> bool {
-        self.desk_is_open()
+        self.project_overview()
             && matches!(self.desk.page(), Some(Page::Overview(lead)) if !self.project_accepts_director_discussion(lead))
     }
 
@@ -370,7 +420,9 @@ impl App {
     }
 
     pub(super) fn desk_location_label(&self) -> Option<String> {
-        if let Some(topic) = self.active_topic() {
+        if !self.desk_is_open()
+            && let Some(topic) = self.active_topic()
+        {
             return Some(topic.lead.as_ref().map_or_else(
                 || topic.subject.clone(),
                 |lead| format!("{} / {}", self.agent_name(lead), topic.subject),
@@ -511,6 +563,7 @@ impl App {
         self.leave_project_prompt_page();
         self.desk.pages.clear();
         self.desk.reset_render();
+        self.chat_header.clear_buttons();
         if let Some(focus) = self.desk.return_focus.take() {
             self.focus = focus;
         }
@@ -617,24 +670,37 @@ impl App {
 
     fn desk_project_rows(&self, page: &Page) -> Vec<Row> {
         let root = self.desk.root.as_ref();
-        if matches!(page, Page::Projects) && root.is_none() {
-            return self
-                .chat_rows()
-                .into_iter()
-                .filter(|r| r.root.is_none())
-                .filter_map(|r| {
-                    let (name, state) = self.desk_label(&r.row.id)?;
-                    Some(Row::new(
-                        RowId::Chat(r.row.id.clone()),
-                        name,
-                        state,
-                        "Unrooted chat",
-                    ))
-                })
-                .collect();
-        }
+        let tree = self.chat_rows();
+        let current = self.telemetry_current();
+        let owner_requests: HashSet<_> = self
+            .inbox
+            .requests
+            .iter()
+            .map(|request| &request.agent_id)
+            .collect();
+        let descendants = if current {
+            work_status::descendant_work(&tree, &owner_requests)
+        } else {
+            HashMap::new()
+        };
+        let branch_work = |id: &AgentId| descendants.get(id).copied().unwrap_or_default();
         let Some(root) = root else {
-            return Vec::new();
+            return if *page == Page::Projects {
+                tree.iter()
+                    .filter(|r| r.root.is_none())
+                    .map(|r| {
+                        self.compact_chat_row(
+                            r.row,
+                            Vec::new(),
+                            "Unrooted chat".into(),
+                            BranchWork::Clear,
+                            owner_requests.contains(&r.row.id),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         };
         let choose = *page == Page::ChooseCommand;
         let shelf = *page == Page::Aside;
@@ -647,19 +713,26 @@ impl App {
                 "Owner and director conversation",
             ));
         }
-        let tree = self.chat_rows();
+        // chat_rows is parent-first in natural sibling order. Record the last
+        // child on each *registered parent edge*, not the last row in a shared
+        // workspace, so guides continue across intervening subtrees.
+        let last_child: HashMap<_, _> = tree
+            .iter()
+            .filter(|member| member.root == Some(root))
+            .filter_map(|member| Some((member.row.parent_id.as_ref()?, &member.row.id)))
+            .collect();
+        let mut branch = Vec::new();
         let mut hidden = 0;
         for member in &tree {
             let row = member.row;
             if member.root.is_none() && !shelf && !choose {
-                if let Some((name, state)) = self.desk_label(&row.id) {
-                    rows.push(Row::new(
-                        RowId::Chat(row.id.clone()),
-                        name,
-                        state,
-                        "Unrooted chat",
-                    ));
-                }
+                rows.push(self.compact_chat_row(
+                    row,
+                    Vec::new(),
+                    "Unrooted chat".into(),
+                    BranchWork::Clear,
+                    owner_requests.contains(&row.id),
+                ));
                 continue;
             }
             if member.root != Some(root) || row.id == *root {
@@ -674,35 +747,31 @@ impl App {
                     && !shelf
                     && !filtered
                     && self.desk.expanded.contains(&lead)
-                    && let Some((name, state)) = self.desk_label(&row.id)
+                    && let Some(parent) = &row.parent_id
                 {
-                    rows.push(Row::new(
-                        RowId::Chat(row.id.clone()),
-                        format!("{}└ {name}", "  ".repeat(member.level.min(5) - 1)),
-                        state,
-                        row.parent_id
-                            .as_ref()
-                            .map(|parent| format!("Reports to {}", self.agent_name(parent)))
-                            .unwrap_or_default(),
+                    // Levels are relative to the director in chat_rows; a
+                    // lead is top-level in Desk, so its first child has one edge.
+                    branch.truncate(member.level.saturating_sub(2));
+                    branch.push(last_child.get(parent).is_some_and(|last| *last != &row.id));
+                    rows.push(self.compact_chat_row(
+                        row,
+                        branch.clone(),
+                        format!("Reports to {}", self.agent_name(parent)),
+                        branch_work(&row.id),
+                        owner_requests.contains(&row.id),
                     ));
                 }
                 continue;
             }
+            branch.clear();
             if filtered {
                 hidden += 1;
             }
             if (shelf && !self.desk.aside.contains(&lead)) || (!choose && !shelf && filtered) {
                 continue;
             }
-            let Some((name, state)) = self.desk_label(&row.id) else {
-                continue;
-            };
-            let disclosure = if !choose
-                && !shelf
-                && tree
-                    .iter()
-                    .any(|worker| worker.row.parent_id.as_ref() == Some(&lead))
-            {
+            let name = self.desk_agent_label(&row.id, 24);
+            let disclosure = if !choose && !shelf && last_child.contains_key(&lead) {
                 if self.desk.expanded.contains(&lead) {
                     "▾ "
                 } else {
@@ -714,60 +783,91 @@ impl App {
             let needs = self.desk_branch_needs_owner(root, &lead);
             let update = self.desk_latest_update(&lead);
             let gap = self.project_history_incomplete(&lead);
-            let right = match (needs, update.is_some(), gap) {
+            let has_update = update.is_some();
+            let work = self.desk_work_status(row, branch_work(&row.id), needs || has_update || gap);
+            let right = match (needs, has_update, gap) {
                 (true, true, _) => "Inbox · Update",
                 (true, false, _) => "Inbox",
                 (false, true, _) => "Update",
                 (false, false, true) => "History gap",
-                _ => &state,
+                _ => &work.label,
             };
             // Don't hide the gap when this row also carries decision or
-            // progress cues. Keep the handler at the front of the detail.
-            let right = if gap && (needs || update.is_some()) {
+            // progress cues.
+            let right = if gap && (needs || has_update) {
                 format!("{right} !")
             } else {
                 right.to_owned()
             };
-            let mut detail = self.desk_handler(&lead);
-            if let Some(stage) = self.lightweight_stage_label(&lead) {
-                detail = format!("{stage} · {detail}");
-            }
-            if self.desk_chat_draft_present(&lead) {
+            let lead_draft = self.desk_chat_draft_present(&lead);
+            let topic_draft = self.desk_topic_drafts_present(&lead);
+            let handler = self.desk_handler_badge(&lead);
+            let mut detail = self.desk_handler_detail(&lead, &handler);
+            if lead_draft {
                 detail.push_str(" · Lead draft held");
             }
-            if self.desk_topic_drafts_present(&lead) {
+            if topic_draft {
                 detail.push_str(" · Topic draft held");
+            }
+            if row.held > 0 {
+                detail.push_str(&format!(" · {} held", row.held));
             }
             if gap {
                 detail.push_str(" · History incomplete");
             }
+            let stage = self.lightweight_stage_label(&lead);
+            if let Some(stage) = stage {
+                detail.push_str(" · ");
+                detail.push_str(stage);
+            }
+            let work_detail = work.selection(row);
+            let emphasis = work.emphasis();
+            let state = if right != work.label && (emphasis || row.lifecycle != Lifecycle::Running)
+            {
+                work.label.clone()
+            } else {
+                work.qualifier(row)
+            };
+            let wrap_cue = !needs && !has_update && work.workspace_cue.is_some();
             let cue = self
                 .desk_branch_request(root, &lead)
                 .map(desk_request_cue)
                 .or_else(|| needs.then(|| "Open request · check Inbox".into()))
                 .or(update)
+                .or(work.workspace_cue)
                 .or_else(|| {
                     row.last_activity
                         .as_ref()
                         .map(|last| preview_line(&last.summary))
                 })
                 .filter(|cue| !cue.is_empty() && cue != &right);
-            // The badge and the lifecycle describe different things. Retain
-            // a non-running state ahead of the excerpt, not in place of the
-            // handler or draft cues on narrow screens.
-            let cue = if right != state && row.lifecycle != Lifecycle::Running {
-                Some(cue.map_or_else(|| state.clone(), |cue| format!("{state} · {cue}")))
-            } else {
-                cue
-            };
             rows.push(
-                Row::new(
-                    RowId::Lead(lead),
-                    format!("{disclosure}{name}"),
-                    right,
-                    cue.clone().unwrap_or_else(|| detail.clone()),
-                )
-                .with_detail(if cue.is_some() { detail } else { String::new() }),
+                Row::new(RowId::Lead(lead), name, right, cue.unwrap_or_default())
+                    .with_badge_style(if needs || gap || (emphasis && !has_update) {
+                        surface::CONSEQUENCE
+                    } else if has_update {
+                        theme::ACCENT
+                    } else {
+                        theme::MUTED
+                    })
+                    .with_compact(
+                        CompactRow {
+                            disclosure,
+                            handler: Some(handler),
+                            draft: lead_draft || topic_draft,
+                            held: row.held > 0,
+                            extra_detail: lead_draft
+                                || topic_draft
+                                || row.held > 0
+                                || gap
+                                || stage.is_some(),
+                            state,
+                            work_detail,
+                            wrap_cue,
+                            ..CompactRow::default()
+                        },
+                        detail,
+                    ),
             );
         }
         let aside = self
@@ -788,6 +888,87 @@ impl App {
             rows.extend(self.director_topic_rows(None));
         }
         rows
+    }
+
+    fn desk_work_status(
+        &self,
+        row: &AgentRow,
+        branch_work: BranchWork,
+        attention: bool,
+    ) -> DeskWork {
+        let current = self.telemetry_current();
+        DeskWork::from_row(
+            row,
+            branch_work,
+            current,
+            self.authoritative_snapshot_received && !current,
+            attention,
+        )
+    }
+
+    fn compact_chat_row(
+        &self,
+        row: &AgentRow,
+        branch: Vec<bool>,
+        detail: String,
+        branch_work: BranchWork,
+        owner_request: bool,
+    ) -> Row {
+        let needs = row.open_requests > 0 || owner_request;
+        let work = self.desk_work_status(row, branch_work, needs);
+        let work_detail = work.selection(row);
+        let emphasis = work.emphasis();
+        let state = if needs {
+            work.label.clone()
+        } else {
+            work.qualifier(row)
+        };
+        let wrap_cue = !needs && work.workspace_cue.is_some();
+        let draft = self.desk_chat_draft_present(&row.id);
+        let held = row.held > 0;
+        let mut detail = detail;
+        if draft {
+            detail.push_str(" · Draft held");
+        }
+        if held {
+            detail.push_str(&format!(" · {} held", row.held));
+        }
+        Row::new(
+            RowId::Chat(row.id.clone()),
+            self.desk_agent_label(&row.id, 24),
+            if needs { "Inbox" } else { &work.label },
+            self.inbox
+                .requests
+                .iter()
+                .find(|request| request.agent_id == row.id)
+                .map(desk_request_cue)
+                .or_else(|| needs.then(|| "Open request · check Inbox".into()))
+                .or(work.workspace_cue)
+                .or_else(|| {
+                    row.last_activity
+                        .as_ref()
+                        .map(|last| preview_line(&last.summary))
+                })
+                .unwrap_or_default(),
+        )
+        .with_badge_style(if needs || emphasis {
+            surface::CONSEQUENCE
+        } else {
+            theme::MUTED
+        })
+        .with_compact(
+            CompactRow {
+                branch,
+                draft,
+                held,
+                extra_detail: draft || held,
+                state,
+                work_detail,
+                wrap_cue,
+                ..CompactRow::default()
+            },
+            detail,
+        )
     }
 
     fn desk_rows(&self) -> Vec<Row> {
@@ -820,6 +1001,12 @@ impl App {
                     }
                     if self.desk_chat_draft_present(lead) {
                         context.push_str(" · Draft held");
+                    }
+                    if row.held > 0 {
+                        context.push_str(&format!(" · {} held", row.held));
+                    }
+                    if self.project_history_incomplete(lead) {
+                        context.push_str(" · History incomplete");
                     }
                     rows.push(Row::new(
                         RowId::Chat(lead.clone()),
@@ -993,9 +1180,9 @@ impl App {
                 self.look_at_project_lead()
             }
             Action::Handoff(lead, intent)
-                if self.desk_handoff_action(&lead) == Some(intent.clone()) =>
+                if self.drain_feed() && self.desk_handoff_action(&lead) == Some(intent.clone()) =>
             {
-                self.open_desk_handoff(&lead)
+                self.open_desk_handoff(intent)
             }
             Action::NewTopic(lead) if self.desk_context_target().as_ref() == Some(&lead) => {
                 self.new_project_topic()
@@ -1108,9 +1295,18 @@ impl App {
                 KeyCode::Char('r') if self.project_rename_target().is_some() => {
                     self.open_project_rename()
                 }
-                KeyCode::Char('d' | 'h') if matches!(self.desk.page(), Some(Page::Overview(_))) => {
-                    if let Some(lead) = self.desk_context_target() {
-                        self.open_desk_handoff(&lead);
+                KeyCode::Char('c') if matches!(self.desk.page(), Some(Page::Overview(_))) => {
+                    let target = self.desk_context_target();
+                    let action = self.desk.hits.iter().find_map(|hit| match &hit.action {
+                        Action::Handoff(lead, HandoffAction::Inspect)
+                            if Some(lead) == target.as_ref() =>
+                        {
+                            Some(hit.action.clone())
+                        }
+                        _ => None,
+                    });
+                    if let Some(action) = action {
+                        self.activate_desk_action(action);
                     }
                 }
                 KeyCode::Char('a') => {
@@ -1198,7 +1394,12 @@ impl App {
         }
     }
 
-    pub(super) fn draw_project_desk(&mut self, frame: &mut Frame<'_>, mut area: Rect) {
+    pub(super) fn draw_project_desk(
+        &mut self,
+        frame: &mut Frame<'_>,
+        mut area: Rect,
+        has_navigation: bool,
+    ) {
         frame.render_widget(Clear, area);
         self.hit_rects.transcript_hidden = true;
         self.desk.pane = area;
@@ -1223,14 +1424,57 @@ impl App {
             Page::NewProject => "New project".into(),
             Page::RenameProject(..) => "Rename project".into(),
         };
-        let top = take_rows(&mut area, 1);
-        self.desk_line(frame, top, &title, "Esc back", false, Some(Action::Back));
-        if area.height >= 10 {
-            let rule = take_rows(&mut area, 1);
-            frame.render_widget(
-                Paragraph::new("─".repeat(rule.width as usize)).style(theme::MUTED),
-                rule,
-            );
+        let standalone_heading = !has_navigation || !matches!(page, Page::Projects);
+        if standalone_heading {
+            let mut heading = take_rows(&mut area, 1);
+            let back = surface::action("Esc", "back", theme::MUTED);
+            if usize::from(heading.width) > title.width().min(10) + back.width() {
+                let back_area = Rect::new(
+                    heading.right() - back.width() as u16,
+                    heading.y,
+                    back.width() as u16,
+                    1,
+                );
+                heading.width -= back_area.width + 1;
+                surface::draw_row(frame, back_area, back);
+                self.desk.hits.push(Hit {
+                    area: back_area,
+                    action: Action::Back,
+                });
+            }
+            surface::draw_row(frame, heading, surface::title(&title, theme::ACCENT));
+        }
+        if standalone_heading && area.height >= 10 {
+            let deck = take_rows(&mut area, 1);
+            let (label, scope) = match &page {
+                Page::Projects => (
+                    "General & projects",
+                    self.desk
+                        .root
+                        .as_ref()
+                        .map(|root| self.desk_agent_label(root, 20)),
+                ),
+                Page::Overview(lead) => ("Project", Some(self.desk_handler(lead))),
+                Page::Aside => ("Work continues", None),
+                Page::Updates | Page::Progress(..) => (
+                    "Project activity",
+                    self.desk
+                        .root
+                        .as_ref()
+                        .map(|root| self.desk_agent_label(root, 20)),
+                ),
+                Page::ChooseCommand => ("Only this director’s projects", None),
+                Page::NewTopic(..) | Page::RenameTopic(..) => {
+                    ("Discussion with the director", None)
+                }
+                Page::NewProject | Page::RenameProject(..) => ("Project details", None),
+            };
+            let mut spans = vec![Span::styled(label, theme::MUTED)];
+            if let Some(scope) = scope {
+                spans.push(Span::styled(" · ", theme::MUTED));
+                spans.push(surface::literal(&scope, surface::CONSEQUENCE));
+            }
+            surface::draw_row(frame, deck, Line::from(spans));
         }
         let foot_height = u16::from(area.height >= 4 && !matches!(page, Page::NewProject));
         let draft = self.painted_chat_draft();
@@ -1284,89 +1528,8 @@ impl App {
         }
         if !area.is_empty() {
             match &page {
-                Page::Overview(lead) => {
-                    let third = area.width / 3;
-                    let intent = self.desk_handoff_action(lead);
-                    let label = intent.as_ref().map_or("", HandoffAction::label);
-                    self.desk_line(
-                        frame,
-                        Rect::new(area.x, area.y, third, 1),
-                        "l lead",
-                        "",
-                        false,
-                        Some(Action::Lead(lead.clone())),
-                    );
-                    if self.project_accepts_director_discussion(lead) {
-                        self.desk_line(
-                            frame,
-                            Rect::new(area.x + third, area.y, third, 1),
-                            if self.local_topic_has_text(Some(lead)) {
-                                "n resume"
-                            } else {
-                                "n topic"
-                            },
-                            "",
-                            false,
-                            Some(Action::NewTopic(lead.clone())),
-                        );
-                    }
-                    self.desk_line(
-                        frame,
-                        Rect::new(area.x + 2 * third, area.y, area.width - 2 * third, 1),
-                        label,
-                        "",
-                        false,
-                        intent.map(|intent| Action::Handoff(lead.clone(), intent)),
-                    );
-                }
-                Page::Projects => {
-                    if let Some(root) = self
-                        .desk
-                        .root
-                        .clone()
-                        .filter(|_| self.lightweight_project_available())
-                        && area.width >= 22
-                    {
-                        let action = self.project_prompt_entry_label(&root);
-                        let split = area.width - 8;
-                        let action_width = if area.width >= 42 { split - 12 } else { split };
-                        self.desk_line(
-                            frame,
-                            Rect::new(area.x, area.y, action_width, 1),
-                            action,
-                            "",
-                            false,
-                            Some(Action::NewProject(root)),
-                        );
-                        if action_width < split {
-                            self.desk_line(
-                                frame,
-                                Rect::new(area.x + action_width + 1, area.y, 10, 1),
-                                "Enter open",
-                                "",
-                                false,
-                                None,
-                            );
-                        }
-                        self.desk_line(
-                            frame,
-                            Rect::new(area.x + split + 1, area.y, 7, 1),
-                            "Updates",
-                            "",
-                            false,
-                            Some(Action::Updates),
-                        );
-                    } else {
-                        self.desk_line(
-                            frame,
-                            area,
-                            "↑↓ move · Enter open · ←→ tree",
-                            "Updates",
-                            false,
-                            Some(Action::Updates),
-                        );
-                    }
-                }
+                Page::Overview(lead) => self.draw_overview_controls(frame, area, lead),
+                Page::Projects => self.draw_project_controls(frame, area, standalone_heading),
                 Page::Updates | Page::Progress(_, _) => {
                     self.draw_desk_update_footer(frame, area, &page, excerpt_painted);
                 }
@@ -1387,6 +1550,104 @@ impl App {
             .is_some_and(|press| !self.desk.hits.contains(press))
         {
             self.desk.press = None;
+        }
+    }
+
+    fn draw_project_controls(
+        &mut self,
+        frame: &mut Frame<'_>,
+        mut area: Rect,
+        back_in_heading: bool,
+    ) {
+        // Place Back and Updates at stable right-edge positions; only publish
+        // clicks for labels that fit. No second copy of the shell key legend.
+        for (label, action, style) in [
+            (
+                if area.width >= 48 { "Esc back" } else { "Esc" },
+                (!back_in_heading).then_some(Action::Back),
+                theme::MUTED.bold(),
+            ),
+            ("Updates", Some(Action::Updates), theme::ACCENT),
+        ] {
+            let Some(action) = action else { continue };
+            let width = label.width() as u16;
+            if width <= area.width {
+                let at = Rect::new(area.right() - width, area.y, width, 1);
+                surface::draw_row(frame, at, Line::styled(label, style));
+                self.desk.hits.push(Hit { area: at, action });
+                area.width = area.width.saturating_sub(width + 2);
+            }
+        }
+        if let Some(root) = self
+            .desk
+            .root
+            .clone()
+            .filter(|_| self.lightweight_project_available())
+            && let Some((key, verb)) = self.project_prompt_entry_label(&root).split_once(' ')
+        {
+            let line = surface::action(key, verb, theme::ACCENT);
+            if line.width() <= usize::from(area.width) {
+                let at = Rect::new(area.x, area.y, line.width() as u16, 1);
+                surface::draw_row(frame, at, line);
+                self.desk.hits.push(Hit {
+                    area: at,
+                    action: Action::NewProject(root),
+                });
+                let used = area.width.min(at.width + 2);
+                area.x += used;
+                area.width -= used;
+            }
+        }
+        let hint = surface::action("Enter", "open", theme::MUTED);
+        if hint.width() <= usize::from(area.width) {
+            surface::draw_row(frame, area, hint);
+        }
+    }
+
+    fn draw_overview_controls(&mut self, frame: &mut Frame<'_>, mut area: Rect, lead: &AgentId) {
+        // A consent verb gets its actual width, not a third of the terminal.
+        // Never turn an ellipsized handback label into a mouse action.
+        if let Some(intent) = self.desk_handoff_action(lead) {
+            let (key, verb) = intent.shortcut_and_verb();
+            let line = surface::action(key, verb, theme::ACCENT);
+            if usize::from(area.width) >= line.width() {
+                let at = Rect::new(
+                    area.right() - line.width() as u16,
+                    area.y,
+                    line.width() as u16,
+                    1,
+                );
+                surface::draw_row(frame, at, line);
+                self.desk.hits.push(Hit {
+                    area: at,
+                    action: Action::Handoff(lead.clone(), intent),
+                });
+                area.width = area.width.saturating_sub(at.width + 2);
+            }
+        }
+        for (key, verb, action) in [
+            ("l", "lead", Some(Action::Lead(lead.clone()))),
+            (
+                "n",
+                if self.local_topic_has_text(Some(lead)) {
+                    "resume"
+                } else {
+                    "topic"
+                },
+                self.project_accepts_director_discussion(lead)
+                    .then(|| Action::NewTopic(lead.clone())),
+            ),
+        ] {
+            let Some(action) = action else { continue };
+            let line = surface::action(key, verb, theme::ACCENT);
+            if usize::from(area.width) >= line.width() {
+                let at = Rect::new(area.x, area.y, line.width() as u16, 1);
+                surface::draw_row(frame, at, line);
+                self.desk.hits.push(Hit { area: at, action });
+                let used = area.width.min(at.width + 2);
+                area.x += used;
+                area.width -= used;
+            }
         }
     }
 
@@ -1436,15 +1697,12 @@ impl App {
                 false,
                 None,
             );
-            if area.height >= 8 {
-                let handler = self.desk_handler(lead);
-                self.desk_line(frame, take_rows(&mut area, 1), &handler, "", false, None);
-            }
             if area.height >= 10 {
                 take_rows(&mut area, 1);
             }
         }
         let rows = self.desk_rows();
+        let compact_list = matches!(page, Page::Projects | Page::Aside | Page::ChooseCommand);
         let index = match self.desk.selected() {
             Some(id) => rows.iter().position(|row| &row.id == id),
             None => {
@@ -1454,24 +1712,64 @@ impl App {
                 (!rows.is_empty()).then_some(0)
             }
         };
-        let selected_summary = area.height >= 9
-            && matches!(page, Page::Projects | Page::Overview(_))
-            && index.is_some_and(|i| !matches!(rows[i].id, RowId::General(_) | RowId::Aside));
-        let summary_area = if selected_summary {
-            area.height -= 2;
-            Rect::new(area.x, area.bottom() + 1, area.width, 1)
-        } else {
-            Rect::default()
-        };
-        let row_height = if area.width < 80
-            && rows.iter().any(|row| !row.detail.is_empty())
-            && rows.len().saturating_mul(3) <= area.height as usize
-        {
-            3
-        } else if area.height >= 5 {
-            2
-        } else {
+        let summary = index.filter(|_| area.height >= 9).map(|i| &rows[i]);
+        let (show_detail, show_cue) = summary.map_or((false, false), |row| {
+            if compact_list {
+                (
+                    row.compact
+                        .as_ref()
+                        .is_some_and(|compact| compact.extra_detail),
+                    !row.subtitle.is_empty() && !matches!(row.id, RowId::General(_)),
+                )
+            } else {
+                (false, matches!(page, Page::Overview(_)))
+            }
+        });
+        let work_detail = summary.and_then(|row| {
+            let detail = row.compact.as_ref()?.work_detail.as_ref()?;
+            let (RowId::Lead(id) | RowId::Chat(id)) = &row.id else {
+                return None;
+            };
+            let width = usize::from(area.width);
+            let name_width = width.saturating_sub(detail.state.width() + 3);
+            let mut state = Line::from(vec![
+                surface::literal(&self.desk_agent_label(id, name_width), surface::CONSEQUENCE),
+                Span::styled(" · ", theme::MUTED),
+                surface::literal(&detail.state, surface::CONSEQUENCE),
+            ]);
+            if let Some(turn) = &detail.turn {
+                let turn = surface::literal(turn, surface::CONSEQUENCE);
+                if state.width() + 3 + turn.width() <= width {
+                    state
+                        .spans
+                        .extend([Span::styled(" · ", theme::MUTED), turn]);
+                } else {
+                    return Some(vec![state, Line::from(turn)]);
+                }
+            }
+            Some(vec![state])
+        });
+        let work_height = work_detail
+            .as_ref()
+            .map_or(0, |rows| rows.len().min(2) as u16);
+        let wrapped_cue = summary
+            .filter(|row| show_cue && row.compact.as_ref().is_some_and(|compact| compact.wrap_cue))
+            .map(|row| {
+                surface::rows(
+                    [Line::from(surface::literal(&row.subtitle, theme::MUTED))],
+                    area.width,
+                )
+            });
+        let cue_height = wrapped_cue
+            .as_ref()
+            .map_or(u16::from(show_cue), |rows| rows.len().min(2) as u16);
+        let summary_height = work_height + u16::from(show_detail) + cue_height;
+        area.height -= summary_height;
+        let summary_area = Rect::new(area.x, area.bottom(), area.width, summary_height);
+        let row_height = if compact_list || area.height < 5 {
             1
+        } else {
+            2
         };
         let capacity = usize::from(area.height / row_height);
         if capacity == 0 {
@@ -1490,15 +1788,22 @@ impl App {
             let at = take_rows(&mut area, row_height);
             let selected = index == Some(i);
             self.desk.selection_visible |= selected;
-            let title = format!("{} {}", if selected { "›" } else { " " }, row.title);
-            self.desk_line(
-                frame,
-                Rect::new(at.x, at.y, at.width, 1),
-                &title,
-                &row.right,
-                selected,
-                None,
-            );
+            let head = Rect::new(at.x, at.y, at.width, 1);
+            if let Some(compact) = &row.compact {
+                self.draw_compact_desk_row(frame, head, row, compact, selected);
+            } else {
+                let title = format!("{} {}", if selected { "›" } else { " " }, row.title);
+                let (line, _) = desk_columns(head.width, &title, &row.right, row.right_style);
+                draw_desk_note(
+                    frame,
+                    head,
+                    if selected {
+                        line.style(theme::HIGHLIGHT_BOLD)
+                    } else {
+                        line
+                    },
+                );
+            }
             if row_height > 1 && !row.subtitle.is_empty() {
                 let line = Line::styled(
                     format!("   {}", row.subtitle),
@@ -1508,26 +1813,7 @@ impl App {
                         theme::MUTED
                     },
                 );
-                let line = if row_height == 2 && at.width >= 80 && !row.detail.is_empty() {
-                    let cue = demi_render::wrap::truncate(line, at.width as usize * 3 / 5);
-                    Line::from(
-                        [
-                            cue.spans,
-                            vec![Span::styled(format!("  ·  {}", row.detail), theme::MUTED)],
-                        ]
-                        .concat(),
-                    )
-                } else {
-                    line
-                };
                 draw_desk_note(frame, Rect::new(at.x, at.y + 1, at.width, 1), line);
-            }
-            if row_height > 2 && !row.detail.is_empty() {
-                draw_desk_note(
-                    frame,
-                    Rect::new(at.x, at.y + 2, at.width, 1),
-                    Line::styled(format!("   {}", row.detail), theme::MUTED),
-                );
             }
             self.desk.hits.push(Hit {
                 area: at,
@@ -1540,6 +1826,8 @@ impl App {
         {
             let row = &rows[i];
             let action = match row.id {
+                RowId::Lead(_) if *page == Page::Aside => "Enter bring back",
+                RowId::Lead(_) if *page == Page::ChooseCommand => "Enter actions",
                 RowId::Lead(_) => "Enter overview",
                 RowId::Topic(_) if self.can_rename_selected_topic() => "Enter open · r rename",
                 RowId::Topic(_) if row.right == "Read only" => "Enter read history",
@@ -1552,12 +1840,31 @@ impl App {
                 RowId::Chat(_) => "Enter view chat",
                 _ => "Enter open",
             };
-            let context = if row_height == 2 && summary_area.width < 80 {
-                row.detail.as_str()
-            } else {
-                ""
-            };
-            self.desk_line(frame, summary_area, action, context, false, None);
+            let mut summary_area = summary_area;
+            if let Some(detail) = work_detail {
+                frame.render_widget(
+                    Paragraph::new(detail),
+                    take_rows(&mut summary_area, work_height),
+                );
+            }
+            if show_detail {
+                draw_desk_note(
+                    frame,
+                    take_rows(&mut summary_area, 1),
+                    Line::from(surface::literal(&row.detail, surface::CONSEQUENCE)),
+                );
+            }
+            if let Some(cue) = wrapped_cue {
+                frame.render_widget(Paragraph::new(cue), summary_area);
+            } else if show_cue && let Some((key, verb)) = action.split_once(' ') {
+                let action = surface::action(key, verb, theme::ACCENT);
+                let line = if compact_list && !row.subtitle.is_empty() {
+                    Line::from(surface::literal(&row.subtitle, theme::MUTED))
+                } else {
+                    action
+                };
+                draw_desk_note(frame, summary_area, line);
+            }
         }
         if rows.is_empty() && !area.is_empty() {
             let empty = match page {
@@ -1569,6 +1876,113 @@ impl App {
             };
             frame.render_widget(Paragraph::new(empty).style(theme::MUTED), area);
         }
+    }
+
+    fn draw_compact_desk_row(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        row: &Row,
+        compact: &CompactRow,
+        selected: bool,
+    ) {
+        let width = usize::from(area.width);
+        let right = if row.right.width() <= width / 2 {
+            &row.right
+        } else {
+            ""
+        };
+        let marker = if selected { "› " } else { "  " };
+        let room =
+            width.saturating_sub(marker.width() + right.width() + usize::from(!right.is_empty()));
+        let title_floor = row.title.width().min(8);
+        // Lead disclosures already occupy two cells. Indent the first child
+        // beyond that disclosure so its *name*, not just its branch mark,
+        // sits farther right than the parent's name.
+        let indent = if compact.branch.is_empty() { "" } else { "  " };
+        let branch = desk_branch_prefix(
+            &compact.branch,
+            room.saturating_sub(title_floor + indent.width())
+                .min(width / 4),
+        );
+        let branch = format!("{indent}{branch}");
+        let room = room.saturating_sub(branch.width() + compact.disclosure.width());
+        let mut spare = room.saturating_sub(title_floor);
+        let mut cues = String::new();
+        for (on, symbol) in [(compact.draft, '✎'), (compact.held, '⏸')] {
+            let w = 1 + unicode_width::UnicodeWidthChar::width(symbol).unwrap_or(0);
+            if on && spare >= w {
+                cues.push(' ');
+                cues.push(symbol);
+                spare -= w;
+            }
+        }
+        // Make room for a short inline handler and a separate attention
+        // qualifier when possible. Never spend the handler minimum on the
+        // qualifier: scope and status are different facts.
+        let handler_min = match compact.handler {
+            Some(HandlerBadge::Owner | HandlerBadge::Director(_)) => 6,
+            Some(HandlerBadge::Unknown) => 4,
+            None => 0,
+        };
+        let state = if !right.is_empty()
+            && !compact.state.is_empty()
+            && compact.state.width() + 3 + handler_min <= spare
+        {
+            format!("{} · ", compact.state)
+        } else {
+            String::new()
+        };
+        let handler_width = spare
+            .saturating_sub(state.width())
+            .saturating_sub(3)
+            .min(if width >= 54 { 18 } else { 12 });
+        let (handler, handler_style) = match &compact.handler {
+            Some(HandlerBadge::Owner) if handler_width >= 3 => ("You".to_owned(), theme::OWNER),
+            Some(HandlerBadge::Director(id)) if handler_width > 0 => {
+                (self.desk_agent_label(id, handler_width), theme::OK)
+            }
+            Some(HandlerBadge::Unknown) if handler_width > 0 => {
+                ("?".to_owned(), surface::CONSEQUENCE)
+            }
+            _ => (String::new(), Style::default()),
+        };
+        let handler = if handler.is_empty() {
+            handler
+        } else {
+            format!(" · {handler}")
+        };
+
+        let id = match &row.id {
+            RowId::Lead(id) | RowId::Chat(id) => id,
+            _ => return,
+        };
+        let name = self.desk_agent_label(
+            id,
+            room.saturating_sub(cues.width() + handler.width() + state.width()),
+        );
+        let gap = room
+            .saturating_sub(name.width() + handler.width() + cues.width() + state.width())
+            + usize::from(!right.is_empty());
+        let identity = if selected {
+            theme::HIGHLIGHT_BOLD
+        } else if matches!(row.id, RowId::Lead(_)) {
+            surface::CONSEQUENCE
+        } else {
+            Style::default()
+        };
+        let line = Line::from(vec![
+            Span::styled(marker, theme::OWNER),
+            Span::styled(branch, theme::MUTED),
+            Span::styled(compact.disclosure, theme::ACCENT),
+            Span::styled(name, identity),
+            Span::styled(handler, handler_style),
+            Span::styled(cues, theme::MUTED),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(state, surface::CONSEQUENCE),
+            Span::styled(right.to_owned(), row.right_style),
+        ]);
+        draw_desk_note(frame, area, line);
     }
 
     /// Two columns with deterministic clipping. Keep an important right
@@ -1585,25 +1999,7 @@ impl App {
         if area.is_empty() {
             return;
         }
-        let width = usize::from(area.width);
-        let right = if right.width() <= width / 2 {
-            right
-        } else {
-            ""
-        };
-        let left_width = width.saturating_sub(right.width() + usize::from(!right.is_empty()));
-        let left = super::desk::clip(left, left_width);
-        let gap = width.saturating_sub(left.width() + right.width());
-        let badge = match right.strip_suffix(" !").unwrap_or(right) {
-            "Inbox · Update" | "Inbox" | "Decision" => theme::ATTENTION,
-            "Update" => theme::ACCENT,
-            _ => theme::MUTED,
-        };
-        let line = Line::from(vec![
-            Span::raw(left),
-            Span::raw(" ".repeat(gap)),
-            Span::styled(right, badge),
-        ]);
+        let (line, right_width) = desk_columns(area.width, left, right, theme::MUTED);
         frame.render_widget(
             Paragraph::new(if selected {
                 line.style(theme::HIGHLIGHT_BOLD)
@@ -1615,13 +2011,13 @@ impl App {
         if let Some(action) = action {
             // A split label is two actions only when explicitly modeled by
             // the caller. Limit the active region to the actual label.
-            let hit = if right.is_empty() {
+            let hit = if right_width == 0 {
                 area
             } else {
                 Rect::new(
-                    area.right().saturating_sub(right.width() as u16),
+                    area.right().saturating_sub(right_width),
                     area.y,
-                    right.width() as u16,
+                    right_width,
                     1,
                 )
             };
@@ -1683,13 +2079,27 @@ impl App {
             .map(|worker| worker.id.clone())
     }
 
-    fn desk_handler(&self, id: &AgentId) -> String {
+    fn desk_handler_badge(&self, id: &AgentId) -> HandlerBadge {
         match self.direct_ready_authority(id) {
             Some(a) if a.handler == ProjectHandler::Director => {
-                format!("{} handling", self.desk_agent_label(&a.director_id, 21))
+                HandlerBadge::Director(a.director_id)
             }
-            Some(_) => "You handling".into(),
-            None => self
+            Some(_) => HandlerBadge::Owner,
+            None => HandlerBadge::Unknown,
+        }
+    }
+
+    fn desk_handler(&self, id: &AgentId) -> String {
+        self.desk_handler_detail(id, &self.desk_handler_badge(id))
+    }
+
+    fn desk_handler_detail(&self, id: &AgentId, badge: &HandlerBadge) -> String {
+        match badge {
+            HandlerBadge::Director(director) => {
+                format!("{} handling", self.desk_agent_label(director, 21))
+            }
+            HandlerBadge::Owner => "You handling".into(),
+            HandlerBadge::Unknown => self
                 .direct_handler_label(id)
                 .unwrap_or("Handler unverified")
                 .into(),
@@ -1740,28 +2150,74 @@ impl App {
         if self.desk_project_target().as_ref() != Some(lead) {
             return None;
         }
-        let authority = self.direct_ready_authority(lead);
-        Some(match authority {
-            Some(a) if self.can_work_directly() => HandoffAction::Take(a),
-            Some(a) if self.can_hand_back() => HandoffAction::Return(a),
+        Some(match self.direct_scope_for(lead) {
+            Some(scope) if scope.before.handler == ProjectHandler::Director => {
+                HandoffAction::Take(scope)
+            }
+            Some(scope) => HandoffAction::Return(scope),
             _ => HandoffAction::Inspect,
         })
     }
-    fn open_desk_handoff(&mut self, lead: &AgentId) {
-        if self.desk_project_target().as_ref() != Some(lead) {
-            return;
-        }
-        if self.can_work_directly() {
-            self.open_work_directly();
-        } else if self.can_hand_back() {
-            self.open_hand_back();
-        } else {
-            self.open_direct_details();
+    fn open_desk_handoff(&mut self, action: HandoffAction) {
+        match action {
+            HandoffAction::Take(scope) | HandoffAction::Return(scope) => {
+                self.begin_project_toggle(scope)
+            }
+            HandoffAction::Inspect => self.open_direct_details(),
         }
     }
     fn open_desk_decision(&mut self, id: &RequestId) -> bool {
         self.open_request_by_id(id)
     }
+}
+
+fn desk_columns(width: u16, left: &str, right: &str, style: Style) -> (Line<'static>, u16) {
+    let width = usize::from(width);
+    let right = if right.width() <= width / 2 {
+        right
+    } else {
+        ""
+    };
+    let right_width = right.width();
+    let left = clip(
+        left,
+        width.saturating_sub(right_width + usize::from(right_width > 0)),
+    );
+    let gap = width.saturating_sub(left.width() + right_width);
+    (
+        Line::from(vec![
+            Span::raw(left),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(right.to_owned(), style),
+        ]),
+        right_width as u16,
+    )
+}
+
+fn desk_branch_prefix(branch: &[bool], width: usize) -> String {
+    let Some((&has_next, ancestors)) = branch.split_last() else {
+        return String::new();
+    };
+    let mut prefix = String::new();
+    if width == 0 {
+        return prefix;
+    }
+    let keep = width.saturating_sub(2) / 2;
+    let omitted = ancestors.len().saturating_sub(keep);
+    let start = if omitted > 0 && width >= 4 {
+        prefix.push_str("… ");
+        omitted + 1
+    } else {
+        omitted
+    };
+    for &continues in &ancestors[start..] {
+        prefix.push_str(if continues { "│ " } else { "  " });
+    }
+    prefix.push(if has_next { '├' } else { '└' });
+    if width >= 2 {
+        prefix.push(' ');
+    }
+    prefix
 }
 
 fn draw_desk_note(frame: &mut Frame<'_>, area: Rect, line: Line<'static>) {

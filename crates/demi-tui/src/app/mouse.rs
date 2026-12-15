@@ -45,7 +45,7 @@ impl App {
                     }
                 }
             }
-            InputOwner::Direct => self.direct_paste(text),
+            InputOwner::Direct => {}
             InputOwner::Picker => {
                 self.sync_editor_agent();
                 self.paste_model_picker_query(text);
@@ -141,6 +141,7 @@ impl App {
                     && let Some(leader) = &mut self.leader
                 {
                     leader.scroll = leader.scroll.saturating_add_signed(delta as i16);
+                    leader.quiet_painted = false;
                     self.dirty = true;
                 }
             }

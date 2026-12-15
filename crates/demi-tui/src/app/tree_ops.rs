@@ -2,10 +2,13 @@ use std::collections::HashMap;
 
 use demi_protocol::agent::{AgentRow, Lifecycle, Role, RunStatus};
 use demi_protocol::ids::AgentId;
+use demi_render::theme;
+use ratatui::text::{Line, Span};
 
 use super::board::safe_inline;
 use super::host::{OperationError, OperationResult, TreeOperation, TreeReceipt};
 use super::message::{RecoveryOrigin, Severity};
+use super::surface;
 use super::sync::{CompactionOwner, CompactionWait};
 use super::tree::{resume_order, row_forest, status_label};
 use super::{App, ConfirmationKind};
@@ -98,24 +101,38 @@ impl TreeJob {
         }
     }
 
-    pub(super) fn review_lines(&self) -> Vec<String> {
-        let mut lines = vec![self.label()];
-        lines.push(format!(
-            "Anchor + descendants · {} candidate(s), {} skipped",
-            self.targets.len(),
-            self.size - self.targets.len()
-        ));
+    pub(super) fn review_lines(&self) -> Vec<Line<'static>> {
+        let mut lines = vec![
+            surface::title(&self.label(), theme::ACCENT),
+            surface::field("Anchor ID", &self.root.0),
+        ];
+        lines.push(Line::from(vec![
+            Span::styled("Anchor + descendants", theme::ACCENT.bold()),
+            Span::styled(" · ", theme::MUTED),
+            Span::raw(format!(
+                "{} candidate(s), {} skipped",
+                self.targets.len(),
+                self.size - self.targets.len()
+            )),
+        ]));
         if self.operation == TreeOperation::Resume {
             let held = self.members.iter().filter(|m| m.held > 0);
             let count = held.clone().count();
-            lines.push(format!(
-                "Resume may release held input on {count} agent(s)."
+            lines.push(Line::styled(
+                format!("Resume may release held input on {count} agent(s)."),
+                surface::CONSEQUENCE,
             ));
             for member in held.take(3) {
-                lines.push(format!("{} · {} held", member.shown, member.held));
+                lines.push(Line::from(vec![
+                    surface::literal(&member.shown, theme::OWNER),
+                    Span::styled(format!(" · {} held", member.held), surface::CONSEQUENCE),
+                ]));
             }
             if count > 3 {
-                lines.push(format!("+{} more with held input", count - 3));
+                lines.push(Line::styled(
+                    format!("+{} more with held input", count - 3),
+                    theme::MUTED,
+                ));
             }
             lines.push("No targeted repair. Local drafts stay here.".into());
         } else {
@@ -126,10 +143,10 @@ impl TreeJob {
                     let reason = member
                         .skip
                         .map_or(String::new(), |skip| format!(" · {skip}"));
-                    lines.push(format!("{kind}: {}{reason}", member.shown));
+                    lines.push(surface::field(kind, &format!("{}{reason}", member.shown)));
                 }
                 if count > 2 {
-                    lines.push(format!("{kind}: +{} more", count - 2));
+                    lines.push(surface::field(kind, &format!("+{} more", count - 2)));
                 }
             }
             lines.push(

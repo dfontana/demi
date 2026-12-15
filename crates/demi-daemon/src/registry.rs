@@ -825,7 +825,7 @@ impl Registry {
                 ).into());
             }
             if authority::director_has_boundary_on(tx, old_id)? {
-                return Err("resolve direct work and return notes before replacing the director".into());
+                return Err("resolve direct work and wait for in-flight project deliveries before replacing the director".into());
             }
             let mut old = tx.query_row(
                 "SELECT * FROM agents WHERE id = ?1",
@@ -880,6 +880,11 @@ impl Registry {
                     params![child.0,new.id.0])?;
             }
             tx.execute("UPDATE project_transfers SET note_state='unconfirmed',note=NULL
+                WHERE director_id=?1 AND note_state='queued'", [&old_id.0])?;
+            // An Answer Once relay belongs to the retired destination and
+            // authority revision. Preserve its record, but never send it to
+            // the replacement or let it block a new transfer indefinitely.
+            tx.execute("UPDATE project_answer_notes SET note_state='unconfirmed'
                 WHERE director_id=?1 AND note_state='queued'", [&old_id.0])?;
 
             // Questions the retired director received but nobody answered
@@ -1944,6 +1949,7 @@ impl Registry {
             workspace_base: ws.as_ref().and_then(|w| w.base_commit.clone()),
             lifecycle: a.lifecycle.clone(),
             status: a.run_status,
+            last_settled_turn: None,
             usage: a.usage.clone(),
             open_requests: open,
             last_activity: match &a.lifecycle {
@@ -2593,6 +2599,132 @@ mod tests {
             Some(next.id.clone())
         );
         assert_eq!(reg.pending_request_routes().unwrap()[0].0, next.id);
+    }
+
+    #[test]
+    fn replacing_director_terminalizes_only_its_queued_answer_relays() {
+        use crate::daemon::test_support::question;
+        use demi_protocol::authority::{
+            ConfirmedOutcome, ProjectHandler, TakeParams, TransferDisposition,
+        };
+
+        let (_dir, reg) = temp_registry();
+        let old = director("D", "director");
+        let peer = director("P", "peer");
+        let next = director("N", "next");
+        reg.insert_scheduled_agent_with_workspace(&old, None, None, None, true, (None, &[]))
+            .unwrap();
+        reg.insert_agent(&peer).unwrap();
+        let queue_answer = |id, director: &AgentRecord, request| {
+            let mut child = record(id, id);
+            child.parent_id = Some(director.id.clone());
+            child.spec.parent_id = child.parent_id.clone();
+            reg.insert_agent(&child).unwrap();
+            let req = question(request, &child.id, 1);
+            reg.open_request(&req, 1).unwrap();
+            assert!(reg.claim_request_answer(&req.id).unwrap());
+            reg.finish_request_answer_with_outcome(
+                &req.id,
+                true,
+                Some(&ConfirmedOutcome {
+                    request_id: req.id.clone(),
+                    agent_id: child.id.clone(),
+                    text: format!("Decision for {id}"),
+                }),
+            )
+            .unwrap();
+            (child.id, req.id)
+        };
+        let (lead, queued) = queue_answer("L", &old, "queued");
+        let (_, attempting) = queue_answer("A", &old, "attempting");
+        let (_, peer_question) = queue_answer("B", &peer, "peer-question");
+        let relay = |id: &RequestId| {
+            reg.with(|c| {
+                c.query_row(
+                    "SELECT director_id, revision, note, note_state
+                     FROM project_answer_notes WHERE operation_id=?1",
+                    [&id.0],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+            })
+            .unwrap()
+        };
+        let queued_before = relay(&queued);
+        let peer_before = relay(&peer_question);
+        let mut outbox = reg.queued_returns().unwrap();
+        let attempt = outbox.remove(
+            outbox
+                .iter()
+                .position(|delivery| delivery.operation == attempting.0)
+                .unwrap(),
+        );
+        assert!(reg.begin_return_note(&attempt).unwrap());
+        let in_flight = relay(&attempting);
+        assert!(reg.director_has_boundary(&old.id).unwrap());
+        assert!(reg.coordination.replace(&reg, &old.id).is_err());
+        assert!(
+            reg.replace_director(&old.id, &next, None, None)
+                .unwrap_err()
+                .contains("in-flight project deliveries")
+        );
+        assert_eq!(relay(&attempting), in_flight);
+        assert_eq!(relay(&queued), queued_before);
+        assert_eq!(reg.authority(&lead).unwrap().unwrap().director_id, old.id);
+
+        reg.finish_return_note(&attempt, true).unwrap();
+        let acknowledged = relay(&attempting);
+        reg.replace_director(&old.id, &next, None, None).unwrap();
+        assert_eq!(
+            relay(&queued),
+            (
+                queued_before.0,
+                queued_before.1,
+                queued_before.2,
+                "unconfirmed".into()
+            )
+        );
+        assert_eq!(
+            reg.request(&queued).unwrap().unwrap().1,
+            RequestState::Answered
+        );
+        assert_eq!(relay(&attempting), acknowledged);
+        assert_eq!(relay(&peer_question), peer_before);
+        assert_eq!(
+            reg.queued_returns()
+                .unwrap()
+                .into_iter()
+                .map(|delivery| delivery.operation)
+                .collect::<Vec<_>>(),
+            [peer_question.0]
+        );
+        let old_offer = outbox
+            .iter()
+            .find(|offer| offer.operation == queued.0)
+            .unwrap();
+        assert!(!reg.begin_return_note(old_offer).unwrap());
+        let current = reg.authority(&lead).unwrap().unwrap();
+        assert_eq!(current.director_id, next.id);
+        let (taken, _) = reg
+            .transfer_authority(
+                &authority::Transfer::TakeQuiet(&TakeParams {
+                    lead_id: lead,
+                    director_id: next.id,
+                    expected_revision: current.revision,
+                    operation_id: "new-take".into(),
+                    expected_open_request_id: None,
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(taken.disposition, TransferDisposition::Applied);
+        assert_eq!(taken.authority.handler, ProjectHandler::Owner);
     }
 
     #[test]

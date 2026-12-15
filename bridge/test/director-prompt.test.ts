@@ -38,7 +38,10 @@ test("director and worker share scoped owner authority without sharing roles", a
   assert.match(projectNaming!, /one top-level lead per intended project.*each worker you dispatch directly is a separate top-level project/);
   assert.match(projectNaming!, /existing lead's verified ID.*dispatch its own specialists and reviewers beneath it.*owner explicitly asks/);
   assert.match(triage!, /canonical Inbox.*Answer Once.*not a new request or a transfer/);
-  assert.match(projectHold!, /Continue the other projects.*explicit daemon-confirmed handback.*not a transcript or blanket approval/);
+  assert.match(projectHold!, /Continue the other projects.*explicit daemon-confirmed handback/);
+  assert.match(projectHold!, /changes the handler only: it does not wake you, start a turn, or disclose the owner's transcript, decisions, or a next instruction/);
+  assert.match(projectHold!, /Do not replay or resume work.*only when the owner gives it separately/);
+  assert.doesNotMatch(projectHold!, /decision reference data|owner's next instruction/);
   assert.equal(workerAuthority, authority);
   assert.match(authority!, /direct instruction or explicit standing delegation.*within its scope.*remote changes/);
   assert.match(authority!, /Don't ask for approval again/);

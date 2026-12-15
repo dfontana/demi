@@ -22,14 +22,21 @@ impl Peer {
             )
             .await;
         assert!(response.error.is_none(), "{:?}", response.error);
-        if agent.is_none() {
-            assert!(
-                response.result.unwrap()["capabilities"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!(authority::AUTHORITY_CAPABILITY))
-            );
-        }
+        let result = response.result.unwrap();
+        let caps = result["capabilities"].as_array().unwrap();
+        let owner = agent.is_none() && matches!(kind, "tui" | "cli");
+        assert_eq!(
+            caps.contains(&json!(authority::AUTHORITY_CAPABILITY)),
+            owner
+        );
+        assert_eq!(
+            caps.contains(&json!(authority::QUIET_TAKE_CAPABILITY)),
+            owner
+        );
+        assert_eq!(
+            caps.contains(&json!(authority::QUIET_HANDBACK_CAPABILITY)),
+            owner
+        );
         peer
     }
     async fn write(&mut self, method: &str, params: Value) {
@@ -245,6 +252,14 @@ impl Tree {
             note: "Continue at noon (no release).".into(),
         }
     }
+    fn quiet(&self, revision: u64) -> HandbackQuietParams {
+        HandbackQuietParams {
+            lead_id: self.lead.id.clone(),
+            director_id: self.root.id.clone(),
+            expected_revision: revision,
+            operation_id: crate::util::ulid(),
+        }
+    }
     fn fence(&self, revision: u64) -> Value {
         json!({"leadId":self.lead.id,"revision":revision})
     }
@@ -402,14 +417,14 @@ async fn held_descendants_are_inaccessible_to_director_but_remain_connected_insi
         .await;
     assert_eq!(parent.row.id, t.lead.id);
     let refused: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(t.quiet(1)))
         .await;
     assert!(
         matches!(refused.disposition,TransferDisposition::Refused{ ref reason } if reason.contains("pending owner decisions"))
     );
     d.reg.claim_request_answer(&req.id).unwrap();
     let refused: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(t.quiet(1)))
         .await;
     assert!(
         matches!(refused.disposition,TransferDisposition::Refused{ ref reason } if reason.contains("pending owner decisions"))
@@ -491,7 +506,429 @@ async fn admitted_director_send_outlives_socket_loss_and_drains_before_take() {
 }
 
 #[tokio::test]
-async fn request_bound_take_loses_to_answer_once_and_handback_checks_confirmed_outcome() {
+async fn quiet_take_requires_fresh_exact_empty_or_reviewed_branch_and_preserves_input() {
+    use crate::admission::{LaunchIntent, Prompt};
+    use crate::daemon::test_support::daemon;
+    use crate::registry::RequestState;
+
+    let (tmp, d) = scratch_daemon();
+    let t = tree(&d);
+    let mut owner = Peer::new(&d, "tui", None).await;
+    let mut director = Peer::new(&d, "mcp", Some(&t.root.id)).await;
+    let method = rpc_method::PROJECT_TAKE_QUIET;
+    director.refusal(method, json!(t.take(0, None))).await;
+
+    // Simulate both a newly pending decision after paint and unrelated input
+    // at the global queue head that could be admitted if a transfer drained it.
+    let queued = LaunchIntent {
+        prompt: Some(Prompt {
+            text: "unrelated input".into(),
+            mode: demi_protocol::daemon::SendMode::Auto,
+            origin: Origin::Human,
+        }),
+        followups: vec![],
+    };
+    d.reg
+        .schedule(&t.sibling.id, None, Some(&queued), false)
+        .unwrap();
+    let request = question("new-pending", &t.worker.id, 1);
+    let outside = question("elsewhere", &t.sibling.id, 1);
+    d.reg.open_request(&request, 1).unwrap();
+    d.reg.open_request(&outside, 1).unwrap();
+    let unreviewed = t.take(0, None);
+    let rejected = async |owner: &mut Peer, p: &TakeParams, expected: &str| {
+        let receipt: TransferReceipt = owner.result(method, json!(p)).await;
+        assert!(
+            matches!(&receipt.disposition, TransferDisposition::Refused { reason } if reason.contains(expected)),
+            "{receipt:?}"
+        );
+        assert_eq!(receipt.authority.revision, 0);
+        assert_eq!(receipt.authority.handler, ProjectHandler::Director);
+        assert_eq!(receipt.note_status, None);
+        receipt
+    };
+    rejected(&mut owner, &t.take(1, None), "director or revision changed").await;
+    let pending = rejected(&mut owner, &unreviewed, "decision is pending").await;
+    rejected(
+        &mut owner,
+        &t.take(0, Some(&outside.id)),
+        "no longer open in this project",
+    )
+    .await;
+    assert!(d.reg.claim_request_answer(&request.id).unwrap());
+    rejected(&mut owner, &t.take(0, None), "decision is pending").await;
+    rejected(
+        &mut owner,
+        &t.take(0, Some(&request.id)),
+        "no longer open in this project",
+    )
+    .await;
+    d.reg.finish_request_answer(&request.id, false).unwrap();
+
+    let review = t.take(0, Some(&request.id));
+    owner.write(method, json!(review)).await;
+    let original = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(receipt) = d
+                .reg
+                .authority_status(&t.lead.id, Some(&review.operation_id))
+                .unwrap()
+                .receipt
+            {
+                break receipt;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(owner); // deliberately lose the response
+    assert_eq!(original.disposition, TransferDisposition::Applied);
+    assert_eq!(original.authority.revision, 1);
+    assert_eq!(original.authority.handler, ProjectHandler::Owner);
+    assert_eq!(original.note_status, None);
+    assert_eq!(
+        d.reg.request(&request.id).unwrap().unwrap().1,
+        RequestState::Open
+    );
+    assert!(d.reg.queued_returns().unwrap().is_empty());
+    assert!(d.existing_handle(&t.root.id).is_none());
+    assert!(d.existing_handle(&t.worker.id).is_none());
+    assert!(d.existing_handle(&t.sibling.id).is_none());
+    assert_eq!(d.reg.queue().unwrap()[0].0, t.sibling.id);
+
+    let restarted = daemon(tmp.path());
+    let mut owner = Peer::new(&restarted, "tui", None).await;
+    let lookup = async |owner: &mut Peer, operation: &str| {
+        owner
+            .result::<ProjectAuthorityResult>(
+                rpc_method::PROJECT_AUTHORITY,
+                json!({"leadId":t.lead.id,"operationId":operation}),
+            )
+            .await
+    };
+    assert_eq!(
+        lookup(&mut owner, &review.operation_id).await.receipt,
+        Some(original.clone())
+    );
+    let retry: TransferReceipt = owner.result(method, json!(review)).await;
+    assert_eq!(retry, original);
+    owner.refusal(rpc_method::PROJECT_TAKE, json!(review)).await;
+    assert_eq!(
+        lookup(&mut owner, &unreviewed.operation_id).await.receipt,
+        Some(pending)
+    );
+
+    let blocked_return: TransferReceipt = owner
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(t.quiet(1)))
+        .await;
+    assert!(matches!(
+        blocked_return.disposition,
+        TransferDisposition::Refused { .. }
+    ));
+    assert!(restarted.reg.claim_request_answer(&request.id).unwrap());
+    restarted
+        .reg
+        .finish_request_answer(&request.id, true)
+        .unwrap();
+    let returned: TransferReceipt = owner
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(t.quiet(1)))
+        .await;
+    assert_eq!(returned.disposition, TransferDisposition::Applied);
+    let clean: TransferReceipt = owner.result(method, json!(t.take(2, None))).await;
+    assert_eq!(clean.disposition, TransferDisposition::Applied);
+    assert_eq!(clean.authority.revision, 3);
+    assert_eq!(
+        lookup(&mut owner, &review.operation_id).await.receipt,
+        Some(original)
+    );
+    assert_eq!(restarted.reg.queue().unwrap()[0].0, t.sibling.id);
+    assert!(restarted.reg.queued_returns().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn retired_noted_handback_is_read_only_and_requires_the_exact_historical_intent() {
+    use crate::admission::{LaunchIntent, Prompt};
+    let (_tmp, d) = scratch_daemon();
+    let t = tree(&d);
+    let mut owner = Peer::new(&d, "tui", None).await;
+    let method = rpc_method::PROJECT_HANDBACK;
+    let taken: TransferReceipt = owner
+        .result(rpc_method::PROJECT_TAKE, json!(t.take(0, None)))
+        .await;
+    let legacy = t.handback(1, None);
+    for note in [&legacy.note, "", "  "] {
+        let params = HandbackParams {
+            note: note.into(),
+            ..legacy.clone()
+        };
+        let error = owner.call(method, json!(params)).await.error.unwrap();
+        assert_eq!(error.no_effect(), Some(NoEffect::Refused));
+        assert!(error.message.contains("no longer supported"));
+        assert!(error.message.contains("Space p h"));
+    }
+    let lookup = json!({"leadId":t.lead.id,"operationId":legacy.operation_id});
+    let status: ProjectAuthorityResult = owner
+        .result(rpc_method::PROJECT_AUTHORITY, lookup.clone())
+        .await;
+    assert_eq!(status.authority, Some(taken.authority));
+    assert_eq!(status.receipt, None);
+    assert!(d.reg.queued_returns().unwrap().is_empty());
+
+    // Model an accepted receipt from an earlier version, then check it
+    // without draining unrelated capacity or offering the historical note.
+    let old = d.reg.seed_historical_handback(&legacy);
+    assert_eq!(old.note_status, Some(ReturnNoteStatus::Queued));
+    let unrelated = LaunchIntent {
+        prompt: Some(Prompt {
+            text: "leave this queued".into(),
+            mode: demi_protocol::daemon::SendMode::Auto,
+            origin: Origin::Human,
+        }),
+        followups: vec![],
+    };
+    d.reg
+        .schedule(&t.sibling.id, None, Some(&unrelated), false)
+        .unwrap();
+    let mut director = Peer::new(&d, "mcp", Some(&t.root.id)).await;
+    director.refusal(method, json!(legacy)).await;
+    let mut changed = legacy.clone();
+    changed.note.push_str(" altered");
+    owner.refusal(method, json!(changed)).await;
+    let exact: TransferReceipt = owner.result(method, json!(legacy)).await;
+    assert_eq!(exact, old);
+    let status: ProjectAuthorityResult = owner.result(rpc_method::PROJECT_AUTHORITY, lookup).await;
+    assert_eq!(status.receipt, Some(old));
+    assert_eq!(d.reg.queue().unwrap()[0].0, t.sibling.id);
+    assert!(d.existing_handle(&t.sibling.id).is_none());
+    assert!(d.existing_handle(&t.root.id).is_none());
+    assert!(
+        d.reg.queued_returns().unwrap()[0]
+            .text
+            .ends_with(&legacy.note)
+    );
+}
+
+#[tokio::test]
+async fn quiet_handback_is_owner_only_and_lost_replies_settle_by_exact_durable_receipt() {
+    use crate::daemon::test_support::daemon;
+    let (tmp, d) = scratch_daemon();
+    let t = tree(&d);
+    let mut owner = Peer::new(&d, "tui", None).await;
+    let mut root = Peer::new(&d, "mcp", Some(&t.root.id)).await;
+    let take = t.take(0, None);
+    let taken: TransferReceipt = owner.result(rpc_method::PROJECT_TAKE, json!(take)).await;
+    assert_eq!(taken.disposition, TransferDisposition::Applied);
+
+    let method = rpc_method::PROJECT_HANDBACK_QUIET;
+    let signed = t.quiet(1);
+    root.refusal(method, json!(signed)).await;
+    let mut wrong_lead = t.quiet(1);
+    wrong_lead.lead_id = t.worker.id.clone();
+    owner.refusal(method, json!(wrong_lead)).await;
+
+    let mut carrying_note = json!(signed);
+    carrying_note["note"] = json!("Do not mistake this for an instruction.");
+    let mut carrying_outcome = json!(signed);
+    carrying_outcome["expectedOutcomeId"] = Value::Null;
+    let mut bad_id = json!(signed);
+    bad_id["operationId"] = json!("not a ULID");
+    for params in [carrying_note, carrying_outcome, bad_id] {
+        let error = owner.call(method, params).await.error.unwrap();
+        assert_eq!(error.code, RpcError::INVALID_PARAMS);
+    }
+    let mut wrong_director = t.quiet(1);
+    wrong_director.director_id = t.sibling.id.clone();
+    let refused: TransferReceipt = owner.result(method, json!(wrong_director)).await;
+    assert!(matches!(
+        refused.disposition,
+        TransferDisposition::Refused { .. }
+    ));
+    assert_eq!(refused.authority, taken.authority);
+    let mut conflicts_with_take = signed.clone();
+    conflicts_with_take.operation_id = take.operation_id;
+    owner.refusal(method, json!(conflicts_with_take)).await;
+
+    let lookup = json!({"leadId":t.lead.id,"operationId":signed.operation_id});
+    let before: ProjectAuthorityResult = owner
+        .result(rpc_method::PROJECT_AUTHORITY, lookup.clone())
+        .await;
+    assert_eq!(before.authority, Some(taken.authority));
+    assert_eq!(before.receipt, None);
+    // Drop the originating connection without consuming its reply.
+    owner.write(method, json!(signed)).await;
+    let original = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(receipt) = d
+                .reg
+                .authority_status(&t.lead.id, Some(&signed.operation_id))
+                .unwrap()
+                .receipt
+            {
+                break receipt;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(owner);
+    drop(root);
+    assert_eq!(original.disposition, TransferDisposition::Applied);
+    assert_eq!(original.authority.revision, 2);
+    assert_eq!(original.authority.handler, ProjectHandler::Director);
+    assert_eq!(original.note_status, None);
+
+    let restarted = daemon(tmp.path());
+    let mut owner = Peer::new(&restarted, "tui", None).await;
+    let exact: ProjectAuthorityResult = owner
+        .result(rpc_method::PROJECT_AUTHORITY, lookup.clone())
+        .await;
+    assert_eq!(exact.authority, Some(original.authority.clone()));
+    assert_eq!(exact.receipt, Some(original.clone()));
+    let other_lead: ProjectAuthorityResult = owner
+        .result(
+            rpc_method::PROJECT_AUTHORITY,
+            json!({"leadId":t.sibling.id,"operationId":signed.operation_id}),
+        )
+        .await;
+    assert_eq!(other_lead.receipt, None);
+    let retry: Value = owner.result(method, json!(signed)).await;
+    assert_eq!(retry, json!(original));
+    assert_eq!(retry.get("noteStatus"), Some(&Value::Null));
+    let mut different = signed.clone();
+    different.expected_revision = 2;
+    owner.refusal(method, json!(different)).await;
+    let mut note = t.handback(1, None);
+    note.operation_id = signed.operation_id;
+    owner
+        .refusal(rpc_method::PROJECT_HANDBACK, json!(note))
+        .await;
+
+    let retaken: TransferReceipt = owner
+        .result(rpc_method::PROJECT_TAKE, json!(t.take(2, None)))
+        .await;
+    let historical: ProjectAuthorityResult =
+        owner.result(rpc_method::PROJECT_AUTHORITY, lookup).await;
+    assert_eq!(historical.authority, Some(retaken.authority));
+    assert_eq!(historical.receipt, Some(original));
+    let exact_refusal: TransferReceipt = owner.result(method, json!(wrong_director)).await;
+    assert_eq!(exact_refusal, refused);
+}
+
+#[tokio::test]
+async fn quiet_handback_keeps_branch_fences_without_draining_or_disclosing_work() {
+    use crate::admission::{LaunchIntent, Prompt};
+    use crate::delivery::tests::{attach_parent, pump_once};
+    use demi_protocol::delivery::AgentResult;
+    let (_tmp, d) = scratch_daemon();
+    let t = tree(&d);
+    attach_parent(&d, &t.root);
+    let (_bridge, mut bridge_rx, _) = crate::delivery::bridge(d.clone(), t.root.id.clone());
+    let mut owner = Peer::new(&d, "tui", None).await;
+    let mut root = Peer::new(&d, "mcp", Some(&t.root.id)).await;
+    let taken: TransferReceipt = owner
+        .result(rpc_method::PROJECT_TAKE, json!(t.take(0, None)))
+        .await;
+
+    let pending = question("pending", &t.worker.id, 1);
+    d.reg.open_request(&pending, 1).unwrap();
+    let queued = LaunchIntent {
+        prompt: Some(Prompt {
+            text: "branch input awaiting admission".into(),
+            mode: demi_protocol::daemon::SendMode::Auto,
+            origin: Origin::Human,
+        }),
+        followups: vec![],
+    };
+    d.reg
+        .schedule(&t.worker.id, None, Some(&queued), false)
+        .unwrap();
+    assert!(d.capacity(None).unwrap());
+    let method = rpc_method::PROJECT_HANDBACK_QUIET;
+    let refused = async |owner: &mut Peer, params: &HandbackQuietParams, expected: &str| {
+        let receipt: TransferReceipt = owner.result(method, json!(params)).await;
+        assert!(
+            matches!(&receipt.disposition, TransferDisposition::Refused { reason } if reason.contains(expected)),
+            "expected {expected}, got {:?}",
+            receipt.disposition
+        );
+        assert_eq!(receipt.authority, taken.authority);
+        assert_eq!(receipt.note_status, None);
+        receipt
+    };
+
+    // Stale CAS first, pending decisions next, then the branch input barrier.
+    refused(&mut owner, &t.quiet(0), "director or revision changed").await;
+    refused(&mut owner, &t.quiet(1), "pending owner decisions").await;
+    d.reg.claim_request_answer(&pending.id).unwrap();
+    let blocked = t.quiet(1);
+    refused(&mut owner, &blocked, "pending owner decisions").await;
+    let outcome = ConfirmedOutcome {
+        request_id: pending.id.clone(),
+        agent_id: t.worker.id.clone(),
+        text: "Do not disclose this accepted decision.".into(),
+    };
+    d.reg
+        .finish_request_answer_with_outcome(&pending.id, true, Some(&outcome))
+        .unwrap();
+    refused(&mut owner, &t.quiet(1), "queued for capacity").await;
+    let queue = d.reg.queue().unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].0, t.worker.id);
+    assert!(d.existing_handle(&t.worker.id).is_none());
+    d.reg
+        .clear_admission(&t.worker.id, &Lifecycle::Starting)
+        .unwrap();
+    refused(&mut owner, &t.quiet(1), "still starting").await;
+    d.reg
+        .set_lifecycle(&t.worker.id, &Lifecycle::Running)
+        .unwrap();
+    refused(&mut owner, &t.quiet(1), "still draining").await;
+    d.reg
+        .set_lifecycle(&t.worker.id, &Lifecycle::Parked { auto: None })
+        .unwrap();
+
+    // Free capacity in another branch must not be consumed at handback.
+    d.reg
+        .schedule(&t.sibling.id, None, Some(&queued), false)
+        .unwrap();
+    settle(
+        &d.reg,
+        &t.worker,
+        1,
+        TurnStatus::Done,
+        "private direct work",
+    );
+    let current: ProjectAuthorityResult = owner
+        .result(rpc_method::PROJECT_AUTHORITY, json!({"leadId":t.lead.id}))
+        .await;
+    assert_eq!(current.confirmed_outcome, Some(outcome));
+    refused(&mut owner, &blocked, "pending owner decisions").await;
+    let applied: TransferReceipt = owner.result(method, json!(t.quiet(1))).await;
+    assert_eq!(applied.disposition, TransferDisposition::Applied);
+    assert_eq!(applied.authority.handler, ProjectHandler::Director);
+    assert_eq!(applied.authority.revision, 2);
+    assert_eq!(applied.note_status, None);
+    assert!(d.reg.queued_returns().unwrap().is_empty());
+    assert_eq!(d.reg.queue().unwrap()[0].0, t.sibling.id);
+    assert!(d.existing_handle(&t.sibling.id).is_none());
+
+    // Keep the lead from waking for its own legitimate in-branch result.
+    attach_parent(&d, &t.lead);
+    pump_once(&d);
+    assert!(bridge_rx.try_recv().is_err());
+    let private = json!({"id":t.worker.id,"full":true});
+    let result: Option<AgentResult> = root
+        .result(rpc_method::AGENTS_RESULT, private.clone())
+        .await;
+    assert!(result.is_none());
+    let result: AgentResult = owner.result(rpc_method::AGENTS_RESULT, private).await;
+    assert_eq!(result.text, "private direct work");
+}
+
+#[tokio::test]
+async fn request_bound_take_loses_to_answer_once_and_quiet_handback_does_not_share_outcome() {
     let (_tmp, d) = scratch_daemon();
     let t = tree(&d);
     let mut owner = Peer::new(&d, "tui", None).await;
@@ -525,21 +962,13 @@ async fn request_bound_take_loses_to_answer_once_and_handback_checks_confirmed_o
         .result(rpc_method::PROJECT_AUTHORITY, json!({"leadId":t.lead.id}))
         .await;
     assert_eq!(current.confirmed_outcome, Some(outcome));
-    let stale: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
-        .await;
-    assert!(
-        matches!(stale.disposition,TransferDisposition::Refused{ref reason} if reason.contains("confirmed decision changed"))
-    );
     let returned: TransferReceipt = owner
-        .result(
-            rpc_method::PROJECT_HANDBACK,
-            json!(t.handback(1, Some(&next.id))),
-        )
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(t.quiet(1)))
         .await;
     assert_eq!(returned.disposition, TransferDisposition::Applied);
     assert_eq!(returned.authority.revision, 2);
-    assert_eq!(returned.note_status, Some(ReturnNoteStatus::Queued));
+    assert_eq!(returned.note_status, None);
+    assert!(d.reg.queued_returns().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -611,7 +1040,7 @@ async fn direct_results_are_never_replayed_to_the_director_and_return_note_is_on
     lease.status.state = demi_protocol::attach::LeaseState::Completed;
     d.reg.save_lease(&t.lead.id, &lease).unwrap();
     let p = t.handback(1, None);
-    let txn: TransferReceipt = owner.result(rpc_method::PROJECT_HANDBACK, json!(p)).await;
+    let txn = d.reg.seed_historical_handback(&p);
     assert_eq!(txn.note_status, Some(ReturnNoteStatus::Queued));
     let wait: WaitResult = root
         .result(rpc_method::AGENTS_WAIT, json!({"timeoutMs":0}))
@@ -726,8 +1155,10 @@ async fn handback_refuses_held_queued_and_consumed_descendant_input_until_settle
         .unwrap();
     reply.send(Ok(Disposition::Sent)).unwrap();
     assert!(owner.read::<RpcResponse>().await.error.is_none());
-    let check = async |owner: &mut Peer, op: &HandbackParams, expected: &str| {
-        let refusal: TransferReceipt = owner.result(rpc_method::PROJECT_HANDBACK, json!(op)).await;
+    let check = async |owner: &mut Peer, op: &HandbackQuietParams, expected: &str| {
+        let refusal: TransferReceipt = owner
+            .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(op))
+            .await;
         assert!(
             matches!(&refusal.disposition, TransferDisposition::Refused { reason } if reason.contains(expected)),
             "expected {expected}, got {:?}",
@@ -737,7 +1168,7 @@ async fn handback_refuses_held_queued_and_consumed_descendant_input_until_settle
         assert_eq!(refusal.note_status, None);
         assert!(d.reg.queued_returns().unwrap().is_empty());
     };
-    check(&mut owner, &t.handback(1, None), "held branch input").await;
+    check(&mut owner, &t.quiet(1), "held branch input").await;
     d.reg.set_held_prompts(&t.worker.id, &[]).unwrap();
     d.reg.apply_live_event(
         &t.worker.id,
@@ -747,11 +1178,11 @@ async fn handback_refuses_held_queued_and_consumed_descendant_input_until_settle
             origin: Some(Origin::Human),
         }]),
     );
-    check(&mut owner, &t.handback(1, None), "queued in a writer").await;
+    check(&mut owner, &t.quiet(1), "queued in a writer").await;
     d.reg
         .apply_live_event(&t.worker.id, &AgentEvent::Queue(vec![]));
     d.reg.set_status(&t.worker.id, RunStatus::Thinking).unwrap();
-    let active_attempt = t.handback(1, None);
+    let active_attempt = t.quiet(1);
     check(&mut owner, &active_attempt, "branch's live turns").await;
 
     d.reg
@@ -772,14 +1203,14 @@ async fn handback_refuses_held_queued_and_consumed_descendant_input_until_settle
         .unwrap();
     d.reg.set_status(&t.worker.id, RunStatus::Idle).unwrap();
     let refused_again: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(active_attempt))
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(active_attempt))
         .await;
     assert!(matches!(
         refused_again.disposition,
         TransferDisposition::Refused { .. }
     ));
     let returned: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(t.quiet(1)))
         .await;
     assert_eq!(returned.disposition, TransferDisposition::Applied);
     assert_eq!(returned.authority.revision, 2);
@@ -826,9 +1257,7 @@ async fn director_wait_suppresses_only_results_it_can_claim_after_handback() {
         TurnStatus::Done,
         "private branch result",
     );
-    let returned: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
-        .await;
+    let returned = d.reg.seed_historical_handback(&t.handback(1, None));
     assert_eq!(returned.disposition, TransferDisposition::Applied);
     attach_parent(&d, &t.lead);
     let (_bridge, mut lead_rx, _) = crate::delivery::bridge(d.clone(), t.lead.id.clone());
@@ -896,42 +1325,54 @@ async fn director_wait_suppresses_only_results_it_can_claim_after_handback() {
 }
 
 #[tokio::test]
-async fn dormant_return_can_be_superseded_before_attempt_and_restart_never_reoffers() {
+async fn legacy_take_preserves_historical_delivery_and_restart_never_reoffers_an_attempt() {
     let (_tmp, d) = scratch_daemon();
     let t = tree(&d);
     let mut owner = Peer::new(&d, "tui", None).await;
-    let _: TransferReceipt = owner
-        .result(rpc_method::PROJECT_TAKE, json!(t.take(0, None)))
+    let original = t.take(0, None);
+    let taken: TransferReceipt = owner
+        .result(rpc_method::PROJECT_TAKE, json!(original))
         .await;
-    let first: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
+    assert_eq!(taken.disposition, TransferDisposition::Applied);
+    let handback = d.reg.seed_historical_handback(&t.handback(1, None));
+    let [note] = d.reg.queued_returns().unwrap().try_into().unwrap();
+    let replay: TransferReceipt = owner
+        .result(rpc_method::PROJECT_TAKE, json!(original))
         .await;
-    assert_eq!(first.note_status, Some(ReturnNoteStatus::Queued));
-    let superseding: TransferReceipt = owner
-        .result(rpc_method::PROJECT_TAKE, json!(t.take(2, None)))
+    assert_eq!(
+        replay, taken,
+        "historical exact replay never changes its meaning"
+    );
+    let blocked_while_queued = t.take(2, None);
+    let blocked: TransferReceipt = owner
+        .result(rpc_method::PROJECT_TAKE, json!(blocked_while_queued))
         .await;
-    assert_eq!(superseding.disposition, TransferDisposition::Applied);
+    assert!(
+        matches!(&blocked.disposition, TransferDisposition::Refused { reason }
+        if reason.contains("earlier delivery is queued") && reason.contains("Do not resend"))
+    );
+    assert_eq!(d.reg.queued_returns().unwrap()[0].text, note.text);
     let old: ProjectAuthorityResult = owner
         .result(
             rpc_method::PROJECT_AUTHORITY,
-            json!({"leadId":t.lead.id,"operationId":first.operation_id}),
+            json!({"leadId":t.lead.id,"operationId":handback.operation_id}),
         )
         .await;
-    assert_eq!(
-        old.receipt.unwrap().note_status,
-        Some(ReturnNoteStatus::Unconfirmed)
-    );
-    let second: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(3, None)))
-        .await;
-    let note = d.reg.queued_returns().unwrap().pop().unwrap();
+    assert_eq!(old.receipt, Some(handback.clone()));
     assert!(d.reg.begin_return_note(&note).unwrap());
     assert!(d.reg.queued_returns().unwrap().is_empty());
+    let attempting: TransferReceipt = owner
+        .result(rpc_method::PROJECT_TAKE, json!(t.take(2, None)))
+        .await;
+    assert!(
+        matches!(attempting.disposition, TransferDisposition::Refused { reason }
+        if reason.contains("earlier delivery is in progress") && reason.contains("Do not resend"))
+    );
     d.reg.reconcile_return_notes().unwrap();
     let old: ProjectAuthorityResult = owner
         .result(
             rpc_method::PROJECT_AUTHORITY,
-            json!({"leadId":t.lead.id,"operationId":second.operation_id}),
+            json!({"leadId":t.lead.id,"operationId":handback.operation_id}),
         )
         .await;
     assert_eq!(
@@ -939,6 +1380,14 @@ async fn dormant_return_can_be_superseded_before_attempt_and_restart_never_reoff
         Some(ReturnNoteStatus::Unconfirmed)
     );
     assert!(!d.reg.begin_return_note(&note).unwrap());
+    let remembered: TransferReceipt = owner
+        .result(rpc_method::PROJECT_TAKE, json!(blocked_while_queued))
+        .await;
+    assert_eq!(remembered, blocked);
+    let fresh: TransferReceipt = owner
+        .result(rpc_method::PROJECT_TAKE, json!(t.take(2, None)))
+        .await;
+    assert_eq!(fresh.disposition, TransferDisposition::Applied);
 }
 
 #[tokio::test]
@@ -958,7 +1407,7 @@ async fn interrupted_historical_turn_does_not_force_a_resume_to_hand_back() {
             .unwrap();
     }
     let returned: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(t.quiet(1)))
         .await;
     assert_eq!(returned.disposition, TransferDisposition::Applied);
     assert!(d.existing_handle(&t.lead.id).is_none());
@@ -977,9 +1426,7 @@ async fn legacy_bridge_never_attempts_unknown_coordination_claim() {
     attach_parent(&d, &t.root);
     let (_legacy, mut rx, _) =
         crate::delivery::register_bridge(d.clone(), t.root.id.clone(), false);
-    let returned: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
-        .await;
+    let returned = d.reg.seed_historical_handback(&t.handback(1, None));
     settle(
         &d.reg,
         &t.sibling,
@@ -997,17 +1444,18 @@ async fn legacy_bridge_never_attempts_unknown_coordination_claim() {
     let again: TransferReceipt = owner
         .result(rpc_method::PROJECT_TAKE, json!(t.take(2, None)))
         .await;
-    assert_eq!(again.disposition, TransferDisposition::Applied);
+    assert!(
+        matches!(again.disposition, TransferDisposition::Refused { reason }
+        if reason.contains("earlier delivery is queued"))
+    );
     let latest: ProjectAuthorityResult = owner
         .result(
             rpc_method::PROJECT_AUTHORITY,
             json!({"leadId":t.lead.id,"operationId":returned.operation_id}),
         )
         .await;
-    assert_eq!(
-        latest.receipt.unwrap().note_status,
-        Some(ReturnNoteStatus::Unconfirmed)
-    );
+    assert_eq!(latest.receipt, Some(returned));
+    assert_eq!(d.reg.queued_returns().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1035,13 +1483,16 @@ async fn descendant_capacity_staging_and_exit_drain_fence_handback() {
         .schedule(&t.worker.id, None, Some(&intent), false)
         .unwrap();
     let queued: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(t.quiet(1)))
         .await;
     assert!(
         matches!(queued.disposition, TransferDisposition::Refused { reason } if reason.contains("queued for capacity"))
     );
     assert_eq!(queued.note_status, None);
-    // The refusal releases the switch gate and kicks normal capacity admission.
+    // Quiet refusal leaves queue work for normal admission, which is
+    // driven explicitly here because the fixture has no background loop.
+    assert_eq!(d.reg.queue().unwrap().len(), 1);
+    d.drain_queue();
     let Cmd::Admitted {
         intent,
         boundary: Some(boundary),
@@ -1056,10 +1507,10 @@ async fn descendant_capacity_staging_and_exit_drain_fence_handback() {
     d.reg
         .set_lifecycle(&t.worker.id, &Lifecycle::Parked { auto: None })
         .unwrap();
-    let handback = t.handback(1, None);
+    let handback = t.quiet(1);
     let pending = tokio::spawn(async move {
         owner
-            .result::<TransferReceipt>(rpc_method::PROJECT_HANDBACK, json!(handback))
+            .result::<TransferReceipt>(rpc_method::PROJECT_HANDBACK_QUIET, json!(handback))
             .await
     });
     tokio::time::sleep(std::time::Duration::from_millis(60)).await;
@@ -1087,14 +1538,14 @@ async fn descendant_capacity_staging_and_exit_drain_fence_handback() {
     d.reg.schedule(&t.worker.id, None, None, false).unwrap();
     let mut owner = Peer::new(&d, "tui", None).await;
     let starting: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(t.quiet(1)))
         .await;
     assert!(
         matches!(starting.disposition, TransferDisposition::Refused { reason } if reason.contains("still starting"))
     );
     d.reg.clear_admission(&t.worker.id, &stopped).unwrap();
     let returned: TransferReceipt = owner
-        .result(rpc_method::PROJECT_HANDBACK, json!(t.handback(1, None)))
+        .result(rpc_method::PROJECT_HANDBACK_QUIET, json!(t.quiet(1)))
         .await;
     assert_eq!(returned.disposition, TransferDisposition::Applied);
 }
@@ -1164,6 +1615,37 @@ async fn headless_return_notes_carry_only_the_exact_coordination_source_and_orig
     install_handle(&d, t.root.id.clone(), handle);
     let mut owner = Peer::new(&d, "tui", None).await;
     let within = std::time::Duration::from_secs(5);
+    let check_delete = |expected: Option<&str>| {
+        // Exercise RPC admission without actually removing the project.
+        let result = admit_rpc(
+            &d,
+            rpc_method::AGENTS_REMOVE,
+            &json!({"id":t.lead.id}),
+            None,
+            Some(ClientKind::Tui),
+        );
+        if let Some(expected) = expected {
+            let error = result
+                .err()
+                .expect("unfinished mail must block lead removal");
+            assert_eq!(error.no_effect(), Some(NoEffect::Refused));
+            assert!(
+                error
+                    .message
+                    .starts_with(&format!("At refusal: {expected}")),
+                "{error:?}"
+            );
+            assert!(
+                error
+                    .message
+                    .contains(&format!("{} ({})", t.root.name, t.root.id))
+            );
+            assert!(!error.message.contains("Space p c"));
+            assert!(error.message.contains("Do not resend"));
+        } else {
+            assert!(result.is_ok(), "mail must not block lead removal");
+        }
+    };
     for (kind, id) in [
         (CoordinationNoticeKind::AnsweredOnce, "once"),
         (CoordinationNoticeKind::Handback, "held"),
@@ -1190,12 +1672,9 @@ async fn headless_return_notes_carry_only_the_exact_coordination_source_and_orig
             )
             .unwrap();
         if handback {
-            let returned: TransferReceipt = owner
-                .result(
-                    rpc_method::PROJECT_HANDBACK,
-                    json!(t.handback(1, Some(&request.id))),
-                )
-                .await;
+            let returned = d
+                .reg
+                .seed_historical_handback(&t.handback(1, Some(&request.id)));
             assert_eq!(returned.disposition, TransferDisposition::Applied);
         }
         let [original] = d.reg.queued_returns().unwrap().try_into().unwrap();
@@ -1203,6 +1682,55 @@ async fn headless_return_notes_carry_only_the_exact_coordination_source_and_orig
             "<project-decision request=\"{id}\" agent=\"child\">Keep both &amp; verify</project-decision>"
         );
         assert!(original.text.contains(&decision));
+        check_delete(handback.then_some("Handback applied. Its earlier delivery is queued for"));
+        let revision = if handback { 2 } else { 0 };
+        let queued_take = t.take(revision, None);
+        let check_take =
+            async |owner: &mut Peer, method: &str, params: &TakeParams, message: &str| {
+                let receipt: TransferReceipt = owner.result(method, json!(params)).await;
+                assert!(
+                    matches!(&receipt.disposition, TransferDisposition::Refused { reason }
+                if reason.starts_with(&format!("At refusal: {message}"))
+                    && !reason.contains("Space p c") && reason.contains("Do not resend")),
+                    "{receipt:?}"
+                );
+                assert_eq!(receipt.authority.handler, ProjectHandler::Director);
+                assert_eq!(receipt.authority.revision, revision);
+                assert_eq!(receipt.note_status, None);
+                receipt
+            };
+        let queued_message = if handback {
+            "Handback applied. Its earlier delivery is queued for"
+        } else {
+            "Answer recorded. Decision relay queued for"
+        };
+        let refused_while_queued = check_take(
+            &mut owner,
+            rpc_method::PROJECT_TAKE_QUIET,
+            &queued_take,
+            queued_message,
+        )
+        .await;
+        check_take(
+            &mut owner,
+            rpc_method::PROJECT_TAKE,
+            &t.take(revision, None),
+            queued_message,
+        )
+        .await;
+        // Neither clean nor explicitly reviewed Take may discard this mail.
+        let reviewed = question(&format!("{id}-take-review"), &t.worker.id, 3);
+        d.reg.open_request(&reviewed, 1).unwrap();
+        check_take(
+            &mut owner,
+            rpc_method::PROJECT_TAKE_QUIET,
+            &t.take(revision, Some(&reviewed.id)),
+            queued_message,
+        )
+        .await;
+        assert!(d.reg.claim_request_answer(&reviewed.id).unwrap());
+        d.reg.finish_request_answer(&reviewed.id, true).unwrap();
+        assert_eq!(d.reg.queued_returns().unwrap()[0].text, original.text);
         pump_once(&d);
         let Cmd::Deliver {
             text,
@@ -1226,14 +1754,38 @@ async fn headless_return_notes_carry_only_the_exact_coordination_source_and_orig
                 kind,
             }
         );
+        let delivering_message = if handback {
+            "Handback applied. Its earlier delivery is in progress to"
+        } else {
+            "Answer recorded. Decision relay being delivered to"
+        };
+        check_delete(Some(delivering_message));
+        for method in [rpc_method::PROJECT_TAKE, rpc_method::PROJECT_TAKE_QUIET] {
+            check_take(
+                &mut owner,
+                method,
+                &t.take(revision, None),
+                delivering_message,
+            )
+            .await;
+        }
         reply.send(Ok(())).unwrap();
         tokio::time::timeout(within, async {
-            while d.reg.lead_has_pending_note(&t.lead.id).unwrap() {
+            while d.reg.pending_project_note(&t.lead.id).unwrap().is_some() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
+        check_delete(None);
+        let old = check_take(
+            &mut owner,
+            rpc_method::PROJECT_TAKE_QUIET,
+            &queued_take,
+            queued_message,
+        )
+        .await;
+        assert_eq!(old, refused_while_queued);
     }
     pump_once(&d);
     assert!(rx.try_recv().is_err());

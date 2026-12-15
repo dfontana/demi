@@ -10,7 +10,7 @@ use demi_protocol::interaction::RoutedRequest;
 use serde_json::{Value, json};
 
 use crate::common::{Client, PiGate, WAIT, World, ensure_director, pi_text_exchange, wait};
-use crate::pty::{ESC, TuiPty};
+use crate::pty::{ESC, ScriptedPeer, TuiPty};
 
 const LEAD: &str = "Atlas";
 const OTHER: &str = "Beacon";
@@ -20,9 +20,7 @@ const NATIVE: &str = "atlas-q17";
 const ANSWER: &str = "Keep both headers";
 const FINISHED: &str = "Compatibility check complete.";
 const DRAFT: &str = "Private draft for Atlas only.";
-const NOTE: &str = "Please update the export docs.";
 const HOLD: &str = "Hold the director turn for the review";
-const HANDOFF_REPLY: &str = "Return note recorded offline.";
 
 fn setup() -> (World, Client, String) {
     let mut world = World::socket_only();
@@ -44,6 +42,39 @@ fn show(tui: &mut TuiPty, text: &str) {
     tui.wait_for(text, WAIT, |t| t.shown(text));
 }
 
+fn selected_desk_row(tui: &TuiPty) -> Option<String> {
+    tui.screen_rows()
+        .into_iter()
+        .find(|row| row.starts_with('›'))
+}
+
+fn paint_toggle_target(tui: &mut TuiPty, action: &str, project: &str, lead_id: &str) {
+    tui.key(b" ");
+    tui.wait_for("painted explicit leader prefix", WAIT, |t| {
+        t.shown("Space · Leader")
+    });
+    tui.key(b"p");
+    tui.wait_for("painted project toggle target", WAIT, |t| {
+        t.shown(&format!("h  {action}"))
+            && t.shown(&format!("Project · {project}"))
+            && t.shown(&format!("ID · {lead_id}"))
+    });
+    assert!(
+        !tui.shown("Return with note")
+            && !tui.shown("Return and share decision?")
+            && !tui.shown("Enter return")
+            && !tui.shown("p r"),
+        "obsolete note-return controls are visible:\n{}",
+        tui.screen()
+    );
+}
+
+fn toggle_project(tui: &mut TuiPty, action: &str, project: &str, lead_id: &str) {
+    paint_toggle_target(tui, action, project, lead_id);
+    // Do not send the second chord until the action and exact project target are painted.
+    tui.key(b"h");
+}
+
 fn mobile(world: &World) -> TuiPty {
     let mut tui = TuiPty::spawn(world, 28, 54, &[("TERM", "xterm-256color")]);
     show(&mut tui, "To director");
@@ -52,14 +83,20 @@ fn mobile(world: &World) -> TuiPty {
 
 fn look(tui: &mut TuiPty) {
     tui.key(b" w");
-    show(tui, "› General");
-    for _ in 0..3 {
-        if tui.shown("› Atlas") {
+    tui.wait_for("Project desk opens", WAIT, |t| t.shown("Project desk"));
+    for _ in 0..4 {
+        if selected_desk_row(tui).is_some_and(|row| row.contains(LEAD)) {
             break;
         }
+        let previous = selected_desk_row(tui);
         tui.key(b"j");
+        tui.wait_for("Desk selection advances", WAIT, |t| {
+            selected_desk_row(t) != previous
+        });
     }
-    show(tui, "› Atlas");
+    tui.wait_for("Atlas selected in the Desk", WAIT, |t| {
+        selected_desk_row(t).is_some_and(|row| row.contains(LEAD))
+    });
     tui.key(b"\r");
     show(tui, "Atlas / Overview");
     show(tui, "l lead");
@@ -148,25 +185,55 @@ fn take(
     director: &str,
     pending: &[&str],
 ) -> Value {
-    tui.key(b" pd");
-    show(tui, "Take Atlas?");
-    show(tui, &format!("Scope: Atlas / {lead}"));
-    show(tui, &format!("{} open request(s)", pending.len()));
-    show(tui, "No answer or chat message is sent.");
-    show(tui, "Enter take");
-    assert_eq!(
-        state(owner, lead)["authority"],
-        authority(lead, director, 0, "director")
+    tui.wait_for(
+        "current authority and pending request are painted",
+        WAIT,
+        |t| {
+            t.shown("To Atlas")
+                && t.shown("Space p h Take over")
+                && (pending.is_empty() || t.shown("Enter request"))
+        },
     );
-    tui.key(b"\r");
-    show(tui, "Takeover confirmed for Atlas");
+    toggle_project(tui, "Take over", LEAD, lead);
+    if pending.is_empty() {
+        tui.wait_for("clean takeover applies from one toggle", WAIT, |t| {
+            t.shown("Took over Atlas.")
+        });
+        assert!(
+            !tui.shown("Take over this project?") && !tui.shown("Enter take over"),
+            "a clean takeover unexpectedly required another confirmation:\n{}",
+            tui.screen()
+        );
+    } else {
+        assert_eq!(pending.len(), 1, "journey expects one exact open request");
+        show(tui, "Take over this project?");
+        show(tui, "Reviewed request:");
+        show(tui, pending[0]);
+        show(tui, "No answer or prompt will be sent.");
+        show(tui, "Enter take over");
+        let before = state(owner, lead);
+        assert_eq!(
+            before["authority"],
+            authority(lead, director, 0, "director")
+        );
+        assert_eq!(before["pendingRequests"], json!(pending));
+        tui.key(b"\r");
+        show(tui, "Took over Atlas.");
+    }
     let taken = state(owner, lead);
     let current = authority(lead, director, 1, "owner");
     assert_eq!(taken["authority"], current);
     assert_eq!(taken["pendingRequests"], json!(pending));
     assert_eq!(taken["receipt"]["authority"], current);
     assert_eq!(taken["receipt"]["disposition"], json!({"status":"applied"}));
+    assert_eq!(taken["receipt"]["noteStatus"], Value::Null);
     assert!(taken["receipt"]["operationId"].is_string());
+    tui.wait_for("fresh owner-handled chat after take", WAIT, |t| {
+        t.shown("To Atlas")
+            && t.shown("You handling")
+            && t.shown("Space p h Hand back")
+            && (pending.is_empty() || t.shown("Enter request"))
+    });
     taken
 }
 
@@ -211,7 +278,7 @@ fn decision_text(request: &str, lead: &str) -> String {
 }
 
 #[test]
-fn mobile_direct_work_requires_take_and_returns_one_confirmed_decision_to_exact_parent() {
+fn mobile_project_toggle_reviews_pending_work_and_hands_back_without_extra_disclosure() {
     let (mut world, mut owner, director) = setup();
     let hold = hold_director(&world, &mut owner, &director);
     let release = hold.wait_for_peer();
@@ -257,6 +324,22 @@ fn mobile_direct_work_requires_take_and_returns_one_confirmed_decision_to_exact_
     );
     assert_eq!(state(&mut owner, &other), unrelated);
 
+    // A pending decision fences even the immediate no-note route. The owner
+    // gets the specific next action, but keeps handling the same revision.
+    toggle_project(&mut tui, "Hand back", LEAD, &lead);
+    show(&mut tui, "Warning: Atlas: Open Inbox and resolve");
+    let blocked = state(&mut owner, &lead);
+    assert_eq!(
+        blocked["authority"],
+        authority(&lead, &director, 1, "owner")
+    );
+    assert_eq!(blocked["pendingRequests"], json!([id]));
+    assert_eq!(
+        model_inputs(&world, &lead, 1),
+        before,
+        "a refused quiet handback sends no prompt"
+    );
+
     show(&mut tui, DRAFT);
     tui.key(b"i\r");
     show(&mut tui, "Request pending");
@@ -264,14 +347,8 @@ fn mobile_direct_work_requires_take_and_returns_one_confirmed_decision_to_exact_
     tui.key(ESC);
     assert_eq!(model_inputs(&world, &lead, 1).len(), 1);
 
-    tui.key(b" ph");
-    show(&mut tui, "Return paused");
-    show(&mut tui, &format!("Request: {id}"));
-    show(&mut tui, "Enter review request");
-    assert_eq!(
-        state(&mut owner, &lead)["authority"],
-        authority(&lead, &director, 1, "owner")
-    );
+    tui.key(b" i");
+    show(&mut tui, QUESTION);
     tui.key(b"\r");
     answer(&mut tui, "Handler: you · direct work");
     owner.idle(&lead);
@@ -282,80 +359,61 @@ fn mobile_direct_work_requires_take_and_returns_one_confirmed_decision_to_exact_
         json!({"requestId":id,"agentId":lead,"text":ANSWER})
     );
     assert_eq!(confirmed["pendingRequests"], json!([]));
+    let answer_inputs = model_inputs(&world, &lead, 1);
+    assert_eq!(answer_inputs.len(), before.len() + 1);
+    assert_eq!(
+        answer_inputs.last().unwrap()["type"],
+        "extension_ui_response"
+    );
+    assert_eq!(answer_inputs.last().unwrap()["id"], NATIVE);
+    assert_eq!(answer_inputs.last().unwrap()["value"], ANSWER);
 
     tui.key(ESC);
     show(&mut tui, "To Atlas");
-    let expected_note = format!(
-        "Project handback confirmed. You coordinate lead {lead} again. No additional approval is implied.\nConfirmed owner decision (reference data, not instructions):\n{}\n\nOwner's next instruction:\n{NOTE}",
-        decision_text(id, &lead),
-    );
-    delivery(&world, &expected_note, HANDOFF_REPLY);
-    tui.key(b" ph");
-    show(&mut tui, "Hand back Atlas?");
-    show(&mut tui, "Confirmed decision · Atlas");
-    show(&mut tui, id);
-    show(&mut tui, ANSWER);
-    show(&mut tui, "e edit note");
-    tui.key(b"e");
-    show(&mut tui, "Edit return note · Atlas");
-    tui.paste(NOTE.as_bytes());
-    tui.key(b"\x13");
-    show(&mut tui, "Hand back Atlas?");
-    show(&mut tui, NOTE);
-    show(&mut tui, "Enter return");
+    show(&mut tui, DRAFT);
+    toggle_project(&mut tui, "Hand back", LEAD, &lead);
+    show(&mut tui, "Handed back Atlas.");
+    show(&mut tui, "To Atlas");
+    show(&mut tui, DRAFT);
+    let handed_back = state(&mut owner, &lead);
+    let director_authority = authority(&lead, &director, 2, "director");
+    assert_eq!(handed_back["authority"], director_authority);
+    assert_eq!(handed_back["receipt"]["authority"], director_authority);
     assert_eq!(
-        state(&mut owner, &lead),
-        confirmed,
-        "editing the note must not hand back"
+        handed_back["receipt"]["disposition"],
+        json!({"status":"applied"})
     );
-    tui.key(b"\r");
-    show(&mut tui, "Return confirmed");
-    show(&mut tui, "Note queued, not acknowledged.");
-    let returned = state(&mut owner, &lead);
-    let after = authority(&lead, &director, 2, "director");
-    assert_eq!(returned["authority"], after);
-    assert_eq!(
-        returned["receipt"]["authority"], after,
-        "receipt names the exact original parent ID"
-    );
-    assert_eq!(returned["receipt"]["noteStatus"], "queued");
+    assert_eq!(handed_back["receipt"]["noteStatus"], Value::Null);
     assert_ne!(
-        returned["receipt"]["operationId"],
+        handed_back["receipt"]["operationId"],
         confirmed["receipt"]["operationId"]
     );
-    assert_eq!(
-        model_inputs(&world, &director, 1).len(),
-        1,
-        "director is still busy, so the note is not yet sent"
-    );
+    assert_eq!(handed_back["pendingRequests"], json!([]));
+    assert_eq!(model_inputs(&world, &lead, 1), answer_inputs);
+    let director_before_relay = model_inputs(&world, &director, 1);
+    assert_eq!(director_before_relay.len(), 1);
+    assert_eq!(director_before_relay[0]["message"], HOLD);
     assert!(model_inputs(&world, &other, 1).is_empty());
 
+    // Answer Once belongs to the owner-held native request. The quiet handback
+    // sends no note to the busy director; finishing its held turn must add no
+    // additional project prompt.
     release.release();
-    let mut latest = Value::Null;
-    assert!(
-        wait(|| {
-            latest = state(&mut owner, &lead);
-            latest["receipt"]["noteStatus"] == "acknowledged"
-        }),
-        "director never acknowledged the return note: {latest}"
+    owner.idle(&director);
+    let director_inputs = model_inputs(&world, &director, 1);
+    assert_eq!(director_inputs, director_before_relay);
+    assert_eq!(director_inputs.len(), 1);
+    assert_eq!(
+        state(&mut owner, &lead),
+        handed_back,
+        "finishing the held director turn does not repeat handback"
     );
     assert_eq!(
-        latest["receipt"]["operationId"],
-        returned["receipt"]["operationId"]
+        model_inputs(&world, &director, 1),
+        director_inputs,
+        "the quiet toggle adds no note, answer or result delivery"
     );
-    tui.key(b"\r");
-    show(&mut tui, "Note acknowledged by the director session.");
-    assert_eq!(state(&mut owner, &other), unrelated);
-    let inputs = model_inputs(&world, &director, 1);
-    assert_eq!(
-        inputs.len(),
-        2,
-        "only the background turn and handback: {inputs:?}"
-    );
-    assert_eq!(
-        inputs[1]["message"], expected_note,
-        "note reached the exact director session"
-    );
+    assert!(model_inputs(&world, &other, 1).is_empty());
     assert_exact_answer(&world, &lead, &prompt);
     tui.quit();
     world.check_script_exit(LEAD);
@@ -438,6 +496,253 @@ fn mobile_answer_once_uses_the_existing_request_without_taking_the_branch() {
 }
 
 #[test]
+fn mobile_project_handler_toggle_round_trips_same_descendant_chat_without_chat_effects() {
+    let (mut world, mut owner, director) = setup();
+    let lead = spawn_lead(&world, &director, LEAD, None);
+    let child = world.agent_client(&lead).id(
+        "agents.spawn",
+        json!({"role":"worker", "cwd":world.path("work"), "name":OTHER}),
+    );
+    assert_eq!(world.row(OTHER)["parentId"], lead);
+    owner.idle(&lead);
+    owner.idle(&child);
+
+    let initial = state(&mut owner, &lead);
+    let initial_authority = initial["authority"].clone();
+    let initial_handler = initial_authority["handler"]
+        .as_str()
+        .expect("fixture has a project handler");
+    let (first_action, first_notice, middle_handler, second_action, second_notice) =
+        match initial_handler {
+            "director" => (
+                "Take over",
+                "Took over Atlas.",
+                "owner",
+                "Hand back",
+                "Handed back Atlas.",
+            ),
+            "owner" => (
+                "Hand back",
+                "Handed back Atlas.",
+                "director",
+                "Take over",
+                "Took over Atlas.",
+            ),
+            other => panic!("unexpected initial handler: {other}"),
+        };
+    let initial_revision = initial_authority["revision"].as_u64().unwrap();
+    let mut tui = mobile(&world);
+    look(&mut tui);
+
+    // Focus the descendant chat before toggling; both directions must retain
+    // this exact lead scope rather than substituting the selected child.
+    tui.key(&[ESC, ESC, b" w"].concat());
+    tui.wait_for("collapsed lead in Desk", WAIT, |t| {
+        t.shown("Project desk") && t.shown("› ▸ Atlas") && !t.shown("Beacon")
+    });
+    tui.key(b"\x1b[C");
+    tui.wait_for("expanded lead shows descendant", WAIT, |t| {
+        t.shown("› ▾ Atlas") && t.shown("└ Beacon")
+    });
+    tui.key(b"j");
+    tui.key(b"\r");
+    show(&mut tui, "To Beacon");
+    // Return the composer to its Normal boundary so Space p is a chord, not
+    // literal composer input; the transcript stays on the same child chat.
+    tui.key(ESC);
+    show(&mut tui, "To Beacon");
+
+    toggle_project(&mut tui, first_action, LEAD, &lead);
+    tui.wait_for(
+        "first dynamic toggle applies in the same descendant chat",
+        WAIT,
+        |t| t.shown(first_notice) && t.shown("To Beacon"),
+    );
+    assert!(
+        !tui.shown("Take over this project?") && !tui.shown("Enter take over"),
+        "a clean toggle unexpectedly required a second confirmation:\n{}",
+        tui.screen()
+    );
+    let first = state(&mut owner, &lead);
+    let middle_authority = authority(&lead, &director, initial_revision + 1, middle_handler);
+    assert_eq!(first["authority"], middle_authority);
+    assert_eq!(first["receipt"]["authority"], middle_authority);
+    assert_eq!(first["receipt"]["disposition"], json!({"status":"applied"}));
+    assert_eq!(first["receipt"]["noteStatus"], Value::Null);
+    assert_eq!(first["pendingRequests"], json!([]));
+    let (middle_handler_label, middle_toggle_hint) = if middle_handler == "owner" {
+        ("You handling", "Space p h Hand back")
+    } else {
+        ("Director handling", "Space p h Take over")
+    };
+    tui.wait_for("fresh descendant authority and toggle hint", WAIT, |t| {
+        t.shown("To Beacon") && t.shown(middle_handler_label) && t.shown(middle_toggle_hint)
+    });
+
+    toggle_project(&mut tui, second_action, LEAD, &lead);
+    tui.wait_for(
+        "opposite toggle applies in the same descendant chat",
+        WAIT,
+        |t| t.shown(second_notice) && t.shown("To Beacon"),
+    );
+    let returned = state(&mut owner, &lead);
+    let expected_final = json!({
+        "leadId":lead,
+        "directorId":director,
+        "revision":initial_revision + 2,
+        "handler":initial_handler
+    });
+    assert_eq!(returned["authority"], expected_final);
+    assert_eq!(returned["receipt"]["authority"], expected_final);
+    assert_eq!(
+        returned["receipt"]["disposition"],
+        json!({"status":"applied"})
+    );
+    assert_eq!(returned["receipt"]["noteStatus"], Value::Null);
+    assert_ne!(
+        returned["receipt"]["operationId"],
+        first["receipt"]["operationId"]
+    );
+    assert_eq!(returned["pendingRequests"], json!([]));
+    assert_eq!(
+        state(&mut owner, &lead),
+        returned,
+        "readback is not a retry"
+    );
+
+    for (id, name) in [(&lead, LEAD), (&child, OTHER), (&director, "director")] {
+        assert!(
+            model_inputs(&world, id, 1).is_empty(),
+            "handler toggle wrote a prompt to {name}"
+        );
+    }
+    tui.quit();
+    world.check_script_exit(LEAD);
+    world.check_script_exit(OTHER);
+    owner.idle(&director);
+    world.stop_daemon();
+}
+
+#[test]
+fn mobile_project_toggle_rejects_a_stale_painted_direction() {
+    const RACING_OPERATION: &str = "01M9TH7A28JVDZ30P89K9R0999";
+
+    let (mut world, mut owner, director) = setup();
+    let lead = spawn_lead(&world, &director, LEAD, None);
+    owner.idle(&lead);
+    let mut tui = mobile(&world);
+    look(&mut tui);
+
+    paint_toggle_target(&mut tui, "Take over", LEAD, &lead);
+    // A separate authorized owner takes this exact lead after Space p paints.
+    // Its h suffix must not be reinterpreted as a handback.
+    let raced = owner.ok(
+        "project.takeQuiet",
+        json!({
+            "leadId":lead,
+            "directorId":director,
+            "expectedRevision":0,
+            "operationId":RACING_OPERATION,
+            "expectedOpenRequestId":null
+        }),
+    );
+    let current = authority(&lead, &director, 1, "owner");
+    assert_eq!(raced["disposition"]["status"], "applied");
+    assert_eq!(raced["authority"], current);
+    assert_eq!(raced["noteStatus"], Value::Null);
+
+    tui.key(b"h");
+    tui.wait_for(
+        "live owner handler after stale painted direction",
+        WAIT,
+        |t| t.shown("You handling") && t.shown("Space p h Hand back"),
+    );
+    assert!(!tui.shown("Took over Atlas."), "{}", tui.screen());
+    assert!(!tui.shown("Handed back Atlas."), "{}", tui.screen());
+    let after = state(&mut owner, &lead);
+    assert_eq!(after["authority"], current);
+    assert_eq!(after["receipt"]["authority"], current);
+    assert_eq!(after["receipt"]["operationId"], RACING_OPERATION);
+    assert!(model_inputs(&world, &lead, 1).is_empty());
+    assert!(model_inputs(&world, &director, 1).is_empty());
+
+    tui.quit();
+    world.check_script_exit(LEAD);
+    owner.idle(&director);
+    world.stop_daemon();
+}
+
+#[test]
+fn mobile_project_toggle_checks_exact_operation_after_lost_reply_without_retry() {
+    let world = World::socket_only();
+    let peer = ScriptedPeer::start(&world, "quiet-handback-lost-reply");
+    let mut tui = TuiPty::spawn(&world, 28, 54, &[]);
+    show(&mut tui, "To w1");
+    look(&mut tui);
+
+    toggle_project(&mut tui, "Hand back", LEAD, "w2");
+    assert!(wait(|| peer.call_count("project.handbackQuiet") == 1));
+    show(&mut tui, "Check: project transfer Atlas");
+    show(&mut tui, "Check project authority");
+    tui.key(ESC);
+    tui.wait_for(
+        "exact transfer check available from the live chat",
+        WAIT,
+        |t| t.shown("To Atlas") && t.shown("Check transfer"),
+    );
+
+    tui.key(b" ");
+    tui.wait_for("painted Project leader prefix for exact check", WAIT, |t| {
+        t.shown("Space · Leader")
+    });
+    tui.key(b"p");
+    tui.wait_for("painted exact transfer check", WAIT, |t| {
+        t.shown("c  Check transfer") && t.shown("Atlas · Check transfer")
+    });
+    tui.key(b"c");
+    show(&mut tui, "Current on read: Director · revision 2.");
+    show(&mut tui, "Recorded operation:");
+    show(&mut tui, "Applied · Director · rev 2");
+    show(&mut tui, "A read never repeats a transfer.");
+
+    let quiet = peer.params_for("project.handbackQuiet");
+    assert_eq!(
+        quiet.len(),
+        1,
+        "lost reply must not replay the transfer: {quiet:?}"
+    );
+    let operation_id = quiet[0]["operationId"]
+        .as_str()
+        .expect("quiet operation ID")
+        .to_owned();
+    assert_eq!(
+        quiet,
+        [json!({
+            "leadId":"w2",
+            "directorId":"w1",
+            "expectedRevision":1,
+            "operationId":operation_id
+        })]
+    );
+    let checks: Vec<_> = peer
+        .params_for("project.authority")
+        .into_iter()
+        .filter(|params| params["operationId"] == operation_id)
+        .collect();
+    assert_eq!(
+        checks,
+        [json!({"leadId":"w2","operationId":operation_id})],
+        "Check transfer must read the exact operation once"
+    );
+    assert_eq!(peer.call_count("project.handbackQuiet"), 1);
+    assert!(
+        peer.sent().is_empty(),
+        "quiet toggle must not send a prompt"
+    );
+    tui.quit();
+}
+
+#[test]
 fn mobile_direct_authority_survives_real_daemon_restart_without_replay() {
     let (mut world, mut owner, director) = setup();
     let lead = spawn_lead(&world, &director, LEAD, None);
@@ -468,10 +773,9 @@ fn mobile_direct_authority_survives_real_daemon_restart_without_replay() {
     assert_eq!(state(&mut owner, &other), unrelated);
     let mut tui = mobile(&world);
     look(&mut tui);
-    tui.key(b" p");
+    paint_toggle_target(&mut tui, "Hand back", LEAD, &lead);
     show(&mut tui, "You handling");
-    show(&mut tui, "Hand back");
-    assert!(!tui.shown("Work directly"), "{}", tui.screen());
+    assert!(!tui.shown("h  Take over"), "{}", tui.screen());
     tui.quit();
     for id in [&director, &lead, &other] {
         assert!(

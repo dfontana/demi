@@ -4,9 +4,9 @@ use demi_protocol::ids::{AgentId, RequestId, WorkspaceId};
 use demi_render::{theme, wrap};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
-use super::{App, Focus, TreeOperation, board, keys::StashTarget};
+use super::{App, Focus, TreeOperation, board, keys::StashTarget, surface};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeaderMenu {
@@ -28,10 +28,18 @@ pub(super) struct LeaderAnchor {
     request: Option<RequestId>,
     desk: Option<String>,
     authority: Option<String>,
+    project_direct: Option<super::direct::DirectScope>,
+    toggle_supported: bool,
     online: bool,
     watch_ready: bool,
     snapshot_inflight: bool,
     boundary: bool,
+}
+
+impl LeaderAnchor {
+    pub(super) fn toggle_scope(&self) -> Option<&super::direct::DirectScope> {
+        self.project_direct.as_ref()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +55,7 @@ pub(super) struct LeaderState {
     pub(super) menu: LeaderMenu,
     pub(super) anchor: LeaderAnchor,
     pub(super) stash_target: Option<StashTarget>,
+    pub(super) quiet_painted: bool,
     pub(super) session_plans: Vec<(
         LeaderAction,
         Result<super::key_integrations::SessionPlan, String>,
@@ -88,8 +97,7 @@ pub(super) enum LeaderAction {
     LookAtLead,
     NewTopic,
     StartProject,
-    WorkDirectly,
-    HandBack,
+    ToggleHandler,
     CheckHandler,
     SetAside,
     SetAsideList,
@@ -195,8 +203,7 @@ impl LeaderMenu {
         const PROJECT: &[LeaderBinding] = &[
             B::new('l', Action::LookAtLead, "Look at lead"),
             B::new('n', Action::NewTopic, "New discussion"),
-            B::new('d', Action::WorkDirectly, "Work directly…"),
-            B::new('h', Action::HandBack, "Hand back…"),
+            B::new('h', Action::ToggleHandler, "Project handler"),
             B::new('c', Action::CheckHandler, "Handler status"),
             B::new('s', Action::SetAside, "Set aside"),
             B::new('f', Action::SetAsideList, "Set aside list"),
@@ -237,6 +244,7 @@ impl LeaderMenu {
 
 impl App {
     pub(super) fn leader_anchor(&self) -> LeaderAnchor {
+        let project_direct = self.project_direct_scope();
         let row = self
             .selected
             .as_ref()
@@ -258,6 +266,10 @@ impl App {
             },
             desk: self.key_desk_scope().map(|(token, _)| token),
             authority: self.key_direct_scope().map(|(token, _)| token),
+            toggle_supported: project_direct
+                .as_ref()
+                .is_some_and(|s| self.toggle_supported(s.before.handler)),
+            project_direct,
             online: self.link.connected,
             watch_ready: self.link.state == super::Link::Up,
             snapshot_inflight: self.link.snapshot_inflight,
@@ -309,6 +321,9 @@ impl App {
     }
 
     pub(super) fn draw_current_leader(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        if let Some(leader) = &mut self.leader {
+            leader.quiet_painted = false;
+        }
         let Some(leader) = &self.leader else {
             return;
         };
@@ -319,21 +334,47 @@ impl App {
         }
         let stale = leader.anchor != self.leader_anchor();
         let mut lines = Vec::new();
+        let mut quiet_rows = 0;
         if stale {
             lines.push(Line::styled(
                 "Context changed · no action taken",
                 theme::ATTENTION,
             ));
         } else {
-            if let Some(hint) = &leader.hint {
-                lines.push(Line::styled(hint.clone(), theme::ATTENTION));
-            }
-            let bindings: Vec<_> = menu
+            let mut bindings: Vec<_> = menu
                 .bindings()
                 .iter()
                 .copied()
                 .filter(|binding| self.leader_action_visible(binding.action))
                 .collect();
+            if let Some(index) = bindings
+                .iter()
+                .position(|b| b.action == LeaderAction::ToggleHandler)
+            {
+                let binding = bindings.remove(index);
+                if let Some(scope) = leader.anchor.toggle_scope() {
+                    lines.push(self.leader_binding_line(binding));
+                    lines.push(Line::from(vec![
+                        Span::styled("    Project · ", theme::MUTED),
+                        Span::styled(
+                            self.key_agent_label(&scope.before.lead_id, width.saturating_sub(14)),
+                            theme::ACCENT,
+                        ),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::styled("    ID · ", theme::MUTED),
+                        surface::literal(&scope.before.lead_id.0, theme::MUTED),
+                    ]));
+                    quiet_rows = if width >= 24 {
+                        surface::rows(lines.clone(), area.width).len()
+                    } else {
+                        0
+                    };
+                }
+            }
+            if let Some(hint) = &leader.hint {
+                lines.push(Line::styled(hint.clone(), theme::ATTENTION));
+            }
             if menu == LeaderMenu::Root && width >= 36 {
                 let split = bindings.partition_point(|b| {
                     !matches!(b.action, LeaderAction::Open(_) | LeaderAction::Quit)
@@ -359,10 +400,14 @@ impl App {
                 lines.extend(bindings.iter().map(|&b| self.leader_binding_line(b)));
             }
         }
+        let common = [
+            ("Esc", "cancel", theme::MUTED),
+            ("?", "Keys", theme::ACCENT),
+        ];
         let footer = if menu == LeaderMenu::Root || stale {
-            "Esc cancel · ? Keys"
+            surface::actions(&common)
         } else {
-            "⌫ back · Esc cancel · ? Keys"
+            surface::actions(&[("⌫", "back", theme::MUTED), common[0], common[1]])
         };
         let composer_top = self.hit_rects.input_rect.y.saturating_sub(area.y);
         let fit_above_input = composer_top > 0 && usize::from(composer_top) >= lines.len() + 3;
@@ -385,6 +430,7 @@ impl App {
         self.hit_rects.leader = used.1;
         if let Some(leader) = &mut self.leader {
             leader.scroll = used.0;
+            leader.quiet_painted = quiet_rows > 0 && used.0 == 0 && used.2 >= quiet_rows;
         }
     }
 
@@ -427,6 +473,25 @@ impl App {
             A::Issues if self.issue_categories().count() > 0 => {
                 format!("Issues {}", self.issue_categories().count())
             }
+            A::ToggleHandler => self
+                .leader
+                .as_ref()
+                .and_then(|leader| {
+                    leader
+                        .anchor
+                        .toggle_scope()
+                        .map(|scope| (scope, leader.anchor.toggle_supported))
+                })
+                .map_or_else(
+                    || binding.label.to_owned(),
+                    |(scope, supported)| {
+                        if supported {
+                            scope.toggle_label().to_owned()
+                        } else {
+                            format!("{} · unavailable", scope.toggle_label())
+                        }
+                    },
+                ),
             A::CheckHandler => self
                 .key_project_status_label()
                 .unwrap_or(binding.label)
@@ -471,7 +536,22 @@ impl App {
                     ("l", "Discuss in the lead chat"),
                     ("Enter", "Open selected lead or worker"),
                     ("r", "Rename this project"),
-                    ("h", "Review Hand back if you handle it"),
+                    ("Space p h", "Take over / Hand back"),
+                    ("Space p c", "Check handler or transfer"),
+                    ("Esc", "Back to Desk"),
+                ],
+            );
+        }
+        if self.project_overview() {
+            return (
+                "Project Overview",
+                &[
+                    ("j k · ↑↓", "Select a row"),
+                    ("Enter", "Open the selected row"),
+                    ("l", "View the lead chat"),
+                    ("n", "New discussion"),
+                    ("Space p h", "Take over / Hand back"),
+                    ("Space p c", "Check handler or transfer"),
                     ("Esc", "Back to Desk"),
                 ],
             );
@@ -530,6 +610,8 @@ impl App {
                     ("Drag", "Select and copy"),
                     ("Space c l", "Jump to latest"),
                     ("Space v", "Show Quiet / All"),
+                    ("Space p h", "Take over / Hand back"),
+                    ("Space p c", "Check project handler"),
                     ("Ctrl+c", "Interrupt named agent"),
                 ],
             ),
@@ -558,7 +640,8 @@ impl App {
                         ("Enter", "Send to the lead"),
                         ("Ctrl+j", "Newline"),
                         ("Space c s", "Stash / restore in Normal"),
-                        ("Space p h", "Review Hand back in Normal"),
+                        ("Space p h", "Take over / Hand back"),
+                        ("Space p c", "Check project handler"),
                         ("Esc", "Leave current layer"),
                     ],
                 )
@@ -646,8 +729,19 @@ impl App {
         let lines = entries
             .into_iter()
             .map(|(key, what)| {
+                let what = if key == "Space p h" {
+                    self.project_direct_scope().map_or(what, |s| {
+                        if self.toggle_supported(s.before.handler) {
+                            s.toggle_label()
+                        } else {
+                            "Unavailable on this daemon"
+                        }
+                    })
+                } else {
+                    what
+                };
                 Line::from(vec![
-                    Span::styled(format!(" {key:<16} "), theme::ACCENT),
+                    Span::styled(format!(" {key:<16} "), theme::ACCENT.bold()),
                     Span::raw(what),
                 ])
             })
@@ -660,12 +754,15 @@ impl App {
             self.leader_scope_label(LeaderMenu::Root, label_width),
             width,
         );
-        let (scroll, hit) = draw_help_panel(
+        let (scroll, hit, _) = draw_help_panel(
             frame,
             area,
             heading,
             lines,
-            "Esc back · Space commands",
+            surface::actions(&[
+                ("Esc", "back", theme::MUTED),
+                ("Space", "commands", theme::ACCENT),
+            ]),
             self.help_scroll,
             true,
         );
@@ -703,7 +800,7 @@ fn two_columns(left: Line<'static>, right: Line<'static>, width: usize) -> Line<
 }
 
 fn panel_heading(title: &str, scope: String, width: usize) -> Line<'static> {
-    let mut title = wrap::truncate(Line::styled(title.to_owned(), theme::ACCENT), width);
+    let mut title = wrap::truncate(surface::title(title, theme::ACCENT), width);
     let room = width.saturating_sub(title.width() + 2);
     if room > 0 && !scope.is_empty() {
         let scope = wrap::truncate(Line::styled(scope, theme::MUTED), room);
@@ -719,18 +816,14 @@ fn draw_help_panel(
     area: Rect,
     heading: Line<'static>,
     lines: Vec<Line<'static>>,
-    footer: &'static str,
+    footer: Line<'static>,
     scroll: u16,
     center: bool,
-) -> (u16, Rect) {
+) -> (u16, Rect, usize) {
     if area.width == 0 || area.height < 3 {
-        return (0, Rect::default());
+        return (0, Rect::default(), 0);
     }
-    let width = usize::from(area.width);
-    let lines: Vec<_> = lines
-        .into_iter()
-        .flat_map(|line| wrap::wrap_line_indent(line, width, None))
-        .collect();
+    let lines = surface::rows(lines, area.width);
     let separator = u16::from(area.height >= 5);
     let height = (lines.len() + 2 + usize::from(separator)).min(area.height.into()) as u16;
     let above = if center {
@@ -739,27 +832,12 @@ fn draw_help_panel(
         area.height - height
     };
     let popup = Rect::new(area.x, area.y + above, area.width, height);
-    let inner = Rect::new(
-        popup.x,
-        popup.y + 1 + separator,
-        popup.width,
-        popup.height - 2 - separator,
-    );
-    frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Paragraph::new(heading),
-        Rect::new(popup.x, popup.y, popup.width, 1),
-    );
-    if separator > 0 {
-        frame.render_widget(
-            Paragraph::new(Line::styled("─".repeat(width), theme::MUTED)),
-            Rect::new(popup.x, popup.y + 1, popup.width, 1),
-        );
-    }
-    let legend = wrap::truncate(Line::styled(footer, theme::MUTED), width);
-    frame.render_widget(
-        Paragraph::new(legend),
+    let mut inner = surface::sheet(frame, popup, heading, separator > 0);
+    inner.height -= 1;
+    surface::draw_row(
+        frame,
         Rect::new(popup.x, inner.bottom(), popup.width, 1),
+        footer,
     );
     let max_scroll = lines.len().saturating_sub(usize::from(inner.height)) as u16;
     let scroll = scroll.min(max_scroll);
@@ -771,6 +849,7 @@ fn draw_help_panel(
         } else {
             Rect::default()
         },
+        usize::from(inner.height),
     )
 }
 

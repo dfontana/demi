@@ -7,6 +7,7 @@ const TITLE: &str = "Sketch the release plan";
 const ANSWER: &str = "Consider staged sign-offs.";
 const RENAMED: &str = "Release preparation";
 const GENERAL_DRAFT: &str = "General draft stays with Studio";
+const LEAD_DRAFT: &str = "Stay a lead draft through both handler changes";
 const FOLLOWUP: &str = "Keep both sign-offs";
 const FOLLOWUP_ANSWER: &str = "Both sign-offs stay in the plan.";
 
@@ -71,7 +72,7 @@ fn no_director_topic(owner: &mut Client, root: &str) {
 }
 
 #[test]
-fn new_project_first_prompt_is_literal_then_rename_followup_and_handback_use_the_exact_lane() {
+fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_exact_lane() {
     let mut world = World::sandbox();
     world.start_daemon(&[]);
     let mut owner = world.client();
@@ -193,32 +194,18 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_handback_use_the
     assert_eq!(prompt_inputs(&world, &lead, 1), vec![OPENING, FOLLOWUP]);
     assert!(prompt_inputs(&world, &studio, 1).is_empty());
 
-    // Handback uses existing authority, sends only its explicitly reviewed
-    // instruction, and keeps the coordinator's own transcript and identity.
-    let note = "Review the planned sign-offs.";
-    let handback = format!(
-        "Project handback confirmed. You coordinate lead {lead} again. No additional approval is implied.\n\nOwner's next instruction:\n{note}"
-    );
-    declare_push(&world, &handback, "Return noted in Studio.", None);
-    world.expect_case(
-        "director",
-        vec![pi_text_exchange(
-            GENERAL_DRAFT,
-            "General remained separate.",
-        )],
-    );
+    // Transfer from the renamed lead chat without submitting either chat's
+    // draft or adding a message. Check the two painted directions separately.
     transcript_focus(&mut tui);
-    tui.key(b" ph");
-    show(&mut tui, "Hand back Release preparation?");
-    tui.key(b"e");
-    show(&mut tui, "Edit return note");
-    tui.paste(note.as_bytes());
-    tui.key(b"\x13");
-    show(&mut tui, "Enter return");
+    tui.key(b"i");
+    tui.paste(LEAD_DRAFT.as_bytes());
+    tui.wait_for("unsent lead draft", WAIT, |t| t.inserting(LEAD_DRAFT));
+    transcript_focus(&mut tui);
+    tui.key(b" p");
+    show(&mut tui, "h  Hand back");
     assert_eq!(authority(&mut owner, &lead), born);
-    tui.key(b"\r");
-    show(&mut tui, "Return confirmed");
-    settled_reply(&mut owner, &studio, "Return noted in Studio.");
+    tui.key(b"h");
+    show(&mut tui, "Handed back Release preparation.");
     let returned = authority(&mut owner, &lead);
     assert_eq!(returned["handler"], "director");
     assert_eq!(returned["directorId"], studio);
@@ -226,19 +213,44 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_handback_use_the
         returned["revision"].as_u64().unwrap(),
         born["revision"].as_u64().unwrap() + 1
     );
-    tui.key(b"\r");
-    show(&mut tui, "Note acknowledged by the director session.");
-    tui.key(ESC);
-    wait_recipient(&mut tui, RENAMED);
+    assert!(addressed_to(&tui, RENAMED));
     show(&mut tui, "Director handling");
     show(&mut tui, FOLLOWUP_ANSWER);
     tui.key(b"i");
-    tui.paste(b"Stay a lead draft after handback");
+    tui.wait_for("same lead draft after handback", WAIT, |t| {
+        t.inserting(LEAD_DRAFT)
+    });
     tui.key(b"\r");
     show(&mut tui, "View only");
-    show(&mut tui, "Stay a lead draft after handback");
+    show(&mut tui, LEAD_DRAFT);
+    transcript_focus(&mut tui);
+    tui.key(b" p");
+    show(&mut tui, "h  Take over");
+    tui.key(b"h");
+    show(&mut tui, "Took over Release preparation.");
+    assert!(addressed_to(&tui, RENAMED));
+    let back = authority(&mut owner, &lead);
+    assert_eq!(back["handler"], "owner");
+    assert_eq!(back["leadId"], lead);
+    assert_eq!(back["directorId"], studio);
+    assert_eq!(
+        back["revision"].as_u64().unwrap(),
+        returned["revision"].as_u64().unwrap() + 1
+    );
+    tui.key(b"i");
+    tui.wait_for("same lead draft after take over", WAIT, |t| {
+        t.inserting(LEAD_DRAFT)
+    });
     assert_eq!(prompt_inputs(&world, &lead, 1), vec![OPENING, FOLLOWUP]);
+    assert!(prompt_inputs(&world, &studio, 1).is_empty());
 
+    world.expect_case(
+        "director",
+        vec![pi_text_exchange(
+            GENERAL_DRAFT,
+            "General remained separate.",
+        )],
+    );
     transcript_focus(&mut tui);
     tui.key(OPEN_PROJECTS);
     select_project_desk_row(&mut tui, "General");
@@ -253,10 +265,7 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_handback_use_the
     owner.idle(&studio);
     assert!(tui.quit().success());
     assert_eq!(prompt_inputs(&world, &lead, 1), vec![OPENING, FOLLOWUP]);
-    assert_eq!(
-        prompt_inputs(&world, &studio, 1),
-        vec![handback, GENERAL_DRAFT.into()]
-    );
+    assert_eq!(prompt_inputs(&world, &studio, 1), vec![GENERAL_DRAFT]);
     assert!(prompt_inputs(&world, &primary, 1).is_empty());
     assert!(!world.agent_dir(&lead).join("events.2.log").exists());
     world.check_script_exit(RENAMED);

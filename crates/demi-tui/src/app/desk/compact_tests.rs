@@ -1,0 +1,397 @@
+use super::tests::{key, paint, populated};
+use super::*;
+use crate::app::AgentDraft;
+use crate::app::test_support::row;
+use crate::editor::Editor;
+use ratatui::style::Color;
+use ratatui::{Terminal, backend::TestBackend};
+
+fn hit(app: &App, id: RowId) -> Rect {
+    app.desk
+        .hits
+        .iter()
+        .find(|hit| hit.action == Action::Row(id.clone()))
+        .expect("row painted")
+        .area
+}
+
+fn child(id: &str, parent: &str) -> AgentRow {
+    let mut agent = row(id);
+    agent.parent_id = Some(parent.into());
+    // Deliberately contradict the actual edge and share workspace evidence.
+    agent.depth = 29;
+    agent.workspace_id = Some("same-workspace".into());
+    agent
+}
+
+#[test]
+fn compact_desk_guides_follow_actual_parent_edges_at_phone_widths() {
+    for width in [40, 54] {
+        let mut app = populated();
+        let mut peer = row("peer-root");
+        peer.role = Role::Director;
+        app.agents.extend([
+            child("worker2", "lead-a"),
+            child("deeper", "deep"),
+            child("deep", "worker"),
+            child("deep2", "worker"),
+            peer,
+            child("peer-project", "peer-root"),
+            child("orphan", "absent"),
+        ]);
+        for row in &mut app.agents[1..4] {
+            row.workspace_id = Some("same-workspace".into());
+        }
+        app.paste("Keep this draft on General");
+        app.open_project_desk();
+        app.desk.select(Some(RowId::Lead("lead-a".into())));
+        let height = if width == 40 { 22 } else { 28 };
+        let folded = paint(&mut app, width, height);
+        assert_eq!(folded.matches("Project desk").count(), 1, "{folded}");
+        assert!(
+            !folded.contains("To director")
+                && !folded.contains("ctx ")
+                && !folded.contains("Handler "),
+            "{folded}"
+        );
+        assert!(
+            folded.contains("▸ lead-a") && !folded.contains("deeper"),
+            "{folded}"
+        );
+        app.key(key(KeyCode::Right));
+        let view = paint(&mut app, width, height);
+        let children = [
+            ("worker", "├ worker "),
+            ("deep", "│ ├ deep "),
+            ("deeper", "│ │ └ deeper "),
+            ("deep2", "│ └ deep2 "),
+            ("worker2", "└ worker2 "),
+        ];
+        let lead_y = hit(&app, RowId::Lead("lead-a".into())).y;
+        let view_lines = view.lines().collect::<Vec<_>>();
+        let name_column = |y: u16, name: &str| {
+            let line = view_lines[usize::from(y)];
+            line[..line.find(name).expect("name painted")].width()
+        };
+        let lead_x = name_column(lead_y, "lead-a");
+        assert!(name_column(lead_y + 1, "worker") > lead_x, "{view}");
+        assert!(
+            name_column(lead_y + 2, "deep") > name_column(lead_y + 1, "worker"),
+            "{view}"
+        );
+        assert!(
+            name_column(lead_y + 3, "deeper") > name_column(lead_y + 2, "deep"),
+            "{view}"
+        );
+        for (index, (id, want)) in children.into_iter().enumerate() {
+            let area = hit(&app, RowId::Chat(id.into()));
+            assert_eq!(area.height, 1, "{view}");
+            assert_eq!(area.y, lead_y + 1 + index as u16, "{view}");
+            assert!(
+                view.lines().nth(area.y.into()).unwrap().contains(want),
+                "{view}"
+            );
+        }
+        let sibling = hit(&app, RowId::Lead("lead-b".into()));
+        assert_eq!((sibling.y, sibling.height), (lead_y + 6, 1), "{view}");
+        assert!(
+            view.lines()
+                .nth(sibling.y.into())
+                .unwrap()
+                .starts_with("  lead-b"),
+            "{view}"
+        );
+        assert!(
+            !view.contains("peer-project") && view.contains("orphan"),
+            "{view}"
+        );
+        assert_eq!(app.editor_agent, Some("director".into()));
+        assert_eq!(app.editor.text(), "Keep this draft on General");
+        app.key(key(KeyCode::Left));
+        assert!(!paint(&mut app, width, 23).contains("deeper"));
+    }
+}
+
+#[test]
+fn desk_distinguishes_idle_settled_active_and_unverified_work_on_phones() {
+    use demi_protocol::agent::{Diffstat, RunStatus, SettledTurnSummary};
+    use demi_protocol::delivery::TurnStatus;
+
+    let done = SettledTurnSummary {
+        turn: 7,
+        status: TurnStatus::Done,
+    };
+    for (width, height) in [(40, 22), (54, 28)] {
+        let mut app = populated();
+        let lead = RowId::Lead("lead-a".into());
+        let never = RowId::Lead("lead-b".into());
+        let lead_row = &mut app.agents[1];
+        lead_row.lifecycle = Lifecycle::Parked { auto: None };
+        lead_row.last_settled_turn = Some(done);
+        lead_row.workspace_id = Some("real-managed-workspace".into());
+        lead_row.workspace_creator = Some(lead_row.id.clone());
+        lead_row.workspace_base = Some("base".into());
+        lead_row.jj_workspace = Some("desk-fixture".into());
+        lead_row.diffstat = Some(Diffstat {
+            files: 4,
+            added: 10,
+            removed: 3,
+        });
+        app.agents.push(child("deep", "worker"));
+        app.open_project_desk();
+        app.desk.select(Some(lead.clone()));
+        let row_at = |view: &str, y: u16| view.lines().nth(y.into()).unwrap().to_owned();
+        let view = paint(&mut app, width, height);
+        assert!(
+            row_at(&view, hit(&app, never.clone()).y).ends_with("Idle"),
+            "{view}"
+        );
+        assert!(
+            row_at(&view, hit(&app, lead.clone()).y).ends_with("Last turn done"),
+            "{view}"
+        );
+        assert!(
+            view.contains("lead-a · parked · Last turn #7: done")
+                && view.contains("Last sampled: 4 changed files")
+                && view.contains("integration not checked"),
+            "{view}"
+        );
+
+        // A shared workspace borrower has the same diff but is not its producer.
+        app.agents[1].workspace_creator = Some("worker".into());
+        assert!(!paint(&mut app, width, height).contains("4 changed files"));
+        app.agents[2].lifecycle = Lifecycle::Parked { auto: None };
+        let view = paint(&mut app, width, height);
+        assert!(
+            row_at(&view, hit(&app, never).y).ends_with("parked"),
+            "{view}"
+        );
+
+        // An active grandchild remains visible on the collapsed project row.
+        app.agents[4].status = RunStatus::Tool;
+        let view = paint(&mut app, width, height);
+        assert!(
+            row_at(&view, hit(&app, lead.clone()).y).ends_with("Worker active"),
+            "{view}"
+        );
+        assert!(
+            !view.contains("Last turn done")
+                && view.contains("lead-a · Worker active")
+                && view.contains("#7: done")
+                && !view.contains("deep"),
+            "{view}"
+        );
+        app.agents[4].status = RunStatus::Idle;
+        app.agents[4].open_requests = 1;
+        let view = paint(&mut app, width, height);
+        assert!(
+            row_at(&view, hit(&app, lead.clone()).y).ends_with("Inbox"),
+            "{view}"
+        );
+        assert!(
+            view.contains("Open request · check Inbox") && !view.contains("Last turn done"),
+            "{view}"
+        );
+        app.agents[4].open_requests = 0;
+        app.agents[4].held = 1;
+        let view = paint(&mut app, width, height);
+        assert!(
+            row_at(&view, hit(&app, lead.clone()).y).ends_with("Worker pending"),
+            "{view}"
+        );
+        app.agents[4].held = 0;
+        app.agents[1].last_settled_turn = Some(SettledTurnSummary {
+            turn: 8,
+            status: TurnStatus::Error,
+        });
+        let view = paint(&mut app, width, height);
+        assert!(
+            row_at(&view, hit(&app, lead.clone()).y).ends_with("Last turn failed")
+                && view.contains("Last turn #8: failed"),
+            "{view}"
+        );
+
+        app.agents[1].last_settled_turn = Some(done);
+        app.agents[1].workspace_stale = true;
+        let view = paint(&mut app, width, height);
+        assert!(
+            row_at(&view, hit(&app, lead.clone()).y).ends_with("Workspace stale")
+                && !view.contains("Last turn done"),
+            "{view}"
+        );
+        app.link.lists_due = true;
+        let view = paint(&mut app, width, height);
+        assert!(
+            row_at(&view, hit(&app, lead).y).ends_with("Status unknown")
+                && !view.contains("Last turn #7")
+                && !view.contains("integration not checked"),
+            "{view}"
+        );
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
+fn compact_desk_handler_attention_and_draft_are_independent_and_scoped() {
+    let mut app = populated();
+    app.agents[0].name = "Ada".into();
+    app.direct.supported = true;
+    app.direct.fresh = true;
+    for (index, handler) in [(1, ProjectHandler::Owner), (2, ProjectHandler::Director)] {
+        let member = &mut app.agents[index];
+        member.project_authority = Some(ProjectAuthority {
+            lead_id: member.id.clone(),
+            director_id: "director".into(),
+            handler,
+            revision: 0,
+        });
+    }
+    app.agents.push(child("unverified", "director"));
+    app.agents[1].held = 2;
+    app.agents[3].open_requests = 1;
+    app.drafts.insert(
+        "lead-a".into(),
+        AgentDraft {
+            editor: Editor::new("private draft"),
+            revision: 0,
+        },
+    );
+    app.note_project_gap(&"lead-a".into());
+    app.open_project_desk();
+    app.desk.select(Some(RowId::Lead("lead-a".into())));
+    app.key(key(KeyCode::Right));
+    let mut terminal = Terminal::new(TestBackend::new(40, 23)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buf = terminal.backend().buffer();
+    let inspect = |id: RowId, needle: &str| {
+        let area = hit(&app, id);
+        let line = (area.x..area.right())
+            .map(|x| buf[(x, area.y)].symbol())
+            .collect::<String>();
+        assert!(line.contains(needle), "{line}");
+        (line, area)
+    };
+    for (id, needle, color) in [
+        ("lead-a", "You", Color::Cyan),
+        ("lead-b", "Ada", Color::Green),
+        ("unverified", "?", Color::Reset),
+    ] {
+        let (line, area) = inspect(RowId::Lead(id.into()), needle);
+        let col = line[..line.find(needle).unwrap()].width() as u16;
+        assert_eq!(buf[(area.x + col, area.y)].fg, color, "{line}");
+        assert!(!line.contains("handling"), "{line}");
+        assert_eq!(line.contains("✎ ⏸"), id == "lead-a", "{line}");
+        assert_eq!(line.contains("Inbox !"), id == "lead-a", "{line}");
+    }
+    let (worker, _) = inspect(RowId::Chat("worker".into()), "Inbox");
+    assert!(
+        !worker.contains("You") && !worker.contains('✎') && !worker.contains('⏸'),
+        "{worker}"
+    );
+    let view = paint(&mut app, 40, 23);
+    assert!(
+        view.contains("lead-a · You ✎ ⏸") && !view.contains("You/name/?"),
+        "{view}"
+    );
+    assert!(
+        view.contains("You handling · Lead draft held · 2 held"),
+        "{view}"
+    );
+    assert!(!view.contains("private draft"), "{view}");
+}
+
+#[test]
+fn overview_separates_project_context_from_fully_painted_actions() {
+    for (width, height) in [(40, 22), (54, 28), (40, 40), (80, 24), (120, 24)] {
+        let mut app = populated();
+        app.agents[0].name = "Demi".into();
+        app.agents[1].name = "Atlas".into();
+        app.direct.supported = true;
+        app.direct.fresh = true;
+        let lead: AgentId = "lead-a".into();
+        let authority = ProjectAuthority {
+            lead_id: lead.clone(),
+            director_id: "director".into(),
+            revision: 0,
+            handler: ProjectHandler::Director,
+        };
+        app.agents[1].project_authority = Some(authority.clone());
+        app.open_project_desk();
+        app.open_project_overview(lead.clone());
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = |rect: Rect| {
+            (rect.x..rect.right())
+                .map(|x| buffer[(x, rect.y)].symbol())
+                .collect::<String>()
+        };
+        let pane = app.desk.pane;
+        assert!(text(pane).starts_with("Atlas / Overview"));
+        assert_eq!(buffer[(pane.x, pane.y)].fg, theme::ACCENT_COLOR);
+        assert!(
+            text(Rect {
+                y: pane.y + 1,
+                ..pane
+            })
+            .starts_with("Project · Demi handling")
+        );
+        let handoff = HandoffAction::Take(app.direct_scope_for(&lead).unwrap());
+        let action = &app
+            .desk
+            .hits
+            .iter()
+            .find(|hit| hit.action == Action::Handoff(lead.clone(), handoff.clone()))
+            .unwrap()
+            .area;
+        assert_eq!(text(*action), "Space p h Take over");
+        assert_eq!(buffer[(action.x, action.y)].fg, theme::ACCENT_COLOR);
+        assert!(action.y > pane.y + 1);
+        assert_eq!(
+            app.selected,
+            Some("director".into()),
+            "the Deck never rewrites chat focus"
+        );
+    }
+}
+
+#[test]
+fn compact_desk_scroll_and_click_keep_exact_descendant_target() {
+    let mut app = populated();
+    for i in 2..=21 {
+        app.agents.push(child(&format!("worker{i}"), "lead-a"));
+    }
+    app.agents.push(child("deep", "worker20"));
+    app.paste("General draft stays put");
+    app.open_project_desk();
+    app.desk.select(Some(RowId::Lead("lead-a".into())));
+    app.key(key(KeyCode::Right));
+    let view = paint(&mut app, 40, 16);
+    assert!(!view.contains("worker20"), "{view}");
+    let at = Position::new(app.desk.pane.x, app.desk.pane.y);
+    for _ in 0..20 {
+        app.desk_mouse(MouseEventKind::ScrollDown, at);
+    }
+    let view = paint(&mut app, 40, 16);
+    assert_eq!(
+        app.desk.selected(),
+        Some(&RowId::Chat("worker20".into())),
+        "{view}"
+    );
+    assert!(app.desk.scroll > 0);
+    assert_eq!(app.selected, Some("director".into()));
+    app.key(key(KeyCode::Down));
+    paint(&mut app, 40, 16);
+    let area = hit(&app, RowId::Chat("deep".into()));
+    assert_eq!(area.height, 1);
+    let at = Position::new(area.right() - 1, area.y);
+    app.desk_mouse(MouseEventKind::Down(MouseButton::Left), at);
+    app.desk_mouse(MouseEventKind::Up(MouseButton::Left), at);
+    assert_eq!(app.selected, Some("deep".into()));
+    assert_eq!(app.editor_agent, Some("deep".into()));
+    assert_eq!(
+        app.drafts.get(&"director".into()).unwrap().editor.text(),
+        "General draft stays put"
+    );
+    assert!(app.pending.is_none() && !app.desk_is_open());
+}

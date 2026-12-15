@@ -55,7 +55,9 @@ methods! {
     PROJECT_RECOVER_HELD_STATUS: "project.recoverHeldStatus", ProjectRecoverHeldParams => Option<InterruptResult>;
     PROJECT_AUTHORITY: "project.authority", ProjectAuthorityParams => ProjectAuthorityResult;
     PROJECT_TAKE: "project.take", TakeParams => TransferReceipt;
+    PROJECT_TAKE_QUIET: "project.takeQuiet", TakeParams => TransferReceipt;
     PROJECT_HANDBACK: "project.handback", HandbackParams => TransferReceipt;
+    PROJECT_HANDBACK_QUIET: "project.handbackQuiet", HandbackQuietParams => TransferReceipt;
     PROJECT_NEW_LEAD_REPLIES: "project.newLeadReplies", NewLeadRepliesParams => Vec<AgentId>;
     PROJECT_SEE_LEAD_REPLIES: "project.seeLeadReplies", SeeLeadRepliesParams => Empty;
     PROJECT_LEAD_REPLY_HISTORY: "project.leadReplyHistory", LeadRepliesParams => LeadReplyHistoryPage;

@@ -1543,6 +1543,10 @@ impl App {
         self.chat_header.clear_picker_hits();
         self.invalidate_desk_paint();
         self.invalidate_topic_paint();
+        self.invalidate_direct_paint();
+        if let Some(leader) = &mut self.leader {
+            leader.quiet_painted = false;
+        }
         // Invalidate the mouse target immediately, but keep the Echo phase
         // through the resize. The next paint recalculates how many cells fit.
         self.composer_chrome.activity_hit = Rect::default();
@@ -2044,7 +2048,18 @@ impl App {
         if self.project_prompt_page() {
             let feedback = PaneFeedback::collect(self, false, false);
             let notice = feedback.draw_strip(frame, &mut area, 5);
-            self.draw_project_desk(frame, area);
+            self.draw_project_desk(frame, area, false);
+            return notice;
+        }
+        if self.desk_is_open() {
+            let nav = take_rows(&mut area, 1);
+            if !nav.is_empty() {
+                let line = self.desk_navigation_line(nav, &agent);
+                frame.render_widget(Paragraph::new(line), nav);
+            }
+            let feedback = PaneFeedback::collect(self, false, false);
+            let notice = feedback.draw_strip(frame, &mut area, 3);
+            self.draw_project_desk(frame, area, !nav.is_empty());
             return notice;
         }
         self.configure_chat(&agent, usize::from(area.width.saturating_sub(2)));
@@ -2088,11 +2103,6 @@ impl App {
         let header = take_rows(&mut area, header_height);
         if !header.is_empty() {
             self.draw_agent_header(frame, header, &agent);
-        }
-        if self.desk_is_open() {
-            let notice = feedback.draw_strip(frame, &mut area, 3);
-            self.draw_project_desk(frame, area);
-            return notice;
         }
         if self.topic_read_only() {
             let notice = feedback.draw_strip(frame, &mut area, 3);

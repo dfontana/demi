@@ -249,7 +249,7 @@ grouptitles = {
     "Reading": "Transcript folding",
     "Return": "Returning to Demi",
     "Names": "Long names",
-    "Direct": "Direct work & handback",
+    "Direct": "Project authority toggle",
     "MCP": "MCP controls",
     "Tree": "Tree controls",
     "Boards": "Directors & boards",
@@ -708,7 +708,7 @@ def listing():
                 ("newproject", "New project → explicit submission"),
                 ("startunconfirmed", "Unconfirmed start → exact status check"),
                 ("implementation", "Open an implementation worker chat"),
-                ("general", "General → Desk → handback"),
+                ("general", "General → Desk → project handler"),
                 ("updates", "Triage project progress"),
                 ("xbusy", "Who is working?"),
                 ("files", "Files, paste & external editing"),
@@ -831,7 +831,7 @@ def keyref():
         "Routine chords act immediately; keep only real consequence reviews",
         "A complete action chord runs the named command on its exact current target without another menu or acceptance key. A clean <b>Space q</b>, <b>Space p s</b>, and eligible Agent/Tree Resume, Park, Wake and Compact do not open confirmation screens. Attach/rejoin goes straight to the existing host handoff progress. If Quit would lose a local draft or check ID, show the named loss and require <b>q quit TUI</b>. If Resume may release held input, show only the exact selected/eligible target(s) whose input may be released and require <b>r resume</b>; never include skipped members or submit text to them.",
         "Keep each command bound to the exact focused target and registered Tree branch. Demi rechecks exact branch membership and displayed eligibility when the menu action is chosen and again before dispatch; a stale scope cannot apply. The daemon keeps its own command-specific guards. Park, Wake, Compact, and Attach are not reviews. Preserve progress/receipt reporting and any actual wait, but never insert a paint pause between chord letters.",
-        "Retain explicit acceptance for Kill, each Delete choice, Tree Interrupt, Work directly / Hand back, Inbox answers, explicit send/retry, and other extension-owned effects. A painted consequence review still requires its displayed fresh accept key, rejects enhanced Repeat events, and is invalidated by target/selection/eligibility drift. Legacy byte-only terminals cannot always distinguish held-key raw bytes from fast taps; document that limit without imposing a timed pause. Enter stays navigation or selection where advertised; do not alias controls.",
+        "Retain explicit acceptance for Kill, each Delete choice, Tree Interrupt, a Take over that reviews an actual open request, Inbox answers, explicit send/retry, and other extension-owned effects. A clean Space p h handler toggle executes directly. A painted consequence review still requires its displayed fresh accept key, rejects enhanced Repeat events, and is invalidated by target/selection/eligibility drift. Legacy byte-only terminals cannot always distinguish held-key raw bytes from fast taps; document that limit without imposing a timed pause. Enter stays navigation or selection where advertised; do not alias controls.",
     )
     out += '<h3 class="sub">Direct and local</h3><div class="list">'
     for t, items in [
@@ -942,7 +942,7 @@ def keyref():
         "What owns a key?",
         "The frontmost dialog or panel goes first. In Insert, Select, an unfinished editor command or a text answer, Space is local. In a picker, Tab completes. In the issue reader, Tab traverses reminders. In a panel, Space applies only the offered toggle on the visible row; Enter in its filter just enters the list. A cancellable job can offer c. No leader competes for these keystrokes.",
         "Space starts at a fresh Normal boundary: on the transcript, in a focused Normal composer for supported commands such as Space v, or from a non-editing list with no local Space action. While open, show the prefix, scope and available next keys. No timeout during reading. Backspace goes up one level, Esc cancels the whole prefix, and an unknown key stays in the menu. Abort on target drift.",
-        "Local accelerators stay local: n creates a peer director in Directors and opens New project at the top of Desk; Space n opens the same local draft from General. Only explicit Enter submits the first prompt. A regular project's Overview n or exact project chat Space p n starts its project-origin discussion. A lightweight lead already has its owner-held discussion chat and must not create or send a second director topic. Existing director-origin records are read-only history. In a lightweight Overview, Enter opens the exact implementation worker chat; only then use Space p w/e for that worker. A highlighted row alone does not retarget a command. In the direct Desk row h previews handback. Ctrl+s saves the handback note to preview, not to chat. Read-only lists keep their refresh and back keys; offer only valid leader actions there.",
+        "Local accelerators stay local: n creates a peer director in Directors and opens New project at the top of Desk; Space n opens the same local draft from General. Only explicit Enter submits the first prompt. A regular project's Overview n or exact project chat Space p n starts its project-origin discussion. A lightweight lead already has its owner-held discussion chat and must not create or send a second director topic. Existing director-origin records are read-only history. In a lightweight Overview, Enter opens the exact implementation worker chat; only then use Space p w/e for that worker. A highlighted row alone does not retarget a command. The only keyboard route to change project handling is Space p h; its action is Take over or Hand back according to current authority. A clean toggle executes directly; only Take over with an actual open request shows a review. Read-only lists keep their refresh and back keys; offer only valid leader actions there.",
         "In Inbox, ↑↓ selects, PgUp/PgDn scroll the question, [ and ] change non-text requests, and Alt+←/→ works across forms. Ordinary booleans may keep y/n; permissions require a visible deliberate choice. Ctrl+x declines. Esc backs out one layer; a provider-defined custom answer that declines on Esc must say so.",
     )
     return out
@@ -1072,8 +1072,8 @@ def design():
     )
     out += rule(
         "04 · Three intentions",
-        "<b>Look</b> changes no authority. <b>Answer once</b> closes one canonical request, with Demi still coordinating. <b>Work directly</b> moves one named lead branch to you until confirmed handback. Other projects continue. A topic with Demi is not a separate model context.",
-        "Hand back one confirmed decision and a short next instruction, not every message. Switching chats, setting a project aside, closing the terminal or borrowing Pi never substitutes for an explicit handback. "
+        "<b>Look</b> changes no authority. <b>Answer once</b> closes one canonical request, with Demi still coordinating. <b>Take over</b> moves one named lead branch to you; <b>Hand back</b> returns handling without a note, decision disclosure or director turn. Other projects continue. A topic with Demi is not a separate model context.",
+        "Hand back changes coordination only. Inbox Answer Once remains separate from authority transfer. Switching chats, setting a project aside, closing the terminal or borrowing Pi never substitutes for the explicit Space p h toggle. "
         + a("watch", "Inspect →")
         + " · "
         + a("answer", "Answer →")
@@ -1139,7 +1139,7 @@ def plan():
     out += rule(
         "4 · Coordination authority",
         "A prompt or display filter is not sufficient. Enforce versioned ownership in the daemon across push, wait, new messages, request answers and consequential branch operations. Owner provenance is not a lock. Admission must recheck identity, handler and revision.",
-        "Drain or reconcile already-admitted operations by ID. Keep direct ownership until an explicit handback is confirmed. Distinguish a queued return note from an acknowledged note. Never replay a missing transfer, provider action or request answer. Continue unrelated branches.",
+        "Drain or reconcile already-admitted operations by ID. Keep current handler separate from a historical exact transfer receipt and relay status. If a relay blocks a handler change, honor the refusal and do not resend; Space p c is not a live Answer Once delivery monitor. An explicit director replacement terminalizes only its queued Answer Once as unconfirmed, retains the settled decision/record and never reroutes it; an attempting relay blocks replacement. Never replay a missing transfer, provider action or request answer. Continue unrelated branches.",
     )
     out += rule(
         "5 · Operator workflows",

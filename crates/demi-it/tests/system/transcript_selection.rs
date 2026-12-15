@@ -13,7 +13,7 @@ fn transcript_drag_sgr_pty_copies_without_desktop_and_idle_loop_expires_toast() 
     let dir = tempfile::tempdir().unwrap();
     let script = r#"
 import errno, fcntl, os, pathlib, pty, re, select, signal, struct, sys, termios, time
-exe, path = sys.argv[1:]
+exe, path, quit_frame = sys.argv[1:]
 pid, fd = pty.fork()
 if pid == 0:
     os.environ['TERM'] = 'xterm-256color'
@@ -53,7 +53,8 @@ try:
     read_for(2.25)
     assert len(data) > before, 'idle event loop did not repaint the expired toast'
     os.write(fd, b'idraft after copy\x1b[27u\x1b[27u q')
-    until(lambda: b'Quit Demi?' in data and b'q quit TUI' in data)
+    until(lambda: b'Quit Demi?' in data and b'quit TUI' in data)
+    pathlib.Path(quit_frame).write_bytes(data)
     os.write(fd, b'q')
     end = time.monotonic() + 5
     while True:
@@ -71,11 +72,13 @@ finally:
         os.waitpid(pid, 0)
     os.close(fd)
 "#;
+    let quit_frame = dir.path().join("quit-frame");
     let output = Command::new("python3")
         .arg("-c")
         .arg(script)
         .arg(std::env::current_exe().unwrap())
         .arg(dir.path().join("clipboard"))
+        .arg(&quit_frame)
         .output()
         .expect("Python 3 standard-library PTY support");
     assert!(
@@ -83,5 +86,20 @@ finally:
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
+    );
+    // Quit chrome styles the shortcut independently from its label. Assert
+    // the terminal cells before confirmation, not contiguous escape bytes.
+    let mut terminal = vt100::Parser::new(
+        std::num::NonZeroU16::new(18).unwrap(),
+        std::num::NonZeroU16::new(60).unwrap(),
+        0,
+    );
+    terminal.process(&std::fs::read(&quit_frame).unwrap());
+    let screen = terminal.screen().contents();
+    assert!(screen.contains("Quit Demi?"), "{screen}");
+    assert!(screen.contains("Unsaved drafts (1): agent-a"), "{screen}");
+    assert!(
+        screen.lines().last().unwrap().starts_with("q quit TUI"),
+        "{screen}"
     );
 }

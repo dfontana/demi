@@ -153,8 +153,9 @@ impl Coordinator {
                 if a.handler == ProjectHandler::Owner {
                     return Err("hand back this project before removing its lead".into());
                 }
-                if reg.lead_has_pending_note(&a.lead_id)? {
-                    return Err("the project handback note has not settled".into());
+                if let Some(note) = reg.pending_project_note(&a.lead_id)? {
+                    let director = reg.require_agent(&a.director_id)?;
+                    return Err(note.refusal(&director.name, &director.id));
                 }
             }
             leads.push(a.lead_id.clone());
@@ -233,7 +234,7 @@ impl Coordinator {
         let mut s = self.0.lock().unwrap();
         if reg.director_has_boundary(director)? || s.replacing.contains(director) {
             return Err(
-                "resolve direct projects and handback notes before replacing their director".into(),
+                "resolve direct work and wait for in-flight project deliveries before replacing the director".into(),
             );
         }
         for lead in s.switching.iter().chain(s.active.keys()) {
@@ -272,7 +273,7 @@ impl Coordinator {
                 lead: lead.clone(),
             }
         };
-        let returning = matches!(intent, Transfer::Handback(_));
+        let returning = intent.next_handler() == ProjectHandler::Director;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let (receipt, changed) = loop {
             {
@@ -300,7 +301,11 @@ impl Coordinator {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         drop(change);
-        d.drain_queue();
+        // Quiet transfers must not trigger global admission, even for a
+        // refusal, an unrelated project, or a duplicate receipt.
+        if !intent.is_quiet() {
+            d.drain_queue();
+        }
         if changed {
             for id in d.reg.branch_members(lead)? {
                 d.publish_replayed_row(&id);

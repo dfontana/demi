@@ -208,6 +208,48 @@ async fn live_record_publishes_in_order_checkpoints_and_requests_settlement_work
     assert_eq!(a.transcript.entries().len(), 1);
 }
 
+#[tokio::test]
+async fn newer_non_success_settlement_publishes_without_a_status_edge() {
+    use demi_protocol::{agent::SettledTurnSummary, delivery::TurnStatus};
+
+    let (_temp, d) = scratch_daemon();
+    let mut a = actor(d.clone(), vec![]);
+    let rec = a.record().unwrap();
+    crate::daemon::test_support::settle(&d.reg, &rec, 1, TurnStatus::Done, "earlier reply");
+    assert_eq!(
+        d.owner_row(&rec).unwrap().last_settled_turn,
+        Some(SettledTurnSummary {
+            turn: 1,
+            status: TurnStatus::Done,
+        })
+    );
+    a.codec = Some(Box::new(FakeDriver {
+        outputs: vec![Output::Settled(demi_adapters::driver::Settlement {
+            source_message_id: None,
+            status: TurnStatus::Aborted,
+            text: String::new(),
+            error: None,
+            usage: None,
+        })],
+        ..FakeDriver::default()
+    }));
+    let mut rx = d.bus.subscribe();
+    read_record(&mut a).await;
+    let notes = notifications(&mut rx);
+    let [Notification::Row(row)] = notes.as_slice() else {
+        panic!("expected a settlement row, got {notes:?}");
+    };
+    assert_eq!(row.id, rec.id);
+    assert_eq!(row.status, RunStatus::Thinking);
+    assert_eq!(
+        row.last_settled_turn,
+        Some(SettledTurnSummary {
+            turn: 2,
+            status: TurnStatus::Aborted,
+        })
+    );
+}
+
 #[test]
 fn synthetic_closes_publish_after_the_last_record_and_update_requests_and_transcript() {
     let (_temp, d) = scratch_daemon();

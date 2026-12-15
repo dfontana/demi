@@ -59,7 +59,15 @@ fn show_presentation(tui: &mut TuiPty, mode: &str) {
 }
 
 fn desk_page(tui: &TuiPty, title: &str) -> bool {
-    tui.screen_rows().iter().any(|row| {
+    let rows = tui.screen_rows();
+    if title == DESK {
+        return rows[0].contains("Project desk ▾")
+            && rows.iter().rev().take(2).any(|row| {
+                let row = row.trim_end();
+                row.contains("Updates") && (row.ends_with("Esc back") || row.ends_with("Esc"))
+            });
+    }
+    rows.iter().any(|row| {
         row.split_once("  ")
             .is_some_and(|(label, action)| label == title && action.trim() == "Esc back")
     })
@@ -83,6 +91,36 @@ fn desk_row(line: &str) -> Option<(bool, &str, &str)> {
         .unwrap_or(label);
     let status = status.trim();
     (!label.is_empty() && !status.is_empty()).then_some((selected, label, status))
+}
+
+fn visible_desk_rows<'a>(page: &str, lines: &'a [String]) -> Vec<(bool, &'a str, &'a str)> {
+    let mut rows: Vec<_> = lines.iter().filter_map(|line| desk_row(line)).collect();
+    if page != DESK {
+        return rows;
+    }
+    // The compact Desk prints handler and draft/held badges inline, not
+    // as part of the title. The General row supplies this exact root name.
+    let director = rows
+        .iter()
+        .find(|(_, label, _)| *label == "General")
+        .map(|(_, _, director)| format!(" · {director}"));
+    for (_, label, _) in &mut rows {
+        for badge in [" ⏸", " ✎"] {
+            *label = label.strip_suffix(badge).unwrap_or(label);
+        }
+        if *label != "General" {
+            *label = label
+                .strip_suffix(" · You")
+                .or_else(|| label.strip_suffix(" · ?"))
+                .or_else(|| {
+                    director
+                        .as_deref()
+                        .and_then(|root| label.strip_suffix(root))
+                })
+                .unwrap_or(label);
+        }
+    }
+    rows
 }
 
 #[test]
@@ -183,7 +221,7 @@ fn updates_acknowledges_one_visible_item_and_advances_through_exact_excerpts() {
     tui.wait_for("last excerpt returns to Updates", WAIT, |t| {
         desk_page(t, "Updates")
             && t.shown("No new progress or pending decisions.")
-            && addressed_to(t, "director")
+            && t.shown("Project activity · director")
     });
     assert_eq!(
         owner.ok("project.updateCheckpoints", json!({"directorId":root})),
@@ -201,12 +239,10 @@ fn updates_acknowledges_one_visible_item_and_advances_through_exact_excerpts() {
 
 fn desk_update(tui: &TuiPty, name: &str) -> bool {
     desk_page(tui, DESK)
-        && tui
-            .screen_rows()
+        && visible_desk_rows(DESK, &tui.screen_rows())
             .iter()
-            .filter_map(|line| desk_row(line))
             .any(|(_, label, status)| {
-                label == name && matches!(status, "Update" | "Inbox · Update")
+                *label == name && matches!(*status, "Update" | "Inbox · Update")
             })
 }
 
@@ -934,12 +970,13 @@ fn quiet_chat_folds_messages_and_preserves_composer_receipts_and_presentation() 
     assert!(!block_is_read(&lead_state, &lead_key));
     assert!(!block_is_unread(&lead_state, &lead_key));
 
-    // Fold only the director's parent copy. It is not an exact lead settlement
-    // and cannot acknowledge Atlas's checkpoint. Quiet's saved selection is still
-    // the earlier director answer, so period advances over source then reply.
+    // Fold only the director's parent copy. It is not an exact lead
+    // settlement and cannot acknowledge Atlas's checkpoint. Go to the
+    // live tail, then select its latest block rather than relying on an
+    // earlier selection that Jump to latest cleared above.
     transcript_focus(&mut tui);
-    tui.key(b".");
-    tui.key(b".");
+    tui.key(b" cl");
+    tui.key(b",");
     tui.wait_for("director's parent reply is selected", WAIT, |t| {
         selected_reply(t, "▾ director · re Atlas", lead_copy)
     });
@@ -1590,7 +1627,7 @@ fn select_desk_row(tui: &mut TuiPty, page: &str, row: &str) {
             return false;
         }
         let lines = t.screen_rows();
-        let rows: Vec<_> = lines.iter().filter_map(|line| desk_row(line)).collect();
+        let rows = visible_desk_rows(page, &lines);
         positions = rows
             .iter()
             .position(|(selected, _, _)| *selected)
@@ -1604,10 +1641,9 @@ fn select_desk_row(tui: &mut TuiPty, page: &str, row: &str) {
     }
     tui.wait_for(&format!("Desk row {row} selected"), WAIT, |t| {
         desk_page(t, page)
-            && t.screen_rows()
+            && visible_desk_rows(page, &t.screen_rows())
                 .iter()
-                .filter_map(|line| desk_row(line))
-                .any(|(selected, label, _)| selected && label == row)
+                .any(|(selected, label, _)| *selected && *label == row)
     });
 }
 
@@ -1897,7 +1933,7 @@ fn quiet_general_links_wait_progress_without_hiding_the_owner_exchange() {
             && t.shown("Atlas · Lead reply excerpt")
             && t.shown(head)
             && t.shown(detail)
-            && addressed_to(t, "director")
+            && t.shown("Project activity · director")
     });
     tui.key(ESC);
     tui.key(ESC);

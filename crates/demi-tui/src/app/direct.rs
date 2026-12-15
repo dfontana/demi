@@ -1,14 +1,14 @@
 //! Owner project authority. Viewing a branch is not authority to write to it.
 //! Only a correlated daemon receipt can finish a transfer; refreshing is a read.
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEventKind};
 use demi_protocol::{
     agent::Role,
     authority::{
-        AuthorityFence, ConfirmedOutcome, HandbackParams, MAX_RETURN_NOTE_BYTES as NOTE_LIMIT,
-        ProjectAuthority, ProjectAuthorityParams, ProjectAuthorityResult, ProjectHandler,
-        ReturnNoteStatus, TakeParams, TransferDisposition, TransferReceipt,
+        AuthorityFence, HandbackQuietParams, ProjectAuthority, ProjectAuthorityParams,
+        ProjectAuthorityResult, ProjectHandler, ReturnNoteStatus, TakeParams, TransferDisposition,
+        TransferReceipt,
     },
     ids::{AgentId, RequestId},
 };
@@ -17,20 +17,17 @@ use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
     text::{Line, Span},
-    widgets::{Clear, Paragraph, Wrap},
+    widgets::Paragraph,
 };
 
 use super::{
     App, Focus, InputOwner, OperationError, OperationResult, Submission,
     board::safe_inline,
     message::{RecoveryOrigin, Severity},
+    surface,
     tree::row_forest,
 };
-use crate::{
-    editor::{Editor, Outcome, draw_inline},
-    operation_id,
-    worker::Work,
-};
+use crate::{operation_id, worker::Work};
 
 #[cfg(test)]
 #[path = "direct_tests.rs"]
@@ -40,14 +37,13 @@ mod tests;
 pub(super) struct DirectWork {
     pub(super) supported: bool,
     pub(super) fresh: bool,
+    pub(super) quiet_supported: bool,
+    pub(super) quiet_take_supported: bool,
     sequence: u64,
     epoch: u64,
     due: Option<ReadAuthority>,
-    after_reconnect: VecDeque<ReadAuthority>,
-    reconcile_after_snapshot: bool,
     answer_baseline: Option<AnswerBaseline>,
     send_baseline: Option<(AgentId, AuthorityFence, u64)>,
-    return_notes: HashMap<AgentId, (ProjectAuthority, String)>,
     transfers: HashMap<AgentId, Transfer>,
     // Hold stale paints while the push/snapshot catches up to an acknowledged revision.
     observed: HashMap<AgentId, ProjectAuthority>,
@@ -56,10 +52,9 @@ pub(super) struct DirectWork {
     dialog: Option<Dialog>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Intent {
-    Take,
-    Handback,
+    ReviewTake(RequestId),
     Details,
 }
 
@@ -73,8 +68,25 @@ pub(crate) struct ReadAuthority {
 
 #[derive(Clone)]
 pub(crate) enum TransferCommand {
-    Take(TakeParams),
-    Handback(HandbackParams),
+    TakeQuiet(TakeParams),
+    HandbackQuiet(HandbackQuietParams),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DirectScope {
+    pub(super) before: ProjectAuthority,
+    pub(super) name: String,
+    epoch: u64,
+    take_request: Option<RequestId>,
+}
+
+impl DirectScope {
+    pub(super) fn toggle_label(&self) -> &'static str {
+        match self.before.handler {
+            ProjectHandler::Director => "Take over",
+            ProjectHandler::Owner => "Hand back",
+        }
+    }
 }
 
 struct AnswerBaseline {
@@ -88,12 +100,13 @@ struct Transfer {
     before: ProjectAuthority,
     operation_id: String,
     phase: TransferPhase,
-    return_copy: Option<ReturnCopy>,
+    epoch: u64,
 }
 
 impl Transfer {
     fn matches_receipt(&self, receipt: &TransferReceipt) -> bool {
         receipt.operation_id == self.operation_id
+            && receipt.note_status.is_none()
             && receipt.authority.lead_id == self.before.lead_id
             && match receipt.disposition {
                 TransferDisposition::Applied => {
@@ -104,12 +117,6 @@ impl Transfer {
                 TransferDisposition::Refused { .. } => at_least(&receipt.authority, &self.before),
             }
     }
-}
-
-#[derive(Clone)]
-struct ReturnCopy {
-    outcome: Option<ConfirmedOutcome>,
-    note: String,
 }
 
 enum TransferPhase {
@@ -125,12 +132,10 @@ pub(super) enum TransferExitState {
 }
 
 struct Review {
-    intent: Intent,
     epoch: u64,
     before: ProjectAuthority,
-    requests: Vec<RequestId>,
-    outcome: Option<ConfirmedOutcome>,
-    note: String,
+    request: RequestId,
+    open_count: usize,
 }
 
 struct Dialog {
@@ -147,7 +152,6 @@ struct Dialog {
 enum Screen {
     Loading,
     Review(Review),
-    Editing(Review, Box<Editor>),
     Progress {
         from_review: bool,
     },
@@ -155,7 +159,6 @@ enum Screen {
         receipt: Option<TransferReceipt>,
         message: String,
     },
-    Returned(TransferReceipt, Option<ReturnCopy>),
 }
 
 const TRANSFER_ORIGIN: &str = "project transfer";
@@ -278,7 +281,10 @@ impl App {
             );
         };
         match authority.handler {
-            ProjectHandler::Director => Some("View only · Space p d to work directly"),
+            ProjectHandler::Director if self.direct.quiet_take_supported => {
+                Some("View only · Space p h Take over")
+            }
+            ProjectHandler::Director => Some("View only · Take over needs an up-to-date daemon"),
             ProjectHandler::Owner if self.pending_project_request(&authority.lead_id).is_some() => {
                 Some("Request pending · Enter in chat")
             }
@@ -335,6 +341,9 @@ impl App {
     pub(super) fn direct_transfer_dispatchable(&self, lead: &AgentId, operation_id: &str) -> bool {
         self.direct.transfers.get(lead).is_some_and(|op| {
             op.operation_id == operation_id
+                && op.epoch == self.direct.epoch
+                && self.guarded_connection_ready()
+                && self.toggle_supported(op.before.handler)
                 && self.direct_wire_authority(lead).as_ref() == Some(&op.before)
         })
     }
@@ -421,6 +430,7 @@ impl App {
         Some((token, format!("{} · {handler}", self.agent_name(&lead))))
     }
 
+    #[cfg(test)]
     pub(super) fn can_work_directly(&self) -> bool {
         self.direct_project_target()
             .and_then(|id| self.direct_ready_authority(&id))
@@ -433,12 +443,121 @@ impl App {
             .is_some_and(|a| a.handler == ProjectHandler::Owner)
     }
 
-    pub(super) fn open_work_directly(&mut self) {
-        self.open_direct(Intent::Take);
+    pub(super) fn direct_scope_for(&self, id: &AgentId) -> Option<DirectScope> {
+        let before = self.direct_ready_authority(id)?;
+        let name = safe_inline(&self.agent_name(&before.lead_id));
+        let take_request = if before.handler == ProjectHandler::Director {
+            self.pending_project_request(&before.lead_id)
+        } else {
+            None
+        };
+        Some(DirectScope {
+            before,
+            name,
+            epoch: self.direct.epoch,
+            take_request,
+        })
     }
 
-    pub(super) fn open_hand_back(&mut self) {
-        self.open_direct(Intent::Handback);
+    pub(super) fn project_direct_scope(&self) -> Option<DirectScope> {
+        let lead = self.direct_project_target()?;
+        if self.has_addressed_chat()
+            && !self.has_explicit_project_scope()
+            && self.topic_id().is_none()
+        {
+            let scope = self.direct_scope_for(self.selected.as_ref()?)?;
+            (scope.before.lead_id == lead).then_some(scope)
+        } else {
+            self.direct_scope_for(&lead)
+        }
+    }
+
+    pub(super) fn toggle_supported(&self, handler: ProjectHandler) -> bool {
+        match handler {
+            ProjectHandler::Director => self.direct.quiet_take_supported,
+            ProjectHandler::Owner => self.direct.quiet_supported,
+        }
+    }
+
+    fn guarded_connection_ready(&self) -> bool {
+        self.link.connected
+            && !self.link.snapshot_inflight
+            && (!self.authoritative_snapshot_received || self.link.state == super::Link::Up)
+    }
+
+    pub(super) fn begin_project_toggle(&mut self, scope: DirectScope) {
+        let lead = scope.before.lead_id.clone();
+        let handler = scope.before.handler;
+        let project = &scope.name;
+        if !self.toggle_supported(handler) {
+            self.notice(
+                Severity::Warning,
+                format!(
+                    "{project}: {} is unavailable on this daemon.",
+                    scope.toggle_label()
+                ),
+            );
+            return;
+        }
+        let blocked = if !self.command_worker_open() || !self.guarded_connection_ready() {
+            Some("Wait for the connection, then open the command again.")
+        } else if self.direct_scope_for(&lead).as_ref() != Some(&scope) {
+            Some("Project handler or request changed; open the command again.")
+        } else if handler == ProjectHandler::Owner && self.pending_project_request(&lead).is_some()
+        {
+            Some("Open Inbox and resolve the pending request first.")
+        } else {
+            None
+        };
+        if let Some(reason) = blocked {
+            self.notice(Severity::Warning, format!("{project}: {reason}"));
+            return;
+        }
+        if let Some(request) = scope.take_request {
+            self.dismiss_pickers();
+            self.direct_query(lead, Intent::ReviewTake(request));
+            return;
+        }
+        let operation_id = match operation_id::new_id() {
+            Ok(id) => id,
+            Err(error) => {
+                self.notice(
+                    Severity::Error,
+                    format!("{project}: transfer not attempted: {error}"),
+                );
+                return;
+            }
+        };
+        let command = match handler {
+            ProjectHandler::Director => TransferCommand::TakeQuiet(TakeParams {
+                lead_id: lead.clone(),
+                director_id: scope.before.director_id.clone(),
+                expected_revision: scope.before.revision,
+                operation_id: operation_id.clone(),
+                expected_open_request_id: None,
+            }),
+            ProjectHandler::Owner => TransferCommand::HandbackQuiet(HandbackQuietParams {
+                lead_id: lead.clone(),
+                director_id: scope.before.director_id.clone(),
+                expected_revision: scope.before.revision,
+                operation_id: operation_id.clone(),
+            }),
+        };
+        if self.queue(Work::ProjectTransfer {
+            lead: lead.clone(),
+            operation_id: operation_id.clone(),
+            command,
+        }) {
+            self.direct.transfers.insert(
+                lead,
+                Transfer {
+                    before: scope.before,
+                    operation_id,
+                    phase: TransferPhase::Submitted,
+                    epoch: scope.epoch,
+                },
+            );
+        }
     }
 
     pub(super) fn direct_status_command(&self) -> Option<&'static str> {
@@ -455,36 +574,18 @@ impl App {
     }
 
     pub(super) fn open_direct_details(&mut self) {
-        self.open_direct(Intent::Details);
-    }
-
-    fn open_direct(&mut self, intent: Intent) {
-        let Some(lead) = self.direct_project_target() else {
-            self.notice(Severity::Warning, "Choose a project lead first");
-            return;
-        };
         if !self.direct.supported {
             self.notice(
                 Severity::Warning,
-                "Project transfers are unavailable on this connection",
+                "Project status is unavailable on this connection.",
             );
             return;
         }
-        self.clear_leader();
-        self.dismiss_pickers();
-        self.direct_query(lead, intent);
-    }
-
-    pub(super) fn exit_handback_notes(&self) -> Vec<AgentId> {
-        let mut leads: Vec<_> = self
-            .direct
-            .return_notes
-            .iter()
-            .filter(|(_, (_, note))| !note.trim().is_empty())
-            .map(|(lead, _)| lead.clone())
-            .collect();
-        leads.sort_by(|a, b| a.0.cmp(&b.0));
-        leads
+        if let Some(lead) = self.direct_project_target() {
+            self.clear_leader();
+            self.dismiss_pickers();
+            self.direct_query(lead, Intent::Details);
+        }
     }
 
     pub(super) fn exit_project_transfers(&self) -> Vec<(AgentId, String, TransferExitState)> {
@@ -572,11 +673,7 @@ impl App {
     }
 
     pub(super) fn take_direct_read(&mut self) -> Option<Work> {
-        self.direct
-            .due
-            .take()
-            .or_else(|| self.direct.after_reconnect.pop_front())
-            .map(Work::ProjectAuthority)
+        self.direct.due.take().map(Work::ProjectAuthority)
     }
 
     pub(super) fn direct_snapshot(&mut self, supported: bool) {
@@ -584,31 +681,14 @@ impl App {
         // enforced branch writable without a fresh authority fence.
         self.direct.supported |= supported;
         self.direct.fresh = supported && self.link.connected;
-        if supported && std::mem::take(&mut self.direct.reconcile_after_snapshot) {
-            self.direct.after_reconnect.extend(
-                self.direct
-                    .transfers
-                    .iter()
-                    .filter(|(_, op)| matches!(op.phase, TransferPhase::Check(_)))
-                    .map(|(lead, op)| ReadAuthority {
-                        params: ProjectAuthorityParams {
-                            lead_id: lead.clone(),
-                            operation_id: Some(op.operation_id.clone()),
-                        },
-                        sequence: 0,
-                        intent: Intent::Details,
-                        expected: None,
-                    }),
-            );
-        }
     }
 
     pub(super) fn direct_disconnected(&mut self) {
         self.direct.fresh = false;
+        self.direct.quiet_supported = false;
+        self.direct.quiet_take_supported = false;
         self.direct.epoch = self.direct.epoch.wrapping_add(1);
         self.direct.due = None;
-        self.direct.after_reconnect.clear();
-        self.direct.reconcile_after_snapshot = true;
         if let Some(dialog) = &mut self.direct.dialog {
             dialog.painted = false;
             if matches!(dialog.screen, Screen::Loading) {
@@ -676,7 +756,7 @@ impl App {
         if !visible {
             return;
         }
-        if request.intent == Intent::Details {
+        let Intent::ReviewTake(expected_request) = request.intent else {
             let current = authority.filter(|a| observed && self.direct_at_least_observed(a));
             let mut message = if let Some(a) = current {
                 format!(
@@ -697,7 +777,7 @@ impl App {
             }
             self.direct_screen(lead, Screen::Evidence { receipt, message });
             return;
-        }
+        };
         let Some(authority) = authority else {
             self.direct_screen(
                 lead,
@@ -710,29 +790,22 @@ impl App {
         };
         if !still_current
             || request.expected.as_ref() != Some(&authority)
-            || (request.intent == Intent::Take) != (authority.handler == ProjectHandler::Director)
+            || authority.handler != ProjectHandler::Director
+            || !data.pending_requests.contains(&expected_request)
         {
             self.link.lists_due = true;
-            self.direct_screen(lead, Screen::Evidence { receipt, message: "Scope or handler changed. Close and reopen the intended action after checking.".into() });
-        } else {
-            let note = self
-                .direct
-                .return_notes
-                .get(lead)
-                .filter(|(baseline, _)| baseline == &authority)
-                .map_or_else(String::new, |(_, note)| note.clone());
-            self.direct_screen(
-                lead,
-                Screen::Review(Review {
-                    intent: request.intent,
-                    epoch: self.direct.epoch,
-                    before: authority,
-                    requests: data.pending_requests,
-                    outcome: data.confirmed_outcome,
-                    note,
-                }),
-            );
+            self.direct_screen(lead, Screen::Evidence { receipt, message: "Project handler or request changed. Nothing submitted; reopen the Project command.".into() });
+            return;
         }
+        self.direct_screen(
+            lead,
+            Screen::Review(Review {
+                epoch: self.direct.epoch,
+                before: authority,
+                request: expected_request,
+                open_count: data.pending_requests.len(),
+            }),
+        );
     }
 
     // Revisions are monotone for the lead, including across director replacement.
@@ -750,10 +823,9 @@ impl App {
         true
     }
 
-    fn remember_direct_receipt(&mut self, receipt: &TransferReceipt) -> Option<ReturnCopy> {
+    fn remember_direct_receipt(&mut self, receipt: &TransferReceipt) {
         let lead = &receipt.authority.lead_id;
-        let transfer = self
-            .direct
+        self.direct
             .transfers
             .remove(lead)
             .expect("matching transfer");
@@ -761,16 +833,6 @@ impl App {
             lead.clone(),
             (receipt.operation_id.clone(), receipt.authority.revision),
         );
-        if matches!(receipt.disposition, TransferDisposition::Applied)
-            && self
-                .direct
-                .return_notes
-                .get(lead)
-                .is_some_and(|(before, _)| before == &transfer.before)
-        {
-            self.direct.return_notes.remove(lead);
-        }
-        transfer.return_copy
     }
 
     fn direct_screen(&mut self, lead: &AgentId, screen: Screen) -> bool {
@@ -785,36 +847,28 @@ impl App {
         true
     }
 
+    fn review_take_current(&self, review: &Review) -> bool {
+        review.epoch == self.direct.epoch
+            && self.direct_ready_authority(&review.before.lead_id).as_ref() == Some(&review.before)
+            && self.guarded_connection_ready()
+            && self.direct.quiet_take_supported
+            && self.inbox.requests.iter().any(|r| {
+                r.id == review.request
+                    && self
+                        .direct_lineage(&r.agent_id)
+                        .is_some_and(|(lead, _)| lead == &review.before.lead_id)
+            })
+    }
+
     fn begin_direct_transfer(&mut self, review: Review) {
         let lead = review.before.lead_id.clone();
-        if review.epoch != self.direct.epoch
-            || self.direct_ready_authority(&lead).as_ref() != Some(&review.before)
-        {
+        if !self.review_take_current(&review) {
             self.direct_screen(
                 &lead,
                 Screen::Evidence {
                     receipt: None,
-                    message:
-                        "Authority changed. Nothing submitted. Check status and open a new preview."
-                            .into(),
-                },
-            );
-            return;
-        }
-        if review.intent == Intent::Handback && review.note.trim().is_empty() {
-            self.direct_screen(&lead, Screen::Editing(review, Box::new(Editor::new(""))));
-            return;
-        }
-        if review.intent == Intent::Handback
-            && (review.note.len() > NOTE_LIMIT || self.pending_project_request(&lead).is_some())
-        {
-            self.direct_screen(
-                &lead,
-                Screen::Evidence {
-                    receipt: None,
-                    message:
-                        "The handback preview changed or the note is too long. Nothing submitted."
-                            .into(),
+                    message: "Authority changed. Nothing submitted. Reopen the Project command."
+                        .into(),
                 },
             );
             return;
@@ -827,42 +881,20 @@ impl App {
                 return;
             }
         };
-        let director_id = review.before.director_id.clone();
-        let expected_revision = review.before.revision;
-        let return_copy = (review.intent == Intent::Handback).then(|| ReturnCopy {
-            outcome: review.outcome.clone(),
-            note: review.note.clone(),
+        let command = TransferCommand::TakeQuiet(TakeParams {
+            lead_id: lead.clone(),
+            director_id: review.before.director_id.clone(),
+            expected_revision: review.before.revision,
+            operation_id: operation_id.clone(),
+            expected_open_request_id: Some(review.request.clone()),
         });
-        let command = match review.intent {
-            Intent::Take => TransferCommand::Take(TakeParams {
-                lead_id: lead.clone(),
-                director_id,
-                expected_revision,
-                operation_id: operation_id.clone(),
-                expected_open_request_id: review.requests.first().cloned(),
-            }),
-            Intent::Handback => TransferCommand::Handback(HandbackParams {
-                lead_id: lead.clone(),
-                director_id,
-                expected_revision,
-                operation_id: operation_id.clone(),
-                expected_outcome_id: review.outcome.map(|o| o.request_id),
-                note: review.note,
-            }),
-            Intent::Details => return,
-        };
         if !self.queue(Work::ProjectTransfer {
             lead: lead.clone(),
             operation_id: operation_id.clone(),
             command,
         }) {
-            self.direct_screen(
-                &lead,
-                Screen::Evidence {
-                    receipt: None,
-                    message: "Another local operation is pending. Nothing submitted.".into(),
-                },
-            );
+            // Keep the exact reviewed scope until a new explicit Enter.
+            self.direct_screen(&lead, Screen::Review(review));
             return;
         }
         self.direct.transfers.insert(
@@ -871,7 +903,7 @@ impl App {
                 before: review.before,
                 operation_id,
                 phase: TransferPhase::Submitted,
-                return_copy,
+                epoch: review.epoch,
             },
         );
         self.direct_screen(&lead, Screen::Progress { from_review: true });
@@ -901,7 +933,7 @@ impl App {
         let screen = match result {
             Ok(receipt) if transfer.matches_receipt(&receipt) => {
                 let observed = self.direct_observe(&receipt.authority);
-                let return_copy = self.remember_direct_receipt(&receipt);
+                self.remember_direct_receipt(&receipt);
                 match &receipt.disposition {
                     TransferDisposition::Applied
                         if !observed || !self.direct_receipt_in_scope(&receipt) =>
@@ -911,45 +943,24 @@ impl App {
                             message: "Transfer applied at the recorded revision. Check the current handler separately.".into(),
                         }
                     }
-                    TransferDisposition::Applied
-                        if receipt.authority.handler == ProjectHandler::Director =>
-                    {
-                        self.notice(Severity::Info, format!("{} returned.", self.agent_name(&lead)));
-                        if in_review {
-                            Screen::Returned(receipt, return_copy)
-                        } else {
-                            Screen::Evidence {
-                                receipt: Some(receipt),
-                                message: "Handback confirmed at the recorded revision.".into(),
-                            }
-                        }
-                    }
                     TransferDisposition::Applied => {
-                        self.notice(
-                            Severity::Info,
-                            format!(
-                                "Takeover confirmed for {} at revision {}. No answer or prompt submitted.",
-                                self.agent_name(&lead), receipt.authority.revision
-                            ),
-                        );
-                        if !for_operation {
-                            return;
-                        }
+                        let action = match receipt.authority.handler {
+                            ProjectHandler::Director => "Handed back",
+                            ProjectHandler::Owner => "Took over",
+                        };
+                        let message = transfer_confirmation(action, &self.agent_name(&lead));
+                        self.notice(Severity::Info, &message);
                         if in_review {
-                            self.dismiss_project_desk();
-                            self.selected = Some(lead.clone());
-                            self.focus = Focus::Transcript;
                             self.direct.dialog = None;
+                        }
+                        if in_review || !for_operation {
                             return;
                         }
-                        Screen::Evidence {
-                            receipt: Some(receipt),
-                            message: "Takeover confirmed. No answer or prompt submitted.".into(),
-                        }
+                        Screen::Evidence { receipt: Some(receipt), message }
                     }
                     TransferDisposition::Refused { reason } => Screen::Evidence {
                         receipt: Some(receipt.clone()),
-                        message: format!("Transfer refused: {reason}. Nothing submitted to chat."),
+                        message: format!("{}: {reason}", self.agent_name(&lead)),
                     },
                 }
             }
@@ -957,7 +968,7 @@ impl App {
                 self.direct.transfers.remove(&lead);
                 Screen::Evidence {
                     receipt: None,
-                    message: format!("Transfer did not apply: {reason}"),
+                    message: format!("{}: {reason}", self.agent_name(&lead)),
                 }
             }
             other => {
@@ -981,6 +992,9 @@ impl App {
                     format!("Check transfer for {}", self.agent_name(&lead)),
                     format!("Operation {operation_id} unconfirmed: {reason}. Open Project → Check transfer (Space p c) for this lead. A status check never retries the transfer."),
                 );
+                }
+                if !for_operation {
+                    return;
                 }
                 Screen::Evidence {
                     receipt: None,
@@ -1069,44 +1083,10 @@ impl App {
         let lead = dialog.lead.clone();
         let press = key.kind == KeyEventKind::Press;
         let plain = key.modifiers.is_empty();
-        if let Screen::Editing(_, editor) = &mut dialog.screen {
-            if press
-                && (key.code == KeyCode::Esc
-                    || (key.code == KeyCode::Char('s') && key.modifiers == KeyModifiers::CONTROL))
-            {
-                let text = editor.text();
-                if key.code != KeyCode::Esc && text.len() > NOTE_LIMIT {
-                    self.notice(Severity::Warning, "Return note must be at most 4096 bytes");
-                    return true;
-                }
-                let Screen::Editing(mut review, _) =
-                    std::mem::replace(&mut dialog.screen, Screen::Loading)
-                else {
-                    unreachable!()
-                };
-                if key.code != KeyCode::Esc {
-                    self.direct
-                        .return_notes
-                        .insert(lead.clone(), (review.before.clone(), text.clone()));
-                    review.note = text;
-                }
-                self.direct_screen(&lead, Screen::Review(review));
-            } else if plain && key.code == KeyCode::Enter {
-                editor.paste("\n");
-            } else if let Outcome::Yank(text) = editor.handle_key(key) {
-                self.yank(text);
-            }
-            return true;
-        }
         match key.code {
             KeyCode::Esc if press => {
-                let dialog = self.direct.dialog.take().expect("open direct dialog");
-                let returned = matches!(&dialog.screen, Screen::Returned(receipt, _)
-                    if self.direct_receipt_in_scope(receipt));
+                self.direct.dialog = None;
                 self.direct.due = None;
-                if returned && !self.desk_is_open() {
-                    self.open_project_desk();
-                }
             }
             KeyCode::Up | KeyCode::Char('k') if plain => {
                 dialog.scroll = dialog.scroll.saturating_sub(1)
@@ -1116,56 +1096,28 @@ impl App {
             }
             KeyCode::PageUp if plain => dialog.scroll = dialog.scroll.saturating_sub(6),
             KeyCode::PageDown if plain => dialog.scroll = dialog.scroll.saturating_add(6),
-            KeyCode::Enter | KeyCode::Char('e')
-                if press && plain && (dialog.painted || key.code == KeyCode::Char('e')) =>
-            {
-                match &dialog.screen {
-                    Screen::Review(review)
-                        if review.intent == Intent::Handback
-                            && !review.requests.is_empty()
-                            && key.code == KeyCode::Enter =>
-                    {
-                        let request = review.requests[0].clone();
-                        self.open_exact_direct_request(&request);
-                    }
-                    Screen::Review(_) => {
-                        let Screen::Review(review) =
-                            std::mem::replace(&mut dialog.screen, Screen::Loading)
-                        else {
-                            unreachable!()
-                        };
-                        if key.code == KeyCode::Char('e') {
-                            if review.intent == Intent::Handback && review.requests.is_empty() {
-                                let editor = Box::new(Editor::new(&review.note));
-                                self.direct_screen(&lead, Screen::Editing(review, editor));
-                            } else {
-                                self.direct_screen(&lead, Screen::Review(review));
-                            }
-                        } else {
-                            self.begin_direct_transfer(review);
-                        }
-                    }
-                    Screen::Evidence { .. } | Screen::Returned(..)
-                        if key.code == KeyCode::Enter =>
-                    {
-                        self.direct_query(lead, Intent::Details)
-                    }
-                    _ => {}
+            KeyCode::Enter if press && plain && dialog.painted => match &dialog.screen {
+                Screen::Review(_) => {
+                    let Screen::Review(review) =
+                        std::mem::replace(&mut dialog.screen, Screen::Loading)
+                    else {
+                        unreachable!();
+                    };
+                    self.begin_direct_transfer(review);
                 }
-            }
+                Screen::Evidence { .. } => self.direct_query(lead, Intent::Details),
+                _ => {}
+            },
             _ => {}
         }
         true
     }
 
-    pub(super) fn direct_paste(&mut self, text: &str) {
-        if let Some(Dialog {
-            screen: Screen::Editing(_, editor),
-            ..
-        }) = &mut self.direct.dialog
-        {
-            editor.paste(text);
-            self.dirty = true;
+    pub(super) fn invalidate_direct_paint(&mut self) {
+        if let Some(dialog) = &mut self.direct.dialog {
+            dialog.painted = false;
+            dialog.viewed_rows = 0;
+            dialog.text_area = Rect::default();
         }
     }
 
@@ -1198,79 +1150,79 @@ impl App {
             usize::from(available.width.saturating_sub(22)),
         );
         let transfer = self.direct.transfers.get(&dialog.lead);
-        let stale_review = matches!(&dialog.screen, Screen::Review(review) if review.epoch != self.direct.epoch
-            || self.direct_ready_authority(&dialog.lead).as_ref() != Some(&review.before));
-        let (title, text, mut hint) = dialog_copy(
-            &dialog.screen,
-            &lead,
-            transfer,
-            self.link.connected,
-            matches!(&dialog.screen, Screen::Returned(receipt, _) if self.direct_receipt_in_scope(receipt)),
-            |id| safe_inline(&self.agent_name(id)),
-        );
-        let [heading, body, hint_row] = Layout::vertical([
-            Constraint::Length(1),
+        let review = match &dialog.screen {
+            Screen::Review(review) => Some(review),
+            _ => None,
+        };
+        let stale_review = review.is_some_and(|review| !self.review_take_current(review));
+        let (heading, text, mut hint) = dialog_copy(&dialog.screen, transfer, self.link.connected);
+        let inner = surface::sheet(frame, available, heading, true);
+        let mut scope = vec![Line::from(vec![
+            Span::styled("Project  ", theme::MUTED),
+            surface::literal(&lead, theme::ACCENT.bold()),
+        ])];
+        scope.push(surface::field("Lead ID", &dialog.lead.0));
+        if let Some(review) = review {
+            let a = &review.before;
+            let director =
+                self.agent_label(&a.director_id, usize::from(inner.width.saturating_sub(13)));
+            let route = format!("{director} → You");
+            scope.push(Line::from(vec![
+                Span::styled("Handler  ", theme::MUTED),
+                surface::literal(&route, surface::CONSEQUENCE),
+            ]));
+            scope.push(surface::field("Director ID", &a.director_id.0));
+            scope.push(Line::styled(
+                format!("Revision {}", a.revision),
+                theme::MUTED,
+            ));
+        }
+        let scope = surface::rows(scope, inner.width);
+        let scope_rows = u16::try_from(scope.len()).unwrap_or(u16::MAX);
+        let [scope_area, body, hint_row] = Layout::vertical([
+            Constraint::Length(scope_rows.min(inner.height.saturating_sub(2))),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
-        .areas(available);
-        frame.render_widget(Clear, available);
-        frame.render_widget(Paragraph::new(Line::styled(title, theme::ACCENT)), heading);
-        let text = format!(
-            "Scope: {} / {}\n{text}",
-            safe_inline(&self.agent_name(&dialog.lead)),
-            safe_inline(&dialog.lead.0)
-        );
+        .areas(inner);
+        frame.render_widget(Paragraph::new(scope), scope_area);
+        let lines = surface::rows(text, body.width);
         let dialog = self.direct.dialog.as_mut().expect("visible dialog");
-        dialog.painted = available.height >= 8 && available.width >= 30;
+        dialog.painted =
+            scope_area.height >= scope_rows && body.height >= 1 && available.width >= 30;
         if dialog.text_area != body {
             dialog.viewed_rows = 0;
             dialog.scroll = 0;
         }
         dialog.text_area = body;
-        if let Screen::Editing(_, editor) = &mut dialog.screen {
-            let [copy, input] =
-                Layout::vertical([Constraint::Length(3), Constraint::Min(1)]).areas(body);
-            frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), copy);
-            if let Some(cursor) = draw_inline(editor, input, frame.buffer_mut()) {
-                frame.set_cursor_position(cursor);
-            }
-        } else {
-            let lines: Vec<_> = text
-                .split('\n')
-                .flat_map(|line| {
-                    demi_render::wrap::wrap_line(
-                        Line::raw(line.to_owned()),
-                        usize::from(body.width),
-                    )
-                })
-                .collect();
-            let max_scroll = lines.len().saturating_sub(body.height.into());
-            dialog.scroll = dialog
-                .scroll
-                .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
-            let first = usize::from(dialog.scroll);
-            if first <= dialog.viewed_rows {
-                dialog.viewed_rows = dialog
-                    .viewed_rows
-                    .max(first.saturating_add(body.height.into()));
-            }
-            if matches!(&dialog.screen, Screen::Review(review) if review.intent == Intent::Take || (review.requests.is_empty() && !review.note.trim().is_empty()))
-                && dialog.viewed_rows < lines.len()
-            {
-                hint = "Scroll to review · Esc cancel";
-                dialog.painted = false;
-            }
-            frame.render_widget(Paragraph::new(lines).scroll((dialog.scroll, 0)), body);
+        let max_scroll = lines.len().saturating_sub(body.height.into());
+        dialog.scroll = dialog
+            .scroll
+            .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+        let first = usize::from(dialog.scroll);
+        if first <= dialog.viewed_rows {
+            dialog.viewed_rows = dialog
+                .viewed_rows
+                .max(first.saturating_add(body.height.into()));
         }
-        if stale_review {
-            hint = "Stale preview · Esc close";
+        if matches!(dialog.screen, Screen::Review(_)) && dialog.viewed_rows < lines.len() {
+            hint = direct_hint("Scroll to review", "Esc", "cancel");
             dialog.painted = false;
         }
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(hint, theme::MUTED))),
-            hint_row,
-        );
+        frame.render_widget(Paragraph::new(lines).scroll((dialog.scroll, 0)), body);
+        if stale_review {
+            hint = direct_hint("Scope changed", "Esc", "close");
+            dialog.painted = false;
+        } else if (!dialog.painted || hint.width() > usize::from(hint_row.width))
+            && hint
+                .spans
+                .first()
+                .is_some_and(|span| span.content == "Enter")
+        {
+            hint = direct_hint("Resize to continue", "Esc", "close");
+            dialog.painted = false;
+        }
+        surface::draw_row(frame, hint_row, hint);
     }
 }
 
@@ -1285,6 +1237,16 @@ fn fence(a: &ProjectAuthority) -> AuthorityFence {
     }
 }
 
+fn transfer_confirmation(action: &str, name: &str) -> String {
+    let name = safe_inline(name);
+    let stop = if name.ends_with(['.', '?', '!', '…']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{action} {name}{stop}")
+}
+
 fn handler_name(handler: ProjectHandler) -> &'static str {
     match handler {
         ProjectHandler::Director => "Director",
@@ -1292,189 +1254,141 @@ fn handler_name(handler: ProjectHandler) -> &'static str {
     }
 }
 
-fn note_status(status: Option<&ReturnNoteStatus>) -> &'static str {
+fn earlier_delivery(status: ReturnNoteStatus) -> &'static str {
     match status {
-        Some(ReturnNoteStatus::Queued) => "Note queued, not acknowledged.",
-        Some(ReturnNoteStatus::Acknowledged) => "Note acknowledged by the director session.",
-        Some(ReturnNoteStatus::Unconfirmed) | None => "Note acknowledgement is unconfirmed.",
+        ReturnNoteStatus::Queued => "Earlier delivery: awaiting acknowledgement.",
+        ReturnNoteStatus::Acknowledged => "Earlier delivery: acknowledged.",
+        ReturnNoteStatus::Unconfirmed => "Earlier delivery: unconfirmed.",
     }
 }
 
 fn dialog_copy(
     screen: &Screen,
-    lead: &str,
     transfer: Option<&Transfer>,
     connected: bool,
-    return_in_scope: bool,
-    name: impl Fn(&AgentId) -> String,
-) -> (String, String, &'static str) {
+) -> (Line<'static>, Vec<Line<'static>>, Line<'static>) {
     let operation = || {
-        transfer.map_or_else(String::new, |op| {
-            format!(
-                "Operation: {}\nLast confirmed: {} · rev {}\n",
-                op.operation_id,
-                handler_name(op.before.handler),
-                op.before.revision
-            )
-        })
+        let mut rows = Vec::new();
+        if let Some(op) = transfer {
+            rows.push(surface::field("Operation", &op.operation_id));
+            rows.push(surface::field(
+                "Last confirmed",
+                &format!(
+                    "{} · rev {}",
+                    handler_name(op.before.handler),
+                    op.before.revision
+                ),
+            ));
+        }
+        rows
+    };
+    let esc = |verb| surface::action("Esc", verb, theme::MUTED);
+    let review_actions = |verb, back| {
+        surface::actions(&[("Enter", verb, theme::ACCENT), ("Esc", back, theme::MUTED)])
     };
     match screen {
         Screen::Loading => (
-            "Check project".into(),
-            format!("{lead}\nReading authority and open requests…\nThis is a read, not a retry."),
-            "Esc close",
-        ),
-        Screen::Review(review) if review.intent == Intent::Take => (
-            format!("Take {lead}?"),
-            format!(
-                "{} → You · revision {}\n\nYou handle this lead and its branch. Other projects stay with their director.\n\n{} open request(s){}\nNo answer or chat message is sent.\n\nEarlier actions may still finish. Direct work ends only with confirmed handback.",
-                name(&review.before.director_id),
-                review.before.revision,
-                review.requests.len(),
-                review
-                    .requests
-                    .first()
-                    .map_or_else(String::new, |id| format!(" · {}", safe_inline(&id.0)))
-            ),
-            "Enter take · Esc cancel",
-        ),
-        Screen::Review(review) if !review.requests.is_empty() => (
-            "Return paused".into(),
-            format!(
-                "{lead} · You handling\n\n{} open request(s). Review the exact pending request before returning this branch. Giving up focus does not answer it.\n\nRequest: {}",
-                review.requests.len(),
-                safe_inline(&review.requests[0].0)
-            ),
-            "Enter review request · Esc stay direct",
+            surface::title("Check project", theme::ACCENT),
+            vec![
+                "Reading authority and open requests…".into(),
+                Line::styled("This is a read, not a retry.", theme::MUTED),
+            ],
+            esc("close"),
         ),
         Screen::Review(review) => (
-            format!("Hand back {lead}?"),
-            format!(
-                "You → {} · revision {}\n\n{}\n\nNext instruction\n{}\n\nDraft and transcript stay here. No replay. You keep authority until confirmed.",
-                name(&review.before.director_id),
-                review.before.revision,
-                decision(review.outcome.as_ref(), &name),
-                if review.note.trim().is_empty() {
-                    "(add a short instruction)".into()
-                } else {
-                    safe_body(&review.note)
-                }
-            ),
-            if review.note.trim().is_empty() {
-                "e edit note · Esc stay direct"
-            } else {
-                "Enter return · e edit · Esc cancel"
-            },
+            surface::title("Take over this project?", theme::ACCENT),
+            vec![
+                surface::title("Your decision", theme::ACCENT),
+                "Take over this lead and its branch.".into(),
+                "Other projects stay with their director.".into(),
+                Line::default(),
+                surface::field("Open requests", &review.open_count.to_string()),
+                surface::field("Reviewed request", &review.request.0),
+                "No answer or prompt will be sent.".into(),
+                Line::styled("Earlier actions may still finish.", surface::CONSEQUENCE),
+            ],
+            review_actions("take over", "cancel"),
         ),
-        Screen::Editing(review, _) => (
-            format!("Edit return note · {lead}"),
-            format!(
-                "To {} · not chat\nOnly the instruction is editable.",
-                name(&review.before.director_id)
-            ),
-            "Ctrl+s preview · Esc cancel",
-        ),
-        Screen::Progress { .. } => (
-            if connected {
-                "Switching…".into()
+        Screen::Progress { .. } => {
+            let mut text = operation();
+            text.push(Line::default());
+            text.push(if connected {
+                "Waiting for the daemon receipt; earlier work may still finish.".into()
             } else {
-                "Check transfer".into()
-            },
-            format!(
-                "{lead}\n{}\n{}\nAnswer and send held. No automatic retry.",
-                operation(),
+                Line::styled(
+                    "Connection lost before confirmation. Current handler not verified.",
+                    surface::CONSEQUENCE,
+                )
+            });
+            text.push(Line::styled(
+                "Answer and send held. No automatic retry.",
+                surface::CONSEQUENCE,
+            ));
+            (
                 if connected {
-                    "Waiting for the daemon receipt; earlier work may still finish."
+                    surface::title("Switching…", theme::ACCENT)
                 } else {
-                    "Connection lost before confirmation. Current handler not verified."
-                }
-            ),
-            "Esc browse without changing authority",
-        ),
-        Screen::Evidence { receipt, message } => (
-            "Transfer details".into(),
-            format!(
-                "{lead}\n{}{}\n{}{}",
-                operation(),
-                safe_body(message),
-                receipt.as_ref().map_or_else(String::new, receipt_details),
-                transfer
-                    .and_then(|op| match &op.phase {
-                        TransferPhase::Check(reason) => Some(format!("\n{}", safe_body(reason))),
-                        _ => None,
-                    })
-                    .unwrap_or_default()
-            ),
-            "Enter check status · Esc close",
-        ),
-        Screen::Returned(receipt, copy) => (
-            if return_in_scope {
-                format!("{lead} returned")
-            } else {
-                "Transfer details".into()
-            },
-            format!(
-                "{}\nDrafts stay with their original chats. No transcript replay.\n\n{}{}",
-                if return_in_scope {
-                    "Return confirmed."
-                } else {
-                    "Return recorded. Check the current handler separately."
+                    surface::title("Check transfer", theme::ACCENT)
                 },
-                receipt_details(receipt),
-                copy.as_ref().map_or_else(String::new, |copy| format!(
-                    "\n{}\n\nNext instruction\n{}\n\n",
-                    decision(copy.outcome.as_ref(), &name),
-                    safe_body(&copy.note)
-                )),
-            ),
-            if return_in_scope {
-                "Enter check note · Esc Desk"
-            } else {
-                "Enter check status · Esc close"
-            },
-        ),
+                text,
+                esc("browse without changing authority"),
+            )
+        }
+        Screen::Evidence { receipt, message } => {
+            let mut text = operation();
+            text.extend(surface::body(message, surface::CONSEQUENCE));
+            if let Some(receipt) = receipt {
+                text.push(Line::default());
+                text.extend(receipt_details(receipt));
+            }
+            if let Some(TransferPhase::Check(reason)) = transfer.map(|op| &op.phase) {
+                text.extend(surface::body(reason, Default::default()));
+            }
+            (
+                surface::title("Transfer details", theme::ACCENT),
+                text,
+                review_actions("check status", "close"),
+            )
+        }
     }
 }
 
-fn decision(outcome: Option<&ConfirmedOutcome>, name: &impl Fn(&AgentId) -> String) -> String {
-    outcome.map_or_else(
-        || "No confirmed decision to include.".into(),
-        |o| {
-            format!(
-                "Confirmed decision · {} / {}\n{}",
-                name(&o.agent_id),
-                safe_inline(&o.request_id.0),
-                safe_body(&o.text)
-            )
-        },
+fn direct_hint(status: &str, key: &str, verb: &str) -> Line<'static> {
+    Line::from(
+        [
+            surface::literal(status, surface::CONSEQUENCE),
+            Span::styled(" · ", theme::MUTED),
+        ]
+        .into_iter()
+        .chain(surface::action(key, verb, theme::MUTED).spans)
+        .collect::<Vec<_>>(),
     )
 }
 
-fn receipt_details(receipt: &TransferReceipt) -> String {
+fn receipt_details(receipt: &TransferReceipt) -> Vec<Line<'static>> {
     let disposition = match &receipt.disposition {
-        TransferDisposition::Applied => "Applied".to_owned(),
-        TransferDisposition::Refused { reason } => format!("Refused: {}", safe_inline(reason)),
-    };
-    format!(
-        "Recorded operation: {}\n{disposition} · {} · rev {}\nReceipt director ID: {}\n{}\n",
-        safe_inline(&receipt.operation_id),
-        handler_name(receipt.authority.handler),
-        receipt.authority.revision,
-        safe_inline(&receipt.authority.director_id.0),
-        if receipt.note_status.is_some()
-            || matches!(receipt.disposition, TransferDisposition::Applied)
-                && receipt.authority.handler == ProjectHandler::Director
-        {
-            note_status(receipt.note_status.as_ref())
-        } else {
-            ""
+        TransferDisposition::Applied => Span::styled("Applied", theme::OK.bold()),
+        TransferDisposition::Refused { reason } => {
+            surface::literal(&format!("Refused: {reason}"), theme::ERROR.bold())
         }
-    )
-}
-
-fn safe_body(text: &str) -> String {
-    text.split('\n')
-        .map(safe_inline)
-        .collect::<Vec<_>>()
-        .join("\n")
+    };
+    let mut lines = vec![
+        surface::field("Recorded operation", &receipt.operation_id),
+        Line::from(vec![
+            disposition,
+            Span::styled(
+                format!(
+                    " · {} · rev {}",
+                    handler_name(receipt.authority.handler),
+                    receipt.authority.revision
+                ),
+                theme::MUTED,
+            ),
+        ]),
+        surface::field("Receipt director ID", &receipt.authority.director_id.0),
+    ];
+    if let Some(status) = receipt.note_status {
+        lines.push(Line::styled(earlier_delivery(status), surface::CONSEQUENCE));
+    }
+    lines
 }

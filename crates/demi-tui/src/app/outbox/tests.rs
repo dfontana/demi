@@ -180,6 +180,142 @@ fn ambiguous_stamp_survives_recipient_switch_without_poisoning_another_or_edited
 }
 
 #[test]
+fn scrolling_outbox_keeps_exact_scope_and_consequence_visible_at_phone_sizes() {
+    const ID: &str = "01H23456789ABCDEFGHJKMNPQR";
+    let draft = (1..=30)
+        .map(|i| format!("payload line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let evidence = (1..=30)
+        .map(|i| format!("transport detail {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (width, height) in [(40, 22), (54, 28)] {
+        for held in [true, false] {
+            let (mut app, _feed) = chat();
+            app.agents[0].id = ID.into();
+            app.agents[0].name = "Review recipient".into();
+            app.selected = Some(ID.into());
+            app.sync_editor_agent();
+            app.paste(&draft);
+            if held {
+                app.agents[0].held = 2;
+                app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+            } else {
+                key(&mut app, KeyCode::Enter);
+                finish_send(&mut app, Err(OperationError::Unconfirmed(evidence.clone())));
+                key(&mut app, KeyCode::Enter);
+            }
+            let initial = screen(&mut app, width, height);
+            assert!(
+                app.outbox.review.as_ref().unwrap().painted_accept,
+                "{initial}"
+            );
+            assert!(!initial.contains("payload line 30"), "{initial}");
+            key(&mut app, KeyCode::End);
+            let end = screen(&mut app, width, height);
+            for fixed in [
+                "To Review recipient",
+                "Recipient ID:",
+                ID,
+                if held {
+                    "Mode: Follow-up"
+                } else {
+                    "Mode: Send (auto)"
+                },
+            ] {
+                assert_eq!(
+                    initial.lines().position(|line| line.contains(fixed)),
+                    end.lines().position(|line| line.contains(fixed))
+                );
+                assert!(end.contains(fixed), "missing {fixed}: {end}");
+            }
+            if held {
+                for fixed in [
+                    "Send can release 2 held messages before this draft.",
+                    "s send with held",
+                    "payload line 30",
+                ] {
+                    assert!(
+                        end.split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .contains(fixed),
+                        "missing {fixed}: {end}"
+                    );
+                }
+                key(&mut app, KeyCode::Char('s'));
+                assert!(
+                    matches!(&app.pending, Some(Work::Send(send)) if send.id.0 == ID && send.mode == SendMode::FollowUp && send.text == draft)
+                );
+            } else {
+                for fixed in [
+                    "Re-arm: no send",
+                    "retry may",
+                    "duplicate.",
+                    "r re-arm",
+                    "transport detail 30",
+                ] {
+                    assert!(end.contains(fixed), "missing {fixed}: {end}");
+                }
+                key(&mut app, KeyCode::Char('r'));
+                assert!(!app.chat_draft_is_unconfirmed());
+                assert!(app.pending.is_none(), "re-arm is not itself a send");
+                assert_eq!(app.editor.text(), draft);
+            }
+        }
+    }
+}
+
+#[test]
+fn short_lost_send_review_at_end_fits_original_and_transport_evidence() {
+    let (mut app, _feed) = chat();
+    app.paste("private owner draft");
+    key(&mut app, KeyCode::Enter);
+    finish_send(
+        &mut app,
+        Err(OperationError::Unconfirmed(
+            "demid closed the connection".into(),
+        )),
+    );
+    key(&mut app, KeyCode::Enter);
+    screen(&mut app, 40, 12);
+    key(&mut app, KeyCode::End);
+    let end = screen(&mut app, 40, 12);
+    for text in [
+        "Recipient ID: agent-a",
+        "Mode: Send (auto)",
+        "retry may duplicate.",
+        "Original submission",
+        "private owner draft",
+        "demid closed the connection",
+    ] {
+        assert!(end.contains(text), "missing {text}: {end}");
+    }
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn outbox_with_unpaintable_exact_id_disarms_previous_review() {
+    let (mut app, _feed) = chat();
+    let id = "opaque-long-id".repeat(16);
+    app.agents[0].id = id.as_str().into();
+    app.agents[0].held = 1;
+    app.selected = Some(id.as_str().into());
+    app.sync_editor_agent();
+    app.paste("keep this draft");
+    key(&mut app, KeyCode::Enter);
+    screen(&mut app, 80, 24);
+    assert!(app.outbox.review.as_ref().unwrap().painted_accept);
+    let narrow = screen(&mut app, 40, 12);
+    assert!(narrow.contains("Resize or Esc to cancel"), "{narrow}");
+    assert!(!narrow.contains("s send with held"));
+    key(&mut app, KeyCode::Char('s'));
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "keep this draft");
+}
+
+#[test]
 fn held_send_needs_distinct_visible_review_even_for_running_writer() {
     let (mut app, _feed) = chat();
     app.agents[0].held = 2;
@@ -197,7 +333,14 @@ fn held_send_needs_distinct_visible_review_even_for_running_writer() {
         "new input",
         "s send with held",
     ] {
-        assert!(review.contains(text), "{text}: {review}");
+        assert!(
+            review
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(text),
+            "{text}: {review}"
+        );
     }
     key(&mut app, KeyCode::Enter);
     app.key(KeyEvent::new_with_kind(

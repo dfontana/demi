@@ -1,7 +1,7 @@
 {
-  "title": "Return confirmed",
-  "caption": "Coordination has changed. The note is queued, not yet acknowledged by Demi’s session. These states should never be collapsed into “done.”",
-  "note": "There is one handback, not a burst of historical results. Existing authority limits still apply.",
+  "title": "Historical only · retired return-note receipt",
+  "caption": "Retired synthetic fixture, not current UI. Excluded from the Project Desk gallery and retained only as source history.",
+  "note": "Do not use this scene as current interaction guidance. See the owner guide and Project Desk scope for the current Space p h behavior.",
   "pair": "",
   "actions": [
     [

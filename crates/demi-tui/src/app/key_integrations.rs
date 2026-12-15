@@ -106,8 +106,6 @@ impl App {
                         .is_some_and(|lead| self.project_accepts_director_discussion(&lead))
             }
             A::SetAside => self.desk_aside_target().is_some(),
-            A::WorkDirectly => self.can_work_directly(),
-            A::HandBack => self.can_hand_back(),
             A::CheckHandler => self.key_project_status_label().is_some(),
             A::LookAtLead => self.desk_project_target().is_some(),
             A::Identity | A::Active => self.chat_detail_available(),
@@ -261,8 +259,6 @@ impl App {
             A::NewTopic => self.new_project_topic(),
             A::SetAside => self.set_aside_project(),
             A::SetAsideList => self.open_project_set_aside(),
-            A::WorkDirectly => self.open_work_directly(),
-            A::HandBack => self.open_hand_back(),
             A::CheckHandler => self.open_direct_details(),
             A::Identity => self.open_identity_usage(),
             A::Active => self.open_active_tree(),

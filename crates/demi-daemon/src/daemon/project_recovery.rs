@@ -12,6 +12,7 @@ mod tests;
 impl Daemon {
     pub(crate) fn owner_row(&self, rec: &AgentRecord) -> Result<AgentRow> {
         let mut row = self.reg.row(rec)?;
+        row.last_settled_turn = self.reg.last_settled_turn(&rec.id)?;
         if row.lightweight_name_revision.is_none() {
             return Ok(row);
         }

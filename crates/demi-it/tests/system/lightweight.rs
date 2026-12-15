@@ -618,7 +618,6 @@ fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch(
     const CHILD_RESULT: &str = "The isolated implementation is ready.";
     const NEXT: &str = "Check the alternate output as a follow-up.";
     const NEXT_RESULT: &str = "The alternate output agrees.";
-    const RETURN_NOTE: &str = "Coordinate this project again; no publish.";
     let world = world("");
     let repo = world.init_repo("source", "seed.txt", "base\n", true);
     let other_repo = world.init_repo("foreign", "seed.txt", "unrelated\n", true);
@@ -776,24 +775,27 @@ fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch(
     );
     assert!(!launch_receipt(&world, &child, 2).exists());
 
-    let handback = |n| {
-        json!({"leadId":lead,"directorId":director,"expectedRevision":revision,
-        "operationId":operation(n),"expectedOutcomeId":null,"note":RETURN_NOTE})
+    let quiet_handback = |n| {
+        json!({
+            "leadId":lead,
+            "directorId":director,
+            "expectedRevision":revision,
+            "operationId":operation(n)
+        })
     };
-    let blocked = owner.ok(PROJECT_HANDBACK, handback(5));
+    let blocked = owner.ok(PROJECT_HANDBACK_QUIET, quiet_handback(5));
     assert_eq!(blocked["disposition"]["status"], "refused", "{blocked}");
     assert_eq!(authority(&mut owner, &lead)["handler"], "owner");
     release.release();
     settled(&mut owner, &lead, 1, "Private planning conclusion.");
-    let note = format!(
-        "Project handback confirmed. You coordinate lead {lead} again. No additional approval is implied.\n\nOwner's next instruction:\n{RETURN_NOTE}"
-    );
-    let mut exchange = pi_text_exchange(&note, "Handoff noted.");
-    exchange["expect"]["streamingBehavior"] = json!("followUp");
-    world.expect_case("director", vec![exchange]);
-    let returned = owner.ok(PROJECT_HANDBACK, handback(6));
+    let returned = owner.ok(PROJECT_HANDBACK_QUIET, quiet_handback(6));
     assert_eq!(returned["disposition"]["status"], "applied", "{returned}");
-    settled(&mut owner, &director, 1, "Handoff noted.");
+    assert_eq!(returned["operationId"], operation(6));
+    assert_eq!(returned["authority"]["leadId"], lead);
+    assert_eq!(returned["authority"]["directorId"], director);
+    assert_eq!(returned["authority"]["revision"], revision + 1);
+    assert_eq!(returned["authority"]["handler"], "director");
+    assert_eq!(returned["noteStatus"], Value::Null);
     assert_eq!(authority(&mut owner, &lead)["handler"], "director");
     assert_eq!(
         owner.ok(PROJECT_CREATE_STATUS, status_params(&director, 4)),
@@ -819,8 +821,8 @@ fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch(
     );
     assert_eq!(
         model_inputs(&world, &director, 1).len(),
-        1,
-        "only explicit Handback note"
+        0,
+        "quiet handback writes no director prompt"
     );
     assert_eq!(
         model_inputs(&world, &lead, 1).len(),

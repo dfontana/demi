@@ -1,12 +1,12 @@
 {
   "title": "Look without taking over",
-  "caption": "This is Mira’s real chat, not a thread with Demi. Its header switches to Mira’s model, thinking, context and spend. Opening the chat changes no coordination rights.",
-  "note": "The delivery line makes parent routing visible before you intervene. A send from here would require a confirmed switch first. No silent takeover from cursor focus.",
+  "caption": "Opening Mira’s chat changes no authority. With Q17 open, Space p h opens the exact Take over review; it does not answer the request.",
+  "note": "A clean Take over without an open request is immediate. Inbox Answer Once remains separate.",
   "pair": "",
   "actions": [
     [
-      "Space p d",
-      "Take Atlas",
+      "Space p h",
+      "Take over",
       "take"
     ],
     [
@@ -47,9 +47,9 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:take} ›  Work directly ",
+      " {pine-on-f2e9e1-bold:take} ›  Take over ",
       "",
-      "{muted}Enter Q17 · Space p d direct · Esc back"
+      "{muted}Enter Q17 · Space p h · Esc back"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usagelead}to Mira",
@@ -89,9 +89,9 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:take} ›  Work directly ",
+      " {pine-on-f2e9e1-bold:take} ›  Take over ",
       "",
-      "{muted}Enter Q17 · Space p d direct · Esc back"
+      "{muted}Enter Q17 · Space p h · Esc back"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usagelead}to Mira",
@@ -114,8 +114,8 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:take} ›  Work directly ",
-      "{muted}Enter Q17 · Space p d direct · Esc back"
+      " {pine-on-f2e9e1-bold:take} ›  Take over ",
+      "{muted}Enter Q17 · Space p h · Esc back"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}          {iris-bold:rawlead}Quiet · waiting",
@@ -135,13 +135,13 @@
       "  {muted}Notification to Demi accepted · Q17 is still open.",
       "",
       "",
-      "  {pine-on-f2e9e1-bold:take} › {:take} Work directly{}        {pine-on-f2e9e1-bold:answer} Enter {:answer} Answer once",
+      "  {pine-on-f2e9e1-bold:take} › {:take} Take over{}        {pine-on-f2e9e1-bold:answer} Enter {:answer} Answer once",
       "",
       "",
       "╭─{pine-bold} view only · Mira {}───────────────────────────────────────────────────────────╮",
       "│                                                                              │",
       "╰────────────────────────────────────────────────────────────────────────{ink-dim} VIEW {}╯",
-      "{muted}Enter Q17 · Space p d direct · Esc back"
+      "{muted}Enter Q17 · Space p h · Esc back"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}                                                  {iris-bold:rawlead}Quiet · waiting",
@@ -161,13 +161,13 @@
       "  {muted}Notification to Demi accepted · Q17 is still open.",
       "",
       "",
-      "  {pine-on-f2e9e1-bold:take} › {:take} Work directly{}        {pine-on-f2e9e1-bold:answer} Enter {:answer} Answer once",
+      "  {pine-on-f2e9e1-bold:take} › {:take} Take over{}        {pine-on-f2e9e1-bold:answer} Enter {:answer} Answer once",
       "",
       "",
       "╭─{pine-bold} view only · Mira {}───────────────────────────────────────────────────────────────────────────────────────────────────╮",
       "│                                                                                                                      │",
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} VIEW {}╯",
-      "{muted}Enter Q17 · Space p d direct · Esc back"
+      "{muted}Enter Q17 · Space p h · Esc back"
     ]
   }
 }

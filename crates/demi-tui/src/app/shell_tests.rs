@@ -130,6 +130,8 @@ fn phone_fixture(handler: ProjectHandler) -> (App, TopicScope) {
         });
     }
     app.direct_snapshot(true);
+    app.direct.quiet_take_supported = true;
+    app.direct.quiet_supported = true;
     app.command_lane = sync::CommandLane::Owner;
     app.complete(Completion::DeskRead(
         DeskRead::Updates(ProjectUpdatesParams {
@@ -250,7 +252,7 @@ fn phone_waiting_request_hint_matches_the_transcript_route() {
             if handler == ProjectHandler::Director {
                 assert!(footer.contains("View only"), "{footer}");
                 if width >= 54 {
-                    assert!(footer.contains("Space p d direct"), "{footer}");
+                    assert!(footer.contains("Space p h Take over"), "{footer}");
                 }
             }
             let request = app.inbox.requests[0].id.clone();
@@ -345,10 +347,7 @@ fn handler_for_a_retained_command_scope_never_labels_a_different_chat() {
         !screen.contains("You handling") && !screen.contains("Director handling"),
         "{screen}"
     );
-    assert!(
-        !screen.contains("Space p d") && !screen.contains("Space p h"),
-        "{screen}"
-    );
+    assert!(!screen.contains("Space p h"), "{screen}");
 }
 
 #[test]

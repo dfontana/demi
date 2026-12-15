@@ -1,5 +1,6 @@
 //! Agent records and spawn requests (DESIGN §5, §6).
 
+use crate::delivery::TurnStatus;
 use crate::event::{QueuedMessage, WidgetPlacement};
 use crate::ids::{AgentId, Timestamp, WorkspaceId};
 use schemars::JsonSchema;
@@ -343,6 +344,15 @@ pub struct Diffstat {
     pub removed: u32,
 }
 
+/// A historical turn settlement for this row's producer, not current activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettledTurnSummary {
+    /// The agent's settled turns, counted from 1.
+    pub turn: u32,
+    pub status: TurnStatus,
+}
+
 /// One row of the agent tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -380,6 +390,10 @@ pub struct AgentRow {
     pub workspace_base: Option<String>,
     pub lifecycle: Lifecycle,
     pub status: RunStatus,
+    /// Owner-only metadata for the latest recorded settlement, of any status.
+    /// Not proof of task completion, delivery, or workspace integration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_settled_turn: Option<SettledTurnSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageSnapshot>,
     pub open_requests: u32,

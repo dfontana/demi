@@ -11,7 +11,8 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use super::{
-    App, Focus, Link, board::safe_inline, message::Severity, scroll_into_view, tree::row_forest,
+    App, Focus, Link, board::safe_inline, feedback_layout::form_issue, message::Severity,
+    scroll_into_view, surface, tree::row_forest,
 };
 use crate::worker::Work;
 
@@ -144,10 +145,17 @@ impl Artifacts {
     fn summary(&self) -> Line<'static> {
         let text = match &self.result {
             None => "Loading artifacts…".into(),
-            Some(Err(error)) => format!("Could not list artifacts: {}", safe_inline(error)),
+            Some(Err(error)) => {
+                return form_issue(
+                    Severity::Error,
+                    &format!("Could not list artifacts: {error}"),
+                );
+            }
             Some(Ok(result)) => match result.status {
                 ArtifactStatus::Off => "Artifact hosting is off".into(),
-                ArtifactStatus::Unavailable => "Artifact hosting is unavailable".into(),
+                ArtifactStatus::Unavailable => {
+                    return form_issue(Severity::Warning, "Artifact hosting is unavailable");
+                }
                 ArtifactStatus::Ready if result.receipts.is_empty() => {
                     "No published artifacts in this subtree".into()
                 }
@@ -401,24 +409,30 @@ impl App {
                     format!("Selected · {}", safe_inline(&receipt.title)),
                     theme::ACCENT,
                 ),
-                Line::raw(format!(
-                    "Creator: {}",
-                    self.agent_label(
+                surface::field(
+                    "Creator",
+                    &self.agent_label(
                         &receipt.creator,
-                        usize::from(content.width).saturating_sub("Creator: ".len())
-                    )
-                )),
-                Line::raw(format!("Creator ID: {}", safe_inline(&receipt.creator.0))),
-                Line::raw(format!(
-                    "Key: {}",
-                    clip_artifact_text(
+                        usize::from(content.width).saturating_sub("Creator: ".len()),
+                    ),
+                ),
+                surface::field(
+                    "Creator ID",
+                    &clip_artifact_text(
+                        &safe_inline(&receipt.creator.0),
+                        usize::from(content.width).saturating_sub("Creator ID: ".len()),
+                    ),
+                ),
+                surface::field(
+                    "Key",
+                    &clip_artifact_text(
                         &safe_inline(&receipt.key),
-                        usize::from(content.width).saturating_sub("Key: ".len())
-                    )
-                )),
-                Line::styled(
-                    format!("Revision time (Unix ms): {}", receipt.updated_at_ms),
-                    theme::MUTED,
+                        usize::from(content.width).saturating_sub("Key: ".len()),
+                    ),
+                ),
+                surface::field(
+                    "Revision time (Unix ms)",
+                    &receipt.updated_at_ms.to_string(),
                 ),
             ]
         });
@@ -664,10 +678,62 @@ mod tests {
         ] {
             assert!(display.contains(expected), "{expected}: {display}");
         }
+        let creator_row = (0..buffer.area.height)
+            .find(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, *y)].symbol())
+                    .collect::<String>()
+                    .starts_with("Creator:")
+            })
+            .expect("creator field is painted");
+        assert_eq!(buffer[(0, creator_row)].fg, theme::ACCENT_COLOR);
+        assert!(
+            buffer[(0, creator_row)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
         assert!(
             !display.contains("┌") && !display.contains("╭"),
             "{display}"
         );
+
+        for (width, height) in [(40, 22), (40, 40), (80, 24), (120, 24)] {
+            let mut resized = Terminal::new(TestBackend::new(width, height)).unwrap();
+            resized
+                .draw(|frame| app.draw_artifacts(frame, frame.area()))
+                .unwrap();
+            let buffer = resized.backend().buffer();
+            let display = buffer
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                display.contains("Creator ID: project-lead"),
+                "{width}x{height}: {display}"
+            );
+            assert!(
+                display.contains("Revision time (Unix ms): 1700000000123"),
+                "{width}x{height}: {display}"
+            );
+            let row = (0..buffer.area.height)
+                .find(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, *y)].symbol())
+                        .collect::<String>()
+                        .starts_with("Creator:")
+                })
+                .expect("creator field is painted at each supported width");
+            assert_eq!(buffer[(0, row)].fg, theme::ACCENT_COLOR, "{width}x{height}");
+            assert!(
+                buffer[(0, row)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD)
+            );
+        }
+        terminal
+            .draw(|frame| app.draw_artifacts(frame, frame.area()))
+            .unwrap();
 
         let list = app.hit_rects.artifact_rows;
         app.mouse(MouseEventKind::ScrollDown, list.x, list.y);
@@ -689,6 +755,23 @@ mod tests {
         assert_eq!(app.notice_text(), "Artifact URL sent to clipboard");
         app.artifacts_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.focus, super::super::Focus::Projects);
+    }
+
+    #[test]
+    fn artifact_list_errors_are_visible_as_typed_literal_diagnostics() {
+        let state = Artifacts {
+            result: Some(Err("fixture \u{1b}[31m".into())),
+            ..Default::default()
+        };
+        let line = state.summary();
+        assert_eq!(line.style, theme::ERROR);
+        let text: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("Error: Could not list artifacts: fixture \\u{001b}[31m"));
+        assert!(!text.chars().any(char::is_control));
     }
 
     #[test]
@@ -720,7 +803,13 @@ mod tests {
         );
         assert!(state.receipts().is_empty());
         assert!(state.selected_url().is_none());
-        assert!(state.summary().spans[0].content.contains("unavailable"));
+        let summary = state.summary();
+        assert!(
+            summary.spans[0]
+                .content
+                .contains("Warning: Artifact hosting is unavailable")
+        );
+        assert_eq!(summary.style, theme::ATTENTION);
     }
 
     #[test]

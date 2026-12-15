@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{AgentId, RequestId};
 
 pub const AUTHORITY_CAPABILITY: &str = "project.authority.v1";
+pub const QUIET_TAKE_CAPABILITY: &str = "project.takeQuiet.v1";
+pub const QUIET_HANDBACK_CAPABILITY: &str = "project.handbackQuiet.v1";
 pub const MAX_RETURN_NOTE_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -69,7 +71,8 @@ pub struct TakeParams {
     pub expected_revision: u64,
     /// Fresh client-generated ULID; never reuse for a different intent.
     pub operation_id: String,
-    /// A takeover from a question preview must still refer to an open question.
+    /// A reviewed takeover must still refer to this exact open question.
+    /// For quiet Take, absence requires no open or answering request in the branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_open_request_id: Option<RequestId>,
 }
@@ -84,6 +87,17 @@ pub struct HandbackParams {
     /// The exact visible baseline, including absence. No silent substitution.
     pub expected_outcome_id: Option<RequestId>,
     pub note: String,
+}
+
+/// Return coordination only, without an instruction or any decision disclosure.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HandbackQuietParams {
+    pub lead_id: AgentId,
+    pub director_id: AgentId,
+    pub expected_revision: u64,
+    /// Fresh client-generated ULID; never reuse for a different intent.
+    pub operation_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

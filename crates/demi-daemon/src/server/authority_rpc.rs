@@ -38,7 +38,8 @@ pub(super) fn authority_mutation(method: &str) -> bool {
     matches!(
         method,
         rpc_method::PROJECT_TAKE
-            | rpc_method::PROJECT_HANDBACK
+            | rpc_method::PROJECT_TAKE_QUIET
+            | rpc_method::PROJECT_HANDBACK_QUIET
             | rpc_method::DIRECTOR_NEW
             | rpc_method::AGENTS_SEND
             | rpc_method::AGENTS_SPAWN

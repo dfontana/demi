@@ -1,8 +1,8 @@
 use demi_protocol::agent::{AgentRow, Lifecycle};
 use demi_protocol::artifact::ArtifactListResult;
 use demi_protocol::authority::{
-    AuthorityFence, HandbackParams, ProjectAuthorityParams, ProjectAuthorityResult, TakeParams,
-    TransferReceipt,
+    AuthorityFence, HandbackQuietParams, ProjectAuthorityParams, ProjectAuthorityResult,
+    TakeParams, TransferReceipt,
 };
 use demi_protocol::board::{
     BoardPage, BoardThreadPage, BoardThreadParams, BoardThreadSummary, BoardThreadsParams,
@@ -43,6 +43,8 @@ pub struct Snapshot {
     pub requests: Vec<InteractionRequest>,
     pub notification_settings: NotificationSettings,
     pub project_authority_available: bool,
+    pub quiet_handback_available: bool,
+    pub quiet_take_available: bool,
     pub director_topics_available: bool,
     pub lightweight_projects_available: bool,
     pub project_launch_options_available: bool,
@@ -396,11 +398,15 @@ pub trait ReceiptTransport: Send + Sync + 'static {
         }
         self.send(id, text, mode)
     }
-    fn project_take(&self, _: TakeParams) -> OperationResult<TransferReceipt> {
-        Err(authority_unavailable())
+    fn project_take_quiet(&self, _: TakeParams) -> OperationResult<TransferReceipt> {
+        Err(OperationError::NotAttempted(
+            "Take over is unavailable on this daemon".into(),
+        ))
     }
-    fn project_handback(&self, _: HandbackParams) -> OperationResult<TransferReceipt> {
-        Err(authority_unavailable())
+    fn project_handback_quiet(&self, _: HandbackQuietParams) -> OperationResult<TransferReceipt> {
+        Err(OperationError::NotAttempted(
+            "Hand back is unavailable on this daemon".into(),
+        ))
     }
     fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult>;
     fn tree_target(&self, _: TreeOperation, _: AgentId) -> OperationResult<TreeReceipt> {

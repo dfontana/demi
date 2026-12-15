@@ -1,7 +1,7 @@
 {
   "title": "Project menu",
-  "caption": "You handle this branch. Hand back replaces Work directly, and the set-aside action is absent until ownership is returned.",
-  "note": "Compare the delegated version. Actions are tied to the project and recipient you selected. There is no automatic return on navigation or timeout.",
+  "caption": "You handle this branch. The Project menu's h action completes Space p h Hand back immediately; there is no note editor or extra review.",
+  "note": "Changing chats or navigating away never changes authority. Set aside remains absent while you handle the project.",
   "pair": "",
   "actions": [
     [
@@ -16,8 +16,8 @@
     ],
     [
       "h",
-      "Hand back…",
-      "handoff"
+      "Hand back",
+      "handbackproject"
     ],
     [
       "f",
@@ -74,7 +74,7 @@
       "{line}──────────────────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:lead} l {} {:lead}Look at lead",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic",
-      "{pine-on-f2e9e1-bold:handoff} h {} {:handoff}Hand back…",
+      "{pine-on-f2e9e1-bold:handbackproject} h {} {:handbackproject}Hand back",
       "{pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "{pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
       "{pine-on-f2e9e1-bold:review} e {} {:review}External review",
@@ -112,7 +112,7 @@
       "",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic",
       "",
-      "{pine-on-f2e9e1-bold:handoff} h {} {:handoff}Hand back…",
+      "{pine-on-f2e9e1-bold:handbackproject} h {} {:handbackproject}Hand back",
       "",
       "{pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "",
@@ -140,7 +140,7 @@
       "{line}────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:lead} l {} {:lead}Look at lead",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic",
-      "{pine-on-f2e9e1-bold:handoff} h {} {:handoff}Hand back…",
+      "{pine-on-f2e9e1-bold:handbackproject} h {} {:handbackproject}Hand back",
       "{pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "{pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
       "{pine-on-f2e9e1-bold:review} e {} {:review}External review",
@@ -169,7 +169,7 @@
       "{line}────────────────────────────────────────────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:lead} l {} {:lead}Look at lead{}                        {pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic{}                           {pine-on-f2e9e1-bold:review} e {} {:review}External review",
-      "{pine-on-f2e9e1-bold:handoff} h {} {:handoff}Hand back…{}                          {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
+      "{pine-on-f2e9e1-bold:handbackproject} h {} {:handbackproject}Hand back{}                          {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "{pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "",
       "{muted:general}⌫ back · Esc cancel{}                                              {pine-bold:keymap}? Key reference",
@@ -195,7 +195,7 @@
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:lead} l {} {:lead}Look at lead{}                                {pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic{}                                   {pine-on-f2e9e1-bold:review} e {} {:review}External review",
-      "{pine-on-f2e9e1-bold:handoff} h {} {:handoff}Hand back…{}                                  {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
+      "{pine-on-f2e9e1-bold:handbackproject} h {} {:handbackproject}Hand back{}                                  {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "{pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "",
       "{muted:general}⌫ back · Esc cancel{}                                                                                      {pine-bold:keymap}? Key reference",

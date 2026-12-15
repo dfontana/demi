@@ -2,6 +2,7 @@ use super::board::safe_inline;
 use super::feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
 use super::host::OperationError;
 use super::message::{RecoveryOrigin, Severity};
+use super::surface;
 use super::{App, ExternalEditorTarget, Focus, InputOwner, scroll_into_view};
 use crate::editor::{self, Editor, Outcome};
 use crate::worker::{Work, Worker};
@@ -15,9 +16,9 @@ use demi_protocol::interaction::{
     CloseOutcome, InteractionRequest, InteractionResponse, RequestBody,
 };
 use demi_protocol::meta::DemiMeta;
-use demi_render::theme;
+use demi_render::{markdown, theme};
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Style, Stylize};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph};
 use serde_json::{Value, json};
@@ -86,6 +87,15 @@ impl EndedStatus {
             Self::Closing(_) => {
                 "The request closed before our answer receipt arrived. Do not retry."
             }
+        }
+    }
+
+    fn style(self) -> Style {
+        match self {
+            Self::Accepted => theme::OK,
+            Self::Denied | Self::Declined | Self::Answered | Self::Cancelled => theme::ACCENT,
+            Self::Closing(_) => theme::RUNNING,
+            Self::Expired | Self::Unavailable => theme::ATTENTION,
         }
     }
 
@@ -1254,12 +1264,18 @@ impl App {
         } else {
             format!("{} open", self.inbox.requests.len())
         };
-        let header = take_rows(&mut area, 1);
-        frame.render_widget(
-            Paragraph::new(" Inbox ").style(theme::FOOTER_BADGE.bold()),
-            header,
+        let divider = area.height > 4;
+        let header = Rect {
+            height: area.height.min(1),
+            ..area
+        };
+        area = surface::sheet(
+            frame,
+            area,
+            surface::title(" Inbox ", theme::FOOTER_BADGE),
+            divider,
         );
-        if header.width as usize >= summary.len() + 6 {
+        if !header.is_empty() && header.width as usize >= summary.len() + 8 {
             let summary_area = Rect::new(
                 header.right() - summary.len() as u16,
                 header.y,
@@ -1267,13 +1283,6 @@ impl App {
                 header.height,
             );
             frame.render_widget(Paragraph::new(summary).style(theme::MUTED), summary_area);
-        }
-        if area.height > 3 {
-            let divider = take_rows(&mut area, 1);
-            frame.render_widget(
-                Paragraph::new("─".repeat(divider.width as usize)).style(theme::MUTED),
-                divider,
-            );
         }
         let required = if self.inbox.detail_open {
             if area.height >= 4 { 3 } else { 2 }
@@ -1296,14 +1305,18 @@ impl App {
     fn draw_inbox_list(&mut self, frame: &mut ratatui::Frame<'_>, mut area: Rect) {
         let help = inbox_help_area(&mut area);
         if self.inbox.requests.is_empty() {
-            frame.render_widget(Paragraph::new("No open requests"), area);
+            surface::draw_row(
+                frame,
+                area,
+                surface::title("No open requests", theme::MUTED),
+            );
             draw_inbox_help(
                 frame,
                 help,
                 if self.inbox.forms.archived.is_empty() {
-                    "Esc back"
+                    &[("Esc", "back")]
                 } else {
-                    "r saved answers · Esc back"
+                    &[("r", "saved answers"), ("Esc", "back")]
                 },
             );
             return;
@@ -1312,9 +1325,10 @@ impl App {
             return;
         }
         if area.height >= 6 {
-            frame.render_widget(
-                Paragraph::new("Needs you").style(theme::ACCENT.bold()),
+            surface::draw_row(
+                frame,
                 take_rows(&mut area, 1),
+                surface::title("Needs you", theme::ATTENTION),
             );
         }
         let visible_requests = self.inbox.requests.len().min(usize::from(area.height));
@@ -1333,22 +1347,16 @@ impl App {
         scroll_into_view(&mut self.inbox.scroll, self.inbox.index, list_height);
         self.inbox.selection_hidden = list_height == 0;
         self.inbox.wheel_unpainted &= self.inbox.selection_hidden;
-        let hint = if self.inbox.selection_hidden {
-            "Enter reveal · ↑↓ move · Esc back"
-        } else {
-            "↑↓ move · Enter review · Esc back"
+        let hint: &[(&str, &str)] = match (
+            self.inbox.selection_hidden,
+            self.inbox.forms.archived.is_empty(),
+        ) {
+            (true, true) => &[("Enter", "reveal"), ("↑↓", "move"), ("Esc", "back")],
+            (false, true) => &[("↑↓", "move"), ("Enter", "review"), ("Esc", "back")],
+            (true, false) => &[("Enter", "reveal"), ("r", "saved"), ("Esc", "")],
+            (false, false) => &[("Enter", "review"), ("r", "saved"), ("Esc", "back")],
         };
-        draw_inbox_help(
-            frame,
-            help,
-            if self.inbox.forms.archived.is_empty() {
-                hint
-            } else if self.inbox.selection_hidden {
-                "Enter reveal · r saved · Esc"
-            } else {
-                "↑↓ · Enter review · r saved · Esc"
-            },
-        );
+        draw_inbox_help(frame, help, hint);
         let list_items = self
             .inbox
             .requests
@@ -1365,13 +1373,20 @@ impl App {
                     " "
                 };
                 let form = RequestForm::from_request(request);
-                let line = Line::from(vec![
-                    Span::styled(format!("{mark} {agent} · "), theme::ACCENT),
-                    Span::styled(format!("{} · ", form.kind_label()), theme::MUTED),
-                    Span::raw(safe_inline(
-                        request_message(request).lines().next().unwrap_or(""),
-                    )),
+                let mut line = Line::from(vec![
+                    Span::styled(format!("{mark} {agent}"), theme::OWNER),
+                    Span::styled(format!(" · {} · ", form.kind_label()), theme::MUTED),
                 ]);
+                let width = area
+                    .width
+                    .saturating_sub(line.width().min(u16::MAX as usize) as u16);
+                if width != 0 {
+                    line.spans.extend(
+                        inbox_preview(form.summary_rows(width).into_iter(), 1, width.into())
+                            .into_iter()
+                            .flat_map(|row| row.spans),
+                    );
+                }
                 let style = if i == self.inbox.index {
                     theme::HIGHLIGHT
                 } else {
@@ -1390,24 +1405,14 @@ impl App {
             let mut preview = preview;
             take_rows(&mut preview, 1);
             let heading = self.inbox_address(request, "", preview.width);
-            frame.render_widget(
-                Paragraph::new(heading).style(theme::ACCENT),
-                take_rows(&mut preview, 1),
-            );
-            let question = request_message(request);
-            let width = preview.width as usize;
-            let prompt = serial_lines(&question)
-                .map(|s| Line::styled(s, theme::ATTENTION_BOLD))
-                .flat_map(|line| demi_render::wrap::wrap_line(line, width));
+            surface::draw_row(frame, take_rows(&mut preview, 1), heading);
+            let form = RequestForm::from_request(request);
             let mut lines = inbox_preview(
-                prompt,
+                form.question_rows(preview.width).into_iter(),
                 usize::from(preview.height.saturating_sub(3)).min(4),
-                width,
+                preview.width.into(),
             );
-            lines.push(Line::styled(
-                self.inbox_handler(&request.agent_id),
-                theme::MUTED,
-            ));
+            lines.push(self.inbox_handler(&request.agent_id));
             if let Some(draft) = self.painted_chat_draft() {
                 lines.push(Line::styled(draft, theme::MUTED));
             }
@@ -1417,38 +1422,38 @@ impl App {
 
     fn draw_ended_form(&self, frame: &mut ratatui::Frame<'_>, mut area: Rect, ended: &EndedForm) {
         let title = self.inbox_address(&ended.source, "", area.width);
-        let hint =
+        let hint: &[(&str, &str)] =
             if self.inbox.forms.archive_index.is_some() && self.inbox.forms.archived.len() > 1 {
-                "y copy · r next saved · Esc back"
+                &[("y", "copy"), ("r", "next saved"), ("Esc", "back")]
             } else if ended.text.is_empty() {
-                "Esc back"
+                &[("Esc", "back")]
             } else {
-                "y copy answer · Esc back"
+                &[("y", "copy answer"), ("Esc", "back")]
             };
         let help = inbox_help_area(&mut area);
         draw_inbox_help(frame, help, hint);
         let mut lines = vec![
-            Line::styled(ended.status.label(), theme::ATTENTION_BOLD),
-            Line::styled(title, theme::ACCENT),
-            Line::styled(self.inbox_handler(&ended.source.agent_id), theme::MUTED),
+            surface::title(ended.status.label(), ended.status.style()),
+            title,
+            self.inbox_handler(&ended.source.agent_id),
             Line::default(),
             Line::raw(ended.status.explanation()),
         ];
         if ended.status.confirmed_here() {
-            lines.push(Line::raw("No new chat message was sent."));
+            lines.push(Line::styled("No new chat message was sent.", theme::MUTED));
         }
         if let Some(draft) = self.painted_chat_draft() {
             lines.push(Line::styled(draft, theme::MUTED));
         }
         if !ended.text.is_empty() {
             lines.push(Line::default());
-            lines.push(Line::styled("Local answer text · read only", theme::ACCENT));
-            lines.extend(serial_lines(&ended.text).map(Line::raw));
+            lines.push(surface::title(
+                "Local answer text · read only",
+                theme::ACCENT,
+            ));
+            lines.extend(surface::body(&ended.text, Style::default()));
         }
-        frame.render_widget(
-            Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }),
-            area,
-        );
+        frame.render_widget(Paragraph::new(surface::rows(lines, area.width)), area);
     }
 
     fn draw_inbox_detail(
@@ -1462,21 +1467,59 @@ impl App {
         }
         let request = self.inbox.requests.get(self.inbox.index);
         let form = self.selected_form();
-        // Pin identity outside the scrollable prompt, including during the
-        // pause before a provider's next custom-answer step arrives.
+        let awaiting = self.inbox.awaiting_custom_step.is_some();
+        let in_flight = request.is_some_and(|request| {
+            self.inbox
+                .forms
+                .sent
+                .as_ref()
+                .is_some_and(|sent| same_request(&sent.source, request))
+        });
+        let uncertain =
+            request.is_some_and(|request| self.inbox.forms.uncertain.contains(&request.id));
+        // Pin request type/status and identity outside the scrollable question.
+        // Let the wheel over this read-only context scroll the question, not
+        // the choices. The native id is display-only; actions use the full id.
+        let prompt_top = detail.y;
         let identity = if let Some((agent, from)) = &self.inbox.awaiting_custom_step {
             let agent = self.agent_label(agent, (detail.width as usize / 2).min(24));
-            Some(format!("From {agent} · {}", compact_tail(&from.0, 12)))
+            Some(inbox_identity(&agent, &compact_tail(&from.0, 12), ""))
         } else {
             request
                 .zip(form.as_ref())
-                .map(|(r, f)| self.inbox_address(r, f.kind_label(), detail.width))
+                .map(|(r, form)| self.inbox_address(r, form.kind_label(), detail.width))
         };
-        if let Some(identity) = identity
-            && detail.height >= 3
-        {
-            let heading = take_rows(&mut detail, 1);
-            frame.render_widget(Paragraph::new(identity).style(theme::ACCENT), heading);
+        if let Some(identity) = identity {
+            if detail.height >= 4 && !awaiting {
+                let (label, tone) = if uncertain {
+                    ("CHECK", theme::ATTENTION)
+                } else if in_flight {
+                    ("SENDING", theme::RUNNING)
+                } else if self.inbox.forms.review_changed {
+                    ("REVIEW", theme::ATTENTION)
+                } else {
+                    ("OPEN", theme::OK)
+                };
+                let mut heading = detail_request_heading(label, tone);
+                if detail.width >= 80 {
+                    heading.push_span(Span::styled(" · QUESTION", theme::ACCENT.bold()));
+                    if let Some((request, form)) = request.zip(form.as_ref()) {
+                        let badge_width = heading.width().min(u16::MAX as usize) as u16;
+                        let identity_width =
+                            detail.width.saturating_sub(badge_width.saturating_add(3));
+                        let identity =
+                            self.inbox_address(request, form.kind_label(), identity_width);
+                        heading.push_span(Span::styled(" · ", theme::MUTED));
+                        heading.spans.extend(identity.spans);
+                    }
+                    surface::draw_row(frame, take_rows(&mut detail, 1), heading);
+                } else {
+                    surface::draw_row(frame, take_rows(&mut detail, 1), heading);
+                    surface::draw_row(frame, take_rows(&mut detail, 1), identity);
+                }
+            } else if detail.height >= 3 {
+                surface::draw_row(frame, take_rows(&mut detail, 1), identity);
+            }
         }
         let mut feedback = feedback.to_vec();
         if let Some((id, issue)) = &self.inbox.request_issue
@@ -1484,9 +1527,11 @@ impl App {
         {
             feedback.insert(0, form_issue(Severity::Error, issue));
         }
-        let awaiting = self.inbox.awaiting_custom_step.is_some();
         if awaiting {
-            feedback.push(Line::raw("Waiting for the next question step…"));
+            feedback.push(Line::styled(
+                "Waiting for the next question step…",
+                theme::RUNNING,
+            ));
         }
         let reserve = u16::from(!awaiting);
         let rows = feedback
@@ -1496,53 +1541,52 @@ impl App {
         draw_feedback_rows(frame, strip, &feedback);
         if awaiting {
             let help = inbox_help_area(&mut detail);
-            draw_inbox_help(frame, help, "Esc back · waiting");
+            draw_inbox_help(frame, help, &[("Esc", "back")]);
             return;
         }
         let (Some(form), Some(request)) = (form, request) else {
-            frame.render_widget(Paragraph::new("No open requests"), detail);
+            surface::draw_row(
+                frame,
+                detail,
+                surface::title("No open requests", theme::MUTED),
+            );
             return;
         };
-        let in_flight = self
-            .inbox
-            .forms
-            .sent
-            .as_ref()
-            .is_some_and(|sent| same_request(&sent.source, request));
-        let uncertain = self.inbox.forms.uncertain.contains(&request.id);
-        let hint = if uncertain {
-            "Check Issues · Esc back"
+        const DECLINE: (&str, &str) = ("Ctrl+x", "decline");
+        const ANSWER: (&str, &str) = ("Enter", "answer");
+        const BACK: (&str, &str) = ("Esc", "back");
+        let hint: &[(&str, &str)] = if uncertain {
+            &[("", "Check Issues"), BACK]
         } else if in_flight {
-            "Waiting for receipt · Esc back"
+            &[("", "Waiting for receipt"), BACK]
         } else if form.is_custom_input {
-            "Enter answer · Esc cancels custom"
+            &[ANSWER, ("Esc", "cancels custom")]
         } else if form.is_text && self.inbox.editor.is_inserting() {
-            "Enter answer · Ctrl+x decline · Esc normal"
+            &[ANSWER, DECLINE, ("Esc", "normal")]
         } else if form.is_text {
-            "Enter answer · Ctrl+x decline · Esc back"
+            &[ANSWER, DECLINE, BACK]
         } else if form.multiple.is_some() {
-            "Space toggle · Enter answer · Ctrl+x decline"
+            &[("Space", "toggle"), ANSWER, DECLINE]
         } else if form.permission && !self.inbox.forms.permission_chosen {
-            "↑↓ choose first · Ctrl+x decline"
+            &[("↑↓", "choose first"), DECLINE]
         } else if form.permission {
-            "↑↓ choose · Enter decide · Ctrl+x decline"
+            &[("↑↓", "choose"), ("Enter", "decide"), DECLINE]
         } else if form.boolean {
-            "y/n or ↑↓ + Enter · Ctrl+x decline"
+            &[("y/n or ↑↓ + Enter", ""), DECLINE]
         } else {
-            "↑↓ choose · Enter answer · Ctrl+x decline"
+            &[("↑↓", "choose"), ANSWER, DECLINE]
         };
         let help = inbox_help_area(&mut detail);
-        let progress = if uncertain {
-            "Answer unconfirmed. No retry was sent."
+        let (progress, tone) = if uncertain {
+            ("Answer unconfirmed. No retry was sent.", theme::ATTENTION)
         } else if in_flight {
-            "Waiting for the exact request receipt."
+            ("Waiting for the exact request receipt.", theme::RUNNING)
         } else {
-            "Answers only this request, not the chat."
+            ("Answers only this request, not the chat.", theme::MUTED)
         };
-        let handler = self.inbox_handler(&request.agent_id);
         let mut context = vec![
-            Line::styled(progress, theme::MUTED),
-            Line::styled(handler, theme::ACCENT),
+            Line::styled(progress, tone),
+            self.inbox_handler(&request.agent_id),
         ];
         if let Some(draft) = self.painted_chat_draft() {
             context.push(Line::styled(draft, theme::MUTED));
@@ -1559,19 +1603,37 @@ impl App {
             reserve_context,
         );
         detail.height -= reserve_context;
-        let mut detail_lines: Vec<_> = serial_lines(&form.message)
-            .map(|l| Line::from(l).bold())
-            .collect();
-        if let Some(hint) = &form.hint {
-            detail_lines.extend(serial_lines(hint).map(|l| Line::styled(l, theme::MUTED)));
+        let show_section_labels = detail.height >= 8 && detail.width >= 30;
+        if show_section_labels && detail.width < 80 {
+            let heading = take_rows(&mut detail, 1);
+            surface::draw_row(frame, heading, surface::title("Question", theme::ACCENT));
         }
-        if form.permission {
-            detail_lines.push(Line::styled(
-                "Deny is a decision. Decline selects nothing.",
-                theme::MUTED,
+        let mut prompt_rows = form.question_rows(detail.width);
+        if let Some(description) = &form.description {
+            prompt_rows.extend(authored_rows(description, detail.width));
+        }
+        if !form.permission_scope.is_empty() {
+            if show_section_labels {
+                prompt_rows.push(surface::title("Scope", theme::ACCENT));
+            }
+            prompt_rows.extend(surface::rows(
+                form.permission_scope
+                    .iter()
+                    .map(|(label, value)| surface::field(label, value)),
+                detail.width,
             ));
         }
-        if let Some(multiple) = &form.multiple {
+        let mut answer_intro = Vec::new();
+        if show_section_labels {
+            answer_intro.push(surface::title("Your answer", theme::ACCENT));
+        }
+        if show_section_labels && form.permission {
+            answer_intro.push(Line::styled(
+                "Deny is a decision. Decline selects nothing.",
+                surface::CONSEQUENCE,
+            ));
+        }
+        if show_section_labels && let Some(multiple) = &form.multiple {
             let mut state = format!("{} selected", self.inbox.forms.checked.len());
             if multiple.min > 0 {
                 state.push_str(&format!(" · min {}", multiple.min));
@@ -1579,32 +1641,48 @@ impl App {
             if let Some(max) = multiple.max {
                 state.push_str(&format!(" · max {max}"));
             }
-            detail_lines.push(Line::styled(state, theme::MUTED));
+            answer_intro.push(Line::styled(state, theme::MUTED));
         }
-        if self.inbox.forms.review_changed {
-            detail_lines.push(Line::styled(
+        if show_section_labels && self.inbox.forms.review_changed {
+            answer_intro.push(Line::styled(
                 "Request changed · review before answering",
                 theme::ATTENTION,
             ));
         }
-        let prompt_rows: Vec<_> = detail_lines
-            .into_iter()
-            .flat_map(|line| demi_render::wrap::wrap_line(line, detail.width as usize))
-            .collect();
-        // Give short prompts only the space they need. Tall questions scroll
-        // independently and keep at least one editor/choice row in view.
-        let answer_min = if detail.height >= 5 { 3 } else { 1 };
+        let answer_intro = surface::rows(answer_intro, detail.width);
+        let intro_height = answer_intro.len().min(u16::MAX as usize) as u16;
+        // Keep question and scope together when possible, but reserve the
+        // answer label and a useful editor/choice viewport at phone sizes.
+        let answer_min = if detail.height >= intro_height.saturating_add(5) {
+            3
+        } else {
+            1
+        };
         let prompt_height = detail
             .height
+            .saturating_sub(intro_height)
             .saturating_sub(answer_min)
             .min((detail.height / 2).max(2))
             .min(prompt_rows.len().min(u16::MAX as usize) as u16);
         let prompt_area = take_rows(&mut detail, prompt_height);
-        if detail.height >= 7 && prompt_rows.len() == prompt_height as usize {
+        if detail.height >= intro_height.saturating_add(4)
+            && prompt_rows.len() == prompt_height as usize
+        {
             take_rows(&mut detail, 1);
         }
+        let answer_intro_area = take_rows(&mut detail, intro_height);
+        frame.render_widget(Paragraph::new(answer_intro), answer_intro_area);
         let mut answer_area = detail;
-        self.hit_rects.inbox_prompt = prompt_area;
+        self.hit_rects.inbox_prompt = if prompt_area.is_empty() {
+            Rect::default()
+        } else {
+            Rect::new(
+                prompt_area.x,
+                prompt_top,
+                prompt_area.width,
+                prompt_area.bottom() - prompt_top,
+            )
+        };
         let max_scroll = prompt_rows
             .len()
             .saturating_sub(prompt_area.height as usize)
@@ -1634,10 +1712,14 @@ impl App {
                 frame.set_cursor_position(cursor);
             }
         } else if form.choices.is_empty() {
-            frame.render_widget(
-                Paragraph::new("This request type cannot be answered here. Ctrl+x declines."),
-                answer_area,
+            let unsupported = surface::rows(
+                [
+                    surface::title("Unsupported request type", theme::ATTENTION),
+                    surface::action("Ctrl+x", "declines without an answer", theme::MUTED),
+                ],
+                answer_area.width,
             );
+            frame.render_widget(Paragraph::new(unsupported), answer_area);
         } else {
             let mut lines = Vec::new();
             let mut selected_row = 0;
@@ -1653,27 +1735,16 @@ impl App {
                     Style::default()
                 };
                 let mark = if selected { theme::SELECTED_GLYPH } else { " " };
-                let label = safe_inline(&choice.label);
-                let label = if form.multiple.is_some() {
+                let number = if form.multiple.is_some() {
                     let checked = choice
                         .value
                         .as_str()
                         .is_some_and(|value| self.inbox.forms.checked.iter().any(|s| s == value));
-                    format!("{mark} [{}] {label}", if checked { "x" } else { " " })
+                    format!("{mark} [{}] ", if checked { "x" } else { " " })
                 } else {
-                    format!("{mark} {}. {label}", i + 1)
+                    format!("{mark} {}. ", i + 1)
                 };
-                let mut line = Line::styled(label, style);
-                if let Some(description) = &choice.description {
-                    line.push_span(Span::styled(
-                        format!(" · {}", safe_inline(description)),
-                        theme::MUTED,
-                    ));
-                }
-                lines.extend(demi_render::wrap::wrap_line(
-                    line,
-                    answer_area.width as usize,
-                ));
+                lines.extend(choice.rows(number, style, answer_area.width));
             }
             if !context_area.is_empty() && lines.len() < answer_area.height as usize {
                 // Short choice sets stay with the question and consequence.
@@ -1717,63 +1788,94 @@ impl App {
                 context_area,
             );
         }
-        let extra = if max_scroll > 0 && !form.is_custom_input {
-            "PgUp/Dn prompt · Esc back"
+        let extra: &[(&str, &str)] = if max_scroll > 0 && !form.is_custom_input {
+            &[("PgUp/Dn", "prompt"), BACK]
         } else if form.is_custom_input || form.is_text || in_flight || uncertain {
-            ""
+            &[]
         } else {
-            "Esc back"
+            &[BACK]
         };
         draw_inbox_help(
             frame,
             help,
             if self.inbox.selection_hidden {
-                "Enter reveal · ↑↓ move · Esc back"
+                &[("Enter", "reveal"), ("↑↓", "move"), BACK]
             } else {
                 hint
             },
         );
-        if !extra.is_empty() && help.height >= 2 {
-            frame.render_widget(
-                Paragraph::new(extra).style(theme::MUTED),
-                Rect::new(help.x, help.y, help.width, 1),
-            );
+        if help.height >= 2 {
+            let mut actions = vec![("", "Actions")];
+            actions.extend_from_slice(extra);
+            draw_inbox_help(frame, Rect { height: 1, ..help }, &actions);
         }
     }
 
-    fn inbox_address(&self, request: &InteractionRequest, kind: &str, width: u16) -> String {
+    fn inbox_address(&self, request: &InteractionRequest, kind: &str, width: u16) -> Line<'static> {
         let width = width as usize;
-        let kind = if width >= 30 && !kind.is_empty() {
-            format!(" · {kind}")
-        } else {
-            String::new()
-        };
+        let kind = if width >= 30 { kind } else { "" };
+        let kind_width = if kind.is_empty() { 0 } else { 3 + kind.width() };
         let id = request_tag(request, (width / 4).clamp(4, 12));
-        let budget = width.saturating_sub(8 + kind.width() + id.width());
+        let budget = width.saturating_sub(8 + kind_width + id.width());
         let agent = self.agent_label(&request.agent_id, budget);
-        format!("From {agent} · {id}{kind}")
+        inbox_identity(&agent, &id, kind)
     }
 
-    fn inbox_handler(&self, requester: &AgentId) -> String {
+    fn inbox_handler(&self, requester: &AgentId) -> Line<'static> {
         use demi_protocol::authority::ProjectHandler;
         if let Some(authority) = self.direct_ready_authority(requester) {
             return match authority.handler {
-                ProjectHandler::Director => format!(
-                    "Handler: {} · delegated",
-                    self.agent_label(&authority.director_id, 16)
+                ProjectHandler::Director => surface::field(
+                    "Handler",
+                    &format!(
+                        "{} · delegated",
+                        self.agent_label(&authority.director_id, 16)
+                    ),
                 ),
-                ProjectHandler::Owner => "Handler: you · direct work".into(),
+                ProjectHandler::Owner => surface::field("Handler", "you · direct work"),
             };
         }
         self.direct_handler_label(requester).map_or_else(
-            || "Project handler not verified here".into(),
-            |label| format!("Handler: {label}"),
+            || Line::styled("Project handler not verified here", theme::MUTED),
+            |label| surface::field("Handler", label),
         )
     }
 }
 
-fn serial_lines(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.lines().map(safe_inline)
+fn detail_request_heading(status: &str, tone: Style) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("REQUEST", theme::ACCENT.bold()),
+        Span::styled(" · ", theme::MUTED),
+        Span::styled(status.to_owned(), tone.bold()),
+    ])
+}
+
+fn inbox_identity(agent: &str, id: &str, kind: &str) -> Line<'static> {
+    let mut spans = vec![
+        Span::styled("From ", theme::ACCENT.bold()),
+        Span::styled(agent.to_owned(), theme::OWNER),
+        Span::styled(" · ", theme::MUTED),
+        Span::styled(id.to_owned(), theme::CODE),
+    ];
+    if !kind.is_empty() {
+        spans.push(Span::styled(format!(" · {kind}"), theme::ACCENT.bold()));
+    }
+    Line::from(spans)
+}
+
+/// Authored explanations may use Markdown; a syntax-only document still needs
+/// a visible fallback. Never call this for an ID, choice title, permission
+/// scope, or the owner's answer.
+fn authored_rows(text: &str, width: u16) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let lines = markdown::render_document(text, width.into());
+    if lines.is_empty() && !text.trim().is_empty() {
+        surface::rows(surface::body(text, Style::default()), width)
+    } else {
+        lines
+    }
 }
 
 fn request_tag(request: &InteractionRequest, width: usize) -> String {
@@ -1809,22 +1911,34 @@ fn inbox_help_area(area: &mut Rect) -> Rect {
     hint
 }
 
-fn draw_inbox_help(frame: &mut ratatui::Frame<'_>, area: Rect, text: &str) {
+fn draw_inbox_help(frame: &mut ratatui::Frame<'_>, area: Rect, actions: &[(&str, &str)]) {
     if area.is_empty() {
         return;
     }
-    let text = if area.width < 42 {
-        text.replace("Ctrl+x", "^X").replace("Enter", "↵")
-    } else {
-        text.to_owned()
-    };
-    let line = demi_render::wrap::truncate(
-        Line::styled(text, theme::ACCENT.bold()),
-        area.width as usize,
-    );
-    frame.render_widget(
-        Paragraph::new(line),
+    let mut line = Line::default();
+    for &(key, verb) in actions {
+        if !line.spans.is_empty() {
+            line.push_span(Span::styled(" · ", theme::MUTED));
+        }
+        let key = if area.width < 42 {
+            key.replace("Ctrl+x", "^X").replace("Enter", "↵")
+        } else {
+            key.to_owned()
+        };
+        // A compact key alone and a read-only status are not key/verb pairs.
+        if key.is_empty() {
+            line.push_span(surface::literal(verb, theme::MUTED));
+        } else if verb.is_empty() {
+            line.push_span(surface::literal(&key, theme::ACCENT.bold()));
+        } else {
+            line.spans
+                .extend(surface::action(&key, verb, theme::ACCENT).spans);
+        }
+    }
+    surface::draw_row(
+        frame,
         Rect::new(area.x, area.bottom() - 1, area.width, 1),
+        line,
     );
 }
 
@@ -1847,7 +1961,8 @@ fn inbox_preview(
 pub(super) struct Choice {
     pub(super) value: Value,
     pub(super) label: String,
-    pub(super) description: Option<String>,
+    description: Option<String>,
+    permission_effect: Option<&'static str>,
     rejects_permission: bool,
 }
 
@@ -1857,6 +1972,7 @@ impl Choice {
             value: json!(value),
             label: value.into(),
             description: None,
+            permission_effect: None,
             rejects_permission: false,
         }
     }
@@ -1866,8 +1982,35 @@ impl Choice {
             value: json!(option.value),
             label: option.title.clone(),
             description: option.description.clone(),
+            permission_effect: None,
             rejects_permission: false,
         }
+    }
+
+    fn rows(&self, prefix: String, style: Style, width: u16) -> Vec<Line<'static>> {
+        let mut line = Line::from(vec![
+            Span::styled(prefix, theme::ACCENT.patch(style)),
+            surface::literal(&self.label, style),
+        ]);
+        if let Some(effect) = self.permission_effect {
+            line.push_span(Span::styled(" · ", theme::MUTED));
+            line.push_span(Span::styled(effect, theme::ATTENTION));
+        }
+        let mut rows = surface::rows([line], width);
+        if let Some(description) = &self.description {
+            let indent = u16::from(width > 4) * 2;
+            rows.extend(
+                authored_rows(description, width - indent)
+                    .into_iter()
+                    .map(|mut row| {
+                        if indent != 0 && !row.spans.is_empty() {
+                            row.spans.insert(0, Span::raw("  "));
+                        }
+                        row
+                    }),
+            );
+        }
+        rows
     }
 }
 
@@ -1881,7 +2024,10 @@ struct Multiple {
 #[derive(Clone, Debug, Default)]
 pub(super) struct RequestForm {
     pub(super) message: String,
-    pub(super) hint: Option<String>,
+    description: Option<String>,
+    // These fields describe what a tool call is actually being allowed to do.
+    // They are never part of the Markdown document.
+    permission_scope: Vec<(&'static str, String)>,
     pub(super) choices: Vec<Choice>,
     pub(super) initial_text: Option<String>,
     pub(super) is_text: bool,
@@ -1923,7 +2069,8 @@ impl RequestForm {
                         Choice {
                             value: json!(option.option_id),
                             label: option.name.clone(),
-                            description: (option.name != effect).then(|| effect.to_owned()),
+                            description: None,
+                            permission_effect: (option.name != effect).then_some(effect),
                             rejects_permission,
                         }
                     })
@@ -1934,24 +2081,22 @@ impl RequestForm {
                     .iter()
                     .position(|option| option.kind == PermissionOptionKind::RejectOnce);
                 let fields = &permission.tool_call.fields;
-                let mut scope = Vec::new();
                 if let Some(locations) = &fields.locations {
-                    scope.extend(
+                    form.permission_scope.extend(
                         locations
                             .iter()
-                            .map(|l| format!("Path: {}", l.path.display())),
+                            .map(|l| ("Path", l.path.display().to_string())),
                     );
                 }
                 if let Some(input) = &fields.raw_input {
-                    scope.push(format!("Input: {input}"));
+                    form.permission_scope.push(("Input", input.to_string()));
                 }
                 if let Some(content) = &fields.content
                     && !content.is_empty()
                     && let Ok(content) = serde_json::to_string(content)
                 {
-                    scope.push(format!("Details: {content}"));
+                    form.permission_scope.push(("Details", content));
                 }
-                form.hint = (!scope.is_empty()).then(|| scope.join("\n"));
             }
             RequestBody::Elicitation(elicitation) => {
                 let ElicitationMode::Form(mode) = &elicitation.mode else {
@@ -1967,7 +2112,7 @@ impl RequestForm {
                 }
                 match schema.properties.get("answer") {
                     Some(ElicitationPropertySchema::String(p)) => {
-                        form.hint = p.description.clone();
+                        form.description = p.description.clone();
                         if let Some(values) = &p.enum_values {
                             form.choices =
                                 values.iter().map(|value| Choice::plain(value)).collect();
@@ -1979,7 +2124,7 @@ impl RequestForm {
                         }
                     }
                     Some(ElicitationPropertySchema::Boolean(p)) => {
-                        form.hint = p.description.clone();
+                        form.description = p.description.clone();
                         form.boolean = true;
                         form.choices = [(true, "Yes"), (false, "No")]
                             .into_iter()
@@ -1987,12 +2132,13 @@ impl RequestForm {
                                 value: json!(value),
                                 label: label.into(),
                                 description: None,
+                                permission_effect: None,
                                 rejects_permission: false,
                             })
                             .collect();
                     }
                     Some(ElicitationPropertySchema::Array(p)) => {
-                        form.hint = p.description.clone();
+                        form.description = p.description.clone();
                         form.choices = match &p.items {
                             MultiSelectItems::String(items) => {
                                 items.values.iter().map(|s| Choice::plain(s)).collect()
@@ -2029,6 +2175,24 @@ impl RequestForm {
             }
         }
         form
+    }
+
+    fn question_rows(&self, width: u16) -> Vec<Line<'static>> {
+        if self.permission {
+            surface::rows([surface::title(&self.message, theme::ATTENTION)], width)
+        } else {
+            authored_rows(&self.message, width)
+        }
+    }
+
+    fn summary_rows(&self, width: u16) -> Vec<Line<'static>> {
+        if self.permission {
+            self.question_rows(width)
+        } else {
+            // One list row per request. Render only the first source line here;
+            // the selected preview and actual inspector render the whole document.
+            authored_rows(self.message.lines().next().unwrap_or(""), width)
+        }
     }
 
     fn kind_label(&self) -> &'static str {

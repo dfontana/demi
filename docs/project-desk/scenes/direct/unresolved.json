@@ -1,7 +1,7 @@
 {
-  "title": "An unresolved handback",
-  "caption": "Don’t silently bury pending decisions. Even if Demi will coordinate again, the owner-only question is still yours.",
-  "note": "For the first version, require outstanding owner decisions to be reviewed before transfer. No automatic answer or reclassification.",
+  "title": "Historical only · retired blocker mock",
+  "caption": "Retired synthetic fixture, not current UI. Excluded from the Project Desk gallery and retained only as source history.",
+  "note": "Do not use this scene as current interaction guidance. See the owner guide and Project Desk scope for the current Space p h behavior.",
   "pair": "",
   "actions": [
     [

@@ -422,7 +422,7 @@ fn cli_send_authority(
             agent.name
         )),
         ProjectHandler::Director if authority.revision > 0 => Err(format!(
-            "{}: the director currently holds project authority; open the Project Desk with Space p d before sending directly",
+            "{}: the director currently handles this project; with an up-to-date daemon, open its chat and use Space p h to take over before sending directly",
             agent.name
         )),
         ProjectHandler::Director => Ok(None),
@@ -922,7 +922,7 @@ mod tests {
 
         let handed_back = authority_fixture("director", 8);
         let error = cli_send_authority(true, &handed_back).unwrap_err();
-        assert!(error.contains("Space p d"));
+        assert!(error.contains("Space p h to take over"));
         assert!(
             cli_send_authority(true, &authority_fixture("director", 0))
                 .unwrap()

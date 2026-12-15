@@ -2,6 +2,19 @@
 
 These are the upstream assumptions worth rechecking when changing an integration. The checked-in fixtures and offline journeys are not evidence of live provider, terminal or macOS behavior.
 
+## Project authority
+
+The current TUI has one keyboard action for changing a project's handler: `Space p h`. Its Project-menu label is **Take over** when Demi handles the branch and **Hand back** when the owner does. A clean toggle executes immediately. A Take over with an actual open request binds the review to that request; accepting transfers handling only, not the request answer or a prompt. Hand back is coordination only, without a note or decision disclosure. Inbox **Answer Once** is a separate operation and never transfers project authority. See [the operator recovery guidance](OPERATIONS.md#check-before-retrying) for the user-facing check behavior.
+
+The daemon's authority methods and fences are separate from chat delivery:
+
+- `project.authority` reads current authority independently from an operation receipt. An operation ID requests that exact receipt; without one, the result may include only the latest applied receipt. A missing receipt is not proof of no effect.
+- Current TUI toggles use the quiet methods and their explicit capabilities: `project.takeQuiet` (`project.takeQuiet.v1`) and `project.handbackQuiet` (`project.handbackQuiet.v1`). `project.takeQuiet` with `expectedOpenRequestId: null` requires no open or answering request in the registered branch; a non-null value binds to that exact open request. `project.handbackQuiet` returns coordination without an instruction or decision disclosure. Both methods fence the selected lead, director, authority revision and operation ID.
+- `project.handback` is the legacy note-bearing method. New operation IDs are refused; only the same historical operation ID with its exact original intent fingerprint can read back its stored receipt, without replaying its old effect. Reusing an ID for another intent is refused. This compatibility path is not a current UI workflow.
+- A quiet Take can be refused while an earlier accepted relay is attempting delivery. The refusal identifies a blocker at that moment; `Space p c` is not a live relay monitor and reads current authority plus the exact retained transfer receipt. Honor the refusal: do not resend or infer delivery from the handler label. An explicit director replacement terminalizes only its queued Answer Once as unconfirmed, retains its settled decision/record and never reroutes it; an attempting relay blocks replacement. Startup reconciliation marks queued/attempting legacy relays unconfirmed and clears their outbox payload without deleting historical receipts or decisions.
+
+The TUI's `Space p c` check is read-only: it reports the current handler separately from the retained transfer receipt and never resubmits. It is not a live delivery monitor for an Answer Once relay. A historical receipt may contain an **Earlier delivery** state; this describes an old accepted relay, not a new note action. Do not infer request resolution, delivery, landing or integration from a transfer receipt.
+
 ## Pi RPC
 
 - Pi's transport is stdio JSONL. Frame on LF, not every Unicode line separator; keep draining stdout even without a viewer. Closing stdin shuts down RPC Pi. An explicit `--session` path can be reused even if Pi hasn't written the file yet.

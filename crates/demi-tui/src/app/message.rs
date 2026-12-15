@@ -1013,7 +1013,10 @@ fn issue_line(frame: &mut Frame<'_>, bounds: Rect, y: u16, text: &str, style: St
 
 fn reader_block<'a>(area: Rect, title: impl Into<Line<'a>>) -> Block<'a> {
     if area.width >= 3 && area.height >= 3 {
-        Block::bordered().border_style(theme::ACCENT).title(title)
+        Block::bordered()
+            .border_style(theme::ACCENT)
+            .title_style(theme::OWNER)
+            .title(title)
     } else {
         Block::default()
     }
@@ -1373,6 +1376,54 @@ mod tests {
                 Position::new(row.x, row.y),
                 Instant::now()
             ));
+        }
+    }
+
+    #[test]
+    fn full_message_reader_styles_its_heading_without_parsing_literal_content() {
+        use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+
+        let content = "**literal** [not a link](https://example.test)";
+        for (width, height) in [(54, 28), (40, 22), (40, 40), (80, 24), (120, 24)] {
+            let mut app = App::default();
+            app.message.open_notice_snapshot(message_text(content));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| app.draw_message(frame, frame.area()))
+                .unwrap();
+
+            let buffer = terminal.backend().buffer();
+            let heading = (0..buffer.area.height)
+                .find_map(|y| {
+                    (0..buffer.area.width.saturating_sub(7)).find_map(|x| {
+                        ((0..7)
+                            .map(|offset| buffer[(x + offset, y)].symbol())
+                            .collect::<String>()
+                            == "Message")
+                            .then_some((x, y))
+                    })
+                })
+                .unwrap_or_else(|| panic!("{width}x{height}: message heading is painted"));
+            assert_eq!(buffer[heading].fg, theme::ACCENT_COLOR, "{width}x{height}");
+            assert!(
+                buffer[heading].modifier.contains(Modifier::BOLD),
+                "{width}x{height}"
+            );
+
+            let rendered = buffer
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(
+                rendered.contains("**literal**"),
+                "{width}x{height}: {rendered}"
+            );
+            assert!(
+                rendered.contains("https://example.test"),
+                "{width}x{height}: {rendered}"
+            );
+            assert_eq!(snapshot(&app), content);
         }
     }
 

@@ -9,7 +9,8 @@ use demi_protocol::PROTOCOL_VERSION;
 use demi_protocol::agent::{Lifecycle, Role, SpawnSpec};
 use demi_protocol::attach::{AttachBeginParams, AttachEndParams};
 use demi_protocol::authority::{
-    self, AuthorityParams, ConfirmedOutcome, HandbackParams, ProjectAuthorityParams, TakeParams,
+    self, AuthorityParams, ConfirmedOutcome, HandbackParams, HandbackQuietParams,
+    ProjectAuthorityParams, TakeParams,
 };
 use demi_protocol::cache::CachePruneParams;
 use demi_protocol::chat::{
@@ -339,9 +340,16 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             }
         };
         let id = req.id.clone();
-        // A notification has no route for the cleared text, so it cannot
-        // reclaim a held project batch.
-        if id.is_none() && req.method == rpc_method::PROJECT_RECOVER_HELD {
+        // These mutations require a request so the caller can receive its
+        // own result, not an unacknowledged JSON-RPC notification.
+        if id.is_none()
+            && matches!(
+                req.method.as_str(),
+                rpc_method::PROJECT_RECOVER_HELD
+                    | rpc_method::PROJECT_TAKE_QUIET
+                    | rpc_method::PROJECT_HANDBACK_QUIET
+            )
+        {
             continue;
         }
         // A mismatched owner client may still stop an old daemon. That
@@ -936,6 +944,8 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
     if is_owner_client(Some(h.client), h.agent_id.as_ref()) {
         capabilities.push(chat::CAPABILITY.into());
         capabilities.push(authority::AUTHORITY_CAPABILITY.into());
+        capabilities.push(authority::QUIET_TAKE_CAPABILITY.into());
+        capabilities.push(authority::QUIET_HANDBACK_CAPABILITY.into());
         if d.cfg.harness.supports_lightweight() {
             capabilities.push(project::LIGHTWEIGHT_PROJECTS_CAPABILITY.into());
             if d.cfg.harness.validate_project_launch_options().is_ok() {
@@ -1478,22 +1488,31 @@ async fn call(
                 .await
                 .map_err(transaction_write_error)?)
         }
+        rpc_method::PROJECT_TAKE_QUIET => {
+            require_authority_owner(caller_kind, caller_id.as_ref())?;
+            let p: TakeParams = params(p)?;
+            validate_operation_id(&p.operation_id)?;
+            ok(d.reg
+                .coordination
+                .transfer(d, Transfer::TakeQuiet(&p))
+                .await
+                .map_err(transaction_write_error)?)
+        }
         rpc_method::PROJECT_HANDBACK => {
             require_authority_owner(caller_kind, caller_id.as_ref())?;
             let p: HandbackParams = params(p)?;
             validate_operation_id(&p.operation_id)?;
-            if p.note.trim().is_empty()
-                || p.note.len() > authority::MAX_RETURN_NOTE_BYTES
-                || p.note.contains('\0')
-            {
-                return Err(RpcError::new(
-                    RpcError::INVALID_PARAMS,
-                    "handback needs a nonblank next instruction at most 4096 UTF-8 bytes",
-                ));
-            }
+            ok(d.reg
+                .historical_handback(&p)
+                .map_err(transaction_write_error)?)
+        }
+        rpc_method::PROJECT_HANDBACK_QUIET => {
+            require_authority_owner(caller_kind, caller_id.as_ref())?;
+            let p: HandbackQuietParams = params(p)?;
+            validate_operation_id(&p.operation_id)?;
             ok(d.reg
                 .coordination
-                .transfer(d, Transfer::Handback(&p))
+                .transfer(d, Transfer::HandbackQuiet(&p))
                 .await
                 .map_err(transaction_write_error)?)
         }
@@ -2666,6 +2685,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn last_settled_turn_is_historical_and_owner_only_on_the_wire() {
+        use crate::daemon::test_support::{director_record, record, scratch_daemon};
+        use demi_protocol::agent::RunStatus;
+
+        let (temp, d) = scratch_daemon();
+        let root = director_record("root".into());
+        let mut lead = record("lead".into());
+        lead.parent_id = Some(root.id.clone());
+        lead.spec.parent_id.clone_from(&lead.parent_id);
+        d.reg.insert_agent(&root).unwrap();
+        d.reg.insert_agent(&lead).unwrap();
+        settle_chat_reply(&d, &lead, "result text that is not row metadata");
+        // Simulate the next live turn starting without having settled yet.
+        d.reg.set_lifecycle(&lead.id, &Lifecycle::Running).unwrap();
+        d.reg.set_status(&lead.id, RunStatus::Thinking).unwrap();
+
+        for (kind, agent_id) in [("tui", None), ("bridge", Some(&root.id))] {
+            let (server, mut client) =
+                connected_rpc(d.clone(), temp.path().join(format!("turn-{kind}.sock"))).await;
+            let mut hello = json!({"client":kind,"protocolVersion":PROTOCOL_VERSION});
+            if let Some(id) = agent_id {
+                hello["agentId"] = json!(id);
+            }
+            assert!(
+                rpc(
+                    &mut client,
+                    json!({"jsonrpc":"2.0", "id":1, "method":rpc_method::HELLO, "params":hello}),
+                )
+                .await
+                .error
+                .is_none()
+            );
+
+            for (method, params) in [
+                (rpc_method::AGENTS_LIST, json!({})),
+                (rpc_method::AGENTS_GET, json!({"id":lead.id})),
+                (rpc_method::AGENTS_RESOLVE, json!({"agent":lead.name})),
+            ] {
+                let result = rpc(
+                    &mut client,
+                    json!({"jsonrpc":"2.0", "id":2, "method":method, "params":params}),
+                )
+                .await
+                .result
+                .unwrap();
+                let row = match method {
+                    rpc_method::AGENTS_LIST => {
+                        let rows = result.as_array().unwrap();
+                        assert!(rows.iter().any(|r| {
+                            r["id"] == json!(root.id) && r.get("lastSettledTurn").is_none()
+                        }));
+                        rows.iter().find(|r| r["id"] == json!(lead.id)).unwrap()
+                    }
+                    rpc_method::AGENTS_GET => &result["row"],
+                    _ => &result,
+                };
+                assert_eq!(row["id"], json!(lead.id));
+                assert_eq!(row["status"], json!("thinking"));
+                if agent_id.is_none() {
+                    assert_eq!(row["lastSettledTurn"], json!({"turn":1,"status":"done"}));
+                } else {
+                    assert!(row.get("lastSettledTurn").is_none());
+                }
+            }
+            if agent_id.is_some() {
+                let sub = rpc(
+                    &mut client,
+                    json!({"jsonrpc":"2.0", "id":3, "method":rpc_method::EVENTS_SUBSCRIBE,
+                    "params":{"ids":[lead.id]}}),
+                )
+                .await;
+                assert!(sub.error.unwrap().message.contains("owner-only"));
+            }
+            drop(client);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn lead_reply_transport_exposes_only_non_consuming_owner_attention() {
         use crate::daemon::test_support::{director_record, record, scratch_daemon};
         use demi_protocol::agent::RunStatus;
@@ -2844,7 +2942,7 @@ mod tests {
         )
         .await;
         assert!(sub.error.is_none());
-        let expected = Notification::Row(d.reg.row(&lead).unwrap());
+        let expected = Notification::Row(d.owner_row(&lead).unwrap());
 
         for round in 0..3 {
             let seen = round == 2;
@@ -2976,7 +3074,7 @@ mod tests {
         )
         .await;
         assert!(hello.error.is_none());
-        let expected_hint = Notification::Row(d.reg.row(&lead).unwrap());
+        let expected_hint = Notification::Row(d.owner_row(&lead).unwrap());
         let mut hints = d.bus.subscribe();
         let read_history = |id| {
             json!({
@@ -3150,7 +3248,7 @@ mod tests {
                 .unwrap()
                 .contains(&json!(chat::CAPABILITY))
         );
-        let expected = Notification::Row(d.reg.row(&lead).unwrap());
+        let expected = Notification::Row(d.owner_row(&lead).unwrap());
         let mut hints = d.bus.subscribe();
         let set_presentation = |id, all| {
             json!({"jsonrpc":"2.0", "id":id, "method":rpc_method::CHAT_SET_PRESENTATION,

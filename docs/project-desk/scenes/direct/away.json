@@ -1,7 +1,7 @@
 {
   "title": "Leave without returning",
-  "caption": "Direct work has no implied timeout. A persistent row shows what is still yours even after you leave the chat or reconnect. Enter opens the lead transcript; it does not resume the Agent session.",
-  "note": "Changing chats is navigation. A draft always stays with its original recipient. The director may note a dependency but not resume handling Atlas.",
+  "caption": "Leaving the chat or reconnecting does not return Atlas to Demi. Use the exact Space p h command to hand it back.",
+  "note": "A clean Hand back is immediate; it does not send a note, change the workspace or switch to the implementation worker.",
   "pair": "",
   "actions": [
     [
@@ -10,9 +10,9 @@
       "lead"
     ],
     [
-      "h",
+      "Space p h",
       "Hand back",
-      "handoff"
+      "handbackproject"
     ],
     [
       "Risk",
@@ -25,7 +25,7 @@
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                          {pine-bold:usage}to Demi",
       " {:models}openai/gpt-6.3-astra:high{}                       {muted}idle",
       " {muted:usage}ctx {:usage}42k/200k  ·  21%{}                         {ink-bold:usage}$3.4217",
-      " {pine-bold:handoff}You handling Atlas{}                             {iris-bold:all}Quiet",
+      " {pine-bold:handbackproject}You handling Atlas{}                             {iris-bold:all}Quiet",
       " {thin}────────────────────────────────────────────────────",
       "",
       "  {pine-bold}Project desk{}                            {muted}1 with you",
@@ -40,22 +40,22 @@
       "    {muted}Kit · CI passed",
       "",
       "",
-      "  {muted}Demi cannot take over Atlas until you confirm the",
-      "  {muted}handback.",
+      "  {muted}Use Space p h to hand back Atlas.",
       "",
       "",
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:lead} Enter  Lead {}                         {pine-bold:handoff}h  Hand back",
       "",
-      "{muted}Enter view lead · h hand back"
+      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold:handbackproject}Space p h Hand back{}",
+      "",
+      "{muted}Enter view lead · Space p h"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}            {pine-bold:usage}to Demi",
       " {:models}openai/gpt-6.3-astra:high{}         {muted}idle",
       " {muted:usage}ctx {:usage}42k/200k  ·  21%{}           {ink-bold:usage}$3.4217",
-      " {pine-bold:handoff}You handling Atlas{}               {iris-bold:all}Quiet",
+      " {pine-bold:handbackproject}You handling Atlas{}               {iris-bold:all}Quiet",
       " {thin}──────────────────────────────────────",
       "",
       "  {pine-bold}Project desk{}              {muted}1 with you",
@@ -70,8 +70,7 @@
       "    {muted}Kit · CI passed",
       "",
       "",
-      "  {muted}Demi cannot take over Atlas until",
-      "  {muted}you confirm the handback.",
+      "  {muted}Use Space p h to hand back Atlas.",
       "",
       "",
       "",
@@ -89,15 +88,16 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:lead} Enter  Lead {}           {pine-bold:handoff}h  Hand back",
       "",
-      "{muted}Enter view lead · h hand back"
+      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold:handbackproject}Space p h Hand back{}",
+      "",
+      "{muted}Enter view lead · Space p h"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}            {pine-bold:usage}to Demi",
       " {:models}openai/gpt-6.3-astra:high{}         {muted}idle",
       " {muted:usage}ctx {:usage}42k/200k  ·  21%{}           {ink-bold:usage}$3.4217",
-      " {pine-bold:handoff}You handling Atlas{}               {iris-bold:all}Quiet",
+      " {pine-bold:handbackproject}You handling Atlas{}               {iris-bold:all}Quiet",
       " {thin}──────────────────────────────────────",
       "  {pine-bold}Project desk{}              {muted}1 with you",
       " {pine-on-faf4ed-bold-rev:lead} ›  Atlas · You handling              ",
@@ -114,8 +114,8 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:lead} Enter  Lead {}           {pine-bold:handoff}h  Hand back",
-      "{muted}Enter view lead · h hand back"
+      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold:handbackproject}Space p h Hand back{}",
+      "{muted}Enter view lead · Space p h"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}          {muted:all}Quiet · idle",
@@ -131,17 +131,17 @@
       "",
       "  {pine-bold}Still with you  {faint}─────────────────────────────────────────────────────────────",
       "",
-      "  Atlas needs a handback before Demi can coordinate its next step.              ",
+      "  Space p h returns Atlas to Demi immediately.",
       "",
       "",
-      "  {pine-on-f2e9e1-bold:lead} Enter {:lead} Lead{}       {pine-on-f2e9e1-bold:handoff} h {:handoff} Hand back",
+      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold:handbackproject}Space p h Hand back{}",
       "",
       "",
       "",
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                            │",
       "╰────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{muted}Enter view lead · h hand back"
+      "{muted}Enter view lead · Space p h"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {muted}  to {pine-bold}Demi{} · {:models}openai/gpt-6.3-astra:high{}                                                  {muted:all}Quiet · idle",
@@ -157,17 +157,17 @@
       "",
       "  {pine-bold}Still with you  {faint}─────────────────────────────────────────────────────────────────────────────────────────────────────",
       "",
-      "  Atlas needs a handback before Demi can coordinate its next step.                                                      ",
+      "  Space p h returns Atlas to Demi immediately.",
       "",
       "",
-      "  {pine-on-f2e9e1-bold:lead} Enter {:lead} Lead{}       {pine-on-f2e9e1-bold:handoff} h {:handoff} Hand back",
+      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold:handbackproject}Space p h Hand back{}",
       "",
       "",
       "",
       "╭─{pine-bold} General draft · held {}───────────────────────────────────────────────────────────────────────────────────────────────╮",
       "│If that slips, move the preview to                                                                                    │",
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
-      "{muted}Enter view lead · h hand back"
+      "{muted}Enter view lead · Space p h"
     ]
   }
 }

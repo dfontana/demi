@@ -1,7 +1,7 @@
 {
   "title": "Feedback staged",
-  "caption": "Returning from review can stage a saved note in an empty draft for the original lead. The owner reviews and explicitly sends it. Nothing wakes Mira just because a viewer closed.",
-  "note": "If Demi still handles this branch, require the owner to choose how to route feedback before sending. No review note is a grant of authority.",
+  "caption": "The saved review is still an unsent local draft for Mira. Space p h Hand back changes only project authority; it does not send that draft.",
+  "note": "A project toggle is separate from Inbox Answer Once and from an explicit chat send.",
   "pair": "",
   "actions": [
     [
@@ -16,8 +16,8 @@
     ],
     [
       "Space p h",
-      "Handback",
-      "handoff"
+      "Hand back",
+      "handbackproject"
     ]
   ],
   "screens": {

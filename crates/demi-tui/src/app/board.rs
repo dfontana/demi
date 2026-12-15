@@ -695,7 +695,10 @@ impl App {
         if self.board.screen == Screen::Repos {
             if self.board.repos.is_empty() {
                 if !self.board.loading && self.board.error.is_none() {
-                    lines.push(Line::from("No repository boards are available."));
+                    lines.push(Line::styled(
+                        "No repository boards are available.",
+                        super::theme::MUTED,
+                    ));
                 }
             } else {
                 for (index, repo) in self.board.repos.iter().enumerate() {
@@ -739,10 +742,7 @@ impl App {
                         super::theme::MUTED,
                     ),
                 ]));
-                lines.push(Line::from(format!(
-                    "Thread {}",
-                    safe_inline(&summary.thread_id.0)
-                )));
+                lines.push(super::surface::field("Thread ID", &summary.thread_id.0));
                 lines.push(Line::from(""));
                 for (i, post) in std::iter::once(root).chain(&detail.replies).enumerate() {
                     let label = if i == 0 { "Root" } else { "Reply" };
@@ -801,11 +801,14 @@ impl App {
                 );
             }
             if self.board.list.is_empty() && !self.board.loading && self.board.error.is_none() {
-                lines.push(Line::from(if self.board.repo.is_some() {
-                    "No threads in this repository board."
-                } else {
-                    "No threads in this agent board."
-                }));
+                lines.push(Line::styled(
+                    if self.board.repo.is_some() {
+                        "No threads in this repository board."
+                    } else {
+                        "No threads in this agent board."
+                    },
+                    super::theme::MUTED,
+                ));
             }
         }
 
@@ -1222,6 +1225,31 @@ mod tests {
             focus: super::super::Focus::Board,
             ..Default::default()
         };
+        for (width, height) in [(54, 28), (40, 22), (40, 40), (80, 24), (120, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let thread_row = (0..buffer.area.height)
+                .find(|y| {
+                    (0..buffer.area.width)
+                        .map(|x| buffer[(x, *y)].symbol())
+                        .collect::<String>()
+                        .starts_with("Thread ID:")
+                })
+                .unwrap_or_else(|| panic!("{width}x{height}: thread ID field is painted"));
+            assert_eq!(
+                buffer[(0, thread_row)].fg,
+                super::super::theme::ACCENT_COLOR,
+                "{width}x{height}"
+            );
+            assert!(
+                buffer[(0, thread_row)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::BOLD),
+                "{width}x{height}"
+            );
+        }
+
         app.key(key(KeyCode::Down)); // Reply
         app.key(key(KeyCode::Down)); // More…
         let mut terminal = Terminal::new(TestBackend::new(36, 9)).unwrap();
@@ -1300,6 +1328,29 @@ mod tests {
         );
         assert!(board.list.is_empty());
         assert!(board.error.as_deref().unwrap().contains("requested scope"));
+    }
+
+    #[test]
+    fn empty_board_states_are_semantically_muted() {
+        use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+
+        let mut app = App::default();
+        app.board.open(AgentId::from("lead"), "Lead".into());
+        app.board.loading = false;
+        app.board.confirmed_page = true;
+        app.focus = super::super::Focus::Board;
+        let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let empty_row = (0..buffer.area.height)
+            .find(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, *y)].symbol())
+                    .collect::<String>()
+                    .starts_with("No threads in this agent board.")
+            })
+            .expect("empty state is painted");
+        assert!(buffer[(0, empty_row)].modifier.contains(Modifier::DIM));
     }
 
     #[test]

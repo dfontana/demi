@@ -1,5 +1,6 @@
 //! Settled turn facts and their independently consumed delivery routes.
 
+use demi_protocol::agent::SettledTurnSummary;
 use demi_protocol::delivery::{AgentResult, Delivery, RESULT_TEXT_CAP};
 
 use super::{
@@ -11,8 +12,8 @@ pub(super) const DDL: &str = "
 CREATE TABLE IF NOT EXISTS turn_results(
   id TEXT PRIMARY KEY NOT NULL,
   launch_n INTEGER NOT NULL, settle_seq INTEGER NOT NULL,
-  -- Project identity once on insert. Reading an edge, badge or route must
-  -- not ask SQLite to parse the full result JSON on each lookup.
+  -- Project identity once on insert so edges, badges and routes can
+  -- select the relevant rows without first parsing result payloads.
   worker_id TEXT GENERATED ALWAYS AS (json_extract(payload, '$.id')) STORED NOT NULL,
   turn INTEGER GENERATED ALWAYS AS (json_extract(payload, '$.turn')) STORED NOT NULL,
   source_message_id TEXT GENERATED ALWAYS AS (json_extract(payload, '$.sourceMessageId')) STORED,
@@ -170,6 +171,24 @@ impl Registry {
                 }
             }
             Ok(())
+        })
+    }
+
+    /// Owner row metadata only. The worker/turn index selects one record;
+    /// extract its status without decoding or returning the result body.
+    pub(crate) fn last_settled_turn(&self, id: &AgentId) -> Result<Option<SettledTurnSummary>> {
+        self.with(|c| {
+            c.prepare_cached(
+                "SELECT turn, payload -> '$.status' FROM turn_results
+                 WHERE worker_id=?1 ORDER BY turn DESC LIMIT 1",
+            )?
+            .query_row([&id.0], |row| {
+                Ok(SettledTurnSummary {
+                    turn: row.get(0)?,
+                    status: from_json(&row.get::<_, String>(1)?)?,
+                })
+            })
+            .optional()
         })
     }
 

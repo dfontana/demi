@@ -6,17 +6,13 @@ use demi_protocol::agent::{AgentRow, HarnessId, Lifecycle};
 use demi_protocol::daemon::StopMode;
 use demi_protocol::ids::{AgentId, RequestId};
 use demi_render::{theme, wrap};
-use ratatui::{
-    Frame,
-    layout::Rect,
-    text::Line,
-    widgets::{Clear, Paragraph},
-};
+use ratatui::{Frame, layout::Rect, text::Line, widgets::Paragraph};
 
 use super::board::safe_inline;
 use super::direct::TransferExitState;
 use super::host::HostAction;
 use super::message::{RecoveryOrigin, Severity};
+use super::surface;
 use super::tree::lifecycle_name;
 use super::{
     App, AttachPhase, Confirmation, ConfirmationKind, Focus, NO_AGENT_SELECTED, ReviewDisarmed,
@@ -45,10 +41,10 @@ impl ReviewAccept {
             && matches!(key.code, KeyCode::Char(ch) if !ch.is_control())
     }
 
-    pub(super) fn label(self) -> String {
+    fn line(self) -> Line<'static> {
         match self {
-            Self::Letter(ch, verb) => format!("{ch} {verb}"),
-            Self::Enter(verb) => format!("Enter {verb}"),
+            Self::Letter(ch, verb) => surface::action(&ch.to_string(), verb, theme::ACCENT),
+            Self::Enter(verb) => surface::action("Enter", verb, theme::ACCENT),
         }
     }
 }
@@ -69,7 +65,7 @@ pub(super) struct AgentPlan {
     lifecycle: Lifecycle,
     project: Vec<AgentId>,
     held: u32,
-    text: Vec<String>,
+    text: Vec<Line<'static>>,
 }
 
 impl AgentPlan {
@@ -111,7 +107,6 @@ pub(super) struct ExitPlan {
     project_create_checks: Vec<(AgentId, String)>,
     held_recovery_checks: Vec<demi_protocol::project::ProjectRecoverHeldParams>,
     review_notes: usize,
-    handback_notes: Vec<AgentId>,
     transfers: Vec<(AgentId, String, TransferExitState)>,
     attach: Option<(AgentId, String, AttachPhase)>,
     operation: Option<(String, bool)>,
@@ -128,16 +123,16 @@ impl ExitPlan {
             || !self.project_create_checks.is_empty()
             || !self.held_recovery_checks.is_empty()
             || self.review_notes > 0
-            || !self.handback_notes.is_empty()
             || !self.transfers.is_empty()
             || self.attach.is_some()
             || self.operation.is_some()
     }
 
-    fn lines(&self, width: usize) -> Vec<String> {
+    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+        let warning = |message: String| Line::styled(message, surface::CONSEQUENCE);
         let mut lines = vec![
-            "Quit Demi?".into(),
-            "Agents and the daemon keep running.".into(),
+            surface::title("Quit Demi?", theme::ACCENT),
+            Line::raw("Agents and the daemon keep running."),
         ];
         for (items, kind) in [(&self.drafts, "drafts"), (&self.stashes, "stashes")] {
             if !items.is_empty() {
@@ -149,8 +144,11 @@ impl ExitPlan {
                 if items.len() > names.len() {
                     names.push(format!("+{} more", items.len() - names.len()));
                 }
-                lines.push(exit_label(
-                    format!("Unsaved {kind} ({}): {}", items.len(), names.join(", ")),
+                lines.push(wrap::truncate(
+                    surface::field(
+                        &format!("Unsaved {kind} ({})", items.len()),
+                        &names.join(", "),
+                    ),
                     width,
                 ));
             }
@@ -165,54 +163,51 @@ impl ExitPlan {
             if self.scoped_drafts.len() > names.len() {
                 names.push(format!("+{} more", self.scoped_drafts.len() - names.len()));
             }
-            lines.push(exit_label(
-                format!(
-                    "Unsaved local work ({}): {}",
-                    self.scoped_drafts.len(),
-                    names.join(", ")
+            lines.push(wrap::truncate(
+                surface::field(
+                    &format!("Unsaved local work ({})", self.scoped_drafts.len()),
+                    &names.join(", "),
                 ),
                 width,
             ));
         }
         if !self.topic_checks.is_empty() {
-            lines.push(format!(
+            lines.push(warning(format!(
                 "Unconfirmed topic sends: {}.",
                 self.topic_checks.len()
-            ));
+            )));
             lines.push("Local checks lost; verify before retry.".into());
         }
         if !self.answer_checks.is_empty() {
-            lines.push(format!(
+            lines.push(warning(format!(
                 "Local answer checks lost ({}).",
                 self.answer_checks.len()
-            ));
+            )));
         }
         if !self.catalogue_checks.is_empty() {
-            lines.push(format!(
+            lines.push(warning(format!(
                 "Local command send checks lost ({}).",
                 self.catalogue_checks.len()
-            ));
+            )));
         }
         if !self.project_create_checks.is_empty() {
-            lines.push(format!(
+            lines.push(warning(format!(
                 "Local project start checks lost ({}).",
                 self.project_create_checks.len()
-            ));
+            )));
         }
         if !self.held_recovery_checks.is_empty() {
-            lines.push(format!(
+            lines.push(warning(format!(
                 "Local held recovery checks lost ({}).",
                 self.held_recovery_checks.len()
-            ));
+            )));
             lines.push("If committed: see lead Overview.".into());
         }
-        match (self.review_notes, self.handback_notes.len()) {
-            (0, 0) => {}
-            (review, 0) => lines.push(format!("Review note drafts lost: {review}.")),
-            (0, handback) => lines.push(format!("Handback note drafts lost: {handback}.")),
-            (review, handback) => {
-                lines.push(format!("Notes lost: {review} review, {handback} handback."))
-            }
+        if self.review_notes > 0 {
+            lines.push(warning(format!(
+                "Review note drafts lost: {}.",
+                self.review_notes
+            )));
         }
         let count = |state| {
             self.transfers
@@ -224,12 +219,12 @@ impl ExitPlan {
         let submitted = count(TransferExitState::Submitted);
         let unconfirmed = count(TransferExitState::Unconfirmed);
         if queued > 0 {
-            lines.push(format!("Unsent transfers dropped: {queued}."));
+            lines.push(warning(format!("Unsent transfers dropped: {queued}.")));
         }
         if submitted + unconfirmed > 0 {
-            lines.push(format!(
+            lines.push(warning(format!(
                 "Transfers: {submitted} pending, {unconfirmed} unconfirmed."
-            ));
+            )));
             lines.push("Local check IDs lost; no cancellation.".into());
         }
         if let Some((_, name, phase)) = &self.attach {
@@ -244,7 +239,7 @@ impl ExitPlan {
                 safe_inline(name),
                 width.saturating_sub("Attach to : .".len() + state.len()),
             );
-            lines.push(format!("Attach to {name}: {state}."));
+            lines.push(warning(format!("Attach to {name}: {state}.")));
             lines.push(consequence.into());
         }
         if let Some((operation, queued)) = &self.operation {
@@ -253,7 +248,7 @@ impl ExitPlan {
             } else {
                 "Awaiting receipt"
             };
-            lines.push(exit_label(format!("{prefix}: {operation}"), width));
+            lines.push(wrap::truncate(surface::field(prefix, operation), width));
             lines.push(if *queued {
                 "This command will be dropped.".into()
             } else {
@@ -424,9 +419,13 @@ impl App {
                     return Err(format!("Resume {name} unavailable while {state}"));
                 }
                 vec![
-                    format!("Resume · {name}"),
-                    format!("{scope} · {state}"),
-                    format!("Resume may release held input. Held by Demi: {}.", row.held),
+                    surface::title(&format!("Resume · {name}"), theme::ACCENT),
+                    surface::field("Agent ID", &row.id.0),
+                    surface::field("Scope", &format!("{scope} · {state}")),
+                    Line::styled(
+                        format!("Resume may release held input. Held by Demi: {}.", row.held),
+                        surface::CONSEQUENCE,
+                    ),
                     "Targeted Resume may repair the writer or workspace. Wake is promptless."
                         .into(),
                 ]
@@ -441,15 +440,15 @@ impl App {
                 ) {
                     return Err(format!("Kill {name} unavailable while {state}"));
                 }
-                vec![format!("Kill {name}?"), format!("{scope} · {state}"),
+                vec![surface::title(&format!("Kill {name}?"), theme::ERROR), surface::field("Agent ID", &row.id.0), surface::field("Scope", &format!("{scope} · {state}")),
                     "End this agent's work or cancel its startup. Keep its log and workspace. Descendants are not targeted.".into()]
             }
         };
         if operation == AgentOperation::Resume && row.workspace_stale {
-            text.push(
-                "Workspace is marked stale. The daemon may repair it before starting the writer."
-                    .into(),
-            );
+            text.push(Line::styled(
+                "Workspace is marked stale. The daemon may repair it before starting the writer.",
+                surface::CONSEQUENCE,
+            ));
         }
         if operation != AgentOperation::Attach
             && self.issue_categories().any(|(origin, check)| {
@@ -463,18 +462,21 @@ impl App {
                     }
             })
         {
-            text.push(
-                "This agent has an unconfirmed operation. Check it in Issues before retrying."
-                    .into(),
-            );
+            text.push(Line::styled(
+                "This agent has an unconfirmed operation. Check it in Issues before retrying.",
+                surface::CONSEQUENCE,
+            ));
         }
         // Surface known barriers without inferring capacity, pending delivery,
         // or actual writer readiness from a registry row.
         if operation == AgentOperation::Kill && (!row.queued.is_empty() || row.open_requests > 0) {
-            text.push(format!(
-                "{} queued in Pi · {} open request(s)",
-                row.queued.len(),
-                row.open_requests
+            text.push(Line::styled(
+                format!(
+                    "{} queued in Pi · {} open request(s)",
+                    row.queued.len(),
+                    row.open_requests
+                ),
+                surface::CONSEQUENCE,
             ));
         }
         Ok(AgentPlan {
@@ -533,7 +535,6 @@ impl App {
             project_create_checks: self.exit_project_create_checks(),
             held_recovery_checks: self.exit_held_recovery_checks(),
             review_notes: self.staged_review_notes.len(),
-            handback_notes: self.exit_handback_notes(),
             transfers: self.exit_project_transfers(),
             attach: self.action.as_ref().and_then(|a| {
                 Some((
@@ -690,26 +691,29 @@ impl App {
         self.allow_remove_dispatch(work)
     }
 
-    fn operation_review_text(&self, width: usize) -> Option<(String, Vec<String>)> {
+    fn operation_review_text(&self, width: usize) -> Option<(Line<'static>, Vec<Line<'static>>)> {
         let confirm = self.quit_confirmation.as_ref()?;
-        let mut button = confirm.kind.accept_action().label();
+        let mut button = confirm.kind.accept_action().line();
         let mut text = match &confirm.kind {
             ConfirmationKind::Quit(plan) => plan.lines(width),
             ConfirmationKind::Agent(plan) => plan.text.clone(),
             ConfirmationKind::Tree(job) => job.review_lines(),
         };
         if let Some(reason) = confirm.disarmed {
-            button.clear();
+            button = Line::default();
             text.truncate(1);
             let name = if matches!(confirm.kind, ConfirmationKind::Quit(_)) {
                 "Quit"
             } else {
                 "Review"
             };
-            text.push(reason.label(name));
+            text.push(Line::styled(reason.label(name), surface::CONSEQUENCE));
         } else if self.mutation_pending() && !confirm.kind.can_accept_while_pending() {
-            button.clear();
-            text.push("Waiting for the current command.".into());
+            button = Line::default();
+            text.push(Line::styled(
+                "Waiting for the current command.",
+                theme::MUTED,
+            ));
         }
         Some((button, text))
     }
@@ -723,36 +727,53 @@ impl App {
             return;
         };
         let title = text.remove(0);
-        const CANCEL: &str = "Esc Cancel";
-        let buttons_width = button.len() + usize::from(!button.is_empty()) * 2 + CANCEL.len();
-        let body = draw_operation_sheet(frame, area, title);
-        let lines: Vec<_> = text
-            .into_iter()
-            .flat_map(|line| wrap::wrap_line(Line::raw(line), area.width.into()))
-            .collect();
+        let (deck, scope_rows) = match &confirm.kind {
+            ConfirmationKind::Quit(_) => ("Local drafts and checks", 1),
+            ConfirmationKind::Agent(plan) if plan.operation == AgentOperation::Kill => {
+                ("One agent · keep logs and workspace", 2)
+            }
+            ConfirmationKind::Agent(_) => ("Review held input", 2),
+            ConfirmationKind::Tree(_) => ("One branch · eligible agents only", 2),
+        };
+        let cancel_button = surface::action("Esc", "Cancel", theme::MUTED);
+        let accept_width = button.width();
+        let cancel_offset = accept_width + usize::from(accept_width > 0) * 2;
+        // Scope reviews replace the entire pane without sacrificing phone-width columns.
+        let body =
+            surface::sheet_with_deck(frame, area, title, Some(Line::styled(deck, theme::MUTED)));
+        let mut lines = surface::rows(text.drain(..scope_rows.min(text.len())), body.width);
+        let effects = surface::rows(text, body.width);
+        if confirm.disarmed.is_none()
+            && !effects.is_empty()
+            && lines.len() + effects.len() + 2 < usize::from(body.height)
+        {
+            lines.extend([
+                Line::default(),
+                surface::title("What changes", theme::ACCENT),
+            ]);
+        }
+        lines.extend(effects);
         let fits = !body.is_empty()
-            && buttons_width <= usize::from(area.width)
+            && cancel_offset + cancel_button.width() <= usize::from(body.width)
             && lines.len() < usize::from(body.height);
         if !fits {
             confirm.clear_hits();
             if !body.is_empty() {
-                frame.render_widget(
-                    Paragraph::new(wrap::truncate(
-                        Line::raw("Resize or Esc to cancel"),
-                        area.width.into(),
-                    )),
-                    body,
+                surface::draw_row(
+                    frame,
+                    Rect { height: 1, ..body },
+                    Line::styled("Resize or Esc to cancel", surface::CONSEQUENCE),
                 );
             }
             return;
         }
         frame.render_widget(Paragraph::new(lines), body);
         let y = body.bottom() - 1;
-        let accept = Rect::new(body.x, y, button.len() as u16, 1);
+        let accept = Rect::new(body.x, y, accept_width as u16, 1);
         let cancel = Rect::new(
-            body.x + (buttons_width - CANCEL.len()) as u16,
+            body.x + cancel_offset as u16,
             y,
-            CANCEL.len() as u16,
+            cancel_button.width() as u16,
             1,
         );
         if confirm.area != area || confirm.accept != accept || confirm.cancel != cancel {
@@ -761,36 +782,9 @@ impl App {
         confirm.area = area;
         confirm.accept = accept;
         confirm.cancel = cancel;
-        frame.render_widget(Paragraph::new(Line::styled(button, theme::ACCENT)), accept);
-        frame.render_widget(Paragraph::new(Line::styled(CANCEL, theme::MUTED)), cancel);
+        surface::draw_row(frame, accept, button);
+        surface::draw_row(frame, cancel, cancel_button);
     }
-}
-
-/// A scope review replaces the pane, including its global footer. The top
-/// rule signals a new input owner without reducing the usable phone width.
-pub(super) fn draw_operation_sheet(frame: &mut Frame<'_>, area: Rect, title: String) -> Rect {
-    frame.render_widget(Clear, area);
-    if area.is_empty() {
-        return Rect::default();
-    }
-    frame.render_widget(
-        Paragraph::new(wrap::truncate(
-            Line::styled(title, theme::ACCENT),
-            area.width.into(),
-        )),
-        Rect::new(area.x, area.y, area.width, 1),
-    );
-    if area.height < 3 {
-        return Rect::default();
-    }
-    frame.render_widget(
-        Paragraph::new(Line::styled(
-            "─".repeat(usize::from(area.width)),
-            theme::MUTED,
-        )),
-        Rect::new(area.x, area.y + 1, area.width, 1),
-    );
-    Rect::new(area.x, area.y + 2, area.width, area.height - 2)
 }
 
 #[cfg(test)]
@@ -827,7 +821,20 @@ mod tests {
                 assert!(!review.accept.is_empty(), "{width}x{height}: {text}");
                 assert_eq!(review.area, Rect::new(0, 0, width, height));
                 assert_eq!(app.editor.text(), "preserve this draft");
-                assert_eq!(terminal.backend().buffer()[(0, 0)].symbol(), &text[..1]);
+                let buffer = terminal.backend().buffer();
+                let title = &buffer[(0, 0)];
+                let action = &buffer[(review.accept.x, review.accept.y)];
+                assert_eq!(title.symbol(), &text[..1]);
+                assert_eq!(
+                    title.fg,
+                    if text.starts_with("Kill") {
+                        ratatui::style::Color::Red
+                    } else {
+                        theme::ACCENT_COLOR
+                    }
+                );
+                assert!(title.modifier.contains(ratatui::style::Modifier::BOLD));
+                assert!(action.modifier.contains(ratatui::style::Modifier::BOLD));
             }
         }
     }
@@ -853,7 +860,6 @@ mod tests {
                 expected_held_recovery: "batch".into(),
             }],
             review_notes: 8,
-            handback_notes: vec![lead.clone()],
             transfers: [
                 TransferExitState::Queued,
                 TransferExitState::Submitted,
@@ -866,7 +872,8 @@ mod tests {
             attach: Some((lead.clone(), long.clone(), AttachPhase::Ready)),
             operation: Some((long, true)),
         };
-        let lines = plan.lines(40);
+        let styled = plan.lines(40);
+        let lines: Vec<_> = styled.iter().map(ToString::to_string).collect();
         assert!(
             lines
                 .iter()
@@ -888,11 +895,7 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("Local check IDs lost; no cancellation"))
         );
-        let rows = lines
-            .into_iter()
-            .skip(1)
-            .map(|line| wrap::wrap_line(Line::raw(line), 40).len())
-            .sum::<usize>();
+        let rows = surface::rows(styled.into_iter().skip(1), 40).len();
         assert!(rows <= 19, "body needs {rows} rows inside a 40×22 terminal");
     }
 
@@ -914,7 +917,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.starts_with("Unsent: Project rename"))
+                .any(|l| l.to_string().starts_with("Unsent: Project rename"))
         );
         let (events, _rx) = mpsc::channel();
         let worker = Worker::start(FakeHost {
@@ -928,11 +931,10 @@ mod tests {
         assert!(app.pending.is_none() && app.mutation_pending());
         app.refresh_confirmation();
         let (_, lines) = app.operation_review_text(40).unwrap();
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("Awaiting receipt: Project rename"))
-        );
+        assert!(lines.iter().any(|l| {
+            l.to_string()
+                .starts_with("Awaiting receipt: Project rename")
+        }));
         app.complete(
             worker
                 .replies

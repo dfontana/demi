@@ -395,6 +395,8 @@ impl App {
         match result {
             Ok(mut snapshot) => {
                 let before = self.registry_address();
+                self.direct.quiet_supported = snapshot.quiet_handback_available;
+                self.direct.quiet_take_supported = snapshot.quiet_take_available;
                 self.direct_snapshot(snapshot.project_authority_available);
                 self.set_director_topics_available(snapshot.director_topics_available);
                 self.set_lightweight_projects_available(snapshot.lightweight_projects_available);
@@ -1555,9 +1557,11 @@ impl App {
                 }
                 worker.spawn_receipt(
                     move |transport| match command {
-                        super::TransferCommand::Take(params) => transport.project_take(params),
-                        super::TransferCommand::Handback(params) => {
-                            transport.project_handback(params)
+                        super::TransferCommand::TakeQuiet(params) => {
+                            transport.project_take_quiet(params)
+                        }
+                        super::TransferCommand::HandbackQuiet(params) => {
+                            transport.project_handback_quiet(params)
                         }
                     },
                     move |result| Receipt::ProjectTransfer {

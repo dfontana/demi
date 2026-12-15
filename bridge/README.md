@@ -10,6 +10,10 @@ For these headless leads, Demi launches Pi without discovered extensions (includ
 
 This is a model tool and launch policy, not an OS sandbox. Demi still uses the configured Pi executable and its user model/auth settings. Models that need a separately loaded provider extension are not available in this profile. Custom launchers are trusted to honor Pi's flags; conflicting explicit Pi tool, session, or resource arguments in the configured command prefix are refused. Pi-managed startup of owner-configured packages is distinct from the model tool policy. See [upstream integration notes](../docs/REFERENCE.md#pi-rpc).
 
+## Project handling
+
+Handback changes the handler without starting a director turn or sending a note, decision, or transcript. The bridge keeps the legacy `handback` acknowledgement for already-accepted deliveries; it does not create new return notes. Inbox **Answer Once** uses a separate owner-decision notification and does not transfer handling.
+
 ## Generated contracts and checks
 
 The Rust method catalogue is authoritative. Export bridge-facing methods or notifications through the Rust schema generator; do not edit `src/protocol.ts` or the checked-in schema by hand. The schema describes tolerant Rust readers, not a guarantee that writers omit fields marked optional. `cargo test --workspace --locked` checks the generated snapshots and runs the Node tests (Node 22.19+).

@@ -245,7 +245,7 @@ impl App {
             .iter()
             .find(|binding| is_shortcut_press(key) && key.code == K::Char(binding.key))
             .map(|binding| binding.action);
-        if action.is_some_and(LeaderAction::is_lifecycle_suffix)
+        if action.is_some_and(|a| a.is_lifecycle_suffix() || a == LeaderAction::ToggleHandler)
             || (self.project_prompt_page()
                 && matches!(action, Some(LeaderAction::Model | LeaderAction::Thinking)))
         {
@@ -287,6 +287,7 @@ impl App {
             };
             if delta != 0 {
                 leader.scroll = leader.scroll.saturating_add_signed(delta);
+                leader.quiet_painted = false;
                 self.dirty = true;
                 return None;
             }
@@ -308,6 +309,17 @@ impl App {
             return None;
         }
         if let Some(action) = action.filter(|&a| self.leader_action_visible(a)) {
+            if action == LeaderAction::ToggleHandler {
+                let leader = self.leader.as_ref()?;
+                if !leader.quiet_painted {
+                    self.leader_hint("Show the project and command before pressing h".into());
+                    return None;
+                }
+                let scope = leader.anchor.toggle_scope()?.clone();
+                self.cancel_leader();
+                self.begin_project_toggle(scope);
+                return None;
+            }
             let session_plan = self.session_plan(action);
             if let Some(plan) = &session_plan
                 && !self
@@ -755,6 +767,7 @@ impl App {
             menu,
             anchor,
             stash_target,
+            quiet_painted: false,
             session_plans,
             notice,
             scroll: 0,
@@ -951,8 +964,8 @@ impl App {
             {
                 false
             }
-            A::WorkDirectly | A::SetAside if self.key_owner_handles_project() => false,
-            A::HandBack => self.key_owner_handles_project(),
+            A::SetAside if self.key_owner_handles_project() => false,
+            A::ToggleHandler => self.project_direct_scope().is_some(),
             A::CheckHandler => self.key_project_status_label().is_some(),
             A::Open(LeaderMenu::Agent | LeaderMenu::Tree) if self.key_desk_is_open() => false,
             _ => true,
@@ -988,12 +1001,13 @@ impl App {
                 addressed && current && self.key_chat_controls_visible() && self.key_mcp_available()
             }
             A::Stash => self.stash_key_target().is_some(),
+            A::ToggleHandler => self
+                .project_direct_scope()
+                .is_some_and(|s| current && self.toggle_supported(s.before.handler)),
             A::Desk
             | A::Updates
             | A::LookAtLead
             | A::NewTopic
-            | A::WorkDirectly
-            | A::HandBack
             | A::CheckHandler
             | A::SetAside
             | A::SetAsideList
@@ -1050,15 +1064,15 @@ impl App {
             | A::Active
             | A::LookAtLead
             | A::NewTopic
-            | A::WorkDirectly
-            | A::HandBack
             | A::CheckHandler
             | A::SetAside
             | A::SetAsideList
             | A::Workspace => {
                 self.key_integrated_action(action);
             }
-            A::Open(_) | A::Notice | A::Stash => unreachable!("handled with the leader state"),
+            A::Open(_) | A::Notice | A::Stash | A::ToggleHandler => {
+                unreachable!("handled with the leader state")
+            }
         }
         None
     }

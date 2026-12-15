@@ -34,6 +34,8 @@ sent.
 | Add a director | `Space g` then `n`. Optional repository-board access is in the creation dialog. |
 | Start an owner-led project | `Space n` in General, or `n` at the top of `Space w`, opens a blank local draft under that exact director; opening creates no project or session. Use `/model` or `/thinking` plus Enter, or Normal-mode `Space c m` / `Space c t`, for draft-local launch preferences. Enter sends only while the exact visible `Enter send` action is present; otherwise the draft stays local. See [lightweight projects](../README.md#owner-led-projects). |
 | Start a project discussion | On a regular existing project, use `n` in its Overview or `Space p n` from its exact chat. A lightweight lead's own chat is its project discussion; it does not offer a second director-topic send. Existing director-origin discussions are read-only. See [project discussions and send evidence](PROJECT-TOPICS.md). |
+| Change who handles a project | On the exact project or descendant chat, use `Space p h`. The visible Project action is **Take over** when Demi handles the branch and **Hand back** when you do. A clean toggle is immediate; only Take over with a real open request shows **Take over this project?** and **Reviewed request**. Accepting changes the handler only. |
+| Check project authority or an uncertain transfer | Use `Space p c` on that exact project. It reads the current handler and, when available, the exact retained transfer receipt; it never retries. A missing exact receipt is unknown, not proof of refusal. |
 | See projects, workers or progress | `Space w` → still `Space w`, now the Desk; Enter opens a project's overview, → reveals its workers. `Space u` shows Updates; `Space p f` finds set-aside projects. |
 | Change activity view or read a recent notice | `v` / `m` → `Space v` / `Space c n` (when a fresh notice is available). `Space c l` goes to the latest chat output, not Issues. |
 | Navigate transcript blocks | `,` / `.` moves the previous/next selectable block heading to the top, including short final links. Alignment follows reflow and older pages; manual scroll and `Space c l` (**Jump to latest**) stay separate. |
@@ -51,8 +53,9 @@ painted review shows a same-letter accept key (for example, `q quit TUI` or
 Intervening printable input disarms the review. There is no required timed
 pause. Explicit repeat events do not accept a review, but a legacy SSH
 terminal can report a held key as raw bytes indistinguishable from fast taps.
-Authority/transfer, Delete, Kill/Interrupt and explicit send/retry reviews, as
-well as answer forms and pickers, keep their displayed controls.
+A Take over review appears only when an open request needs review. Delete,
+Kill/Interrupt and explicit send/retry reviews, as well as answer forms and
+pickers, keep their displayed controls.
 
 In **Updates** (`Space u`), use `a` on a selected visible progress row or in
 its excerpt. The highlight or excerpt advances only after confirmation. The
@@ -88,45 +91,44 @@ boards; page with `--limit` and the returned `--after` cursor.
 
 ## Check before retrying
 
-For **Work directly** or **Hand back**, confirm the exact project and wait
-for the daemon's operation receipt and authority revision. On a lightweight
-project, the coordinator lead remains the owner interaction point across
-Hand back; it does not switch the current session to the implementation
-worker or resume one synthetically. **Look at lead**,
-changing focus, and answering once in Inbox don't transfer authority. An
-owner may answer the exact open Inbox request while the project is delegated;
-that answer does not make the owner the branch handler or authorize chat
-sends. Taking one project doesn't take its neighbors; already admitted work
-can still finish. Pending or answering requests block handback. Take and
-Handback are also fenced against unsettled project input; Handback (unlike
-Take) refuses while any registered branch member has a live turn or is still
-starting or draining. It does not stop that work. A refused handback changes
-neither handler nor authority revision and stores no return note. After the
-blocker settles, refresh and start a new review with a new operation ID;
-reusing the refused ID returns the refusal.
+Use one Project command, `Space p h`, for the exact verified project or its
+registered branch. The visible action follows current authority: **Take over**
+when Demi handles the branch, **Hand back** when you do. A clean toggle is
+immediate. If Take over finds a real open request, it opens **Take over this
+project?** and identifies the exact **Reviewed request**; `Enter take over`
+changes the handler only. It does not answer the request or send a prompt. An
+open or answering request blocks Hand back; resolve it separately in Inbox.
+**Answer Once** remains an Inbox decision, not a handler transfer. Taking one
+project does not take its neighbors, and already admitted work can still
+finish; a transfer does not stop it. A refusal is an explicit no-effect result; an uncertain action may have
+applied. Check before starting another operation.
 
-The separate return note isn't the lead's draft, and handing back doesn't
-replay work or the transcript. It may include the last confirmed owner
-decision, labeled with its exact request and agent IDs as reference data,
-explicitly not instructions; the separate **Next instruction** is the new
-direction. **Queued** is not **Acknowledged**; daemon restart does not replay
-an undelivered return note.
+Hand back is quiet coordination only: it sends no note, decision disclosure,
+transcript replay or director turn. On a lightweight project, the coordinator
+lead remains the owner interaction point; Hand back does not switch the
+current chat to an implementation worker or resume one synthetically. A
+previously accepted Answer Once or legacy transfer relay is separate from
+handler state. If an attempting relay blocks a Take over, honor the refusal and do not
+resend. `Space p c` reads current authority
+and an exact retained transfer receipt, not live relay delivery. An explicit
+director replacement terminalizes only a queued Answer Once as unconfirmed,
+retains the settled decision/record and never reroutes it; an attempting relay
+blocks replacement.
 
-On the named project, press `Space p c` for **Check transfer**, **Check
-handler**, or **Handler status**, depending on what Demi knows. This is
-read-only: the current handler is reported separately from the historical
-receipt and its return-note status. While this TUI retains an unresolved
-transfer, the check asks for that exact operation ID and never retries it.
-Without a locally retained ID, the status read may show the latest applied
-receipt, not every past or unconfirmed attempt; a receipt is historical, not
-proof of the current handler. A missing receipt leaves the operation
-unknown. Keep this TUI open if you need to check an exact unconfirmed attempt:
-quit loses its local check ID and staged handback notes, but doesn't cancel a
-submitted transfer. A recent success banner may be reopened from the Chat menu
-with `Space c n` while available; it is only a summary. Don't repeat an
-uncertain transfer, project create, discussion send or answer on the strength
-of a timeout. For **New project**, a creation receipt proves only that the lead
-was created; it is not proof that the original prompt reached the lead. Check
+On the exact project, `Space p c` is the read-only check, not a retry. It
+reports the current handler separately from a historical receipt. While this
+TUI retains an unresolved attempt ID, the check asks for that exact operation;
+without a retained ID it may show only the latest applied receipt, not every
+past or unconfirmed attempt. No matching receipt means unknown, not refusal.
+A historical legacy receipt may include an **Earlier delivery** status; that is
+history, not a current note action. Keep this TUI open if you need to check an
+exact unconfirmed attempt: quitting loses its local check ID but does not
+cancel a submitted transfer. A recent success banner may be reopened from the
+Chat menu with `Space c n` while available; it is only a summary. Don't repeat
+an uncertain transfer, project create, discussion send or answer on the
+strength of a timeout. For **New project**, a creation receipt proves only
+that the lead was created; it is not proof that the original prompt reached
+the lead. Check
 the actual lead chat and held input before sending anything again. If this TUI
 still holds an unconfirmed start, its composer/Desk cue checks status using the
 same exact opaque Operation ID; this is a read, not a new creation attempt. A
@@ -155,10 +157,11 @@ project-discussion send, inspect that exact topic's history; a message in
 General is not part of it. See [project discussion and update
 evidence](PROJECT-TOPICS.md).
 
-In General, **Quiet** compacts exactly witnessed native Answer Once and
-handback notes; **All** shows the original text. `Space v` switches between
-these views from the transcript or the composer in Normal mode. Notes without
-that witness stay visible as-is. Topic history has no Quiet/All switch.
+In General, **Quiet** compacts exactly witnessed native Answer Once messages;
+**All** shows the original text. `Space v` switches between these views from
+the transcript or the composer in Normal mode. Quiet and All change only the
+display; they do not submit or replay an answer or transfer. Unwitnessed text
+stays visible as-is. Topic history has no Quiet/All switch.
 
 From an owner shell, `demi repair doctor` checks installation paths without
 starting the daemon; `demi daemon status`, `demi agent ls --json`,
@@ -172,12 +175,31 @@ delegated. That does not transfer the branch. After a successful Take,
 `demi message send <agent> <text>` is accepted for a project only while the
 owner is its current handler; the CLI fences the send with the observed
 revision, and the daemon rejects stale authority without retry. If the
-director handles the project, use Work directly in the Desk first. For a
+director handles the project, use `Space p h` and choose **Take over** first. For a
 deliberate recovery, use `demi agent resume <agent>` or
 `demi agent stop <agent>` on the named ID; `demi agent resume --all` is
 unscoped. `demi message interrupt <agent>` can cancel open questions and
 clear queue entries; it's not a status check. For attachment problems use the
 [attach runbook](../crates/demi-daemon/ATTACH.md).
+
+### Project Desk work status
+
+The Desk's work cue is advisory and prioritizes current evidence separately
+from history. Depending on the row and fresh snapshot, it may show current
+session/lifecycle activity, `Workspace stale`, `Input held` or `Input queued`,
+a verified descendant's `Worker pending`, `Worker attached`, `Worker active`
+or `Worker blocked` state, or the latest settled turn. A historical label can
+read `Last turn done`, `Last turn failed`, `Last turn aborted`, `Last:
+interrupted` or `Last: rate limited`. Selecting a row may show `Last turn #N:
+<status>` separately from the current lifecycle. These labels do not prove that
+an input was delivered, work is ready, a change is landed or integrated, or a
+workspace is safe to delete. A stale snapshot may show `Status unknown`.
+
+A verified workspace cue is only a sample: `Last sampled: N changed files;
+integration not checked`. `Workspace stale; integration not checked` is a
+warning, not a cleanup instruction. Neither a diff sample nor a settled turn
+is evidence of integration or landing; Demi does not infer safe deletion from
+work status.
 
 ### Unconfirmed chat sends
 
@@ -418,8 +440,8 @@ in tuicr rather than opening a missing name. No cleanup deletes tuicr data.
 
 ## Upgrade an existing runtime
 
-**Before the first Work directly or New project:** back up the quiesced
-registry, session data, workspaces and review bundles. The Project Desk runtime adds its tables to existing **Registry 2** and **Registry 3** state without replacing agents or rewriting Pi history. Merely opening the new runtime does not raise the schema-version marker. A successful default/Inherit lightweight-project create advances an earlier compatible marker to **Registry 4** when needed and records its durable receipt. A successful create carrying an explicit model or thinking choice stores the options ledger and advances the marker to **Registry 5** in that transaction; an options read does not activate Registry 5, and rename or handback neither activates nor lowers it. After a persisted create, older runtimes refuse the newer registry rather than ignoring lightweight-project state. Use the matching new binary thereafter; do not downgrade the live registry, edit its marker or discard its ledgers. Take a consistent backup before the first create so rollback, if required, uses a separate restored copy rather than the live Registry 4 or 5 file.
+**Before the first project handler change or New project:** back up the quiesced
+registry, session data, workspaces and review bundles. The Project Desk runtime adds its tables to existing **Registry 2** and **Registry 3** state without replacing agents or rewriting Pi history. Merely opening the new runtime does not raise the schema-version marker. A successful default/Inherit lightweight-project create advances an earlier compatible marker to **Registry 4** when needed and records its durable receipt. A successful create carrying an explicit model or thinking choice stores the options ledger and advances the marker to **Registry 5** in that transaction; an options read does not activate Registry 5, and rename or a project handler change neither activates nor lowers it. After a persisted create, older runtimes refuse the newer registry rather than ignoring lightweight-project state. Use the matching new binary thereafter; do not downgrade the live registry, edit its marker or discard its ledgers. Take a consistent backup before the first create so rollback, if required, uses a separate restored copy rather than the live Registry 4 or 5 file.
 A new TUI talking to an older Protocol 9 daemon doesn't gain authority or
 topic operations by opening the Desk. Stop the old daemon and restart with
 the new binary; a client upgrade alone doesn't replace a running daemon

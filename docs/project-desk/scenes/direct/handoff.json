@@ -1,7 +1,7 @@
 {
-  "title": "Review handback",
-  "caption": "Return Atlas explicitly. The preview includes a confirmed decision, a source reference and one editable instruction. It excludes private back-and-forth and drafts.",
-  "note": "The boundary stays with you until the operation is confirmed. If a new question arrives first, refresh this preview rather than silently changing the handback.",
+  "title": "Historical only · retired handback preview",
+  "caption": "Retired synthetic fixture, not current UI. Excluded from the Project Desk gallery and retained only as source history.",
+  "note": "Do not use this scene as current interaction guidance. See the owner guide and Project Desk scope for the current Space p h behavior.",
   "pair": "",
   "actions": [
     [

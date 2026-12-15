@@ -3559,7 +3559,10 @@ fn project_desk_orders_indented_deep_chats_without_stealing_the_draft() {
         assert!(!folded.contains("└ sub-1"), "{width}: {folded}");
         app.key(code(CrosstermKeyCode::Right));
         let expanded = screen(&mut app, width, 24);
-        assert!(expanded.contains("To sub-1"), "{width}: {expanded}");
+        assert!(
+            !expanded.contains("To sub-1") && expanded.contains("Draft held · sub-1"),
+            "{width}: {expanded}"
+        );
         let general = expanded
             .lines()
             .position(|line| line.trim_start().starts_with("General"))
@@ -3746,7 +3749,7 @@ fn desk_names_each_lead_and_renders_lifecycle_status_and_request_badges() {
             "thinking",
         ),
         ("busy-two", Lifecycle::Running, RunStatus::Tool, "tool"),
-        ("idle-one", Lifecycle::Running, RunStatus::Idle, "idle"),
+        ("idle-one", Lifecycle::Running, RunStatus::Idle, "Idle"),
         (
             "parked-one",
             Lifecycle::Parked { auto: None },
@@ -3796,7 +3799,7 @@ fn desk_names_each_lead_and_renders_lifecycle_status_and_request_badges() {
         for (name, _, _, status) in &cases {
             let row = view
                 .lines()
-                .skip(3)
+                .skip(1)
                 .find(|row| row.contains(name))
                 .unwrap_or_else(|| panic!("missing {name}: {view}"));
             if *name == "parked-one" {
@@ -3869,7 +3872,7 @@ fn narrow_directors_header_pill_keeps_a_distinct_hit_target_and_stacked_address(
         .enumerate()
         .filter(|(_, ch)| *ch == '▾')
         .map(|(x, _)| x as u16);
-    for (x, title) in arrows.zip(["Directors", "Project desk"]) {
+    for (x, title) in arrows.zip(["Directors", "Pro…esk"]) {
         app.mouse(
             MouseEventKind::Down(crossterm::event::MouseButton::Left),
             x,

@@ -219,10 +219,11 @@ fn open_worker_chat(terminal: &mut TuiPty, name: &str, moves: &[u8]) {
                 .any(|row| row.starts_with("ctx ") && row.contains("· idle"))
     });
     let desk_row = |t: &TuiPty, marker: char| {
-        let prefix = format!("{marker} {name}  ");
-        t.screen_rows()
-            .windows(2)
-            .any(|rows| rows[0].starts_with(&prefix) && rows[1].trim() == "Unrooted chat")
+        let prefix = format!("{marker} {name}");
+        t.screen_rows().iter().any(|row| {
+            row.strip_prefix(&prefix)
+                .is_some_and(|after| after.starts_with("  ") || after.starts_with(" ⏸"))
+        })
     };
     terminal.send(b" ");
     terminal.wait_for("leader advertises Project Desk", WAIT, |t| {
@@ -233,7 +234,9 @@ fn open_worker_chat(terminal: &mut TuiPty, name: &str, moves: &[u8]) {
         t.shown("Project desk") && desk_row(t, ' ')
     });
     terminal.send(moves);
-    terminal.wait_for("exact Desk row selected", WAIT, |t| desk_row(t, '›'));
+    terminal.wait_for("exact unrooted Desk row selected", WAIT, |t| {
+        desk_row(t, '›')
+    });
     terminal.send(b"\r");
     terminal.wait_for("worker chat addressed", WAIT, |t| {
         t.shown(&format!("To {name}  "))

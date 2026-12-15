@@ -463,23 +463,16 @@ impl App {
         match ready.map(|a| a.handler) {
             Some(ProjectHandler::Director) => {
                 hints.push(("View only", theme::ATTENTION));
-                if exact_scope && self.can_work_directly() {
-                    hints.push(("Space p d direct", theme::MUTED));
+                if exact_scope && self.toggle_supported(ProjectHandler::Director) {
+                    hints.push(("Space p h Take over", theme::MUTED));
                 }
             }
             Some(ProjectHandler::Owner) => {
                 if blocked && !request_opens {
                     hints.push(("Request pending · use Inbox", theme::ATTENTION));
                 }
-                if exact_scope && self.can_hand_back() {
-                    hints.push((
-                        if width <= 40 {
-                            "Space p h return"
-                        } else {
-                            "Space p h hand back"
-                        },
-                        theme::MUTED,
-                    ));
+                if exact_scope && self.toggle_supported(ProjectHandler::Owner) {
+                    hints.push(("Space p h Hand back", theme::MUTED));
                 }
             }
             None if blocked => hints.push(("Check project authority", theme::ATTENTION)),

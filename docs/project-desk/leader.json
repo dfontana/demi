@@ -38,12 +38,12 @@
     "commands": {
       "l": "Look at lead",
       "n": "New topic",
-      "d": "Work directly…",
       "s": "Set aside",
       "f": "Set aside list",
       "a": "Artifacts",
       "e": "External review",
-      "w": "Workspace"
+      "w": "Workspace",
+      "h": "Take over"
     }
   },
   "pmine": {
@@ -52,7 +52,7 @@
     "commands": {
       "l": "Look at lead",
       "n": "New topic",
-      "h": "Hand back…",
+      "h": "Hand back",
       "f": "Set aside list",
       "a": "Artifacts",
       "e": "External review",

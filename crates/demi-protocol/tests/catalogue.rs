@@ -76,6 +76,10 @@ fn generated_contract_keeps_nonobvious_success_shapes_and_constants() {
         .collect();
     assert_eq!(bridge, BRIDGE_METHODS.iter().copied().collect());
     assert!(BRIDGE_METHODS.contains(&method::BRIDGE_ACK));
+    assert!(method::ALL.contains(&method::PROJECT_HANDBACK_QUIET));
+    assert!(!BRIDGE_METHODS.contains(&method::PROJECT_HANDBACK_QUIET));
+    assert!(method::ALL.contains(&method::PROJECT_TAKE_QUIET));
+    assert!(!BRIDGE_METHODS.contains(&method::PROJECT_TAKE_QUIET));
     assert!(!method::ALL.contains(&"deliveries.ack"));
     assert!(!method::ALL.contains(&"requests.ack"));
     let pushed: BTreeSet<_> = schema["$defs"]["Notification"]["oneOf"]

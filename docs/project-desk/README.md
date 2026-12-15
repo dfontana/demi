@@ -30,12 +30,25 @@ dated read-only reference, not as current controls. Switch widths without
 leaving the example.
 
 **Scope:** this reference follows the verified runtime/TUI behavior for
-project creation, status-only checks, regular-project discussions, handback
-previews and isolated implementation placement. The exact start Operation ID
-is opaque and can be checked only by the originating TUI while it holds the
-attempt; a status read never resubmits. A creation receipt proves project
-creation, not delivery of the original prompt. For held-input recovery and its
-read-back, follow the [operator instructions](../OPERATIONS.md#check-before-retrying).
+project creation, status-only checks, regular-project discussions, the single
+`Space p h` handler toggle, read-only transfer checks and isolated
+implementation placement. The only extra Take over review is for an actual
+open request; the reference includes no return-note editor or preview route.
+Retired synthetic return-note and handback-blocker scenes remain marked as
+historical source only and are excluded from `gallery.json`. Desk work-status
+scenes distinguish current lifecycle and branch cues from the latest settled
+turn and sampled workspace diff. The `projects/newproject`
+scene is a lifecycle illustration, not a complete capture of the live Model
+and Thinking fields or their local pickers; use the [owner guide](../../README.md#owner-led-projects)
+for the current composer contract. The compact picker labels
+configured/default values and recorded observations as hints, not live Pi
+availability; an exact custom model remains an unverified request. The first request is enabled only while the composer shows the exact
+`Enter send` action. The exact start Operation ID is opaque and can be checked
+only by the originating TUI while it holds the attempt; a status read never
+resubmits. A creation receipt proves project creation, not delivery of the
+original prompt.
+For held-input recovery and its read-back, follow the
+[operator instructions](../OPERATIONS.md#check-before-retrying).
 The phone reference is 54 columns by 28 rows with a keyboard open. Start at
 **Keys** for current direct action chords and the few retained consequence reviews;
 open **Updates → Cedar → Update detail** to see Markdown styling on phone and
@@ -59,11 +72,12 @@ on the lifetime of any hosted link.
   Each action is `[key hint, label, destination ID]`. Keep IDs stable. For a new
   scene, add its path in `gallery.json` in the desired reading order. A
   routine action chord executes directly, with no confirmation modal (for
-  example, `Space a p` parks or `Space p s` sets the exact project aside). Keep
-  the displayed key, scene action and destination in sync. Keep reviews only
-  for real consequences: a Quit warning for at-risk local work/operation IDs,
-  `r resume` when held input may be released, and explicit Delete, Kill/Interrupt,
-  authority/transfer or send/retry actions. Don't imply Enter is the accept key
+  example, `Space a p` parks, `Space p s` sets the exact project aside, and a
+  clean `Space p h` toggles the handler). Keep the displayed key, scene action
+  and destination in sync. Keep reviews only for real consequences: a Quit
+  warning for at-risk local work/operation IDs, `r resume` when held input may
+  be released, **Take over** for an actual open request, and explicit Delete,
+  Kill/Interrupt or send/retry actions. Don't imply Enter is the accept key
   unless that interaction explicitly uses Enter.
 * Each screen is an array of rows, one string per terminal line. `{style}`
   changes style, `{style:destination}` adds a local link, `{:destination}`

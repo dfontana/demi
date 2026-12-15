@@ -1203,6 +1203,11 @@ export interface AgentRow {
   workspaceBase?: string | null;
   lifecycle: Lifecycle;
   status: RunStatus;
+  /**
+   * Owner-only metadata for the latest recorded settlement, of any status.
+   * Not proof of task completion, delivery, or workspace integration.
+   */
+  lastSettledTurn?: SettledTurnSummary | null;
   usage?: UsageSnapshot | null;
   openRequests: number;
   lastActivity?: LastActivity | null;
@@ -1323,6 +1328,26 @@ export type StopReason =
   | {
     reason: "user";
   };
+
+/** A historical turn settlement for this row's producer, not current activity. */
+export interface SettledTurnSummary {
+  /** The agent's settled turns, counted from 1. */
+  turn: number;
+  status: TurnStatus;
+}
+
+/** How a worker's turn settled; the `status` of an `<agent-result>` block. */
+export type TurnStatus =
+  /** The turn ended normally. */
+  | "done"
+  /** The turn ended with a harness or provider error. */
+  | "error"
+  /** The turn was interrupted on request (`agents.interrupt`, park, kill). */
+  | "aborted"
+  /** The agent stopped rate-limited (M2-13). */
+  | "rate_limited"
+  /** The harness process died mid-turn (lifecycle `interrupted`). */
+  | "interrupted";
 
 export interface LastActivity {
   at: Timestamp;
@@ -1522,19 +1547,6 @@ export interface AgentResult {
   ownerPrompt?: string | null;
   settledAt: Timestamp;
 }
-
-/** How a worker's turn settled; the `status` of an `<agent-result>` block. */
-export type TurnStatus =
-  /** The turn ended normally. */
-  | "done"
-  /** The turn ended with a harness or provider error. */
-  | "error"
-  /** The turn was interrupted on request (`agents.interrupt`, park, kill). */
-  | "aborted"
-  /** The agent stopped rate-limited (M2-13). */
-  | "rate_limited"
-  /** The harness process died mid-turn (lifecycle `interrupted`). */
-  | "interrupted";
 
 /**
  * Where the harness keeps the session. Harness session files are the truth;

@@ -871,6 +871,12 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                         demi_protocol::authority::AUTHORITY_CAPABILITY,
                         demi_protocol::project::LIGHTWEIGHT_PROJECTS_CAPABILITY,
                     ]
+                } else if mode == "quiet-handback-lost-reply" {
+                    vec![
+                        demi_protocol::authority::AUTHORITY_CAPABILITY,
+                        demi_protocol::authority::QUIET_HANDBACK_CAPABILITY,
+                        demi_protocol::project::LIGHTWEIGHT_PROJECTS_CAPABILITY,
+                    ]
                 } else if matches!(mode.as_str(), "tree-before-park" | "shortcut-compact")
                     || mode.starts_with("resume-shortcut-")
                 {
@@ -1107,6 +1113,54 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
                 shared.state.lock().unwrap().record("attach.end", &params);
                 json!({"leaseId":"L1","state":"attached","zmxSession":"demi-w1-L1","startedAt":1,"notice":"fake notice"})
             }
+            "project.handbackQuiet" if mode == "quiet-handback-lost-reply" => {
+                shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .record("project.handbackQuiet", &params);
+                shared.changed.notify_all();
+                // The exact intent may have applied, but this reply is lost.
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+            "project.authority" if mode == "quiet-handback-lost-reply" => {
+                let (authority, receipt) = {
+                    let mut state = shared.state.lock().unwrap();
+                    state.record("project.authority", &params);
+                    if let Some(operation_id) = params["operationId"].as_str() {
+                        let submitted = state.routed_params("project.handbackQuiet").next();
+                        assert_eq!(
+                            submitted.and_then(|p| p["operationId"].as_str()),
+                            Some(operation_id),
+                            "status must query the exact lost quiet operation"
+                        );
+                        let authority = json!({
+                            "leadId":"w2","directorId":"w1","revision":2,"handler":"director"
+                        });
+                        let receipt = json!({
+                            "operationId":operation_id,
+                            "authority":authority,
+                            "disposition":{"status":"applied"},
+                            "noteStatus":null
+                        });
+                        (authority, receipt)
+                    } else {
+                        (
+                            json!({
+                                "leadId":"w2","directorId":"w1","revision":1,"handler":"owner"
+                            }),
+                            Value::Null,
+                        )
+                    }
+                };
+                json!({
+                    "authority":authority,
+                    "receipt":receipt,
+                    "pendingRequests":[],
+                    "confirmedOutcome":null
+                })
+            }
             "project.create" if mode == "project-check-on-quit" => {
                 // An exact operation leaves the TUI, but its receipt is lost.
                 shared
@@ -1145,6 +1199,17 @@ fn serve_connection(shared: Arc<PeerShared>, stream: UnixStream) {
 }
 
 fn peer_rows(state: &PeerState) -> Value {
+    if state.mode == "quiet-handback-lost-reply" {
+        return json!([
+            {"id":"w1","name":"w1","role":"director","depth":0,"parentId":null,
+                "harness":"pi","cwd":state.root,"lifecycle":{"state":"running"},
+                "status":"idle","openRequests":0},
+            {"id":"w2","name":"Atlas","role":"worker","depth":1,"parentId":"w1",
+                "harness":"pi","cwd":state.root,"lifecycle":{"state":"running"},
+                "status":"idle","openRequests":0,
+                "projectAuthority":{"leadId":"w2","directorId":"w1","revision":1,"handler":"owner"}}
+        ]);
+    }
     if state.mode.starts_with("resume-shortcut-") {
         let singleton = state.mode == "resume-shortcut-agent";
         let child_held = usize::from(state.mode == "resume-shortcut-branch");

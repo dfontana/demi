@@ -205,13 +205,12 @@ impl App {
     }
 
     pub(super) fn has_projects_control(&self) -> bool {
-        self.chat_header
-            .layout
-            .is_none_or(|area| area.height >= 2 && area.width > 0)
-            && self
-                .selected
-                .as_ref()
-                .is_some_and(|id| self.agents.iter().any(|row| &row.id == id))
+        self.chat_header.layout.is_none_or(|area| {
+            area.width > 0 && (area.height >= 2 || (area.height == 1 && self.desk_is_open()))
+        }) && self
+            .selected
+            .as_ref()
+            .is_some_and(|id| self.agents.iter().any(|row| &row.id == id))
     }
 
     /// The direct child containing `agent` in this tree. Deep workers still
@@ -410,6 +409,15 @@ impl App {
 
     /// Paint recipient before telemetry. Commit hit targets from the actual
     /// lines, not from an untruncated or previous-width layout.
+    /// Desk is a navigation surface, not the active chat. Keep the existing
+    /// clickable director and project controls without painting chat telemetry.
+    pub(super) fn desk_navigation_line(&mut self, area: Rect, agent: &AgentRow) -> Line<'static> {
+        self.chat_header.layout = Some(area);
+        self.chat_header.painted_recipient = Some(agent.id.clone());
+        self.chat_header.painted_root = self.chat_root();
+        self.navigation_line(area, agent, None, false).0
+    }
+
     pub(super) fn chat_header_lines(&mut self, area: Rect, agent: &AgentRow) -> Vec<Line<'static>> {
         self.chat_header.layout = Some(area);
         self.chat_header.painted_recipient = Some(agent.id.clone());

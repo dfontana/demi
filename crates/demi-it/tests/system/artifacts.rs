@@ -209,7 +209,9 @@ pub(super) fn open_unrooted_desk_chat(terminal: &mut TuiPty, name: &str) {
     });
     terminal.send(b" u");
     terminal.wait_for("empty Updates read completed in this TUI", WAIT, |t| {
-        t.shown("No new progress or pending decisions.") && t.shown("To director  ")
+        t.shown("Updates ▾")
+            && t.shown("Project activity · director")
+            && t.shown("No new progress or pending decisions.")
     });
     terminal.send(pty::ESC);
     terminal.wait_for("Updates closed without changing recipient", WAIT, |t| {
@@ -219,8 +221,8 @@ pub(super) fn open_unrooted_desk_chat(terminal: &mut TuiPty, name: &str) {
     let desk_row = |t: &TuiPty, marker: char| {
         let prefix = format!("{marker} {name}  ");
         t.screen_rows()
-            .windows(2)
-            .position(|rows| rows[0].starts_with(&prefix) && rows[1].trim() == "Unrooted chat")
+            .iter()
+            .position(|row| row.starts_with(&prefix))
     };
     terminal.wait_for("named unrooted chat on Project Desk", WAIT, |t| {
         t.shown("Project desk") && t.shown("› General") && desk_row(t, ' ').is_some()
@@ -231,7 +233,7 @@ pub(super) fn open_unrooted_desk_chat(terminal: &mut TuiPty, name: &str) {
     terminal.wait_for(
         "clicked row highlighted without changing recipient",
         WAIT,
-        |t| desk_row(t, '›').is_some() && t.shown("To director  "),
+        |t| desk_row(t, '›').is_some() && t.shown("director ▾   Project desk ▾"),
     );
     terminal.send(b"\r");
     terminal.wait_for("exact addressed chat after Desk selection", WAIT, |t| {

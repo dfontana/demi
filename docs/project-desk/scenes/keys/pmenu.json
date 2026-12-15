@@ -1,7 +1,7 @@
 {
   "title": "Project menu",
   "caption": "Use a project command only with a named target. In General, request a project choice first. Space p s immediately sets aside this exact project and returns to the Desk Set aside row; it does not stop work, change its handler or acknowledge progress.",
-  "note": "This version is for a delegated project. Compare the owner-handled menu: Hand back replaces Work directly, and Set aside disappears. Work directly and Hand back keep their separate deliberate review. External review needs the original eligible lead.",
+  "note": "This version is for a delegated project. The Project menu's h action completes Space p h: Take over is immediate unless an exact open request needs review. Inbox Answer Once remains separate; accepting changes only the handler.",
   "pair": "",
   "actions": [
     [
@@ -15,8 +15,8 @@
       "newtopic"
     ],
     [
-      "d",
-      "Work directly…",
+      "h",
+      "Take over",
       "take"
     ],
     [
@@ -81,7 +81,7 @@
       "",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic{}              {pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
       "",
-      "{pine-on-f2e9e1-bold:take} d {} {:take}Work directly…{}         {pine-on-f2e9e1-bold:review} e {} {:review}External review",
+      "{pine-on-f2e9e1-bold:take} h {} {:take}Take over{}         {pine-on-f2e9e1-bold:review} e {} {:review}External review",
       "",
       "{pine-on-f2e9e1-bold:xhidden} s {} {:xhidden}Set aside{}             {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "",
@@ -123,7 +123,7 @@
       "",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic{}       {pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
       "",
-      "{pine-on-f2e9e1-bold:take} d {} {:take}Work directly…{}  {pine-on-f2e9e1-bold:review} e {} {:review}External review",
+      "{pine-on-f2e9e1-bold:take} h {} {:take}Take over{}  {pine-on-f2e9e1-bold:review} e {} {:review}External review",
       "",
       "{pine-on-f2e9e1-bold:xhidden} s {} {:xhidden}Set aside{}      {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "",
@@ -148,7 +148,7 @@
       "{line}────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:watch} l {} {:watch}Look at lead{}    {pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic{}       {pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
-      "{pine-on-f2e9e1-bold:take} d {} {:take}Work directly…{}  {pine-on-f2e9e1-bold:review} e {} {:review}External review",
+      "{pine-on-f2e9e1-bold:take} h {} {:take}Take over{}  {pine-on-f2e9e1-bold:review} e {} {:review}External review",
       "{pine-on-f2e9e1-bold:xhidden} s {} {:xhidden}Set aside{}      {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "",
       "{muted:general}⌫ back · Esc cancel{}               {pine-bold:keymap}? Keys",
@@ -174,7 +174,7 @@
       "{line}────────────────────────────────────────────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:watch} l {} {:watch}Look at lead{}                        {pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic{}                           {pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
-      "{pine-on-f2e9e1-bold:take} d {} {:take}Work directly…{}                      {pine-on-f2e9e1-bold:review} e {} {:review}External review",
+      "{pine-on-f2e9e1-bold:take} h {} {:take}Take over{}                      {pine-on-f2e9e1-bold:review} e {} {:review}External review",
       "{pine-on-f2e9e1-bold:xhidden} s {} {:xhidden}Set aside{}                          {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "",
       "{muted:general}⌫ back · Esc cancel{}                                              {pine-bold:keymap}? Key reference",
@@ -200,7 +200,7 @@
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "{pine-on-f2e9e1-bold:watch} l {} {:watch}Look at lead{}                                {pine-on-f2e9e1-bold:xshelf} f {} {:xshelf}Set aside list",
       "{pine-on-f2e9e1-bold:newtopic} n {} {:newtopic}New topic{}                                   {pine-on-f2e9e1-bold:artifacts} a {} {:artifacts}Artifacts",
-      "{pine-on-f2e9e1-bold:take} d {} {:take}Work directly…{}                              {pine-on-f2e9e1-bold:review} e {} {:review}External review",
+      "{pine-on-f2e9e1-bold:take} h {} {:take}Take over{}                              {pine-on-f2e9e1-bold:review} e {} {:review}External review",
       "{pine-on-f2e9e1-bold:xhidden} s {} {:xhidden}Set aside{}                                  {pine-on-f2e9e1-bold:workspace} w {} {:workspace}Workspace",
       "",
       "{muted:general}⌫ back · Esc cancel{}                                                                                      {pine-bold:keymap}? Key reference",

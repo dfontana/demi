@@ -128,7 +128,7 @@ fn addressed(terminal: &TuiPty, agent: &str) -> bool {
 fn desk_selected(terminal: &TuiPty, title: &str) -> bool {
     terminal.screen_rows().iter().any(|row| {
         row.strip_prefix("› ")
-            .and_then(|selected| selected.strip_prefix(title))
+            .and_then(|selected| selected.trim_start().strip_prefix(title))
             .is_some_and(|suffix| suffix.starts_with(' '))
     })
 }
@@ -475,7 +475,7 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
     wait_shown(&mut terminal, "└ w3");
     terminal.send(b"\x1b[B");
     terminal.wait_for("exact descendant selected", WAIT, |t| {
-        desk_selected(t, "  └ w3")
+        desk_selected(t, "└ w3")
     });
     terminal.send(b"\r");
     terminal.wait_for("deep agent selected through Desk", WAIT, |t| {
@@ -1956,7 +1956,7 @@ fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
         desk_selected(t, title)
             && t.shown("Project desk")
             && t.shown("Draft held · General")
-            && addressed(t, "w1")
+            && t.screen_rows()[0].trim_start().starts_with("w1 ▾")
     };
     terminal.send(wheel(65, y).as_bytes());
     terminal.wait_for("one report selects the first lead", WAIT, |t| {
@@ -1995,7 +1995,7 @@ fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
     });
     terminal.send(b"\r");
     wait_shown(&mut terminal, "child-09 / Overview");
-    assert!(addressed(&terminal, "w1"));
+    assert!(terminal.screen_rows()[0].trim_start().starts_with("w1 ▾"));
     wait_shown(&mut terminal, "l lead");
     terminal.send(b"l");
     terminal.wait_for("explicit look opens the highlighted lead chat", WAIT, |t| {
@@ -2022,7 +2022,9 @@ fn desk_wheel_moves_the_highlight_when_all_projects_fit() {
     let wheel = |code| format!("\x1b[<{code};10;{}M", general + 1);
     terminal.send(wheel(65).as_bytes());
     terminal.wait_for("wheel highlights only the next Desk row", WAIT, |t| {
-        desk_selected(t, "solo") && addressed(t, "w1") && t.shown("Draft held · General")
+        desk_selected(t, "solo")
+            && t.shown("Draft held · General")
+            && t.screen_rows()[0].trim_start().starts_with("w1 ▾")
     });
     assert!(
         terminal.screen_rows()[general].starts_with("  General "),
@@ -2032,7 +2034,11 @@ fn desk_wheel_moves_the_highlight_when_all_projects_fit() {
     terminal.wait_for(
         "wheel restores first highlight without opening",
         WAIT,
-        |t| t.shown("Project desk") && desk_selected(t, "General") && addressed(t, "w1"),
+        |t| {
+            t.shown("Project desk")
+                && desk_selected(t, "General")
+                && t.shown("Draft held · General")
+        },
     );
     terminal.send(pty::ESC);
     terminal.wait_for("Esc restores the exact draft", WAIT, |t| {
@@ -3050,15 +3056,22 @@ fn global_director_journey(director_name: &str) {
     });
     terminal.key(&[pty::ESC, pty::ESC].concat());
     terminal.key(b" w");
-    let is_retired = |rows: &[String]| {
-        let Some(label) = rows[0].trim_end().strip_suffix(" stopped") else {
+    let is_retired = |row: &str| {
+        let Some((label, status)) = row.trim().trim_start_matches(['›', ' ']).split_once("  ")
+        else {
             return false;
         };
-        let label = label.trim_start_matches(['›', ' ']).trim_end();
+        if !status
+            .split_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("stopped"))
+        {
+            return false;
+        }
         // The Desk may preserve a differing middle segment instead of the
         // whole "director" prefix. A tag is display only; the wide chat
         // header below must still show the actual archive ID in its name.
-        let shows_name = label == retired_name
+        label == retired_name
             || label.rsplit_once(" #").is_some_and(|(short, tag)| {
                 let mut rest = retired_name.as_str();
                 short
@@ -3071,17 +3084,16 @@ fn global_director_journey(director_name: &str) {
                             true
                         })
                     })
-            });
-        shows_name && rows[1].trim() == "Unrooted chat"
+            })
     };
     terminal.wait_for("one stopped director archive in the Desk", WAIT, |t| {
-        t.shown("› General") && t.screen_rows().windows(2).filter(|r| is_retired(r)).count() == 1
+        t.shown("› General") && t.screen_rows().iter().filter(|r| is_retired(r)).count() == 1
     });
     terminal.key(b"jj"); // General, the reparented child, then the unrooted archive
     terminal.wait_for("archived director highlighted", WAIT, |t| {
         t.screen_rows()
-            .windows(2)
-            .any(|r| r[0].starts_with('›') && is_retired(r))
+            .iter()
+            .any(|r| r.starts_with('›') && is_retired(r))
     });
     terminal.key(b"\r");
     terminal.wait_for("exact archived director address and history", WAIT, |t| {
@@ -3105,19 +3117,20 @@ fn take_project_from_chat(world: &World, tui: &mut TuiPty, lead: &str) {
     tui.wait_for("addressed project chat", WAIT, |t| {
         chat_addressed_to(t, lead)
     });
-    tui.key(b" pd");
-    wait_shown(tui, &format!("Take {lead}?"));
-    wait_shown(tui, "Enter take");
-    tui.key(b"\r");
-    tui.wait_for("same project chat after confirmed takeover", WAIT, |t| {
-        chat_addressed_to(t, lead) && t.shown("Takeover confirmed")
+    tui.key(b" p");
+    tui.wait_for("project command offers Take over", WAIT, |t| {
+        t.shown("Take over") && !t.shown("Hand back")
     });
-    let before = world.row(lead);
+    assert_eq!(world.row(lead)["projectAuthority"], row["projectAuthority"]);
+    tui.key(b"h");
+    tui.wait_for("same project chat after immediate takeover", WAIT, |t| {
+        chat_addressed_to(t, lead) && t.shown(&format!("Took over {lead}."))
+    });
     let state = world
         .client()
-        .ok("project.authority", json!({"leadId":before["id"]}));
-    assert_eq!(state["authority"]["leadId"], before["id"]);
-    assert_eq!(state["authority"]["directorId"], before["parentId"]);
+        .ok("project.authority", json!({"leadId":row["id"]}));
+    assert_eq!(state["authority"]["leadId"], row["id"]);
+    assert_eq!(state["authority"]["directorId"], row["parentId"]);
     assert_eq!(state["authority"]["revision"], 1);
     assert_eq!(state["authority"]["handler"], "owner");
 }
@@ -4046,7 +4059,13 @@ fn choose_project_chat(terminal: &mut TuiPty, name: &str) {
             .and_then(|row| row.strip_prefix(' '))
             .map(|row| row.strip_prefix(['▸', '▾']).unwrap_or(row).trim_start())
             .and_then(|row| row.strip_prefix(name))
-            .is_some_and(|after| after.trim().is_empty() || after.starts_with("  "))
+            .is_some_and(|after| {
+                after.trim().is_empty()
+                    || after.starts_with("  ")
+                    || after.starts_with(" · ")
+                    || after.starts_with(" ✎")
+                    || after.starts_with(" ⏸")
+            })
     };
     // Use the painted navigation pill for these visits, like the original
     // pointer journey. The tree journeys separately exercise Space w.
@@ -4063,19 +4082,19 @@ fn choose_project_chat(terminal: &mut TuiPty, name: &str) {
     });
     let x = project_pill(terminal).unwrap();
     terminal.send(format!("\x1b[<0;{x};1M\x1b[<0;{x};1m").as_bytes());
-    let desk_heading = |t: &TuiPty| {
-        t.screen_rows()
-            .iter()
-            .any(|row| row.starts_with("Project desk ") && row.trim_end().ends_with("Esc back"))
+    let desk_visible = |t: &TuiPty| {
+        let rows = t.screen_rows();
+        rows[0].contains("Project desk ▾")
+            && rows
+                .iter()
+                .rev()
+                .take(2)
+                .any(|row| row.contains("Enter open") && row.trim_end().ends_with("Esc back"))
     };
     terminal.wait_for(
         &format!("Project desk row for {name} and open action"),
         WAIT,
-        |t| {
-            desk_heading(t)
-                && t.shown("Enter open")
-                && t.screen_rows().iter().any(|r| matches_row(r))
-        },
+        |t| desk_visible(t) && t.screen_rows().iter().any(|r| matches_row(r)),
     );
     // Move the keyboard selection toward that witness and wait for each
     // caret paint, even if multiple physical rows represent one entry.
@@ -4097,7 +4116,7 @@ fn choose_project_chat(terminal: &mut TuiPty, name: &str) {
     terminal.send(b"\r");
     let overview = format!("{name} / Overview");
     terminal.wait_for("chat or its exact project overview", WAIT, |t| {
-        (addressed_to(t, name) && !desk_heading(t)) || (t.shown(&overview) && t.shown("l lead"))
+        (addressed_to(t, name) && !desk_visible(t)) || (t.shown(&overview) && t.shown("l lead"))
     });
     if terminal.shown(&overview) {
         terminal.send(b"l");
@@ -5373,17 +5392,20 @@ fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
         t.output_contains(&title_marker(1))
     });
     // The question count can paint before the routed delivery wakes Branch.
-    // Parked and idle are both skips, but a change to the reviewed reason
-    // correctly invalidates the plan. Witness Branch's new row in this TUI.
+    // Parked and idle are both skips, but a changed reason invalidates the
+    // plan. Confirm idle on the daemon; Desk also reports Deep's blocker.
     relay.release();
     owner.idle(&branch);
     terminal.send(b" w");
     wait_shown(&mut terminal, "Project desk");
     terminal.send(b"\x1b[C");
-    terminal.wait_for("awakened Branch is painted idle in the Desk", WAIT, |t| {
+    terminal.wait_for("Desk shows Deep's request in Branch's subtree", WAIT, |t| {
         t.screen_rows().iter().any(|row| {
-            row.trim_start().starts_with("└ Branch ") && row.trim_end().ends_with(" idle")
-        })
+            row.trim_start().starts_with("└ Branch ") && row.trim_end().ends_with("Worker blocked")
+        }) && t
+            .screen_rows()
+            .iter()
+            .any(|row| row.trim_start().starts_with("└ Deep ") && row.trim_end().ends_with("Inbox"))
     });
     terminal.send(b"\x1b[D");
     wait_shown(&mut terminal, "▸ Lead");

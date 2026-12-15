@@ -2,21 +2,21 @@
 //! independent of the feed; reconnecting, scrolling or dismissing an Issue
 //! neither resends a draft nor resolves a missing receipt.
 
-use super::board::safe_inline;
 use super::desk::DraftScope;
 use super::feedback_layout::PaneFeedback;
 use super::message::{RecoveryOrigin, Severity};
 use super::{App, Focus, Submission, take_rows};
+use super::{board::safe_inline, surface};
 use crate::worker::Work;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use demi_protocol::agent::{Lifecycle, RunStatus};
 use demi_protocol::daemon::SendMode;
 use demi_protocol::ids::AgentId;
-use demi_render::{theme, wrap};
+use demi_render::theme;
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::Paragraph;
 
 #[cfg(test)]
 mod tests;
@@ -386,15 +386,16 @@ impl App {
         let Some(review) = self.outbox.review.as_ref() else {
             return false;
         };
-        let (title, recipient, send, explanation, action, error) = match &review.kind {
+        let (title, recipient, send, warning, explanation, action, error) = match &review.kind {
             ReviewKind::Unconfirmed { index, .. } => {
                 let item = &self.outbox.unconfirmed[*index];
                 (
                     "Send unconfirmed",
                     item.recipient.clone(),
                     &item.submission,
-                    "No confirmed receipt. It may have arrived. Reconnect and check the original chat and queue before retrying. Re-arming does not send. Retrying could duplicate the message.".into(),
-                    "r re-arm · Esc back",
+                    "Re-arm: no send; retry may duplicate.".into(),
+                    "No confirmed receipt. It may have arrived. Reconnect and check the original chat and queue before retrying.",
+                    ("r", "re-arm"),
                     Some(item.error.as_str()),
                 )
             }
@@ -403,7 +404,7 @@ impl App {
                 self.agent_name(&send.id),
                 send.as_ref(),
                 format!(
-                    "Send can release {} held {} before this draft. Held means unsent, not Pi's native queue. Only the held count is known here.\n\nFor a separate resume review, use Space a r in chat.",
+                    "Send can release {} held {} before this draft.",
                     before.count,
                     if before.count == 1 {
                         "message"
@@ -411,55 +412,97 @@ impl App {
                         "messages"
                     }
                 ),
-                "s send with held · Esc back",
+                "Held means unsent, not Pi's native queue. Only the held count is known here.\n\nFor a separate resume review, use Space a r in chat.",
+                ("s", "send with held"),
                 None,
             ),
         };
-        let block = Block::bordered()
-            .title(format!(" {title} "))
-            .border_style(theme::ATTENTION);
-        let mut inner = block.inner(area);
+        let to = super::chat_identity::shorten_name(
+            &safe_inline(&recipient),
+            usize::from(area.width).saturating_sub(11),
+        );
+        let address = Line::from(vec![
+            surface::literal("To ", theme::ACCENT.bold()),
+            surface::literal(&to, theme::OWNER),
+            surface::literal(" · Chat", theme::MUTED),
+        ]);
+        let mut inner = surface::sheet_with_deck(
+            frame,
+            area,
+            surface::title(title, theme::ACCENT),
+            Some(address),
+        );
         let width = usize::from(inner.width);
-        let can_accept = width >= 27 && inner.height >= 10 && self.outbox_can_accept(review);
-        let footer = if can_accept {
-            action
-        } else if review.stale {
-            "State changed · Esc back"
-        } else if !self.chat_feed_current() {
-            "Reconnect first · Esc back"
-        } else {
-            "Esc back · not ready"
-        };
-        let mut body = format!(
-            "To {} · Chat\nMode: {}\n\n{}\n\nRecipient ID: {}\n{}:\n{}",
-            super::chat_identity::shorten_name(&safe_inline(&recipient), width.saturating_sub(11)),
+        let controls = surface::actions(&[
+            (action.0, action.1, theme::ACCENT),
+            ("Esc", "back", theme::MUTED),
+        ]);
+        let mut identity = surface::field("Recipient ID", &send.id.0);
+        let mode = surface::field(
+            "Mode",
             match send.mode {
                 SendMode::Auto => "Send (auto)",
                 SendMode::Steer => "Steer",
                 SendMode::FollowUp => "Follow-up",
             },
-            explanation,
-            send.id.0,
+        );
+        let mut scope = if width >= 54 && identity.width() + 5 + mode.width() <= width {
+            identity.spans.push(surface::literal("  ·  ", theme::MUTED));
+            identity.spans.extend(mode.spans);
+            vec![identity]
+        } else {
+            vec![identity, mode]
+        };
+        scope.push(Line::styled(warning, surface::CONSEQUENCE));
+        let scope = surface::rows(scope, inner.width);
+        // Never let a scrollable draft or transport log displace the details that
+        // authorize the action. Reserve at least a payload row, hint and controls.
+        let scope_fits = scope.len() + 3 <= usize::from(inner.height);
+        // Preserve the old minimum pane width after dropping the border.
+        let can_accept = width >= 29
+            && controls.width() <= width
+            && inner.height >= 10
+            && scope_fits
+            && self.outbox_can_accept(review);
+        let footer = if can_accept {
+            controls
+        } else if review.stale {
+            Line::styled("State changed · Esc back", surface::CONSEQUENCE)
+        } else if !self.chat_feed_current() {
+            Line::styled("Reconnect first · Esc back", surface::CONSEQUENCE)
+        } else {
+            surface::action("Esc", "back · not ready", theme::MUTED)
+        };
+        if !scope_fits {
+            surface::draw_row(
+                frame,
+                take_rows(&mut inner, 1),
+                Line::styled("Resize or Esc to cancel", surface::CONSEQUENCE),
+            );
+            self.outbox.review.as_mut().unwrap().painted_accept = false;
+            return true;
+        }
+        let scope_area = take_rows(&mut inner, scope.len() as u16);
+        frame.render_widget(Paragraph::new(scope), scope_area);
+        let mut body: Vec<_> = surface::body(explanation, Default::default()).collect();
+        body.push(Line::default());
+        body.push(surface::title(
             if matches!(&review.kind, ReviewKind::Held(_, _)) {
                 "Current draft"
             } else {
                 "Original submission"
             },
-            send.text,
-        );
+            theme::ACCENT,
+        ));
+        body.extend(surface::body(&send.text, Default::default()));
         if let Some(error) = error {
-            body.push_str("\n\nTransport evidence:\n");
-            body.push_str(error);
+            body.push(surface::title("Transport evidence", theme::ACCENT));
+            body.extend(surface::body(error, Default::default()));
         }
-        let lines: Vec<_> = body
-            .split('\n')
-            .map(|line| Line::raw(safe_inline(line)))
-            .flat_map(|line| wrap::wrap_line(line, width))
-            .collect();
+        let lines = surface::rows(body, inner.width);
         let height = usize::from(inner.height.saturating_sub(2));
         let max_scroll = lines.len().saturating_sub(height);
         let scroll = review.scroll.min(max_scroll);
-        frame.render_widget(block, area);
         let content = take_rows(&mut inner, height as u16);
         frame.render_widget(
             Paragraph::new(
@@ -473,15 +516,16 @@ impl App {
         );
         if max_scroll > 0 && inner.height > 1 {
             let hint = take_rows(&mut inner, 1);
-            frame.render_widget(
-                Paragraph::new("↑/↓ scroll · Home/End").style(theme::MUTED),
+            surface::draw_row(
+                frame,
                 hint,
+                surface::actions(&[
+                    ("↑/↓", "scroll", theme::MUTED),
+                    ("Home/End", "jump", theme::MUTED),
+                ]),
             );
         }
-        frame.render_widget(
-            Paragraph::new(footer).style(theme::ATTENTION),
-            take_rows(&mut inner, 1),
-        );
+        surface::draw_row(frame, take_rows(&mut inner, 1), footer);
         let review = self.outbox.review.as_mut().unwrap();
         review.scroll = scroll;
         review.max_scroll = max_scroll;

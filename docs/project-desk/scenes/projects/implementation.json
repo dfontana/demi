@@ -1,6 +1,6 @@
 {
   "title": "Atlas · Overview",
-  "caption": "Opening the Desk does not switch the chat recipient. Enter on Mira opens the actual worker.",
+  "caption": "This Overview shows the owner-held lead and its implementation worker. Space p h Hand back returns only this project's coordination immediately.",
   "note": "The same lead keeps your discussion. Mira is the only one of these two agents with a workspace. Open her chat before choosing Workspace or Review.",
   "pair": "",
   "actions": [
@@ -20,8 +20,8 @@
       "firstprompt"
     ],
     [
-      "h",
-      "Review Hand back",
+      "Space p h",
+      "Hand back",
       "handbackproject"
     ]
   ],
@@ -54,7 +54,7 @@
       "",
       "{pine-bold:implementationchat}Enter worker · then Space p w/e{}",
       "{muted:renameproject}r rename project{}",
-      "{muted:lightlead}l lead{}                                     {muted:handbackproject}h Hand back{}"
+      "{muted:lightlead}l Lead{} · {muted:handbackproject}Space p h Hand back{}"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                  {iris-bold:all}Quiet{}",
@@ -96,7 +96,7 @@
       "",
       "{pine-bold:implementationchat}Enter worker · then Space p w/e{}",
       "{muted:renameproject}r rename project{}",
-      "{muted:lightlead}l lead{}                       {muted:handbackproject}h Hand back{}"
+      "{muted:lightlead}l Lead{} · {muted:handbackproject}Space p h Hand back{}"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                  {iris-bold:all}Quiet{}",
@@ -120,7 +120,7 @@
       "",
       "{pine-bold:implementationchat}Enter worker · then Space p w/e{}",
       "{muted:renameproject}r rename project{}",
-      "{muted:lightlead}l lead{}                       {muted:handbackproject}h Hand back{}"
+      "{muted:lightlead}l Lead{} · {muted:handbackproject}Space p h Hand back{}"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                                                          {iris-bold:all}Quiet{}",
@@ -146,7 +146,7 @@
       "",
       "{pine-bold:implementationchat}Enter worker · then Space p w/e{}",
       "{muted:renameproject}r rename project{}",
-      "{muted:lightlead}l lead{}                                                               {muted:handbackproject}h Hand back{}"
+      "{muted:lightlead}l Lead{} · {muted:handbackproject}Space p h Hand back{}"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                                                                                                  {iris-bold:all}Quiet{}",
@@ -172,7 +172,7 @@
       "",
       "{pine-bold:implementationchat}Enter worker · then Space p w/e{}",
       "{muted:renameproject}r rename project{}",
-      "{muted:lightlead}l lead{}                                                                                                       {muted:handbackproject}h Hand back{}"
+      "{muted:lightlead}l Lead{} · {muted:handbackproject}Space p h Hand back{}"
     ]
   }
 }

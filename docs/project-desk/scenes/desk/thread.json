@@ -1,6 +1,6 @@
 {
   "title": "Discuss with Demi",
-  "caption": "Replies stay in this topic, linked to the original message. The address is Demi, not Mira. The stats are still the director’s, shared with General.",
+  "caption": "Replies stay in this exact project topic. Q17 is an Inbox request; Space p h opens its Take over review and does not answer it.",
   "note": "A topic separates conversations on screen, not Pi memory. A thread reply never answers a native request. Only confirmed links are grouped.",
   "pair": "",
   "actions": [
@@ -15,8 +15,8 @@
       "watch"
     ],
     [
-      "Space p d",
-      "Work directly",
+      "Space p h",
+      "Take over",
       "take"
     ],
     [
@@ -52,7 +52,7 @@
       "  {muted}One Inbox request · not chat.",
       "",
       "  {pine-bold:watch}View Mira’s chat",
-      "  {pine-bold:take}Work directly",
+      "  {pine-bold:take}Take over",
       "",
       "",
       "",
@@ -83,7 +83,7 @@
       "  {muted}One Inbox request · not chat.",
       "",
       "  {pine-bold:watch}View Mira’s chat",
-      "  {pine-bold:take}Work directly",
+      "  {pine-bold:take}Take over",
       "",
       "",
       "",
@@ -142,7 +142,7 @@
       "  {pine-bold}Decision linked to this topic  {faint}───────────────────────────────{}  {muted}Mira · 09:12",
       "  {pine-on-faf4ed-bold-rev:answer} › Q17    Keep total alongside amount?                           needs you  ",
       "",
-      "  {pine-bold:answer}Enter  {}review answer{pine-bold:watch}    ›  {}view Mira{pine-bold:take}    ›  {}work directly                      ",
+      "  {pine-bold:answer}Enter  {}review answer{pine-bold:watch}    ›  {}view Mira{pine-bold:take}    ›  {}Take over                      ",
       "",
       "",
       "",
@@ -168,7 +168,7 @@
       "  {pine-bold}Decision linked to this topic  {faint}───────────────────────────────────────────────────────────────────────{}  {muted}Mira · 09:12",
       "  {pine-on-faf4ed-bold-rev:answer} › Q17    Keep total alongside amount?                                                                   needs you  ",
       "",
-      "  {pine-bold:answer}Enter  {}review answer{pine-bold:watch}    ›  {}view Mira{pine-bold:take}    ›  {}work directly                                                              ",
+      "  {pine-bold:answer}Enter  {}review answer{pine-bold:watch}    ›  {}view Mira{pine-bold:take}    ›  {}Take over                                                              ",
       "",
       "",
       "",

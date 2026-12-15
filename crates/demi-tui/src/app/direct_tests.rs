@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::{Link, LinkState, SendMode, Snapshot, test_support::row};
+use crossterm::event::KeyModifiers;
 use demi_protocol::{agent::AgentRow, interaction::InteractionRequest};
 use ratatui::{Terminal, backend::TestBackend};
 use serde_json::json;
@@ -49,6 +50,8 @@ fn app(handler: ProjectHandler) -> App {
         direct: DirectWork {
             supported: true,
             fresh: true,
+            quiet_supported: true,
+            quiet_take_supported: true,
             ..DirectWork::default()
         },
         ..App::default()
@@ -105,67 +108,377 @@ fn status_read(app: &mut App, label: &str, exact: Option<&str>) -> ReadAuthority
     query
 }
 
-fn stage_note(app: &mut App, text: &str) {
-    preview(app, Intent::Handback, vec![], None);
-    app.handle_direct_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
-    app.direct_paste(text);
-    app.handle_direct_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
-    assert!(app.pending.is_none());
-}
-
-fn submit_handback(app: &mut App) -> String {
-    paint_app(app, 54, 28);
-    app.key(enter());
+fn take(app: &mut App) -> String {
+    press(app, " p");
+    paint_app(app, 40, 22);
+    press(app, "h");
     let Some(Work::ProjectTransfer {
+        lead,
         operation_id,
-        command: TransferCommand::Handback(_),
-        ..
+        command: TransferCommand::TakeQuiet(params),
     }) = app.pending.take()
     else {
-        panic!("expected handback")
+        panic!("expected guarded Take")
     };
+    assert_eq!(lead, id("lead"));
+    assert_eq!(params.lead_id, lead);
+    assert_eq!(params.director_id, id("director"));
+    assert_eq!(params.expected_revision, 7);
+    assert_eq!(params.operation_id, operation_id);
+    assert_eq!(params.expected_open_request_id, None);
     operation_id
 }
 
-fn preview(
-    app: &mut App,
-    intent: Intent,
-    requests: Vec<RequestId>,
-    outcome: Option<ConfirmedOutcome>,
-) {
-    app.open_direct(intent);
+fn handback(app: &mut App) -> String {
+    press(app, " p");
+    paint_app(app, 40, 22);
+    press(app, "h");
+    let Some(Work::ProjectTransfer {
+        lead,
+        operation_id,
+        command: TransferCommand::HandbackQuiet(params),
+    }) = app.pending.take()
+    else {
+        panic!("expected quiet Hand back")
+    };
+    assert_eq!(lead, id("lead"));
+    assert_eq!(params.lead_id, lead);
+    assert_eq!(params.director_id, id("director"));
+    assert_eq!(params.operation_id, operation_id);
+    operation_id
+}
+
+fn paint_review(app: &mut App, request: &str) {
+    app.inbox.requests = vec![self::request(request, "worker")];
+    press(app, " p");
+    paint_app(app, 40, 22);
+    press(app, "h");
     let Some(Work::ProjectAuthority(read)) = app.take_direct_read() else {
-        panic!("expected read")
+        panic!("expected an exact read before review");
     };
     assert_eq!(read.params.lead_id, id("lead"));
-    let authority = app.project_authority_for(&id("lead"));
+    assert_eq!(read.intent, Intent::ReviewTake(RequestId::from(request)));
     app.direct_read_completed(
         read,
         Ok(ProjectAuthorityResult {
-            authority,
-            pending_requests: requests,
-            confirmed_outcome: outcome,
+            authority: app.project_authority_for(&id("lead")),
+            // Report a different request first. It must not replace the reviewed one.
+            pending_requests: vec!["other-request".into(), request.into()],
             receipt: None,
+            confirmed_outcome: None,
         }),
     );
 }
 
-fn take(app: &mut App) -> String {
-    preview(app, Intent::Take, vec![], None);
-    paint(app, 54, 28);
-    assert!(app.handle_direct_key(enter()));
+#[test]
+fn project_toggle_takes_over_then_hands_back_the_same_painted_project() {
+    let mut app = app(ProjectHandler::Director);
+    app.selected = Some(id("worker"));
+    app.editor_agent = app.selected.clone();
+    app.editor.set_text("keep the chat draft");
+    press(&mut app, " p");
+    press(&mut app, "h");
+    assert!(app.pending.is_none(), "unpainted suffix may not transfer");
+    let view = paint_app(&mut app, 40, 22);
+    assert!(
+        view.contains("h  Take over")
+            && view.contains("Project · lead")
+            && view.contains("ID · lead"),
+        "{view}"
+    );
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let operation_id = take(&mut app);
+    assert!(!app.direct_has_dialog());
+    assert!(app.direct_transfer_dispatchable(&id("lead"), &operation_id));
+    app.key(KeyEvent::new_with_kind(
+        KeyCode::Char('h'),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert!(app.pending.is_none() && app.take_direct_read().is_none());
+    app.direct_transfer_completed(
+        id("lead"),
+        operation_id.clone(),
+        Ok(TransferReceipt {
+            operation_id,
+            authority: authority(ProjectHandler::Owner, 8),
+            disposition: TransferDisposition::Applied,
+            note_status: None,
+        }),
+    );
+    assert!(app.notice_text().contains("Took over lead."));
+    app.agents = rows(ProjectHandler::Owner, 8);
+    press(&mut app, " p");
+    let view = paint_app(&mut app, 40, 22);
+    assert!(
+        view.contains("h  Hand back")
+            && view.contains("Project · lead")
+            && !view.contains("Return with note"),
+        "{view}"
+    );
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let operation_id = handback(&mut app);
+    let transfer = &app.direct.transfers[&id("lead")];
+    assert_eq!(transfer.before.revision, 8);
+    assert!(!app.direct_has_dialog());
+    app.direct_transfer_completed(
+        id("lead"),
+        operation_id.clone(),
+        Ok(TransferReceipt {
+            operation_id,
+            authority: authority(ProjectHandler::Director, 9),
+            disposition: TransferDisposition::Applied,
+            note_status: None,
+        }),
+    );
+    assert!(app.notice_text().contains("Handed back lead."));
+    assert_eq!(app.focus, Focus::Transcript);
+    assert_eq!(app.selected, Some(id("worker")));
+    assert_eq!(app.editor.text(), "keep the chat draft");
+    assert!(!app.direct_has_dialog());
+}
+
+#[test]
+fn takeover_copy_never_suggests_an_unsupported_write_or_doubles_title_punctuation() {
+    let mut app = app(ProjectHandler::Director);
+    app.direct.quiet_take_supported = false;
+    assert!(app.direct_send_fence(&id("worker")).is_none());
+    let notice = app.notice_text();
+    assert!(
+        notice.contains("up-to-date daemon") && !notice.contains("Space p h"),
+        "{notice}"
+    );
+    assert_eq!(
+        transfer_confirmation("Handed back", "Explore coffee roasting."),
+        "Handed back Explore coffee roasting."
+    );
+    assert_eq!(
+        transfer_confirmation("Took over", "Atlas"),
+        "Took over Atlas."
+    );
+}
+
+#[test]
+fn quiet_chord_rejects_drift_pending_requests_resize_and_legacy_capability() {
+    for (case, handler) in [
+        ("drift", ProjectHandler::Owner),
+        ("drift", ProjectHandler::Director),
+        ("resize", ProjectHandler::Owner),
+        ("pending", ProjectHandler::Owner),
+        ("legacy", ProjectHandler::Owner),
+        ("legacy", ProjectHandler::Director),
+    ] {
+        let mut app = app(handler);
+        app.selected = Some(id("worker"));
+        if case == "legacy" {
+            app.direct.quiet_supported = false;
+            app.direct.quiet_take_supported = false;
+        }
+        press(&mut app, " p");
+        paint_app(&mut app, 40, 22);
+        match case {
+            "drift" => {
+                app.agents = rows(
+                    if handler == ProjectHandler::Owner {
+                        ProjectHandler::Director
+                    } else {
+                        ProjectHandler::Owner
+                    },
+                    8,
+                )
+            }
+            "resize" => app.terminal_resized(),
+            "pending" => app.inbox.requests = vec![request("must-decide", "worker")],
+            _ => {}
+        }
+        press(&mut app, "h");
+        assert!(
+            app.pending.is_none() && app.take_direct_read().is_none(),
+            "{case}"
+        );
+        assert!(!app.direct_has_dialog(), "{case}");
+        match case {
+            "drift" => assert!(app.notice_text().contains("Context changed")),
+            "legacy" => assert!(app.notice_text().contains("unavailable on this daemon")),
+            "pending" => assert!(app.notice_text().contains("resolve the pending request")),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn queued_quiet_handback_loses_dispatch_authority_after_watch_drift() {
+    let mut app = app(ProjectHandler::Owner);
+    app.authoritative_snapshot_received = true;
+    press(&mut app, " p");
+    paint_app(&mut app, 40, 22);
+    press(&mut app, "h");
+    let Some(Work::ProjectTransfer {
+        lead, operation_id, ..
+    }) = app.pending.take()
+    else {
+        panic!("expected queued quiet command");
+    };
+    assert!(app.direct_transfer_dispatchable(&lead, &operation_id));
+    // A lagged subscription may have stale rows before the new snapshot starts.
+    app.link.state = Link::Down(std::time::Instant::now());
+    assert!(!app.direct_transfer_dispatchable(&lead, &operation_id));
+}
+
+#[test]
+fn lost_quiet_handback_is_exact_check_only_and_never_retries_after_reconnect() {
+    let mut app = app(ProjectHandler::Owner);
+    app.selected = Some(id("worker"));
+    let operation_id = handback(&mut app);
+    app.direct_transfer_completed(
+        id("lead"),
+        operation_id.clone(),
+        Err(OperationError::Unconfirmed("reply lost".into())),
+    );
+    assert!(app.notice_text().contains("Check transfer for lead"));
+    app.direct_disconnected();
+    app.direct_snapshot(true);
+    app.direct.quiet_supported = true;
+    app.agents = rows(ProjectHandler::Director, 8);
+    assert!(app.take_direct_read().is_none() && app.pending.is_none());
+    press(&mut app, " p");
+    let view = paint_app(&mut app, 40, 22);
+    assert!(
+        !view.contains("h  Hand back") && !view.contains("h  Take over"),
+        "{view}"
+    );
+    press(&mut app, "h");
+    assert!(app.pending.is_none());
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    let read = status_read(&mut app, "Check transfer", Some(&operation_id));
+    let current = authority(ProjectHandler::Director, 8);
+    app.direct_read_completed(
+        read,
+        Ok(ProjectAuthorityResult {
+            authority: Some(current.clone()),
+            receipt: Some(TransferReceipt {
+                operation_id,
+                authority: current,
+                disposition: TransferDisposition::Applied,
+                note_status: None,
+            }),
+            pending_requests: vec![],
+            confirmed_outcome: None,
+        }),
+    );
+    let view = paint_app(&mut app, 40, 22);
+    assert!(
+        view.contains("Recorded operation:") && !view.contains("Earlier delivery"),
+        "{view}"
+    );
+    assert!(app.pending.is_none());
+    assert_eq!(app.selected, Some(id("worker")));
+}
+
+#[test]
+fn retired_aliases_never_submit_or_open_a_review() {
+    let mut app = app(ProjectHandler::Director);
+    app.selected = Some(id("worker"));
+    press(&mut app, " a");
+    let view = paint_app(&mut app, 40, 22);
+    assert!(
+        !view.contains("Take over")
+            && !view.contains("h  Hand back")
+            && view.contains("d  Delete…"),
+        "{view}"
+    );
+    press(&mut app, "ht");
+    assert!(app.pending.is_none() && !app.direct_has_dialog());
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    press(&mut app, " p");
+    paint_app(&mut app, 40, 22);
+    press(&mut app, "d");
+    assert!(app.pending.is_none() && !app.direct_has_dialog());
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    app.agents = rows(ProjectHandler::Owner, 8);
+    press(&mut app, " p");
+    paint_app(&mut app, 40, 22);
+    press(&mut app, "r");
+    assert!(app.pending.is_none() && app.take_direct_read().is_none() && !app.direct_has_dialog());
+}
+
+#[test]
+fn pending_take_reviews_the_exact_request_and_uses_the_guarded_method() {
+    let mut app = app(ProjectHandler::Director);
+    app.selected = Some(id("worker"));
+    paint_review(&mut app, "first-request");
+    app.key(enter());
+    assert!(
+        app.pending.is_none(),
+        "nothing confirmed before the review renders"
+    );
+    let view = paint_app(&mut app, 40, 22);
+    assert!(
+        view.contains("Take over this project?")
+            && view.contains("Reviewed request: first-request")
+            && view.contains("director → You")
+            && view.contains("Enter take over"),
+        "{view}"
+    );
+    app.key(enter());
     let Some(Work::ProjectTransfer {
         lead,
         operation_id,
-        command: TransferCommand::Take(params),
+        command: TransferCommand::TakeQuiet(params),
     }) = app.pending.take()
     else {
-        panic!("expected take")
+        panic!("reviewed Take must use the guarded endpoint too");
     };
-    assert_eq!(lead, id("lead"));
+    assert_eq!(
+        params.expected_open_request_id,
+        Some("first-request".into())
+    );
     assert_eq!(params.expected_revision, 7);
-    assert_eq!(params.operation_id, operation_id);
-    operation_id
+    app.direct_transfer_completed(
+        lead,
+        operation_id.clone(),
+        Ok(TransferReceipt {
+            operation_id,
+            authority: authority(ProjectHandler::Owner, 8),
+            disposition: TransferDisposition::Applied,
+            note_status: None,
+        }),
+    );
+    assert!(!app.direct_has_dialog());
+    assert_eq!(app.selected, Some(id("worker")));
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn pending_take_cannot_be_retargeted_by_a_new_request_or_queued_after_it_closes() {
+    let mut app = app(ProjectHandler::Director);
+    app.inbox.requests = vec![request("first", "worker")];
+    press(&mut app, " p");
+    paint_app(&mut app, 40, 22);
+    press(&mut app, "h");
+    let Some(Work::ProjectAuthority(read)) = app.take_direct_read() else {
+        panic!("expected review read");
+    };
+    app.inbox.requests = vec![request("second", "worker")];
+    app.direct_read_completed(
+        read,
+        Ok(ProjectAuthorityResult {
+            authority: Some(authority(ProjectHandler::Director, 7)),
+            pending_requests: vec!["second".into()],
+            receipt: None,
+            confirmed_outcome: None,
+        }),
+    );
+    let view = paint(&mut app, 40, 22);
+    assert!(view.contains("Nothing submitted;"), "{view}");
+    assert!(app.pending.is_none());
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+
+    paint_review(&mut app, "first");
+    paint(&mut app, 40, 22);
+    app.inbox.requests.clear();
+    app.key(enter());
+    assert!(app.pending.is_none());
 }
 
 #[test]
@@ -197,12 +510,15 @@ fn viewing_delegated_lead_blocks_send_and_never_takes_over() {
 #[test]
 fn take_needs_visible_confirmation_and_rejects_stale_preview_after_restart() {
     let mut app = app(ProjectHandler::Director);
-    preview(&mut app, Intent::Take, vec![RequestId::from("one")], None);
+    paint_review(&mut app, "one");
     assert!(app.handle_direct_key(enter()));
     assert!(app.pending.is_none());
     for (w, h) in [(40, 22), (40, 40), (54, 28), (80, 24), (120, 24)] {
         let painted = paint(&mut app, w, h);
-        assert!(painted.contains("Take lead?"), "{w}×{h}: {painted}");
+        assert!(
+            painted.contains("Take over this project?"),
+            "{w}×{h}: {painted}"
+        );
         assert!(painted.contains("Enter take"), "{w}×{h}: {painted}");
     }
     app.direct_disconnected();
@@ -210,7 +526,7 @@ fn take_needs_visible_confirmation_and_rejects_stale_preview_after_restart() {
     paint(&mut app, 54, 28);
     assert!(app.handle_direct_key(enter()));
     assert!(app.pending.is_none());
-    assert!(paint(&mut app, 54, 28).contains("Stale preview"));
+    assert!(paint(&mut app, 54, 28).contains("Scope changed"));
 }
 
 #[test]
@@ -310,63 +626,30 @@ fn uncertain_transfer_isolated_to_one_branch_and_reconciles_only_exact_receipt()
 }
 
 #[test]
-fn queued_return_is_not_acknowledged_and_blocks_stale_owner_send() {
+fn historical_delivery_is_read_only_and_separate_from_current_handler() {
     let mut app = app(ProjectHandler::Owner);
-    let decision = ConfirmedOutcome {
-        request_id: RequestId::from("decision-1"),
-        agent_id: id("lead"),
-        text: "Owner confirmed this".into(),
-    };
-    preview(&mut app, Intent::Handback, vec![], Some(decision.clone()));
-    let preview = paint(&mut app, 54, 28);
-    assert!(preview.contains("decision-1"));
-    app.handle_direct_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
-    app.direct_paste("Continue this, not the chat draft");
-    app.handle_direct_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
-    assert!(app.pending.is_none());
-    paint(&mut app, 54, 28);
-    app.handle_direct_key(enter());
-    let Some(Work::ProjectTransfer {
-        operation_id,
-        command: TransferCommand::Handback(params),
-        ..
-    }) = app.pending.take()
-    else {
-        panic!("expected handback")
-    };
-    assert_eq!(params.expected_outcome_id, Some(decision.request_id));
-    assert_eq!(params.note, "Continue this, not the chat draft");
-    let current = authority(ProjectHandler::Director, 8);
-    let mut receipt = TransferReceipt {
-        operation_id: operation_id.clone(),
-        authority: current.clone(),
-        disposition: TransferDisposition::Applied,
-        note_status: Some(ReturnNoteStatus::Queued),
-    };
-    app.direct_transfer_completed(id("lead"), operation_id.clone(), Ok(receipt.clone()));
-    assert_eq!(
-        paint(&mut app, 40, 22)
-            .matches("Note queued, not acknowledged")
-            .count(),
-        1
-    );
-    assert!(app.direct_send_fence(&id("lead")).is_none());
-    app.handle_direct_key(enter());
-    let Some(Work::ProjectAuthority(query)) = app.take_direct_read() else {
-        panic!("expected status read")
-    };
-    assert_eq!(query.params.operation_id, Some(operation_id));
-    receipt.note_status = Some(ReturnNoteStatus::Acknowledged);
+    let read = status_read(&mut app, "Handler status", None);
     app.direct_read_completed(
-        query,
+        read,
         Ok(ProjectAuthorityResult {
-            authority: Some(current),
-            receipt: Some(receipt),
+            authority: Some(authority(ProjectHandler::Owner, 7)),
+            receipt: Some(TransferReceipt {
+                operation_id: "historical".into(),
+                authority: authority(ProjectHandler::Director, 6),
+                disposition: TransferDisposition::Applied,
+                note_status: Some(ReturnNoteStatus::Unconfirmed),
+            }),
             pending_requests: vec![],
             confirmed_outcome: None,
         }),
     );
-    assert!(paint(&mut app, 80, 24).contains("Note acknowledged by the director session"));
+    let view = paint_app(&mut app, 40, 22);
+    assert!(
+        view.contains("Current on read: You · revision 7.")
+            && view.contains("Earlier delivery: unconfirmed."),
+        "{view}"
+    );
+    app.key(enter());
     assert!(app.pending.is_none());
 }
 
@@ -377,8 +660,7 @@ fn lost_handback_status_has_independent_proof_after_replacement_or_retake() {
         app.selected = Some(id("worker"));
         app.editor_agent = app.selected.clone();
         app.editor.set_text("keep my chat draft");
-        stage_note(&mut app, "separate note");
-        let operation = submit_handback(&mut app);
+        let operation = handback(&mut app);
         app.direct_transfer_completed(
             id("lead"),
             operation.clone(),
@@ -402,7 +684,7 @@ fn lost_handback_status_has_independent_proof_after_replacement_or_retake() {
             operation_id: operation.clone(),
             authority: authority(ProjectHandler::Director, 8),
             disposition: TransferDisposition::Applied,
-            note_status: Some(ReturnNoteStatus::Unconfirmed),
+            note_status: None,
         };
         app.direct_read_completed(
             read,
@@ -433,10 +715,6 @@ fn lost_handback_status_has_independent_proof_after_replacement_or_retake() {
             );
             assert!(
                 display.contains("Applied · Director · rev 8"),
-                "{w}×{h}: {display}"
-            );
-            assert!(
-                display.contains("Note acknowledgement is unconfirmed."),
                 "{w}×{h}: {display}"
             );
             assert!(!display.contains("returned"), "{w}×{h}: {display}");
@@ -514,7 +792,6 @@ fn checking_an_inflight_take_does_not_inherit_the_preview_navigation() {
     let mut app = app(ProjectHandler::Director);
     app.selected = Some(id("worker"));
     let operation = take(&mut app);
-    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     press(&mut app, " pc");
     assert!(paint_app(&mut app, 40, 22).contains("Switching…"));
     app.direct_transfer_completed(
@@ -533,52 +810,15 @@ fn checking_an_inflight_take_does_not_inherit_the_preview_navigation() {
 }
 
 #[test]
-fn newer_push_makes_an_open_return_confirmation_historical() {
-    let mut app = app(ProjectHandler::Owner);
-    app.selected = Some(id("worker"));
-    stage_note(&mut app, "separate note");
-    let operation = submit_handback(&mut app);
-    app.direct_transfer_completed(
-        id("lead"),
-        operation.clone(),
-        Ok(TransferReceipt {
-            operation_id: operation,
-            authority: authority(ProjectHandler::Director, 8),
-            disposition: TransferDisposition::Applied,
-            note_status: Some(ReturnNoteStatus::Acknowledged),
-        }),
-    );
-    assert!(paint_app(&mut app, 54, 28).contains("Return confirmed."));
-    app.agents = rows(ProjectHandler::Owner, 9);
-    let display = paint_app(&mut app, 40, 22);
-    assert!(display.contains("Return recorded.") && !display.contains("Esc Desk"));
-    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    assert!(!app.desk_is_open());
-    assert_eq!(app.selected, Some(id("worker")));
-    assert!(app.pending.is_none());
-}
-
-#[test]
-fn quit_counts_staged_notes_and_exact_transfer_even_after_dispatch_progress_ends() {
+fn quit_counts_exact_transfer_even_after_dispatch_progress_ends() {
     use crossterm::event::MouseButton;
     let mut app = app(ProjectHandler::Owner);
     app.agents[1].name = "long-recipient-名".repeat(16);
     app.editor_agent = app.selected.clone();
     app.editor.set_text("secret chat draft");
-    stage_note(&mut app, "secret staged handback note");
-    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    press(&mut app, " q");
-    let display = paint_app(&mut app, 40, 22);
-    assert!(
-        display.contains("Handback note drafts lost: 1."),
-        "{display}"
-    );
-    assert!(!display.contains("secret staged handback note"));
-    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-    preview(&mut app, Intent::Handback, vec![], None);
+    press(&mut app, " p");
     paint_app(&mut app, 54, 28);
-    app.key(enter());
-    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    press(&mut app, "h");
     press(&mut app, " q");
     let display = paint_app(&mut app, 40, 22);
     assert!(
@@ -602,7 +842,6 @@ fn quit_counts_staged_notes_and_exact_transfer_even_after_dispatch_progress_ends
         );
         assert!(display.contains("Local check IDs lost; no cancellation."));
         assert!(display.contains("q quit TUI"));
-        assert!(!display.contains("secret staged handback note"));
     }
     app.direct_transfer_completed(
         id("lead"),
@@ -645,9 +884,12 @@ fn exact_open_request_blocks_handback_and_a_repaint_cannot_move_answer_authority
     let unrelated = request("two", "other");
     let request = request("one", "worker");
     app.inbox.requests = vec![unrelated, request.clone()];
-    preview(&mut app, Intent::Handback, vec![request.id.clone()], None);
-    assert!(paint(&mut app, 54, 28).contains("Return paused"));
-    assert!(app.handle_direct_key(enter()));
+    press(&mut app, " p");
+    paint_app(&mut app, 40, 22);
+    press(&mut app, "h");
+    assert!(!app.direct_has_dialog());
+    assert!(app.notice_text().contains("resolve the pending request"));
+    app.key(enter());
     assert_eq!(app.focus, Focus::Inbox);
     assert_eq!(app.inbox.request, Some(request.id.clone()));
     assert!(app.pending.is_none());
@@ -700,41 +942,6 @@ fn send_authority_must_match_the_painted_recipient_and_revision() {
     );
     app.agents = rows(ProjectHandler::Owner, 11);
     assert!(!app.direct_valid_send_fence(&submission));
-}
-
-#[test]
-fn long_handback_requires_painting_all_lines_without_losing_exact_note() {
-    let mut app = app(ProjectHandler::Owner);
-    let note = "first instruction\n\nlast instruction\n".to_owned();
-    app.direct.return_notes.insert(
-        id("lead"),
-        (authority(ProjectHandler::Owner, 7), note.clone()),
-    );
-    let outcome = ConfirmedOutcome {
-        request_id: RequestId::from("approved-3"),
-        agent_id: id("lead"),
-        text: (0..35).map(|n| format!("Decision line {n}\n")).collect(),
-    };
-    preview(&mut app, Intent::Handback, vec![], Some(outcome));
-    assert!(paint(&mut app, 40, 22).contains("Scroll to review"));
-    app.handle_direct_key(enter());
-    assert!(app.pending.is_none());
-    for _ in 0..10 {
-        app.handle_direct_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
-        paint(&mut app, 40, 22);
-    }
-    let last = paint(&mut app, 40, 22);
-    assert!(last.contains("last instruction"));
-    assert!(last.contains("Enter return"));
-    app.handle_direct_key(enter());
-    let Some(Work::ProjectTransfer {
-        command: TransferCommand::Handback(params),
-        ..
-    }) = app.pending.take()
-    else {
-        panic!("expected confirmed preview")
-    };
-    assert_eq!(params.note, note);
 }
 
 #[test]

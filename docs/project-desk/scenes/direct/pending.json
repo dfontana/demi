@@ -1,18 +1,13 @@
 {
   "title": "Direct · question pending",
-  "caption": "Backing out does not throw the question away, turn the chat draft into an answer or silently return Atlas to Demi.",
-  "note": "If you return before deciding, carry the open request explicitly. An owner-only decision stays owner-only.",
+  "caption": "Q17 remains open while you handle Atlas. Hand back is blocked until the request is resolved in Inbox; the toggle does not answer it.",
+  "note": "Answer Once remains separate from authority transfer. Leaving this chat keeps the project with you.",
   "pair": "",
   "actions": [
     [
       "Enter",
       "Review Q17",
       "owned"
-    ],
-    [
-      "Space p h",
-      "Preview handback",
-      "unresolved"
     ]
   ],
   "screens": {
@@ -20,7 +15,7 @@
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}                            {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}                     {iris-bold}waiting",
       " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}                         {ink-bold:usagelead}$1.2864",
-      " {pine-bold:handoff}You handling · direct{}                          {iris-bold:rawlead}Quiet",
+      " {pine-bold:handbackproject}You handling · direct{}                          {iris-bold:rawlead}Quiet",
       " {thin}────────────────────────────────────────────────────",
       "",
       "  {muted}atlas-csv · ~/work/atlas",
@@ -44,13 +39,13 @@
       "",
       " {pine-on-f2e9e1-bold:owned} Enter  Open Q17 ",
       "",
-      "{muted}Enter Q17 · Space p h return"
+      "{muted}Enter Q17 · Space p h Hand back"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}       {iris-bold}waiting",
       " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}           {ink-bold:usagelead}$1.2864",
-      " {pine-bold:handoff}You handling · direct{}            {iris-bold:rawlead}Quiet",
+      " {pine-bold:handbackproject}You handling · direct{}            {iris-bold:rawlead}Quiet",
       " {thin}──────────────────────────────────────",
       "",
       "  {muted}atlas-csv · ~/work/atlas",
@@ -86,13 +81,13 @@
       "",
       " {pine-on-f2e9e1-bold:owned} Enter  Open Q17 ",
       "",
-      "{muted}Enter Q17 · Space p h return"
+      "{muted}Enter Q17 · Space p h Hand back"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}       {iris-bold}waiting",
       " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}           {ink-bold:usagelead}$1.2864",
-      " {pine-bold:handoff}You handling · direct{}            {iris-bold:rawlead}Quiet",
+      " {pine-bold:handbackproject}You handling · direct{}            {iris-bold:rawlead}Quiet",
       " {thin}──────────────────────────────────────",
       "  {pine-bold}Direct{}             {muted}replies here only",
       " {pine-on-faf4ed-bold-rev:owned} ›  Q17   Keep both headers?          ",
@@ -110,11 +105,11 @@
       "",
       "",
       " {pine-on-f2e9e1-bold:owned} Enter  Open Q17 ",
-      "{muted}Enter Q17 · Space p h return"
+      "{muted}Enter Q17 · Space p h Hand back"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}          {iris-bold:rawlead}Quiet · waiting",
-      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                   {pine-bold:handoff}You handling",
+      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                   {pine-bold:handbackproject}You handling",
       " {ink-dim}atlas-csv  ·  ~/work/atlas{muted}  ·  diff 3 files {pine}+42{error} -8",
       " {pine-bold}Direct · replies here only{muted}  no director turn",
       " {thin}──────────────────────────────────────────────────────────────────────────────",
@@ -136,11 +131,11 @@
       "╭─{pine-bold} waiting on Q17 {}─────────────────────────────────────────────────────────────╮",
       "│                                                                              │",
       "╰────────────────────────────────────────────────────────────────────────{ink-dim} FORM {}╯",
-      "{muted}Enter Q17 · Space p h return"
+      "{muted}Enter Q17 · Space p h Hand back"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}                                                  {iris-bold:rawlead}Quiet · waiting",
-      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                                                           {pine-bold:handoff}You handling",
+      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                                                           {pine-bold:handbackproject}You handling",
       " {ink-dim}atlas-csv  ·  ~/work/atlas{muted}  ·  diff 3 files {pine}+42{error} -8{}                                                       {muted}source · Mira",
       " {pine-bold}Direct · replies here only{muted}  no director turn",
       " {thin}──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
@@ -162,7 +157,7 @@
       "╭─{pine-bold} waiting on Q17 {}─────────────────────────────────────────────────────────────────────────────────────────────────────╮",
       "│                                                                                                                      │",
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} FORM {}╯",
-      "{muted}Enter Q17 · Space p h return"
+      "{muted}Enter Q17 · Space p h Hand back"
     ]
   }
 }

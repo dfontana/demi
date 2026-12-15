@@ -1,7 +1,7 @@
 {
   "title": "Worker chat",
-  "caption": "This is the worker’s session. No telemetry has been reported. Dashes are different from zero cost or a fresh context.",
-  "note": "No aggregate or stale value fills a missing field. The preview is read-only while Demi handles the project. Supervision inside the branch remains with Mira.",
+  "caption": "This is the worker’s session. No telemetry has been reported; absence is not zero. Space p h is the only handler command.",
+  "note": "Viewing a worker changes no authority. If a real request is open, Take over reviews it and does not answer it.",
   "pair": "",
   "actions": [
     [
@@ -15,8 +15,8 @@
       "watch"
     ],
     [
-      "Space p d",
-      "Take Atlas",
+      "Space p h",
+      "Take over",
       "take"
     ]
   ],
@@ -49,7 +49,7 @@
       "",
       " {pine-on-f2e9e1-bold:watch} Enter  View Mira ",
       "",
-      "{muted}Esc workers · Enter lead · Space p d"
+      "{muted}Esc workers · Enter lead · Space p h"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:unknown}to Vale",
@@ -91,7 +91,7 @@
       "",
       " {pine-on-f2e9e1-bold:watch} Enter  View Mira ",
       "",
-      "{muted}Esc workers · Enter lead · Space p d"
+      "{muted}Esc workers · Enter lead · Space p h"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:unknown}to Vale",
@@ -115,7 +115,7 @@
       "",
       "",
       " {pine-on-f2e9e1-bold:watch} Enter  View Mira ",
-      "{muted}Esc workers · Enter lead · Space p d"
+      "{muted}Esc workers · Enter lead · Space p h"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Vale{} · {:usagelead}default model:—{}                      {muted:rawlead}Quiet · idle",
@@ -141,7 +141,7 @@
       "╭─{pine-bold} view only · Vale {}───────────────────────────────────────────────────────────╮",
       "│                                                                              │",
       "╰────────────────────────────────────────────────────────────────────────{ink-dim} VIEW {}╯",
-      "{muted}Esc workers · Enter lead · Space p d"
+      "{muted}Esc workers · Enter lead · Space p h"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Vale{} · {:usagelead}default model:—{}                                                              {muted:rawlead}Quiet · idle",
@@ -167,7 +167,7 @@
       "╭─{pine-bold} view only · Vale {}───────────────────────────────────────────────────────────────────────────────────────────────────╮",
       "│                                                                                                                      │",
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} VIEW {}╯",
-      "{muted}Esc workers · Enter lead · Space p d"
+      "{muted}Esc workers · Enter lead · Space p h"
     ]
   }
 }

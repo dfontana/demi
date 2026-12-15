@@ -2502,6 +2502,17 @@
         "status": {
           "$ref": "#/$defs/RunStatus"
         },
+        "lastSettledTurn": {
+          "description": "Owner-only metadata for the latest recorded settlement, of any status.\nNot proof of task completion, delivery, or workspace integration.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SettledTurnSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "usage": {
           "anyOf": [
             {
@@ -2874,6 +2885,55 @@
           "required": [
             "reason"
           ]
+        }
+      ]
+    },
+    "SettledTurnSummary": {
+      "description": "A historical turn settlement for this row's producer, not current activity.",
+      "type": "object",
+      "properties": {
+        "turn": {
+          "description": "The agent's settled turns, counted from 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "status": {
+          "$ref": "#/$defs/TurnStatus"
+        }
+      },
+      "required": [
+        "turn",
+        "status"
+      ]
+    },
+    "TurnStatus": {
+      "description": "How a worker's turn settled; the `status` of an `<agent-result>` block.",
+      "oneOf": [
+        {
+          "description": "The turn ended normally.",
+          "type": "string",
+          "const": "done"
+        },
+        {
+          "description": "The turn ended with a harness or provider error.",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "The turn was interrupted on request (`agents.interrupt`, park, kill).",
+          "type": "string",
+          "const": "aborted"
+        },
+        {
+          "description": "The agent stopped rate-limited (M2-13).",
+          "type": "string",
+          "const": "rate_limited"
+        },
+        {
+          "description": "The harness process died mid-turn (lifecycle `interrupted`).",
+          "type": "string",
+          "const": "interrupted"
         }
       ]
     },
@@ -3476,36 +3536,6 @@
         "text",
         "truncated",
         "settledAt"
-      ]
-    },
-    "TurnStatus": {
-      "description": "How a worker's turn settled; the `status` of an `<agent-result>` block.",
-      "oneOf": [
-        {
-          "description": "The turn ended normally.",
-          "type": "string",
-          "const": "done"
-        },
-        {
-          "description": "The turn ended with a harness or provider error.",
-          "type": "string",
-          "const": "error"
-        },
-        {
-          "description": "The turn was interrupted on request (`agents.interrupt`, park, kill).",
-          "type": "string",
-          "const": "aborted"
-        },
-        {
-          "description": "The agent stopped rate-limited (M2-13).",
-          "type": "string",
-          "const": "rate_limited"
-        },
-        {
-          "description": "The harness process died mid-turn (lifecycle `interrupted`).",
-          "type": "string",
-          "const": "interrupted"
-        }
       ]
     },
     "SessionRef": {

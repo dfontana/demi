@@ -1,7 +1,7 @@
 {
   "title": "Direct · send a prompt",
-  "caption": "The answer is confirmed. Ask for a row in Mira’s chat. The director does not receive this message or an unsolicited result.",
-  "note": "An accepted answer and a successful send have separate receipts. A failed send retains the draft and does not change the handler.",
+  "caption": "The Inbox answer is confirmed. Space p h Hand back is a separate immediate authority change; it does not send the current Mira draft.",
+  "note": "An accepted answer and a chat send have separate receipts. Hand back sends neither a note nor a prompt.",
   "pair": "",
   "actions": [
     [
@@ -10,9 +10,9 @@
       "lead"
     ],
     [
-      "Esc · Space p h",
-      "Review return",
-      "handoff"
+      "Space p h",
+      "Hand back",
+      "handbackproject"
     ]
   ],
   "screens": {
@@ -20,7 +20,7 @@
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}                            {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}                        {muted}idle",
       " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}                         {ink-bold:usagelead}$1.2864",
-      " {pine-bold:handoff}You handling · direct{}                          {iris-bold:rawlead}Quiet",
+      " {pine-bold:handbackproject}You handling · direct{}                          {iris-bold:rawlead}Quiet",
       " {thin}────────────────────────────────────────────────────",
       "",
       "  {muted}atlas-csv · ~/work/atlas",
@@ -50,7 +50,7 @@
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}          {muted}idle",
       " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}           {ink-bold:usagelead}$1.2864",
-      " {pine-bold:handoff}You handling · direct{}            {iris-bold:rawlead}Quiet",
+      " {pine-bold:handbackproject}You handling · direct{}            {iris-bold:rawlead}Quiet",
       " {thin}──────────────────────────────────────",
       "",
       "  {muted}atlas-csv · ~/work/atlas",
@@ -92,7 +92,7 @@
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {}              {pine-bold:usagelead}to Mira",
       " {:usagelead}openai/gpt-6.2-sol:xhigh{}          {muted}idle",
       " {muted:usagelead}ctx {:usagelead}96k/200k  ·  48%{}           {ink-bold:usagelead}$1.2864",
-      " {pine-bold:handoff}You handling · direct{}            {iris-bold:rawlead}Quiet",
+      " {pine-bold:handbackproject}You handling · direct{}            {iris-bold:rawlead}Quiet",
       " {thin}──────────────────────────────────────",
       "  {pine-bold}Direct{}              {muted}no director turn",
       "  {pine-bold}✓ Q17 · both for one release",
@@ -114,7 +114,7 @@
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}             {muted:rawlead}Quiet · idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                   {pine-bold:handoff}You handling",
+      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                   {pine-bold:handbackproject}You handling",
       " {ink-dim}atlas-csv  ·  ~/work/atlas{muted}  ·  diff 3 files {pine}+42{error} -8",
       " {pine-bold}Direct · replies here only{muted}  no director turn",
       " {thin}──────────────────────────────────────────────────────────────────────────────",
@@ -140,7 +140,7 @@
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} Atlas ▾ {muted}  to {pine-bold}Mira{} · {:usagelead}openai/gpt-6.2-sol:xhigh{}                                                     {muted:rawlead}Quiet · idle",
-      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                                                           {pine-bold:handoff}You handling",
+      " {muted:usagelead}ctx {:usagelead}96k/200k · 48%{faint}  ·  {ink-bold:usagelead}$1.2864{muted:usagelead}  ·  ↓69.4k ↑7.3k{}                                                           {pine-bold:handbackproject}You handling",
       " {ink-dim}atlas-csv  ·  ~/work/atlas{muted}  ·  diff 3 files {pine}+42{error} -8{}                                                       {muted}source · Mira",
       " {pine-bold}Direct · replies here only{muted}  no director turn",
       " {thin}──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",

@@ -1,7 +1,7 @@
 {
-  "title": "Edit return note",
-  "caption": "Give the director a specific next step. This is not a message to the lead.",
-  "note": "Ctrl+s returns to the review. It does not submit the transfer or send any chat draft.",
+  "title": "Historical only · retired return-note editor",
+  "caption": "Retired synthetic fixture, not current UI. Excluded from the Project Desk gallery and retained only as source history.",
+  "note": "Do not use this scene as current interaction guidance. See the owner guide and Project Desk scope for the current Space p h behavior.",
   "pair": "",
   "actions": [
     [

@@ -116,17 +116,15 @@ fn latest_recovery_handle_follows_insert_order_and_survives_handback() {
         handles.push(p);
     }
     assert_ne!(handles[0], handles[1]);
-    let request = demi_protocol::authority::HandbackParams {
+    let request = demi_protocol::authority::HandbackQuietParams {
         lead_id: lead.id.clone(),
         director_id: lead.parent_id.unwrap(),
         expected_revision: 1,
-        expected_outcome_id: None,
         operation_id: ulid(),
-        note: "Continue later".into(),
     };
     let (_, changed) = d
         .reg
-        .transfer_authority(&crate::registry::Transfer::Handback(&request), None)
+        .transfer_authority(&crate::registry::Transfer::HandbackQuiet(&request), None)
         .unwrap();
     assert!(changed);
     let row = d.owner_row(&rec).unwrap();

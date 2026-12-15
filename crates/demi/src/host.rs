@@ -7,8 +7,9 @@ use demi_daemon::util::Result;
 use demi_protocol::agent::Lifecycle;
 use demi_protocol::artifact::{ArtifactListParams, ArtifactListResult};
 use demi_protocol::authority::{
-    AUTHORITY_CAPABILITY, AuthorityFence, AuthorityParams, HandbackParams, ProjectAuthorityParams,
-    ProjectAuthorityResult, TakeParams, TransferReceipt,
+    AUTHORITY_CAPABILITY, AuthorityFence, AuthorityParams, HandbackQuietParams,
+    ProjectAuthorityParams, ProjectAuthorityResult, QUIET_HANDBACK_CAPABILITY,
+    QUIET_TAKE_CAPABILITY, TakeParams, TransferReceipt,
 };
 use demi_protocol::chat::{
     self, ChatState, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
@@ -99,6 +100,26 @@ fn require_owner_authority(client: &Client, paths: &Paths) -> CallResult<()> {
     if inherited_agent_id(paths).is_some() || !client.has_capability(AUTHORITY_CAPABILITY) {
         return Err(CallError::not_attempted(
             "Owner project authority unavailable on this connection",
+        ));
+    }
+    Ok(())
+}
+
+fn require_quiet_take(client: &Client, paths: &Paths) -> CallResult<()> {
+    require_owner_authority(client, paths)?;
+    if !client.has_capability(QUIET_TAKE_CAPABILITY) {
+        return Err(CallError::not_attempted(
+            "Take over is unavailable on this daemon",
+        ));
+    }
+    Ok(())
+}
+
+fn require_quiet_handback(client: &Client, paths: &Paths) -> CallResult<()> {
+    require_owner_authority(client, paths)?;
+    if !client.has_capability(QUIET_HANDBACK_CAPABILITY) {
+        return Err(CallError::not_attempted(
+            "Hand back is unavailable on this daemon",
         ));
     }
     Ok(())
@@ -252,19 +273,30 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
             .map_err(operation_error)
     }
 
-    fn project_take(&self, params: TakeParams) -> OperationResult<TransferReceipt> {
+    fn project_take_quiet(&self, params: TakeParams) -> OperationResult<TransferReceipt> {
         let mut client = self.connect()?;
-        require_owner_authority(&client, &self.0).map_err(operation_error)?;
+        require_quiet_take(&client, &self.0).map_err(operation_error)?;
         client
-            .request(method::PROJECT_TAKE, &params, "decode takeover receipt")
+            .request(
+                method::PROJECT_TAKE_QUIET,
+                &params,
+                "decode takeover receipt",
+            )
             .map_err(operation_error)
     }
 
-    fn project_handback(&self, params: HandbackParams) -> OperationResult<TransferReceipt> {
+    fn project_handback_quiet(
+        &self,
+        params: HandbackQuietParams,
+    ) -> OperationResult<TransferReceipt> {
         let mut client = self.connect()?;
-        require_owner_authority(&client, &self.0).map_err(operation_error)?;
+        require_quiet_handback(&client, &self.0).map_err(operation_error)?;
         client
-            .request(method::PROJECT_HANDBACK, &params, "decode handback receipt")
+            .request(
+                method::PROJECT_HANDBACK_QUIET,
+                &params,
+                "decode quiet handback receipt",
+            )
             .map_err(operation_error)
     }
 
@@ -388,6 +420,8 @@ impl demi_tui::Host for TuiHost {
             requests,
             notification_settings: client.notification_settings(),
             project_authority_available: require_owner_authority(client, &self.paths).is_ok(),
+            quiet_handback_available: require_quiet_handback(client, &self.paths).is_ok(),
+            quiet_take_available: require_quiet_take(client, &self.paths).is_ok(),
             director_topics_available: require_director_topics(client).is_ok(),
             lightweight_projects_available: require_lightweight_projects(client, &self.paths)
                 .is_ok(),

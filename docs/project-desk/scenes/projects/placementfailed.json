@@ -44,7 +44,7 @@
       "",
       " {pine-bold}Atlas{} {muted}idle{} {line}──────────────────────────────────────────{}",
       "",
-      "{muted}Space p h hand back  ? keys{}"
+      "{muted}Space p h Hand back  ? keys{}"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                  {iris-bold:all}Quiet{}",
@@ -86,7 +86,7 @@
       "",
       " {pine-bold}Atlas{} {muted}idle{} {line}────────────────────────────{}",
       "",
-      "{muted}Space p h hand back  ? keys{}"
+      "{muted}Space p h Hand back  ? keys{}"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                  {iris-bold:all}Quiet{}",
@@ -110,7 +110,7 @@
       "",
       " {pine-bold}Atlas{} {muted}idle{} {line}────────────────────────────{}",
       "",
-      "{muted}Space p h hand back  ? keys{}"
+      "{muted}Space p h Hand back  ? keys{}"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                                                          {iris-bold:all}Quiet{}",
@@ -136,7 +136,7 @@
       "",
       " {pine-bold}Atlas{} {muted}idle{} {line}────────────────────────────────────────────────────────────────────{}",
       "",
-      "{muted}Space p h hand back  ? keys{}"
+      "{muted}Space p h Hand back  ? keys{}"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                                                                                                  {iris-bold:all}Quiet{}",
@@ -162,7 +162,7 @@
       "",
       " {pine-bold}Atlas{} {muted}idle{} {line}────────────────────────────────────────────────────────────────────────────────────────────────────────────{}",
       "",
-      "{muted}Space p h hand back  ? keys{}"
+      "{muted}Space p h Hand back  ? keys{}"
     ]
   }
 }

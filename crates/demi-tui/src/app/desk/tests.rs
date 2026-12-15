@@ -733,7 +733,7 @@ fn updates_mouse_controls_bind_exact_labels_and_painted_rows() {
     app.key(key(KeyCode::Down));
     let mut terminal = Terminal::new(TestBackend::new(18, 12)).unwrap();
     terminal
-        .draw(|frame| app.draw_project_desk(frame, frame.area()))
+        .draw(|frame| app.draw_project_desk(frame, frame.area(), false))
         .unwrap();
     let footer = terminal
         .backend()
@@ -827,7 +827,7 @@ fn updates_ack_excludes_clipped_rows_and_rejects_absent_paint_or_changed_scope()
     release_ack(&mut app, a.code);
     let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
     terminal
-        .draw(|frame| app.draw_project_desk(frame, frame.area()))
+        .draw(|frame| app.draw_project_desk(frame, frame.area(), false))
         .unwrap();
     assert!(app.desk.selection_visible);
     assert!(app.desk.hits.iter().any(|hit| matches!(&hit.action, Action::Acknowledge(AckKind::Visible, params) if params.observed.len() == 3 && !params.observed.iter().any(|r| r.delivery_id.0 == "fourth"))));
@@ -835,7 +835,7 @@ fn updates_ack_excludes_clipped_rows_and_rejects_absent_paint_or_changed_scope()
     app.desk.select(Some(update_id("lead-a", "first")));
     let mut terminal = Terminal::new(TestBackend::new(40, 4)).unwrap();
     terminal
-        .draw(|frame| app.draw_project_desk(frame, frame.area()))
+        .draw(|frame| app.draw_project_desk(frame, frame.area(), false))
         .unwrap();
     assert!(app.desk.selection_visible);
     app.key(a);
@@ -1425,6 +1425,36 @@ fn narrow_project_rows_keep_lifecycle_and_draft_with_update_and_history_gap() {
 }
 
 #[test]
+fn phone_desk_update_never_replaces_current_worker_activity_with_old_success() {
+    use demi_protocol::agent::{RunStatus, SettledTurnSummary};
+    use demi_protocol::delivery::TurnStatus;
+
+    let mut app = populated();
+    authority(&mut app, ProjectHandler::Owner, 2);
+    let row = &mut app.agents[1];
+    row.name = "several long words".into();
+    row.lifecycle = Lifecycle::Parked { auto: None };
+    row.last_settled_turn = Some(SettledTurnSummary {
+        turn: 7,
+        status: TurnStatus::Done,
+    });
+    app.agents[3].status = RunStatus::Tool;
+    load_updates(&mut app, vec![progress("lead-a", "one", 7)]);
+    app.open_project_desk();
+    app.desk.select(Some(RowId::Lead("lead-a".into())));
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Update") && view.contains("Worker active"),
+        "{view}"
+    );
+    assert!(
+        view.contains("#7: done") && !view.contains("parked · Last turn"),
+        "{view}"
+    );
+    assert!(app.pending.is_none());
+}
+
+#[test]
 fn wheel_steps_short_overview_chooser_and_aside_lists_without_opening() {
     let left = MouseButton::Left;
     for (page, next) in [
@@ -1556,6 +1586,94 @@ fn wheel_steps_updates_but_only_pans_an_open_excerpt() {
 }
 
 #[test]
+fn regular_project_overview_help_tracks_the_painted_toggle_direction() {
+    for (handler, label) in [
+        (ProjectHandler::Director, "Take over"),
+        (ProjectHandler::Owner, "Hand back"),
+    ] {
+        let mut app = populated();
+        authority(&mut app, handler, 1);
+        app.direct.quiet_supported = true;
+        app.direct.quiet_take_supported = true;
+        app.open_project_desk();
+        app.open_project_overview("lead-a".into());
+        assert!(!app.lightweight_overview());
+        app.help = true;
+        let view = paint(&mut app, 54, 28);
+        assert!(
+            view.contains("? · Project Overview")
+                && view
+                    .lines()
+                    .any(|row| row.contains("Space p h") && row.contains(label)),
+            "{view}"
+        );
+        assert!(app.pending.is_none());
+    }
+}
+
+#[test]
+fn raw_project_suffix_cannot_reverse_a_completed_overview_toggle() {
+    use crate::app::TransferCommand;
+    use crate::worker::Work;
+    use demi_protocol::authority::{TransferDisposition, TransferReceipt};
+
+    let mut app = populated();
+    authority(&mut app, ProjectHandler::Director, 0);
+    app.direct.quiet_supported = true;
+    app.direct.quiet_take_supported = true;
+    app.open_project_desk();
+    let lead = AgentId::from("lead-a");
+    app.open_project_overview(lead.clone());
+    let view = paint(&mut app, 40, 22);
+    assert!(view.contains("Space p h Take over"), "{view}");
+    let toggle = |app: &mut App| {
+        for ch in [' ', 'p'] {
+            app.key(key(KeyCode::Char(ch)));
+        }
+        paint(app, 40, 22);
+        app.key(key(KeyCode::Char('h')));
+    };
+    toggle(&mut app);
+    let Some(Work::ProjectTransfer {
+        operation_id,
+        command: TransferCommand::TakeQuiet(p),
+        ..
+    }) = app.pending.take()
+    else {
+        panic!("the full chord must take over the exact Overview project");
+    };
+    assert_eq!(p.lead_id, lead);
+    assert_eq!(p.expected_revision, 0);
+
+    // A legacy terminal can report an auto-repeated `h` as another Press.
+    // The first command completed, and the inverse is now genuinely current.
+    authority(&mut app, ProjectHandler::Owner, 1);
+    let observed = app.project_authority_for(&lead).unwrap();
+    app.direct_transfer_completed(
+        lead.clone(),
+        operation_id.clone(),
+        Ok(TransferReceipt {
+            operation_id,
+            authority: observed,
+            disposition: TransferDisposition::Applied,
+            note_status: None,
+        }),
+    );
+    for _ in 0..3 {
+        let view = paint(&mut app, 40, 22);
+        assert!(view.contains("Space p h Hand back"), "{view}");
+        app.key(key(KeyCode::Char('h')));
+        assert!(app.pending.is_none(), "bare h cannot reverse the transfer");
+    }
+    toggle(&mut app);
+    assert!(matches!(
+        app.pending.as_ref(),
+        Some(Work::ProjectTransfer { command: TransferCommand::HandbackQuiet(p), .. })
+            if p.lead_id == lead && p.expected_revision == 1
+    ));
+}
+
+#[test]
 fn desk_handoff_pointer_intent_is_invalid_after_revision_change_or_resize() {
     let mut app = populated();
     authority(&mut app, ProjectHandler::Director, 0);
@@ -1574,17 +1692,32 @@ fn desk_handoff_pointer_intent_is_invalid_after_revision_change_or_resize() {
     authority(&mut app, ProjectHandler::Owner, 1);
     app.mouse(MouseEventKind::Up(left), target.x, target.y);
     assert!(!app.direct_has_dialog());
-    paint(&mut app, 54, 28);
+    assert!(app.pending.is_none());
+    app.direct.quiet_supported = true;
+    let return_hit = |app: &App| {
+        app.desk
+            .hits
+            .iter()
+            .find(|hit| matches!(hit.action, Action::Handoff(_, HandoffAction::Return(_))))
+            .unwrap()
+            .area
+    };
+    let view = paint(&mut app, 54, 28);
+    let shortcut = "Space p h Hand back";
+    assert!(view.contains(shortcut), "{view}");
+    let target = return_hit(&app);
+    assert_eq!(usize::from(target.width), shortcut.width());
     app.mouse(MouseEventKind::Down(left), target.x, target.y);
     app.terminal_resized();
-    paint(&mut app, 54, 28);
+    paint(&mut app, 40, 22);
     app.mouse(MouseEventKind::Up(left), target.x, target.y);
     assert!(!app.direct_has_dialog());
+    assert!(app.pending.is_none());
+    let target = return_hit(&app);
     app.mouse(MouseEventKind::Down(left), target.x, target.y);
     app.mouse(MouseEventKind::Up(left), target.x, target.y);
+    assert!(!app.direct_has_dialog());
     assert!(
-        app.direct_has_dialog(),
-        "fresh verified gesture still opens review"
+        matches!(app.pending.as_ref(), Some(crate::worker::Work::ProjectTransfer { command: crate::app::TransferCommand::HandbackQuiet(p), .. }) if p.lead_id == AgentId::from("lead-a") && p.director_id == AgentId::from("director") && p.expected_revision == 1)
     );
-    assert!(app.pending.is_none(), "review is not a mutation");
 }

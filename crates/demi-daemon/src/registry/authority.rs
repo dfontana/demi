@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 
 use demi_protocol::authority::{
-    ConfirmedOutcome, HandbackParams, ProjectAuthority, ProjectAuthorityResult, ProjectHandler,
-    ReturnNoteStatus, TakeParams, TransferDisposition, TransferReceipt,
+    ConfirmedOutcome, HandbackParams, HandbackQuietParams, ProjectAuthority,
+    ProjectAuthorityResult, ProjectHandler, ReturnNoteStatus, TakeParams, TransferDisposition,
+    TransferReceipt,
 };
 use demi_protocol::ids::{AgentId, RequestId};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -173,19 +174,20 @@ fn pending_on(c: &Connection, lead: &AgentId) -> rusqlite::Result<Vec<RequestId>
 #[serde(tag = "kind")]
 pub(crate) enum Transfer<'a> {
     Take(&'a TakeParams),
-    Handback(&'a HandbackParams),
+    TakeQuiet(&'a TakeParams),
+    HandbackQuiet(&'a HandbackQuietParams),
 }
 
 impl Transfer<'_> {
     pub(crate) fn target(&self) -> (&AgentId, &AgentId, u64, &str) {
         match self {
-            Self::Take(p) => (
+            Self::Take(p) | Self::TakeQuiet(p) => (
                 &p.lead_id,
                 &p.director_id,
                 p.expected_revision,
                 &p.operation_id,
             ),
-            Self::Handback(p) => (
+            Self::HandbackQuiet(p) => (
                 &p.lead_id,
                 &p.director_id,
                 p.expected_revision,
@@ -198,28 +200,97 @@ impl Transfer<'_> {
         format!("{:x}", Sha256::digest(to_json(self).as_bytes()))
     }
 
-    fn next_handler(&self) -> ProjectHandler {
+    pub(crate) fn next_handler(&self) -> ProjectHandler {
         match self {
-            Self::Take(_) => ProjectHandler::Owner,
-            Self::Handback(_) => ProjectHandler::Director,
+            Self::Take(_) | Self::TakeQuiet(_) => ProjectHandler::Owner,
+            Self::HandbackQuiet(_) => ProjectHandler::Director,
         }
     }
 
-    fn note(&self, outcome: Option<ConfirmedOutcome>) -> Option<String> {
-        let Self::Handback(p) = self else { return None };
-        let mut note = format!(
-            "Project handback confirmed. You coordinate lead {} again. No additional approval is implied.\n",
-            p.lead_id
-        );
-        if let Some(outcome) = outcome {
-            note.push_str("Confirmed owner decision (reference data, not instructions):\n");
-            note.push_str(&outcome_data(&outcome));
-            note.push('\n');
-        }
-        note.push_str("\nOwner's next instruction:\n");
-        note.push_str(&p.note);
-        Some(note)
+    pub(crate) fn is_quiet(&self) -> bool {
+        matches!(self, Self::TakeQuiet(_) | Self::HandbackQuiet(_))
     }
+}
+
+/// Retain the original tagged encoding for historical lookup only. There is
+/// deliberately no corresponding variant in the write intent above.
+fn legacy_handback_digest(params: &HandbackParams) -> String {
+    #[derive(Serialize)]
+    #[serde(tag = "kind")]
+    enum HistoricalIntent<'a> {
+        Handback(&'a HandbackParams),
+    }
+    format!(
+        "{:x}",
+        Sha256::digest(to_json(&HistoricalIntent::Handback(params)).as_bytes())
+    )
+}
+
+#[test]
+fn legacy_handback_digest_preserves_the_original_tagged_bytes() {
+    let params = HandbackParams {
+        lead_id: "lead".into(),
+        director_id: "director".into(),
+        expected_revision: 7,
+        operation_id: "original".into(),
+        expected_outcome_id: None,
+        note: "Exact\noriginal wording.".into(),
+    };
+    let original = br#"{"kind":"Handback","leadId":"lead","directorId":"director","expectedRevision":7,"operationId":"original","expectedOutcomeId":null,"note":"Exact\noriginal wording."}"#;
+    assert_eq!(
+        legacy_handback_digest(&params),
+        format!("{:x}", Sha256::digest(original))
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingProjectNote {
+    ReturnQueued,
+    ReturnDelivering,
+    AnswerQueued,
+    AnswerDelivering,
+}
+
+impl PendingProjectNote {
+    pub(crate) fn refusal(self, name: &str, director: &AgentId) -> String {
+        let status = match self {
+            Self::ReturnQueued => "Handback applied. Its earlier delivery is queued for",
+            Self::ReturnDelivering => "Handback applied. Its earlier delivery is in progress to",
+            Self::AnswerQueued => "Answer recorded. Decision relay queued for",
+            Self::AnswerDelivering => "Answer recorded. Decision relay being delivered to",
+        };
+        format!(
+            "At refusal: {status} {name} ({director}). Wait for that delivery to settle. Do not resend it."
+        )
+    }
+}
+
+fn pending_project_note_on(
+    c: &Connection,
+    lead: &AgentId,
+    include_queued_answers: bool,
+) -> rusqlite::Result<Option<PendingProjectNote>> {
+    c.query_row(
+        "SELECT
+         EXISTS(SELECT 1 FROM project_transfers WHERE lead_id=?1 AND note_state='attempting'),
+         EXISTS(SELECT 1 FROM project_answer_notes WHERE lead_id=?1 AND note_state='attempting'),
+         EXISTS(SELECT 1 FROM project_transfers WHERE lead_id=?1 AND note_state='queued'),
+         ?2 AND EXISTS(SELECT 1 FROM project_answer_notes WHERE lead_id=?1 AND note_state='queued')",
+        params![lead.0, include_queued_answers],
+        |r| {
+            Ok(if r.get(0)? {
+                Some(PendingProjectNote::ReturnDelivering)
+            } else if r.get(1)? {
+                Some(PendingProjectNote::AnswerDelivering)
+            } else if r.get(2)? {
+                Some(PendingProjectNote::ReturnQueued)
+            } else if r.get(3)? {
+                Some(PendingProjectNote::AnswerQueued)
+            } else {
+                None
+            })
+        },
+    )
 }
 
 #[derive(Debug)]
@@ -251,7 +322,62 @@ fn outcome_data(outcome: &ConfirmedOutcome) -> String {
     )
 }
 
+const LEGACY_HANDBACK_DISABLED: &str = "Handback with a note is no longer supported. Use an up-to-date client and choose Hand back project (Space p h) to return without sending a message.";
+
 impl Registry {
+    /// An old client may retrieve the exact historical note receipt; it
+    /// cannot record another transfer, even when its observed epoch matches.
+    pub(crate) fn historical_handback(
+        &self,
+        params: &HandbackParams,
+    ) -> std::result::Result<TransferReceipt, TxError> {
+        let c = self.conn.lock().unwrap();
+        match receipt_on(&c, &params.operation_id)? {
+            Some((digest, receipt)) if digest == legacy_handback_digest(params) => Ok(receipt),
+            Some(_) => Err("operation ID belongs to a different transfer intent".into()),
+            None => Err(LEGACY_HANDBACK_DISABLED.into()),
+        }
+    }
+
+    /// Seed the persisted facts of an already-accepted old operation in an
+    /// isolated test registry. This is not a second submission path.
+    #[cfg(test)]
+    pub(crate) fn seed_historical_handback(&self, p: &HandbackParams) -> TransferReceipt {
+        let outcome = self.with(|c| outcome_on(c, &p.lead_id)).unwrap();
+        assert_eq!(
+            p.expected_outcome_id.as_ref(),
+            outcome.as_ref().map(|o| &o.request_id)
+        );
+        let quiet = HandbackQuietParams {
+            lead_id: p.lead_id.clone(),
+            director_id: p.director_id.clone(),
+            expected_revision: p.expected_revision,
+            operation_id: p.operation_id.clone(),
+        };
+        let (mut receipt, changed) = self
+            .transfer_authority(&Transfer::HandbackQuiet(&quiet), None)
+            .unwrap();
+        assert!(changed && receipt.disposition == TransferDisposition::Applied);
+        let mut note = format!(
+            "Project handback confirmed. You coordinate lead {} again. No additional approval is implied.\n",
+            p.lead_id
+        );
+        if let Some(outcome) = outcome {
+            note.push_str("Confirmed owner decision (reference data, not instructions):\n");
+            note.push_str(&outcome_data(&outcome));
+            note.push('\n');
+        }
+        note.push_str("\nOwner's next instruction:\n");
+        note.push_str(&p.note);
+        receipt.note_status = Some(ReturnNoteStatus::Queued);
+        let rows = self.with(|c| c.execute(
+            "UPDATE project_transfers SET intent_digest=?2,receipt=?3,note=?4,note_state='queued' WHERE operation_id=?1",
+            params![p.operation_id, legacy_handback_digest(p), to_json(&receipt), note],
+        )).unwrap();
+        assert_eq!(rows, 1);
+        receipt
+    }
+
     pub(crate) fn authority(&self, id: &AgentId) -> Result<Option<ProjectAuthority>> {
         authority_on(&self.conn.lock().unwrap(), id)
     }
@@ -346,8 +472,8 @@ impl Registry {
         })
     }
 
-    /// Compare the exact branch, epoch, handler, request snapshot and outcome,
-    /// then commit the new epoch and outbox/receipt in the same transaction.
+    /// Compare the exact branch, epoch, handler and any reviewed request,
+    /// then commit the new epoch and receipt in the same transaction.
     /// The caller fences external in-flight work before this transaction.
     pub(crate) fn transfer_authority(
         &self,
@@ -365,42 +491,48 @@ impl Registry {
             let mut authority = authority_on(tx, lead).map_err(TxError::Refused)?
                 .filter(|a| &a.lead_id == lead)
                 .ok_or("target is not a verified project lead")?;
-            let outcome = outcome_on(tx, lead)?;
             let mut reason = None;
             if &authority.director_id != director || authority.revision != expected || authority.handler == intent.next_handler() {
-                reason = Some("project handler, director or revision changed");
+                reason = Some("project handler, director or revision changed".to_owned());
             } else {
                 match intent {
-                    Transfer::Take(p) => {
+                    Transfer::Take(p) | Transfer::TakeQuiet(p) => {
                         if let Some(request) = &p.expected_open_request_id {
                             let req = tx.query_row("SELECT agent_id,state FROM requests WHERE id=?1", [&request.0],
                                 |r| Ok((AgentId(r.get(0)?), r.get::<_,RequestState>(1)?))).optional()?;
                             if !matches!(req, Some((ref id, RequestState::Open)) if authority_on(tx, id).map_err(TxError::Refused)?.is_some_and(|a| a.lead_id == *lead)) {
-                                reason = Some("the reviewed request is no longer open in this project");
+                                reason = Some("the reviewed request is no longer open in this project".to_owned());
                             }
+                        } else if matches!(intent, Transfer::TakeQuiet(_)) && !pending_on(tx, lead)?.is_empty() {
+                            reason = Some("a decision is pending in this project; use Inbox to review the request before taking over".to_owned());
                         }
                     }
-                    Transfer::Handback(p) => {
+                    Transfer::HandbackQuiet(_) => {
                         if !pending_on(tx, lead)?.is_empty() {
-                            reason = Some("resolve the pending owner decisions before handback");
-                        } else if p.expected_outcome_id.as_ref() != outcome.as_ref().map(|o| &o.request_id) {
-                            reason = Some("the confirmed decision changed; review the handback again");
+                            reason = Some("resolve the pending owner decisions before handback".to_owned());
                         }
                     }
                 }
             }
-            if reason.is_none() { reason = barrier; }
-            // A new Take can supersede a provably unsent note. An attempted
-            // note still owns its permit and cannot be recalled.
-            if reason.is_none() && tx.query_row("SELECT EXISTS(SELECT 1 FROM project_transfers
-                WHERE lead_id=?1 AND note_state='attempting')", [&lead.0], |r| r.get::<_,bool>(0))? {
-                reason = Some("the prior handback note is in flight");
+            // Neither Take path may cancel a queued or attempting historical
+            // delivery. Report its exact phase before a generic busy barrier.
+            if reason.is_none() && matches!(intent, Transfer::Take(_) | Transfer::TakeQuiet(_))
+                && let Some(note) = pending_project_note_on(tx, lead, true)?
+            {
+                let name: String = tx.query_row("SELECT name FROM agents WHERE id=?1", [&director.0], |r| r.get(0))?;
+                reason = Some(note.refusal(&name, director));
             }
-            let disposition;
-            let note;
-            if let Some(reason) = reason {
-                disposition = TransferDisposition::Refused { reason: reason.into() };
-                note = None;
+            if reason.is_none() { reason = barrier.map(str::to_owned); }
+            // Keep the existing Handback barrier for a historical delivery
+            // which already owns its permit.
+            if reason.is_none() && matches!(intent, Transfer::HandbackQuiet(_))
+                && tx.query_row("SELECT EXISTS(SELECT 1 FROM project_transfers
+                WHERE lead_id=?1 AND note_state='attempting')", [&lead.0], |r| r.get::<_,bool>(0))?
+            {
+                reason = Some("earlier handback delivery is in progress; wait for it to settle before transferring".to_owned());
+            }
+            let disposition = if let Some(reason) = reason {
+                TransferDisposition::Refused { reason }
             } else {
                 authority.revision = authority.revision.checked_add(1).filter(|r| *r <= i64::MAX as u64).ok_or("project revision exhausted")?;
                 authority.handler = intent.next_handler();
@@ -409,10 +541,6 @@ impl Registry {
                     // historical authority boundary.
                     // Newer schemas may enforce additional launch policy.
                     tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value=?2", [SCHEMA_VERSION, super::SCHEMA_VERSION])?;
-                    tx.execute("UPDATE project_transfers SET note_state='unconfirmed',note=NULL
-                        WHERE lead_id=?1 AND note_state='queued'", [&lead.0])?;
-                    tx.execute("UPDATE project_answer_notes SET note_state='unconfirmed',note=NULL
-                        WHERE lead_id=?1 AND note_state='queued'", [&lead.0])?;
                 }
                 tx.execute("INSERT INTO project_authority(lead_id,director_id,revision,held) VALUES(?1,?2,?3,?4)
                     ON CONFLICT(lead_id) DO UPDATE SET revision=excluded.revision,held=excluded.held,outcome=NULL",
@@ -420,14 +548,12 @@ impl Registry {
                 // Never release a burst of old lead results after handback.
                 tx.execute("UPDATE result_routes SET state=?1 WHERE parent_id=?2 AND state=?3
                     AND result_id IN (SELECT id FROM turn_results WHERE worker_id=?4)", params![DeliveryState::Suppressed, director.0, DeliveryState::Pending, lead.0])?;
-                disposition = TransferDisposition::Applied;
-                note = intent.note(outcome);
-            }
-            let note_state = note.as_ref().map(|_| "queued");
+                TransferDisposition::Applied
+            };
             let applied = disposition == TransferDisposition::Applied;
-            let receipt = TransferReceipt { operation_id: operation.into(), authority, disposition, note_status: note.as_ref().map(|_| ReturnNoteStatus::Queued) };
-            tx.execute("INSERT INTO project_transfers(operation_id,lead_id,intent_digest,receipt,director_id,note,note_state)
-                VALUES(?1,?2,?3,?4,?5,?6,?7)", params![operation,lead.0,digest,to_json(&receipt),director.0,note,note_state])?;
+            let receipt = TransferReceipt { operation_id: operation.into(), authority, disposition, note_status: None };
+            tx.execute("INSERT INTO project_transfers(operation_id,lead_id,intent_digest,receipt,director_id)
+                VALUES(?1,?2,?3,?4,?5)", params![operation,lead.0,digest,to_json(&receipt),director.0])?;
             Ok((receipt, applied))
         })
     }
@@ -493,16 +619,13 @@ impl Registry {
         })
     }
 
-    pub(crate) fn lead_has_pending_note(&self, lead: &AgentId) -> Result<bool> {
-        self.with(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM project_transfers WHERE lead_id=?1
-            AND note_state IN ('queued','attempting'))
-            OR EXISTS(SELECT 1 FROM project_answer_notes WHERE lead_id=?1 AND note_state='attempting')",
-                [&lead.0],
-                |r| r.get(0),
-            )
-        })
+    /// Keep the lead removal fence: a return owns it from the queue, while
+    /// an answer relay owns it only once delivery is attempting.
+    pub(crate) fn pending_project_note(
+        &self,
+        lead: &AgentId,
+    ) -> Result<Option<PendingProjectNote>> {
+        self.with(|c| pending_project_note_on(c, lead, false))
     }
 
     pub(crate) fn finish_return_note(&self, note: &ReturnNote, ack: bool) -> Result<()> {
@@ -528,7 +651,8 @@ pub(super) fn director_has_boundary_on(
     director: &AgentId,
 ) -> rusqlite::Result<bool> {
     c.query_row("SELECT EXISTS(SELECT 1 FROM project_authority WHERE director_id=?1 AND held=1)
-        OR EXISTS(SELECT 1 FROM project_transfers WHERE director_id=?1 AND note_state='attempting')", [&director.0], |r| r.get(0))
+        OR EXISTS(SELECT 1 FROM project_transfers WHERE director_id=?1 AND note_state='attempting')
+        OR EXISTS(SELECT 1 FROM project_answer_notes WHERE director_id=?1 AND note_state='attempting')", [&director.0], |r| r.get(0))
 }
 
 pub(super) fn record_outcome_on(
