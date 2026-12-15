@@ -1260,7 +1260,11 @@ fn set_aside_chord_updates_only_the_exact_local_filter() {
         assert_eq!(app.desk.aside, HashSet::from(["lead-a".into()]));
         assert_eq!(app.desk.page(), Some(&Page::Projects));
         assert_eq!(app.desk.selected(), Some(&RowId::Aside));
-        assert!(paint(&mut app, width, height).contains("Set aside"));
+        let shown = paint(&mut app, width, height);
+        assert!(
+            shown.contains("Set aside") && shown.contains("hidden · Enter open"),
+            "{shown}"
+        );
         app.key(KeyEvent::new_with_kind(
             KeyCode::Char('s'),
             KeyModifiers::NONE,

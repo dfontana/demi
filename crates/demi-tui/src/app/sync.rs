@@ -1,4 +1,6 @@
-use super::host::{ActionOutput, OperationError, OperationResult, Snapshot, Subscription};
+use super::host::{
+    ActionOutput, DeskWrite, OperationError, OperationResult, Snapshot, Subscription,
+};
 use super::message::{RecoveryOrigin, Severity};
 use super::text::session_summary;
 use super::tree::lifecycle_name;
@@ -155,6 +157,18 @@ impl App {
                 ProgressOwner::Dialog(ProgressDialog::Remove(id.clone())),
                 format!("Deleting {}…", name(id)),
             ),
+            Work::DeskWrite(DeskWrite::RenameProject(params)) => (
+                ProgressOwner::Pane,
+                format!("Project rename · {}", name(&params.lead_id)),
+            ),
+            Work::DeskWrite(DeskWrite::RenameTopic(params)) => (
+                ProgressOwner::Pane,
+                format!("Discussion rename · {}", params.title),
+            ),
+            Work::DeskWrite(DeskWrite::Create(params)) => (
+                ProgressOwner::Pane,
+                format!("Discussion creation · {}", params.title),
+            ),
             Work::Interrupt(id) => (ProgressOwner::Pane, format!("Interrupting {}…", name(id))),
             Work::Tree(job) => (ProgressOwner::Pane, job.label()),
             Work::Dequeue(id) => (
@@ -240,14 +254,17 @@ impl App {
         })
     }
 
-    pub(super) fn exit_pending_operation(&self) -> Option<String> {
-        let mut operations = self.operation_progress();
-        // More than one receipt path can be active; keep this choice stable.
-        operations.sort_by(|a, b| a.text.cmp(&b.text));
-        operations
+    pub(super) fn exit_pending_operation(&self) -> Option<(String, bool)> {
+        let safe = super::board::safe_inline;
+        if let Some(progress) = self.mutation_progress.as_ref().filter(|p| p.exit_risk) {
+            return Some((safe(&progress.text), self.pending.is_some()));
+        }
+        // More than one detached receipt path can be active; keep this choice stable.
+        self.operation_progress()
             .into_iter()
-            .find(|p| p.exit_risk)
-            .map(|p| super::board::safe_inline(&p.text))
+            .filter(|p| p.exit_risk)
+            .map(|p| (safe(&p.text), false))
+            .min()
     }
 
     pub(super) fn pending_submission_notice(&mut self) {

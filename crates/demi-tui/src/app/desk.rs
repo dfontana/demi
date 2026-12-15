@@ -779,7 +779,7 @@ impl App {
                 RowId::Aside,
                 "Set aside",
                 aside.to_string(),
-                format!("{hidden} hidden · work continues · Enter open"),
+                format!("{hidden} hidden · Enter open · work runs"),
             ));
         }
         if !choose && !shelf && self.director_topics_available() {

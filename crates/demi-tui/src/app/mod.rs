@@ -953,7 +953,7 @@ fn selection_endpoint(rect: Rect, rows: usize, x: u16, y: u16) -> (usize, usize)
 }
 
 enum ConfirmationKind {
-    Quit(operations::ExitPlan),
+    Quit(Box<operations::ExitPlan>),
     Agent(operations::AgentPlan),
     Tree(tree_ops::TreeJob),
 }

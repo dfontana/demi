@@ -15,7 +15,7 @@ use ratatui::{
 
 use super::board::safe_inline;
 use super::direct::TransferExitState;
-use super::host::{DeskWrite, HostAction};
+use super::host::HostAction;
 use super::message::{RecoveryOrigin, Severity};
 use super::tree::lifecycle_name;
 use super::{
@@ -114,8 +114,7 @@ pub(super) struct ExitPlan {
     handback_notes: Vec<AgentId>,
     transfers: Vec<(AgentId, String, TransferExitState)>,
     attach: Option<(AgentId, String, AttachPhase)>,
-    operation: Option<String>,
-    queued_desk_change: Option<&'static str>,
+    operation: Option<(String, bool)>,
 }
 
 impl ExitPlan {
@@ -133,7 +132,6 @@ impl ExitPlan {
             || !self.transfers.is_empty()
             || self.attach.is_some()
             || self.operation.is_some()
-            || self.queued_desk_change.is_some()
     }
 
     fn lines(&self, width: usize) -> Vec<String> {
@@ -208,17 +206,13 @@ impl ExitPlan {
             ));
             lines.push("If committed: see lead Overview.".into());
         }
-        if self.review_notes > 0 {
-            lines.push(format!(
-                "{} staged review draft(s) will be lost.",
-                self.review_notes
-            ));
-        }
-        if !self.handback_notes.is_empty() {
-            lines.push(format!(
-                "Handback note drafts lost: {}.",
-                self.handback_notes.len()
-            ));
+        match (self.review_notes, self.handback_notes.len()) {
+            (0, 0) => {}
+            (review, 0) => lines.push(format!("Review note drafts lost: {review}.")),
+            (0, handback) => lines.push(format!("Handback note drafts lost: {handback}.")),
+            (review, handback) => {
+                lines.push(format!("Notes lost: {review} review, {handback} handback."))
+            }
         }
         let count = |state| {
             self.transfers
@@ -236,26 +230,35 @@ impl ExitPlan {
             lines.push(format!(
                 "Transfers: {submitted} pending, {unconfirmed} unconfirmed."
             ));
-            lines.push("Quit does not cancel these transfers.".into());
-            lines.push("Quit loses the local check IDs.".into());
+            lines.push("Local check IDs lost; no cancellation.".into());
         }
         if let Some((_, name, phase)) = &self.attach {
-            let consequence = match phase {
-                AttachPhase::Queued => "queued locally; quit drops the unsent request",
-                AttachPhase::Waiting => "handoff unconfirmed; quit does not cancel the request",
-                AttachPhase::Ready => "handback unconfirmed; quit does not reclaim the writer",
+            let (state, consequence) = match phase {
+                AttachPhase::Queued => ("queued locally", "Quit drops the unsent request."),
+                AttachPhase::Waiting => {
+                    ("handoff unconfirmed", "Quit does not cancel the request.")
+                }
+                AttachPhase::Ready => ("handback unconfirmed", "Quit does not reclaim the writer."),
             };
-            lines.push(format!(
-                "Attach to {}: {consequence}.",
-                exit_label(safe_inline(name), width / 2)
-            ));
+            let name = exit_label(
+                safe_inline(name),
+                width.saturating_sub("Attach to : .".len() + state.len()),
+            );
+            lines.push(format!("Attach to {name}: {state}."));
+            lines.push(consequence.into());
         }
-        if let Some(change) = self.queued_desk_change {
-            lines.push(format!("Unsent {change} will be dropped."));
-        }
-        if let Some(operation) = &self.operation {
-            lines.push(exit_label(format!("Operation pending: {operation}"), width));
-            lines.push("Local receipt lost; quit won't cancel.".into());
+        if let Some((operation, queued)) = &self.operation {
+            let prefix = if *queued {
+                "Unsent"
+            } else {
+                "Awaiting receipt"
+            };
+            lines.push(exit_label(format!("{prefix}: {operation}"), width));
+            lines.push(if *queued {
+                "This command will be dropped.".into()
+            } else {
+                "Local receipt lost; quit won't cancel.".into()
+            });
         }
         lines
     }
@@ -540,19 +543,13 @@ impl App {
                 ))
             }),
             operation: self.exit_pending_operation(),
-            queued_desk_change: match self.pending {
-                Some(Work::DeskWrite(DeskWrite::Create(_))) => Some("discussion creation"),
-                Some(Work::DeskWrite(DeskWrite::RenameTopic(_))) => Some("discussion rename"),
-                Some(Work::DeskWrite(DeskWrite::RenameProject(_))) => Some("project rename"),
-                _ => None,
-            },
         }
     }
 
     pub(super) fn request_quit(&mut self) {
         let plan = self.exit_plan();
         if plan.needs_review() {
-            self.open_operation_review(ConfirmationKind::Quit(plan));
+            self.open_operation_review(ConfirmationKind::Quit(Box::new(plan)));
         } else {
             self.quit = true;
         }
@@ -578,9 +575,9 @@ impl App {
                 if !current.needs_review() {
                     self.cancel_confirmation();
                     self.notice(Severity::Info, "Nothing local at risk now; Space q quits.");
-                } else if *previous != current {
+                } else if previous.as_ref() != &current {
                     self.quit_confirmation =
-                        Some(Confirmation::new(ConfirmationKind::Quit(current)));
+                        Some(Confirmation::new(ConfirmationKind::Quit(Box::new(current))));
                     self.dirty = true;
                 }
                 return;
@@ -845,9 +842,16 @@ mod tests {
             scoped_drafts: vec![("topic".into(), long.clone())],
             topic_checks: vec!["topic-op".into()],
             answer_checks: vec!["request".into()],
-            catalogue_checks: Vec::new(),
+            catalogue_checks: vec![(lead.clone(), 2)],
             project_create_checks: vec![(lead.clone(), "project-op".into())],
-            held_recovery_checks: Vec::new(),
+            held_recovery_checks: vec![demi_protocol::project::ProjectRecoverHeldParams {
+                id: lead.clone(),
+                authority: demi_protocol::authority::AuthorityFence {
+                    lead_id: lead.clone(),
+                    revision: 4,
+                },
+                expected_held_recovery: "batch".into(),
+            }],
             review_notes: 8,
             handback_notes: vec![lead.clone()],
             transfers: [
@@ -860,8 +864,7 @@ mod tests {
             .map(|(i, state)| (AgentId(format!("lead-{i}")), format!("op-{i}"), state))
             .collect(),
             attach: Some((lead.clone(), long.clone(), AttachPhase::Ready)),
-            operation: Some(long),
-            queued_desk_change: None,
+            operation: Some((long, true)),
         };
         let lines = plan.lines(40);
         assert!(
@@ -878,12 +881,12 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("quit does not reclaim the writer"))
+                .any(|l| l.contains("Quit does not reclaim the writer"))
         );
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("Quit loses the local check IDs"))
+                .any(|l| l.contains("Local check IDs lost; no cancellation"))
         );
         let rows = lines
             .into_iter()
@@ -894,7 +897,8 @@ mod tests {
     }
 
     #[test]
-    fn quit_warns_if_a_confirmed_project_rename_is_still_queued_locally() {
+    fn quit_warns_about_queued_or_unsettled_project_rename_until_receipt() {
+        use crate::app::host::DeskWrite;
         let mut app = app();
         app.queue(Work::DeskWrite(DeskWrite::RenameProject(
             demi_protocol::project::ProjectRenameParams {
@@ -910,12 +914,38 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l == "Unsent project rename will be dropped.")
+                .any(|l| l.starts_with("Unsent: Project rename"))
         );
-        assert!(matches!(
-            app.pending,
-            Some(Work::DeskWrite(DeskWrite::RenameProject(_)))
-        ));
+        let (events, _rx) = mpsc::channel();
+        let worker = Worker::start(FakeHost {
+            events,
+            send_gate: Default::default(),
+            subscribe_gate: None,
+            send_error: None,
+        })
+        .unwrap();
+        app.pump(&worker);
+        assert!(app.pending.is_none() && app.mutation_pending());
+        app.refresh_confirmation();
+        let (_, lines) = app.operation_review_text(40).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("Awaiting receipt: Project rename"))
+        );
+        app.complete(
+            worker
+                .replies
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+        );
+        app.refresh_confirmation();
+        assert!(
+            !app.quit && app.quit_confirmation.is_none(),
+            "settlement doesn't auto-quit"
+        );
+        app.request_quit();
+        assert!(app.quit && app.quit_confirmation.is_none());
     }
 
     #[test]

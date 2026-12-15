@@ -600,7 +600,7 @@ fn quit_counts_staged_notes_and_exact_transfer_even_after_dispatch_progress_ends
             display.contains("Transfers: 1 pending, 0 unconfirmed."),
             "{w}×{h}: {display}"
         );
-        assert!(display.contains("Quit does not cancel these transfers."));
+        assert!(display.contains("Local check IDs lost; no cancellation."));
         assert!(display.contains("q quit TUI"));
         assert!(!display.contains("secret staged handback note"));
     }
