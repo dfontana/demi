@@ -1640,11 +1640,11 @@ fn inbox_close_freezes_its_draft_and_external_editor_redraws_after_switching() {
         .expect("ordinary composer draft row before opening Inbox");
     terminal.send(b" i");
     terminal.wait_for(
-        "Inbox owns the entire pane and identifies the held chat draft",
+        "Inbox owns the entire pane without a chat draft footer",
         WAIT,
         |t| {
             t.shown("Enter review")
-                && t.shown("Draft held · w1")
+                && !t.shown("Draft held · w1")
                 && !t.shown("ordinary prompt draft")
                 && !addressed(t, "w1")
         },
@@ -1670,7 +1670,7 @@ fn inbox_close_freezes_its_draft_and_external_editor_redraws_after_switching() {
     terminal.wait_for("first request form", Duration::from_secs(8), |t| {
         t.shown("Compose reply A")
             && t.shown("From w1 · A")
-            && t.shown("Draft held · w1")
+            && !t.shown("Draft held · w1")
             && !t.shown("ordinary prompt draft")
     });
     terminal.key(b"\x1b[27u\x1b[27u");
@@ -1680,7 +1680,7 @@ fn inbox_close_freezes_its_draft_and_external_editor_redraws_after_switching() {
         |t| {
             t.shown("Inbox")
                 && t.shown("Compose reply B")
-                && t.shown("Draft held · w1")
+                && !t.shown("Draft held · w1")
                 && !t.shown("ordinary prompt draft")
         },
     );
@@ -1688,11 +1688,19 @@ fn inbox_close_freezes_its_draft_and_external_editor_redraws_after_switching() {
     // or restore stale chat focus. Esc returns to the exact chat and draft.
     let click_prompt = format!("\x1b[<0;3;{}M\x1b[<0;3;{}m", prompt_row + 1, prompt_row + 1);
     terminal.key(click_prompt.as_bytes());
-    assert!(terminal.shown("Draft held · w1") && !addressed(&terminal, "w1"));
+    assert!(
+        terminal.shown("Inbox")
+            && !terminal.shown("Draft held · w1")
+            && !addressed(&terminal, "w1")
+    );
     assert!(peer.sent().is_empty() && peer.responses().is_empty());
     terminal.send(pty::ESC);
     terminal.wait_for("Esc restores the exact ordinary chat draft", WAIT, |t| {
-        addressed(t, "w1") && t.shown("ordinary prompt draft") && !t.shown("Compose reply A")
+        addressed(t, "w1")
+            && t.screen_rows()
+                .iter()
+                .any(|row| row.trim_end() == "ordinary prompt draft")
+            && !t.shown("Compose reply A")
     });
     terminal.send(b" i");
     wait_shown(&mut terminal, "Inbox");
@@ -1723,7 +1731,7 @@ fn inbox_close_freezes_its_draft_and_external_editor_redraws_after_switching() {
         |t| {
             t.shown("Already answered")
                 && t.shown("default-A DRAFT FOR A")
-                && t.shown("Draft held · w1")
+                && !t.shown("Draft held · w1")
                 && !t.shown("ordinary prompt draft")
                 && !t.shown("Compose reply B")
         },
@@ -1938,7 +1946,7 @@ fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
     terminal.wait_for("General selected on Desk", WAIT, |t| {
         t.shown("Project desk") && desk_selected(t, "General")
     });
-    assert!(terminal.shown("Draft held · General"));
+    assert!(!terminal.shown("Draft held · General") && !terminal.shown("draft-under-chooser"));
     let general_y = terminal
         .screen_rows()
         .iter()
@@ -1955,7 +1963,7 @@ fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
     let on_desk = |t: &TuiPty, title: &str| {
         desk_selected(t, title)
             && t.shown("Project desk")
-            && t.shown("Draft held · General")
+            && !t.shown("Draft held · General")
             && t.screen_rows()[0].trim_start().starts_with("w1 ▾")
     };
     terminal.send(wheel(65, y).as_bytes());
@@ -1965,7 +1973,7 @@ fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
     let child_y = terminal
         .screen_rows()
         .iter()
-        .position(|row| row.starts_with("› child-00 "))
+        .position(|row| row.starts_with("›   child-00 "))
         .unwrap()
         + 1;
     terminal.send(format!("\x1b[<0;10;{child_y}M").as_bytes());
@@ -1978,7 +1986,7 @@ fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
         on_desk(&terminal, "child-01"),
         "release must not open or reselect"
     );
-    for i in 2..=10 {
+    for i in 2..=12 {
         terminal.send(wheel(65, y).as_bytes());
         let title = format!("child-{i:02}");
         terminal.wait_for(&format!("single wheel step to {title}"), WAIT, |t| {
@@ -1991,15 +1999,15 @@ fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
     );
     terminal.send(wheel(64, y).as_bytes());
     terminal.wait_for("one step back with highlight still visible", WAIT, |t| {
-        on_desk(t, "child-09")
+        on_desk(t, "child-11")
     });
     terminal.send(b"\r");
-    wait_shown(&mut terminal, "child-09 / Overview");
+    wait_shown(&mut terminal, "child-11 / Overview");
     assert!(terminal.screen_rows()[0].trim_start().starts_with("w1 ▾"));
     wait_shown(&mut terminal, "l lead");
     terminal.send(b"l");
     terminal.wait_for("explicit look opens the highlighted lead chat", WAIT, |t| {
-        addressed(t, "child-09")
+        addressed(t, "child-11")
     });
     assert!(!terminal.shown("Project desk") && !terminal.shown("draft-under-chooser"));
     assert!(peer.sent().is_empty() && peer.responses().is_empty());
@@ -2023,7 +2031,7 @@ fn desk_wheel_moves_the_highlight_when_all_projects_fit() {
     terminal.send(wheel(65).as_bytes());
     terminal.wait_for("wheel highlights only the next Desk row", WAIT, |t| {
         desk_selected(t, "solo")
-            && t.shown("Draft held · General")
+            && !t.shown("Draft held · General")
             && t.screen_rows()[0].trim_start().starts_with("w1 ▾")
     });
     assert!(
@@ -2037,12 +2045,16 @@ fn desk_wheel_moves_the_highlight_when_all_projects_fit() {
         |t| {
             t.shown("Project desk")
                 && desk_selected(t, "General")
-                && t.shown("Draft held · General")
+                && !t.shown("Draft held · General")
         },
     );
     terminal.send(pty::ESC);
     terminal.wait_for("Esc restores the exact draft", WAIT, |t| {
-        addressed(t, "w1") && t.shown("held-draft") && !t.shown("Project desk")
+        addressed(t, "w1")
+            && t.screen_rows()
+                .iter()
+                .any(|row| row.trim_end() == "held-draft")
+            && !t.shown("Project desk")
     });
     assert!(peer.sent().is_empty() && peer.responses().is_empty());
     quit_case(&world, &mut terminal);

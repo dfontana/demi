@@ -73,14 +73,20 @@ fn desk_page(tui: &TuiPty, title: &str) -> bool {
     })
 }
 
-fn desk_row(line: &str) -> Option<(bool, &str, &str)> {
-    let (selected, label) = if let Some(label) = line.strip_prefix("› ") {
+fn desk_row(line: &str, projects: bool) -> Option<(bool, &str, &str)> {
+    let (selected, mut label) = if let Some(label) = line.strip_prefix("› ") {
         (true, label)
     } else {
         (false, line.strip_prefix("  ")?)
     };
-    // Selectable titles have a two-column layout. Their indented detail
-    // lines, the navigation bar and held draft text are not rows.
+    // Only the compact project list reserves a blank disclosure slot for a
+    // leaf. Indented descendant guides are not top-level project rows.
+    if projects && let Some(leaf) = label.strip_prefix("  ") {
+        if leaf.starts_with(['│', '├', '└']) {
+            return None;
+        }
+        label = leaf;
+    }
     if label.starts_with(' ') {
         return None;
     }
@@ -94,7 +100,10 @@ fn desk_row(line: &str) -> Option<(bool, &str, &str)> {
 }
 
 fn visible_desk_rows<'a>(page: &str, lines: &'a [String]) -> Vec<(bool, &'a str, &'a str)> {
-    let mut rows: Vec<_> = lines.iter().filter_map(|line| desk_row(line)).collect();
+    let mut rows: Vec<_> = lines
+        .iter()
+        .filter_map(|line| desk_row(line, page == DESK))
+        .collect();
     if page != DESK {
         return rows;
     }
@@ -167,7 +176,7 @@ fn updates_acknowledges_one_visible_item_and_advances_through_exact_excerpts() {
     let selected = |t: &TuiPty, name| {
         t.screen_rows()
             .iter()
-            .filter_map(|line| desk_row(line))
+            .filter_map(|line| desk_row(line, false))
             .any(|(on, label, status)| on && label == name && status == "Progress · turn 1")
     };
     tui.wait_for(

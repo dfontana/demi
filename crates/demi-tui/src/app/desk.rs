@@ -771,14 +771,14 @@ impl App {
                 continue;
             }
             let name = self.desk_agent_label(&row.id, 24);
-            let disclosure = if !choose && !shelf && last_child.contains_key(&lead) {
-                if self.desk.expanded.contains(&lead) {
-                    "▾ "
-                } else {
-                    "▸ "
-                }
-            } else {
+            let disclosure = if choose || shelf {
                 ""
+            } else if !last_child.contains_key(&lead) {
+                "  "
+            } else if self.desk.expanded.contains(&lead) {
+                "▾ "
+            } else {
+                "▸ "
             };
             let needs = self.desk_branch_needs_owner(root, &lead);
             let update = self.desk_latest_update(&lead);
@@ -1477,9 +1477,6 @@ impl App {
             surface::draw_row(frame, deck, Line::from(spans));
         }
         let foot_height = u16::from(area.height >= 4 && !matches!(page, Page::NewProject));
-        let draft = self.painted_chat_draft();
-        let draft_height =
-            u16::from(area.height >= 7 && draft.is_some() && !self.project_prompt_page());
         let rename_height = u16::from(
             area.height >= 8
                 && area.width >= 24
@@ -1490,7 +1487,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|root| self.lightweight_rename_context(root)),
         );
-        let content_height = area.height - foot_height - draft_height - rename_height;
+        let content_height = area.height - foot_height - rename_height;
         let content = take_rows(&mut area, content_height);
         let excerpt_painted = match &page {
             Page::NewTopic(_) | Page::RenameTopic(_, _) => {
@@ -1507,9 +1504,6 @@ impl App {
                 false
             }
         };
-        if let Some(draft) = draft.filter(|_| draft_height > 0) {
-            self.desk_line(frame, take_rows(&mut area, 1), &draft, "", false, None);
-        }
         if rename_height > 0 {
             let rename = take_rows(&mut area, 1);
             if let Some((lead, revision)) = self.project_rename_target()
@@ -2117,25 +2111,6 @@ impl App {
         }) || self.prompt_stashes.contains_key(id)
     }
 
-    /// A cue, not draft text. Never infer its address from the highlighted row.
-    pub(super) fn painted_chat_draft(&self) -> Option<String> {
-        let status = match (!self.editor.text().is_empty(), self.has_current_stash()) {
-            (true, _) => "Draft held",
-            (false, true) => "Stashed draft",
-            _ => return None,
-        };
-        let scope = match self.current_prompt_scope()? {
-            DraftScope::Chat(id) if self.director_root_for(&id).as_ref() == Some(&id) => {
-                "General".into()
-            }
-            DraftScope::Chat(id) => self.desk_agent_label(&id, 24),
-            DraftScope::NewProject(_) => return None,
-            DraftScope::Topic(_, _) => {
-                format!("Topic · {}", safe_inline(&self.active_topic()?.subject))
-            }
-        };
-        Some(format!("{status} · {scope}"))
-    }
     fn desk_authority_token(&self, lead: &AgentId) -> String {
         self.direct_ready_authority(lead).map_or_else(
             || "unverified".into(),

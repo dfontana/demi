@@ -101,7 +101,8 @@ fn desk_highlight_and_worker_disclosure_never_retarget_the_composer() {
         let text = paint(&mut app, width, height);
         assert!(
             text.contains("Project desk")
-                && text.contains("Draft held")
+                && !text.contains("Draft held · General")
+                && !text.contains("General draft")
                 && text
                     .lines()
                     .filter(|line| line.trim_end().ends_with(" Update"))
@@ -1350,7 +1351,6 @@ fn project_rows_show_question_and_lifecycle_without_treating_draft_or_new_as_glo
         for phrase in [
             question,
             "director handling",
-            "Draft held · General",
             "▸ lead-a",
             "Inbox · Update !",
         ] {
@@ -1359,6 +1359,7 @@ fn project_rows_show_question_and_lifecycle_without_treating_draft_or_new_as_glo
         if width == 120 {
             assert!(view.contains("History incomplete"), "{view}");
         }
+        assert!(!view.contains("Draft held · General") && !view.contains("separate General draft"));
         assert!(!view.contains("private-native") && !view.contains("not-a-desk-preview"));
         assert!(!view.contains("New · Proj") && !view.contains("New · lead-a"));
     }

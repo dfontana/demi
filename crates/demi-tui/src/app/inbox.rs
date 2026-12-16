@@ -1413,9 +1413,6 @@ impl App {
                 preview.width.into(),
             );
             lines.push(self.inbox_handler(&request.agent_id));
-            if let Some(draft) = self.painted_chat_draft() {
-                lines.push(Line::styled(draft, theme::MUTED));
-            }
             frame.render_widget(Paragraph::new(lines), preview);
         }
     }
@@ -1441,9 +1438,6 @@ impl App {
         ];
         if ended.status.confirmed_here() {
             lines.push(Line::styled("No new chat message was sent.", theme::MUTED));
-        }
-        if let Some(draft) = self.painted_chat_draft() {
-            lines.push(Line::styled(draft, theme::MUTED));
         }
         if !ended.text.is_empty() {
             lines.push(Line::default());
@@ -1584,13 +1578,10 @@ impl App {
         } else {
             ("Answers only this request, not the chat.", theme::MUTED)
         };
-        let mut context = vec![
+        let context = [
             Line::styled(progress, tone),
             self.inbox_handler(&request.agent_id),
         ];
-        if let Some(draft) = self.painted_chat_draft() {
-            context.push(Line::styled(draft, theme::MUTED));
-        }
         let reserve_context = if detail.height >= 9 {
             context.len() as u16 + 1
         } else {

@@ -209,7 +209,7 @@ fn persisted_topic_origin_compacts_exact_opening_and_reply_but_not_owner_exchang
             && t.shown("Topics share the director’s session")
             && t.screen_rows()
                 .iter()
-                .filter_map(|line| desk_row(line))
+                .filter_map(|line| desk_row(line, false))
                 .any(|(selected, label, status)| {
                     selected && label == title && status.starts_with("Topic ")
                 })

@@ -25,8 +25,8 @@ fn child(id: &str, parent: &str) -> AgentRow {
 }
 
 #[test]
-fn compact_desk_guides_follow_actual_parent_edges_at_phone_widths() {
-    for width in [40, 54] {
+fn compact_desk_guides_follow_actual_parent_edges() {
+    for (width, height) in [(40, 22), (54, 28), (120, 24)] {
         let mut app = populated();
         let mut peer = row("peer-root");
         peer.role = Role::Director;
@@ -45,7 +45,6 @@ fn compact_desk_guides_follow_actual_parent_edges_at_phone_widths() {
         app.paste("Keep this draft on General");
         app.open_project_desk();
         app.desk.select(Some(RowId::Lead("lead-a".into())));
-        let height = if width == 40 { 22 } else { 28 };
         let folded = paint(&mut app, width, height);
         assert_eq!(folded.matches("Project desk").count(), 1, "{folded}");
         assert!(
@@ -95,12 +94,10 @@ fn compact_desk_guides_follow_actual_parent_edges_at_phone_widths() {
         let sibling = hit(&app, RowId::Lead("lead-b".into()));
         assert_eq!((sibling.y, sibling.height), (lead_y + 6, 1), "{view}");
         assert!(
-            view.lines()
-                .nth(sibling.y.into())
-                .unwrap()
-                .starts_with("  lead-b"),
+            view_lines[usize::from(sibling.y)].starts_with("    lead-b"),
             "{view}"
         );
+        assert_eq!(name_column(sibling.y, "lead-b"), lead_x, "{view}");
         assert!(
             !view.contains("peer-project") && view.contains("orphan"),
             "{view}"
@@ -109,6 +106,36 @@ fn compact_desk_guides_follow_actual_parent_edges_at_phone_widths() {
         assert_eq!(app.editor.text(), "Keep this draft on General");
         app.key(key(KeyCode::Left));
         assert!(!paint(&mut app, width, 23).contains("deeper"));
+    }
+}
+
+#[test]
+fn childless_standard_and_planning_projects_keep_a_blank_disclosure_slot() {
+    for (width, height) in [(40, 22), (54, 28), (120, 24)] {
+        for name_revision in [None, Some(1)] {
+            let mut app = populated();
+            let id = AgentId::from("lead-b");
+            app.agents
+                .iter_mut()
+                .find(|row| row.id == id)
+                .unwrap()
+                .lightweight_name_revision = name_revision;
+            app.open_project_desk();
+            app.desk.select(Some(RowId::Lead(id.clone())));
+            let view = paint(&mut app, width, height);
+            let row = hit(&app, RowId::Lead(id.clone())).y;
+            assert!(
+                view.lines()
+                    .nth(usize::from(row))
+                    .unwrap()
+                    .starts_with("›   lead-b"),
+                "{view}"
+            );
+            app.key(key(KeyCode::Right));
+            assert_eq!(paint(&mut app, width, height), view);
+            app.key(key(KeyCode::Enter));
+            assert_eq!(app.desk.page(), Some(&Page::Overview(id)));
+        }
     }
 }
 

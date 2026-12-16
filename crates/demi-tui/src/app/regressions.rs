@@ -3560,7 +3560,9 @@ fn project_desk_orders_indented_deep_chats_without_stealing_the_draft() {
         app.key(code(CrosstermKeyCode::Right));
         let expanded = screen(&mut app, width, 24);
         assert!(
-            !expanded.contains("To sub-1") && expanded.contains("Draft held · sub-1"),
+            !expanded.contains("To sub-1")
+                && !expanded.contains("Draft held · sub-1")
+                && expanded.contains("sub-1 ✎"),
             "{width}: {expanded}"
         );
         let general = expanded

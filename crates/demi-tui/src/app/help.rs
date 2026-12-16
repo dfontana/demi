@@ -301,15 +301,17 @@ impl App {
                 let Some(lead) = self.key_project_target() else {
                     return "Choose a project".into();
                 };
+                let project = self.key_agent_label(&lead, width);
                 let Some(handler) = self.key_project_handler_label(&lead) else {
-                    return self.key_agent_label(&lead, width);
+                    return project;
                 };
                 let suffix = format!(" · {}", board::safe_inline(handler));
-                let reserve = Line::raw(suffix.as_str()).width();
-                if width <= reserve {
-                    self.key_agent_label(&lead, width)
+                // Keep the target legible; the binding already shows the direction.
+                if Line::raw(project.as_str()).width() + Line::raw(suffix.as_str()).width() <= width
+                {
+                    format!("{project}{suffix}")
                 } else {
-                    format!("{}{suffix}", self.key_agent_label(&lead, width - reserve))
+                    project
                 }
             }
             (LeaderMenu::Tree, Some(name)) => format!("{name} + descendants"),
@@ -352,19 +354,8 @@ impl App {
                 .position(|b| b.action == LeaderAction::ToggleHandler)
             {
                 let binding = bindings.remove(index);
-                if let Some(scope) = leader.anchor.toggle_scope() {
+                if leader.anchor.toggle_scope().is_some() {
                     lines.push(self.leader_binding_line(binding));
-                    lines.push(Line::from(vec![
-                        Span::styled("    Project · ", theme::MUTED),
-                        Span::styled(
-                            self.key_agent_label(&scope.before.lead_id, width.saturating_sub(14)),
-                            theme::ACCENT,
-                        ),
-                    ]));
-                    lines.push(Line::from(vec![
-                        Span::styled("    ID · ", theme::MUTED),
-                        surface::literal(&scope.before.lead_id.0, theme::MUTED),
-                    ]));
                     quiet_rows = if width >= 24 {
                         surface::rows(lines.clone(), area.width).len()
                     } else {

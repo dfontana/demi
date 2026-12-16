@@ -231,9 +231,13 @@ fn exact_route_and_expiry_keep_form_and_composer_drafts_separate() {
     assert_eq!(app.selected, chat_target);
     app.close_inbox_request(&"agent-b".into(), &"B".into(), CloseOutcome::Expired);
     let view = screen(&mut app, 54, 28);
-    for text in ["Request expired", "default-B draft B", "Draft held"] {
+    for text in ["Request expired", "default-B draft B"] {
         assert!(view.contains(text), "{view}");
     }
+    assert!(
+        !view.contains("Draft held") && !view.contains("held chat draft"),
+        "{view}"
+    );
     assert!(!app.open_request_by_id(&"B".into()));
     assert!(
         app.interrupt_target().is_none(),
@@ -449,6 +453,10 @@ fn inbox_owns_every_row_and_confirmed_receipt_keeps_chat_draft_private() {
         assert!(app.open_request_by_id(&"A".into()));
         let detail = screen(&mut app, width, height);
         assert!(detail.contains("not the chat"), "{detail}");
+        assert!(
+            !detail.contains("Draft held") && !detail.contains("private composer text"),
+            "{detail}"
+        );
         assert!(app.hit_rects.input_rect.is_empty());
         app.key(key('y'));
         let (_, revision) = answer(&mut app, "A");
@@ -459,18 +467,18 @@ fn inbox_owns_every_row_and_confirmed_receipt_keeps_chat_draft_private() {
             result: Ok(()),
         });
         let receipt = screen(&mut app, width, height);
-        for text in [
-            "Answer accepted",
-            "No new chat message was sent",
-            "From ",
-            "Draft held",
-        ] {
+        for text in ["Answer accepted", "No new chat message was sent", "From "] {
             assert!(
                 receipt.contains(text),
                 "{width}x{height} missing {text}: {receipt}"
             );
         }
-        for text in ["Space commands", "private composer text", "Enter answer"] {
+        for text in [
+            "Space commands",
+            "Draft held",
+            "private composer text",
+            "Enter answer",
+        ] {
             assert!(!receipt.contains(text), "unexpected {text}: {receipt}");
         }
         assert!(

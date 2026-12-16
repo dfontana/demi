@@ -78,9 +78,10 @@ fn paint_app(app: &mut App, width: u16, height: u16) -> String {
         .backend()
         .buffer()
         .content()
-        .iter()
-        .map(|cell| cell.symbol())
-        .collect()
+        .chunks(usize::from(width).max(1))
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn press(app: &mut App, keys: &str) {
@@ -179,13 +180,27 @@ fn project_toggle_takes_over_then_hands_back_the_same_painted_project() {
     press(&mut app, " p");
     press(&mut app, "h");
     assert!(app.pending.is_none(), "unpainted suffix may not transfer");
-    let view = paint_app(&mut app, 40, 22);
-    assert!(
-        view.contains("h  Take over")
-            && view.contains("Project · lead")
-            && view.contains("ID · lead"),
-        "{view}"
-    );
+    let compact_menu = |app: &mut App, action: &str, handler: &str| {
+        for (width, height) in [(40, 22), (54, 28)] {
+            let view = paint_app(app, width, height);
+            let scope = view.lines().find_map(|row| {
+                row.split_once("Space p · Project")
+                    .map(|(_, scope)| scope.trim())
+            });
+            assert!(
+                scope.is_some_and(|s| s == "lead" || s.starts_with("lead ·")),
+                "{view}"
+            );
+            if width == 54 {
+                assert_eq!(scope, Some(format!("lead · {handler}").as_str()), "{view}");
+            }
+            assert!(view.contains(&format!("h  {action}")), "{view}");
+            for extra in ["Project · lead", "ID · lead", "Return with note"] {
+                assert!(!view.contains(extra), "unexpected {extra}: {view}");
+            }
+        }
+    };
+    compact_menu(&mut app, "Take over", "Director handling");
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     let operation_id = take(&mut app);
     assert!(!app.direct_has_dialog());
@@ -209,13 +224,7 @@ fn project_toggle_takes_over_then_hands_back_the_same_painted_project() {
     assert!(app.notice_text().contains("Took over lead."));
     app.agents = rows(ProjectHandler::Owner, 8);
     press(&mut app, " p");
-    let view = paint_app(&mut app, 40, 22);
-    assert!(
-        view.contains("h  Hand back")
-            && view.contains("Project · lead")
-            && !view.contains("Return with note"),
-        "{view}"
-    );
+    compact_menu(&mut app, "Hand back", "You handling");
     app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     let operation_id = handback(&mut app);
     let transfer = &app.direct.transfers[&id("lead")];
@@ -264,6 +273,8 @@ fn quiet_chord_rejects_drift_pending_requests_resize_and_legacy_capability() {
         ("drift", ProjectHandler::Owner),
         ("drift", ProjectHandler::Director),
         ("resize", ProjectHandler::Owner),
+        ("narrow", ProjectHandler::Owner),
+        ("narrow", ProjectHandler::Director),
         ("pending", ProjectHandler::Owner),
         ("legacy", ProjectHandler::Owner),
         ("legacy", ProjectHandler::Director),
@@ -275,7 +286,7 @@ fn quiet_chord_rejects_drift_pending_requests_resize_and_legacy_capability() {
             app.direct.quiet_take_supported = false;
         }
         press(&mut app, " p");
-        paint_app(&mut app, 40, 22);
+        paint_app(&mut app, if case == "narrow" { 23 } else { 40 }, 22);
         match case {
             "drift" => {
                 app.agents = rows(

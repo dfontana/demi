@@ -48,7 +48,7 @@ fn selected_desk_row(tui: &TuiPty) -> Option<String> {
         .find(|row| row.starts_with('›'))
 }
 
-fn paint_toggle_target(tui: &mut TuiPty, action: &str, project: &str, lead_id: &str) {
+fn paint_toggle_target(tui: &mut TuiPty, action: &str, project: &str) {
     tui.key(b" ");
     tui.wait_for("painted explicit leader prefix", WAIT, |t| {
         t.shown("Space · Leader")
@@ -56,9 +56,15 @@ fn paint_toggle_target(tui: &mut TuiPty, action: &str, project: &str, lead_id: &
     tui.key(b"p");
     tui.wait_for("painted project toggle target", WAIT, |t| {
         t.shown(&format!("h  {action}"))
-            && t.shown(&format!("Project · {project}"))
-            && t.shown(&format!("ID · {lead_id}"))
+            && t.screen_rows()
+                .iter()
+                .any(|row| row.contains("Space p · Project") && row.contains(project))
     });
+    assert!(
+        !tui.shown(&format!("Project · {project}")) && !tui.shown("ID · "),
+        "redundant detail rows are visible:\n{}",
+        tui.screen()
+    );
     assert!(
         !tui.shown("Return with note")
             && !tui.shown("Return and share decision?")
@@ -69,9 +75,9 @@ fn paint_toggle_target(tui: &mut TuiPty, action: &str, project: &str, lead_id: &
     );
 }
 
-fn toggle_project(tui: &mut TuiPty, action: &str, project: &str, lead_id: &str) {
-    paint_toggle_target(tui, action, project, lead_id);
-    // Do not send the second chord until the action and exact project target are painted.
+fn toggle_project(tui: &mut TuiPty, action: &str, project: &str) {
+    paint_toggle_target(tui, action, project);
+    // Wait for the action and the existing Project heading before sending h.
     tui.key(b"h");
 }
 
@@ -194,7 +200,7 @@ fn take(
                 && (pending.is_empty() || t.shown("Enter request"))
         },
     );
-    toggle_project(tui, "Take over", LEAD, lead);
+    toggle_project(tui, "Take over", LEAD);
     if pending.is_empty() {
         tui.wait_for("clean takeover applies from one toggle", WAIT, |t| {
             t.shown("Took over Atlas.")
@@ -326,7 +332,7 @@ fn mobile_project_toggle_reviews_pending_work_and_hands_back_without_extra_discl
 
     // A pending decision fences even the immediate no-note route. The owner
     // gets the specific next action, but keeps handling the same revision.
-    toggle_project(&mut tui, "Hand back", LEAD, &lead);
+    toggle_project(&mut tui, "Hand back", LEAD);
     show(&mut tui, "Warning: Atlas: Open Inbox and resolve");
     let blocked = state(&mut owner, &lead);
     assert_eq!(
@@ -371,7 +377,7 @@ fn mobile_project_toggle_reviews_pending_work_and_hands_back_without_extra_discl
     tui.key(ESC);
     show(&mut tui, "To Atlas");
     show(&mut tui, DRAFT);
-    toggle_project(&mut tui, "Hand back", LEAD, &lead);
+    toggle_project(&mut tui, "Hand back", LEAD);
     show(&mut tui, "Handed back Atlas.");
     show(&mut tui, "To Atlas");
     show(&mut tui, DRAFT);
@@ -552,7 +558,7 @@ fn mobile_project_handler_toggle_round_trips_same_descendant_chat_without_chat_e
     tui.key(ESC);
     show(&mut tui, "To Beacon");
 
-    toggle_project(&mut tui, first_action, LEAD, &lead);
+    toggle_project(&mut tui, first_action, LEAD);
     tui.wait_for(
         "first dynamic toggle applies in the same descendant chat",
         WAIT,
@@ -579,7 +585,7 @@ fn mobile_project_handler_toggle_round_trips_same_descendant_chat_without_chat_e
         t.shown("To Beacon") && t.shown(middle_handler_label) && t.shown(middle_toggle_hint)
     });
 
-    toggle_project(&mut tui, second_action, LEAD, &lead);
+    toggle_project(&mut tui, second_action, LEAD);
     tui.wait_for(
         "opposite toggle applies in the same descendant chat",
         WAIT,
@@ -633,7 +639,7 @@ fn mobile_project_toggle_rejects_a_stale_painted_direction() {
     let mut tui = mobile(&world);
     look(&mut tui);
 
-    paint_toggle_target(&mut tui, "Take over", LEAD, &lead);
+    paint_toggle_target(&mut tui, "Take over", LEAD);
     // A separate authorized owner takes this exact lead after Space p paints.
     // Its h suffix must not be reinterpreted as a handback.
     let raced = owner.ok(
@@ -680,7 +686,7 @@ fn mobile_project_toggle_checks_exact_operation_after_lost_reply_without_retry()
     show(&mut tui, "To w1");
     look(&mut tui);
 
-    toggle_project(&mut tui, "Hand back", LEAD, "w2");
+    toggle_project(&mut tui, "Hand back", LEAD);
     assert!(wait(|| peer.call_count("project.handbackQuiet") == 1));
     show(&mut tui, "Check: project transfer Atlas");
     show(&mut tui, "Check project authority");
@@ -773,7 +779,7 @@ fn mobile_direct_authority_survives_real_daemon_restart_without_replay() {
     assert_eq!(state(&mut owner, &other), unrelated);
     let mut tui = mobile(&world);
     look(&mut tui);
-    paint_toggle_target(&mut tui, "Hand back", LEAD, &lead);
+    paint_toggle_target(&mut tui, "Hand back", LEAD);
     show(&mut tui, "You handling");
     assert!(!tui.shown("h  Take over"), "{}", tui.screen());
     tui.quit();
