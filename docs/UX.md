@@ -1,0 +1,121 @@
+# Demi UX guidance
+
+Use this when deciding what the owner should see, what a key should do,
+and whether a change is ready to show. Start with the owner's current goal.
+The [owner guide](../README.md#a-typical-session) describes shipped workflows.
+The [Project Desk reference](project-desk/README.md) includes proposals and
+historical captures. Check the built interface before claiming how it behaves.
+
+## Current conventions
+
+These examples come from Demi today. They are starting points for review,
+not personal preferences inferred from the code.
+
+| Question | What to look for | Why it matters |
+| --- | --- | --- |
+| Who will receive my input? | Check the recipient and handler before typing, after navigating, and on return. A draft belongs to its conversation. | Reading a different project must not redirect a message. |
+| What needs my attention? | Keep progress in Updates, decisions in Inbox, and local diagnostics in Issues. Opening an excerpt leaves progress pending until acknowledgment. | The owner can inspect a situation without changing it. |
+| What will this key do? | Match the visible hint to the working key. Routine navigation should be immediate. For a consequential action, show the target, effect and way back before commitment. | A fast keyboard path should still make its consequences clear. |
+| What survives a narrow screen? | Keep the target, current state and next action legible. Let the owner reach long details without losing context. | A clipped name or hidden action can change which project the owner believes they are controlling. |
+
+## Examples to compare
+
+- **Updates.** With two pending projects, opening one excerpt should give
+  enough context to choose whether to acknowledge it. After acknowledging
+  just that one, check which project is selected and which remains pending.
+  A smaller count alone cannot establish that the right item was cleared.
+- **Quit.** Compare a clean exit with leaving an unsent draft. The latter
+  should identify what would be lost and let the owner back out with the
+  draft intact. See the [session walkthrough](../README.md#a-typical-session).
+
+For layout changes compare the same content at 120×24 and 54×28 (columns ×
+rows). Use 40×22 for tight layouts. These are [reference sizes](project-desk/gallery.json).
+Record actual dimensions and distinguish a reference rendering from a PTY run.
+
+## Owner preferences
+
+### Fill this in when you have a screen in mind
+
+Pick one screen you use often. Answer any prompts that matter in a sentence
+or two. Replace the ellipses and skip the rest. We can use the same questions in a design interview.
+A blank answer leaves the decision open.
+
+**Start with a real task**
+
+- Which screen am I looking at, and what am I trying to do?
+
+  _…_
+
+- What should I notice first, even if I glance at it for only a second?
+
+  _…_
+
+- What do I keep checking manually or asking an agent to change?
+
+  _…_
+
+**Choose what stays visible**
+
+- Which information should always be visible? What can wait until I expand a row?
+
+  _…_
+
+- When space runs out on my phone, what should wrap, collapse or disappear first?
+
+  _…_
+
+- Which visual cues help me find focus, urgency or progress? Which feel noisy?
+
+  _…_
+
+**Describe the interaction**
+
+- Which action should take a single key? When should Demi pause for confirmation?
+
+  _…_
+
+- Where should focus go after I act, cancel or return to the screen?
+
+  _…_
+
+- If something fails or is still pending, what do I need to see to recover?
+
+  _…_
+
+**Show what good looks like**
+
+- A screen I want to reuse as a reference, and the detail worth keeping
+
+  _…_
+
+- A counterexample, what bothers me and what I would change
+
+  _…_
+
+- How I would tell the next version is better
+
+  _…_
+
+### Reusable decisions
+
+Copy this block for each preference that should carry into future changes.
+Keep screen-specific feedback scoped to that screen.
+
+> **Prefer** …
+>
+> **Where this applies** …
+>
+> **Why** …
+>
+> **Example or exception** …
+>
+> **How to check it** …
+
+### For agents maintaining this guide
+
+Leave unanswered prompts blank. Keep the owner's wording intact in the form.
+Use explicit feedback to add or refine decisions above. Merge duplicates,
+revise superseded guidance and flag ambiguous tradeoffs for discussion.
+A request to shorten one label alone says nothing about labels everywhere.
+Keep private feedback, temporary review URLs and chronological logs out of
+this file.
