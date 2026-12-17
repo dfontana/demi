@@ -34,12 +34,88 @@ Record actual dimensions and distinguish a reference rendering from a PTY run.
 
 ## Owner preferences
 
-Add a preference here when the owner states a general rule or feedback
-clearly applies beyond the current example. Start with the decision, then
-give its scope, rationale and a concrete example or counterexample. Link
-stable repository examples where useful. Leave unknown reasons open.
+### Fill this in when you have a screen in mind
 
-Keep this section short. Merge duplicates, revise advice the owner changes,
-and leave uncertain interpretations in the review for discussion. A request
-to shorten one label alone says nothing about labels everywhere. Keep private
-feedback, temporary review URLs and chronological logs out of this file.
+Pick one screen you use often. Answer any prompts that matter in a sentence
+or two. Replace the ellipses and skip the rest. We can use the same questions in a design interview.
+A blank answer leaves the decision open.
+
+**Start with a real task**
+
+- Which screen am I looking at, and what am I trying to do?
+
+  _…_
+
+- What should I notice first, even if I glance at it for only a second?
+
+  _…_
+
+- What do I keep checking manually or asking an agent to change?
+
+  _…_
+
+**Choose what stays visible**
+
+- Which information should always be visible? What can wait until I expand a row?
+
+  _…_
+
+- When space runs out on my phone, what should wrap, collapse or disappear first?
+
+  _…_
+
+- Which visual cues help me find focus, urgency or progress? Which feel noisy?
+
+  _…_
+
+**Describe the interaction**
+
+- Which action should take a single key? When should Demi pause for confirmation?
+
+  _…_
+
+- Where should focus go after I act, cancel or return to the screen?
+
+  _…_
+
+- If something fails or is still pending, what do I need to see to recover?
+
+  _…_
+
+**Show what good looks like**
+
+- A screen I want to reuse as a reference, and the detail worth keeping
+
+  _…_
+
+- A counterexample, what bothers me and what I would change
+
+  _…_
+
+- How I would tell the next version is better
+
+  _…_
+
+### Reusable decisions
+
+Copy this block for each preference that should carry into future changes.
+Keep screen-specific feedback scoped to that screen.
+
+> **Prefer** …
+>
+> **Where this applies** …
+>
+> **Why** …
+>
+> **Example or exception** …
+>
+> **How to check it** …
+
+### For agents maintaining this guide
+
+Leave unanswered prompts blank. Keep the owner's wording intact in the form.
+Use explicit feedback to add or refine decisions above. Merge duplicates,
+revise superseded guidance and flag ambiguous tradeoffs for discussion.
+A request to shorten one label alone says nothing about labels everywhere.
+Keep private feedback, temporary review URLs and chronological logs out of
+this file.
