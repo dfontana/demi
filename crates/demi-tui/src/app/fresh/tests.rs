@@ -80,7 +80,20 @@ fn review_is_discoverable_and_requires_a_new_enter_at_three_sizes() {
     for size in [(120, 24), (54, 28), (40, 22)] {
         let (mut app, _feed) = app();
         let shown = screen(&mut app, size);
-        assert!(shown.contains("/new fresh"), "{size:?}\n{shown}");
+        let footer = shown.lines().last().unwrap();
+        assert!(
+            footer.contains("Enter send")
+                && footer.contains("Esc normal")
+                && !footer.contains("/new"),
+            "{size:?}\n{shown}"
+        );
+        app.editor.set_text("/ne");
+        assert!(
+            app.slash_matches()
+                .unwrap()
+                .iter()
+                .any(|command| command.name == "new")
+        );
         enter_review(&mut app);
         key(&mut app, KeyCode::Enter, KeyEventKind::Release);
         press(&mut app, KeyCode::Enter); // Before any confirmation was painted.

@@ -392,20 +392,7 @@ impl App {
         } else if !current && self.focus == Focus::Input && self.editor.is_inserting() {
             &["Refreshing · draft kept", "Esc normal"]
         } else if self.focus == Focus::Input && self.editor.is_inserting() {
-            if self.editor.text().is_empty()
-                && self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|id| self.fresh_offered(id))
-            {
-                if width >= 54 {
-                    &["Enter send", "/new fresh conversation", "Esc normal"]
-                } else {
-                    &["Enter send", "/new fresh", "Esc normal"]
-                }
-            } else {
-                &["Enter send", "Esc normal"]
-            }
+            &["Enter send", "Esc normal"]
         } else if self.global_shortcuts_available() {
             &["? keys"]
         } else {

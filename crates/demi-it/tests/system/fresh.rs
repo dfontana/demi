@@ -73,24 +73,23 @@ fn assert_fresh_review(tui: &TuiPty) {
     );
 }
 
-fn type_new(tui: &mut TuiPty, cols: u16) {
-    tui.send(b"i");
-    let hint = if cols < 54 {
-        "/new fresh"
-    } else {
-        "/new fresh conversation"
-    };
-    tui.wait_for("empty General composer advertises /new", WAIT, |t| {
-        t.shown(hint)
-    });
-    tui.send(b"/new");
-    tui.wait_for("/new remains the owner draft", WAIT, |t| t.shown("/new"));
-}
-
 /// Submit `/new` with one physical Enter plus repeat events in the same PTY
 /// write. A repeat from the key that opened the review must not accept it.
-fn open_review_with_repeats(tui: &mut TuiPty, cols: u16) {
-    type_new(tui, cols);
+fn open_review_with_repeats(tui: &mut TuiPty) {
+    tui.send(b"i");
+    tui.wait_for("empty General composer in Insert mode", WAIT, |t| {
+        t.inserting("") && t.shown("Enter send")
+    });
+    let rows = tui.screen_rows();
+    let footer = rows.last().unwrap();
+    assert!(
+        footer.contains("Esc normal") && !footer.contains("/new"),
+        "{footer}"
+    );
+    tui.send(b"/new");
+    tui.wait_for("slash completion offers /new on demand", WAIT, |t| {
+        t.inserting("/new") && t.shown("Start a fresh conversation")
+    });
     tui.send(&[ENTER_PRESS, ENTER_REPEAT, ENTER_REPEAT, ENTER_RELEASE].concat());
     tui.wait_for(
         "fresh review opens and stays open through Enter repeats",
@@ -189,7 +188,7 @@ fn general_fresh_review_is_named_cancellable_and_repeat_safe_at_reference_sizes(
         assert_eq!(before["generation"], 0);
         assert_eq!(before["turn"], 1);
 
-        open_review_with_repeats(&mut tui, cols);
+        open_review_with_repeats(&mut tui);
         assert_eq!(conversation(&mut owner, &id), before);
         assert!(
             !world.agent_dir(&id).join("launch.2.json").exists(),
@@ -282,7 +281,7 @@ fn stale_general_send_during_another_tuis_reset_keeps_its_draft_out_of_new_pi() 
         WAIT,
         |t| t.shown("old draft"),
     );
-    open_review_with_repeats(&mut first, 120);
+    open_review_with_repeats(&mut first);
     submit_fresh_with_released_enter(&mut first);
     assert!(common::wait(|| world.path("home/shutting-down").exists()));
     second.key(b"\r");
@@ -328,7 +327,7 @@ fn fresh_keeps_project_and_worker_and_reconnects_same_agent_for_two_tui_clients(
     second.wait_for("second client holds the old transcript", WAIT, |t| {
         t.shown(OLD_REPLY)
     });
-    open_review_with_repeats(&mut first, 120);
+    open_review_with_repeats(&mut first);
     submit_fresh_with_released_enter(&mut first);
     wait_for_generation(&mut first, &mut owner, &id, 1);
     assert!(world.agent_dir(&id).join("launch.2.json").is_file());

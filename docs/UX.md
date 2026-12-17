@@ -130,7 +130,9 @@ Keep screen-specific feedback scoped to that screen.
 > or attached Pi composers.
 >
 > **Why** The owner wants a genuinely empty context while keeping the same
-> projects, relationships and access to earlier work.
+> projects, relationships and access to earlier work. A permanent `/new`
+> hint adds noise while composing ordinary messages. Offer it in slash
+> completion instead of the empty General footer.
 >
 > **How to check it** Confirm the named director, the shared discussion
 > effect and future deliveries are legible before Enter. Cancel without a
