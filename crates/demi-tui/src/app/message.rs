@@ -405,6 +405,23 @@ impl App {
         self.dirty = true;
     }
 
+    pub(super) fn archive_send_issues(&mut self, director: &AgentId) {
+        let reminder = format!(
+            "Issue: prior conversation send to {}",
+            safe_inline(&self.agent_name(director))
+        );
+        for issue in &mut self.message.issues {
+            if matches!(&issue.origin, RecoveryOrigin::Send(id) | RecoveryOrigin::TopicSend(id, _) if id == director)
+            {
+                issue.origin =
+                    RecoveryOrigin::Mutation("prior conversation send", director.clone());
+                issue.needs_check = false;
+                issue.reminder = reminder.clone();
+                issue.detail = format!("Before the conversation changed:\n\n{}", issue.detail);
+            }
+        }
+    }
+
     pub(super) fn resolve_topic_send_issue(&mut self, director: &AgentId, operation: &str) {
         self.message.issues.retain(|issue| {
             !matches!(&issue.origin, RecoveryOrigin::TopicSend(target, op) if target == director && op == operation)

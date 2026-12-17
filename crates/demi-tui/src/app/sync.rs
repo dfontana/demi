@@ -1,3 +1,4 @@
+use super::fresh::row_generation;
 use super::host::{
     ActionOutput, DeskWrite, OperationError, OperationResult, Snapshot, Subscription,
 };
@@ -48,9 +49,16 @@ struct RegistryAddress {
     topic: Option<TopicId>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct Epoch {
+    id: AgentId,
+    generation: u32,
+}
+
 pub(super) struct SendWait {
     pub key: ReceiptId,
     pub id: AgentId,
+    epoch: Epoch,
     pub clear_revision: Option<u64>,
     chat: Option<super::Submission>,
     topic: Option<(
@@ -149,6 +157,10 @@ impl App {
                 let text = format!("Answering {}’s request…", name(agent));
                 (ProgressOwner::Answer(agent.clone(), id.clone()), text)
             }
+            Work::DirectorFresh { params, .. } => (
+                ProgressOwner::Pane,
+                format!("Starting a fresh conversation with {}…", params.name),
+            ),
             Work::DirectorCreate { name, .. } => (
                 ProgressOwner::Dialog(ProgressDialog::DirectorCreate),
                 format!("Creating director {name}…"),
@@ -395,6 +407,7 @@ impl App {
         match result {
             Ok(mut snapshot) => {
                 let before = self.registry_address();
+                self.fresh.available = snapshot.director_fresh_available;
                 self.direct.quiet_supported = snapshot.quiet_handback_available;
                 self.direct.quiet_take_supported = snapshot.quiet_take_available;
                 self.direct_snapshot(snapshot.project_authority_available);
@@ -424,12 +437,32 @@ impl App {
                 {
                     self.selected = Some(primary.clone());
                 }
-                for row in &snapshot.agents {
+                for row in &mut snapshot.agents {
+                    // A commit Row can reach the subscription just after the
+                    // snapshot call read the old generation. Never regress.
+                    if let Some(current) = self
+                        .agents
+                        .iter()
+                        .find(|old| old.id == row.id && row_generation(old) > row_generation(row))
+                    {
+                        *row = current.clone();
+                    }
                     self.observe_compaction_start(&row.id, row.status);
                 }
                 self.agents = snapshot.agents;
-                self.inbox.requests = snapshot.requests;
                 self.inbox.bell_enabled = snapshot.notification_settings.bell;
+                for (id, generation) in self
+                    .agents
+                    .iter()
+                    .filter_map(|row| {
+                        row.conversation
+                            .map(|epoch| (row.id.clone(), epoch.generation))
+                    })
+                    .collect::<Vec<_>>()
+                {
+                    self.observe_conversation_epoch(&id, generation);
+                }
+                self.inbox.requests = snapshot.requests;
                 self.agents_changed(before, false);
                 self.clamp_inbox();
                 self.link.snapshot_inflight = false;
@@ -452,6 +485,7 @@ impl App {
 
     /// The subscription is gone: subscribe again from the last cursor.
     pub(super) fn lost(&mut self, status: String) {
+        self.invalidate_fresh_review();
         self.direct_disconnected();
         self.project_launch_disconnected();
         self.invalidate_artifacts();
@@ -613,6 +647,104 @@ impl App {
         self.inbox.known_requests = Some(ids);
     }
 
+    fn epoch(&self, id: &AgentId) -> Epoch {
+        Epoch {
+            id: id.clone(),
+            generation: self.conversation_generation(id),
+        }
+    }
+
+    fn tracked_conversation(&self, epoch: &Epoch) -> bool {
+        epoch.generation > 0
+            || self
+                .agent_telemetry(&epoch.id)
+                .is_some_and(|row| row.conversation.is_some())
+    }
+
+    fn epoch_current(&self, bound: &Epoch) -> bool {
+        self.conversation_generation(&bound.id) == bound.generation
+            && self.conversation_row_current(&bound.id)
+    }
+
+    // Scope only conversation-dependent commands. Project metadata, owner
+    // decisions and acknowledgments do not change identity with Pi's writer.
+    fn work_epoch(&self, work: &Work) -> Option<Epoch> {
+        let id = match work {
+            Work::Send(submission) => &submission.id,
+            Work::Commands(id)
+            | Work::Interrupt(id)
+            | Work::Dequeue(id)
+            | Work::Stop { id, .. }
+            | Work::Compact { id, .. }
+            | Work::Configure { id, .. }
+            | Work::Models { id, .. }
+            | Work::Control { id, .. }
+            | Work::OpenPanel { id, .. }
+            | Work::Hydrate { id, .. } => id,
+            Work::Panel { call, .. } => &call.agent_id,
+            Work::Resume { ids, .. } if ids.len() == 1 => &ids[0],
+            Work::Tree(job) => &job.root,
+            Work::SetChatBlockSeen(params) => &params.id,
+            Work::SetChatPresentation(params) => &params.id,
+            Work::DeskRead(super::DeskRead::Topics(scope)) => &scope.director_id,
+            Work::DeskRead(super::DeskRead::History(params)) => &params.scope.director_id,
+            Work::DeskRead(super::DeskRead::DirectorTopics(params)) => &params.director_id,
+            Work::DeskRead(super::DeskRead::DirectorHistory(params)) => &params.director_id,
+            _ => return None,
+        };
+        Some(self.epoch(id))
+    }
+
+    pub(super) fn invalidate_conversation_caches(&mut self, id: &AgentId) {
+        self.transcript_context.retain(|(agent, _), _| agent != id);
+        self.last_chat_presentation.remove(id);
+        self.commands.remove(id);
+        self.command_errors.remove(id);
+        self.popup.deferred_slash.take_if(|draft| &draft.id == id);
+        self.history.remove(id);
+        self.compacting.remove(id);
+        self.archive_chat_checks(id);
+        self.invalidate_discussion_epoch(id);
+        // Commit requires no open requests in the old writer. Its queued
+        // Close events cannot now be applied to the new epoch.
+        if self
+            .agent_telemetry(id)
+            .is_some_and(|row| row.open_requests == 0)
+        {
+            self.inbox
+                .requests
+                .retain(|request| &request.agent_id != id);
+            self.clamp_inbox();
+        }
+        if self
+            .history_pos
+            .as_ref()
+            .is_some_and(|(agent, _)| agent == id)
+        {
+            self.history_pos = None;
+        }
+        if self.selected.as_ref() == Some(id) {
+            self.dismiss_panel();
+            self.dismiss_pickers();
+            self.reset_popup_choice();
+            self.chat_header.detail = None;
+            self.direct_clear_composer_paint();
+            self.work_echo = Default::default();
+            self.hit_rects = Default::default();
+            self.composer_chrome = Default::default();
+            self.invalidate_chat_paint();
+            self.request_catalog();
+        }
+        if self.transcript.agent.as_ref() == Some(id) {
+            self.reset_transcript();
+            self.transcript.agent = Some(id.clone());
+            self.reset_chat();
+            self.transcript.hydrate_due = self.link.state == Link::Up;
+        }
+        self.observe_fresh_review();
+        self.dirty = true;
+    }
+
     fn reset_transcript(&mut self) {
         self.transcript_drag = None;
         self.copied_until = None;
@@ -689,6 +821,7 @@ impl App {
                 if n == Notification::Lagged {
                     // Not a lost daemon: resubscribe at once.
                     self.invalidate_artifacts();
+                    self.invalidate_fresh_review();
                     self.cancel_chat_intent();
                     self.refresh_chat();
                     self.link.feed = None;
@@ -729,6 +862,11 @@ impl App {
         match n {
             Notification::Event(e) => self.event(e),
             Notification::Row(row) => {
+                let generation = row_generation(&row);
+                let id = row.id.clone();
+                if generation < self.conversation_generation(&id) {
+                    return;
+                }
                 self.observe_compaction_start(&row.id, row.status);
                 if row.status == RunStatus::Idle
                     && self
@@ -776,6 +914,8 @@ impl App {
                     Some(old) => *old = row,
                     None => self.agents.push(row),
                 }
+                self.observe_conversation_epoch(&id, generation);
+                self.observe_fresh_review();
                 if primary_demoted {
                     self.link.lists_due = true;
                     if deselect_demoted_primary {
@@ -820,6 +960,14 @@ impl App {
     }
 
     pub(super) fn event(&mut self, e: EventEnvelope) {
+        if !self.conversation_row_current(&e.agent_id)
+            || self
+                .agent_telemetry(&e.agent_id)
+                .and_then(|row| row.conversation)
+                .is_some_and(|epoch| e.cursor.launch < epoch.first_launch)
+        {
+            return;
+        }
         match &e.event {
             AgentEvent::Status { status, .. }
                 if !status.is_starting_or_mid_turn()
@@ -892,6 +1040,38 @@ impl App {
     }
 
     pub(super) fn hydrated(&mut self, before: Option<TranscriptPosition>, page: TranscriptPage) {
+        if let Some(id) = self.transcript.agent.clone() {
+            let generation = self.conversation_generation(&id);
+            if page.conversation_generation > generation {
+                self.observe_conversation_epoch(&id, page.conversation_generation);
+                return;
+            }
+            if page.conversation_generation < generation || !self.conversation_row_current(&id) {
+                // Ask for the current epoch, never advance a stale cursor.
+                if before.is_none() {
+                    self.transcript.hydrate_due = true;
+                }
+                return;
+            }
+            let past_boundary = self
+                .agent_telemetry(&id)
+                .and_then(|row| row.conversation)
+                .is_some_and(|epoch| {
+                    page.transcript
+                        .cursor
+                        .is_some_and(|cursor| cursor.launch < epoch.first_launch)
+                        || page
+                            .before
+                            .is_some_and(|position| position.launch < epoch.first_launch)
+                });
+            if past_boundary {
+                self.notice(
+                    Severity::Warning,
+                    "Transcript page crossed the conversation boundary · not shown",
+                );
+                return;
+            }
+        }
         if !self.page_current(before) {
             return;
         }
@@ -1007,6 +1187,17 @@ impl App {
             self.pending_submission_notice();
             return false;
         }
+        let epoch = self.work_epoch(&work);
+        if epoch.as_ref().is_some_and(|epoch| {
+            !self.epoch_current(epoch)
+                || (self.tracked_conversation(epoch) && !self.telemetry_current())
+        }) {
+            self.notice(
+                Severity::Warning,
+                "Conversation is refreshing · action not attempted",
+            );
+            return false;
+        }
         if let Work::Send(submission) = &mut work
             && submission.topic.is_none()
         {
@@ -1108,6 +1299,7 @@ impl App {
             self.dirty = true;
         }
         self.pending = Some(work);
+        self.pending_epoch = epoch;
         self.dirty = true;
         true
     }
@@ -1137,7 +1329,13 @@ impl App {
             }
             Err(_) => {}
         }
+        if self.telemetry_current()
+            && let Some(receipt) = self.deferred_send_receipt.take()
+        {
+            self.complete_receipt(receipt);
+        }
         if let Ok(receipt) = worker.receipts.try_recv() {
+            self.drain_feed();
             self.complete_receipt(receipt);
         }
         self.try_open_created_project();
@@ -1206,7 +1404,12 @@ impl App {
             self.dirty |= self.command_errors.remove(&id).is_some();
             self.slash_catalog_supported(&id)
                 .then_some(Work::Commands(id))
-        } else if self.transcript.hydrate_due && self.selected.is_some() {
+        } else if self.transcript.hydrate_due
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|id| self.conversation_row_current(id))
+        {
             self.transcript.hydrate_due = false;
             self.selected.clone().map(|id| Work::Hydrate {
                 id,
@@ -1230,10 +1433,42 @@ impl App {
             None
         };
         if let Some(work) = work {
+            // A queued owner action was addressed to the epoch that painted
+            // the intent, not whichever writer now belongs to that agent ID.
+            let epoch = if pending_command {
+                self.pending_epoch.take()
+            } else {
+                self.work_epoch(&work)
+            };
+            if let Some(bound) = &epoch {
+                let tracked = self.tracked_conversation(bound);
+                let current =
+                    !tracked || !pending_command || (self.drain_feed() && self.telemetry_current());
+                if !current || !self.epoch_current(bound) {
+                    if pending_command {
+                        self.clear_mutation_progress();
+                        self.notice(
+                            Severity::Warning,
+                            "Conversation changed · action not attempted",
+                        );
+                    }
+                    return None;
+                }
+            }
             if !self.allow_reviewed_dispatch(&work) {
                 return None;
             }
-            let work = self.dispatch_receipt(worker, work)?;
+            if let Work::DirectorFresh { params, revision } = &work
+                && (!self.drain_feed() || !self.fresh_context_current(params, *revision))
+            {
+                self.clear_mutation_progress();
+                self.notice(
+                    Severity::Warning,
+                    "Director context changed · fresh conversation not started",
+                );
+                return None;
+            }
+            let work = self.dispatch_receipt(worker, work, epoch.as_ref())?;
             let snapshot = matches!(&work, Work::Snapshot);
             let action = matches!(&work, Work::Action(_));
             let recovery = match &work {
@@ -1251,6 +1486,7 @@ impl App {
             };
             match sent {
                 Ok(()) => {
+                    self.command_epoch = epoch;
                     self.command_lane = if pending_command {
                         CommandLane::Owner
                     } else {
@@ -1299,6 +1535,13 @@ impl App {
                             }
                             self.command_errors.insert(id, reason.into());
                             self.dirty = true;
+                        }
+                        Work::DirectorFresh { params, revision } => {
+                            self.fresh_done(
+                                params,
+                                revision,
+                                Err(OperationError::NotAttempted(reason.into())),
+                            );
                         }
                         Work::ProjectAuthority(request) => {
                             self.direct_read_completed(request, Err(reason.into()));
@@ -1366,6 +1609,7 @@ impl App {
     }
 
     fn command_worker_closed(&mut self) {
+        self.command_epoch = None;
         self.project_status_worker_closed();
         self.held_recovery_worker_closed();
         let lane = std::mem::replace(&mut self.command_lane, CommandLane::Closed);
@@ -1438,6 +1682,7 @@ impl App {
         self.send_wait = Some(SendWait {
             key,
             id: submission.id.clone(),
+            epoch: self.epoch(&submission.id),
             clear_revision: Some(submission.revision),
             chat: submission.topic.is_none().then(|| submission.clone()),
             topic: submission.topic.clone(),
@@ -1446,7 +1691,12 @@ impl App {
     }
 
     /// Split receipt waits at dispatch, not after taking the command mailbox.
-    fn dispatch_receipt(&mut self, worker: &Worker, work: Work) -> Option<Work> {
+    fn dispatch_receipt(
+        &mut self,
+        worker: &Worker,
+        work: Work,
+        epoch: Option<&Epoch>,
+    ) -> Option<Work> {
         let failed = match work {
             Work::RecoverHeld(ref params) if !self.recover_held_dispatchable(params) => {
                 self.recover_held_done(
@@ -1490,6 +1740,13 @@ impl App {
                     // Apply already-arrived Rows before starting the separate
                     // transport, then re-check both the held and handler fences.
                     let caught_up = self.drain_feed();
+                    if epoch.is_some_and(|bound| !self.epoch_current(bound)) {
+                        self.chat_send_not_attempted(
+                            &submission,
+                            "Conversation changed; draft kept",
+                        );
+                        return None;
+                    }
                     if let Some(reason) = self.chat_send_dispatch_block(&submission, caught_up) {
                         self.chat_send_not_attempted(&submission, reason);
                         return None;
@@ -1503,6 +1760,9 @@ impl App {
                     }
                 }
                 let id = submission.id.clone();
+                let conversation_generation = epoch
+                    .filter(|bound| self.fresh.available && self.tracked_conversation(bound))
+                    .map(|bound| bound.generation);
                 let key = self.register_send(&submission);
                 worker.spawn_receipt(
                     move |transport| {
@@ -1510,6 +1770,7 @@ impl App {
                             match route {
                                 super::TopicSendRoute::Legacy(scope) => {
                                     transport.topic_send(demi_protocol::topics::TopicSendParams {
+                                        conversation_generation,
                                         scope,
                                         topic_id,
                                         operation_id,
@@ -1519,6 +1780,7 @@ impl App {
                                 super::TopicSendRoute::Director { director, create } => transport
                                     .director_topic_send(
                                         demi_protocol::topics::DirectorTopicSendParams {
+                                            conversation_generation,
                                             director_id: director,
                                             topic_id,
                                             operation_id,
@@ -1528,11 +1790,12 @@ impl App {
                                     ),
                             }
                         } else {
-                            transport.send_with_authority(
+                            transport.send_with_fences(
                                 submission.id,
                                 submission.text,
                                 submission.mode,
                                 submission.authority,
+                                conversation_generation,
                             )
                         }
                     },
@@ -1800,8 +2063,17 @@ impl App {
     #[allow(clippy::too_many_lines)]
     pub(super) fn complete(&mut self, reply: Completion) {
         // This channel has one producer and at most one admitted command.
-        self.command_lane = CommandLane::Idle;
+        let previous_lane = std::mem::replace(&mut self.command_lane, CommandLane::Idle);
         self.dirty = true;
+        if let Some(epoch) = self.command_epoch.take() {
+            self.drain_feed();
+            if !self.epoch_current(&epoch) {
+                if previous_lane == CommandLane::Owner {
+                    self.clear_mutation_progress();
+                }
+                return;
+            }
+        }
         self.sync_editor_agent();
         match reply {
             Completion::Subscribed(result) => self.subscribed(result),
@@ -1809,6 +2081,11 @@ impl App {
             Completion::ProjectAuthority(request, result) => {
                 self.direct_read_completed(request, result.map(|state| *state))
             }
+            Completion::DirectorFresh {
+                params,
+                revision,
+                result,
+            } => self.fresh_done(params, revision, result),
             Completion::DirectorRepos(generation, result) => {
                 if let Some(dialog) = self.director_create.as_mut()
                     && dialog.repo_request == Some(generation)
@@ -2081,6 +2358,15 @@ impl App {
         match receipt {
             Receipt::ProjectCreated { key, result } => self.project_create_done(key, result),
             Receipt::Sent { key, id, result } => {
+                // During reconnect a receipt from the old writer can arrive
+                // before the replacement row establishes the new boundary.
+                let tracked = self.send_wait.as_ref().is_some_and(|wait| {
+                    wait.key == key && wait.id == id && self.tracked_conversation(&wait.epoch)
+                });
+                if tracked && (!self.drain_feed() || !self.telemetry_current()) {
+                    self.deferred_send_receipt = Some(Receipt::Sent { key, id, result });
+                    return;
+                }
                 let Some(wait) = self
                     .send_wait
                     .take_if(|wait| wait.key == key && wait.id == id)
@@ -2088,6 +2374,19 @@ impl App {
                     return;
                 };
                 self.clear_mutation_progress();
+                if !self.epoch_current(&wait.epoch) {
+                    // A positively acknowledged send may already have settled
+                    // in the previous conversation. Never imply it's safe to retry.
+                    let (severity, notice) = match result {
+                        Ok(_) => (Severity::Info, "Accepted before reset · draft kept"),
+                        Err(OperationError::Unconfirmed(_)) => {
+                            (Severity::Warning, "Send uncertain · check before retrying")
+                        }
+                        Err(_) => (Severity::Info, "Not sent · conversation changed"),
+                    };
+                    self.notice(severity, notice);
+                    return;
+                }
                 if let Some(topic) = wait.topic {
                     self.complete_topic_send(topic, wait.clear_revision, result);
                     self.dirty = true;
@@ -2470,7 +2769,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn clear_sent_draft(&mut self, id: &AgentId, revision: u64) {
+    pub(super) fn clear_sent_draft(&mut self, id: &AgentId, revision: u64) {
         if self.editor_agent.as_ref() == Some(id) && self.bound_topic().is_none() {
             if self.editor_revision == revision {
                 // Keep the mode: a late reply must not undo an Esc pressed

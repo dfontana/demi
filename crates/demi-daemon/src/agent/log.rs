@@ -285,6 +285,9 @@ impl Actor {
                         }
                         Output::Probed => self.checking_idle = false,
                         Output::TurnEnded => {
+                            if let Some(late) = &mut self.fresh_drain {
+                                *late = true;
+                            }
                             if self
                                 .stats_at
                                 .is_none_or(|at| at.elapsed() >= TURN_STATS_EVERY)
@@ -374,7 +377,26 @@ impl Actor {
                 display
             }
         };
-        if self.codec.as_ref().is_some_and(|c| c.is_busy()) {
+        let driver_busy = self.codec.as_ref().is_some_and(|c| c.is_busy());
+        if let Some(late) = &mut self.fresh_drain {
+            *late |= driver_busy
+                || settled
+                || events.iter_events().any(|event| match event {
+                    AgentEvent::Status { status, .. } => status.is_mid_turn(),
+                    AgentEvent::InteractionOpen(_) => true,
+                    AgentEvent::Queue(messages) => !messages.is_empty(),
+                    AgentEvent::Update(
+                        SessionUpdate::UserMessageChunk(_)
+                        | SessionUpdate::AgentMessageChunk(_)
+                        | SessionUpdate::AgentThoughtChunk(_)
+                        | SessionUpdate::ToolCall(_)
+                        | SessionUpdate::ToolCallUpdate(_)
+                        | SessionUpdate::CompactionUpdate(_),
+                    ) => true,
+                    _ => false,
+                });
+        }
+        if driver_busy {
             self.awaiting_input = false;
         }
         if events.iter_events().any(resets_idle_baseline) {
@@ -459,6 +481,11 @@ impl Actor {
 
     /// Follow-up actions once a live record is in.
     async fn after_record(&mut self) {
+        if self.fresh_drain.is_some() {
+            // EOF is already committed. Continue journaling and accounting
+            // for old output but never write a stats probe to the old writer.
+            return;
+        }
         if std::mem::take(&mut self.want_stats) {
             self.stats_at = Some(Instant::now());
             let _ = self.write_cmd(HarnessCommand::GetStats).await;

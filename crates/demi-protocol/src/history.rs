@@ -34,6 +34,9 @@ pub struct TranscriptParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptPage {
+    /// Discard pages from an earlier conversation, even on the same agent.
+    #[serde(default, skip_serializing_if = "crate::is_default")]
+    pub conversation_generation: u32,
     #[serde(flatten)]
     pub transcript: TranscriptResult,
     /// Pass this as `before` for the preceding page. None means exhausted.

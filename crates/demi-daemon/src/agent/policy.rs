@@ -95,6 +95,9 @@ impl Cmd {
                 Policy::new(AttachGate::PanelUnavailable, panel_ok, Unsupported).passive()
             }
             Self::Transcript { .. } => Policy::new(Allow, panel_ok, Unsupported).passive(),
+            // Fresh reads a committed receipt even under a later lease or
+            // panel intent, then checks both live and durable fences itself.
+            Self::Fresh { .. } => Policy::new(Allow, panel_ok, Unsupported),
             Self::AttachBegin { .. } => Policy::new(Allow, settle_writer, Unsupported),
             Self::AttachEnd { .. } | Self::AttachRelease { .. } => {
                 Policy::new(Allow, panel_ok, Unsupported)
@@ -205,6 +208,9 @@ impl Cmd {
                 let _ = reply.send(Err(super::topics::TopicSendError::Refused(reason.into())));
             }
             Self::Interrupt { reply } | Self::Dequeue { reply } => reply_error(reply, reason),
+            Self::Fresh { reply, .. } => {
+                let _ = reply.send(Err(super::FreshError::Refused(reason.into())));
+            }
             Self::RecoverHeld { reply, .. } => {
                 let _ = reply.send(Err(reason.into()));
             }
@@ -333,6 +339,31 @@ impl Actor {
         }
         if !guarded && matches!(policy.tree, TreeGate::Required(_)) {
             c.reject("unpark requires Tree eligibility", &mut rejected);
+            return;
+        }
+        // The TUI may have dispatched its old General or discussion draft
+        // while another owner's /new was closing this actor's previous Pi.
+        // Check in mailbox order, before reserving an operation or a prompt.
+        let generation = match &c {
+            Cmd::Send {
+                conversation_generation,
+                ..
+            } => *conversation_generation,
+            Cmd::SendTopic { params, .. } => params.conversation_generation,
+            Cmd::SendDirectorTopic { params, .. } => params.conversation_generation,
+            _ => None,
+        };
+        if let Some(expected) = generation
+            && !self
+                .d
+                .reg
+                .conversation(&self.id)
+                .is_ok_and(|c| c.generation == expected)
+        {
+            c.reject(
+                "conversation changed or could not be verified; review the draft before sending",
+                &mut rejected,
+            );
             return;
         }
         if matches!(c, Cmd::ArtifactFeedback { .. }) {

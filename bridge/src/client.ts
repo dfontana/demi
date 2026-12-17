@@ -466,7 +466,7 @@ class JsonRpcBridgeClient implements BridgeClient {
 const READ_ONLY_METHODS = new Set<Method>([
   method.HELLO, method.AGENTS_LIST, method.AGENTS_GET, method.AGENTS_RESOLVE, method.AGENTS_RESULT, method.REQUESTS_LIST,
   method.BOARDS_THREADS, method.BOARDS_THREAD, method.BOARDS_REPOS, method.BOARDS_REPO_THREADS, method.BOARDS_REPO_THREAD,
-  method.ARTIFACTS_LIST,
+  method.ARTIFACTS_LIST, method.DIRECTOR_PRIOR_SESSIONS,
 ]);
 function createBridgeRpcError(error: RpcRecord): BridgeRpcError { return new BridgeRpcError(String(error.message ?? "daemon RPC failed"), typeof error.code === "number" ? error.code : 0); }
 export function createBridgeClient(options: BridgeClientOptions): BridgeClient { return new JsonRpcBridgeClient(options); }

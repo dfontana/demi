@@ -7,6 +7,7 @@ mod composer_chrome;
 mod desk;
 mod direct;
 mod feedback_layout;
+mod fresh;
 mod general;
 mod held_recovery;
 mod help;
@@ -95,7 +96,7 @@ use crate::clipboard::{SystemClipboard, TextClipboard};
 use crate::files::{Entry, Query, Source};
 use crate::graphics::{self, Images};
 use crate::terminal::{TerminalGuard, set_title, with_terminal_suspended};
-use crate::worker::{ActionEvent, Feed, Work, Worker};
+use crate::worker::{ActionEvent, Feed, Receipt, Work, Worker};
 
 const EVENT_POLL: Duration = Duration::from_millis(35);
 const INPUT_REPORT_INTERVAL_MS: u64 = 250;
@@ -1079,6 +1080,7 @@ struct App {
     editor: Editor,
     inbox: InboxState,
     direct: direct::DirectWork,
+    fresh: fresh::Fresh,
     chat_header: chat_header::ChatHeader,
     desk: desk::Desk,
     project_history_gaps: HashSet<AgentId>,
@@ -1111,8 +1113,11 @@ struct App {
     link: LinkState,
     editor_revision: u64,
     pending: Option<Work>,
+    pending_epoch: Option<sync::Epoch>,
     command_lane: sync::CommandLane,
+    command_epoch: Option<sync::Epoch>,
     send_wait: Option<sync::SendWait>,
+    deferred_send_receipt: Option<Receipt>,
     outbox: outbox::Outbox,
     held_recovery: held_recovery::HeldRecovery,
     next_receipt: u64,
@@ -1172,6 +1177,7 @@ impl Default for App {
             editor: Editor::default(),
             inbox,
             direct: direct::DirectWork::default(),
+            fresh: fresh::Fresh::default(),
             chat_header: chat_header::ChatHeader::default(),
             desk: desk::Desk::default(),
             project_history_gaps: HashSet::new(),
@@ -1198,8 +1204,11 @@ impl Default for App {
             link,
             editor_revision: 0,
             pending: None,
+            pending_epoch: None,
             command_lane: Default::default(),
+            command_epoch: None,
             send_wait: None,
+            deferred_send_receipt: None,
             outbox: Default::default(),
             held_recovery: Default::default(),
             next_receipt: 0,
@@ -1256,7 +1265,8 @@ impl App {
     /// Foreground-to-background paint order. The panel is painted in the
     /// underlying chat pane, but unlike slash/path completion it is modal.
     fn input_owner(&self) -> InputOwner {
-        if self.quit_confirmation.is_some() || self.outbox.review_open() {
+        if self.quit_confirmation.is_some() || self.outbox.review_open() || self.fresh.review_open()
+        {
             InputOwner::Confirmation
         } else if self.message_reader_visible() {
             InputOwner::Message
@@ -1552,6 +1562,7 @@ impl App {
         self.composer_chrome.activity_hit = Rect::default();
         self.message.invalidate_hits();
         self.outbox.invalidate_paint();
+        self.fresh.clear_paint();
         if let Some(dialog) = &mut self.remove {
             dialog.clear_hits();
         }
@@ -1586,6 +1597,7 @@ impl App {
             }
             self.drain_feed();
             self.observe_outbox_review();
+            self.observe_fresh_review();
             self.update_title(terminal.backend_mut())?;
             if std::mem::take(&mut self.inbox.bell) {
                 let backend = terminal.backend_mut();
@@ -1607,7 +1619,8 @@ impl App {
                     || self.desk_update_keys_active()
                     || owner == InputOwner::Leader
                     || self.review_letter(owner).is_some()
-                    || self.review_suffix_down.is_some(),
+                    || self.review_suffix_down.is_some()
+                    || self.fresh.review_open(),
             )
             .map_err(|error| format!("set local keyboard mode: {error}"))?;
             if self.dirty {
@@ -1674,6 +1687,7 @@ impl App {
                     Event::FocusLost => {
                         self.interrupt_desk_update_controls();
                         self.project_terminal_focus(false);
+                        self.invalidate_fresh_review();
                     }
                 }
                 if self.quit {
@@ -1812,7 +1826,7 @@ impl App {
         self.chat_header.clear_buttons();
         self.chat_header.tags.observe(&self.agents);
         self.composer_chrome = Default::default();
-        if self.draw_outbox_review(frame, area) {
+        if self.draw_fresh_review(frame, area) || self.draw_outbox_review(frame, area) {
             return;
         }
         if self.message.issues_open() && self.message_reader_visible() {
@@ -2020,7 +2034,7 @@ impl App {
     }
 
     fn draw_agent(&mut self, frame: &mut ratatui::Frame<'_>, mut area: Rect) -> Rect {
-        let Some(agent) = self
+        let Some(mut agent) = self
             .selected
             .as_ref()
             .and_then(|id| self.agents.iter().find(|a| &a.id == id))
@@ -2045,6 +2059,16 @@ impl App {
             );
             return notice;
         };
+        if !self.conversation_row_current(&agent.id) {
+            // A committed receipt can outrun its Row. Keep the address and
+            // draft, not the previous writer's queue, usage or widgets.
+            agent.usage = None;
+            agent.last_settled_turn = None;
+            agent.last_activity = None;
+            agent.queued.clear();
+            agent.widgets.clear();
+            agent.extension_status.clear();
+        }
         if self.project_prompt_page() {
             let feedback = PaneFeedback::collect(self, false, false);
             let notice = feedback.draw_strip(frame, &mut area, 5);
@@ -2395,6 +2419,18 @@ impl App {
             Some(Line::styled(
                 "History gap · launch logs expired",
                 theme::ATTENTION,
+            ))
+        } else if matches!(self.transcript.hydration, Hydration::Ready(_))
+            && self.transcript.model.entries().is_empty()
+            && self
+                .transcript
+                .agent
+                .as_ref()
+                .is_some_and(|id| self.conversation_generation(id) > 0)
+        {
+            Some(Line::styled(
+                "Fresh conversation · no messages yet",
+                theme::MUTED,
             ))
         } else {
             None

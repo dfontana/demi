@@ -60,6 +60,9 @@ const PI_TOOLS: &[(&str, Class)] = &[
 /// Root-only native tool; do not add it to worker allowlists.
 pub const DIRECTOR_CREATE_TOOL: &str = "director_create";
 
+/// Added only to a director's plain allowlist, never to worker profiles.
+pub const DIRECTOR_BRIDGE_TOOL_NAMES: [&str; 2] = [DIRECTOR_CREATE_TOOL, "prior_sessions"];
+
 /// Native tools reserved for the embedded Demi Pi extension.
 pub const DEMI_BRIDGE_TOOL_NAMES: [&str; 12] = [
     "dispatch",

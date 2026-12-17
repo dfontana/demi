@@ -29,16 +29,12 @@ CREATE INDEX IF NOT EXISTS director_topic_submissions_reply ON director_topic_su
   WHERE reply_id IS NOT NULL;
 ";
 
-pub(super) const VIEWS_AND_FENCE: &str = "
-CREATE TRIGGER IF NOT EXISTS retire_director_topics
-  AFTER UPDATE OF parent_id, role, session_ref ON agents
-  WHEN NEW.parent_id IS NOT OLD.parent_id OR NEW.role IS NOT OLD.role
-    OR NEW.session_ref IS NOT OLD.session_ref
-  BEGIN
+pub(super) const RETIRE: &str = "
     UPDATE director_topics SET archived=1, linked_lead_id=NULL
       WHERE director_id=OLD.id AND archived=0;
-    UPDATE director_topics SET linked_lead_id=NULL WHERE linked_lead_id=OLD.id;
-  END;
+    UPDATE director_topics SET linked_lead_id=NULL WHERE linked_lead_id=OLD.id;";
+
+pub(super) const VIEWS: &str = "
 CREATE VIEW IF NOT EXISTS desk_topics AS
   SELECT id,director_id,lead_id,NULL AS linked_lead_id,title FROM project_topics
   UNION ALL SELECT id,director_id,NULL,linked_lead_id,title FROM director_topics;

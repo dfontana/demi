@@ -190,7 +190,7 @@ enum DataAction {
         agent: String,
         model: Option<String>,
     },
-    /// Show an agent's whole transcript.
+    /// Show an agent's current conversation transcript.
     Transcript { agent: String },
     /// List or remove hosted review artifacts.
     Artifacts(artifacts::ArtifactArgs),

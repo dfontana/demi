@@ -358,6 +358,9 @@ pub struct SettledTurnSummary {
 #[serde(rename_all = "camelCase")]
 pub struct AgentRow {
     pub id: AgentId,
+    /// Owner-only current conversation fence on a director.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<crate::conversation::Conversation>,
     pub name: String,
     pub role: Role,
     #[serde(default, skip_serializing_if = "Option::is_none")]

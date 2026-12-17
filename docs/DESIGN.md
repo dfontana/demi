@@ -36,6 +36,26 @@ The live actor and history reader use the same record decoder and cursor order. 
 
 **Filesystem:** sockets use a short runtime path to avoid Unix socket length limits, not a tool's temp directory. [State and build output](OPERATIONS.md#configuration-and-state) have different lifecycles; disposable paths are never backups.
 
+**Fresh General:** an owner TUI confirmation binds the root ID and name,
+conversation generation, first and latest launch, settled turn and operation
+ID. The director actor checks quiescence and (for a running writer) samples
+Pi, records a stop intent, closes stdin and requires a clean, positively
+reaped generation. The registry rotates the session, archives its old
+reference and launch range, and receipts the operation in one transaction.
+Before commit a crash leaves the old conversation; after commit an unsuccessful
+promptless startup does not roll it back. Neither state authorizes replay.
+Launch and settlement numbers stay monotonic. Transcript pages, subscription
+cursors and client display caches respect the new conversation boundary;
+old receipts and topic submissions keep their original session keys.
+
+The director's optional `prior_sessions` tool is a metadata lookup, not a
+second history store. The bridge supplies no target ID or filename; the
+daemon checks the calling director's ledger against its own generated Pi paths
+and returns existing regular files only. No transcript parser, proactive recall,
+content index or conversational handoff is part of the reset. This is a
+trusted local filesystem, not a privacy or access-control boundary over
+ordinary file tools.
+
 ## 5. Coordination and delivery
 
 **Topology:** snapshots share an index of parent edges, not a definition of membership. The chat chooser may show an orphan or a cycle so it remains reachable. That fallback cannot establish artifact scope or authorize an operation. Live authorization still checks the registry.

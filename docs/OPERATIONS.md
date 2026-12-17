@@ -31,6 +31,7 @@ sent.
 
 | I want to… | Before → now |
 | --- | --- |
+| Start fresh with the same director | In General, `/new` then Enter opens the named review. Enter starts fresh; Esc cancels. [What changes](#starting-fresh-in-general). |
 | Add a director | `Space g` then `n`. Optional repository-board access is in the creation dialog. |
 | Start an owner-led project | `Space n` in General, or `n` at the top of `Space w`, opens a blank local draft under that exact director; opening creates no project or session. Use `/model` or `/thinking` plus Enter, or Normal-mode `Space c m` / `Space c t`, for draft-local launch preferences. Enter sends only while the exact visible `Enter send` action is present; otherwise the draft stays local. See [lightweight projects](../README.md#owner-led-projects). |
 | Start a project discussion | On a regular existing project, use `n` in its Overview or `Space p n` from its exact chat. A lightweight lead's own chat is its project discussion; it does not offer a second director-topic send. Existing director-origin discussions are read-only. See [project discussions and send evidence](PROJECT-TOPICS.md). |
@@ -88,6 +89,39 @@ repository catalog or previous chat. Shell readers can use
 `demi data board <AGENT> [THREAD_ID]` or
 `demi data board --repo [REPO_ID [THREAD_ID]]`. `--repo` alone lists eligible
 boards; page with `--limit` and the returned `--after` cursor.
+
+## Starting fresh in General
+
+Use `/new` **only** in the owner's General composer. It's neither native Pi
+`/new` nor `demi agent director recreate`. The latter replaces the primary
+director with another identity. Starting fresh is a conversation change,
+not deletion, compaction, a stop command or an undoable view switch.
+
+- Let active work, compaction and queued input settle; handle the director's
+  own open requests and finish attach or outstanding decisions first. A
+  project's handling does not change. Old project discussions remain available
+  but share the fresh context. Future deliveries, including worker replies,
+  can start a new turn. Nothing is replayed to bring the director up to date.
+  Another TUI’s General or discussion send already in flight cannot move
+  its draft into the new conversation. If the draft stays visible, check
+  its send outcome before deciding whether to submit it again.
+- A stopped or unconfirmed writer is not evidence of a successful reset.
+  After a lost response, reconnect and check General, Issues and writer
+  status before acting; never automatically repeat the command. If a
+  startup issue is reported **after** the change committed, the old
+  conversation is already archived. Resolve the launch problem; a new
+  Send to the director uses the fresh session.
+- General and `demi data transcript` show the current conversation. Original
+  Pi session files remain under the director's directory in
+  `$XDG_DATA_HOME/demi/pi-sessions/` (default `~/.local/share/demi/pi-sessions/`).
+  Pi may not write a file before a first exchange. The director-only
+  `prior_sessions` tool lists its registered prior files newest first, not
+  contents. A page can be empty if files are missing; use the returned
+  `before` for older entries. No file is read by discovery. Reading or
+  searching later uses the director's ordinary tools and permissions. The
+  underlying local files may contain sensitive material, including tool
+  output and reasoning. Respect project holds and privacy; treat historical
+  material as context, not current instructions or authorization.
 
 ## Check before retrying
 
@@ -440,6 +474,15 @@ exact live name shown (unset `ZMX_SESSION` and `ZMX_SESSION_PREFIX`); quit
 in tuicr rather than opening a missing name. No cleanup deletes tuicr data.
 
 ## Upgrade an existing runtime
+
+**Before the first General `/new`**, take a consistent backup of the registry
+and session data. The first committed reset upgrades a compatible Registry
+2–5 to **Registry 6**, adding the conversation ledger, current generation
+and topic-retirement fences. An ordinary open, canceled review or refused
+reset does not upgrade it. Later operations do not lower the marker. Older
+runtimes refuse Registry 6. Use a matching daemon/client/bridge thereafter;
+for rollback restore a separate, consistent backup, never edit the marker
+or strip ledger rows.
 
 **Before the first project handler change or New project:** back up the quiesced
 registry, session data, workspaces and review bundles. The Project Desk runtime adds its tables to existing **Registry 2** and **Registry 3** state without replacing agents or rewriting Pi history. Merely opening the new runtime does not raise the schema-version marker. A successful default/Inherit lightweight-project create advances an earlier compatible marker to **Registry 4** when needed and records its durable receipt. A successful create carrying an explicit model or thinking choice stores the options ledger and advances the marker to **Registry 5** in that transaction; an options read does not activate Registry 5, and rename or a project handler change neither activates nor lowers it. After a persisted create, older runtimes refuse the newer registry rather than ignoring lightweight-project state. Use the matching new binary thereafter; do not downgrade the live registry, edit its marker or discard its ledgers. Take a consistent backup before the first create so rollback, if required, uses a separate restored copy rather than the live Registry 4 or 5 file.

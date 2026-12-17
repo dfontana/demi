@@ -21,6 +21,13 @@ The daemon records the exact topic and operation before writing to Pi. An existi
 
 The Pi adapter verifies the opening and final reply of an isolated run. The daemon checks the frozen address and exact text, same session and launch, and live project origin. In Quiet, verified transcript entries can fold into a link; All keeps the originals. Mixed input, queuing, failures or missing evidence leave the transcript visible without a verified link. The owner-only `chat.stateV2` exposes both origins for exact requested keys; `chat.state` remains project-only for older clients. Replacing or removing a project does not retarget a topic or proof. The old director-origin history remains a read-only diagnostic record; the current Desk does not provide director-origin creation or mutation controls.
 
+General `/new` changes the director's Pi session, not its identity. Regular
+project discussions and their exact histories remain in place, but the next
+message starts from the director's **new** context. It does not replay the
+discussion. An older submission or reply retains its original session proof;
+it cannot turn into a link on a new General transcript. This differs from
+replacing the director, which does not transfer those conversations.
+
 ## Updates
 
 Updates shows the latest qualified lead settlement per project newer than its stored cutoff. Acknowledge only the exact visible settlement IDs: the daemon verifies their frozen source lane, checks they still belong to the current director and lead, and moves each cutoff forward without skipping newer arrivals. The header count and the Desk's **Update** label use those same checkpoints. Acknowledging progress never changes transcript folds, answers a request, claims a delivery, or writes to a harness. Browsing or folding replies doesn't change a checkpoint.

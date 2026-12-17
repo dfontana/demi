@@ -122,6 +122,22 @@ Keep screen-specific feedback scoped to that screen.
 > **How to check it** The default tap points to the exact review receipt URL.
 > No duplicate Open button. Don't assume the client dismisses the notice.
 
+> **Prefer** starting General afresh without losing the director or feeding
+> it a summary. Make prior sessions discoverable on demand; don't add a
+> history browser or load old text just in case.
+>
+> **Where this applies** The owner's `/new` in General, not project, worker
+> or attached Pi composers.
+>
+> **Why** The owner wants a genuinely empty context while keeping the same
+> projects, relationships and access to earlier work.
+>
+> **How to check it** Confirm the named director, the shared discussion
+> effect and future deliveries are legible before Enter. Cancel without a
+> change. On acceptance verify no unprompted turn, old chat, summary or
+> automatic file list; explicit discovery should return only that director's
+> existing prior session paths.
+
 ### For agents maintaining this guide
 
 Leave unanswered prompts blank. Keep the owner's wording intact in the form.

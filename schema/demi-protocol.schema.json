@@ -30,6 +30,15 @@
         "$ref": "#/$defs/SpawnResult"
       }
     },
+    "director.priorSessions": {
+      "constant": "DIRECTOR_PRIOR_SESSIONS",
+      "params": {
+        "$ref": "#/$defs/PriorSessionsParams"
+      },
+      "result": {
+        "$ref": "#/$defs/PriorSessions"
+      }
+    },
     "agents.list": {
       "constant": "AGENTS_LIST",
       "params": {
@@ -2396,6 +2405,17 @@
         "id": {
           "$ref": "#/$defs/AgentId"
         },
+        "conversation": {
+          "description": "Owner-only current conversation fence on a director.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Conversation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -2615,6 +2635,38 @@
         "lifecycle",
         "status",
         "openRequests"
+      ]
+    },
+    "Conversation": {
+      "description": "An owner confirmation binds to the current conversation, writer and\nsettled turn. The generation changes only on a committed rotation.",
+      "type": "object",
+      "properties": {
+        "generation": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "firstLaunch": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "launch": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "turn": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "generation",
+        "firstLaunch",
+        "launch",
+        "turn"
       ]
     },
     "Role2": {
@@ -3452,6 +3504,45 @@
         "name"
       ]
     },
+    "PriorSessionsParams": {
+      "description": "No agent or path parameter: the director is the bridge caller\nin Demi's local coordination protocol, not a model-selected target.",
+      "type": "object",
+      "properties": {
+        "before": {
+          "description": "Exclusive boundary from the previous page.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "PriorSessions": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "description": "Newest first. The daemon never reads the files to answer this request.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "paths"
+      ]
+    },
     "DeliveryId": {
       "description": "Stable identity of one settled turn (agent/launch/sequence), not a delivery attempt or claim token.",
       "type": "string"
@@ -3899,6 +3990,15 @@
       "properties": {
         "id": {
           "$ref": "#/$defs/AgentId"
+        },
+        "conversationGeneration": {
+          "description": "Optional owner-draft fence, checked by the actor after prior mailbox commands.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         },
         "text": {
           "type": "string"

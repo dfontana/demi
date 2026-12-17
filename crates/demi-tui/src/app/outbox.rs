@@ -63,6 +63,27 @@ impl Outbox {
         self.review.is_some()
     }
 
+    fn archive_checks(&mut self, id: &AgentId) {
+        // Preserve indexes used by a review of any other recipient.
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|review| match &review.kind {
+                ReviewKind::Unconfirmed { index, .. } => {
+                    &self.unconfirmed[*index].submission.id == id
+                }
+                ReviewKind::Held(send, _) => &send.id == id,
+            })
+        {
+            self.review = None;
+        }
+        for item in &mut self.unconfirmed {
+            if &item.submission.id == id {
+                item.rearmed = true;
+            }
+        }
+    }
+
     pub(super) fn invalidate_paint(&mut self) {
         if let Some(review) = &mut self.review {
             review.painted_accept = false;
@@ -71,6 +92,11 @@ impl Outbox {
 }
 
 impl App {
+    pub(super) fn archive_chat_checks(&mut self, id: &AgentId) {
+        self.outbox.archive_checks(id);
+        self.archive_send_issues(id);
+    }
+
     fn matching_unconfirmed_chat(&self, id: &AgentId, revision: u64, text: &str) -> Option<usize> {
         self.outbox.unconfirmed.iter().rposition(|item| {
             !item.rearmed

@@ -438,7 +438,7 @@ fn validate_director(director: Director) -> Result<Director> {
         // remove one of Demi's own tools.
         if let Some(tool) = demi_adapters::pi::DEMI_BRIDGE_TOOL_NAMES
             .into_iter()
-            .chain([demi_adapters::pi::DIRECTOR_CREATE_TOOL])
+            .chain(demi_adapters::pi::DIRECTOR_BRIDGE_TOOL_NAMES)
             .find(|tool| tool_pattern_matches(name, tool))
         {
             return Err(if name == tool {
@@ -1291,6 +1291,7 @@ mod tests {
         );
         for bad in [
             "[director]\nexclude_tools = ['dispatch']\n",
+            "[director]\nexclude_tools = ['prior_sessions']\n",
             "[director]\nexclude_tools = ['a,b']\n",
             "[director]\nexclude_tools = ['']\n",
             "[director]\ntools = 'read'\n",

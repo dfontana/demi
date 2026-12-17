@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod connected_actor;
 mod control;
+mod fresh;
 mod idle_park;
 mod launch;
 mod lease;
@@ -24,6 +25,7 @@ mod stop;
 pub(crate) mod topics;
 
 use control::PendingControl;
+pub(crate) use fresh::{FreshError, conversation_session};
 pub use policy::AdmissionRejection;
 pub use ring::Ring;
 use stdio::{PipeEvent, Stdio, WriteTag};
@@ -43,6 +45,7 @@ use demi_protocol::attach::{AttachResult, AttachStatus, LeaseState};
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
+use demi_protocol::conversation::{FreshParams, FreshResult};
 use demi_protocol::daemon::{
     Disposition, IdParams, InterruptResult, Notification, SendMode, StopMode, UnparkResult,
 };
@@ -151,6 +154,7 @@ pub enum Cmd {
         reply: oneshot::Sender<Result<AttachStatus>>,
     },
     Send {
+        conversation_generation: Option<u32>,
         text: String,
         mode: SendMode,
         origin: Origin,
@@ -204,6 +208,10 @@ pub enum Cmd {
     },
     /// Retire an idle director before replacing its session.
     RetireDirector { reply: oneshot::Sender<Result<()>> },
+    Fresh {
+        params: FreshParams,
+        reply: oneshot::Sender<std::result::Result<FreshResult, FreshError>>,
+    },
     Resume {
         repair: bool,
         reply: oneshot::Sender<Result<()>>,
@@ -444,6 +452,9 @@ struct Actor {
     ring: Arc<Mutex<Ring>>,
     status: RunStatus,
     stopping: Option<Stopping>,
+    /// While awaiting EOF shutdown for Fresh, reduce remaining old output
+    /// but do not write follow-up RPCs. Some(true) means late work was observed.
+    fresh_drain: Option<bool>,
     want_stats: bool,
     /// When session stats were last requested (throttles turn-end refreshes).
     stats_at: Option<Instant>,
@@ -680,6 +691,7 @@ impl Actor {
             ring,
             status: RunStatus::Starting,
             stopping: None,
+            fresh_drain: None,
             want_stats: false,
             stats_at: None,
             tick_for: None,
@@ -929,6 +941,9 @@ impl Actor {
                 crate::panel::dispatch(&self.d, target, *query, self.launch, live, panel_available);
             }
             Cmd::Admitted { .. } | Cmd::AdmittedOpening { .. } | Cmd::Rpc { .. } => unreachable!(),
+            Cmd::Fresh { params, reply } => {
+                let _ = reply.send(self.fresh(&params).await);
+            }
             Cmd::Deliver {
                 mut text,
                 requests,
@@ -977,6 +992,7 @@ impl Actor {
                 mode,
                 origin,
                 reply,
+                ..
             } => self.send(Prompt { text, mode, origin }, reply).await,
             Cmd::ArtifactFeedback { text, reply } => {
                 let prompt = Prompt {

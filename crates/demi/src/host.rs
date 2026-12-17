@@ -18,6 +18,7 @@ use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlParams, AgentControlResult, CompactParams,
     CompactResult, ConfigureResult, ModelsResult,
 };
+use demi_protocol::conversation::{FRESH_CAPABILITY, FreshParams, FreshResult};
 use demi_protocol::daemon::{
     DirectorCreateParams, Disposition, EligibleParams, Empty, IdParams, InterruptResult, NoEffect,
     Notification, RequestsListParams, RespondParams, ResumeParams, RpcError, SendMode, SendParams,
@@ -94,6 +95,15 @@ impl TuiHost {
         }
         result
     }
+}
+
+fn require_director_fresh(client: &Client, paths: &Paths) -> CallResult<()> {
+    if inherited_agent_id(paths).is_some() || !client.has_capability(FRESH_CAPABILITY) {
+        return Err(CallError::not_attempted(
+            "Fresh conversations unavailable on this connection",
+        ));
+    }
+    Ok(())
 }
 
 fn require_owner_authority(client: &Client, paths: &Paths) -> CallResult<()> {
@@ -215,6 +225,9 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
     ) -> OperationResult<Disposition> {
         let mut client = self.connect()?;
         require_topics(&client).map_err(operation_error)?;
+        if params.conversation_generation.is_some() {
+            require_director_fresh(&client, &self.0).map_err(operation_error)?;
+        }
         client
             .request(
                 demi_protocol::daemon::method::PROJECT_TOPIC_SEND,
@@ -230,6 +243,9 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
     ) -> OperationResult<Disposition> {
         let mut client = self.connect()?;
         require_director_topics(&client).map_err(operation_error)?;
+        if params.conversation_generation.is_some() {
+            require_director_fresh(&client, &self.0).map_err(operation_error)?;
+        }
         client
             .request(
                 demi_protocol::daemon::method::DIRECTOR_TOPIC_SEND,
@@ -244,23 +260,30 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
         client.send(id, text, mode).map_err(operation_error)
     }
 
-    fn send_with_authority(
+    fn send_with_fences(
         &self,
         id: AgentId,
         text: String,
         mode: SendMode,
         authority: Option<AuthorityFence>,
+        conversation_generation: Option<u32>,
     ) -> OperationResult<Disposition> {
-        if authority.is_none() {
+        if authority.is_none() && conversation_generation.is_none() {
             return self.send(id, text, mode);
         }
         let mut client = self.connect()?;
-        require_owner_authority(&client, &self.0).map_err(operation_error)?;
+        if authority.is_some() {
+            require_owner_authority(&client, &self.0).map_err(operation_error)?;
+        }
+        if conversation_generation.is_some() {
+            require_director_fresh(&client, &self.0).map_err(operation_error)?;
+        }
         client
             .request(
                 method::AGENTS_SEND,
                 &AuthorityParams {
                     target: SendParams {
+                        conversation_generation,
                         id,
                         text,
                         mode,
@@ -427,6 +450,7 @@ impl demi_tui::Host for TuiHost {
                 .is_ok(),
             project_launch_options_available: require_project_launch_options(client, &self.paths)
                 .is_ok(),
+            director_fresh_available: require_director_fresh(client, &self.paths).is_ok(),
         })
     }
 
@@ -457,6 +481,23 @@ impl demi_tui::Host for TuiHost {
                 repo_keys,
             })
         })
+    }
+
+    fn director_fresh(&mut self, params: FreshParams) -> OperationResult<FreshResult> {
+        let paths = self.paths.clone();
+        let result = self.operation(|c| {
+            require_director_fresh(c, &paths)?;
+            c.request(method::DIRECTOR_FRESH, &params, "decode fresh conversation")
+        });
+        if result.is_ok()
+            && let Some(routes) = self.panel_routes.get_mut(&params.id)
+        {
+            // Retain reserved invocation names, not old live handles.
+            for handle in routes.values_mut() {
+                *handle = None;
+            }
+        }
+        result
     }
 
     fn director_repos(&mut self) -> Result<Vec<demi_protocol::daemon::DirectorRepo>> {

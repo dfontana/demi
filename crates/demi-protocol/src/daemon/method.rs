@@ -45,7 +45,9 @@ methods! {
     DAEMON_SHUTDOWN: "daemon.shutdown", Empty => Empty;
     DIRECTOR_ENSURE: "director.ensure", Empty => SpawnResult;
     DIRECTOR_NEW: "director.new", Empty => SpawnResult;
+    DIRECTOR_FRESH: "director.fresh", crate::conversation::FreshParams => crate::conversation::FreshResult;
     DIRECTOR_CREATE: "director.create", DirectorCreateParams => SpawnResult;
+    DIRECTOR_PRIOR_SESSIONS: "director.priorSessions", crate::conversation::PriorSessionsParams => crate::conversation::PriorSessions;
     DIRECTOR_REPOS: "director.repos", Empty => Vec<DirectorRepo>;
     PROJECT_LAUNCH_OPTIONS: "project.launchOptions", ProjectLaunchOptionsParams => ProjectLaunchOptions;
     PROJECT_CREATE: "project.create", ProjectCreateParams => ProjectCreated;

@@ -41,6 +41,7 @@ pub(super) fn authority_mutation(method: &str) -> bool {
             | rpc_method::PROJECT_TAKE_QUIET
             | rpc_method::PROJECT_HANDBACK_QUIET
             | rpc_method::DIRECTOR_NEW
+            | rpc_method::DIRECTOR_FRESH
             | rpc_method::AGENTS_SEND
             | rpc_method::AGENTS_SPAWN
             | rpc_method::REQUESTS_RESPOND

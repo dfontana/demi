@@ -367,6 +367,7 @@ impl App {
         let right = matches!(owner, InputOwner::Pane | InputOwner::Panel)
             .then(|| self.selected_telemetry())
             .flatten()
+            .filter(|row| self.conversation_row_current(&row.id))
             .and_then(|row| row.extension_status.get(MCP_STATUS_KEY))
             .map(|raw| safe_inline(&plain_text(raw)))
             .unwrap_or_default();
@@ -391,7 +392,20 @@ impl App {
         } else if !current && self.focus == Focus::Input && self.editor.is_inserting() {
             &["Refreshing · draft kept", "Esc normal"]
         } else if self.focus == Focus::Input && self.editor.is_inserting() {
-            &["Enter send", "Esc normal"]
+            if self.editor.text().is_empty()
+                && self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|id| self.fresh_offered(id))
+            {
+                if width >= 54 {
+                    &["Enter send", "/new fresh conversation", "Esc normal"]
+                } else {
+                    &["Enter send", "/new fresh", "Esc normal"]
+                }
+            } else {
+                &["Enter send", "Esc normal"]
+            }
         } else if self.global_shortcuts_available() {
             &["? keys"]
         } else {

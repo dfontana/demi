@@ -3,6 +3,7 @@
 
 mod boards;
 mod chat;
+pub(crate) mod conversations;
 pub(crate) mod lead_replies;
 mod lightweight;
 mod opening;
@@ -473,6 +474,7 @@ impl Registry {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(ctx("inspect registry"))?;
+        let mut rotation_schema = false;
         if !fresh {
             let version: Option<String> = if has_meta {
                 conn.query_row(
@@ -492,16 +494,18 @@ impl Registry {
                         | authority::SCHEMA_VERSION
                         | lightweight::SCHEMA_VERSION
                         | lightweight::OPTIONS_SCHEMA_VERSION
+                        | conversations::SCHEMA_VERSION
                 )
             ) {
                 return Err(format!(
-                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}, {}); \
+                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}, {}, {}); \
                      no automatic migration or reset. See docs/OPERATIONS.md before switching versions",
                     version.as_deref().unwrap_or("unknown"),
                     path.display(),
                     authority::SCHEMA_VERSION,
                     lightweight::SCHEMA_VERSION,
-                    lightweight::OPTIONS_SCHEMA_VERSION
+                    lightweight::OPTIONS_SCHEMA_VERSION,
+                    conversations::SCHEMA_VERSION
                 ));
             }
             if matches!(
@@ -510,6 +514,7 @@ impl Registry {
                     authority::SCHEMA_VERSION
                         | lightweight::SCHEMA_VERSION
                         | lightweight::OPTIONS_SCHEMA_VERSION
+                        | conversations::SCHEMA_VERSION
                 )
             ) {
                 conn.prepare(
@@ -523,12 +528,19 @@ impl Registry {
             }
             if matches!(
                 version.as_deref(),
-                Some(lightweight::SCHEMA_VERSION | lightweight::OPTIONS_SCHEMA_VERSION)
+                Some(
+                    lightweight::SCHEMA_VERSION
+                        | lightweight::OPTIONS_SCHEMA_VERSION
+                        | conversations::SCHEMA_VERSION
+                )
             ) {
                 conn.prepare("SELECT l.name_revision, cr.lead_id, cr.intent_digest FROM lightweight_leads l CROSS JOIN lightweight_creates cr LIMIT 0")
                     .map_err(ctx("incompatible registry: missing lightweight project ledger"))?;
             }
-            if version.as_deref() == Some(lightweight::OPTIONS_SCHEMA_VERSION) {
+            if matches!(
+                version.as_deref(),
+                Some(lightweight::OPTIONS_SCHEMA_VERSION | conversations::SCHEMA_VERSION)
+            ) {
                 conn.prepare(
                     "SELECT operation_id, model, thinking FROM lightweight_create_options LIMIT 0",
                 )
@@ -542,6 +554,8 @@ impl Registry {
                 .map_err(ctx(
                     "incompatible registry schema: missing turn identity; see docs/OPERATIONS.md",
                 ))?;
+            rotation_schema = version.as_deref() == Some(conversations::SCHEMA_VERSION);
+            conversations::check_schema(&conn, rotation_schema)?;
         }
         conn.execute_batch(
             "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;
@@ -556,7 +570,7 @@ impl Registry {
             .map_err(ctx("turn result schema"))?;
         tx.execute_batch(lead_replies::DDL)
             .map_err(ctx("lead reply schema"))?;
-        topics::migrate(&tx).map_err(ctx("topic schema"))?;
+        topics::migrate(&tx, rotation_schema).map_err(ctx("topic schema"))?;
         tx.execute_batch(chat::DDL).map_err(ctx("chat schema"))?;
         tx.execute_batch(authority::DDL)
             .map_err(ctx("project authority schema"))?;
@@ -1926,6 +1940,7 @@ impl Registry {
         );
         Ok(AgentRow {
             id: a.id.clone(),
+            conversation: None,
             name,
             role: a.role,
             parent_id: a.parent_id.clone(),

@@ -74,6 +74,7 @@ impl Actor {
     async fn attach_admit(&mut self) -> std::result::Result<Admit, AttachBeginError> {
         use AttachBeginError::NotAdmitted;
         let rec = self.record().map_err(NotAdmitted)?;
+        self.check_conversation_writer(&rec).map_err(NotAdmitted)?;
         if attach::lightweight_profile(&self.d, &rec).map_err(NotAdmitted)? {
             return Err(NotAdmitted(attach::LIGHTWEIGHT_ATTACH_REFUSAL.into()));
         }

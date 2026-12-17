@@ -28,6 +28,7 @@ async fn busy_send_refuses_without_writing_and_only_explicit_preflight_refusal_i
         let (reply, receipt) = oneshot::channel();
         a.send_topic(
             TopicSendParams {
+                conversation_generation: None,
                 scope: topic.scope.clone(),
                 topic_id: topic.id.clone(),
                 operation_id: crate::util::ulid(),
@@ -84,6 +85,7 @@ async fn queued_topic_receipt_survives_client_loss_and_clear_does_not_restore_in
     let operation_id = crate::util::ulid();
     a.send_topic(
         TopicSendParams {
+            conversation_generation: None,
             scope: topic.scope.clone(),
             topic_id: topic.id.clone(),
             operation_id: operation_id.clone(),
@@ -119,6 +121,7 @@ async fn queued_topic_receipt_survives_client_loss_and_clear_does_not_restore_in
     let (reply, receipt) = oneshot::channel();
     a.send_topic(
         TopicSendParams {
+            conversation_generation: None,
             scope: topic.scope.clone(),
             topic_id: topic.id.clone(),
             operation_id,
@@ -205,6 +208,7 @@ async fn topic_send_uses_real_pi_codec_and_only_manifest_proven_reply() {
             let topic_id = TopicId(crate::util::ulid());
             a.send_director_topic(
                 DirectorTopicSendParams {
+                    conversation_generation: None,
                     director_id,
                     topic_id: topic_id.clone(),
                     operation_id: operation_id.clone(),
@@ -222,6 +226,7 @@ async fn topic_send_uses_real_pi_codec_and_only_manifest_proven_reply() {
             let topic = topic(a);
             a.send_topic(
                 TopicSendParams {
+                    conversation_generation: None,
                     scope: topic.scope,
                     topic_id: topic.id.clone(),
                     operation_id: operation_id.clone(),
@@ -371,6 +376,7 @@ async fn director_topic_lost_receipt_is_durable_and_never_reenters_the_pipe() {
             })
             .unwrap();
     let send = DirectorTopicSendParams {
+        conversation_generation: None,
         director_id: a.id.clone(),
         topic_id: TopicId(crate::util::ulid()),
         operation_id: crate::util::ulid(),

@@ -76,6 +76,8 @@ fn generated_contract_keeps_nonobvious_success_shapes_and_constants() {
         .collect();
     assert_eq!(bridge, BRIDGE_METHODS.iter().copied().collect());
     assert!(BRIDGE_METHODS.contains(&method::BRIDGE_ACK));
+    assert!(BRIDGE_METHODS.contains(&method::DIRECTOR_PRIOR_SESSIONS));
+    assert!(!BRIDGE_METHODS.contains(&method::DIRECTOR_FRESH));
     assert!(method::ALL.contains(&method::PROJECT_HANDBACK_QUIET));
     assert!(!BRIDGE_METHODS.contains(&method::PROJECT_HANDBACK_QUIET));
     assert!(method::ALL.contains(&method::PROJECT_TAKE_QUIET));

@@ -313,6 +313,9 @@ pub struct ResolveParams {
 #[serde(rename_all = "camelCase")]
 pub struct SendParams {
     pub id: AgentId,
+    /// Optional owner-draft fence, checked by the actor after prior mailbox commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_generation: Option<u32>,
     pub text: String,
     #[serde(default)]
     pub mode: SendMode,

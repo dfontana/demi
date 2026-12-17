@@ -6,11 +6,11 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import type { AgentSession, ExtensionAPI, ExtensionError, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, JsonObject, Model, Provider, TranscriptContext } from "@earendil-works/pi-ai";
-import { PROTOCOL_VERSION, type WaitResult } from "../src/protocol.ts";
+import { PROTOCOL_VERSION, type PriorSessions, type WaitResult } from "../src/protocol.ts";
 
 const PI_VERSION = "1.6.0";
 export const BRIDGE_TOOLS = [
-  "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox", "answer", "board_read", "board_post", "director_create",
+  "dispatch", "send", "agents", "stop", "remove", "wait", "result", "inbox", "answer", "board_read", "board_post", "director_create", "prior_sessions",
 ] as const;
 
 interface RpcRecord { id?: number; method?: string; params?: unknown }
@@ -35,6 +35,7 @@ export class JourneyPeer {
   private dropBoardPost = false;
   private holdWaitReply = false;
   private nextWaitReply: WaitResult | undefined;
+  private priorSessionsResult: PriorSessions = { paths: [] };
   private listening = false;
 
   constructor(socketPath: string) {
@@ -55,6 +56,7 @@ export class JourneyPeer {
   dropNextBoardPost(): void { this.dropBoardPost = true; }
   holdNextWaitReply(): void { this.holdWaitReply = true; }
   replyToNextWait(result: WaitResult): void { this.nextWaitReply = result; }
+  setPriorSessionsResult(result: PriorSessions): void { this.priorSessionsResult = result; }
   refuseAck(token: string): void { this.refusedAcks.add(token); }
   dropBridgeConnections(): void { for (const socket of this.bridges) socket.destroy(); }
 
@@ -106,6 +108,7 @@ export class JourneyPeer {
       case "agents.get": this.reply(socket, request, { row: this.row(String(params.id ?? "pi-journey-director")), requests: [] }); return;
       case "agents.list": this.reply(socket, request, []); return;
       case "director.create": this.reply(socket, request, { id: "peer-1", name: params.name }); return;
+      case "director.priorSessions": this.reply(socket, request, this.priorSessionsResult); return;
       case "agents.spawn": {
         const id = `worker-${++this.nextWorker}`, row = this.row(id, String(params.name ?? id), params.cwd);
         this.workers.set(id, row); this.reply(socket, request, { id, name: row.name }); return;
@@ -286,7 +289,7 @@ export async function createPiJourneyHarness(
     await resourceLoader.reload();
     session = (await sdk.createAgentSession({ cwd, agentDir, model: JOURNEY_MODEL, thinkingLevel: "off", modelRuntime,
       settingsManager, resourceLoader, sessionManager: sdk.SessionManager.inMemory(cwd),
-      tools: [...BRIDGE_TOOLS.filter((name) => name !== "director_create" || role === "director"),
+      tools: [...BRIDGE_TOOLS.filter((name) => (name !== "director_create" && name !== "prior_sessions") || role === "director"),
         ...(artifactStage ? ["artifact_publish"] : [])] })).session;
     const extensionErrors: ExtensionError[] = [];
     await session.bindExtensions({ mode: "rpc", onError(error) { extensionErrors.push(error); },

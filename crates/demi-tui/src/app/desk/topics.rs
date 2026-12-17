@@ -70,6 +70,7 @@ impl ActiveTopic {
 
 #[derive(Default)]
 struct History {
+    director: Option<AgentId>,
     // Newest first. Older pages stay in this same scope, never mixed with
     // General or another topic. An explicit top-page refresh replaces a stale window.
     exchanges: Vec<TopicExchange>,
@@ -256,10 +257,49 @@ pub(super) struct Topics {
     create_pending: Option<(TopicCreateParams, u64)>,
     // Block duplicate sends when their effects are unknown; a missing
     // journal row is not proof that an operation never arrived.
-    unconfirmed: HashMap<TopicId, Vec<(String, u64)>>,
+    unconfirmed: HashMap<TopicId, Vec<TopicSendCheck>>,
+}
+
+struct TopicSendCheck {
+    director: AgentId,
+    operation: String,
+    revision: u64,
 }
 
 impl App {
+    pub(in crate::app) fn invalidate_discussion_epoch(&mut self, director: &AgentId) {
+        self.desk
+            .topics
+            .history
+            .retain(|_, history| history.director.as_ref() != Some(director));
+        self.desk
+            .topics
+            .lists
+            .retain(|scope, _| &scope.director_id != director);
+        self.desk
+            .topics
+            .list_due
+            .retain(|scope| &scope.director_id != director);
+        self.desk
+            .topics
+            .history_due
+            .retain(|read| &read.scope.director_id != director);
+        self.desk.topics.unconfirmed.retain(|_, checks| {
+            checks.retain(|check| &check.director != director);
+            !checks.is_empty()
+        });
+        self.invalidate_director_topics_epoch(director);
+        if self.desk_root().as_ref() == Some(director) {
+            self.load_director_topics(director);
+        }
+        if self
+            .active_topic()
+            .is_some_and(|topic| &topic.director == director)
+        {
+            self.refresh_active_topic(false);
+        }
+    }
+
     pub(in crate::app) fn exit_unconfirmed_topic_operations(&self) -> Vec<String> {
         let mut operations: Vec<_> = self
             .desk
@@ -267,7 +307,7 @@ impl App {
             .unconfirmed
             .values()
             .flatten()
-            .map(|(id, _)| id.clone())
+            .map(|check| check.operation.clone())
             .collect();
         operations.sort();
         operations
@@ -393,12 +433,12 @@ impl App {
         self.bound_topic()
             .and_then(|id| self.desk.topics.unconfirmed.get(id))
             .and_then(|rows| {
-                rows.iter().find(|(_, revision)| {
+                rows.iter().find(|check| {
                     self.active_topic().is_some_and(|topic| topic.v2)
-                        || *revision == self.editor_revision
+                        || check.revision == self.editor_revision
                 })
             })
-            .map(|(operation, _)| operation.as_str())
+            .map(|check| check.operation.as_str())
     }
 
     pub(in crate::app) fn stash_current_prompt(&mut self) {
@@ -1053,6 +1093,7 @@ impl App {
             .history
             .entry(topic_id.clone())
             .or_default();
+        history.director = Some(director.clone());
         let page = match result {
             Ok(page) => page,
             Err(error) => {
@@ -1069,7 +1110,8 @@ impl App {
         let mut confirmed = Vec::new();
         let mut resolved = Vec::new();
         if let Some(waiting) = self.desk.topics.unconfirmed.get_mut(&topic_id) {
-            waiting.retain(|(operation, revision)| {
+            waiting.retain(|check| {
+                let operation = &check.operation;
                 // Even if the new page can't join the pinned reading window,
                 // its exact operation rows are valid receipt evidence.
                 match page
@@ -1085,7 +1127,7 @@ impl App {
                     }
                     Some(TopicSendState::Accepted { disposition }) => {
                         resolved.push(operation.clone());
-                        confirmed.push((*revision, *disposition));
+                        confirmed.push((check.revision, *disposition));
                         false
                     }
                     _ => true,
@@ -1274,7 +1316,11 @@ impl App {
                         .unconfirmed
                         .entry(id.clone())
                         .or_default()
-                        .push((operation_id.clone(), revision));
+                        .push(TopicSendCheck {
+                            director: route.director().clone(),
+                            operation: operation_id.clone(),
+                            revision,
+                        });
                 }
                 if matches!(
                     route,

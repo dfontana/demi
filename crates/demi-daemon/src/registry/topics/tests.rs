@@ -29,6 +29,7 @@ fn create(reg: &Registry, scope: &TopicScope) -> ProjectTopic {
 
 fn submit(topic: &ProjectTopic, op: &str) -> TopicSendParams {
     TopicSendParams {
+        conversation_generation: None,
         scope: topic.scope.clone(),
         topic_id: topic.id.clone(),
         operation_id: op.into(),

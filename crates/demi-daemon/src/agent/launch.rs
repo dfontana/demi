@@ -31,6 +31,9 @@ pub(super) enum LaunchPrompts {
     /// Wake without taking held owner input. Used by external delivery
     /// and explicit Tree Unpark; neither is a Send or Resume.
     PreserveHeld,
+    /// The committed conversation's first writer needs a real Pi state
+    /// receipt, not only successful execution of the guard's program.
+    Fresh,
     RetainLast {
         resume_notice: Option<String>,
     },
@@ -132,6 +135,7 @@ impl Actor {
             return Ok(());
         }
         let reserved_opening = matches!(prompts, LaunchPrompts::Opening);
+        let fresh = matches!(prompts, LaunchPrompts::Fresh);
         let resume_notice = prompts.take_sender_prompt(&mut intent);
         // Until this returns, no task or held prompt has been submitted. A
         // refused launch and a failed workspace preflight have the same retry boundary.
@@ -142,7 +146,7 @@ impl Actor {
             let opening = reserved_opening || self.d.reg.matches_opening(&self.id, &intent)?;
             self.prepare_workspace().await?;
             self.prepare_workspace_for_turn().await?;
-            self.launch().await?;
+            self.launch_with_probe(fresh).await?;
             // A promptless launch is idle. Also publish idle before the first slash
             // preflight so refusal can't strand the row in Starting.
             if !opening
@@ -218,7 +222,7 @@ impl Actor {
         prompts: LaunchPrompts,
     ) -> Result<bool> {
         let repo = self.d.writer_repo(rec).await?;
-        let take_held = !matches!(prompts, LaunchPrompts::PreserveHeld);
+        let take_held = !matches!(prompts, LaunchPrompts::PreserveHeld | LaunchPrompts::Fresh);
         if !self
             .d
             .submit(&self.id, repo.as_deref(), &mut intent, take_held)?
@@ -253,8 +257,12 @@ impl Actor {
         driver
     }
 
-    /// Persist launch n+1, then start a guard with pipes owned by this actor.
     pub(super) async fn launch(&mut self) -> Result<()> {
+        self.launch_with_probe(false).await
+    }
+
+    /// Persist launch n+1, then start a guard with pipes owned by this actor.
+    async fn launch_with_probe(&mut self, fresh: bool) -> Result<()> {
         let rec = self.record()?;
         let lightweight_lead = attach::lightweight_profile(&self.d, &rec)?;
         let mut required_model = None;
@@ -297,7 +305,11 @@ impl Actor {
             );
         }
         let n = self.launch + 1;
+        let rotated = self.check_conversation_writer(&rec)?;
         let argv = attach::argv(cfg, &rec, true, lightweight_lead)?;
+        if fresh || rotated {
+            super::fresh::require_session_argv(&rec, &argv)?;
+        }
         let places = crate::cache::places(&self.d, &rec).await?;
         let mut env = attach::env(cfg, &rec, true, &places, lightweight_lead)?;
         if !lightweight_lead {
@@ -368,6 +380,9 @@ impl Actor {
         } = {
             let _gate = self.d.admission.lock().unwrap();
             self.d.require_open()?;
+            if fresh {
+                super::fresh::require_blank_destination(&rec.session_ref)?;
+            }
             guard::spawn(cmd, &agent_dir, &format!("headless-{n}"))
                 .map_err(ctx("start writer guard"))?
         };
@@ -406,6 +421,9 @@ impl Actor {
             // keeps provably unwritten input in the existing held batch.
             self.confirm_launch_model(expected).await?;
         }
+        if fresh || rotated {
+            self.confirm_fresh_startup(&rec.session_ref).await?;
+        }
         self.rpc_live
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.set_run_status(RunStatus::Starting)?;
@@ -413,6 +431,8 @@ impl Actor {
         // Defaults need no exact assertion; keep the normal nonblocking
         // probe so the row can still display the actual model and thinking.
         if required_model.is_none()
+            && !fresh
+            && !rotated
             && let Err(error) = self.write_cmd(HarnessCommand::GetState).await
         {
             eprintln!("demid: {}: state probe: {error}", self.id);
@@ -470,7 +490,13 @@ impl Actor {
     /// or journal is ever treated as a live stream.
     pub(super) fn load_dormant(&mut self) -> Result<()> {
         self.status = self.record()?.run_status;
-        self.launch = self.d.reg.latest_launch(&self.id)?.map_or(0, |l| l.n);
+        let conversation = self.d.reg.conversation(&self.id)?;
+        self.launch = conversation.launch;
+        if conversation.generation != 0 && conversation.launch < conversation.first_launch {
+            // Rotation committed but no new writer has started. The active
+            // ring must never fall back to the previous launch's cursor.
+            self.set_conversation_floor(conversation.first_launch);
+        }
         Ok(())
     }
 }

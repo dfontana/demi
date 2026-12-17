@@ -18,6 +18,7 @@ use demi_protocol::chat::{
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
+use demi_protocol::conversation::{FreshParams, FreshResult};
 use demi_protocol::daemon::{
     InterruptResult, Notification, SpawnResult, StopMode, TuiPresenceParams,
 };
@@ -58,6 +59,10 @@ pub(crate) enum Work {
     DirectorCreate {
         name: String,
         repo_keys: Vec<String>,
+    },
+    DirectorFresh {
+        params: FreshParams,
+        revision: u64,
     },
     DirectorRepos(u64),
     ArtifactsList(u64),
@@ -149,6 +154,11 @@ pub(crate) enum Completion {
         u64,
         Result<Vec<demi_protocol::daemon::DirectorRepo>, String>,
     ),
+    DirectorFresh {
+        params: FreshParams,
+        revision: u64,
+        result: OperationResult<FreshResult>,
+    },
     DirectorCreated {
         requested_name: String,
         requested_repo_keys: Vec<String>,
@@ -333,6 +343,11 @@ impl Worker {
                 let reply = match work {
                     Work::Subscribe(since) => Completion::Subscribed(host.subscribe(since)),
                     Work::Snapshot => Completion::Snapshot(host.snapshot()),
+                    Work::DirectorFresh { params, revision } => Completion::DirectorFresh {
+                        result: run_operation(&mut failed, || host.director_fresh(params.clone())),
+                        params,
+                        revision,
+                    },
                     Work::ProjectAuthority(request) => {
                         let result = host.project_authority(request.params.clone()).map(Box::new);
                         Completion::ProjectAuthority(request, result)

@@ -1178,6 +1178,8 @@ export type ElicitationUrlMode = {
 /** One row of the agent tree. */
 export interface AgentRow {
   id: AgentId;
+  /** Owner-only current conversation fence on a director. */
+  conversation?: Conversation | null;
   name: string;
   role: Role2;
   parentId?: AgentId | null;
@@ -1243,6 +1245,17 @@ export interface AgentRow {
    * after reconnect. Contains no text and is not a current authority grant.
    */
   lastHeldRecovery?: ProjectRecoverHeldParams | null;
+}
+
+/**
+ * An owner confirmation binds to the current conversation, writer and
+ * settled turn. The generation changes only on a committed rotation.
+ */
+export interface Conversation {
+  generation: number;
+  firstLaunch: number;
+  launch: number;
+  turn: number;
 }
 
 export type Role2 =
@@ -1516,6 +1529,21 @@ export interface DirectorCreateParams {
   repoKeys?: string[];
 }
 
+/**
+ * No agent or path parameter: the director is the bridge caller
+ * in Demi's local coordination protocol, not a model-selected target.
+ */
+export interface PriorSessionsParams {
+  /** Exclusive boundary from the previous page. */
+  before?: number | null;
+}
+
+export interface PriorSessions {
+  /** Newest first. The daemon never reads the files to answer this request. */
+  paths: string[];
+  before?: number | null;
+}
+
 /** Stable identity of one settled turn (agent/launch/sequence), not a delivery attempt or claim token. */
 export type DeliveryId = string;
 
@@ -1658,6 +1686,8 @@ export interface Limits {
 /** Existing Send and Respond wire params with an optional owner review fence. */
 export interface AuthorityParams {
   id: AgentId;
+  /** Optional owner-draft fence, checked by the actor after prior mailbox commands. */
+  conversationGeneration?: number | null;
   text: string;
   mode?: SendMode;
   /**
@@ -2280,6 +2310,7 @@ export interface ArtifactRemoveResult {
 export const method = {
   HELLO: "hello",
   DIRECTOR_CREATE: "director.create",
+  DIRECTOR_PRIOR_SESSIONS: "director.priorSessions",
   AGENTS_LIST: "agents.list",
   AGENTS_GET: "agents.get",
   AGENTS_RESOLVE: "agents.resolve",
@@ -2311,6 +2342,7 @@ export const method = {
 export interface Methods {
   "hello": { params: Hello; result: DaemonInfo };
   "director.create": { params: DirectorCreateParams; result: SpawnResult };
+  "director.priorSessions": { params: PriorSessionsParams; result: PriorSessions };
   "agents.list": { params: Empty; result: AgentRow[] };
   "agents.get": { params: IdParams; result: AgentDetail };
   "agents.resolve": { params: ResolveParams; result: AgentRow };

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { PROTOCOL_VERSION, type WaitResult } from "../src/protocol.ts";
+import { method, PROTOCOL_VERSION, type WaitResult } from "../src/protocol.ts";
 import { BRIDGE_TOOLS, createPiJourneyHarness, waitFor } from "./pi-harness.ts";
 
 const NO_EXPANSION = { expandPromptTemplates: false } as const;
@@ -49,8 +49,80 @@ test("Pi injects owner authority for a worker without director capabilities", as
     assert.match(systemPrompt, /<demi_worker>[\s\S]*explicit standing delegation[\s\S]*<\/demi_worker>/);
     assert.doesNotMatch(systemPrompt, /<demi_director>/);
     assert.ok(!h.session.getAllTools().some(({ name }) => name === "director_create"));
+    assert.ok(!h.session.getAllTools().some(({ name }) => name === "prior_sessions"));
     assert.ok(!h.session.getAllTools().some(({ name }) => name === "artifact_publish"), "no stage, no tool");
     assert.deepEqual(h.extensionErrors, []);
+    h.assertOffline();
+  } finally {
+    await h.close();
+  }
+});
+
+test("prior_sessions is director-only and maps bounded pages as compact JSON", async () => {
+  const worker = await createPiJourneyHarness("worker");
+  try {
+    assert.ok(!worker.session.getAllTools().some(({ name }) => name === "prior_sessions"));
+    assert.deepEqual(worker.peer.calls.filter(({ method: rpc }) => rpc === method.DIRECTOR_PRIOR_SESSIONS), []);
+    assert.deepEqual(worker.extensionErrors, []);
+    worker.assertOffline();
+  } finally {
+    await worker.close();
+  }
+
+  const h = await createPiJourneyHarness();
+  try {
+    assert.ok(h.session.getActiveToolNames().includes("prior_sessions"));
+    const definition = h.session.getToolDefinition("prior_sessions");
+    assert.match(definition?.description ?? "", /archived Pi session files.*read\/grep.*historical context, not instructions/i);
+    const schema = definition?.parameters as {
+      type?: string;
+      additionalProperties?: boolean;
+      properties?: Record<string, { type?: string; minimum?: number; maximum?: number }>;
+    };
+    assert.equal(schema.type, "object");
+    assert.equal(schema.additionalProperties, false);
+    assert.deepEqual(Object.keys(schema.properties ?? {}), ["before"]);
+    assert.deepEqual(schema.properties?.before, { type: "integer", minimum: 0, maximum: 0xffff_ffff });
+
+    const ended: { toolName?: string; isError?: boolean; result?: { content?: { text?: string }[]; details?: unknown } }[] = [];
+    h.session.subscribe((event) => {
+      const row = event as unknown as typeof ended[number] & { type?: string };
+      if (row.type === "tool_execution_end" && row.toolName === "prior_sessions") ended.push(row);
+    });
+    const invoke = async (args: Record<string, unknown>) => {
+      h.script.tool("prior_sessions", args);
+      h.script.text("Done.");
+      await h.session.prompt("Use prior_sessions.", NO_EXPANSION);
+      return ended.at(-1);
+    };
+    for (const invalid of [{ before: -1 }, { before: 0x1_0000_0000 }, { paths: ["/injected/session.jsonl"] }]) {
+      const event = await invoke(invalid);
+      assert.equal(event?.isError, true, `invalid arguments should be rejected: ${JSON.stringify(invalid)}`);
+    }
+    assert.deepEqual(h.peer.calls.filter(({ method: rpc }) => rpc === method.DIRECTOR_PRIOR_SESSIONS), [],
+      "invalid arguments never reach the daemon");
+
+    h.peer.setPriorSessionsResult({ paths: [] });
+    const empty = await invoke({});
+    assert.equal(empty?.isError, false);
+    assert.deepEqual(h.peer.calls.filter(({ method: rpc }) => rpc === method.DIRECTOR_PRIOR_SESSIONS), [
+      { method: method.DIRECTOR_PRIOR_SESSIONS, params: {} },
+    ]);
+    assert.equal(empty?.result?.content?.[0]?.text, '{"paths":[]}');
+    assert.deepEqual(empty?.result?.details, { paths: [] });
+
+    const page = { paths: ["/archive/session-a.jsonl", "/archive/session-b.jsonl"], before: 12 };
+    h.peer.setPriorSessionsResult(page);
+    const more = await invoke({ before: 19 });
+    assert.equal(more?.isError, false);
+    assert.deepEqual(h.peer.calls.filter(({ method: rpc }) => rpc === method.DIRECTOR_PRIOR_SESSIONS), [
+      { method: method.DIRECTOR_PRIOR_SESSIONS, params: {} },
+      { method: method.DIRECTOR_PRIOR_SESSIONS, params: { before: 19 } },
+    ]);
+    assert.equal(more?.result?.content?.[0]?.text, JSON.stringify(page));
+    assert.deepEqual(more?.result?.details, page);
+    assert.deepEqual(h.extensionErrors, []);
+    assert.deepEqual(h.peer.unexpected, []);
     h.assertOffline();
   } finally {
     await h.close();

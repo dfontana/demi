@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use demi_adapters::driver::Driver;
+use demi_protocol::agent::SessionRef;
+use demi_protocol::conversation::{PriorSessions, PriorSessionsParams};
 use demi_protocol::daemon::TranscriptResult;
 use demi_protocol::event::{AgentEvent, EventEnvelope, TranscriptEntry};
 use demi_protocol::history::{TranscriptPage, TranscriptPosition};
@@ -223,6 +225,8 @@ pub(crate) fn page(
     limit: usize,
     live: Option<Live>,
 ) -> Result<TranscriptPage> {
+    let current = d.reg.conversation(&rec.id)?;
+    let live = live.filter(|l| l.launch >= current.first_launch && l.launch <= current.launch);
     let mut selected = Selected::new();
     let mut cursor = None;
     let mut done = false;
@@ -238,7 +242,10 @@ pub(crate) fn page(
         if done {
             break;
         }
-        if launch.n >= newest {
+        if launch.n < current.first_launch {
+            break;
+        }
+        if launch.n > current.launch || launch.n >= newest {
             continue;
         }
         let agent_dir = d.cfg.paths.agent_dir(&rec.id);
@@ -269,6 +276,7 @@ pub(crate) fn page(
     }
     let before = more.then(|| selected[0].0);
     Ok(TranscriptPage {
+        conversation_generation: current.generation,
         transcript: TranscriptResult {
             entries: selected.into_iter().map(|(_, e)| e).collect(),
             cursor,
@@ -276,6 +284,50 @@ pub(crate) fn page(
         before,
         unavailable_launches: unavailable,
     })
+}
+
+/// This is a directory of *registered* prior sessions, not a scan of Pi's
+/// session directory (which can also contain unrelated native sessions).
+/// Bound both the database page and stat calls, even if many files vanished.
+pub(crate) fn prior_sessions(
+    d: &Daemon,
+    rec: &AgentRecord,
+    request: PriorSessionsParams,
+) -> Result<PriorSessions> {
+    const PAGE: usize = 16;
+    let initial = d.cfg.harness.new_session(&rec.id);
+    let rows = d.reg.archives(&rec.id, request.before, PAGE + 1)?;
+    let before = (rows.len() > PAGE).then(|| rows[PAGE - 1].generation);
+    let mut paths = Vec::new();
+    for row in rows.into_iter().take(PAGE) {
+        let expected = crate::agent::conversation_session(initial.clone(), row.generation)?;
+        if expected != row.session || expected == rec.session_ref {
+            return Err("prior session identity does not match this director".into());
+        }
+        let SessionRef::Pi { session_file } = expected else {
+            return Err("not a Pi session".into());
+        };
+        if available_session(&session_file) {
+            paths.push(session_file);
+        }
+    }
+    Ok(PriorSessions { paths, before })
+}
+
+/// Never follow substituted symlinks in the managed Pi session collection.
+/// XDG itself can be a symlink. An unmaterialized Pi session is normal.
+fn available_session(path: &Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Some(collection) = dir.parent() else {
+        return false;
+    };
+    path.is_absolute()
+        && [collection, dir]
+            .into_iter()
+            .all(|p| p.symlink_metadata().is_ok_and(|m| m.is_dir()))
+        && path.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
 /// Delete only the known per-launch artifacts, never a directory or a

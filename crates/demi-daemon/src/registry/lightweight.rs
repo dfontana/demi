@@ -298,7 +298,7 @@ impl Registry {
             tx.execute("INSERT INTO lightweight_creates(operation_id,director_id,lead_id,intent_digest,name) VALUES(?1,?2,?3,?4,?5)", params![p.operation_id, p.director_id.0, lead.id.0, digest, name])?;
             if p.model.is_some() || p.thinking.is_some() {
                 tx.execute("INSERT INTO lightweight_create_options(operation_id,model,thinking) VALUES(?1,?2,?3)", params![p.operation_id, p.model, p.thinking])?;
-                tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value<>?1", [OPTIONS_SCHEMA_VERSION])?;
+                tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value IN (?2,?3,?4)", params![OPTIONS_SCHEMA_VERSION, super::SCHEMA_VERSION, super::authority::SCHEMA_VERSION, SCHEMA_VERSION])?;
             } else {
                 tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value IN (?2,?3)", params![SCHEMA_VERSION, super::SCHEMA_VERSION, super::authority::SCHEMA_VERSION])?;
             }

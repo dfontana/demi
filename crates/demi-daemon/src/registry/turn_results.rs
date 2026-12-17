@@ -211,8 +211,9 @@ impl Registry {
             c.query_row(
                 "SELECT result.payload, result.full_text, private.lead_id FROM turn_results result
                  LEFT JOIN project_private_results private ON private.result_id=result.id
-                 WHERE result.worker_id=?1 ORDER BY result.turn DESC LIMIT 1",
-                [&id.0],
+                 WHERE result.worker_id=?1 AND (?2 IS NULL OR result.launch_n>?2)
+                 ORDER BY result.turn DESC LIMIT 1",
+                params![id.0, super::conversations::archived_through(c, id)?],
                 |r| {
                     let private = r.get::<_, Option<String>>(2)?;
                     if caller.is_some()

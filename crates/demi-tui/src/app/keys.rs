@@ -105,7 +105,9 @@ impl App {
             }
         }
         if owner == InputOwner::Confirmation {
-            if self.outbox.review_open() {
+            if self.fresh.review_open() {
+                self.fresh_key(key, Instant::now());
+            } else if self.outbox.review_open() {
                 self.outbox_key(key);
             } else {
                 self.confirmation_key(key);
@@ -1467,15 +1469,12 @@ impl App {
         if !self.slash_catalog_supported(&id) {
             return false;
         }
-        let Some(commands) = self.commands.get(&id) else {
+        let Some(matches) = self.slash_matches() else {
             self.request_catalog();
             self.dirty = true;
             return true;
         };
-        if !commands
-            .iter()
-            .any(|command| command.name.starts_with(body))
-        {
+        if matches.is_empty() {
             self.notice(Severity::Warning, "No matching slash command");
         } else {
             self.accept_slash_match(true);
@@ -1485,6 +1484,12 @@ impl App {
     }
 
     pub(super) fn submit_input(&mut self, mut submission: Submission) {
+        // Never pass Demi's reserved name to Pi (including a colliding
+        // extension/native panel), even on unsupported or non-General targets.
+        if slash_parts(submission.text.trim_start()).is_some_and(|(name, _)| name == "new") {
+            self.open_fresh_review(&submission);
+            return;
+        }
         if self.block_unconfirmed_submission(&submission) {
             return;
         }
@@ -1890,7 +1895,23 @@ impl App {
             if !self.slash_catalog_supported(id) {
                 return None;
             }
-            self.commands.get(id)?.as_slice()
+            let local = self.fresh_offered(id);
+            let remote = self.commands.get(id);
+            if !local && remote.is_none() {
+                return None;
+            }
+            let mut matches: Vec<_> = remote
+                .into_iter()
+                .flatten()
+                .filter(|c| c.name != "new" && c.name.starts_with(body))
+                .collect();
+            if local && "new".starts_with(body) {
+                matches.insert(0, &*super::fresh::COMMAND);
+            } else if remote.is_none() {
+                return None;
+            }
+            matches.sort_by_key(|command| command.name != body);
+            return Some(matches);
         };
         let mut matches: Vec<_> = commands
             .iter()
@@ -1952,6 +1973,7 @@ impl App {
             return true;
         }
         if !extend
+            && name != "new"
             && let Some(id) = self.selected.clone()
             && self.commands.get(&id).is_some_and(|cs| {
                 cs.iter()

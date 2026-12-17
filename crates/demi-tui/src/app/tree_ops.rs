@@ -56,6 +56,7 @@ struct ReviewedMember {
     parent: Option<AgentId>,
     name: String,
     shown: String,
+    generation: u32,
     skip: Option<&'static str>,
     // Only an eligible Resume target can release held input.
     held: u32,
@@ -176,7 +177,7 @@ pub(super) struct TreeRun {
     held_queue_warnings: usize,
     changed: Option<String>,
     detail: Vec<String>,
-    remaining: HashMap<AgentId, String>,
+    remaining: HashMap<AgentId, (String, u32)>,
 }
 
 impl App {
@@ -233,6 +234,7 @@ impl App {
                     parent: row.parent_id.clone(),
                     name: row.name.clone(),
                     shown: self.operation_label(&row.id, 20),
+                    generation: self.conversation_generation(&row.id),
                     held: if operation == TreeOperation::Resume && skip.is_none() {
                         row.held
                     } else {
@@ -270,6 +272,9 @@ impl App {
         operation: TreeOperation,
         row: &AgentRow,
     ) -> Option<&'static str> {
+        if !self.conversation_row_current(&row.id) {
+            return Some("conversation refreshing");
+        }
         match operation {
             TreeOperation::Resume => {
                 return (!row.lifecycle.eligible_for_bulk_resume()).then(|| row.lifecycle.as_str());
@@ -379,7 +384,11 @@ impl App {
                         .map(|reason| format!("{} · skipped at selection: {reason}", member.shown))
                 })
                 .collect(),
-            remaining: job.targets.iter().cloned().collect(),
+            remaining: job
+                .targets
+                .iter()
+                .map(|(id, name)| (id.clone(), (name.clone(), self.conversation_generation(id))))
+                .collect(),
         });
         let targets = job.targets.into_iter().map(|(id, _)| id).collect();
         for receipt in worker.spawn_tree(key, operation, targets) {
@@ -405,15 +414,23 @@ impl App {
         id: AgentId,
         result: OperationResult<TreeReceipt>,
     ) {
+        let generation = self.conversation_generation(&id);
         let Some(run) = self.tree_run.as_mut().filter(|run| run.key == batch) else {
             return;
         };
-        let Some(name) = run.remaining.remove(&id) else {
+        let Some((name, expected)) = run.remaining.remove(&id) else {
             return;
         };
         let mut issue = None;
         let mut queue = None;
         match result {
+            _ if expected != generation => {
+                run.skipped += 1;
+                run.detail.push(format!(
+                    "{name} · previous conversation receipt not applied"
+                ));
+                run.changed = Some("conversation changed".into());
+            }
             Ok(TreeReceipt::Applied) => {
                 run.receipts += 1;
                 run.detail.push(format!("{name} · {}", run.applied_label()));

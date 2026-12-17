@@ -62,6 +62,7 @@ pub(super) struct AgentPlan {
     focus: Focus,
     id: AgentId,
     name: String,
+    generation: u32,
     lifecycle: Lifecycle,
     project: Vec<AgentId>,
     held: u32,
@@ -353,6 +354,9 @@ impl App {
     ) -> Result<AgentPlan, String> {
         self.session_snapshot_ready()?;
         let row = self.reviewed_row().ok_or(NO_AGENT_SELECTED)?;
+        if !self.conversation_row_current(&row.id) {
+            return Err("Conversation is refreshing; no action taken".into());
+        }
         if self
             .agents
             .iter()
@@ -484,6 +488,7 @@ impl App {
             focus: self.focus,
             id: row.id.clone(),
             name: row.name.clone(),
+            generation: self.conversation_generation(&row.id),
             lifecycle: row.lifecycle.clone(),
             project,
             held: if operation == AgentOperation::Resume {

@@ -34,6 +34,20 @@ pub(super) struct DirectorTopics {
 }
 
 impl App {
+    pub(super) fn invalidate_director_topics_epoch(&mut self, root: &AgentId) {
+        let director = &mut self.desk.topics.director;
+        director.pages.remove(root);
+        director.list_due.remove(root);
+        director
+            .history_due
+            .retain(|read| &read.director_id != root);
+        for ((owner, _), local) in &mut director.local {
+            if owner == root {
+                local.session_guard = None;
+            }
+        }
+    }
+
     pub(in crate::app) fn set_director_topics_available(&mut self, available: bool) {
         let director = &mut self.desk.topics.director;
         if director.supported != available {

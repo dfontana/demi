@@ -32,6 +32,22 @@ The TUI's `Space p c` check is read-only: it reports the current handler separat
 
 Recheck the installed Pi package's RPC, session-format, extension and CLI docs and its implementation when changing a pin. The [recorded inputs](../fixtures/pi/README.md) are Pi 1.2.0; the [supplemental fixtures](../crates/demi-adapters/tests/fixtures/README.md) are crafted, and the [bridge SDK journeys](../bridge/README.md) exercise Pi 1.6.0 offline. These are evidence for the named inputs, not a version support matrix.
 
+### Fresh director sessions
+
+Demi changes the session by closing the old RPC writer and launching Pi
+with another explicit `--session` file, not by executing a native slash
+command or fabricating a session header. For rotation, a correlated
+`get_state` must name that exact `sessionFile` even when the file is not
+yet present. The old writer must also confirm `isStreaming: false`,
+`isCompacting: false` and `pendingMessageCount: 0`. Conflicting launcher
+session arguments are unsupported. The same named file is checked again
+when launching a rotated session. A clean shutdown permits the normal
+extension shutdown hooks to run; an unproved exit never authorizes rotation.
+
+The director's `prior_sessions` bridge tool only requests a page of existing
+file paths. Its RPC has no agent ID, search string or caller-supplied path.
+Like other local tools it relies on the owner's trusted harness environment.
+
 ## Opt-in native panels
 
 Stock Pi RPC offers plain status and line widgets plus a small set of standard dialogs. It does not serialize `ctx.ui.custom` factories or `setWidget` factories, and `get_commands` is an invocation catalogue, not a management view. [Native panels](PANELS.md) are a separate, additive bridge protocol for extensions opting in inside the selected live writer. Pi 1.7’s extension API `getCommands()` and RPC `get_commands` expose the resolved `invocationName` (`name:1`, `name:2` for collisions). The bridge checks the exact invocation and `sourceInfo.path` in-process; no source path is part of the panel wire protocol. Use exclusive attach for an unmodified interactive manager.

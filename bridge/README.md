@@ -4,6 +4,11 @@ Demi loads this extension only in its own Pi processes. There is no separate ext
 
 Demi's `/model` picker asks the live, target agent's RPC bridge for its resolved Pi model scope. The additive `bridge.modelScope` query and `bridge.modelScopeReply` are scoped to that connection; they do not change the protocol version or affect other bridge operations. A missing, outdated or unresponsive bridge makes the picker unavailable; it never falls back to the provider catalogue. A Pi process surviving a daemon upgrade still has its old extension until reloaded or relaunched. The `demi data models` CLI and `/thinking` picker keep their existing behavior.
 
+Only directors register `prior_sessions`. On an explicit call it asks for
+one page of this director's existing archived Pi session paths. It never
+opens the files or injects them into a prompt. Starting fresh is an owner
+TUI action, not a bridge tool.
+
 ## Lightweight-project leads
 
 For these headless leads, Demi launches Pi without discovered extensions (including built-ins) or MCP, declines project-local trust, and selects only native `read`/`ls` and the bridge's workspace request and implementer coordination tools. The bridge also blocks other and nested model tool calls and rejects Pi's native shell RPC. The daemon remains responsible for admitting a verified isolated implementation worker and authorizing coordination. The discussion lead never takes on the worker's tools or attaches to interactive Pi.

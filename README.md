@@ -46,6 +46,24 @@ match the shipping settings.
 4. **I inspect before landing.** I ask the original lead to fold and reap its disposable workers, keep its own workspace, and report the full base and tip, location, tests and limits. I inspect that pair with jj, or open the project's current unlanded stack with [external review](docs/OPERATIONS.md#external-review). I land it myself, or explicitly authorize the director or lead to do it. I identify the repo, bookmark and reviewed endpoints; a local landing is not permission to push, and review notes, boards and tool results aren't owner approval.
 5. **I leave work running.** `Space q` quits a clean TUI immediately; it never stops the daemon or agents. If quitting would lose a nonempty unsent local draft or the exact current-TUI operation ID needed to inspect an unsettled handoff or other unconfirmed action, Demi shows `Quit Demi?` and names what is at risk; an empty New project composer alone is not at risk. I press `q` on that warning to quit. Other active agents or an already attached Pi alone do not trigger it. To borrow an exact session in native Pi, `Space a a` attaches/rejoins directly and shows the existing `Attaching to …` handoff progress. **Quit Pi** to return the writer; **detaching** zmx (`Ctrl+\`) leaves Pi in control. [Attach and writer recovery](crates/demi-daemon/ATTACH.md).
 
+### A fresh General conversation
+
+In **General**, type `/new` and press Enter. Check the director's name and
+the effect, then press Enter again to start fresh, or Esc to cancel. In a
+terminal without key releases, pause a second between presses. This is not
+`/compact`: there's no summary, automatic history lookup or opening message.
+You keep the same director, projects, workers, access and work in progress.
+Regular project discussions share the director's context, so that context
+starts fresh too. Their saved history remains, and future replies and
+questions can still arrive. Other directors and the leads' own chats don't reset.
+
+The original Pi files stay on disk. When something from an earlier
+conversation matters, the director can use `prior_sessions` to find its
+own archived files, then ordinary tools to look up only what's needed.
+Old text is history, not new instructions or permission. See
+[operating notes](docs/OPERATIONS.md#starting-fresh-in-general) before a
+first reset on an existing profile.
+
 ### Owner-led projects
 
 Use **New project** when a task should have its own persistent coordinator rather than become part of the director's General conversation. `Space n` in General or `n` at the Desk top opens a blank, conversation-style draft under the exact director. Opening creates no project, session, workspace or director turn. `Enter` submits the first request only while the exact `Enter send` action is visible; otherwise nothing is sent and the draft stays local. The shared Helix editor supports `Ctrl+j` / `Shift+Enter` newlines and `Ctrl+g` for the local `$EDITOR`. `@` completion searches the TUI launch folder and inserts an absolute path reference as text: it does not attach or read file contents, grant a workspace, or ensure that another environment can reach the path. Esc returns to Normal, then backs out with the draft retained; in Normal mode `Space c s` stashes or restores that prompt together with its launch choices, locally in this TUI.

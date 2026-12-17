@@ -334,6 +334,8 @@ async fn explicit_project_model_checks_only_the_correlated_writer_state() {
                 model: model.map(str::to_owned),
                 thinking: Some("low".into()),
                 session_name: None,
+                session_file: None,
+                quiescent: true,
             }),
         };
         world.actor.codec = Some(Box::new(FakeDriver {

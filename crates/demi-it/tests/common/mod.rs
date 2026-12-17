@@ -523,6 +523,7 @@ pub fn pi_model_telemetry(model: &str, thinking: &str) -> Value {
     json!([
         {"expect":{"type":"get_state"},"emit":[{"reply":{"success":true,"data":{
             "model":{"provider":provider,"id":id},"thinkingLevel":thinking,
+            "sessionFile":"$PI_SESSION_FILE",
             "isStreaming":false,"isCompacting":false,"pendingMessageCount":0
         }}}]},
         {"expect":{"type":"get_commands"},"emit":[{"reply":{"success":true,"data":{"commands":[]}}}]},

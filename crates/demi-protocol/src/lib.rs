@@ -18,6 +18,7 @@ pub mod board;
 pub mod cache;
 pub mod chat;
 pub mod control;
+pub mod conversation;
 pub mod daemon;
 pub mod delivery;
 pub mod env;

@@ -377,8 +377,23 @@ pub fn validate_script(script: &Value) -> Result<(), String> {
 pub fn run(path: &Path, fatal: impl Fn(&str) + Sync) -> Result<(), String> {
     let load = || {
         let script = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        serde_json::from_slice(&script)
-            .map_err(|e| format!("invalid script {}: {e}", path.display()))
+        let mut script: Script = serde_json::from_slice(&script)
+            .map_err(|e| format!("invalid script {}: {e}", path.display()))?;
+        // Pi reports the selected file even before it has written an entry.
+        // Resolve only the explicit reusable telemetry fixture's placeholder.
+        for exchange in &mut script.reusable {
+            if exchange.expect["type"] == "get_state" {
+                for output in &mut exchange.emit {
+                    if let Output::Reply(reply) = output
+                        && reply["data"]["sessionFile"] == "$PI_SESSION_FILE"
+                    {
+                        let mut argv = std::env::args_os().skip_while(|a| a != "--session");
+                        reply["data"]["sessionFile"] = json!(argv.nth(1).map(PathBuf::from));
+                    }
+                }
+            }
+        }
+        Ok(script)
     };
     drive(load()?, io::stdin().lock(), io::stdout(), load, |error| {
         fatal(&format!("{}: {error}", path.display()));

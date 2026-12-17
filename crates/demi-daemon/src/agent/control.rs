@@ -25,6 +25,7 @@ pub(super) enum PendingControl {
     Topic(super::topics::PendingTopic),
     Commands(oneshot::Sender<Result<Vec<AgentCommand>>>),
     LaunchModel(oneshot::Sender<Result<Option<String>>>),
+    FreshState(oneshot::Sender<Result<super::fresh::Sample>>),
     SendPreflight {
         prompt: Prompt,
         disposition: Disposition,
@@ -55,6 +56,7 @@ fn fail_control(pending: PendingControl, error: String) {
         PendingControl::Topic(pending) => pending.unconfirmed(error),
         PendingControl::Commands(reply) => reply_error(reply, error),
         PendingControl::LaunchModel(reply) => reply_error(reply, error),
+        PendingControl::FreshState(reply) => reply_error(reply, error),
         PendingControl::SendPreflight { reply, .. } => {
             answer(reply, Err(error));
         }
@@ -301,6 +303,23 @@ impl Actor {
             (PendingControl::LaunchModel(reply), ControlResponse::SessionState { model, .. }) => {
                 let _ = reply.send(Ok(model));
             }
+            (
+                PendingControl::FreshState(reply),
+                ControlResponse::SessionState {
+                    model,
+                    thinking,
+                    session_file,
+                    quiescent,
+                    ..
+                },
+            ) => {
+                let _ = reply.send(Ok(super::fresh::Sample {
+                    model,
+                    thinking,
+                    session_file,
+                    quiescent,
+                }));
+            }
             (PendingControl::Commands(reply), ControlResponse::Commands(commands)) => {
                 self.commands = Some(commands.clone());
                 let _ = reply.send(Ok(commands));
@@ -380,9 +399,7 @@ impl Actor {
             (
                 PendingControl::Configure { reply, thinking: _ },
                 ControlResponse::SessionState {
-                    model,
-                    thinking,
-                    session_name: _,
+                    model, thinking, ..
                 },
             ) => {
                 // Pi persists the switch in its session, but Demi's launch

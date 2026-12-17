@@ -521,6 +521,9 @@ fn observe_exit(pid: Pid, block: bool) -> io::Result<bool> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::start_fixture as start_fixture_writer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -555,7 +558,7 @@ mod tests {
         Ok(cmd)
     }
 
-    fn start_fixture(cmd: Command, dir: &Path) -> GuardedProcess {
+    pub(crate) fn start_fixture(cmd: Command, dir: &Path) -> GuardedProcess {
         let mut process = spawn_waiting(cmd, dir, "headless-1", fixture).unwrap();
         process.lifeline.authorize().unwrap();
         process

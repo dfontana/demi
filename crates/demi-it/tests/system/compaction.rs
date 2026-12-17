@@ -64,6 +64,46 @@ fn compact_end(reason: &str, will_retry: bool) -> Value {
 }
 
 #[test]
+fn fresh_does_not_overtake_a_manual_compaction_or_its_accepted_input() {
+    let mut world = World::sandbox();
+    let gate = world.pi_gate("director compact receipt");
+    world.expect_case(
+        "director",
+        vec![json!({"expect":{"type":"compact"},"emit":[
+            compact_start("manual"),compact_end("manual",false),{"wait":gate.path()},
+            {"reply":{"success":true,"data":{"tokensBefore":12}}}
+        ]})],
+    );
+    world.expect_case("director", vec![pi_text_exchange("keep me", "still here")]);
+    world.start_daemon(&[]);
+    let mut owner = world.conversation_tui();
+    let id = common::ensure_director(&mut owner);
+    let review = owner.fresh_review(&id);
+    let receipt = compact(&world, &id);
+    let release = gate.wait_for_peer();
+    assert!(wait(|| owner
+        .transcript(&id)
+        .to_string()
+        .contains("new summary")));
+    assert_eq!(send(&mut owner, &id, "keep me", "steer"), "queued");
+    assert!(owner.request("director.fresh", review.clone()).is_err());
+    assert!(prompts(&world, &id, 1).is_empty());
+    release.release();
+    receipt.join().unwrap().unwrap();
+    assert!(wait(|| owner
+        .transcript(&id)
+        .to_string()
+        .contains("still here")));
+    owner.idle(&id);
+    assert_eq!(prompts(&world, &id, 1).len(), 1);
+    assert!(
+        owner.request("director.fresh", review).is_err(),
+        "new turn invalidates confirmation"
+    );
+    assert_eq!(owner.row(&id)["conversation"]["generation"], 0);
+}
+
+#[test]
 fn manual_compaction_queues_before_start_and_after_end_in_fifo_order() {
     let mut world = World::sandbox();
     let before = world.pi_gate("before manual start");

@@ -698,6 +698,19 @@ async fn forward(
         if !wanted(id) {
             continue;
         }
+        // A same-ID director can now own a different session. An old
+        // cursor must rehydrate the current conversation, not replay the
+        // end of the archived one (even if the ring still reaches it).
+        if !d
+            .reg
+            .conversation(id)
+            .is_ok_and(|c| c.generation == 0 || since.launch >= c.first_launch)
+        {
+            if !send(&Notification::Resync(IdParams { id: id.clone() })) {
+                return;
+            }
+            continue;
+        }
         sent.insert(id.clone(), *since);
         let ring = d
             .existing_handle(id)
@@ -798,6 +811,15 @@ impl Refusal for String {
 impl Refusal for TxError {
     fn into_rpc(self) -> RpcError {
         transaction_write_error(self)
+    }
+}
+
+impl Refusal for crate::agent::FreshError {
+    fn into_rpc(self) -> RpcError {
+        match self {
+            Self::Refused(reason) => no_effect(NoEffect::Refused, reason),
+            Self::Unconfirmed(reason) => refused(reason),
+        }
     }
 }
 
@@ -942,6 +964,9 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         "artifacts.v1".into(),
     ];
     if is_owner_client(Some(h.client), h.agent_id.as_ref()) {
+        if h.client == ClientKind::Tui {
+            capabilities.push(demi_protocol::conversation::FRESH_CAPABILITY.into());
+        }
         capabilities.push(chat::CAPABILITY.into());
         capabilities.push(authority::AUTHORITY_CAPABILITY.into());
         capabilities.push(authority::QUIET_TAKE_CAPABILITY.into());
@@ -1630,11 +1655,46 @@ async fn call(
             }
             ok(d.ensure_director().await.map_err(refused)?)
         }
+        rpc_method::DIRECTOR_FRESH => {
+            if !owner || caller_kind != Some(ClientKind::Tui) {
+                return Err(no_effect(
+                    NoEffect::Refused,
+                    "only the owner TUI can start a fresh conversation",
+                ));
+            }
+            let p: demi_protocol::conversation::FreshParams = params(p)?;
+            let _guard = d.fence_replacement(&p.id).await.map_err(refused)?;
+            if let Some(receipt) = d.reg.fresh_receipt(&p).map_err(refused)? {
+                return ok(receipt);
+            }
+            let target = agent(d, &p.id)?;
+            if !target.is_root_director() {
+                return Err(no_effect(NoEffect::Refused, "not a director conversation"));
+            }
+            ok(ask(d, &target.id, |reply| Cmd::Fresh { params: p, reply }).await?)
+        }
         rpc_method::DIRECTOR_NEW => {
             if !is_owner_client(caller_kind, caller_id.as_ref()) {
                 return Err(refused("only the owner can replace the primary director"));
             }
             ok(d.new_director().await.map_err(refused)?)
+        }
+        rpc_method::DIRECTOR_PRIOR_SESSIONS => {
+            let Some(id) = caller_id.filter(|_| caller_kind == Some(ClientKind::Bridge)) else {
+                return Err(refused("prior sessions require a director bridge"));
+            };
+            let director = caller_agent(d, &id)?;
+            if !director.is_root_director() {
+                return Err(refused("prior sessions require a director bridge"));
+            }
+            let request = params(p)?;
+            let d = d.clone();
+            ok(tokio::task::spawn_blocking(move || {
+                crate::history::prior_sessions(&d, &director, request)
+            })
+            .await
+            .map_err(|_| refused("prior session lookup failed"))?
+            .map_err(refused)?)
         }
         rpc_method::DIRECTOR_REPOS => {
             if !is_owner_client(caller_kind, caller_id.as_ref()) {
@@ -1746,6 +1806,7 @@ async fn call(
             let mode = p.mode;
             let origin = caller_origin(d, caller_id.as_ref())?;
             ok(ask(d, &p.id, |reply| Cmd::Send {
+                conversation_generation: p.conversation_generation,
                 text,
                 mode,
                 origin,

@@ -14,6 +14,7 @@ use demi_protocol::chat::{
 use demi_protocol::control::{
     AgentCommand, AgentControl, AgentControlResult, CompactResult, ConfigureResult, ModelsResult,
 };
+use demi_protocol::conversation::{FreshParams, FreshResult};
 use demi_protocol::daemon::{
     DirectorRepo, Disposition, InterruptResult, Notification, NotificationSettings, SendMode,
     SpawnResult, StopMode, TuiPresenceParams,
@@ -48,6 +49,7 @@ pub struct Snapshot {
     pub director_topics_available: bool,
     pub lightweight_projects_available: bool,
     pub project_launch_options_available: bool,
+    pub director_fresh_available: bool,
 }
 
 /// On-demand read-only board operations. They deliberately stay outside the
@@ -207,6 +209,11 @@ pub trait Host {
         name: String,
         repo_keys: Vec<String>,
     ) -> OperationResult<SpawnResult>;
+    fn director_fresh(&mut self, _: FreshParams) -> OperationResult<FreshResult> {
+        Err(OperationError::NotAttempted(
+            "Fresh conversations unavailable".into(),
+        ))
+    }
     fn director_repos(&mut self) -> Result<Vec<DirectorRepo>, String> {
         Err("Director repository choices unavailable".into())
     }
@@ -386,13 +393,19 @@ pub trait ReceiptTransport: Send + Sync + 'static {
         ))
     }
     fn send(&self, id: AgentId, text: String, mode: SendMode) -> OperationResult<Disposition>;
-    fn send_with_authority(
+    fn send_with_fences(
         &self,
         id: AgentId,
         text: String,
         mode: SendMode,
         authority: Option<AuthorityFence>,
+        conversation_generation: Option<u32>,
     ) -> OperationResult<Disposition> {
+        if conversation_generation.is_some() {
+            return Err(OperationError::NotAttempted(
+                "Conversation fencing unavailable".into(),
+            ));
+        }
         if authority.is_some() {
             return Err(authority_unavailable());
         }

@@ -700,6 +700,20 @@ impl Daemon {
         }
     }
 
+    /// Exclude replacement while the primary actor rotates its conversation.
+    /// A peer's removal already runs on its own actor and takes this lock;
+    /// never hold it while waiting for that actor.
+    pub(crate) async fn fence_replacement(
+        &self,
+        id: &AgentId,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>> {
+        if self.reg.primary_director()?.is_some_and(|a| a.id == *id) {
+            Ok(Some(self.director_lock.lock().await))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Ensure the durable primary director exists. Concurrent TUI startups
     /// serialize here and all receive the same agent, regardless of peers.
     pub async fn ensure_director(self: &Arc<Self>) -> Result<SpawnResult> {

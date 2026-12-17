@@ -13,6 +13,13 @@ impl Daemon {
     pub(crate) fn owner_row(&self, rec: &AgentRecord) -> Result<AgentRow> {
         let mut row = self.reg.row(rec)?;
         row.last_settled_turn = self.reg.last_settled_turn(&rec.id)?;
+        // Recreate demotes the original director, but its retained transcript
+        // still starts at the same conversation boundary. Never regress a
+        // client's generation fence or let that row authorize another reset.
+        let conversation = self.reg.conversation(&rec.id)?;
+        if rec.is_root_director() || conversation.generation > 0 {
+            row.conversation = Some(conversation);
+        }
         if row.lightweight_name_revision.is_none() {
             return Ok(row);
         }

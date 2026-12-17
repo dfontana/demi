@@ -612,6 +612,7 @@ fn show(c: &mut Client, agent: String) -> Result<()> {
     let a = resolve(c, &agent)?;
     let mut entries = Vec::new();
     let mut unavailable = BTreeSet::new();
+    let mut generation = None;
     let mut before = None;
     loop {
         let mut page = c.transcript(
@@ -619,6 +620,14 @@ fn show(c: &mut Client, agent: String) -> Result<()> {
             before,
             Some(demi_protocol::history::MAX_LIMIT),
         )?;
+        if generation
+            .replace(page.conversation_generation)
+            .is_some_and(|g| g != page.conversation_generation)
+        {
+            return Err(
+                "conversation changed during transcript export; no transcript printed".into(),
+            );
+        }
         page.transcript.entries.append(&mut entries);
         entries = page.transcript.entries;
         unavailable.extend(page.unavailable_launches);

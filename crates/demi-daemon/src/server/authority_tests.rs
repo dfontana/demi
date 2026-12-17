@@ -1134,6 +1134,7 @@ async fn handback_refuses_held_queued_and_consumed_descendant_input_until_settle
         mode,
         origin,
         reply,
+        ..
     } = *command
     else {
         panic!("missing owner send")

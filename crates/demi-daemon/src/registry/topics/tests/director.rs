@@ -24,6 +24,7 @@ fn first(
     text: &str,
 ) -> DirectorTopicSendParams {
     DirectorTopicSendParams {
+        conversation_generation: None,
         director_id: director.id.clone(),
         topic_id: TopicId(crate::util::ulid()),
         operation_id: crate::util::ulid(),
@@ -162,6 +163,7 @@ fn lightweight_project_topic_reads_preserve_history_but_neither_send_api_can_wri
     );
     let op = crate::util::ulid();
     let v1 = TopicSendParams {
+        conversation_generation: None,
         scope,
         topic_id: old.topic_id.clone(),
         operation_id: op.clone(),
@@ -468,6 +470,7 @@ fn v1_v2_project_origin_shares_rows_and_freezes_legacy_null_addresses_on_rename(
         .unwrap();
     assert!(page(&reg, &legacy).exchanges[0].opening.is_some());
     let v2_send = DirectorTopicSendParams {
+        conversation_generation: None,
         director_id: director.id.clone(),
         topic_id: legacy.id.clone(),
         operation_id: crate::util::ulid(),

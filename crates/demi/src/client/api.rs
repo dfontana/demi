@@ -187,6 +187,7 @@ impl Client {
         mode: SendMode,
     ) -> CallResult<Disposition> {
         let params = SendParams {
+            conversation_generation: None,
             id,
             text,
             mode,
@@ -206,6 +207,7 @@ impl Client {
         authority: Option<AuthorityFence>,
     ) -> CallResult<Disposition> {
         let target = SendParams {
+            conversation_generation: None,
             id,
             text,
             mode,

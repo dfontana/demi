@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 pub const BRIDGE_METHODS: &[&str] = &[
     method::HELLO,
     method::DIRECTOR_CREATE,
+    method::DIRECTOR_PRIOR_SESSIONS,
     method::AGENTS_LIST,
     method::AGENTS_GET,
     method::AGENTS_RESOLVE,

@@ -34,21 +34,48 @@ CREATE TABLE IF NOT EXISTS project_update_checkpoints(
   lead_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
   delivery_id TEXT NOT NULL REFERENCES turn_results(id) ON DELETE CASCADE,
   PRIMARY KEY(director_id, lead_id));
--- Promotion/replacement, reparenting and session changes retire the old lane.
--- In particular a fresh director does not inherit another session's topics.
-CREATE TRIGGER IF NOT EXISTS retire_project_topics
-  AFTER UPDATE OF parent_id, role, session_ref ON agents
-  WHEN NEW.parent_id IS NOT OLD.parent_id OR NEW.role IS NOT OLD.role
-    OR NEW.session_ref IS NOT OLD.session_ref
-  BEGIN
-    DELETE FROM project_topics WHERE director_id=OLD.id OR lead_id=OLD.id;
-    DELETE FROM project_update_checkpoints WHERE director_id=OLD.id OR lead_id=OLD.id;
-  END;
 ";
 
 mod director;
 
-pub(super) fn migrate(tx: &Connection) -> rusqlite::Result<()> {
+const RETIRE_PROJECT: &str = "
+    DELETE FROM project_topics WHERE director_id=OLD.id OR lead_id=OLD.id;
+    DELETE FROM project_update_checkpoints WHERE director_id=OLD.id OR lead_id=OLD.id;";
+
+// Replacement and reparenting still retire lanes. A session change only
+// preserves them when it is the exact transition recorded by the rotation
+// transaction. This also leaves project Update cutoffs (not chat state) alone.
+const ROTATION_EXCEPTION: &str = "AND NOT (
+    NEW.conversation_generation = OLD.conversation_generation + 1 AND EXISTS (
+        SELECT 1 FROM conversation_rotations WHERE agent_id=OLD.id
+          AND generation=OLD.conversation_generation
+          AND session=OLD.session_ref AND successor=NEW.session_ref
+    ))";
+
+fn retire_triggers(tx: &Connection, rotation_schema: bool) -> rusqlite::Result<()> {
+    let (suffix, rotation_exception) = if rotation_schema {
+        ("_v6", ROTATION_EXCEPTION)
+    } else {
+        ("", "")
+    };
+    for (lane, body) in [("project", RETIRE_PROJECT), ("director", director::RETIRE)] {
+        tx.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS retire_{lane}_topics{suffix}
+              AFTER UPDATE OF parent_id, role, session_ref ON agents
+              WHEN NEW.parent_id IS NOT OLD.parent_id OR NEW.role IS NOT OLD.role
+                OR (NEW.session_ref IS NOT OLD.session_ref {rotation_exception})
+              BEGIN {body} END;"
+        ))?;
+    }
+    Ok(())
+}
+
+pub(super) fn migrate_rotation_fence(tx: &Connection) -> rusqlite::Result<()> {
+    tx.execute_batch("DROP TRIGGER retire_project_topics; DROP TRIGGER retire_director_topics;")?;
+    retire_triggers(tx, true)
+}
+
+pub(super) fn migrate(tx: &Connection, rotation_schema: bool) -> rusqlite::Result<()> {
     tx.execute_batch(DDL)?;
     tx.execute_batch(director::TABLES)?;
     for (table, column, statement) in [
@@ -78,7 +105,8 @@ pub(super) fn migrate(tx: &Connection) -> rusqlite::Result<()> {
             tx.execute_batch(statement)?;
         }
     }
-    tx.execute_batch(director::VIEWS_AND_FENCE)
+    tx.execute_batch(director::VIEWS)?;
+    retire_triggers(tx, rotation_schema)
 }
 
 #[derive(Clone, Copy)]
@@ -360,13 +388,15 @@ impl Registry {
             let changed = tx.execute(
                 &format!(
                     "UPDATE {table} SET state=?1
-                 WHERE operation_id=?2 AND topic_id=?3 AND state=?4"
+                 WHERE operation_id=?2 AND topic_id=?3 AND state=?4
+                   AND session=(SELECT session_ref FROM agents WHERE id=?5)"
                 ),
                 params![
                     to_json(&state),
                     link.operation_id,
                     link.topic_id.0,
-                    to_json(&TopicSendState::Unconfirmed)
+                    to_json(&TopicSendState::Unconfirmed),
+                    link.scope.director_id.0,
                 ],
             )?;
             if changed != 1 {

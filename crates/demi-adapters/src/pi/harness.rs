@@ -12,7 +12,7 @@ use demi_protocol::ids::{AgentId, Timestamp};
 
 use super::{PiCodec, commands, entry_tail, wire};
 use crate::driver::{ControlResponse, Driver, Harness, Launch, Output};
-use crate::tools::{DEMI_BRIDGE_TOOL_NAMES, DIRECTOR_CREATE_TOOL};
+use crate::tools::{DEMI_BRIDGE_TOOL_NAMES, DIRECTOR_BRIDGE_TOOL_NAMES};
 
 // Keep in sync with the embedded bridge's lightweight-lead tool gate. Use a
 // plain allowlist, not modifiers to the user's default tools. Pi's find/grep
@@ -119,11 +119,11 @@ fn tools_with_bridge(tools: &str, role: Role) -> String {
 
     let mut seen = HashSet::new();
     let mut result = Vec::new();
-    for name in names
-        .into_iter()
-        .chain(DEMI_BRIDGE_TOOL_NAMES)
-        .chain((role == Role::Director).then_some(DIRECTOR_CREATE_TOOL))
-    {
+    for name in names.into_iter().chain(DEMI_BRIDGE_TOOL_NAMES).chain(
+        DIRECTOR_BRIDGE_TOOL_NAMES
+            .into_iter()
+            .filter(|_| role == Role::Director),
+    ) {
         if seen.insert(name) {
             result.push(name);
         }
@@ -140,6 +140,12 @@ pub fn matches_headless_session(argv: &[String], session: &Path) -> bool {
         return false;
     };
     session.is_absolute()
+        && !argv.iter().skip(1).any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some("--no-session" | "--fork" | "--session-id")
+            )
+        })
         && ["--mode", "--session", "--session-dir"].iter().all(|flag| {
             argv.iter()
                 .filter(|arg| arg.split('=').next() == Some(flag))
@@ -213,6 +219,27 @@ impl Harness for PiHarness {
 
     fn id(&self) -> HarnessId {
         HarnessId::Pi
+    }
+
+    fn validate_conversation_launch(&self) -> Result<(), String> {
+        if self.command.iter().skip(1).any(|arg| {
+            matches!(
+                arg.split('=').next(),
+                Some(
+                    "--" | "--mode"
+                        | "--session"
+                        | "--session-dir"
+                        | "--session-id"
+                        | "--no-session"
+                        | "--fork"
+                        | "--resume"
+                        | "--continue"
+                )
+            )
+        }) {
+            return Err("the configured Pi command overrides Demi’s session selection".into());
+        }
+        Ok(())
     }
 
     fn new_session(&self, agent: &AgentId) -> SessionRef {
@@ -476,6 +503,10 @@ pub(super) fn control_response(response: &super::PiResponse) -> Option<Output> {
                     .map(|model| format!("{}/{}", model.provider, model.id)),
                 thinking: response.data["thinkingLevel"].as_str().map(str::to_owned),
                 session_name: response.data["sessionName"].as_str().map(str::to_owned),
+                session_file: response.data["sessionFile"].as_str().map(PathBuf::from),
+                quiescent: response.data["isStreaming"].as_bool() == Some(false)
+                    && response.data["isCompacting"].as_bool() == Some(false)
+                    && response.data["pendingMessageCount"].as_u64() == Some(0),
             }),
             wire::GET_SESSION_STATS => decode_session_stats(&response.data)
                 .map(ControlResponse::SessionStats)
@@ -703,11 +734,13 @@ mod tests {
             tools_with_bridge("read, edit, dispatch", Role::Worker),
             "read,edit,dispatch,send,agents,stop,remove,wait,result,inbox,answer,board_read,board_post,artifact_publish"
         );
-        assert!(
-            tools_with_bridge("read", Role::Director)
-                .split(',')
-                .any(|tool| tool == DIRECTOR_CREATE_TOOL)
-        );
+        for reserved in DIRECTOR_BRIDGE_TOOL_NAMES {
+            assert!(
+                tools_with_bridge("read", Role::Director)
+                    .split(',')
+                    .any(|tool| tool == reserved)
+            );
+        }
         assert_eq!(
             tools_with_bridge("+codemode,-write", Role::Director),
             "+codemode,-write"

@@ -660,6 +660,56 @@ fn mcp_modes_and_tool_modifiers_survive_launch_resume_attach_and_return() {
 }
 
 #[test]
+fn fresh_director_hands_off_only_the_new_path_and_cannot_rotate_while_attached() {
+    let mut w = World::for_attach();
+    w.expect_case(
+        "director",
+        vec![json!({
+            "expect":{"type":"get_entries"},
+            "emit":[{"reply":{"success":true,"data":{"entries":[],"leafId":null}}}]
+        })],
+    );
+    w.start_attach();
+    let mut owner = w.conversation_tui();
+    let id = common::ensure_director(&mut owner);
+    let review = owner.fresh_review(&id);
+    let old = w.wait_launches(1);
+    let old_path = Path::new(option(old[0]["argv"].as_array().unwrap(), "--session"));
+    let original = b"{\"type\":\"session\",\"id\":\"old\",\"version\":3}\n";
+    fs::write(old_path, original).unwrap();
+    assert_eq!(owner.ok("director.fresh", review)["generation"], 1);
+    owner.idle(&id);
+    let mut second = owner.fresh_review(&id);
+    second["operationId"] = json!("01J5QG3XNBB3GFCN05XPYFC7JX");
+    owner.begin(&id, false);
+    assert!(wait(|| w.path(&format!("home/attached-{id}")).exists()));
+    assert!(owner.request("director.fresh", second).is_err());
+    w.finish(&id);
+    owner.completed(&id);
+    let launches = w.wait_launches(4);
+    let path = option(launches[1]["argv"].as_array().unwrap(), "--session");
+    assert_ne!(Path::new(path), old_path);
+    for launch in &launches[2..] {
+        assert_eq!(
+            option(launch["argv"].as_array().unwrap(), "--session"),
+            path
+        );
+    }
+    assert_eq!(fs::read(old_path).unwrap(), original);
+    assert!(
+        !Path::new(path).exists(),
+        "Demi did not pre-create Pi history"
+    );
+    assert_eq!(owner.row(&id)["conversation"]["generation"], 1);
+    assert!(
+        owner.transcript(&id)["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn launch_model_and_thinking_survive_park_resume_and_attach() {
     let mut w = World::for_attach();
     w.start_attach();

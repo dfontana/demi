@@ -177,6 +177,38 @@ fn stdout(output: &Output) -> String {
 }
 
 #[test]
+fn transcript_export_does_not_mix_or_print_partial_conversations() {
+    let w = World::socket_only();
+    let before = json!({"launch":1,"index":2});
+    let entry = json!({"at":0,"update":{"sessionUpdate":"agent_message_chunk",
+        "content":{"type":"text","text":"archived sentinel"}}});
+    let out = script(
+        &w,
+        &["data", "transcript", "root"],
+        vec![
+            resolved("root", row("root", "AAA", "running")),
+            (
+                "transcript.get",
+                json!({"id":"AAA","limit":1000,"before":null}),
+                Ok(json!({"entries":[entry],"before":before,"unavailableLaunches":[]})),
+            ),
+            (
+                "transcript.get",
+                json!({"id":"AAA","limit":1000,"before":before}),
+                Ok(json!({"entries":[],"conversationGeneration":1,"unavailableLaunches":[]})),
+            ),
+        ],
+        false,
+    );
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("conversation changed"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn typed_send_and_configuration_keep_modes_identity_and_output() {
     let w = World::socket_only();
     for (flag, mode) in [

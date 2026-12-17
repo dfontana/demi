@@ -182,7 +182,12 @@ pub(crate) fn targeted(d: &Daemon, observed: &AgentRecord, n: u32) -> Result<()>
     writer::validate_lock(&lock, &dir).map_err(ctx("verify writer lock"))?;
     let rec = d.reg.require_agent(&observed.id)?;
     let latest = d.reg.latest_launch(&rec.id)?;
-    if n == 0
+    let conversation = d.reg.conversation(&rec.id)?;
+    let canonical = crate::agent::conversation_session(
+        d.cfg.harness.new_session(&rec.id),
+        conversation.generation,
+    )?;
+    if n < conversation.first_launch
         || generation != format!("headless-{n}")
         || writer::active_generation(&dir)
             .map_err(ctx("recheck writer fence"))?
@@ -193,7 +198,7 @@ pub(crate) fn targeted(d: &Daemon, observed: &AgentRecord, n: u32) -> Result<()>
         || rec.stop_intent.is_some()
         || rec.harness != HarnessId::Pi
         || rec.session_ref != observed.session_ref
-        || rec.session_ref != d.cfg.harness.new_session(&rec.id)
+        || rec.session_ref != canonical
         || d.reg
             .lease(&rec.id)?
             .is_some_and(|l| l.status.state != LeaseState::Completed)

@@ -59,6 +59,9 @@ pub struct TopicHistoryParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TopicSendParams {
     pub scope: TopicScope,
+    /// Optional owner-draft fence, checked by the actor after prior mailbox commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_generation: Option<u32>,
     pub topic_id: TopicId,
     /// Fresh ULID for this submission. Inspect topic history on a lost reply;
     /// no ordinary send, restart or reconnect will replay this submission.
@@ -133,6 +136,9 @@ pub struct DirectorTopicStart {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DirectorTopicSendParams {
     pub director_id: AgentId,
+    /// Optional owner-draft fence, checked by the actor after prior mailbox commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_generation: Option<u32>,
     pub topic_id: TopicId,
     pub operation_id: String,
     pub text: String,

@@ -45,6 +45,9 @@ pub enum ControlResponse {
         model: Option<String>,
         thinking: Option<String>,
         session_name: Option<String>,
+        session_file: Option<PathBuf>,
+        /// The reply affirmatively reports no streaming, compaction or queued input.
+        quiescent: bool,
     },
     SessionStats(SessionStats),
     SessionNamed,
@@ -76,6 +79,10 @@ pub trait Harness: Debug + Send + Sync {
     }
     /// The session a new agent starts on.
     fn new_session(&self, agent: &AgentId) -> SessionRef;
+    /// Can Demi select a specific persistent session for a conversation change?
+    fn validate_conversation_launch(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// The harness argv for one launch. Prepares what the launch needs on
     /// disk, so it also checks an attach can start.
     fn argv(&self, launch: &Launch) -> Result<Vec<String>, String>;
