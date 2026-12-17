@@ -111,6 +111,17 @@ Keep screen-specific feedback scoped to that screen.
 >
 > **How to check it** …
 
+> **Prefer** opening the published review directly when the owner taps an
+> opted-in artifact phone notification.
+>
+> **Where this applies** The artifact link alert, not ordinary director alerts.
+>
+> **Why** The owner wants to read the review on the device receiving the notice;
+> a second action button or an intermediate list adds a step.
+>
+> **How to check it** The default tap points to the exact review receipt URL.
+> No duplicate Open button. Don't assume the client dismisses the notice.
+
 ### For agents maintaining this guide
 
 Leave unanswered prompts blank. Keep the owner's wording intact in the form.

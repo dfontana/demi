@@ -75,7 +75,11 @@ writer or workspace state. The coordination registry is authoritative over
 artifact lifetime; startup reconciliation reclaims orphaned data. Capability
 links are not Unix identity or a sandbox. The owner TUI filters one bounded
 catalog read by the selected ID and current registered parent/child edges;
-a display grouping, agent name or removed parent is not ancestry.
+a display grouping, agent name or removed parent is not ancestry. Only the
+explicit ntfy `artifact_links` opt-in lets a review capability leave Demi in a
+phone alert. Send the receipt URL only as the tap target of a generic notice,
+after the publication commits. Delivery is best-effort, independent of owner
+activity, and not replayed.
 
 **One viewer, two isolated frames:** keep authored content out of trusted
 chrome. The same link opens the passive, navigable preview. Turning on

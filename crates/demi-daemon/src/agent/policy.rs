@@ -339,7 +339,10 @@ impl Actor {
             // Browser submission cannot resume stopped work or release unrelated
             // held input. Check here, after any earlier mailbox commands ran.
             let ready = self.record().is_ok_and(|record| {
-                matches!(record.lifecycle, Lifecycle::Running | Lifecycle::Parked { .. })
+                matches!(
+                    record.lifecycle,
+                    Lifecycle::Running | Lifecycle::Parked { .. }
+                )
             });
             let clean = self
                 .d

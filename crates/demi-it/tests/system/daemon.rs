@@ -488,7 +488,7 @@ mod integration_cases;
 #[path = "../mcp/mod.rs"]
 mod mcp_cases;
 #[path = "../push/mod.rs"]
-mod push_cases;
+pub(crate) mod push_cases;
 
 impl World {
     fn new() -> Self {

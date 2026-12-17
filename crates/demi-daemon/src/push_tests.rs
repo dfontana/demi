@@ -15,8 +15,13 @@ impl Ntfy {
         timeout: Duration,
     ) -> Result<()> {
         let (_keep_alive, cancel) = tokio::sync::watch::channel(false);
-        self.publish_cancellable(program, alert, name, timeout, cancel)
-            .await
+        self.publish_cancellable(
+            program,
+            Message::Director(alert, name.into()),
+            timeout,
+            cancel,
+        )
+        .await
     }
 }
 
@@ -123,6 +128,7 @@ fn ntfy_config_is_opt_in_preserves_desktop_defaults_and_validates_both_fields() 
     assert_eq!(ntfy.endpoint, "https://ntfy.sh/Demi-test_1");
     assert_eq!(ntfy.settled_active_grace, Duration::from_secs(90));
     assert!(ntfy.uses_settled_input());
+    assert!(!ntfy.artifact_links);
     assert!(settings.notify.desktop && settings.notify.bell);
     let settings = read("[notify]\ndesktop=false\nbell=false\n[notify.ntfy]\nserver_url='http://localhost:8080/prefix/'\ntopic='test'").unwrap();
     assert!(!settings.notify.desktop && !settings.notify.bell);
@@ -147,6 +153,17 @@ fn ntfy_config_is_opt_in_preserves_desktop_defaults_and_validates_both_fields() 
     for bad in ["-1", "1.5", "'90'"] {
         assert!(read(&format!("{base}\nsettled_active_grace_seconds={bad}")).is_err());
     }
+    for enabled in [false, true] {
+        assert_eq!(
+            read(&format!("{base}\nartifact_links={enabled}"))
+                .unwrap()
+                .ntfy
+                .unwrap()
+                .artifact_links,
+            enabled
+        );
+    }
+    assert!(read(&format!("{base}\nartifact_links='true'")).is_err());
     for text in [
         "[notify.ntfy]",
         "[notify.ntfy]\nserver_url='https://ntfy.sh'",
@@ -1364,6 +1381,43 @@ async fn ntfy_names_reach_curl_stdin_without_control_characters() {
         )
     );
     assert!(!temp.path().join("NEVER").exists());
+}
+
+#[tokio::test]
+async fn ntfy_artifact_click_stays_off_argv_and_cannot_add_headers() {
+    let temp = tempfile::tempdir().unwrap();
+    let (program, log) = fake_curl(temp.path(), "");
+    let ntfy = Ntfy::parse("https://example.org", "test").unwrap();
+    let (_keep_alive, cancel) = tokio::sync::watch::channel(false);
+    let url = "http://reviews.example:4567/r/Synthetic_capability-token/";
+    ntfy.publish_cancellable(
+        &program,
+        Message::Artifact(url.into()),
+        CURL_TIMEOUT,
+        cancel.clone(),
+    )
+    .await
+    .unwrap();
+    let recorded = std::fs::read_to_string(&log).unwrap();
+    let captured: serde_json::Value = serde_json::from_str(&recorded).unwrap();
+    assert_eq!(captured["body"], format!("Click: {url}\n"));
+    assert!(
+        !captured["args"]
+            .to_string()
+            .contains("Synthetic_capability")
+    );
+
+    let error = ntfy
+        .publish_cancellable(
+            &program,
+            Message::Artifact(format!("{url}\r\nTitle: injected")),
+            CURL_TIMEOUT,
+            cancel,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, "invalid ntfy artifact click URL");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), recorded);
 }
 
 #[tokio::test]

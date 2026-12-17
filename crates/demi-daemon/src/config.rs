@@ -387,7 +387,7 @@ fn config_parse_error(path: &Path, text: &str, error: &toml::de::Error) -> Strin
             None => format!("{prefix} (value omitted)"),
         },
         None if message.starts_with("unknown field") && inside_ntfy(text, error.span()) => {
-            "unknown field in [notify.ntfy] (expected `server_url` or `topic`)".into()
+            "unknown field in [notify.ntfy] (expected `server_url`, `topic`, `settled_active_grace_seconds` or `artifact_links`)".into()
         }
         None => message.lines().collect::<Vec<_>>().join("; "),
     };

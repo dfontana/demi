@@ -1,5 +1,5 @@
-//! Opt-in director phone alerts. Separate from worker desktop policy: only
-//! successful settlement is subject to the recent owner TUI input grace.
+//! Opt-in ntfy director alerts and review links. Separate from worker desktop
+//! policy: only successful settlement is subject to recent owner TUI input.
 
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
@@ -42,6 +42,7 @@ const NAME_MAX_CHARS: usize = 120;
 pub struct Ntfy {
     endpoint: String,
     settled_active_grace: Duration,
+    artifact_links: bool,
 }
 
 impl std::fmt::Debug for Ntfy {
@@ -61,11 +62,14 @@ impl<'de> Deserialize<'de> for Ntfy {
             topic: String,
             #[serde(default = "default_settled_active_grace_seconds")]
             settled_active_grace_seconds: u64,
+            #[serde(default)]
+            artifact_links: bool,
         }
         let raw = Raw::deserialize(deserializer)?;
         let mut config =
             Self::parse(&raw.server_url, &raw.topic).map_err(serde::de::Error::custom)?;
         config.settled_active_grace = Duration::from_secs(raw.settled_active_grace_seconds);
+        config.artifact_links = raw.artifact_links;
         Ok(config)
     }
 }
@@ -108,6 +112,7 @@ impl Ntfy {
         Ok(Self {
             endpoint: url.into(),
             settled_active_grace: Duration::from_secs(DEFAULT_SETTLED_ACTIVE_GRACE_SECONDS),
+            artifact_links: false,
         })
     }
 
@@ -118,23 +123,19 @@ impl Ntfy {
     async fn publish_cancellable(
         &self,
         program: &str,
-        alert: Alert,
-        name: &str,
+        message: Message,
         timeout: Duration,
         mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<()> {
         if *cancel.borrow() {
             return Err("ntfy push cancelled for daemon shutdown".into());
         }
-        // Only the name is dynamic, and it goes through stdin, not a header or
-        // shell. Do not send transcripts, questions, error details or repo paths.
-        let name: String = name
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(NAME_MAX_CHARS)
-            .collect();
-        let body = format!("{name}: {}", alert.text());
-        let mut child = tokio::process::Command::new(program)
+        let (title, tag) = match &message {
+            Message::Director(alert, _) => (alert.title(), alert.tag()),
+            Message::Artifact(_) => ("Artifact published", "page_facing_up"),
+        };
+        let mut command = tokio::process::Command::new(program);
+        command
             // Must be first: never load ~/.curlrc (which could add actions,
             // authentication, redirects, retries or disable TLS validation).
             .arg("--disable")
@@ -154,9 +155,9 @@ impl Ntfy {
             ])
             .args([
                 "--header",
-                &format!("Title: {}", alert.title()),
+                &format!("Title: {title}"),
                 "--header",
-                &format!("Tags: {}", alert.tag()),
+                &format!("Tags: {tag}"),
             ])
             .args([
                 "--header",
@@ -167,11 +168,36 @@ impl Ntfy {
                 "/dev/null",
                 "--write-out",
                 "%{http_code}",
-                "--data-binary",
-                "@-",
-                "--url",
-                &self.endpoint,
-            ])
+            ]);
+        let input = match message {
+            Message::Director(alert, name) => {
+                // Keep director names in the body; never send question text,
+                // error details, transcripts or repo paths.
+                let name: String = name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(NAME_MAX_CHARS)
+                    .collect();
+                command.args(["--data-binary", "@-"]);
+                format!("{name}: {}", alert.text())
+            }
+            Message::Artifact(url) => {
+                // The viewer supplies the URL. Ensure it remains one header
+                // line, and keep the bearer capability off curl's argv.
+                if !url.bytes().all(|byte| byte.is_ascii_graphic()) {
+                    return Err("invalid ntfy artifact click URL".into());
+                }
+                command.args([
+                    "--data-binary",
+                    "Tap to open the review in your browser.",
+                    "--header",
+                    "@-",
+                ]);
+                format!("Click: {url}\n")
+            }
+        };
+        let mut child = command
+            .args(["--url", &self.endpoint])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -181,9 +207,9 @@ impl Ntfy {
         let delivery = tokio::time::timeout(timeout, async {
             let mut stdin = child.stdin.take().ok_or("curl stdin unavailable")?;
             stdin
-                .write_all(body.as_bytes())
+                .write_all(input.as_bytes())
                 .await
-                .map_err(|_| "cannot write ntfy push body")?;
+                .map_err(|_| "cannot write ntfy curl stdin")?;
             drop(stdin);
             let stdout = child.stdout.take().ok_or("curl stdout unavailable")?;
             let mut code = Vec::with_capacity(4);
@@ -222,6 +248,11 @@ impl Ntfy {
             }
         }
     }
+}
+
+enum Message {
+    Director(Alert, String),
+    Artifact(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -886,30 +917,43 @@ impl PushService {
             {
                 continue;
             }
-            let mut tasks = self.tasks.lock().unwrap();
-            if self.stopping() {
-                return;
-            }
-            tasks.retain(|task| !task.is_finished());
-            let cancel = self.cancel.subscribe();
-            let config = config.clone();
-            let name = snapshot.name.clone();
-            let service = self.clone();
-            tasks.push(tokio::spawn(async move {
-                if let Err(error) = config
-                    .publish_cancellable(&service.curl, alert, &name, CURL_TIMEOUT, cancel)
-                    .await
-                {
-                    let mut state = service.state.lock().unwrap();
-                    if !state.stopping && !state.failure_logged {
-                        state.failure_logged = true;
-                        eprintln!(
-                            "demid: ntfy push failed (later transitions still attempted): {error}"
-                        );
-                    }
-                }
-            }));
+            self.enqueue(
+                config.clone(),
+                Message::Director(alert, snapshot.name.clone()),
+            );
         }
+    }
+
+    /// Send the exact URL from a committed publication receipt (not tool input).
+    /// This explicit review notice does not depend on director or TUI activity.
+    pub(crate) fn artifact_published(self: &std::sync::Arc<Self>, daemon: &Daemon, url: &str) {
+        if let Some(config) = daemon.cfg.ntfy.as_ref().filter(|ntfy| ntfy.artifact_links) {
+            self.enqueue(config.clone(), Message::Artifact(url.to_owned()));
+        }
+    }
+
+    fn enqueue(self: &std::sync::Arc<Self>, config: Ntfy, message: Message) {
+        let mut tasks = self.tasks.lock().unwrap();
+        if self.stopping() {
+            return;
+        }
+        tasks.retain(|task| !task.is_finished());
+        let cancel = self.cancel.subscribe();
+        let service = self.clone();
+        tasks.push(tokio::spawn(async move {
+            if let Err(error) = config
+                .publish_cancellable(&service.curl, message, CURL_TIMEOUT, cancel)
+                .await
+            {
+                let mut state = service.state.lock().unwrap();
+                if !state.stopping && !state.failure_logged {
+                    state.failure_logged = true;
+                    eprintln!(
+                        "demid: ntfy push failed (later transitions still attempted): {error}"
+                    );
+                }
+            }
+        }));
     }
 
     /// Observe only; do not join, cancel or advance any publication.

@@ -12,6 +12,7 @@ mod artifact_browser;
 
 use serde_json::{Value, json};
 
+use crate::daemon::push_cases;
 use crate::{common, pty};
 use common::{BIN, WAIT, World};
 use pty::TuiPty;
@@ -635,6 +636,249 @@ fn owner_reviews_the_current_artifact_until_its_creator_is_removed() {
     assert_eq!(reopened["receipts"], json!([]));
     shelf.get(other_review, 404);
     shelf.get(cleanup_review, 404);
+    world.stop_daemon();
+}
+
+fn artifact_ntfy_config(shelf: &Shelf, server_url: &str, artifact_links: Option<bool>) -> String {
+    let opt_in = artifact_links
+        .map(|enabled| format!("artifact_links = {enabled}\n"))
+        .unwrap_or_default();
+    format!(
+        "[artifacts]\nport = {}\n\n[notify.ntfy]\nserver_url = '{server_url}'\ntopic = 'artifact-review'\n{opt_in}",
+        shelf.0.port()
+    )
+}
+
+fn stage_file(world: &World, id: &str, key: &str, name: &str, contents: &str) -> PathBuf {
+    let stage = world
+        .path("home/data/demi/artifacts/v1/stage")
+        .join(id)
+        .join(key);
+    fs::create_dir_all(&stage).unwrap();
+    fs::write(stage.join(name), contents).unwrap();
+    stage.join(name)
+}
+
+fn quiet_artifact_pushes(world: &World, ntfy: &push_cases::LoopbackNtfy) {
+    push_cases::through_settle(world);
+    ntfy.assert_quiet();
+}
+
+fn assert_click_post(post: &push_cases::HttpAlert, url: &str) {
+    assert_eq!(post.method, "POST");
+    assert_eq!(post.path, "/prefix/artifact-review");
+    assert_eq!(post.body, "Tap to open the review in your browser.");
+    for (header, expected) in [
+        ("Click", url),
+        ("Title", "Artifact published"),
+        ("Tags", "page_facing_up"),
+        ("Priority", "3"),
+        ("Content-Type", "text/plain; charset=utf-8"),
+    ] {
+        let values: Vec<_> = post.values(header).collect();
+        assert_eq!(values, [expected], "{header} headers: {:?}", post.headers);
+    }
+    assert_eq!(
+        post.values("Actions").count(),
+        0,
+        "ntfy actions are unsupported"
+    );
+}
+
+fn publish_in_background(
+    world: &World,
+    id: &str,
+    params: Value,
+) -> (
+    std::sync::mpsc::Receiver<Result<Value, Value>>,
+    std::thread::JoinHandle<()>,
+) {
+    let mut bridge = world.agent_client(id);
+    let (sent, received) = std::sync::mpsc::channel();
+    let task = std::thread::spawn(move || {
+        sent.send(bridge.request("artifacts.publish", params))
+            .unwrap();
+    });
+    (received, task)
+}
+
+#[test]
+fn artifact_click_notice_is_opt_in_when_ntfy_is_configured() {
+    let mut world = push_cases::ntfy_world();
+    let shelf = Shelf::ephemeral();
+    world.config(artifact_ntfy_config(
+        &shelf,
+        "http://127.0.0.1:1/prefix/",
+        None,
+    ));
+    world.start_daemon_with_entry("__daemon-checks", &[]);
+    let mut owner = world.client();
+    let id = common::ensure_director(&mut owner);
+    stage_file(
+        &world,
+        &id,
+        KEY,
+        "index.html",
+        "<h1>private default-off artifact</h1>",
+    );
+
+    let published = publish(&world, &id, KEY, "Default-off review", &["index.html"]);
+    assert_eq!(published["created"], true);
+    push_cases::through_settle(&world);
+    assert_eq!(
+        fs::read_to_string(world.path("curl.log")).unwrap_or_default(),
+        "",
+        "artifact links default off even when ordinary ntfy is configured"
+    );
+    world.stop_daemon();
+}
+
+#[test]
+fn artifact_click_notices_follow_only_committed_bridge_publications_without_waiting() {
+    let ntfy = push_cases::LoopbackNtfy::bind();
+    let mut world = push_cases::ntfy_world();
+    if !push_cases::use_real_curl_for_loopback(&world) {
+        eprintln!("skipping: needs curl on PATH");
+        return;
+    }
+    let shelf = Shelf::ephemeral();
+    let ntfy_url = format!("http://{}/prefix/", ntfy.address);
+    world.config(artifact_ntfy_config(&shelf, &ntfy_url, Some(true)));
+    world.start_daemon_with_entry("__daemon-checks", &[]);
+    let mut owner = world.client();
+    let id = common::ensure_director(&mut owner);
+    let stage_file = stage_file(
+        &world,
+        &id,
+        KEY,
+        "index.html",
+        "<h1>private artifact marker one</h1>",
+    );
+    let mut bridge = world.agent_client(&id);
+
+    // Only an authenticated creator bridge can publish. Unsupported action
+    // input and a failed stage validation must not produce phone notices.
+    assert!(
+        owner
+            .request(
+                "artifacts.publish",
+                publication(KEY, "Denied", &["index.html"])
+            )
+            .is_err(),
+        "owner client published in place of the authenticated bridge"
+    );
+    let mut unsupported = publication(KEY, "Unsupported action", &["index.html"]);
+    unsupported["actions"] = json!(["open", "share"]);
+    assert!(
+        bridge.request("artifacts.publish", unsupported).is_err(),
+        "unsupported action input was accepted"
+    );
+    assert!(
+        bridge
+            .request(
+                "artifacts.publish",
+                publication(KEY, "Missing stage input", &["missing.html"]),
+            )
+            .is_err(),
+        "publish with a missing staged input succeeded"
+    );
+
+    // The valid staged file reaches the store, where an invalid title is
+    // rejected. The explicit valid retry below is the only publication to notify.
+    assert!(
+        bridge
+            .request("artifacts.publish", publication(KEY, "", &["index.html"]))
+            .is_err(),
+        "store accepted an empty publication title"
+    );
+    quiet_artifact_pushes(&world, &ntfy);
+
+    let private_draft = "private owner draft marker";
+    let mut terminal = TuiPty::spawn(&world, 28, 110, &[("TERM", "xterm-256color")]);
+    terminal.wait_for("primary director General", WAIT, |t| {
+        t.shown("General") && t.shown("To director  ")
+    });
+    terminal.key(format!("i{private_draft}").as_bytes());
+    terminal.wait_for("live owner draft before artifact publication", WAIT, |t| {
+        t.inserting(private_draft)
+    });
+
+    // The server holds the first response open until after the bridge RPC has
+    // returned, proving notification delivery does not gate publication.
+    let (result_rx, task) = publish_in_background(
+        &world,
+        &id,
+        publication(KEY, "Private publication title", &["index.html"]),
+    );
+    let first_post = ntfy.next_held();
+    let first_url = first_post.values("Click").next().unwrap().to_owned();
+    assert_click_post(&first_post, &first_url);
+    let first = result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("artifact.publish waited for the ntfy endpoint")
+        .unwrap();
+    task.join().unwrap();
+    assert_eq!(first["created"], true);
+    assert_eq!(first["receipt"]["url"], first_url);
+    first_post.respond(200);
+    quiet_artifact_pushes(&world, &ntfy);
+
+    let shell = shelf.get(shelf.path(&first_url), 200);
+    assert!(shell.contains("private artifact marker one"), "{shell}");
+    let private_values = [
+        "Private publication title",
+        "private artifact marker one",
+        "private owner draft marker",
+        KEY,
+        id.as_str(),
+        stage_file.parent().unwrap().to_str().unwrap(),
+    ];
+    let wire = format!(
+        "{:?}\n{}\n{}",
+        first_post.headers, first_post.path, first_post.body
+    );
+    for value in private_values {
+        assert!(
+            !wire.contains(value),
+            "private artifact data leaked: {value}"
+        );
+    }
+
+    // A replacement keeps the same receipt URL and sends exactly one notice.
+    fs::write(&stage_file, "<h1>private artifact marker two</h1>").unwrap();
+    let (result_rx, task) = publish_in_background(
+        &world,
+        &id,
+        publication(KEY, "Private replacement title", &["index.html"]),
+    );
+    let replacement_post = ntfy.next_held();
+    let replacement_url = replacement_post.values("Click").next().unwrap().to_owned();
+    assert_click_post(&replacement_post, &replacement_url);
+    let replacement = result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement publication waited for the ntfy endpoint")
+        .unwrap();
+    task.join().unwrap();
+    assert_eq!(replacement["created"], false);
+    assert_eq!(replacement["receipt"]["url"], first_url);
+    assert_eq!(replacement_url, first_url);
+    // A failing, held HTTP endpoint remains best effort and cannot undo the
+    // committed replacement or trigger a replay.
+    replacement_post.respond(503);
+    quiet_artifact_pushes(&world, &ntfy);
+    let log = world.daemon_logs();
+    assert!(log.contains("ntfy push failed") && !log.contains(&first_url));
+    assert_eq!(
+        list(&world, Some(&id))["receipts"],
+        json!([replacement["receipt"]])
+    );
+    assert!(
+        shelf
+            .get(shelf.path(&first_url), 200)
+            .contains("private artifact marker two")
+    );
+    assert!(terminal.inserting(private_draft));
+    terminal.quit();
     world.stop_daemon();
 }
 

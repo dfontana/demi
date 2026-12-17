@@ -45,7 +45,7 @@ impl Call {
 /// A World whose PATH starts with a fake `curl` that appends one line per
 /// call (pid, stdin, argv), then exits 22 if `curl-fail` exists, hangs if
 /// `curl-hang` exists, and otherwise answers HTTP 200.
-fn ntfy_world() -> World {
+pub(crate) fn ntfy_world() -> World {
     let mut w = World::new();
     let bin = w.path("fake-bin");
     fs::create_dir(&bin).unwrap();
@@ -104,7 +104,7 @@ fn titles(w: &World, n: usize) -> Vec<String> {
 /// Discount an in-flight pass, then require a baseline and three more passes
 /// (100 ms * 20 per interval on the test settle clock). A recorded pass
 /// also requires every spawned publication task to have finished.
-fn through_settle(w: &World) {
+pub(crate) fn through_settle(w: &World) {
     let passes = || {
         w.daemon_logs()
             .matches("demi-it: push sweep drained")
@@ -128,21 +128,38 @@ fn quiet_for(w: &World, n: usize, duration: Duration) {
     assert_eq!(got.len(), n, "unexpected ntfy calls: {got:?}");
 }
 
-struct HttpAlert {
-    path: String,
-    title: String,
-    body: String,
+pub(crate) struct HttpAlert {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) headers: Vec<(String, String)>,
+    response: std::sync::mpsc::Sender<u16>,
 }
 
-struct LoopbackNtfy {
-    address: std::net::SocketAddr,
+impl HttpAlert {
+    pub(crate) fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers.iter().filter_map(move |(key, value)| {
+            key.eq_ignore_ascii_case(name).then_some(value.as_str())
+        })
+    }
+
+    pub(crate) fn respond(&self, status: u16) {
+        self.response
+            .send(status)
+            .expect("loopback ntfy response receiver");
+    }
+}
+
+pub(crate) struct LoopbackNtfy {
+    pub(crate) address: std::net::SocketAddr,
     alerts: std::sync::mpsc::Receiver<HttpAlert>,
     stop: std::sync::mpsc::Sender<()>,
     server: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LoopbackNtfy {
-    fn bind() -> Self {
+    pub(crate) fn bind() -> Self {
         use std::io::{BufRead, Read, Write};
         use std::net::TcpListener;
         use std::sync::mpsc;
@@ -176,7 +193,12 @@ impl LoopbackNtfy {
                     .nth(1)
                     .unwrap_or_default()
                     .to_owned();
-                let mut title = String::new();
+                let method = request
+                    .split_ascii_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let mut headers = Vec::new();
                 let mut content_length = 0;
                 loop {
                     let mut line = String::new();
@@ -185,26 +207,54 @@ impl LoopbackNtfy {
                         break;
                     }
                     if let Some((name, value)) = line.split_once(':') {
-                        if name.eq_ignore_ascii_case("title") {
-                            title = value.trim().to_owned();
-                        } else if name.eq_ignore_ascii_case("content-length") {
-                            content_length = value.trim().parse::<usize>().unwrap();
+                        let value = value.trim().to_owned();
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = value.parse::<usize>().unwrap();
                         }
+                        headers.push((name.to_owned(), value));
                     }
                 }
                 assert!(content_length <= 4096, "unexpected loopback body size");
                 let mut body = vec![0; content_length];
                 input.read_exact(&mut body).unwrap();
+                let title = headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("title"))
+                    .map_or_else(String::new, |(_, value)| value.clone());
+                let (response, response_rx) = mpsc::channel();
                 alert_tx
                     .send(HttpAlert {
+                        method,
                         path,
                         title,
                         body: String::from_utf8(body).unwrap(),
+                        headers,
+                        response,
                     })
                     .unwrap();
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .unwrap();
+                let status = loop {
+                    match response_rx.recv_timeout(Duration::from_millis(5)) {
+                        Ok(status) => break Some(status),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if stop_rx.try_recv().is_ok() {
+                                break None;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                    }
+                };
+                let Some(status) = status else { break };
+                let reason = match status {
+                    200 => "OK",
+                    201 => "Created",
+                    503 => "Service Unavailable",
+                    _ => "Test Response",
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
             }
         });
         Self {
@@ -215,16 +265,24 @@ impl LoopbackNtfy {
         }
     }
 
-    fn next(&self) -> HttpAlert {
+    pub(crate) fn next(&self) -> HttpAlert {
+        let alert = self.next_held();
+        alert.respond(200);
+        alert
+    }
+
+    /// Observe a request without replying, allowing the caller to prove that
+    /// the publication RPC does not wait for the network attempt.
+    pub(crate) fn next_held(&self) -> HttpAlert {
         self.alerts
             .recv_timeout(Duration::from_secs(10))
             .expect("real curl did not post to the loopback ntfy server")
     }
 
-    fn assert_quiet(&self) {
+    pub(crate) fn assert_quiet(&self) {
         match self.alerts.try_recv() {
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Ok(alert) => panic!("unexpected alert after daemon restart: {}", alert.title),
+            Ok(alert) => panic!("unexpected loopback ntfy alert: {}", alert.title),
             Err(error) => panic!("loopback ntfy server stopped unexpectedly: {error}"),
         }
     }
@@ -239,7 +297,7 @@ impl Drop for LoopbackNtfy {
     }
 }
 
-fn use_real_curl_for_loopback(w: &World) -> bool {
+pub(crate) fn use_real_curl_for_loopback(w: &World) -> bool {
     let Some(curl) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|dir| dir.join("curl"))
         .find(|path| path.is_absolute() && path.is_file())

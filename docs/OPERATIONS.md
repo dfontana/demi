@@ -296,7 +296,8 @@ are issued. Check `demid.log`, fix the problem, then restart.
    its lead and registered descendants. Check the creator and publication
    before copying the link; **Ctrl+R** refreshes the list. Or run
    `demi data artifacts ls [--creator ID]` in an owner shell for current receipts
-   and the owner catalog link. Nothing opens a browser automatically.
+   and the owner catalog link. Nothing opens a browser automatically. To open
+   new reviews by tapping a phone notification, see [artifact link alerts](#artifact-link-alerts).
 3. Ask the same agent to publish the same key to revise the bundle. Reload the
    same URL; the manifest is replaced as a whole. A rejected update leaves the
    last successful publication intact.
@@ -524,12 +525,45 @@ server_url = "https://ntfy.sh"
 topic = "replace-with-a-long-random-topic"
 # Optional; defaults to 90. Set to 0 to always attempt eligible settlements.
 settled_active_grace_seconds = 90
+# Optional; only enable on a trusted server and topic. See below.
+# artifact_links = true
 ```
 
 `server_url` and `topic` are required, or omit the whole section. Use an HTTP(S) server URL with no credentials, query or fragment, and a topic of 1–64 ASCII letters, digits, underscores or hyphens. Prefer HTTPS and a long unguessable topic: topics on ntfy.sh are public. For immediate delivery from a self-hosted server to iOS, see ntfy's [server-side forwarding settings](https://docs.ntfy.sh/config/#ios-instant-notifications).
 
-Alerts are best-effort with no delivery guarantee. They send the director name and a generic status, not the question, error details or transcripts. Expect attention for a director's headless questions or failures and for successful completion when its subtree is quiet. Worker settlements by themselves do not send phone alerts. An attached director has no live question/error feed in Demi, and an attachment prevents a quiet-tree alert.
+Alerts are best-effort with no delivery guarantee. Director alerts send the director name and a generic status, not the question, error details or transcripts. Expect attention for a director's headless questions or failures and for successful completion when its subtree is quiet. Worker settlements by themselves do not send phone alerts. An attached director has no live question/error feed in Demi, and an attachment prevents a quiet-tree alert.
 
 Demi skips a new `Director settled` push if the daemon sees a usable owner TUI reporting a key press or repeat, paste, click, or scroll within the last `settled_active_grace_seconds`. A TUI hands off its terminal without counting activity in the foreground editor or attached Pi. Reports are best effort; an input or disconnect that the daemon hasn't observed yet cannot change a push already attempted. Skipped alerts are not sent later. Questions, errors, and rate limits are unaffected, as are desktop alerts, the Inbox, the bell, and Pi's own notifications.
 
 This is recent input, not focus or phone lock detection. If you lock your phone while SSH stays connected, a settlement within the remaining grace can still be skipped. Quiet reading or waiting without input counts as inactive after the grace expires. Set the grace to `0` if you'd rather receive every eligible settlement.
+
+### Artifact link alerts
+
+With [artifact hosting](#review-artifacts) and ntfy set up, add
+`artifact_links = true` under `[notify.ntfy]` and restart the daemon. It defaults
+to `false` and requires curl 7.55.0 or newer. When an agent successfully
+publishes or replaces a review, Demi attempts one **Artifact published**
+notification, even while you're active in the TUI. The title and body are
+generic; only the tap target carries the exact review link. Delivery doesn't
+delay publication and isn't retried or replayed.
+A rejected publication doesn't send this alert. If the bridge loses the reply,
+check the artifact list before retrying: a commit can succeed without a tool
+receipt, and publishing again is a revision.
+
+Tap the notification to open the review in your browser. The phone must be
+able to resolve and reach the viewer at the address in the receipt. A loopback
+link needs forwarding on a different device. Demi uses ntfy's
+[standard click action](https://docs.ntfy.sh/publish/#click-action), not a second
+action button. Dismissal after tapping is controlled by the ntfy client and OS,
+not Demi.
+
+**Only enable this on a trusted ntfy server and topic.** Anyone with the link
+can read the current bundle and submit feedback; the link goes to your push
+infrastructure and can be retained there or seen by other subscribers. Use HTTPS
+for ntfy and restrict who can subscribe; an unguessable public topic is not
+access control, and the topic may be visible in local curl process arguments.
+Demi sends no ntfy credentials, so the server must allow its POST without them.
+HTTPS to ntfy does not change the viewer's HTTP transport; only open reviews on
+networks you trust. Turning `artifact_links` off and restarting prevents future
+sends; it doesn't revoke links already delivered. Unpublish a review to
+invalidate its link.

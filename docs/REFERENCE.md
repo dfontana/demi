@@ -52,6 +52,18 @@ Use `commit_id(<full hex>)` for a persisted dispatch pin: even a full commit ID 
 
 - On macOS, a FIFO writer closing need not wake a readiness poll. The headless guard and readiness reader use bounded, nonblocking reads to distinguish EOF from a still-open writer. The guard also observed `killpg(SIGKILL)` return `EPERM` after `waitid(WNOWAIT)` confirmed the leader had exited with no live group members. It does not accept `EPERM` as proof: after reaping the original leader, it records proof only if a signal-zero probe reports that the process group no longer exists. It never delivers a signal to a group after the leader has been reaped.
 
+## ntfy
+
+- [Click](https://docs.ntfy.sh/publish/#click-action) opens an HTTP(S) URL on
+  Android and iOS. `clear=true` is an action-button option, not a `Click`
+  parameter. The [Android client](https://github.com/binwiederhier/ntfy-android/blob/main/app/src/main/java/io/heckel/ntfy/msg/NotificationService.kt)
+  sets auto-cancel on tap; the [iOS client](https://github.com/binwiederhier/ntfy-ios/blob/main/ntfy/App/AppDelegate.swift)
+  opens the URL but does not explicitly remove the notification on that path.
+  These are upstream source observations, not device validation.
+- Artifact notices feed the capability-bearing `Click` header through curl's
+  [`--header @-`](https://curl.se/docs/manpage.html#-H) (curl 7.55.0 or newer)
+  to keep it out of process arguments. Ordinary director notices send no link.
+
 ## Terminal integrations
 
 - zmx resolves `attach` in the invoking session if it inherits `ZMX_SESSION`. Use a private `ZMX_DIR` and unset `ZMX_SESSION`. A client returning or a name disappearing is not positive Pi exit proof; zmx 0.8.1's `wait` could lose the command's exit status. See the [attach contract](../crates/demi-daemon/ATTACH.md).

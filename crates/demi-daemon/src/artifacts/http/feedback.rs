@@ -94,7 +94,8 @@ pub(super) async fn submit(
             let receipt = batch.receipt.clone();
             let db = viewer.store.clone();
             if status != "received"
-                && let Ok(Ok(())) = spawn_blocking(move || db.finish_feedback(&receipt, status)).await
+                && let Ok(Ok(())) =
+                    spawn_blocking(move || db.finish_feedback(&receipt, status)).await
             {
                 batch.status = status.to_owned();
             }

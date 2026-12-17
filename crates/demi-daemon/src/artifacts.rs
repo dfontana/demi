@@ -142,11 +142,18 @@ impl Artifacts {
         let recipient = weak.clone();
         let shutdown = d.shutdown_signal();
         drop(d);
-        http::serve(listener, endpoint, db, shutdown, recipient, move |creator| {
-            // An orphan is never readable, even if post-delete cleanup failed.
-            weak.upgrade()
-                .is_some_and(|d| d.reg.agent_exists(creator).unwrap_or(false))
-        })
+        http::serve(
+            listener,
+            endpoint,
+            db,
+            shutdown,
+            recipient,
+            move |creator| {
+                // An orphan is never readable, even if post-delete cleanup failed.
+                weak.upgrade()
+                    .is_some_and(|d| d.reg.agent_exists(creator).unwrap_or(false))
+            },
+        )
         .await;
     }
 
@@ -213,14 +220,21 @@ impl Artifacts {
                     .map_err(|e| e.to_string())?;
                 let bundle = preview::prepare(&p.entry, input).map_err(|e| e.to_string())?;
                 let warnings = bundle.warnings.clone();
-                let _gate = d.artifacts.mutation.lock().unwrap();
-                d.require_open()?;
-                d.reg.require_agent(&creator)?;
-                let (row, created) = db
-                    .publish(&creator, &p.key, &p.title, bundle)
-                    .map_err(|e| e.to_string())?;
+                let (row, created) = {
+                    let _gate = d.artifacts.mutation.lock().unwrap();
+                    d.require_open()?;
+                    d.reg.require_agent(&creator)?;
+                    db.publish(&creator, &p.key, &p.title, bundle)
+                        .map_err(|e| e.to_string())?
+                };
+                let receipt = d.artifacts.receipt(row);
+                // Notify only after the store commits, even if the bridge
+                // disconnects before reading its receipt. Never wait for ntfy.
+                if let Some(url) = &receipt.url {
+                    d.push.artifact_published(&d, url);
+                }
                 Ok(ArtifactPublishResult {
-                    receipt: d.artifacts.receipt(row),
+                    receipt,
                     created,
                     warnings,
                 })
