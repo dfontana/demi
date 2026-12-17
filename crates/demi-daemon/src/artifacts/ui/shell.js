@@ -124,6 +124,10 @@
 
     const notebook = window.DemiNotebook?.mount(meta, {
       validateTarget: target => Boolean(resolveAnchor(meta, target)),
+      submit: body => window.fetch(`/feedback/${bearer}/${meta.edition}`, {
+        method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error', referrerPolicy: 'origin',
+        headers: {'Content-Type': 'application/json'}, body,
+      }),
       canShowTarget: () => !mode.disabled,
       showTarget(target, lease) {
         const anchor = resolveAnchor(meta, target);

@@ -825,6 +825,31 @@ impl Refusal for AttachReleaseError {
     }
 }
 
+/// The endpoint resolves the exact creator from the stored edition. A
+/// submission never takes ownership, changes recipients or replays input.
+pub(crate) async fn artifact_feedback(d: &Arc<Daemon>, id: &AgentId, text: String) -> &'static str {
+    let Ok(authority) = d.reg.authority(id) else {
+        return "held";
+    };
+    let fence = authority.map(|a| authority::AuthorityFence {
+        lead_id: a.lead_id,
+        revision: a.revision,
+    });
+    let action = Action::Send {
+        fence: fence.as_ref(),
+        legacy_cli: false,
+    };
+    let Ok(_permit) = d.reg.coordination.admit(&d.reg, None, id, action) else {
+        return "held";
+    };
+    match ask(d, id, |reply| Cmd::ArtifactFeedback { text, reply }).await {
+        Ok(_) => "accepted",
+        Err(err) if err.no_effect.is_some() => "held",
+        // A lost receipt isn't proof that a prompt was never consumed.
+        Err(_) => "received",
+    }
+}
+
 /// Sends a command to an agent's actor and waits for its answer.
 async fn ask<T, E: Refusal>(
     d: &Arc<Daemon>,

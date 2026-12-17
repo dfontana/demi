@@ -98,8 +98,10 @@ pub(super) fn shell(viewer: &Viewer, id: &str, head: bool) -> Response {
             view.edition, view.item.entry,
         );
     }
+    // Only the trusted shell may submit to this exact publication and edition.
+    let feedback = format!("{origin}/feedback/{id}/{}", view.edition);
     let csp = HeaderValue::try_from(format!(
-        "{DENY_POLICY}; script-src {}; style-src {}; frame-src {frame_src}",
+        "{DENY_POLICY}; script-src {}; style-src {}; connect-src {feedback}; frame-src {frame_src}",
         *SHELL_HASHES, *STYLE_HASH,
     ))
     .expect("validated annotation URL and fixed policy");

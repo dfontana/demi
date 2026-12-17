@@ -139,9 +139,10 @@ impl Artifacts {
             .clone()
             .expect("ready artifact endpoint");
         let weak = Arc::downgrade(&d);
+        let recipient = weak.clone();
         let shutdown = d.shutdown_signal();
         drop(d);
-        http::serve(listener, endpoint, db, shutdown, move |creator| {
+        http::serve(listener, endpoint, db, shutdown, recipient, move |creator| {
             // An orphan is never readable, even if post-delete cleanup failed.
             weak.upgrade()
                 .is_some_and(|d| d.reg.agent_exists(creator).unwrap_or(false))

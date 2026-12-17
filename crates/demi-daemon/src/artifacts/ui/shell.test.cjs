@@ -112,7 +112,7 @@ test('saved IDs only represent verified current anchors, including exact ranges'
 // Record the shell's requests; actual pointer, keyboard and focus behavior in
 // the opaque frame and notebook are covered by the browser smoke tests.
 function harness(meta, { pathname = `/r/${TOKEN}/`, failMount = false, captureUnavailable = false,
-    showUnavailable = false } = {}) {
+    showUnavailable = false, fetch } = {}) {
   let focused, notebook, dismissals = 0, referencesHidden = 0;
   const adds = [], sessions = [], captures = [], marks = [], saves = [], shows = [], windowListeners = {};
   class Element {
@@ -161,7 +161,7 @@ function harness(meta, { pathname = `/r/${TOKEN}/`, failMount = false, captureUn
     createElement(tag) { return new Element(tag); },
   };
   const window = {
-    location: { pathname },
+    location: { pathname }, fetch,
     addEventListener(kind, fn) { windowListeners[kind] = fn; },
     DemiReviewChannel: { mount(params) {
       const session = {...params, frame: new Element('iframe'), destroyed: false,
@@ -615,4 +615,17 @@ test('selection opens only from a trusted, current exact capture; changed and ab
   assert.deepEqual(refused.adds, []);
   assert.equal(refused.selection.hidden, true);
   assert.match(refused.status.textContent, /Selection changed/);
+});
+
+test('only the shell builds the exact same-origin feedback endpoint', async () => {
+  const requests = [];
+  const app = harness(metadata([node(1, 'review')]), {fetch(url, init) { requests.push({url, init}); }});
+  assert.equal(requests.length, 0);
+  const body = '{"notes":[]}';
+  await app.notebook.submit(body);
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [{
+    url: `/feedback/${TOKEN}/9007199254740993`,
+    init: {method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error', referrerPolicy: 'origin',
+      headers: {'Content-Type': 'application/json'}, body},
+  }]);
 });

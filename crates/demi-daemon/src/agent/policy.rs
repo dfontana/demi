@@ -127,6 +127,7 @@ impl Cmd {
                 Unsupported,
             ),
             Self::Send { .. }
+            | Self::ArtifactFeedback { .. }
             | Self::SendTopic { .. }
             | Self::SendDirectorTopic { .. }
             | Self::Dequeue { .. }
@@ -197,7 +198,9 @@ impl Cmd {
         // In-daemon raw commands use their existing replies. These arms route
         // a decision to differently typed replies; policy is above.
         match self {
-            Self::Send { reply, .. } => reply_error(reply, reason),
+            Self::Send { reply, .. } | Self::ArtifactFeedback { reply, .. } => {
+                reply_error(reply, reason)
+            }
             Self::SendTopic { reply, .. } | Self::SendDirectorTopic { reply, .. } => {
                 let _ = reply.send(Err(super::topics::TopicSendError::Refused(reason.into())));
             }
@@ -332,12 +335,28 @@ impl Actor {
             c.reject("unpark requires Tree eligibility", &mut rejected);
             return;
         }
+        if matches!(c, Cmd::ArtifactFeedback { .. }) {
+            // Browser submission cannot resume stopped work or release unrelated
+            // held input. Check here, after any earlier mailbox commands ran.
+            let ready = self.record().is_ok_and(|record| {
+                matches!(record.lifecycle, Lifecycle::Running | Lifecycle::Parked { .. })
+            });
+            let clean = self
+                .d
+                .reg
+                .held_prompts(&self.id)
+                .is_ok_and(|held| held.len() == self.compaction_queued);
+            if !ready || !clean {
+                c.reject("review needs attention in Demi", &mut rejected);
+                return;
+            }
+        }
         if matches!(
             c,
             Cmd::Send {
                 origin: demi_protocol::meta::Origin::Human,
                 ..
-            }
+            } | Cmd::ArtifactFeedback { .. }
         ) {
             match self.d.reg.owner_decision_pending(&self.id) {
                 Ok(false) => {}

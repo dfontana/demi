@@ -1,4 +1,4 @@
-//! The artifact read plane. No filesystem routes or coordination RPCs.
+//! Artifact previews and explicit review submission. No filesystem or general RPC routes.
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -23,6 +23,7 @@ use super::Endpoint;
 use super::store::{Item, Store, valid_path};
 
 mod annotation;
+mod feedback;
 
 const CONNECTIONS: usize = 24;
 const READS: usize = 4;
@@ -50,6 +51,7 @@ pub(super) async fn serve(
     endpoint: Endpoint,
     store: Store,
     mut shutdown: watch::Receiver<bool>,
+    recipient: std::sync::Weak<crate::daemon::Daemon>,
     creator_exists: impl Fn(&AgentId) -> bool + Send + Sync + 'static,
 ) {
     if listener.local_addr().ok() != Some(endpoint.bind.into()) {
@@ -82,10 +84,21 @@ pub(super) async fn serve(
                 match next {
                     Ok((stream, _)) => {
                         let viewer = viewer.clone();
+                        let recipient = recipient.clone();
                         let service = service_fn(move |request: Request<Incoming>| {
                             let viewer = viewer.clone();
-                            let (parts, _) = request.into_parts();
-                            async move { Ok::<_, Infallible>(read_request(viewer, parts).await) }
+                            let recipient = recipient.clone();
+                            async move {
+                                let (parts, body) = request.into_parts();
+                                let result = if parts.method == Method::POST
+                                    && parts.uri.path().starts_with("/feedback/")
+                                {
+                                    feedback::submit(viewer, recipient, parts, body).await
+                                } else {
+                                    read_request(viewer, parts).await
+                                };
+                                Ok::<_, Infallible>(result)
+                            }
                         });
                         let builder = builder.clone();
                         active.spawn(async move {
@@ -536,9 +549,14 @@ mod tests {
         let live = Arc::new(AtomicBool::new(true));
         let flag = live.clone();
         let (tx, rx) = watch::channel(false);
-        let task = tokio::spawn(serve(listener, endpoint, store, rx, move |id| {
-            id == &creator && flag.load(Ordering::SeqCst)
-        }));
+        let task = tokio::spawn(serve(
+            listener,
+            endpoint,
+            store,
+            rx,
+            std::sync::Weak::new(),
+            move |id| id == &creator && flag.load(Ordering::SeqCst),
+        ));
         let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
 
         let (headers, page) = request(port, &get(&catalog)).await;
