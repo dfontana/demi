@@ -8,6 +8,8 @@ description: Judge Demi workflow evidence against the owner's intent and UX guid
 Read the request, [UX guidance](../../../docs/UX.md) and the evidence from
 [experience-demi](../experience-demi/SKILL.md). Start from what the owner can
 see and do. Use implementation details to investigate a finding afterward.
+For review-only work, report findings inline without editing or publishing
+unless explicitly requested.
 
 ## Decide what needs another pass
 
