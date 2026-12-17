@@ -34,6 +34,11 @@ Check codecs against fixtures, the daemon and writer lifecycle against the fake 
 
 For docs-only changes, validate links and claims against the source; do not build or launch live agents just to substantiate existing behavior.
 
+## User-facing changes
+
+- Read [UX guidance](docs/UX.md) before changing an owner workflow. Use [experience-demi](.pi/skills/experience-demi/SKILL.md) to exercise it, then [evaluate-demi](.pi/skills/evaluate-demi/SKILL.md) to judge the evidence. Fix in-scope problems and repeat the affected steps on the final revision. Include a review artifact or report the specific gap and available evidence. This supplies the journey review below.
+- When owner feedback establishes a reusable preference, update [UX guidance](docs/UX.md) in the same change and mention it in the handoff. Preserve the reason and scope, revise superseded advice, and keep one-off requests local to the task.
+
 ## Reviews
 
 - Every ticket gets an independent adversarial review **and** a user-journey review. For implementation changes, walk the affected [owner workflow](README.md#a-typical-session) end to end against the built CLI/TUI with the fake harness. Report what the owner would encounter, not only individual test results.
