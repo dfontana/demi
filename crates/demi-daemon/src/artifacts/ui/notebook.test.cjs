@@ -137,8 +137,9 @@ function shell(indexedDB, meta = edition, anchor = paragraph, options = {}) {
       copies.push(text);
     }}},
   });
-  runInNewContext(SCRIPT, {window, document, AbortController});
+  runInNewContext(SCRIPT, {window, document, AbortController, TextEncoder});
   const notes = window.DemiNotebook.mount(meta, {
+    submit: options.submit,
     validateTarget: target => meta.available && target.edition === meta.edition && target.page === meta.page &&
       [anchor, ...(options.targets ?? [])].some(a =>
         ['node', 'kind', 'label', 'quote', 'context', 'start', 'end', 'from', 'through', 'digest']
@@ -827,4 +828,150 @@ test('verifies ranges and preserves UTF-16 offsets, line spans and blank lines',
   assert.equal(a.through, 3);
   txt.open();
   assert.match(await txt.copyReport(), /hello\n\nworld\n/);
+});
+
+const submitReview = 'Submit and continue';
+const receipt = 'r'.repeat(32);
+const reply = status => ({status: 200, async json() { return {receipt, status}; }});
+
+test('local saves stay private until a single trusted submit and accepted rounds start fresh', async () => {
+  const db = storage();
+  const requests = [];
+  const options = {submit(body) { requests.push(JSON.parse(body)); return reply('accepted'); }};
+  const s = shell(db, edition, paragraph, options);
+  await s.save('first');
+  await s.save('second');
+  const staged = structuredClone(db.rows.get(NOTEBOOK).notes);
+  s.open();
+  s.click(submitReview, {isTrusted: false});
+  await tick();
+  assert.equal(requests.length, 0);
+  const send = s.findButton(submitReview);
+  s.tap(send);
+  s.tap(send);
+  await tick();
+  assert.deepEqual(requests, [{notes: staged}]);
+  assert.match(s.text(), /Sent to the agent or queued/);
+  assert.deepEqual(s.saved.at(-1), []);
+  assert.equal(s.findButton(submitReview), undefined);
+  const reopened = shell(db, edition, paragraph, options);
+  await tick();
+  reopened.open();
+  assert.ok(reopened.text().includes(receipt));
+  reopened.outside();
+  await reopened.save('third');
+  reopened.open();
+  reopened.click(submitReview);
+  await tick();
+  assert.deepEqual(requests[1].notes.map(n => n.number), [3]);
+});
+
+test('only verified current notes are staged and an open edit must be resolved first', async () => {
+  const db = storage();
+  const old = shell(db);
+  await old.save('prior');
+  const sent = [];
+  const s = shell(db, {...edition, edition: '2'}, paragraph,
+    {submit(body) { sent.push(JSON.parse(body)); return reply('accepted'); }});
+  await tick();
+  s.open();
+  assert.equal(s.findButton(submitReview), undefined);
+  s.outside();
+  await s.save('new');
+  s.open();
+  s.click('Edit #2');
+  s.type('unsaved edit');
+  s.outside();
+  s.open();
+  assert.equal(s.findButton(submitReview), undefined);
+  s.click('Cancel');
+  s.click(submitReview);
+  await tick();
+  assert.deepEqual(sent[0].notes.map(n => n.number), [2]);
+  assert.deepEqual(db.rows.get(NOTEBOOK).notes.map(n => n.number), [1]);
+});
+
+test('lost response retries the identical payload, stale editions and bad receipts preserve local comments', async () => {
+  const db = storage();
+  const sent = [];
+  const s = shell(db, edition, paragraph, {submit(body) {
+    sent.push(body);
+    if (sent.length === 1) throw new Error('lost response');
+    if (sent.length === 2) return {status: 409};
+    if (sent.length === 3) return reply('unknown');
+    return reply('accepted');
+  }});
+  await s.save('please check');
+  s.open();
+  for (const message of [/Submission unconfirmed/, /Reload and check/, /Submission unconfirmed/]) {
+    s.click(submitReview);
+    await tick();
+    assert.match(s.text(), message);
+    assert.equal(db.rows.get(NOTEBOOK).notes.length, 1);
+  }
+  s.click(submitReview);
+  await tick();
+  assert.equal(new Set(sent).size, 1);
+  assert.equal(db.rows.get(NOTEBOOK).notes.length, 0);
+});
+
+test('held and unconfirmed submissions remain copyable and stay out of the next round', async () => {
+  for (const status of ['held', 'received']) {
+    const db = storage();
+    const sent = [];
+    const options = {submit(body) { sent.push(JSON.parse(body)); return reply(status); }};
+    const s = shell(db, edition, paragraph, options);
+    await s.save('first');
+    s.open();
+    s.click(submitReview);
+    await tick();
+    assert.match(s.text(), status === 'held' ? /Delivery held/ : /Delivery unconfirmed/);
+    assert.match(await s.copyReport(), /first/);
+    assert.equal(s.findButton(submitReview), undefined);
+    const other = shell(db, edition, paragraph, options);
+    await tick();
+    await other.save('second');
+    other.open();
+    other.click(submitReview);
+    await tick();
+    assert.deepEqual(sent.map(b => b.notes.map(n => n.number)), [[1], [2]]);
+  }
+});
+
+test('submit blocks stale lists and preserves a concurrent edit while awaiting a receipt', async () => {
+  const db = storage();
+  let resolve, calls = 0;
+  const options = {submit() { calls++; return new Promise(done => { resolve = done; }); }};
+  const s = shell(db, edition, paragraph, options);
+  await s.save('initial');
+  const stale = shell(db, edition, paragraph, options);
+  await tick();
+  stale.open();
+  await s.save('second');
+  stale.click(submitReview);
+  await tick();
+  assert.equal(calls, 0);
+  assert.match(stale.text(), /another tab/);
+  const other = shell(db, edition, paragraph, options);
+  await tick();
+  s.open();
+  s.click(submitReview);
+  await tick();
+  assert.equal(calls, 1);
+  other.open();
+  other.click('Edit #1');
+  other.type('edited while submitting');
+  other.click('Save');
+  await tick();
+  resolve(reply('accepted'));
+  await tick();
+  assert.deepEqual(db.rows.get(NOTEBOOK).notes.map(n => n.request), ['edited while submitting']);
+});
+
+test('submit size limit counts UTF-8 bytes before sending', async () => {
+  const s = shell(storage(), edition, paragraph, {submit() { throw new Error(); }});
+  for (let i = 0; i < 6; i++) await s.save('風'.repeat(4096));
+  s.open();
+  assert.match(s.text(), /64 KiB/);
+  assert.equal(s.findButton(submitReview), undefined);
 });

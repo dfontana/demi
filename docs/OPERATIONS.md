@@ -311,22 +311,42 @@ page. From Read, this opens Comment mode; turn it off to return to the
 passive preview. Earlier-version and unmatched labels are plain text. If the
 rendition can’t show the exact target, it won’t substitute a similar one.
 Use the pencil beside the number to edit or delete the comment instead.
-Comments stay in this browser profile at this viewer origin (including port);
-the server never receives them. After a republish, reload the page. Older
-comments retain their quotations until you explicitly reattach them. Deleting
-and recreating a key starts a new set. Copy before unpublishing or clearing
-browser data. If the
-browser can't copy automatically, the viewer selects the exact text for you
-to copy manually. Choose the recipient yourself, inspect what you paste, and
-send it there.
+Saving a comment stages it in this browser profile at this viewer origin
+(including port). Finish or discard an open edit before submitting. After a
+republish, reload and explicitly reattach earlier comments to current targets.
+Deleting and recreating a key starts a new set. Copy drafts before clearing
+browser data. **Copy all** still lets you send feedback manually.
 
-Treat review links as private capabilities: anyone who can reach the listener
-and has a link can read that artifact's current and future revisions until
-deletion. The catalog link lists all artifacts; don't share it. The viewer is
-plain HTTP, with no HTTPS or login/authentication. Use LAN mode only on a
-trusted network; someone who can observe traffic can read previews and copy
-links. Do not expose this port publicly or on an untrusted network. Demi does
-not isolate agents running as the same Unix user.
+### Submit a review
+
+Open **Comments** and check the listed comment numbers and creator. **Submit
+and continue** saves the listed comments together on the server and requests
+one follow-up from that exact agent. It includes the artifact key, edition,
+targets, quotations and requests. The browser sends only saved comments
+matching this edition. An idle or parked agent can start work immediately.
+A busy one gets a follow-up without an interrupt. No agent needs to poll.
+
+Wait for a receipt before closing the page. **Sent to the agent or queued**
+means Demi accepted the input. Check the agent chat for actual progress.
+Accepted comments leave the draft list. **Delivery held** means Demi could
+not admit the follow-up. Check for an outstanding decision, a project
+handled by the director, a stopped agent or an active attach. **Delivery
+unconfirmed** means a turn may already be underway. Check the creator's chat
+and held input before taking action. In either case the comments remain
+available to copy. No automatic retry occurs on restart. If the connection
+fails, retrying the identical batch returns its receipt without a second send.
+
+Each batch is limited to 64 KiB of JSON. Submitted reviews survive republishing
+until the artifact is removed. The store allows 4,096 batches and 32 MiB of
+reviews within the overall live quota. Removing an artifact does not erase
+input already sent to an agent.
+
+**Keep links private.** Anyone who can reach the viewer and has a link,
+including a link issued before this upgrade, can read current and future
+revisions and submit work to the creator. The catalog links to every artifact.
+Unpublish and recreate previously shared artifacts before enabling access.
+The viewer uses plain HTTP without login. Use loopback or a trusted network
+only. Do not expose this port publicly. Agents run with your Unix authority.
 
 For loopback mode from a remote daemon, forward the same port on the browser
 device (change both values if configured differently) and keep SSH open:

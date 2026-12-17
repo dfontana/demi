@@ -156,6 +156,11 @@ pub enum Cmd {
         origin: Origin,
         reply: oneshot::Sender<Result<Disposition>>,
     },
+    /// Explicit artifact review. Only running or parked recipients may receive it.
+    ArtifactFeedback {
+        text: String,
+        reply: oneshot::Sender<Result<Disposition>>,
+    },
     /// Scoped owner text sent to this exact director, not to its lead.
     SendTopic {
         params: demi_protocol::topics::TopicSendParams,
@@ -973,6 +978,14 @@ impl Actor {
                 origin,
                 reply,
             } => self.send(Prompt { text, mode, origin }, reply).await,
+            Cmd::ArtifactFeedback { text, reply } => {
+                let prompt = Prompt {
+                    text,
+                    mode: SendMode::FollowUp,
+                    origin: Origin::Human,
+                };
+                self.send(prompt, reply).await;
+            }
             Cmd::SendTopic { params, reply } => self.send_topic(params, reply).await,
             Cmd::SendDirectorTopic { params, reply } => {
                 self.send_director_topic(params, reply).await

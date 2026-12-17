@@ -24,6 +24,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use super::preview::{Prepared, review_media_mime};
 use crate::cache::fs::{self as scoped_fs, Identity};
 
+mod feedback;
+
 pub(crate) const MAX_FILES: usize = 128;
 pub(crate) const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
@@ -75,6 +77,13 @@ pub(crate) struct ReadAsset {
     pub(crate) mime: String,
     pub(crate) bytes: Vec<u8>,
     pub(crate) len: usize,
+}
+
+pub(crate) struct Feedback {
+    pub(crate) receipt: String,
+    pub(crate) status: String,
+    // Only the transaction that inserted this review may attempt delivery.
+    pub(crate) prompt: Option<(AgentId, String)>,
 }
 
 pub(crate) struct ReviewView {
@@ -166,7 +175,14 @@ impl Store {
                  edition INTEGER NOT NULL CHECK (typeof(edition) = 'integer' AND edition >= 1),
                  html TEXT, node_index TEXT,
                  CHECK ((html IS NULL) = (node_index IS NULL))
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS feedback (
+                 id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                 edition INTEGER NOT NULL, digest BLOB NOT NULL, body BLOB NOT NULL,
+                 receipt TEXT NOT NULL UNIQUE,
+                 status TEXT NOT NULL CHECK (status IN ('received', 'accepted', 'held')),
+                 PRIMARY KEY (id, edition, digest)
+             );",
         )?;
         // Older daemons always assign `entry` when replacing an item, even
         // for identical content. Invalidate any existing review before the
@@ -346,7 +362,8 @@ impl Store {
             )
             .optional()?;
         let (count, used): (i64, i64) = tx.query_row(
-            "SELECT count(*), coalesce(sum(byte_count), 0) FROM items",
+            "SELECT count(*), coalesce(sum(byte_count), 0)
+                 + (SELECT coalesce(sum(length(body)), 0) FROM feedback) FROM items",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -1062,6 +1079,56 @@ mod tests {
             },
         ]);
         bundle
+    }
+
+    #[test]
+    fn feedback_is_bound_to_a_published_edition_and_dispatched_only_on_insert() {
+        let (_tmp, root, store) = fixture();
+        let creator = AgentId::from(OWNER);
+        let mut bundle = review_bundle(b"");
+        bundle.review.as_mut().unwrap().index =
+            r#"[{"id":1,"kind":"paragraph","text":"Example"}]"#.into();
+        let (item, _) = store.publish(&creator, "report", "Draft", bundle).unwrap();
+        let id = &item.id;
+        let payload = serde_json::json!({"notes": [{
+            "number": 1,
+            "anchor": {"page": item.entry, "edition": "1", "node": 1, "kind": "paragraph",
+                       "label": "Paragraph 1", "source": "outline", "quote": "Example"},
+            "request": "Clarify this."
+        }]});
+        let body = payload.to_string();
+        let body = body.as_bytes();
+        assert!(store.submit_feedback(id, 2, body).unwrap().is_none());
+        let mut wrong = payload.clone();
+        wrong["notes"][0]["anchor"]["quote"] = "Different".into();
+        let invalid = wrong.to_string();
+        assert!(
+            store
+                .submit_feedback(id, 1, invalid.as_bytes())
+                .unwrap()
+                .is_none()
+        );
+        let first = store.submit_feedback(id, 1, body).unwrap().unwrap();
+        let (target, prompt) = first.prompt.unwrap();
+        assert_eq!(target, creator);
+        assert!(prompt.contains("Clarify this."));
+        assert!(!prompt.contains(id));
+        assert_eq!(first.status, "received");
+        assert!(valid_id(&first.receipt));
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        let retry = store.submit_feedback(id, 1, body).unwrap().unwrap();
+        assert_eq!(retry.receipt, first.receipt);
+        assert!(retry.prompt.is_none());
+        store.finish_feedback(&retry.receipt, "accepted").unwrap();
+        store
+            .publish(&creator, "report", "New", review_bundle(b""))
+            .unwrap();
+        let retry = store.submit_feedback(id, 1, body).unwrap().unwrap();
+        assert_eq!(retry.status, "accepted");
+        assert!(retry.prompt.is_none());
+        assert!(store.remove(&creator, "report").unwrap());
+        assert!(store.submit_feedback(id, 1, body).unwrap().is_none());
     }
 
     #[test]

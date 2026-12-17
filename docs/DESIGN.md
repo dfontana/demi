@@ -62,12 +62,12 @@ Wait and push select unreserved route IDs before loading any result text. A wait
 
 **Boards:** use pull-only notes for contracts and handoffs precisely so writing or mentioning someone does not inject prompts, start turns or notify them. A parent board belongs to the parent and its immediate children, not the whole tree; it goes away with the parent. A repository board is separate: directors qualify through verified dispatch or an explicit owner grant at creation. Distinct linked checkouts of the same verified local jj store can share notes; clones do not. A shared board adds no cross-tree control or result delivery. Notes aren't approvals or proof that a task ran.
 
-**Review artifacts:** the optional HTTP reader is distinct from coordination.
+**Review artifacts:** the optional HTTP viewer supports one explicit owner action.
 It binds IPv4 loopback by default, or one validated local IPv4 address for a
 [trusted LAN name](OPERATIONS.md#review-artifacts). The configured origin is
 used for links, request authority checks and preview CSP. Only the Unix-socket API can import or remove a publication. It copies explicitly
 listed stage files into a bounded, disposable store; no HTTP request touches
-the workspace or stage. A random read link identifies the current bundle for
+the workspace or stage. A random review link identifies the current bundle for
 one creator/key pair. Actual creator removal ends that link, not a change in
 writer or workspace state. The coordination registry is authoritative over
 artifact lifetime; startup reconciliation reclaims orphaned data. Capability
@@ -92,11 +92,21 @@ node IDs from the shell, never note text or paths.
 Revealing a saved reference uses the same bound rendition. The shell resolves
 the stored anchor against its index; the frame receives only a node and any
 range bounds, checks the rendered target, and acknowledges the show request.
-A reveal doesn't generate a pick. The shell owns the editor, local comments
-and manual copy. The storage ID identifies an item instance across
-replacements; it is not its read capability. An edition
+A reveal doesn't generate a pick. The shell owns the editor, staged comments,
+manual copy and explicit submission. The storage ID identifies an item instance across
+replacements; it is not its review capability. An edition
 is not a history lookup, nor is a rendered highlight proof of what an author
 meant.
+
+**Submit and continue** is a bounded same-origin JSON POST from the trusted
+shell. The artifact link carries the ability to submit feedback. The store
+checks current anchors, commits the batch and resolves its creator from the
+publication. Only the initial insert returns a prompt. Identical retries
+read that receipt, even after a replacement. The daemon admits a follow-up
+through the owner Send gate and actor policy. It never transfers authority,
+resumes stopped work or replays submissions at startup. A saved receipt and
+a confirmed Send are separate facts. No network request accepts a recipient,
+tool choice or filesystem path for dispatch.
 
 A stylesheet object is not a load receipt (even a blocked request can leave
 one behind). Activate only prepared, edition-relative style references, with

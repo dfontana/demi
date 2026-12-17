@@ -80,15 +80,27 @@
     return {v: VERSION, ...id, revision: 0, next: 1, notes: []};
   }
 
+  const validReceipt = r => hasKeys(r, ['receipt', 'status']) &&
+    bounded(r.receipt, 32) && /^[\w-]{32}$/.test(r.receipt) &&
+    ['received', 'accepted', 'held'].includes(r.status);
+
+  function receiptText({receipt, status}) {
+    const outcome = status === 'accepted' ? 'Sent to the agent or queued.' :
+      status === 'held' ? 'Delivery held. Check Demi.' : 'Delivery unconfirmed. Check Demi.';
+    return `Review saved. ${outcome} Receipt ${receipt}`;
+  }
+
   function readRecord(value, id) {
     if (value === undefined) return empty(id);
-    if (!hasKeys(value, ['v', 'notebook', 'creator', 'key', 'revision', 'next', 'notes']) ||
+    if (!hasKeys(value, ['v', 'notebook', 'creator', 'key', 'revision', 'next', 'notes'], ['lastSubmission']) ||
+        ('lastSubmission' in value && !validReceipt(value.lastSubmission)) ||
         value.v !== VERSION || !Object.keys(id).every(k => id[k] === value[k]) ||
         !positive(value.revision) || !positive(value.next) || !Array.isArray(value.notes) ||
         value.notes.length > MAX_NOTES) throw unreadable();
     let previous = 0;
     for (const n of value.notes) {
-      if (!hasKeys(n, ['number', 'anchor', 'request'], ['original']) || !positive(n.number) ||
+      if (!hasKeys(n, ['number', 'anchor', 'request'], ['original', 'submitted']) || !positive(n.number) ||
+          ('submitted' in n && !validReceipt(n.submitted)) ||
           n.number <= previous || n.number >= value.next || !validAnchor(n.anchor) ||
           ('original' in n && !validAnchor(n.original)) ||
           !bounded(n.request, MAX_REQUEST) || !n.request.trim()) throw unreadable();
@@ -112,6 +124,7 @@
       else if (type === 'delete') result.notes.splice(at, 1);
       else if (type === 'reattach') result.notes[at] = {...n, anchor, original: n.original ?? n.anchor};
       else throw new Error('Could not update comments.');
+      if (type === 'reattach' || (type === 'edit' && request !== n.request)) delete result.notes[at].submitted;
     }
     if (!positive(result.next) || !positive(result.revision) || result.notes.length > MAX_NOTES ||
         JSON.stringify(result).length > MAX_RECORD) {
@@ -196,7 +209,7 @@
   }
 
   function mount(meta, {validateTarget, requestPick, markTarget, clearTarget, savedChanged,
-      canShowTarget, showTarget}) {
+      canShowTarget, showTarget, submit}) {
     const id = identity(meta);
     const button = element('button', 'Comments');
     button.type = 'button';
@@ -207,7 +220,7 @@
     let db, snapshot = empty(id), loading = true, busy = false, failure = '';
     let popup, backdrop, invoker, inertFrameHost, showingList = false;
     let draft, reattach, warned = false, editorMarked = false;
-    let reveal, referenceButtons = [];
+    let reveal, referenceButtons = [], submissionMessage = '';
     const changed = () => Boolean(draft && draft.request !== draft.initial);
     const notifySaved = () => savedChanged(snapshot.notes.map(note => note.anchor));
     function clearEditorMark(force = false) {
@@ -398,6 +411,7 @@
         busy = false;
         warnOnClose();
       }
+      submissionMessage = '';
       notifySaved();
       return true;
     }
@@ -516,6 +530,65 @@
       return control;
     }
 
+    function submitControls(listed) {
+      if (!submit || failure || draft || reattach) return;
+      const pending = listed.notes.filter(n => !n.submitted && !status(n.anchor, meta, validateTarget));
+      if (!pending.length) return;
+      const body = JSON.stringify({notes: pending.map(({number, anchor, request}) => ({number, anchor, request}))});
+      if (new TextEncoder().encode(body).length > 64 * 1024) {
+        popup.append(feedback('Review exceeds 64 KiB. Shorten it or use Copy all.'));
+        return;
+      }
+      const result = feedback();
+      const send = primaryAction('Submit and continue', async () => {
+        if (!send.isConnected || listed !== snapshot) return;
+        busy = true;
+        send.disabled = true;
+        warnOnClose();
+        result.textContent = 'Submitting…';
+        submissionMessage = '';
+        try {
+          // Confirm the exact set visible on click, including edits from other tabs.
+          const persisted = await transaction(db, id);
+          if (JSON.stringify(persisted) !== JSON.stringify(listed)) {
+            failure = conflict().message;
+            return;
+          }
+          const response = await submit(body);
+          if (response.status === 409) {
+            submissionMessage = 'This version is no longer current. Reload and check your comments.';
+            return;
+          }
+          if (response.status !== 200) throw new Error();
+          const receipt = await response.json();
+          if (!validReceipt(receipt)) throw new Error();
+          // Remove accepted notes only. Keep held and unconfirmed comments
+          // available for copying without mixing them into the next batch.
+          try {
+            snapshot = await transaction(db, id, current => {
+              const sent = new Map(pending.map(n => [n.number, JSON.stringify(n)]));
+              const notes = current.notes.flatMap(n => {
+                if (sent.get(n.number) !== JSON.stringify(n)) return [n];
+                return receipt.status === 'accepted' ? [] : [{...n, submitted: receipt}];
+              });
+              return readRecord({...current, notes, revision: current.revision + 1, lastSubmission: receipt}, id);
+            });
+            notifySaved();
+          } catch {
+            failure = `${receiptText(receipt)} Could not update local comments. Check Demi before sending again.`;
+          }
+        } catch {
+          submissionMessage = 'Submission unconfirmed. Retry the unchanged review to check for a receipt.';
+        } finally {
+          busy = false;
+          warnOnClose();
+          if (popup && showingList) list();
+        }
+      });
+      popup.append(element('p', `Send ${pending.map(n => '#' + n.number).join(', ')} to the creating agent (${meta.creator}) for follow-up.`),
+        actions(send), result);
+    }
+
     function list(message = '', focusClear = false) {
       clearEditorMark();
       const header = paint('Comments');
@@ -524,6 +597,8 @@
       const unsaved = changed() && draft.request.trim() ? draft : null;
       if (snapshot.notes.length || unsaved) copyControls(header, snapshot.notes, unsaved);
       if (message) popup.append(feedback(message));
+      if (snapshot.lastSubmission) popup.append(feedback(receiptText(snapshot.lastSubmission)));
+      if (submissionMessage) popup.append(feedback(submissionMessage));
       if (failure) popup.append(feedback(withDraftHelp(failure)));
       if (draft) {
         popup.append(element('p', `Draft — ${draft.anchor.label}`),
@@ -544,6 +619,7 @@
       const saved = element('ol', undefined, 'notebook-list');
       saved.setAttribute('role', 'list');
       const listed = snapshot;
+      submitControls(listed);
       for (const n of listed.notes) {
         const item = element('li');
         const row = element('div', undefined, 'notebook-row');
@@ -565,6 +641,8 @@
         request.className += ' notebook-request';
         item.append(row, request);
         if (state) item.append(element('p', state));
+        if (n.submitted) item.append(element('p', n.submitted.receipt === listed.lastSubmission?.receipt
+          ? 'Included in the last review.' : receiptText(n.submitted)));
         if (!draft && !reattach && state && meta.available && requestPick) {
           item.append(action(`Reattach #${n.number}…`, () => {
             reattach = {number: n.number};
