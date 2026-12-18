@@ -445,27 +445,19 @@ impl App {
         self.dirty = true;
     }
 
-    pub(super) fn archive_send_issues(&mut self, director: &AgentId) {
-        let reminder = format!(
-            "Issue: prior conversation send to {}",
-            safe_inline(&self.agent_name(director))
-        );
-        for issue in &mut self.message.issues {
-            if matches!(&issue.origin, RecoveryOrigin::Send(id) | RecoveryOrigin::TopicSend(id, _) if id == director)
-            {
-                issue.origin =
-                    RecoveryOrigin::Mutation("prior conversation send", director.clone());
-                issue.needs_check = false;
-                issue.reminder = reminder.clone();
-                issue.detail = format!("Before the conversation changed:\n\n{}", issue.detail);
-            }
-        }
-    }
-
     pub(super) fn resolve_topic_send_issue(&mut self, director: &AgentId, operation: &str) {
-        self.message.issues.retain(|issue| {
-            !matches!(&issue.origin, RecoveryOrigin::TopicSend(target, op) if target == director && op == operation)
-        });
+        let resolved = |issue: &Recovery| matches!(&issue.origin, RecoveryOrigin::TopicSend(target, op) if target == director && op == operation);
+        self.message.issues.retain(|issue| !resolved(issue));
+        // Dismissal is not resolution, but an exact journal receipt is.
+        // Undo must not resurrect a Check whose outcome is now known.
+        if let Some(Reader {
+            view: ReaderView::Issues(view),
+            ..
+        }) = &mut self.message.overlay
+            && view.undo.as_deref().is_some_and(resolved)
+        {
+            view.undo = None;
+        }
         self.dirty = true;
     }
 

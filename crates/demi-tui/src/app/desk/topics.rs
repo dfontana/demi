@@ -60,7 +60,7 @@ pub(in crate::app) struct ActiveTopic {
 }
 
 impl ActiveTopic {
-    fn legacy_scope(&self) -> Option<TopicScope> {
+    fn project_scope(&self) -> Option<TopicScope> {
         Some(TopicScope {
             director_id: self.director.clone(),
             lead_id: self.lead.clone()?,
@@ -261,7 +261,7 @@ pub(super) struct Topics {
 }
 
 struct TopicSendCheck {
-    director: AgentId,
+    scope: TopicScope,
     operation: String,
     revision: u64,
 }
@@ -284,10 +284,8 @@ impl App {
             .topics
             .history_due
             .retain(|read| &read.scope.director_id != director);
-        self.desk.topics.unconfirmed.retain(|_, checks| {
-            checks.retain(|check| &check.director != director);
-            !checks.is_empty()
-        });
+        // Topic journals retain their exact operation IDs across /new. A
+        // current-scope history read can still confirm a historical send.
         self.invalidate_director_topics_epoch(director);
         if self.desk_root().as_ref() == Some(director) {
             self.load_director_topics(director);
@@ -430,13 +428,19 @@ impl App {
     }
 
     pub(in crate::app) fn current_topic_send_unconfirmed(&self) -> Option<&str> {
-        self.bound_topic()
-            .and_then(|id| self.desk.topics.unconfirmed.get(id))
-            .and_then(|rows| {
-                rows.iter().find(|check| {
-                    self.active_topic().is_some_and(|topic| topic.v2)
-                        || check.revision == self.editor_revision
-                })
+        let topic = self.active_topic()?;
+        if self.bound_topic() != Some(&topic.id) {
+            return None;
+        }
+        self.desk
+            .topics
+            .unconfirmed
+            .get(&topic.id)?
+            .iter()
+            .find(|check| {
+                check.scope.director_id == topic.director
+                    && topic.lead.as_ref() == Some(&check.scope.lead_id)
+                    && (topic.v2 || check.revision == self.editor_revision)
             })
             .map(|check| check.operation.as_str())
     }
@@ -1014,7 +1018,7 @@ impl App {
             } else if !older {
                 self.load_director_topics(&topic.director);
             }
-        } else if let Some(scope) = topic.legacy_scope() {
+        } else if let Some(scope) = topic.project_scope() {
             self.request_topic_history(scope, topic.id, older);
         }
     }
@@ -1061,6 +1065,7 @@ impl App {
         }
         self.accept_topic_history(
             &params.scope.director_id,
+            Some(&params.scope.lead_id),
             params.topic_id,
             params.before,
             result,
@@ -1076,13 +1081,23 @@ impl App {
             && self.director_topics_available()
             && self.director_root_for(&params.director_id).as_ref() == Some(&params.director_id)
         {
-            self.accept_topic_history(&params.director_id, params.topic_id, params.before, result);
+            // The v2 endpoint addresses the same project journal by exact
+            // director and immutable topic ID, and verifies the topic's lead
+            // server-side. Its receipt carries an exact, unique operation ID.
+            self.accept_topic_history(
+                &params.director_id,
+                None,
+                params.topic_id,
+                params.before,
+                result,
+            );
         }
     }
 
     fn accept_topic_history(
         &mut self,
         director: &AgentId,
+        lead: Option<&AgentId>,
         topic_id: TopicId,
         before: Option<String>,
         result: Result<TopicHistoryPage, String>,
@@ -1109,15 +1124,22 @@ impl App {
         history.ready = true;
         let mut confirmed = Vec::new();
         let mut resolved = Vec::new();
-        if let Some(waiting) = self.desk.topics.unconfirmed.get_mut(&topic_id) {
-            waiting.retain(|check| {
+        if let std::collections::hash_map::Entry::Occupied(mut checks) =
+            self.desk.topics.unconfirmed.entry(topic_id.clone())
+        {
+            checks.get_mut().retain(|check| {
+                if &check.scope.director_id != director
+                    || lead.is_some_and(|lead| &check.scope.lead_id != lead)
+                {
+                    return true;
+                }
                 let operation = &check.operation;
-                // Even if the new page can't join the pinned reading window,
-                // its exact operation rows are valid receipt evidence.
+                // Use exact-scope receipt evidence from this page even if it
+                // can't join the pinned reading window. The display cache is
+                // keyed by topic ID alone, so it is not receipt evidence.
                 match page
                     .exchanges
                     .iter()
-                    .chain(&history.exchanges)
                     .find(|row| &row.operation_id == operation)
                     .map(|row| &row.state)
                 {
@@ -1133,6 +1155,9 @@ impl App {
                     _ => true,
                 }
             });
+            if checks.get().is_empty() {
+                checks.remove();
+            }
         }
         if before.is_none() {
             history.merge_latest(page);
@@ -1257,7 +1282,7 @@ impl App {
             };
             route
         } else {
-            let Some(scope) = topic.legacy_scope() else {
+            let Some(scope) = topic.project_scope() else {
                 return;
             };
             TopicSendRoute::Legacy(scope)
@@ -1271,21 +1296,26 @@ impl App {
         target: (TopicSendRoute, TopicId, String),
         revision: Option<u64>,
         result: OperationResult<Disposition>,
+        refresh: bool,
     ) {
         let (route, id, operation_id) = target;
-        match &route {
-            TopicSendRoute::Legacy(scope) => {
-                self.request_topic_history(scope.clone(), id.clone(), false);
-            }
-            TopicSendRoute::Director { director, .. } => {
-                if result.is_ok() {
-                    self.finish_local_director_topic(&id);
+        // Evidence from a retired (or not yet revalidated) epoch belongs to
+        // the original operation, but must not schedule reads from its route.
+        if refresh {
+            match &route {
+                TopicSendRoute::Legacy(scope) => {
+                    self.request_topic_history(scope.clone(), id.clone(), false);
                 }
-                if result.is_ok() || matches!(result, Err(OperationError::Unconfirmed(_))) {
-                    self.request_director_history(director.clone(), id.clone(), false);
+                TopicSendRoute::Director { scope, .. } => {
+                    if result.is_ok() || matches!(result, Err(OperationError::Unconfirmed(_))) {
+                        self.request_director_history(scope.director_id.clone(), id.clone(), false);
+                    }
+                    self.load_director_topics(&scope.director_id);
                 }
-                self.load_director_topics(director);
             }
+        }
+        if matches!(route, TopicSendRoute::Director { .. }) && result.is_ok() {
+            self.finish_local_director_topic(&id);
         }
         match result {
             Ok(Disposition::Sent | Disposition::Relaunched) => {
@@ -1317,7 +1347,7 @@ impl App {
                         .entry(id.clone())
                         .or_default()
                         .push(TopicSendCheck {
-                            director: route.director().clone(),
+                            scope: route.scope().clone(),
                             operation: operation_id.clone(),
                             revision,
                         });
@@ -1332,18 +1362,21 @@ impl App {
                     self.move_to_unresolved_topic(&id);
                 }
                 self.recovery(
-                    RecoveryOrigin::TopicSend(route.director().clone(), operation_id.clone()),
+                    RecoveryOrigin::TopicSend(route.scope().director_id.clone(), operation_id.clone()),
                     Severity::Error,
                     "Discussion send not confirmed",
                     format!(
                         "{error}\n\nDirector ID: {}\nTopic ID: {}\nOperation ID: {operation_id}\n\nInspect this discussion. Demi did not retry.",
-                        route.director(), id.0
+                        route.scope().director_id, id.0
                     ),
                 );
             }
-            Err(error) => {
-                self.desk_write_error("discussion send", route.director().clone(), error, "")
-            }
+            Err(error) => self.desk_write_error(
+                "discussion send",
+                route.scope().director_id.clone(),
+                error,
+                "",
+            ),
         }
     }
 

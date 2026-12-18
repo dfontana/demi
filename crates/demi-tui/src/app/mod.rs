@@ -498,16 +498,17 @@ pub(crate) struct Submission {
 enum TopicSendRoute {
     Legacy(demi_protocol::topics::TopicScope),
     Director {
-        director: AgentId,
+        // The wire uses director + topic ID; retain the immutable project
+        // origin locally for receipt checks if the history API changes.
+        scope: demi_protocol::topics::TopicScope,
         create: Option<demi_protocol::topics::DirectorTopicStart>,
     },
 }
 
 impl TopicSendRoute {
-    fn director(&self) -> &AgentId {
+    fn scope(&self) -> &demi_protocol::topics::TopicScope {
         match self {
-            Self::Legacy(scope) => &scope.director_id,
-            Self::Director { director, .. } => director,
+            Self::Legacy(scope) | Self::Director { scope, .. } => scope,
         }
     }
 }

@@ -703,7 +703,7 @@ impl App {
         self.popup.deferred_slash.take_if(|draft| &draft.id == id);
         self.history.remove(id);
         self.compacting.remove(id);
-        self.archive_chat_checks(id);
+        self.invalidate_outbox_review(id);
         self.invalidate_discussion_epoch(id);
         // Commit requires no open requests in the old writer. Its queued
         // Close events cannot now be applied to the new epoch.
@@ -1779,11 +1779,11 @@ impl App {
                                         text: submission.text,
                                     })
                                 }
-                                super::TopicSendRoute::Director { director, create } => transport
+                                super::TopicSendRoute::Director { scope, create } => transport
                                     .director_topic_send(
                                         demi_protocol::topics::DirectorTopicSendParams {
                                             conversation_generation,
-                                            director_id: director,
+                                            director_id: scope.director_id,
                                             topic_id,
                                             operation_id,
                                             text: submission.text,
@@ -2360,37 +2360,42 @@ impl App {
         match receipt {
             Receipt::ProjectCreated { key, result } => self.project_create_done(key, result),
             Receipt::Sent { key, id, result } => {
-                // During reconnect a receipt from the old writer can arrive
-                // before the replacement row establishes the new boundary.
-                let tracked = self.send_wait.as_ref().is_some_and(|wait| {
-                    wait.key == key && wait.id == id && self.tracked_conversation(&wait.epoch)
-                });
-                if tracked && (!self.drain_feed() || !self.telemetry_current()) {
-                    self.deferred_send_receipt = Some(Receipt::Sent { key, id, result });
-                    return;
-                }
                 let Some(wait) = self
                     .send_wait
-                    .take_if(|wait| wait.key == key && wait.id == id)
+                    .as_ref()
+                    .filter(|wait| wait.key == key && wait.id == id)
                 else {
                     return;
                 };
+                // A positive receipt may affect the draft, so wait for the
+                // replacement row after reconnect. A lost receipt needs no
+                // current row to preserve the original draft's Check.
+                let unconfirmed = matches!(result, Err(OperationError::Unconfirmed(_)));
+                let caught_up = !self.tracked_conversation(&wait.epoch)
+                    || (self.drain_feed() && self.telemetry_current());
+                if !caught_up && !unconfirmed {
+                    self.deferred_send_receipt = Some(Receipt::Sent { key, id, result });
+                    return;
+                }
+                let wait = self.send_wait.take().unwrap();
                 self.clear_mutation_progress();
-                if !self.epoch_current(&wait.epoch) {
-                    // A positively acknowledged send may already have settled
-                    // in the previous conversation. Never imply it's safe to retry.
-                    let (severity, notice) = match result {
-                        Ok(_) => (Severity::Info, "Accepted before reset · draft kept"),
-                        Err(OperationError::Unconfirmed(_)) => {
-                            (Severity::Warning, "Send uncertain · check before retrying")
-                        }
-                        Err(_) => (Severity::Info, "Not sent · conversation changed"),
-                    };
-                    self.notice(severity, notice);
+                let current = self.epoch_current(&wait.epoch);
+                if !current && !unconfirmed {
+                    // Never consume a draft on a settled old receipt, or
+                    // imply that a confirmed acceptance did not happen.
+                    self.notice(
+                        Severity::Info,
+                        if result.is_ok() {
+                            "Accepted before reset · draft kept"
+                        } else {
+                            "Not sent · conversation changed"
+                        },
+                    );
                     return;
                 }
                 if let Some(topic) = wait.topic {
-                    self.complete_topic_send(topic, wait.clear_revision, result);
+                    let refresh = current && caught_up && self.telemetry_current();
+                    self.complete_topic_send(topic, wait.clear_revision, result, refresh);
                     self.dirty = true;
                     return;
                 }
@@ -2415,7 +2420,12 @@ impl App {
                     }
                     Err(OperationError::Unconfirmed(error)) => {
                         if let Some(submission) = wait.chat {
-                            self.chat_send_unconfirmed(submission, name, error);
+                            self.chat_send_unconfirmed(
+                                submission,
+                                wait.epoch.generation,
+                                name,
+                                error,
+                            );
                         }
                     }
                 }

@@ -241,18 +241,28 @@ An ordinary Send without a confirmed receipt stays bound to its original
 recipient and exact draft revision. Pressing Enter on that unchanged draft
 opens **Send unconfirmed** for inspection; it does not send it again as a
 fresh message. Reconnect and inspect the original transcript and queue. Esc,
-dismissing the Check reminder, switching away and back, or reconnecting alone
-does not re-arm the draft. Only after inspecting, use the visible `r re-arm`
-action while connected. Re-arming does not send; a separate deliberate Enter
-submits the unchanged text and may duplicate the first send. If the review is
-offline or stale, it cannot be accepted. Editing creates a different draft
-revision, but cannot establish whether the earlier text arrived. Catalogued
+dismissing the Check reminder, switching away and back, reconnecting, or
+starting a fresh General conversation does not re-arm the draft. If General
+was reset, inspect the archived conversation, not the new empty transcript.
+Only after inspecting, use the visible `r re-arm` action while connected.
+Re-arming does not send; a separate deliberate Enter submits the unchanged
+text to the current conversation and may duplicate the first send. You can't
+accept a review offline. If it shows **State changed**, use Esc and then Enter
+to reopen it. Editing creates a different draft revision, but cannot establish
+whether the earlier text arrived. Catalogued
 slash prompts, including skill commands (not native `/mcp` panel actions),
 keep their draft until the matching successful Send receipt; recalling the
 identical command after an uncertain attempt keeps it under the re-arm guard
 even if the draft revision changes. Separately, chat Send requires a current
 event feed and confirmed recipient, so a missing, closed or lagged feed blocks
 the attempt even when its command socket is live.
+
+An unconfirmed discussion send keeps its exact topic and operation IDs in
+Issues across a fresh General conversation. Inspect the same discussion’s
+history. An exact accepted receipt clears only the matching draft revision;
+an exact refusal leaves the draft. A missing or still-unconfirmed history
+entry is not proof the send failed. A reset does not retry the send or poll
+the archived writer.
 
 ### Send with held input
 

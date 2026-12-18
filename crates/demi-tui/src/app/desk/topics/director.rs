@@ -492,8 +492,8 @@ impl App {
     }
 
     pub(super) fn director_send_route(&mut self, topic: &ActiveTopic) -> Option<TopicSendRoute> {
-        let lead_id = topic.lead.clone()?;
-        if !self.project_accepts_director_discussion(&lead_id) {
+        let scope = topic.project_scope()?;
+        if !self.project_accepts_director_discussion(&scope.lead_id) {
             return None;
         }
         if !self.director_topics_available() {
@@ -526,15 +526,14 @@ impl App {
             local.session_guard = Some(session_guard.clone());
             Some(DirectorTopicStart {
                 session_guard,
-                origin: TopicOrigin::Project { lead_id },
+                origin: TopicOrigin::Project {
+                    lead_id: scope.lead_id.clone(),
+                },
             })
         } else {
             None
         };
-        Some(TopicSendRoute::Director {
-            director: topic.director.clone(),
-            create,
-        })
+        Some(TopicSendRoute::Director { scope, create })
     }
 
     pub(in crate::app) fn open_topic_link_v2(

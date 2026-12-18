@@ -302,6 +302,163 @@ fn epoch_change_stops_pending_send_and_old_receipt_cannot_clear_draft_after_reco
     assert_eq!(app.editor.text(), "possibly sent");
     assert!(app.send_wait.is_none() && app.deferred_send_receipt.is_none());
     assert!(app.notice_text().contains("Accepted before reset"));
+    assert!(!app.chat_draft_is_unconfirmed());
+    assert_eq!(app.recovery_reminders().count(), 0);
+}
+
+fn review_before_queued_reset(app: &mut App, feed: &mpsc::Sender<Feed>) -> crate::app::Submission {
+    app.paste("Same draft from before reset");
+    press(app, KeyCode::Enter);
+    let Some(Work::Send(send)) = app.pending.take() else {
+        panic!("missing queued Send")
+    };
+    let key = app.register_send(&send);
+    app.complete_receipt(Receipt::Sent {
+        key,
+        id: send.id.clone(),
+        result: Err(OperationError::Unconfirmed("missing old reply".into())),
+    });
+    press(app, KeyCode::Enter);
+    let original = screen(app, (54, 28));
+    assert!(original.contains("r re-arm") && !original.contains("Earlier conversation"));
+    let mut row = app.agents[0].clone();
+    row.conversation = Some(NEXT);
+    feed.send(Feed::Note(Notification::Row(row))).unwrap();
+    send
+}
+
+#[test]
+fn reset_uncertain_chat_review_owns_keys_when_feed_drains_before_r() {
+    let (mut app, feed) = app();
+    let send = review_before_queued_reset(&mut app, &feed);
+    // The ordinary event-loop drain can observe the Row before routing the
+    // already-pending review key, not just inside the review key handler.
+    assert!(app.drain_feed());
+    app.observe_outbox_review();
+    press(&mut app, KeyCode::Char('r'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.editor.text(), send.text);
+    assert_eq!(app.editor_revision, send.revision);
+    assert!(app.pending.is_none());
+    assert!(app.chat_draft_is_unconfirmed());
+    let stale = screen(&mut app, (54, 28));
+    assert!(stale.contains("State changed · Esc back") && !stale.contains("r re-arm"));
+}
+
+#[test]
+fn reset_uncertain_chat_keeps_check_and_requires_a_new_painted_review() {
+    let (mut app, feed) = app();
+    let send = review_before_queued_reset(&mut app, &feed);
+    // The generation change lands while handling the old review's r key.
+    press(&mut app, KeyCode::Char('r'));
+    let stale = screen(&mut app, (54, 28));
+    assert!(stale.contains("State changed · Esc back") && !stale.contains("r re-arm"));
+    assert!(app.chat_draft_is_unconfirmed());
+    assert!(app.recovery_reminders().any(|(origin, reminder)| {
+        *origin == crate::app::message::RecoveryOrigin::Send(send.id.clone())
+            && reminder.starts_with("Check:")
+    }));
+
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.outbox.review_open());
+    press(&mut app, KeyCode::Enter);
+    assert!(app.outbox.review_open());
+    press(&mut app, KeyCode::Char('r'));
+    assert!(
+        app.chat_draft_is_unconfirmed(),
+        "review was not painted yet"
+    );
+    for size in [(40, 22), (54, 28)] {
+        let rendered = screen(&mut app, size);
+        for text in [
+            "r re-arm",
+            "Earlier conversation",
+            "Same draft from before reset",
+        ] {
+            assert!(rendered.contains(text), "{text}: {rendered}");
+        }
+    }
+    press(&mut app, KeyCode::Char('r'));
+    assert!(app.pending.is_none(), "re-arm must not send");
+    press(&mut app, KeyCode::Enter);
+    let Some(Work::Send(next)) = app.pending.take() else {
+        panic!("missing deliberately re-armed Send")
+    };
+    assert_eq!(
+        (next.id, next.revision, next.text),
+        (send.id, send.revision, send.text)
+    );
+}
+
+#[test]
+fn reset_uncertain_chat_receipt_is_reviewable_offline_or_after_rotation() {
+    for offline in [true, false] {
+        let (mut app, _feed) = app();
+        app.paste("Awaited an old reply");
+        press(&mut app, KeyCode::Enter);
+        let Some(Work::Send(send)) = app.pending.take() else {
+            panic!("missing queued Send")
+        };
+        let key = app.register_send(&send);
+        if offline {
+            app.lost("feed closed".into());
+        } else {
+            rotate(&mut app);
+        }
+        app.complete_receipt(Receipt::Sent {
+            key,
+            id: send.id,
+            result: Err(OperationError::Unconfirmed(
+                "connection lost after write".into(),
+            )),
+        });
+        assert!(app.chat_draft_is_unconfirmed(), "offline={offline}");
+        assert!(
+            app.recovery_reminders()
+                .any(|(_, text)| text.starts_with("Check:"))
+        );
+        press(&mut app, KeyCode::Enter);
+        let rendered = screen(&mut app, (54, 28));
+        assert!(rendered.contains("Send unconfirmed"), "{rendered}");
+        if offline {
+            assert!(rendered.contains("Reconnect first"), "{rendered}");
+            press(&mut app, KeyCode::Char('r'));
+            assert!(app.chat_draft_is_unconfirmed());
+            let (_feed, updates) = mpsc::channel();
+            app.link.feed = Some(updates);
+            app.link.state = Link::Up;
+            app.link.connected = true;
+            rotate(&mut app);
+        }
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Enter);
+        let current = screen(&mut app, (54, 28));
+        assert!(current.contains("Earlier conversation") && current.contains("r re-arm"));
+        assert!(app.pending.is_none());
+        assert_eq!(app.editor.text(), "Awaited an old reply");
+    }
+}
+
+#[test]
+fn reset_definite_chat_refusal_keeps_draft_without_an_uncertain_check() {
+    let (mut app, _feed) = app();
+    app.paste("Definitively refused");
+    press(&mut app, KeyCode::Enter);
+    let Some(Work::Send(send)) = app.pending.take() else {
+        panic!("missing queued Send")
+    };
+    let key = app.register_send(&send);
+    rotate(&mut app);
+    app.complete_receipt(Receipt::Sent {
+        key,
+        id: send.id,
+        result: Err(OperationError::Refused("conversation changed".into())),
+    });
+    assert!(app.notice_text().contains("Not sent"));
+    assert_eq!(app.editor.text(), "Definitively refused");
+    assert!(!app.chat_draft_is_unconfirmed());
+    assert_eq!(app.recovery_reminders().count(), 0);
+    assert!(app.pending.is_none());
 }
 
 #[test]

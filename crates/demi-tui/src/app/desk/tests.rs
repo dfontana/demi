@@ -1110,8 +1110,268 @@ fn only_exact_history_receipt_recovers_uncertain_topic_draft_without_consuming_e
     assert_eq!(next.text, edited);
 }
 
+fn rotate_topic_director(app: &mut App) {
+    let mut row = app
+        .agents
+        .iter()
+        .find(|row| row.id.0 == "director")
+        .unwrap()
+        .clone();
+    row.conversation = Some(demi_protocol::conversation::Conversation {
+        generation: 1,
+        first_launch: 2,
+        launch: 2,
+        turn: 0,
+    });
+    app.notify(demi_protocol::daemon::Notification::Row(row));
+}
+
 #[test]
-fn project_discussion_first_send_does_not_retry_without_the_exact_receipt() {
+fn reset_uncertain_topic_retains_exact_operation_until_accepted_or_refused() {
+    for (late, settled) in [
+        (
+            false,
+            TopicSendState::Accepted {
+                disposition: Disposition::Sent,
+            },
+        ),
+        (true, TopicSendState::Refused),
+    ] {
+        let mut app = populated();
+        let discussion = topic("one");
+        select_topic(&mut app, discussion.clone());
+        app.key(key(KeyCode::Char('i')));
+        app.paste("Possibly posted before reset");
+        app.key(key(KeyCode::Enter));
+        let Some(Work::Send(send)) = app.pending.take() else {
+            panic!("missing discussion send")
+        };
+        let op = send.topic.as_ref().unwrap().2.clone();
+        let key_id = app.register_send(&send);
+        let receipt = Receipt::Sent {
+            key: key_id,
+            id: send.id,
+            result: Err(OperationError::Unconfirmed("old reply lost".into())),
+        };
+        let director = discussion.scope.director_id.clone();
+        // Leave the discussion so a current-view refresh cannot masquerade as
+        // a read triggered by the retired receipt.
+        app.clear_active_topic();
+        app.sync_editor_agent();
+        if late {
+            rotate_topic_director(&mut app);
+            while app.desk_topic_work().is_some() {}
+            app.complete_receipt(receipt);
+            assert!(
+                app.desk_topic_work().is_none(),
+                "retired receipt scheduled a read"
+            );
+        } else {
+            app.complete_receipt(receipt);
+            rotate_topic_director(&mut app);
+            assert!(
+                app.desk_topic_work().is_none(),
+                "queued old read survived reset"
+            );
+        }
+        assert_eq!(app.exit_unconfirmed_topic_operations(), [op.clone()]);
+        assert!(app.recovery_reminders().any(|(origin, text)| {
+            *origin == crate::app::message::RecoveryOrigin::TopicSend(director.clone(), op.clone())
+                && text.starts_with("Check:")
+        }));
+        select_topic(&mut app, discussion.clone());
+        app.key(key(KeyCode::Char('i')));
+        assert_eq!(app.editor.text(), "Possibly posted before reset");
+        app.key(key(KeyCode::Enter));
+        assert!(app.pending.is_none());
+
+        let show = |app: &mut App, scope, operation_id, state| {
+            app.desk_topic_history_loaded(
+                TopicHistoryParams {
+                    scope,
+                    topic_id: discussion.id.clone(),
+                    before: None,
+                },
+                Ok(TopicHistoryPage {
+                    exchanges: vec![TopicExchange {
+                        operation_id,
+                        submitted_at: Timestamp(1),
+                        text: "Possibly posted before reset".into(),
+                        state,
+                        opening: None,
+                        reply: None,
+                    }],
+                    older_before: None,
+                }),
+            );
+        };
+        show(
+            &mut app,
+            TopicScope {
+                lead_id: "lead-b".into(),
+                ..discussion.scope.clone()
+            },
+            op.clone(),
+            settled.clone(),
+        );
+        show(
+            &mut app,
+            discussion.scope.clone(),
+            "other operation".into(),
+            settled.clone(),
+        );
+        show(
+            &mut app,
+            discussion.scope.clone(),
+            op.clone(),
+            TopicSendState::Unconfirmed,
+        );
+        assert_eq!(app.exit_unconfirmed_topic_operations(), [op.clone()]);
+        assert_eq!(app.editor.text(), "Possibly posted before reset");
+        let accepted = matches!(settled, TopicSendState::Accepted { .. });
+        show(&mut app, discussion.scope.clone(), op, settled);
+        assert!(app.exit_unconfirmed_topic_operations().is_empty());
+        assert_eq!(app.recovery_reminders().count(), 0);
+        assert_eq!(app.editor.text().is_empty(), accepted);
+        assert!(
+            app.pending.is_none(),
+            "history never reissues the operation"
+        );
+    }
+}
+
+fn settled_topic_history_survives_route_change(from_v2: bool, state: TopicSendState) {
+    use demi_protocol::topics::{
+        DirectorTopic, DirectorTopicHistoryParams, DirectorTopicsPage, DirectorTopicsParams,
+        TopicOrigin,
+    };
+
+    let mut app = populated();
+    let discussion = topic("same-project-discussion");
+    let select = |app: &mut App, v2| {
+        app.set_director_topics_available(v2);
+        if v2 {
+            app.open_project_desk();
+            app.open_project_overview(discussion.scope.lead_id.clone());
+            app.director_topics_loaded(
+                DirectorTopicsParams {
+                    director_id: discussion.scope.director_id.clone(),
+                },
+                Ok(DirectorTopicsPage {
+                    topics: vec![DirectorTopic {
+                        id: discussion.id.clone(),
+                        director_id: discussion.scope.director_id.clone(),
+                        title: discussion.title.clone(),
+                        origin: TopicOrigin::Project {
+                            lead_id: discussion.scope.lead_id.clone(),
+                        },
+                        linked_lead_id: None,
+                    }],
+                    session_guard: "fixture session guard".into(),
+                }),
+            );
+            app.desk.select(Some(RowId::Topic(discussion.id.clone())));
+            paint(app, 54, 28);
+            app.key(key(KeyCode::Enter));
+        } else {
+            select_topic(app, discussion.clone());
+        }
+        assert_eq!(app.topic_id(), Some(&discussion.id));
+        app.key(key(KeyCode::Char('i')));
+    };
+    select(&mut app, from_v2);
+    app.paste("This is the same saved discussion");
+    app.key(key(KeyCode::Enter));
+    let Some(Work::Send(send)) = app.pending.take() else {
+        panic!("missing discussion send")
+    };
+    let (route, _, op) = send.topic.as_ref().unwrap();
+    assert_eq!(
+        matches!(route, crate::app::TopicSendRoute::Director { .. }),
+        from_v2
+    );
+    let receipt = app.register_send(&send);
+    app.complete_receipt(Receipt::Sent {
+        key: receipt,
+        id: send.id.clone(),
+        result: Err(OperationError::Unconfirmed(
+            "reply lost before reconnect".into(),
+        )),
+    });
+    app.clear_active_topic();
+    app.sync_editor_agent();
+    select(&mut app, !from_v2);
+    app.key(key(KeyCode::Enter));
+    assert!(
+        app.pending.is_none(),
+        "switching history routes did not settle the send"
+    );
+
+    let show = |app: &mut App, operation_id| {
+        let page = Ok(TopicHistoryPage {
+            exchanges: vec![TopicExchange {
+                operation_id,
+                submitted_at: Timestamp(1),
+                text: send.text.clone(),
+                state: state.clone(),
+                opening: None,
+                reply: None,
+            }],
+            older_before: None,
+        });
+        if from_v2 {
+            app.desk_topic_history_loaded(
+                TopicHistoryParams {
+                    scope: discussion.scope.clone(),
+                    topic_id: discussion.id.clone(),
+                    before: None,
+                },
+                page,
+            );
+        } else {
+            app.director_topic_history_loaded(
+                DirectorTopicHistoryParams {
+                    director_id: discussion.scope.director_id.clone(),
+                    topic_id: discussion.id.clone(),
+                    before: None,
+                },
+                page,
+            );
+        }
+    };
+    show(&mut app, "another operation".into());
+    assert_eq!(app.exit_unconfirmed_topic_operations(), [op.clone()]);
+    assert_eq!(app.editor.text(), send.text);
+    show(&mut app, op.clone());
+    assert!(
+        app.exit_unconfirmed_topic_operations().is_empty(),
+        "exact operation still locked after route change"
+    );
+    assert_eq!(app.issue_origins().count(), 0);
+    assert_eq!(
+        app.editor.text().is_empty(),
+        matches!(state, TopicSendState::Accepted { .. })
+    );
+    assert!(app.pending.is_none(), "history does not send");
+}
+
+#[test]
+fn topic_receipt_crosses_legacy_send_to_v2_history() {
+    settled_topic_history_survives_route_change(
+        false,
+        TopicSendState::Accepted {
+            disposition: Disposition::Sent,
+        },
+    );
+}
+
+#[test]
+fn topic_receipt_crosses_v2_send_to_legacy_history() {
+    settled_topic_history_survives_route_change(true, TopicSendState::Refused);
+}
+
+#[test]
+fn reset_uncertain_topic_first_send_does_not_retry_and_keeps_exact_undo() {
     use crate::app::TopicSendRoute;
     use demi_protocol::topics::{
         DirectorTopicHistoryParams, DirectorTopicsPage, DirectorTopicsParams, TopicOrigin,
@@ -1141,7 +1401,7 @@ fn project_discussion_first_send_does_not_retry_without_the_exact_receipt() {
     };
     let Some((
         TopicSendRoute::Director {
-            director,
+            scope,
             create: Some(start),
         },
         topic,
@@ -1150,7 +1410,13 @@ fn project_discussion_first_send_does_not_retry_without_the_exact_receipt() {
     else {
         panic!("missing exact create route")
     };
-    assert_eq!(director.0, "director");
+    assert_eq!(
+        scope,
+        &TopicScope {
+            director_id: "director".into(),
+            lead_id: "lead-a".into()
+        }
+    );
     assert_eq!(
         start.origin,
         TopicOrigin::Project {
@@ -1217,12 +1483,30 @@ fn project_discussion_first_send_does_not_retry_without_the_exact_receipt() {
         }],
         older_before: None,
     };
+    app.open_issues();
+    paint(&mut app, 54, 28);
+    app.key(key(KeyCode::Char('d')));
+    assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
+    rotate_topic_director(&mut app);
+    assert_eq!(app.exit_unconfirmed_topic_operations(), [op.clone()]);
+    assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
+    app.key(key(KeyCode::Char('u')));
+    assert!(app.recovery_reminders().any(|(origin, text)| {
+        *origin == RecoveryOrigin::TopicSend("director".into(), op.clone())
+            && text.starts_with("Check:")
+    }));
     app.director_topic_history_loaded(params.clone(), Ok(page("different operation".into())));
     assert_eq!(app.editor.text(), "Keep this draft");
     assert_eq!(app.issue_origins().count(), 2);
+    paint(&mut app, 54, 28);
+    release_ack(&mut app, KeyCode::Char('d'));
+    app.key(key(KeyCode::Char('d')));
+    assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
     app.director_topic_history_loaded(params, Ok(page(op.clone())));
     assert!(app.editor.text().is_empty());
+    app.key(key(KeyCode::Char('u')));
     assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
+    app.key(key(KeyCode::Esc));
     assert!(app.pending.is_none()); // read-side reconciliation never resends
     app.paste("New deliberate message");
     app.key(key(KeyCode::Enter));

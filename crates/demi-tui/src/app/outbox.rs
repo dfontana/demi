@@ -29,6 +29,7 @@ pub(super) struct Outbox {
 
 struct Unconfirmed {
     submission: Submission,
+    generation: u32,
     recipient: String,
     error: String,
     rearmed: bool,
@@ -63,24 +64,19 @@ impl Outbox {
         self.review.is_some()
     }
 
-    fn archive_checks(&mut self, id: &AgentId) {
-        // Preserve indexes used by a review of any other recipient.
-        if self
-            .review
-            .as_ref()
-            .is_some_and(|review| match &review.kind {
+    fn invalidate_conversation_review(&mut self, id: &AgentId) {
+        if let Some(review) = &mut self.review
+            && match &review.kind {
                 ReviewKind::Unconfirmed { index, .. } => {
                     &self.unconfirmed[*index].submission.id == id
                 }
                 ReviewKind::Held(send, _) => &send.id == id,
-            })
-        {
-            self.review = None;
-        }
-        for item in &mut self.unconfirmed {
-            if &item.submission.id == id {
-                item.rearmed = true;
             }
+        {
+            // Keep ownership until Esc: a pending review key must not
+            // fall through as an edit of the guarded draft.
+            review.stale = true;
+            review.painted_accept = false;
         }
     }
 
@@ -92,9 +88,8 @@ impl Outbox {
 }
 
 impl App {
-    pub(super) fn archive_chat_checks(&mut self, id: &AgentId) {
-        self.outbox.archive_checks(id);
-        self.archive_send_issues(id);
+    pub(super) fn invalidate_outbox_review(&mut self, id: &AgentId) {
+        self.outbox.invalidate_conversation_review(id);
     }
 
     fn matching_unconfirmed_chat(&self, id: &AgentId, revision: u64, text: &str) -> Option<usize> {
@@ -140,6 +135,7 @@ impl App {
     pub(super) fn chat_send_unconfirmed(
         &mut self,
         submission: Submission,
+        generation: u32,
         name: String,
         error: String,
     ) {
@@ -148,12 +144,13 @@ impl App {
             Severity::Error,
             format!("Send to {name} not confirmed"),
             format!(
-                "Send to {name} ({}) was not confirmed: {error}. It may have arrived. Reconnect and check the original transcript and queue before sending again. Demi did not retry. The unchanged draft opens the outbox review with Enter.",
+                "Send to {name} ({}) was not confirmed: {error}. It may have arrived. Reconnect and check the original transcript and queue before sending again. If the conversation was reset, check its archive. Demi did not retry. The unchanged draft opens the outbox review with Enter.\n\nOriginal conversation generation: {generation}.",
                 submission.id,
             ),
         );
         self.outbox.unconfirmed.push(Unconfirmed {
             submission,
+            generation,
             recipient: name,
             error,
             rearmed: false,
@@ -327,7 +324,9 @@ impl App {
     fn outbox_can_accept(&self, review: &Review) -> bool {
         self.outbox_review_current(review)
             && self.chat_feed_current()
-            && self.selected_telemetry().is_some()
+            && self
+                .selected_telemetry()
+                .is_some_and(|row| self.conversation_row_current(&row.id))
             && !self.mutation_pending()
     }
 
@@ -415,12 +414,22 @@ impl App {
         let (title, recipient, send, warning, explanation, action, error) = match &review.kind {
             ReviewKind::Unconfirmed { index, .. } => {
                 let item = &self.outbox.unconfirmed[*index];
+                let older = item.generation < self.conversation_generation(&item.submission.id);
                 (
                     "Send unconfirmed",
                     item.recipient.clone(),
                     &item.submission,
-                    "Re-arm: no send; retry may duplicate.".into(),
-                    "No confirmed receipt. It may have arrived. Reconnect and check the original chat and queue before retrying.",
+                    if older {
+                        "Earlier conversation · retry may duplicate."
+                    } else {
+                        "Re-arm: no send; retry may duplicate."
+                    }
+                    .into(),
+                    if older {
+                        "No confirmed receipt. Check the archived session before re-arming. Re-arm does not send; a separate Enter sends to the current conversation."
+                    } else {
+                        "No confirmed receipt. It may have arrived. Reconnect and check the original chat and queue before retrying."
+                    },
                     ("r", "re-arm"),
                     Some(item.error.as_str()),
                 )
