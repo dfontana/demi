@@ -31,8 +31,8 @@ use demi_protocol::ids::{AgentId, Cursor, RequestId};
 use demi_protocol::interaction::InteractionResponse;
 use demi_protocol::panel::{PanelCall, PanelOp, PanelReply};
 use demi_protocol::project::{
-    LIGHTWEIGHT_PROJECTS_CAPABILITY, PROJECT_LAUNCH_OPTIONS_CAPABILITY, ProjectCreateParams,
-    ProjectCreated, ProjectRecoverHeldParams,
+    LIGHTWEIGHT_PROJECTS_CAPABILITY, PROJECT_LAUNCH_OPTIONS_CAPABILITY,
+    PROJECT_REPOSITORY_CAPABILITY, ProjectCreateParams, ProjectCreated, ProjectRecoverHeldParams,
 };
 use demi_tui::{
     BoardRead, BoardReadResult, OperationError, OperationResult, TreeOperation, TreeReceipt,
@@ -156,6 +156,16 @@ fn require_project_launch_options(client: &Client, paths: &Paths) -> CallResult<
     Ok(())
 }
 
+fn require_project_repository(client: &Client, paths: &Paths) -> CallResult<()> {
+    require_lightweight_projects(client, paths)?;
+    if !client.has_capability(PROJECT_REPOSITORY_CAPABILITY) {
+        return Err(CallError::not_attempted(
+            "A project repository requires a newer daemon",
+        ));
+    }
+    Ok(())
+}
+
 fn require_director_topics(client: &Client) -> CallResult<()> {
     if client.has_capability(demi_protocol::topics::DIRECTOR_TOPICS_CAPABILITY) {
         Ok(())
@@ -210,6 +220,9 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
         require_lightweight_projects(&client, &self.0).map_err(operation_error)?;
         if params.model.is_some() || params.thinking.is_some() {
             require_project_launch_options(&client, &self.0).map_err(operation_error)?;
+        }
+        if params.repository.is_some() {
+            require_project_repository(&client, &self.0).map_err(operation_error)?;
         }
         client
             .request(
@@ -459,6 +472,7 @@ impl demi_tui::Host for TuiHost {
                 .is_ok(),
             project_launch_options_available: require_project_launch_options(client, &self.paths)
                 .is_ok(),
+            project_repository_available: require_project_repository(client, &self.paths).is_ok(),
             director_fresh_available: require_director_fresh(client, &self.paths).is_ok(),
         })
     }

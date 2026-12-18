@@ -157,6 +157,7 @@ mod tests {
                     serde_json::from_value(hello(&d, request).unwrap().0).unwrap();
                 let has = |capability: &str| info.capabilities.iter().any(|s| s == capability);
                 assert_eq!(has(project::LIGHTWEIGHT_PROJECTS_CAPABILITY), is_owner);
+                assert_eq!(has(project::PROJECT_REPOSITORY_CAPABILITY), is_owner);
                 assert_eq!(
                     has(project::PROJECT_LAUNCH_OPTIONS_CAPABILITY),
                     is_owner && !conflict
@@ -187,6 +188,16 @@ mod tests {
                 .is_err()
             );
         }
+        let denied = call(
+            &d,
+            rpc_method::PROJECT_CREATE,
+            json!({"directorId":root.id, "operationId":crate::util::ulid(), "text":"bind a repo", "repository":"/absolute"}),
+            Some(root.id.clone()),
+            Some(ClientKind::Bridge),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.no_effect, Some(NoEffect::Refused));
         assert_eq!(d.reg.agents().unwrap().len(), 1);
         assert!(d.reg.queue().unwrap().is_empty());
     }
@@ -209,9 +220,11 @@ mod tests {
                     text: "Plan this project".into(),
                     model: None,
                     thinking: None,
+                    repository: None,
                 },
                 &mut planning,
                 &crate::admission::LaunchIntent::default(),
+                None,
                 None,
             )
             .unwrap();
@@ -220,10 +233,26 @@ mod tests {
         assert!(crate::attach::argv(&d.cfg, &planning, true, true).is_err());
         let marked =
             crate::attach::env(&d.cfg, &planning, true, &Default::default(), true).unwrap();
-        let ordinary =
-            crate::attach::env(&d.cfg, &director, true, &Default::default(), false).unwrap();
+        // Legacy persisted values and daemon-inherited values are not
+        // trusted launch context. Both headless and attach use these helpers.
+        let mut director = director;
+        let repository_env = demi_protocol::env::PROJECT_REPOSITORY;
+        director
+            .spec
+            .env
+            .insert(repository_env.into(), "/legacy/spoof".into());
+        let places = Default::default();
+        let ordinary = crate::attach::env(&d.cfg, &director, true, &places, false).unwrap();
         assert_eq!(marked[demi_protocol::env::LIGHTWEIGHT_LEAD], "1");
         assert_eq!(ordinary[demi_protocol::env::LIGHTWEIGHT_LEAD], "");
+        for launch_env in [&ordinary, &marked] {
+            assert!(!launch_env.contains_key(repository_env));
+            assert!(
+                crate::attach::unset(&d.cfg, &places, launch_env)
+                    .iter()
+                    .any(|n| n == repository_env)
+            );
+        }
         let spawn =
             |payload: Value| admit(&d, Some(&planning.id), rpc_method::AGENTS_SPAWN, &payload);
         let request = json!({"role":"worker", "cwd":"/repo", "task":"implement plan",

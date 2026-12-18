@@ -983,6 +983,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
         capabilities.push(authority::QUIET_HANDBACK_CAPABILITY.into());
         if d.cfg.harness.supports_lightweight() {
             capabilities.push(project::LIGHTWEIGHT_PROJECTS_CAPABILITY.into());
+            capabilities.push(project::PROJECT_REPOSITORY_CAPABILITY.into());
             if d.cfg.harness.validate_project_launch_options().is_ok() {
                 capabilities.push(project::PROJECT_LAUNCH_OPTIONS_CAPABILITY.into());
             }

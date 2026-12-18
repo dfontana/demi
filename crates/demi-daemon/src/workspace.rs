@@ -18,7 +18,7 @@ use tokio::io::AsyncReadExt;
 
 /// Local board identity: a verified canonical owning checkout plus the
 /// filesystem identity of its `.jj/repo` directory (never a remote URL).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoardStore {
     pub root: String,
     pub device: i64,
@@ -39,6 +39,14 @@ impl BoardStore {
             inode: stat.ino() as i64,
         })
     }
+}
+
+/// An immutable checkout path and the verified store to which it belonged
+/// at binding time. A linked checkout need not be the store owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectRepository {
+    pub source: String,
+    pub store: BoardStore,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -251,9 +259,24 @@ impl Jj {
         if !cwd.canonicalize().ok()?.starts_with(&root) {
             return None;
         }
+        self.registered_board_store(&root)
+    }
+
+    /// Unlike board discovery, this demands the exact canonical checkout.
+    /// Do not follow a substituted symlink or promote a subdirectory.
+    pub(crate) fn exact_board_store(&self, source: &Path) -> Option<BoardStore> {
+        let (root, owner) = self.location(source).ok()?;
+        if root != source || source.canonicalize().ok()? != source {
+            return None;
+        }
+        let store = self.registered_board_store(&root)?;
+        (Path::new(&store.root) == owner).then_some(store)
+    }
+
+    fn registered_board_store(&self, root: &Path) -> Option<BoardStore> {
         let registered = self
             .query(
-                &root,
+                root,
                 [
                     "workspace",
                     "list",
@@ -267,7 +290,7 @@ impl Jj {
         {
             return None;
         }
-        BoardStore::at_owner(&Self::owning_root(&root).ok()?)
+        BoardStore::at_owner(&Self::owning_root(root).ok()?)
     }
 
     /// Under the store gate, require the exact checkout in the dispatch plan,

@@ -205,6 +205,20 @@ Keep screen-specific feedback scoped to that screen.
 > At narrow and wide widths, check that the Project menu offers actions for
 > the exact eligible target and Overview has no matching footer or click zone.
 
+> **Prefer** letting the selected source in New project confirm a normal
+> repository choice, clear or cancel without a success banner.
+>
+> **Where this applies** The New project source picker, not the project
+> creation receipt or placement errors.
+>
+> **Why** A source is a local draft choice, not an allocated workspace or
+> confirmation that work has started. Duplicate notices obscure that
+> distinction and can leave irrelevant entries in Issues when clipped.
+>
+> **How to check it** With a nonempty draft, choose a source, cancel a change,
+> then clear it. The field confirms each result while the prompt stays put.
+> A rejected source leaves the draft intact and says what needs correcting.
+
 ### For agents maintaining this guide
 
 Leave unanswered prompts blank. Keep the owner's wording intact in the form.

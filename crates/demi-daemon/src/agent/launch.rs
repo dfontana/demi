@@ -103,6 +103,17 @@ impl Actor {
                     .d
                     .admit_creation_source(&source, rec.parent_id.as_ref())
                     .await?;
+                if let Some((lead, repository)) = self.d.bound_project(&rec.id)? {
+                    self.d
+                        .require_bound_creation_source(
+                            &lead,
+                            &repository,
+                            rec.parent_id.as_ref(),
+                            &source,
+                            &workspace.repo_root,
+                        )
+                        .await?;
+                }
                 let jj = self.d.cfg.jj.clone();
                 match tokio::task::spawn_blocking(move || jj.create_from(&plan, &source, &pin))
                     .await
@@ -312,7 +323,14 @@ impl Actor {
         }
         let places = crate::cache::places(&self.d, &rec).await?;
         let mut env = attach::env(cfg, &rec, true, &places, lightweight_lead)?;
-        if !lightweight_lead {
+        if lightweight_lead {
+            if let Some(repository) = self.d.reg.project_repository(&self.id)? {
+                env.insert(
+                    demi_protocol::env::PROJECT_REPOSITORY.into(),
+                    repository.source,
+                );
+            }
+        } else {
             self.d.artifacts.stage_env(&rec.id, &mut env).await;
             env.insert(demi_protocol::env::PANEL_LAUNCH.into(), n.to_string());
         }

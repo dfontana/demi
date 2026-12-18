@@ -641,6 +641,7 @@ fn later_project_launch_options_cannot_downgrade_rotation_fence() {
             text: format!("project {lead}"),
             model: Some("provider/model".into()),
             thinking: Some("high".into()),
+            repository: None,
         };
         let intent = LaunchIntent {
             prompt: Some(Prompt {
@@ -653,7 +654,7 @@ fn later_project_launch_options_cannot_downgrade_rotation_fence() {
     };
     let (mut early, early_params, early_intent) = create("early");
     let (earlier_receipt, true) = reg
-        .insert_lightweight_project(&early_params, &mut early, &early_intent, None)
+        .insert_lightweight_project(&early_params, &mut early, &early_intent, None, None)
         .unwrap()
     else {
         panic!("not committed")
@@ -663,20 +664,138 @@ fn later_project_launch_options_cannot_downgrade_rotation_fence() {
     reg.rotate_conversation(&p, &root.session_ref, &new)
         .unwrap();
     let (mut late, late_params, late_intent) = create("late");
-    reg.insert_lightweight_project(&late_params, &mut late, &late_intent, None)
+    reg.insert_lightweight_project(&late_params, &mut late, &late_intent, None, None)
         .unwrap();
     assert_eq!(marker(&reg), "6");
     drop(reg);
     let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
     let (mut retry, _, _) = create("must-not-reinsert");
     assert_eq!(
-        reg.insert_lightweight_project(&early_params, &mut retry, &early_intent, None)
+        reg.insert_lightweight_project(&early_params, &mut retry, &early_intent, None, None)
             .unwrap(),
         (earlier_receipt, false)
     );
     assert!(reg.authority(&early.id).unwrap().is_some());
     assert!(reg.agent(&retry.id).unwrap().is_none());
     assert!(reg.fresh_receipt(&p).unwrap().is_some());
+}
+
+#[test]
+fn binding_and_rotation_fences_compose_in_either_order() {
+    use crate::workspace::{BoardStore, ProjectRepository};
+    for binding_first in [true, false] {
+        let (dir, mut reg) = temp_registry();
+        let db = dir.path().join("demi.db");
+        let root = director(&reg);
+        let replacement = session("rotated");
+        let fresh = params(&reg, &root);
+        if !binding_first {
+            reg.rotate_conversation(&fresh, &root.session_ref, &replacement)
+                .unwrap();
+            assert_eq!(marker(&reg), SCHEMA_VERSION);
+        }
+        let mut lead = record("bound".into());
+        lead.parent_id = Some(root.id.clone());
+        lead.spec.parent_id.clone_from(&lead.parent_id);
+        lead.lifecycle = Lifecycle::Queued;
+        let create = ProjectCreateParams {
+            director_id: root.id.clone(),
+            operation_id: ulid(),
+            text: "  Keep the exact opening  \n".into(),
+            model: None,
+            thinking: None,
+            repository: Some("/alias checkout".into()),
+        };
+        let intent = LaunchIntent {
+            prompt: Some(Prompt {
+                text: create.text.clone(),
+                ..prompt()
+            }),
+            followups: Vec::new(),
+        };
+        let repo = ProjectRepository {
+            source: "/real checkout".into(),
+            store: BoardStore {
+                root: "/owner checkout".into(),
+                device: 42,
+                inode: 101,
+            },
+        };
+        let expected_before = marker(&reg);
+        assert!(
+            reg.insert_lightweight_project(&create, &mut lead, &intent, None, None)
+                .is_err()
+        );
+        assert_eq!(marker(&reg), expected_before);
+        assert!(reg.queue().unwrap().is_empty());
+        let (receipt, inserted) = reg
+            .insert_lightweight_project(&create, &mut lead, &intent, None, Some(&repo))
+            .unwrap();
+        assert!(inserted);
+        assert_eq!(
+            reg.queue().unwrap()[0].2.prompt.as_ref().unwrap().text,
+            create.text
+        );
+        assert_eq!(
+            reg.project_repository(&lead.id).unwrap(),
+            Some(repo.clone())
+        );
+        assert_eq!(marker(&reg), if binding_first { "7" } else { "8" });
+        drop(reg);
+        reg = Registry::open(&db).unwrap();
+        if binding_first {
+            assert!(reg.fresh_receipt(&fresh).unwrap().is_none());
+            reg.rotate_conversation(&fresh, &root.session_ref, &replacement)
+                .unwrap();
+        }
+        let mut unbound = record("unbound after binding".into());
+        unbound.parent_id = Some(root.id.clone());
+        unbound.spec.parent_id.clone_from(&unbound.parent_id);
+        unbound.lifecycle = Lifecycle::Queued;
+        let options_only = ProjectCreateParams {
+            operation_id: ulid(),
+            repository: None,
+            model: Some("provider/model".into()),
+            ..create.clone()
+        };
+        reg.insert_lightweight_project(&options_only, &mut unbound, &intent, None, None)
+            .unwrap();
+        assert_eq!(marker(&reg), "8");
+        drop(reg);
+        let reg = Registry::open(&db).unwrap();
+        assert!(reg.fresh_receipt(&fresh).unwrap().is_some());
+        assert_eq!(reg.conversation(&root.id).unwrap().generation, 1);
+        assert_eq!(
+            reg.project_repository(&lead.id).unwrap(),
+            Some(repo.clone())
+        );
+        reg.remove_agent(&lead.id).unwrap();
+        assert_eq!(reg.project_repository(&lead.id).unwrap(), None);
+        assert_eq!(
+            reg.replayed_lightweight_create(&create).unwrap(),
+            Some(receipt)
+        );
+        for changed in [None, Some(repo.source.clone())] {
+            let retry = ProjectCreateParams {
+                repository: changed,
+                ..create.clone()
+            };
+            assert!(
+                matches!(reg.replayed_lightweight_create(&retry), Err(TxError::Refused(s)) if s.contains("different intent"))
+            );
+        }
+        assert_eq!(
+            marker(&reg),
+            "8",
+            "removing the lead cannot retire the downgrade fence"
+        );
+        reg.exec("DROP TABLE lightweight_create_repositories", [])
+            .unwrap();
+        drop(reg);
+        assert!(
+            matches!(Registry::open(&db), Err(s) if s.contains("missing project repository ledger"))
+        );
+    }
 }
 
 #[test]

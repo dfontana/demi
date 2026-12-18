@@ -187,6 +187,7 @@ enum Action {
     NewProject(AgentId),
     ProjectPrompt(project_start::PromptAction),
     ProjectLaunch(AgentId, u64, super::PickerKind),
+    ProjectRepository(AgentId, u64),
     DoneProjectPrompt(project_start::PromptAction),
     RenameProject(AgentId, AgentId, u64),
 }
@@ -1263,6 +1264,9 @@ impl App {
             Action::ProjectLaunch(root, visit, kind) => {
                 self.activate_project_launch_control(root, visit, kind)
             }
+            Action::ProjectRepository(root, visit) => {
+                self.activate_project_repository_control(root, visit)
+            }
             Action::DoneProjectPrompt(intent) => self.finish_created_prompt(intent),
             Action::RenameProject(root, lead, revision)
                 if self.desk.root.as_ref() == Some(&root)
@@ -1690,6 +1694,25 @@ impl App {
                 false,
                 None,
             );
+            if let Some(repository) = self
+                .desk_row_agent(lead)
+                .and_then(|row| row.project_repository.as_deref())
+            {
+                let row = take_rows(&mut area, 1);
+                let label = "Repository · ";
+                let path = super::inbox::compact_tail(
+                    repository,
+                    usize::from(row.width).saturating_sub(label.width()),
+                );
+                draw_desk_note(
+                    frame,
+                    row,
+                    Line::from(vec![
+                        Span::styled(label, theme::ACCENT),
+                        Span::styled(path, theme::OWNER),
+                    ]),
+                );
+            }
             if area.height >= 10 {
                 take_rows(&mut area, 1);
             }

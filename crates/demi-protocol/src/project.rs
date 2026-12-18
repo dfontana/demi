@@ -11,6 +11,7 @@ pub const CAPABILITY: &str = "project.lead-replies.v1";
 pub const HISTORY_CAPABILITY: &str = "project.lead-reply-history.v1";
 pub const LIGHTWEIGHT_PROJECTS_CAPABILITY: &str = "project.lightweight.v1";
 pub const PROJECT_LAUNCH_OPTIONS_CAPABILITY: &str = "project.launch-options.v1";
+pub const PROJECT_REPOSITORY_CAPABILITY: &str = "project.repository.v1";
 
 /// A literal provider and model ID, not a Pi pattern or a CLI flag. Model
 /// IDs may themselves contain slashes (for example on hosted routers).
@@ -44,6 +45,10 @@ pub struct ProjectCreateParams {
     /// harness can clamp even an explicitly requested level to its model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Absolute JJ checkout to bind as the new project's implementation
+    /// source. This does not change the lead's cwd or provision a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// Inspect local defaults for the exact draft recipient without opening a writer.
@@ -168,9 +173,11 @@ mod launch_options_tests {
             (legacy.model.as_ref(), legacy.thinking.as_ref()),
             (None, None)
         );
+        assert_eq!(legacy.repository, None);
         assert_eq!(to_value(legacy).unwrap(), wire);
         wire["model"] = json!("router/family/version:variant");
         wire["thinking"] = json!("off");
+        wire["repository"] = json!("/my source");
         let explicit: ProjectCreateParams = from_value(wire.clone()).unwrap();
         assert_eq!(to_value(explicit).unwrap(), wire);
         wire["workspace"] = json!({"kind":"shared"});

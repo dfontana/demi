@@ -1190,6 +1190,11 @@ export interface AgentRow {
    * branch's coordination epoch or an authority grant.
    */
   lightweightNameRevision?: number | null;
+  /**
+   * Owner view of the immutable canonical source on a bound lightweight
+   * lead. Historical intent, not current verification or a workspace.
+   */
+  projectRepository?: string | null;
   depth: number;
   harness: HarnessId;
   model?: string | null;

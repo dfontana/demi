@@ -33,7 +33,7 @@ sent.
 | --- | --- |
 | Start fresh with the same director | In General, `/new` then Enter opens the named review. Enter starts fresh; Esc cancels. [What changes](#starting-fresh-in-general). |
 | Add a director | `Space g` then `n`. Optional repository-board access is in the creation dialog. |
-| Start an owner-led project | `Space n` in General, or `n` at the top of `Space w`, opens a blank local draft under that exact director; opening creates no project or session. Use `/model` or `/thinking` plus Enter, or Normal-mode `Space c m` / `Space c t`, for draft-local launch preferences. Enter sends only while the exact visible `Enter send` action is present; otherwise the draft stays local. See [lightweight projects](../README.md#owner-led-projects). |
+| Start an owner-led project | `Space n` in General, or `n` at the top of `Space w`, opens a blank local draft under that exact director; opening creates no project or session. Use `/model` or `/thinking` plus Enter, or Normal-mode `Space c m` / `Space c t`, for draft-local launch preferences. Use `/repo` or Normal-mode `Space c r` to choose an optional JJ implementation source. Enter sends only while the exact visible `Enter send` action is present; otherwise the draft stays local. See [lightweight projects](../README.md#owner-led-projects). |
 | Start a project discussion | On a regular existing project, use `Space p n` from its Overview or exact chat. A lightweight lead's own chat is its project discussion; it does not offer a second director-topic send. Existing director-origin discussions are read-only. See [project discussions and send evidence](PROJECT-TOPICS.md). |
 | Change who handles a project | From the project's Overview, exact chat or descendant chat, use `Space p h`. The visible Project action is **Take over** when Demi handles the branch and **Hand back** when you do. A clean toggle is immediate; only Take over with a real open request shows **Take over this project?** and **Reviewed request**. Accepting changes the handler only. |
 | Check project authority or an uncertain transfer | Use `Space p c` on that exact project. It reads the current handler and, when available, the exact retained transfer receipt; it never retries. A missing exact receipt is unknown, not proof of refusal. |
@@ -176,6 +176,27 @@ prompt** copy is read-only and available only in that TUI, not a delivery
 receipt.
 
 Launch preferences are requests for the new lead only. Each field independently inherits unless you choose an explicit value. Model rows are configured/default hints or daemon-recorded observations, not a live Pi catalog; a typed exact `provider/model` is syntactically checked but not advertised as available. Thinking choices are launch syntax, not model-specific capabilities. If the actual new writer does not report an explicitly requested model exactly, the lead may exist while its opening prompt remains held; Demi does not fall back to Inherit or create a second lead. Recover or inspect the exact lead and held input before acting again. Explicit thinking is not correlated-verified and Pi may clamp it. If launch-choice support disappears after an explicit choice was saved, the choice and prompt draft remain local; choose `Inherit` in that field's picker to clear it. Demi blocks sending until the unsupported choice is cleared rather than silently downgrading. A one-component leading-slash token such as `/tmp` is reserved or ambiguous; use prose, `@path` or a slash-delimited absolute path for a path prompt. Unsupported daemon/launcher configurations disable explicit choices rather than applying them to the director.
+
+`/repo` is a draft choice in **New project**, not a prompt command sent to
+Pi. Choose an absolute path to the exact root of a registered external JJ
+checkout (a linked checkout is allowed). Use `@` completion to navigate
+outside the launch directory, or paste the path including spaces. In a blank
+composer you can also paste `/repo /absolute/path` or `/repo @/absolute/path`
+and press Enter to set it locally. Esc cancels without changing the choice;
+`Ctrl+x` in the picker clears it. A non-JJ directory, a checkout subdirectory,
+or a checkout or owning store inside a Demi-managed workspace is not a
+valid source. If creation is refused, the draft and
+selection remain for correction. A new TUI connected to a daemon without
+repository-binding support will not send a bound draft as unbound.
+
+The lead remains a discussion session outside the repository. In Overview,
+**Repository** identifies the saved source, not a workspace. It does not
+change when the path becomes unavailable. An explicit implementation request
+still uses normal JJ placement, including dispatch-time base selection and
+managed isolation. If the saved checkout or store identity no longer matches,
+Demi refuses a new implementation request rather than using another checkout.
+Choosing a source is not a trust or workspace grant. There is no retarget
+operation for an existing project: use a new draft to bind a different source.
 
 When the exact project chat shows `Alt+↑ recover`, pressing it uses the row's
 opaque held-batch marker to return unsent text to that lead's draft. It does
@@ -509,6 +530,15 @@ in place: changing the environment alone does not update the registered path.
 
 **Before the first project handler change or New project:** back up the quiesced
 registry, session data, workspaces and review bundles. The Project Desk runtime adds its tables to existing **Registry 2** and **Registry 3** state without replacing agents or rewriting Pi history. Merely opening the new runtime does not raise the schema-version marker. A successful default/Inherit lightweight-project create advances an earlier compatible marker to **Registry 4** when needed and records its durable receipt. A successful create carrying an explicit model or thinking choice stores the options ledger and advances the marker to **Registry 5** in that transaction; an options read does not activate Registry 5, and rename or a project handler change neither activates nor lowers it. After a persisted create, older runtimes refuse the newer registry rather than ignoring lightweight-project state. Use the matching new binary thereafter; do not downgrade the live registry, edit its marker or discard its ledgers. Take a consistent backup before the first create so rollback, if required, uses a separate restored copy rather than the live Registry 4 or 5 file.
+**Before the first repository-bound New project**, back up the quiesced
+registry and session data. A successful bound create records the exact
+source and advances the marker to **Registry 7**, or **Registry 8** if
+General has already used `/new`. The first `/new` after Registry 7 likewise
+advances to Registry 8. Opening the picker, a refused create and unbound
+creates do not activate either marker. Older daemons refuse these markers
+rather than dropping the saved bindings. Use a matching runtime thereafter;
+do not edit the marker or discard binding records to downgrade.
+
 A new TUI talking to an older Protocol 9 daemon doesn't gain authority or
 topic operations by opening the Desk. Stop the old daemon and restart with
 the new binary; a client upgrade alone doesn't replace a running daemon

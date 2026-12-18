@@ -23,6 +23,7 @@ impl Daemon {
         if row.lightweight_name_revision.is_none() {
             return Ok(row);
         }
+        row.project_repository = self.reg.project_repository(&rec.id)?.map(|r| r.source);
         row.last_held_recovery = self.reg.last_held_recovery(&rec.id)?;
         if row.held != 0
             && row

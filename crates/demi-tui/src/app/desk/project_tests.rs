@@ -16,6 +16,7 @@ fn app() -> App {
     app.command_lane = CommandLane::Idle;
     app.direct_snapshot(true);
     app.set_lightweight_projects_available(true);
+    app.set_project_repository_available(true);
     app
 }
 
@@ -355,6 +356,204 @@ fn local_completion_inserts_an_absolute_reference_without_sending() {
     paint(&mut app, 54, 28);
     enter(&mut app);
     assert!(matches!(app.pending, Some(Work::ProjectCreate(_))));
+}
+
+#[test]
+fn repository_field_preserves_prompt_cancel_blank_enter_and_explicit_clear() {
+    let mut app = app();
+    keys(&mut app, " n");
+    app.paste("/repo @/tmp/external project");
+    enter(&mut app);
+    assert!(app.pending.is_none());
+    let first = "/tmp/external project".to_owned();
+    assert_eq!(app.project_draft_repository(), Some(first.as_str()));
+    app.paste("Keep this project prompt untouched");
+    let prompt = app.project_draft_editor().unwrap().0.text();
+
+    esc(&mut app);
+    keys(&mut app, " cr");
+    assert!(app.project_repository_field_active());
+    assert_eq!(app.project_draft_editor().unwrap().0.text(), prompt);
+    let page = paint(&mut app, 40, 22);
+    assert!(page.contains("Repository ·"), "{page}");
+    assert!(page.contains("Repository path · @ completes"), "{page}");
+    assert!(
+        page.contains("^X clear") && !page.contains("Enter send"),
+        "{page}"
+    );
+    enter(&mut app); // Blank Enter is not an implicit clear or send.
+    assert!(app.project_repository_field_active());
+    assert!(app.pending.is_none());
+    assert_eq!(app.project_draft_repository(), Some(first.as_str()));
+    assert_eq!(app.project_draft_editor().unwrap().0.text(), prompt);
+
+    // Space belongs to the active path editor, not a global leader/menu.
+    app.key(key(KeyCode::Char(' ')));
+    assert_eq!(app.project_repository_field_editor().unwrap().0.text(), " ");
+    assert!(app.leader.is_none() && !app.help);
+    // Cancel is immediate and leaves both the previous selection and prompt.
+    esc(&mut app);
+    assert!(!app.project_repository_field_active());
+    assert_eq!(app.project_draft_repository(), Some(first.as_str()));
+    assert_eq!(app.project_draft_editor().unwrap().0.text(), prompt);
+
+    // The picker exposes an explicit clear even with a nonempty prompt.
+    keys(&mut app, " cr");
+    let mut clear = key(KeyCode::Char('x'));
+    clear.modifiers = crossterm::event::KeyModifiers::CONTROL;
+    app.key(clear);
+    assert!(!app.project_repository_field_active());
+    assert_eq!(app.project_draft_repository(), None);
+    assert_eq!(app.project_draft_editor().unwrap().0.text(), prompt);
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn repository_source_row_opens_picker_and_has_no_hits_when_field_owns_input() {
+    let mut app = app();
+    keys(&mut app, " n");
+    let view = paint(&mut app, 54, 28);
+    assert!(
+        view.contains("Repository · none") && view.contains("/repo"),
+        "{view}"
+    );
+    let hit = app
+        .desk
+        .hits
+        .iter()
+        .find(|hit| matches!(hit.action, Action::ProjectRepository(..)))
+        .unwrap()
+        .area;
+    app.mouse(MouseEventKind::Down(MouseButton::Left), hit.x, hit.y);
+    app.mouse(MouseEventKind::Up(MouseButton::Left), hit.x, hit.y);
+    assert!(app.project_repository_field_active());
+    paint(&mut app, 54, 28);
+    assert!(
+        app.desk.hits.iter().all(|hit| !matches!(
+            hit.action,
+            Action::ProjectRepository(..) | Action::ProjectPrompt(..)
+        )),
+        "repository field is the only active composer"
+    );
+}
+
+#[test]
+fn repository_source_is_wired_to_create_and_retained_on_refusal() {
+    let mut app = app();
+    keys(&mut app, " n");
+    let source = "/tmp/very/long/tree/external repository";
+    let command = format!("/repo @{source}");
+    app.paste(&command);
+    enter(&mut app);
+    assert_eq!(app.project_draft_repository(), Some(source));
+    let (params, status) = create(&mut app, "Inspect this source");
+    assert_eq!(params.repository.as_deref(), Some(source));
+    assert!(app.project_create_dispatchable(&params));
+
+    app.project_create_done(
+        status,
+        Err(OperationError::Refused(
+            "not the exact root of a registered JJ checkout".into(),
+        )),
+    );
+    assert_eq!(app.project_draft_repository(), Some(source));
+    assert_eq!(
+        app.project_draft_editor().unwrap().0.text(),
+        "Inspect this source"
+    );
+    let page = paint(&mut app, 40, 22);
+    assert!(page.contains("Start refused · draft kept"), "{page}");
+    assert!(
+        page.contains("Repository ·") && page.contains("external repository"),
+        "{page}"
+    );
+}
+
+#[test]
+fn repository_choice_moves_with_stashed_project_prompt() {
+    let mut app = app();
+    keys(&mut app, " n");
+    app.paste("/repo /tmp/stashed source");
+    enter(&mut app);
+    app.paste("Stashed project prompt");
+    esc(&mut app);
+    keys(&mut app, " cs");
+    let stashed = paint(&mut app, 54, 28);
+    assert!(
+        stashed.contains("Stashed") && stashed.contains("Repository · none"),
+        "{stashed}"
+    );
+    assert_eq!(app.project_draft_repository(), None);
+    keys(&mut app, " cs");
+    assert_eq!(
+        app.project_draft_editor().unwrap().0.text(),
+        "Stashed project prompt"
+    );
+    assert_eq!(app.project_draft_repository(), Some("/tmp/stashed source"));
+}
+
+#[test]
+fn repository_path_preserves_exact_spelling_and_expands_only_one_tilde_prefix() {
+    let mut app = app();
+    let launch = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    app.popup.launch_dir = Some(launch.path().to_path_buf());
+    app.popup.home = Some(home.path().to_path_buf());
+    keys(&mut app, " n");
+    esc(&mut app);
+    keys(&mut app, " cr");
+    app.paste("~/~/repo");
+    enter(&mut app);
+    let expanded = home.path().join("~/repo").to_str().unwrap().to_owned();
+    assert_eq!(app.project_draft_repository(), Some(expanded.as_str()));
+    keys(&mut app, " cr");
+    app.paste("~//repo");
+    enter(&mut app);
+    assert_eq!(app.project_draft_repository(), Some(expanded.as_str()));
+    assert_eq!(
+        app.project_repository_field_editor().unwrap().0.text(),
+        "~//repo"
+    );
+    assert!(app.project_draft_editor().unwrap().0.text().is_empty());
+}
+
+#[test]
+fn repository_path_parser_preserves_exact_spelling_and_quoted_spaces() {
+    use super::project_start::repository_path;
+
+    let home = std::path::Path::new("/home/owner");
+    let launch = std::path::Path::new("/launch/cwd");
+    assert_eq!(
+        repository_path("~/~/repo", Some(launch), Some(home)).unwrap(),
+        "/home/owner/~/repo"
+    );
+    assert!(repository_path("~//repo", Some(launch), Some(home)).is_err());
+    assert_eq!(
+        repository_path("/outside/repo/../repo ", Some(launch), Some(home)).unwrap(),
+        "/outside/repo/../repo "
+    );
+    assert_eq!(
+        repository_path("\"/outside/repo \"", Some(launch), Some(home)).unwrap(),
+        "/outside/repo "
+    );
+    assert!(repository_path("\"/outside/repo ", Some(launch), Some(home)).is_err());
+    assert!(repository_path("\"", Some(launch), Some(home)).is_err());
+    assert!(repository_path("/outside/repo\n", Some(launch), Some(home)).is_err());
+}
+
+#[test]
+fn repository_source_is_visible_separately_from_workspace_in_overview() {
+    let mut app = app();
+    let lead: AgentId = "new-lead".into();
+    add_lead(&mut app, &"director".into(), ProjectHandler::Owner);
+    let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
+    row.project_repository = Some("/outside/a/very/long/tree/checkout source".into());
+    row.jj_workspace = Some("allocated-workspace".into());
+    app.open_project_overview(lead);
+    let view = paint(&mut app, 40, 22);
+    assert!(view.contains("Repository ·"), "{view}");
+    assert!(view.contains("checkout source"), "{view}");
+    assert!(!view.contains("Repository · ws:"), "{view}");
 }
 
 #[test]

@@ -49,6 +49,7 @@ pub struct Snapshot {
     pub director_topics_available: bool,
     pub lightweight_projects_available: bool,
     pub project_launch_options_available: bool,
+    pub project_repository_available: bool,
     pub director_fresh_available: bool,
 }
 

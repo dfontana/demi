@@ -142,6 +142,11 @@ impl App {
                     "Choose project launch thinking",
                     CommandAction::Thinking,
                 ),
+                (
+                    "repo",
+                    "Choose the source repository for this new project",
+                    CommandAction::AttachOnly,
+                ),
                 ("help", "Show draft keys", CommandAction::AttachOnly),
                 ("compact", "Needs a live session", CommandAction::AttachOnly),
                 (
@@ -189,6 +194,19 @@ impl App {
             }
             "model" => self.open_project_launch_picker(PickerKind::Model, true, arguments),
             "thinking" => self.open_project_launch_picker(PickerKind::Thinking, true, arguments),
+            "repo" if arguments.trim() == "clear" => {
+                self.clear_project_repository();
+                self.project_draft_edit(|editor| {
+                    editor.replace(0, editor.text().chars().count(), "", 0)
+                });
+            }
+            "repo" if arguments.is_empty() => {
+                self.project_draft_edit(|editor| {
+                    editor.replace(0, editor.text().chars().count(), "", 0)
+                });
+                self.open_project_repository_field();
+            }
+            "repo" => self.set_project_repository_argument(arguments),
             "help" if arguments.is_empty() => {
                 self.project_draft_edit(|editor| {
                     editor.replace(0, editor.text().chars().count(), "", 0)

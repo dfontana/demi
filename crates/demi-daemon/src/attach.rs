@@ -253,6 +253,7 @@ pub(crate) fn env(
     env.remove(env::CACHE_DIR);
     env.remove(env::SCRATCH_DIR);
     env.remove(env::ARTIFACT_STAGE);
+    env.remove(env::PROJECT_REPOSITORY);
     if let Some(cache) = &places.cache {
         env.insert(env::CACHE_DIR.into(), cache.to_string_lossy().into_owned());
         env.insert(
@@ -310,8 +311,8 @@ pub(crate) fn env(
     Ok(env)
 }
 
-/// Variables a launch removes from demid's inherited environment: cache and
-/// Cargo storage markers always, plus unset templates and scoped/stale temp
+/// Variables a launch removes from demid's inherited environment: reserved
+/// markers with no new value, plus unset templates and scoped/stale temp
 /// variables. A system-temp opt-out preserves unrelated owner/system temp.
 pub(crate) fn unset(
     cfg: &Config,
@@ -322,6 +323,7 @@ pub(crate) fn unset(
         env::CACHE_DIR.to_owned(),
         env::SCRATCH_DIR.to_owned(),
         env::ARTIFACT_STAGE.to_owned(),
+        env::PROJECT_REPOSITORY.to_owned(),
         env::CARGO_TARGET_DIR.to_owned(),
         env::CARGO_BUILD_TARGET_DIR.to_owned(),
         env::CARGO_BUILD_BUILD_DIR.to_owned(),
@@ -680,6 +682,7 @@ mod tests {
             (env::CACHE_DIR, "/wrong/cache"),
             (env::SCRATCH_DIR, "/wrong/scratch"),
             (env::ARTIFACT_STAGE, "/wrong/stage"),
+            (env::PROJECT_REPOSITORY, "/wrong/repo"),
             (env::CARGO_TARGET_DIR, "/wrong/target"),
             (env::CARGO_BUILD_TARGET_DIR, "/wrong/build"),
             (env::CARGO_BUILD_BUILD_DIR, "/wrong/build-dir"),
@@ -718,7 +721,11 @@ mod tests {
             );
         }
         assert!(!resolved.contains_key(env::ARTIFACT_STAGE));
-        assert_eq!(unset(&d.cfg, &places, &resolved), [env::ARTIFACT_STAGE]);
+        assert!(!resolved.contains_key(env::PROJECT_REPOSITORY));
+        assert_eq!(
+            unset(&d.cfg, &places, &resolved),
+            [env::ARTIFACT_STAGE, env::PROJECT_REPOSITORY]
+        );
     }
 
     #[test]

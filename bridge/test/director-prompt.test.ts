@@ -63,6 +63,34 @@ test("lightweight coordinator's prompt uses its own identity and the workspace r
   assert.deepEqual(lookups, ["lead"]);
 });
 
+test("bound lightweight leads use only the exact repository for explicitly authorized implementation", async () => {
+  const lookup = async (id: string) => ({ id, name: "Project", role: "worker" as const });
+  const unbound = roleSection({ DEMI_LIGHTWEIGHT_LEAD: "1" }, "lead", lookup);
+  const repo = '/repo with spaces/`dir"\nsecond line';
+  const bound = roleSection({ DEMI_LIGHTWEIGHT_LEAD: "1", DEMI_PROJECT_REPOSITORY: repo }, "lead", lookup);
+  const prompt = await bound.resolve();
+  const literal = '`"/repo with spaces/\\u0060dir\\"\\nsecond line"`';
+
+  assert.equal(bound.key, "demi_lightweight_lead");
+  assert.ok(prompt.includes(literal));
+  assert.equal(prompt.includes(repo), false);
+  const unboundPrompt = await unbound.resolve();
+  assert.ok(prompt.endsWith(unboundPrompt.slice(unboundPrompt.indexOf("\n\n") + 2)), "the existing unbound guidance remains unchanged");
+  assert.match(prompt, /only when the owner explicitly authorizes implementation/);
+  assert.match(prompt, /The binding identifies the intended source; it is not authorization/);
+  assert.match(prompt, /Do not start or request implementation automatically/);
+  assert.match(prompt, /rewrite the owner's prompt to add or replace repository details/);
+  assert.match(prompt, /If `request_workspace` refuses, tell the owner and stop; do not fall back or switch repositories based on task wording/);
+});
+
+test("project repository environment is ignored outside the exact lightweight-lead lane", async () => {
+  const env = { DEMI_ROLE: "worker", DEMI_PROJECT_REPOSITORY: "/bound repo", DEMI_LIGHTWEIGHT_LEAD: "true" };
+  const ordinary = roleSection(env, "worker", async () => offline());
+  const baseline = roleSection({ DEMI_ROLE: "worker" }, "worker", async () => offline());
+  assert.equal(ordinary.key, "demi_worker");
+  assert.equal(await ordinary.resolve(), await baseline.resolve());
+});
+
 test("worker retries incomplete identity, then caches the current row and parent with one deadline", async () => {
   const lookups: [string, number][] = [];
   let available = false;

@@ -2,6 +2,7 @@
 //! FIFO, but never the director's harness or the dispatch placement resolver.
 use super::*;
 use crate::registry::TxError;
+use crate::workspace::{BoardStore, ProjectRepository};
 use demi_protocol::agent::SpawnSpec;
 use demi_protocol::daemon::SendMode;
 use demi_protocol::project::{
@@ -64,9 +65,8 @@ impl Daemon {
     ) -> std::result::Result<ProjectCreated, TxError> {
         let (created, inserted) = {
             // Recreate must not stop the old director while a new owner-held
-            // branch is being born under it. No async work under admission.
+            // branch is being born under it.
             let _root = self.director_lock.lock().await;
-            let _gate = self.admission.lock().unwrap();
             // Confirm the exact historical operation, even if today's
             // profile or state root would refuse a new project.
             if let Some(receipt) = self.reg.replayed_lightweight_create(&p)? {
@@ -94,6 +94,18 @@ impl Daemon {
                     TxError::Refused("unsupported project launch thinking level".into())
                 })?;
             }
+            let repository = match &p.repository {
+                Some(requested) => Some(
+                    self.verify_project_repository(requested)
+                        .await
+                        .map_err(TxError::Refused)?,
+                ),
+                None => None,
+            };
+            // No async work under admission. Recheck daemon state after the
+            // read-only JJ queries before persisting any launch intent.
+            let _gate = self.admission.lock().unwrap();
+            self.require_open().map_err(TxError::Refused)?;
             self.check_planning_parent().map_err(TxError::Refused)?;
             let id = AgentId(ulid());
             let parent = self.cfg.paths.agent_dir(&id);
@@ -158,6 +170,7 @@ impl Daemon {
                 &mut rec,
                 &intent,
                 self.cfg.limits.current().max_depth,
+                repository.as_ref(),
             )?
         };
         if inserted {
@@ -165,6 +178,109 @@ impl Daemon {
             self.drain_queue();
         }
         Ok(created)
+    }
+
+    async fn verify_project_repository(&self, requested: &str) -> Result<ProjectRepository> {
+        let requested = Path::new(requested);
+        if !requested.is_absolute() {
+            return Err("project repository must be an absolute JJ checkout path".into());
+        }
+        let canonical = requested
+            .canonicalize()
+            .map_err(ctx("project repository path"))?;
+        self.reject_workspace_symlink_escape(
+            &crate::util::lexical_normalize(requested),
+            &canonical,
+        )?;
+        self.require_external_project_source(&canonical)?;
+        let source = canonical
+            .to_str()
+            .filter(|p| !p.chars().any(char::is_control))
+            .ok_or("project repository must have a UTF-8 path without control characters")?
+            .to_owned();
+        let store = self
+            .exact_project_store(&canonical)
+            .await?
+            .ok_or("project repository must be the exact root of a registered JJ checkout")?;
+        self.require_external_project_source(Path::new(&store.root))?;
+        Ok(ProjectRepository { source, store })
+    }
+
+    fn require_external_project_source(&self, source: &Path) -> Result<()> {
+        let managed = crate::util::canonicalize_or_keep(&self.cfg.paths.workspaces());
+        if source.starts_with(managed) {
+            return Err("the project repository checkout and its JJ store owner must be outside Demi-managed workspaces".into());
+        }
+        self.reject_cwd_only_membership(source)
+    }
+
+    async fn exact_project_store(&self, source: &Path) -> Result<Option<BoardStore>> {
+        let (jj, source) = (self.cfg.jj.clone(), source.to_owned());
+        tokio::task::spawn_blocking(move || jj.exact_board_store(&source))
+            .await
+            .map_err(ctx("verify project repository task"))
+    }
+
+    /// Use existing tree authority to find the lightweight lead; workspace
+    /// lineage still belongs to the implementation worker and its subtree.
+    pub(crate) fn bound_project(
+        &self,
+        member: &AgentId,
+    ) -> Result<Option<(AgentId, ProjectRepository)>> {
+        let Some(authority) = self.reg.authority(member)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .reg
+            .project_repository(&authority.lead_id)?
+            .map(|repo| (authority.lead_id, repo)))
+    }
+
+    /// Recheck under the same repo gate as the pin or workspace add. Direct
+    /// workers must use the exact bound external checkout; deeper workers
+    /// may use their own managed sources in that same verified store.
+    pub(crate) async fn require_bound_creation_source(
+        &self,
+        lead: &AgentId,
+        repository: &ProjectRepository,
+        parent: Option<&AgentId>,
+        source: &Path,
+        owner: &Path,
+    ) -> Result<()> {
+        let source = if parent == Some(lead) {
+            if source != Path::new(&repository.source) {
+                return Err(
+                    "request_workspace must use this project's exact bound repository checkout"
+                        .into(),
+                );
+            }
+            self.require_external_project_source(source)?;
+            self.require_external_project_source(owner)?;
+            source.to_owned()
+        } else {
+            source
+                .canonicalize()
+                .map_err(ctx("project workspace source"))?
+        };
+        if owner != Path::new(&repository.store.root)
+            || self.exact_project_store(&source).await?.as_ref() != Some(&repository.store)
+        {
+            return Err("the bound project repository no longer matches the implementation source; no substitute checkout is allowed".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_bound_store(
+        &self,
+        repository: &ProjectRepository,
+        workspace: &WorkspaceRecord,
+    ) -> Result<()> {
+        if !workspace.owned
+            || BoardStore::at_owner(&workspace.repo_root).as_ref() != Some(&repository.store)
+        {
+            return Err("managed implementation workspace must belong to the bound project's verified repository store".into());
+        }
+        Ok(())
     }
 
     fn validate_lightweight_opening(&self, text: &str) -> Result<()> {

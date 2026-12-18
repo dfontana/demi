@@ -417,6 +417,186 @@ fn mobile_project_picker_and_path_completion_only_edit_until_the_opening_is_sent
 }
 
 #[test]
+fn new_project_repository_journey() {
+    const NAME: &str = "Plan exports";
+    const REPLY: &str = "Options noted. No work started.";
+    const TASK: &str = "Implement the owner-approved export plan.";
+    const DONE: &str = "Done in isolation.";
+    const SPACES: &str = "SELECT COUNT(*) FROM workspaces";
+
+    for (cols, rows, outside) in [
+        (120, 24, "outside"),
+        (54, 28, "external storage with spaces"),
+        (
+            40,
+            22,
+            "repository collection outside the TUI launch directory",
+        ),
+    ] {
+        let mut world = World::sandbox();
+        let original = world.init_repo("original checkout", "notes", "base\n", true);
+        let outside = world.path(outside);
+        std::fs::create_dir(&outside).unwrap();
+        let external = outside.join("external checkout");
+        world.jj(
+            &original,
+            &["workspace", "add", "-r", "main", external.to_str().unwrap()],
+        );
+        let chosen = external.canonicalize().unwrap();
+        let nested = external.join("not the root");
+        std::fs::create_dir(&nested).unwrap();
+        world.expect_prompt(NAME, REPLY);
+        world.start_daemon(&[]);
+        let mut owner = world.client();
+        let root = ensure_director(&mut owner);
+        let mut tui = TuiPty::spawn(&world, rows, cols, &[("TERM", "xterm-256color")]);
+        wait_recipient(&mut tui, "director");
+        new_project(&mut tui, b" n");
+        tui.wait_for("the unbound repository row advertises /repo", WAIT, |t| {
+            t.screen_rows()
+                .iter()
+                .any(|row| row.contains("Repository · none") && row.contains("/repo"))
+        });
+
+        tui.key(b"/repo");
+        tui.wait_for("New project slash completion offers /repo", WAIT, |t| {
+            t.screen_rows()
+                .iter()
+                .any(|row| row.starts_with('│') && row.contains("/repo"))
+        });
+        tui.key(b"\r");
+        show(&mut tui, "Repository path");
+        assert!(!tui.shown("Enter send"));
+        tui.paste(format!("@\"{}", outside.join("ext").display()).as_bytes());
+        show(&mut tui, "external checkout");
+        tui.key(b"\r\r");
+        tui.wait_for("selected external checkout in local draft", WAIT, |t| {
+            t.shown("external checkout") && !t.shown("Repository path")
+        });
+        assert!(projects(&mut owner).is_empty());
+        assert_eq!(common::sql(&world, SPACES), json!([[0]]));
+
+        tui.paste(NAME.as_bytes());
+        tui.wait_for("opening text after selecting source", WAIT, |t| {
+            project_inserting(t, NAME)
+        });
+        tui.key(&[ESC, b" cr"].concat());
+        show(&mut tui, "Repository path");
+        tui.paste(format!("@{}", world.path("work/orig").display()).as_bytes());
+        show(&mut tui, "original checkout");
+        tui.key(ESC);
+        tui.wait_for("cancel preserves path and opening text", WAIT, |t| {
+            t.shown("external checkout") && t.shown(NAME) && !t.shown("Repository path")
+        });
+        if cols == 40 {
+            assert!(
+                tui.screen_rows()
+                    .iter()
+                    .any(|row| row.contains("Repository ·")
+                        && row.contains("external checkout")
+                        && !row.contains("/repo")),
+                "{}",
+                tui.screen()
+            );
+        }
+        tui.key(b" cs");
+        tui.wait_for("stash keeps prompt and repository together", WAIT, |t| {
+            t.shown("Repository · none") && t.shown("Stashed") && !t.shown(NAME)
+        });
+        tui.key(b" cs");
+        tui.wait_for(
+            "restore returns the original prompt and repository",
+            WAIT,
+            |t| t.shown("external checkout") && t.shown(NAME) && !t.shown("Stashed"),
+        );
+
+        tui.key(b" cr");
+        show(&mut tui, "Repository path");
+        tui.key(b"\x18"); // Ctrl+x: clear only the repository choice.
+        tui.wait_for("clear returns to an unbound, unsent opening", WAIT, |t| {
+            t.shown("Repository · none") && t.shown(NAME) && !t.shown("Repository path")
+        });
+        assert!(projects(&mut owner).is_empty());
+
+        expand(&mut tui, "/repo");
+        show(&mut tui, "Repository path");
+        tui.paste(nested.to_str().unwrap().as_bytes());
+        tui.key(b"\r");
+        show(&mut tui, "not the root");
+        tui.key(b"\r");
+        tui.wait_for(
+            "invalid target refused with draft and target intact",
+            WAIT,
+            |t| {
+                t.shown("Start refused · draft kept")
+                    && (t.shown("registered JJ checkout") || t.shown("exact root"))
+                    && t.shown(NAME)
+                    && t.shown("not the root")
+            },
+        );
+        assert!(projects(&mut owner).is_empty());
+        assert_eq!(common::sql(&world, SPACES), json!([[0]]));
+
+        tui.key(b" cr");
+        show(&mut tui, "Repository path");
+        // Ordinary Space in the focused field belongs to the path, even
+        // though the underlying draft is in Normal mode.
+        tui.key(external.to_str().unwrap().as_bytes());
+        tui.key(b"\r");
+        tui.wait_for("corrected draft with selected source", WAIT, |t| {
+            t.shown("external checkout") && t.shown(NAME) && !t.shown("Repository path")
+        });
+        tui.key(b"\r");
+        wait_recipient(&mut tui, NAME);
+        show(&mut tui, REPLY);
+        let lead = one_project(&mut owner, &root, NAME);
+        assert_eq!(owner.row(&lead)["projectRepository"], json!(chosen));
+        assert_eq!(prompt_inputs(&world, &lead, 1), vec![NAME]);
+        assert!(prompt_inputs(&world, &root, 1).is_empty());
+        assert_eq!(common::sql(&world, SPACES), json!([[0]]));
+
+        transcript_focus(&mut tui);
+        tui.key(OPEN_PROJECTS);
+        select_project_desk_row(&mut tui, NAME);
+        tui.key(b"\r");
+        tui.wait_for("Overview distinguishes source from placement", WAIT, |t| {
+            t.shown("Discussion · no workspace") && t.shown("external checkout")
+        });
+        // The fake harness does not make tool calls. Drive the same bound RPC
+        // an explicitly authorized implementation would use, not another UI send.
+        let mut planner = world.agent_client(&lead);
+        let mut placement = json!({"role":"worker", "task":TASK, "cwd":original,
+            "workspace":{"kind":"isolated", "base":"main"}});
+        assert!(planner.request("agents.spawn", placement.clone()).is_err());
+        assert_eq!(common::sql(&world, SPACES), json!([[0]]));
+        let implementation = gate_before_assistant(&world, "worker", pi_text_exchange(TASK, DONE));
+        placement["cwd"] = json!(chosen);
+        let worker = planner.id("agents.spawn", placement);
+        let release = implementation.wait_for_peer();
+        assert_eq!(prompt_inputs(&world, &worker, 1), vec![TASK]);
+        let worker = owner.row(&worker);
+        assert_eq!(worker["parentId"], lead);
+        assert_ne!(worker["cwd"], json!(chosen));
+        assert!(worker["workspaceId"].is_string());
+        let workspace_label = format!("ws:{}", worker["jjWorkspace"].as_str().unwrap());
+        tui.wait_for(
+            "isolated worker appears separately in Overview",
+            WAIT,
+            |t| {
+                t.shown("Implementation")
+                    && t.shown("external checkout")
+                    && t.shown(&workspace_label)
+            },
+        );
+        assert!(tui.quit().success());
+        // End the disposable run while the fake child is still busy. The
+        // journey witnesses placement, not an unsolicited result/lead turn.
+        world.stop_daemon();
+        drop(release);
+    }
+}
+
+#[test]
 fn mobile_creation_is_durable_even_if_pi_drops_the_only_prompt_and_demi_never_replays_it() {
     let mut world = World::sandbox();
     let text = "One uncertain opening";

@@ -96,9 +96,11 @@ fn lightweight_project_topic_reads_preserve_history_but_neither_send_api_can_wri
             text: "Planning".into(),
             model: None,
             thinking: None,
+            repository: None,
         },
         &mut lead,
         &crate::admission::LaunchIntent::default(),
+        None,
         None,
     )
     .unwrap();

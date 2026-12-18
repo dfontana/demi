@@ -30,6 +30,7 @@ fn creation(director_id: &AgentId, text: &str) -> ProjectCreateParams {
         text: text.into(),
         model: None,
         thinking: None,
+        repository: None,
     }
 }
 
@@ -46,13 +47,13 @@ fn owner_hold_and_first_intent_are_durable_and_retry_never_readmits() {
     let p = creation(&d.id, text);
     let prompt = intent(text);
     let err = reg
-        .insert_lightweight_project(&p, &mut a, &prompt, Some(0))
+        .insert_lightweight_project(&p, &mut a, &prompt, Some(0), None)
         .unwrap_err();
     assert!(matches!(err, TxError::Refused(_)));
     assert!(reg.queue().unwrap().is_empty());
     assert!(reg.agent(&a.id).unwrap().is_none());
     let (receipt, inserted) = reg
-        .insert_lightweight_project(&p, &mut a, &prompt, None)
+        .insert_lightweight_project(&p, &mut a, &prompt, None, None)
         .unwrap();
     assert!(inserted);
     assert_eq!(receipt.name, "/tmp/an example");
@@ -90,7 +91,7 @@ fn owner_hold_and_first_intent_are_durable_and_retry_never_readmits() {
     );
     let mut retry = lead("would-replay", &d.id);
     assert_eq!(
-        reg.insert_lightweight_project(&p, &mut retry, &prompt, Some(0))
+        reg.insert_lightweight_project(&p, &mut retry, &prompt, Some(0), None)
             .unwrap(),
         (receipt.clone(), false)
     );
@@ -100,7 +101,7 @@ fn owner_hold_and_first_intent_are_durable_and_retry_never_readmits() {
         ..p.clone()
     };
     assert!(
-        reg.insert_lightweight_project(&mismatch, &mut retry, &intent(&mismatch.text), None)
+        reg.insert_lightweight_project(&mismatch, &mut retry, &intent(&mismatch.text), None, None)
             .is_err()
     );
     assert_eq!(reg.queue().unwrap().len(), 1);
@@ -123,7 +124,7 @@ fn owner_hold_and_first_intent_are_durable_and_retry_never_readmits() {
         None
     );
     assert_eq!(
-        reg.insert_lightweight_project(&p, &mut retry, &prompt, None)
+        reg.insert_lightweight_project(&p, &mut retry, &prompt, None, None)
             .unwrap(),
         (receipt, false)
     );
@@ -141,10 +142,10 @@ fn rename_is_exact_and_never_moves_identity_or_authority() {
     let mut b = lead("second lead", &d.id);
     let text = "A useful project";
     let (first, _) = reg
-        .insert_lightweight_project(&creation(&d.id, text), &mut a, &intent(text), None)
+        .insert_lightweight_project(&creation(&d.id, text), &mut a, &intent(text), None, None)
         .unwrap();
     let (second, _) = reg
-        .insert_lightweight_project(&creation(&d.id, text), &mut b, &intent(text), None)
+        .insert_lightweight_project(&creation(&d.id, text), &mut b, &intent(text), None, None)
         .unwrap();
     assert_eq!(first.name, text);
     assert_eq!(second.name, "A useful project (2)");
@@ -212,6 +213,7 @@ fn full_id_labels_cannot_shadow_another_agent() {
             &mut lightweight,
             &intent(&text),
             None,
+            None,
         )
         .unwrap();
     assert_eq!(receipt.name, format!("Project {text}"));
@@ -254,6 +256,7 @@ fn preserve_native_director_model_only_when_observed_and_not_explicitly_selected
             &mut a,
             &intent("Keep the model"),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(a.model.as_deref(), Some(model));
@@ -274,7 +277,7 @@ fn explicit_launch_intent_survives_restart_and_defaults_never_lower_schema() {
     let mut first = lead("first", &root.id);
     let prompt = intent(&opening.text);
     let (receipt, created) = reg
-        .insert_lightweight_project(&opening, &mut first, &prompt, None)
+        .insert_lightweight_project(&opening, &mut first, &prompt, None, None)
         .unwrap();
     assert!(created);
     assert_eq!(first.model, opening.model);
@@ -296,7 +299,7 @@ fn explicit_launch_intent_survives_restart_and_defaults_never_lower_schema() {
     assert_eq!(reg.require_agent(&first.id).unwrap().model, opening.model);
     let mut second = lead("retry", &root.id);
     assert_eq!(
-        reg.insert_lightweight_project(&opening, &mut second, &prompt, None)
+        reg.insert_lightweight_project(&opening, &mut second, &prompt, None, None)
             .unwrap(),
         (receipt.clone(), false)
     );
@@ -319,13 +322,13 @@ fn explicit_launch_intent_survives_restart_and_defaults_never_lower_schema() {
         },
     ] {
         assert!(
-            matches!(reg.insert_lightweight_project(&mismatch, &mut second, &prompt, None), Err(TxError::Refused(s)) if s.contains("different intent"))
+            matches!(reg.insert_lightweight_project(&mismatch, &mut second, &prompt, None, None), Err(TxError::Refused(s)) if s.contains("different intent"))
         );
     }
     assert!(reg.agent(&second.id).unwrap().is_none());
     assert_eq!(reg.queue().unwrap().len(), 1);
     let legacy = creation(&root.id, "Separate legacy opening");
-    reg.insert_lightweight_project(&legacy, &mut second, &intent(&legacy.text), None)
+    reg.insert_lightweight_project(&legacy, &mut second, &intent(&legacy.text), None, None)
         .unwrap();
     assert_eq!(reg.explicit_project_model_check(&second.id).unwrap(), None);
     assert_eq!(second.model.as_deref(), Some("changed/default"));

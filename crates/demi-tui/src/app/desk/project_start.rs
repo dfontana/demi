@@ -1,6 +1,7 @@
 //! Owner-only lightweight project composer. A local draft is not an agent
 //! and a creation receipt proves neither prompt delivery nor live authority.
 use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 
 use crossterm::event::KeyModifiers;
 use demi_protocol::project::{
@@ -23,6 +24,7 @@ const FIRST_PROMPT_COPIES: usize = 32;
 #[derive(Default)]
 pub(super) struct Projects {
     supported: bool,
+    repository_supported: bool,
     visit: u64,
     drafts: HashMap<AgentId, Draft>,
     first_prompts: VecDeque<FirstPromptCopy>,
@@ -36,11 +38,19 @@ pub(super) struct Projects {
 struct Draft {
     editor: Editor,
     revision: u64,
-    stash: Option<(StashedPrompt, LaunchChoice)>,
+    stash: Option<(StashedPrompt, LaunchChoice, Option<String>)>,
     launch: LaunchChoice,
+    repository: Option<String>,
+    repository_field: Option<RepositoryField>,
     attempt: Option<Attempt>,
     error: Option<(&'static str, String)>,
     feedback: Option<(Severity, String)>,
+}
+
+struct RepositoryField {
+    editor: Editor,
+    original: Option<String>,
+    revision: u64,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -59,6 +69,7 @@ struct FirstPromptCopy {
     receipt: ProjectCreated,
     text: String,
     launch: LaunchChoice,
+    repository: Option<String>,
 }
 
 enum Attempt {
@@ -76,7 +87,7 @@ pub(super) struct PromptAction {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Intent {
-    Send(String, LaunchChoice, u64),
+    Send(String, LaunchChoice, Option<String>, u64),
     Check(String),
     Open(AgentId, String),
     Rename(AgentId, u64, String),
@@ -85,6 +96,27 @@ enum Intent {
 impl App {
     pub(in crate::app) fn set_lightweight_projects_available(&mut self, available: bool) {
         self.desk.lightweight.supported = available;
+    }
+
+    pub(in crate::app) fn set_project_repository_available(&mut self, available: bool) {
+        // Losing capability must never discard an already selected source.
+        self.desk.lightweight.repository_supported = available;
+    }
+
+    pub(in crate::app) fn project_repository_available(&self) -> bool {
+        self.desk.lightweight.repository_supported
+    }
+
+    pub(in crate::app) fn project_repository_controls_available(&self) -> bool {
+        if self.desk.page() != Some(&Page::NewProject) {
+            return false;
+        }
+        self.project_prompt_root()
+            .and_then(|root| self.desk.lightweight.drafts.get(root))
+            .is_some_and(|draft| {
+                draft.attempt.is_none()
+                    && (self.project_repository_available() || draft.repository.is_some())
+            })
     }
 
     pub(super) fn lightweight_project_available(&self) -> bool {
@@ -153,6 +185,52 @@ impl App {
             .then_some((&draft.editor, draft.revision))
     }
 
+    #[cfg(test)]
+    pub(in crate::app) fn project_draft_repository(&self) -> Option<&str> {
+        self.desk
+            .lightweight
+            .drafts
+            .get(self.project_prompt_root()?)?
+            .repository
+            .as_deref()
+    }
+
+    pub(in crate::app) fn project_repository_field_editor(&self) -> Option<(&Editor, u64)> {
+        let draft = self
+            .desk
+            .lightweight
+            .drafts
+            .get(self.project_prompt_root()?)?;
+        let field = draft.repository_field.as_ref()?;
+        draft
+            .attempt
+            .is_none()
+            .then_some((&field.editor, field.revision))
+    }
+
+    pub(in crate::app) fn project_repository_field_active(&self) -> bool {
+        self.project_repository_field_editor().is_some()
+    }
+
+    pub(in crate::app) fn project_repository_field_edit(&mut self, edit: impl FnOnce(&mut Editor)) {
+        let Some(root) = self.project_prompt_root().cloned() else {
+            return;
+        };
+        if let Some(field) = self
+            .desk
+            .lightweight
+            .drafts
+            .get_mut(&root)
+            .filter(|draft| draft.attempt.is_none())
+            .and_then(|draft| draft.repository_field.as_mut())
+        {
+            edit(&mut field.editor);
+            field.revision += 1;
+            self.reset_popup_choice();
+            self.dirty = true;
+        }
+    }
+
     pub(in crate::app) fn project_draft_edit(&mut self, edit: impl FnOnce(&mut Editor)) {
         let Some(root) = self.project_prompt_root().cloned() else {
             return;
@@ -212,6 +290,8 @@ impl App {
                         && draft.stash.is_none()
                         && draft.editor.text().is_empty()
                         && draft.launch.inherits()
+                        && draft.repository.is_none()
+                        && draft.repository_field.is_none()
                     {
                         self.desk.lightweight.drafts.remove(root);
                     }
@@ -240,7 +320,8 @@ impl App {
             Some(draft)
                 if !draft.editor.text().is_empty()
                     || draft.stash.is_some()
-                    || !draft.launch.inherits() =>
+                    || !draft.launch.inherits()
+                    || draft.repository.is_some() =>
             {
                 "n resume project draft"
             }
@@ -252,6 +333,9 @@ impl App {
         if matches!(self.desk.page(), Some(Page::RenameProject(..))) {
             return self.desk.lightweight.renaming.is_some()
                 || self.desk.lightweight.rename.accepts_global_shortcuts();
+        }
+        if let Some((editor, _)) = self.project_repository_field_editor() {
+            return editor.accepts_global_shortcuts();
         }
         self.project_prompt_root()
             .and_then(|root| self.desk.lightweight.drafts.get(root))
@@ -279,10 +363,17 @@ impl App {
             .drafts
             .get_mut(&root)
             .expect("scope has draft");
-        let (severity, message) = if draft.editor.text().is_empty() && draft.launch.inherits() {
-            if let Some((stash, launch)) = draft.stash.take() {
+        if draft.repository_field.is_some() {
+            return;
+        }
+        let (severity, message) = if draft.editor.text().is_empty()
+            && draft.launch.inherits()
+            && draft.repository.is_none()
+        {
+            if let Some((stash, launch, repository)) = draft.stash.take() {
                 draft.editor.restore_prompt(stash);
                 draft.launch = launch;
+                draft.repository = repository;
                 (Severity::Info, "Project draft restored")
             } else {
                 (Severity::Info, "Nothing to stash")
@@ -294,10 +385,14 @@ impl App {
             )
         } else {
             if let Some(prompt) = draft.editor.stash_prompt() {
-                draft.stash = Some((prompt, std::mem::take(&mut draft.launch)));
+                draft.stash = Some((
+                    prompt,
+                    std::mem::take(&mut draft.launch),
+                    draft.repository.take(),
+                ));
                 (Severity::Info, "Project draft stashed")
             } else {
-                (Severity::Info, "No prompt to stash · launch choices kept")
+                (Severity::Info, "No prompt to stash · project choices kept")
             }
         };
         draft.revision += 1;
@@ -313,7 +408,9 @@ impl App {
 
     pub(in crate::app) fn project_prompt_paste(&mut self, text: &str) -> bool {
         self.cancel_project_prompt_pointer();
-        if self.project_prompt_root().is_some() {
+        if self.project_repository_field_active() {
+            self.project_repository_field_edit(|editor| editor.paste(text));
+        } else if self.project_prompt_root().is_some() {
             self.project_draft_edit(|editor| editor.paste(text));
         } else if self.project_prompt_page() {
             if self.desk.lightweight.renaming.is_none() {
@@ -336,6 +433,17 @@ impl App {
     ) -> Option<(&'static str, &'static [(&'static str, &'static str)])> {
         if !self.project_prompt_page() {
             return None;
+        }
+        if self.project_repository_field_active() {
+            return Some((
+                "Repository path",
+                &[
+                    ("Enter", "Choose this root; daemon validates it"),
+                    ("@path", "Complete from the TUI launch folder"),
+                    ("Ctrl+x", "Clear the saved repository"),
+                    ("Esc", "Cancel; previous choice unchanged"),
+                ],
+            ));
         }
         if let Some(root) = self.project_prompt_root() {
             if self.desk.lightweight.drafts.get(root)?.attempt.is_some() {
@@ -360,6 +468,8 @@ impl App {
                             "Choose launch preferences, not live settings",
                         ),
                         ("… inherit", "Clear a draft override, even offline"),
+                        ("Space c r · /repo", "Choose a source for this new lead"),
+                        ("/repo clear", "Clear source · Ctrl+x in picker"),
                         ("@path", "Complete from the TUI launch folder"),
                         ("Esc", "Normal, then back · draft kept"),
                     ],
@@ -376,13 +486,211 @@ impl App {
         }
     }
 
+    pub(in crate::app) fn activate_project_repository_control(
+        &mut self,
+        root: AgentId,
+        visit: u64,
+    ) {
+        if self.drain_feed()
+            && self.input_owner() == InputOwner::Desk
+            && self.project_prompt_root() == Some(&root)
+            && self.desk.lightweight.visit == visit
+            && self.project_repository_controls_available()
+            && !self.project_repository_field_active()
+        {
+            self.open_project_repository_field();
+        }
+    }
+
+    pub(in crate::app) fn open_project_repository_field(&mut self) {
+        if self.project_repository_field_active() {
+            return;
+        }
+        let Some(root) = self.project_prompt_root().cloned() else {
+            return;
+        };
+        let repository_supported = self.project_repository_available();
+        let Some(draft) = self.desk.lightweight.drafts.get_mut(&root) else {
+            return;
+        };
+        if draft.attempt.is_some() || (!repository_supported && draft.repository.is_none()) {
+            self.project_draft_feedback(
+                Severity::Warning,
+                "Repository binding unavailable · draft kept",
+            );
+            return;
+        }
+        let original = draft.repository.clone();
+        // Keep the chosen source visible on its own row and start a fresh
+        // reference field, so a paste can immediately replace the candidate.
+        let mut editor = Editor::default();
+        enter_insert(&mut editor);
+        draft.repository_field = Some(RepositoryField {
+            editor,
+            original,
+            revision: 0,
+        });
+        self.reset_project_completion();
+        self.dirty = true;
+    }
+
+    fn cancel_project_repository_field(&mut self) {
+        let Some(root) = self.project_prompt_root().cloned() else {
+            return;
+        };
+        if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root) {
+            draft.repository_field = None;
+        }
+        self.reset_project_completion();
+        self.dirty = true;
+    }
+
+    fn clear_project_repository(&mut self) {
+        let Some(root) = self.project_prompt_root().cloned() else {
+            return;
+        };
+        if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root)
+            && draft.attempt.is_none()
+        {
+            draft.repository = None;
+            draft.repository_field = None;
+            draft.revision += 1;
+            draft.feedback = None;
+        }
+        self.reset_project_completion();
+        self.dirty = true;
+    }
+
+    pub(in crate::app) fn set_project_repository_argument(&mut self, argument: &str) {
+        let Some(root) = self.project_prompt_root().cloned() else {
+            return;
+        };
+        if !self.project_repository_available() {
+            self.project_draft_feedback(
+                Severity::Warning,
+                "Repository binding unavailable · draft and selection kept",
+            );
+            return;
+        }
+        let path = match repository_path(
+            argument,
+            self.popup.launch_dir.as_deref(),
+            self.popup.home.as_deref(),
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                self.project_draft_feedback(
+                    Severity::Warning,
+                    format!("Repository path unavailable · {error} · draft kept"),
+                );
+                return;
+            }
+        };
+        if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root)
+            && draft.attempt.is_none()
+        {
+            draft.repository = Some(path);
+            draft.revision += 1;
+            draft.feedback = None;
+        }
+        self.project_draft_edit(|editor| editor.replace(0, editor.text().chars().count(), "", 0));
+        self.dirty = true;
+    }
+
+    fn project_repository_exact_directory(&self) -> bool {
+        let Some((editor, _)) = self.project_repository_field_editor() else {
+            return false;
+        };
+        let text = editor.text();
+        let mut reference = text.as_str();
+        if let Some(path) = reference.strip_prefix('@') {
+            reference = path;
+        }
+        if reference.starts_with(['"', '\'']) {
+            reference =
+                crate::app::text::unquote_path(reference.trim_end_matches(char::is_whitespace));
+        }
+        reference.ends_with('/')
+            && repository_path(
+                &text,
+                self.popup.launch_dir.as_deref(),
+                self.popup.home.as_deref(),
+            )
+            .is_ok_and(|path| Path::new(&path).is_dir())
+    }
+
+    fn commit_project_repository_field(&mut self) {
+        let Some(root) = self.project_prompt_root().cloned() else {
+            return;
+        };
+        let Some(field) = self
+            .desk
+            .lightweight
+            .drafts
+            .get_mut(&root)
+            .and_then(|draft| draft.repository_field.take())
+        else {
+            return;
+        };
+        let raw = field.editor.text();
+        if raw.trim().is_empty() {
+            if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root) {
+                draft.repository_field = Some(field);
+            }
+            return;
+        }
+        let selection = match repository_path(
+            &raw,
+            self.popup.launch_dir.as_deref(),
+            self.popup.home.as_deref(),
+        ) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root) {
+                    draft.repository_field = Some(field);
+                }
+                self.project_draft_feedback(
+                    Severity::Warning,
+                    format!("Repository path unavailable · {error} · draft kept"),
+                );
+                return;
+            }
+        };
+        let original = field.original.clone();
+        if selection != original && selection.is_some() && !self.project_repository_available() {
+            if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root) {
+                draft.repository_field = Some(field);
+            }
+            self.project_draft_feedback(
+                Severity::Warning,
+                "Repository binding unavailable · selection kept",
+            );
+            return;
+        }
+        if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root) {
+            draft.repository = selection;
+            draft.revision += 1;
+            draft.feedback = None;
+        }
+        self.reset_project_completion();
+        self.dirty = true;
+    }
+
     fn project_prompt_action(&self) -> Option<PromptAction> {
+        if self.project_repository_field_active() {
+            return None;
+        }
         let root = self.desk.root.as_ref()?;
         let intent = match self.desk.page()? {
             Page::NewProject => {
                 let draft = self.desk.lightweight.drafts.get(root)?;
                 match &draft.attempt {
-                    None => Intent::Send(draft.editor.text(), draft.launch.clone(), draft.revision),
+                    None => Intent::Send(
+                        draft.editor.text(),
+                        draft.launch.clone(),
+                        draft.repository.clone(),
+                        draft.revision,
+                    ),
                     Some(Attempt::Held(key, None)) => Intent::Check(key.operation_id.clone()),
                     Some(Attempt::Created(created, _)) => {
                         Intent::Open(created.lead_id.clone(), created.operation_id.clone())
@@ -419,7 +727,7 @@ impl App {
             );
         let root = action.root;
         match action.intent {
-            Intent::Send(text, launch, _) => {
+            Intent::Send(text, launch, repository, _) => {
                 if text.trim().is_empty() {
                     return;
                 }
@@ -433,6 +741,13 @@ impl App {
                     return;
                 }
                 if self.run_project_slash(&text) {
+                    return;
+                }
+                if repository.is_some() && !self.project_repository_available() {
+                    self.project_draft_feedback(
+                        Severity::Warning,
+                        "Repository binding unavailable · draft kept; nothing sent",
+                    );
                     return;
                 }
                 if !launch.inherits() && !self.project_launch_options_supported() {
@@ -473,6 +788,7 @@ impl App {
                     text,
                     model: launch.model,
                     thinking: launch.thinking,
+                    repository,
                 };
                 if self.queue(Work::ProjectCreate(params)) {
                     let draft = self
@@ -554,7 +870,17 @@ impl App {
         }
         let press = key.kind == KeyEventKind::Press;
         if press && super::super::keys::is_prompt_stash_key(key) {
-            self.stash_project_prompt();
+            if !self.project_repository_field_active() {
+                self.stash_project_prompt();
+            }
+            return true;
+        }
+        if press
+            && self.project_repository_field_active()
+            && key.modifiers == KeyModifiers::CONTROL
+            && key.code == KeyCode::Char('x')
+        {
+            self.clear_project_repository();
             return true;
         }
         if press
@@ -569,6 +895,24 @@ impl App {
             return true;
         }
         let root = self.project_prompt_root().cloned();
+        if self.project_repository_field_active()
+            && press
+            && key.modifiers.is_empty()
+            && key.code == KeyCode::Enter
+            && !self.popup.slash_chosen
+            && self.project_repository_exact_directory()
+        {
+            self.commit_project_repository_field();
+            return true;
+        }
+        if self.project_repository_field_active()
+            && press
+            && key.modifiers.is_empty()
+            && key.code == KeyCode::Esc
+        {
+            self.cancel_project_repository_field();
+            return true;
+        }
         if self.project_draft_editor().is_some() && self.route_project_completion(key) {
             return true;
         }
@@ -579,25 +923,44 @@ impl App {
                 .get_mut(root)
                 .filter(|d| d.attempt.is_none())
         }) {
-            let before = (
-                draft.editor.text(),
-                draft.editor.cursor_offset(),
-                draft.editor.is_inserting(),
-            );
-            let result = draft.editor.handle_key(key);
-            if (
-                draft.editor.text(),
-                draft.editor.cursor_offset(),
-                draft.editor.is_inserting(),
-            ) != before
-            {
-                draft.revision += 1;
-                if draft.editor.text() != before.0 {
-                    draft.feedback = None;
+            if let Some(field) = draft.repository_field.as_mut() {
+                let before = (
+                    field.editor.text(),
+                    field.editor.cursor_offset(),
+                    field.editor.is_inserting(),
+                );
+                let result = field.editor.handle_key(key);
+                if (
+                    field.editor.text(),
+                    field.editor.cursor_offset(),
+                    field.editor.is_inserting(),
+                ) != before
+                {
+                    field.revision += 1;
+                    self.reset_popup_choice();
                 }
-                self.reset_popup_choice();
+                result
+            } else {
+                let before = (
+                    draft.editor.text(),
+                    draft.editor.cursor_offset(),
+                    draft.editor.is_inserting(),
+                );
+                let result = draft.editor.handle_key(key);
+                if (
+                    draft.editor.text(),
+                    draft.editor.cursor_offset(),
+                    draft.editor.is_inserting(),
+                ) != before
+                {
+                    draft.revision += 1;
+                    if draft.editor.text() != before.0 {
+                        draft.feedback = None;
+                    }
+                    self.reset_popup_choice();
+                }
+                result
             }
-            result
         } else if root.is_none() && self.desk.lightweight.renaming.is_none() {
             self.desk.lightweight.rename.handle_key(key)
         } else if press && key.modifiers.is_empty() {
@@ -609,14 +972,25 @@ impl App {
         } else {
             Outcome::Ignored
         };
+        let repository_field = self.project_repository_field_active();
         match result {
-            Outcome::Submit(SubmitKind::Default) if press && key.modifiers.is_empty() => {
+            Outcome::Submit(SubmitKind::Default)
+                if press && key.modifiers.is_empty() && repository_field =>
+            {
+                self.commit_project_repository_field();
+            }
+            Outcome::Submit(SubmitKind::Default)
+                if press && key.modifiers.is_empty() && !repository_field =>
+            {
                 if let Some(action) = self.project_prompt_action() {
                     self.activate_project_prompt_action(action);
                 }
             }
+            Outcome::Escape if press && repository_field => {
+                self.cancel_project_repository_field();
+            }
             Outcome::Escape if press => self.desk_back(),
-            Outcome::ExternalEditor if press && root.is_some() => {
+            Outcome::ExternalEditor if press && root.is_some() && !repository_field => {
                 self.edit_unsent_project_externally(worker)
             }
             Outcome::Yank(text) => self.yank(text),
@@ -682,6 +1056,8 @@ impl App {
                 matches!(&d.attempt, Some(Attempt::Waiting(key, _)) if key.operation_id == params.operation_id)
                     && d.editor.text() == params.text
                     && d.launch.model == params.model && d.launch.thinking == params.thinking
+                    && d.repository == params.repository
+                    && (params.repository.is_none() || self.project_repository_available())
             })
     }
 
@@ -795,6 +1171,7 @@ impl App {
             receipt: created.clone(),
             text: draft.editor.text(),
             launch: std::mem::take(&mut draft.launch),
+            repository: draft.repository.take(),
         });
         draft.editor = Editor::default();
         draft.revision += 1;
@@ -900,6 +1277,7 @@ impl App {
             receipt,
             text,
             launch,
+            repository,
         } = copy;
         let title = self.agent_name(lead);
         let launch_details = if launch.inherits() {
@@ -931,8 +1309,11 @@ impl App {
             }
             details
         };
+        let repository_details = repository
+            .as_deref()
+            .map_or_else(String::new, |path| format!("\n\nRepository source: {path}"));
         self.message.open_notice_snapshot(crate::app::message::message_text(&format!(
-            "First prompt for {title}\n\nCreated under {}. This receipt does not confirm delivery. Check the lead’s chat and held input before sending anything again.\n\nOperation ID: {}{launch_details}\n\nLocal read-only copy:\n{text}",
+            "First prompt for {title}\n\nCreated under {}. This receipt does not confirm delivery. Check the lead’s chat and held input before sending anything again.\n\nOperation ID: {}{repository_details}{launch_details}\n\nLocal read-only copy:\n{text}",
             receipt.director_id, receipt.operation_id,
         )));
         self.dirty = true;
@@ -1058,7 +1439,10 @@ impl App {
         let mut local = Vec::new();
         for (root, draft) in &self.desk.lightweight.drafts {
             let name = self.desk_agent_label(root, 16);
-            if !draft.editor.text().is_empty() || !draft.launch.inherits() {
+            if !draft.editor.text().is_empty()
+                || !draft.launch.inherits()
+                || draft.repository.is_some()
+            {
                 local.push((
                     format!("project draft:{}", root.0),
                     format!("{name} · project draft"),
@@ -1111,7 +1495,14 @@ impl App {
         let has_choice = !draft.launch.inherits();
         let available = self.project_launch_controls_available();
         let stale_choices = has_choice && !self.project_launch_options_supported();
-        let (state, style) = if stale_choices {
+        let stale_repository = draft.repository.is_some() && !self.project_repository_available();
+        let repository_field = self.project_repository_field_active();
+        let (state, style) = if draft.repository.is_some() && !self.project_repository_available() {
+            (
+                "Repository binding unavailable · draft kept",
+                theme::ATTENTION,
+            )
+        } else if stale_choices {
             ("Launch choices unavailable · draft kept", theme::ATTENTION)
         } else if let Some((error, _)) = draft.error.as_ref() {
             (*error, theme::ATTENTION)
@@ -1121,6 +1512,29 @@ impl App {
             ("Unsent · no workspace or session", theme::MUTED)
         };
         draw_desk_note(frame, take_rows(&mut area, 1), Line::styled(state, style));
+        if !area.is_empty() && (self.project_repository_available() || draft.repository.is_some()) {
+            let row = take_rows(&mut area, 1);
+            let source = draft.repository.as_deref();
+            let clickable = self.project_repository_controls_available() && !repository_field;
+            let width = usize::from(row.width);
+            let mut line = repository_source_line(source, row.width);
+            let hint_width = "/repo".width();
+            let show_hint = clickable && line.width() + 1 + hint_width <= width;
+            if show_hint {
+                let padding = width.saturating_sub(line.width() + hint_width);
+                line.spans.extend([
+                    Span::raw(" ".repeat(padding)),
+                    Span::styled("/repo", theme::FOOTER_BADGE),
+                ]);
+            }
+            draw_desk_note(frame, row, line);
+            if clickable {
+                self.desk.hits.push(Hit {
+                    area: row,
+                    action: Action::ProjectRepository(root.clone(), self.desk.lightweight.visit),
+                });
+            }
+        }
         if area.height >= 7 {
             let notice = draft
                 .error
@@ -1165,7 +1579,7 @@ impl App {
                     ]);
                 }
                 draw_desk_note(frame, row, line);
-                if available && width >= label.width() + 3 {
+                if available && !repository_field && width >= label.width() + 3 {
                     self.desk.hits.push(Hit {
                         area: row,
                         action: Action::ProjectLaunch(
@@ -1190,6 +1604,13 @@ impl App {
                 frame.render_widget(Paragraph::new(lines), take_rows(&mut area, rows));
             }
         }
+        if repository_field && !area.is_empty() {
+            draw_desk_note(
+                frame,
+                take_rows(&mut area, 1),
+                Line::styled("Repository path · @ completes", theme::MUTED),
+            );
+        }
         if area.is_empty() {
             return;
         }
@@ -1202,13 +1623,22 @@ impl App {
             .drafts
             .get_mut(root)
             .expect("editable draft");
-        draft.editor.set_viewport_width(width);
+        let editor = if repository_field {
+            &mut draft
+                .repository_field
+                .as_mut()
+                .expect("active repository field")
+                .editor
+        } else {
+            &mut draft.editor
+        };
+        editor.set_viewport_width(width);
         let desired = editor::composer_desired_height(
-            &draft.editor,
+            editor,
             area.width,
             crate::app::EDITOR_MAX_CONTENT_ROWS,
         );
-        let mode = editor::composer_mode(&draft.editor);
+        let mode = editor::composer_mode(editor);
         let controls = u16::from(area.height >= 3);
         let reserve = if area.height >= 8 { 4 } else { 0 };
         let height = desired
@@ -1228,12 +1658,18 @@ impl App {
         }
         if controls != 0 {
             let width = usize::from(area.width);
-            let button = if current && !stale_choices {
+            let button = if !repository_field && current && !stale_choices && !stale_repository {
                 "Enter send"
             } else {
                 ""
             };
-            let hint = if stashed { " · Stashed" } else { "" };
+            let hint = if repository_field {
+                " · Enter · ^X clear · Esc"
+            } else if stashed {
+                " · Stashed"
+            } else {
+                ""
+            };
             let line = Line::from([mode.spans, vec![Span::styled(hint, theme::ACCENT)]].concat());
             let action_width = u16::try_from(button.width() + 1).unwrap_or(0);
             let button_visible =
@@ -1284,6 +1720,25 @@ impl App {
             self.draw_unsent_project(frame, area, &root);
             return;
         }
+        if self.project_draft_editor().is_none()
+            && matches!(page, Page::NewProject)
+            && let Some(draft) = self.desk.lightweight.drafts.get(&root)
+        {
+            let repository = draft.repository.clone().or_else(|| match &draft.attempt {
+                Some(Attempt::Created(created, _)) => self
+                    .desk_row_agent(&created.lead_id)
+                    .and_then(|row| row.project_repository.clone()),
+                _ => None,
+            });
+            if let Some(repository) = repository {
+                let row = take_rows(&mut area, 1);
+                draw_desk_note(
+                    frame,
+                    row,
+                    repository_source_line(Some(&repository), row.width),
+                );
+            }
+        }
         let current = self.project_start_online(&root);
         let action = self.project_prompt_action();
         let owns_input = self.input_owner() == InputOwner::Desk;
@@ -1298,7 +1753,7 @@ impl App {
                         if current { "Enter send" } else { "" },
                     ),
                     None if !current => ("Offline or refreshing · draft kept", ""),
-                    None => ("Unsent · no repository or workspace", "Enter send"),
+                    None => ("Unsent · no workspace or session", "Enter send"),
                     Some(Attempt::Waiting(..)) => ("Starting · waiting for a receipt", ""),
                     Some(Attempt::Held(_, Some(_))) => ("Reading status · no resend", ""),
                     Some(Attempt::Held(..)) => {
@@ -1416,10 +1871,80 @@ impl App {
     }
 }
 
+pub(super) fn repository_source_line(repository: Option<&str>, width: u16) -> Line<'static> {
+    let label = "Repository · ";
+    let value = repository.unwrap_or("none");
+    let tail = if repository.is_some() {
+        super::super::inbox::compact_tail(value, usize::from(width).saturating_sub(label.width()))
+    } else {
+        value.into()
+    };
+    Line::from(vec![
+        Span::styled(label, theme::ACCENT),
+        Span::styled(tail, theme::OWNER),
+    ])
+}
+
 fn enter_insert(editor: &mut Editor) {
     if !editor.is_inserting() {
         editor.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
     }
+}
+
+pub(super) fn repository_path(
+    raw: &str,
+    launch_dir: Option<&Path>,
+    home: Option<&Path>,
+) -> Result<String, String> {
+    let mut value = raw;
+    if value.chars().any(char::is_control) {
+        return Err("path must be a single line without control characters".into());
+    }
+    if let Some(reference) = value.strip_prefix('@') {
+        value = reference;
+    }
+    if value.starts_with(['"', '\'']) {
+        let quoted = value.trim_end_matches(char::is_whitespace);
+        let opening = value.chars().next().expect("opening quote");
+        if quoted.len() < 2 || !quoted.ends_with(opening) {
+            return Err("close the quoted repository path".into());
+        }
+        value = crate::app::text::unquote_path(quoted);
+    }
+    if value.is_empty() {
+        return Err("choose a directory path".into());
+    }
+    let mut path = if value == "~" || value.starts_with("~/") {
+        let home = home.ok_or_else(|| "home directory unavailable".to_owned())?;
+        if value == "~" {
+            home.to_path_buf()
+        } else {
+            let rest = value.strip_prefix("~/").expect("matched `~/` above");
+            if rest.starts_with('/') {
+                return Err("use one ~/ prefix without a second leading slash".into());
+            }
+            home.join(rest)
+        }
+    } else if value.starts_with('~') {
+        return Err("use an absolute path or ~/ path".into());
+    } else {
+        PathBuf::from(value)
+    };
+    if !path.is_absolute() {
+        let mut base = launch_dir
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or_else(|| "launch directory unavailable".to_owned())?;
+        if !base.is_absolute() {
+            base = std::env::current_dir()
+                .map_err(|_| "launch directory unavailable".to_owned())?
+                .join(base);
+        }
+        path = base.join(path);
+    }
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "path is not valid UTF-8".into())
 }
 
 fn exact_created(key: &ProjectCreateStatusParams, created: &ProjectCreated) -> bool {

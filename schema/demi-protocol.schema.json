@@ -2452,6 +2452,13 @@
           "format": "uint64",
           "minimum": 0
         },
+        "projectRepository": {
+          "description": "Owner view of the immutable canonical source on a bound lightweight\nlead. Historical intent, not current verification or a workspace.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "depth": {
           "type": "integer",
           "format": "uint8",

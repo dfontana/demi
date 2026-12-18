@@ -161,9 +161,11 @@ pub(crate) fn lightweight_opening(d: &Daemon, id: &str, text: &str) -> (AgentRec
                 text: text.into(),
                 model: None,
                 thinking: None,
+                repository: None,
             },
             &mut lead,
             &intent,
+            None,
             None,
         )
         .unwrap();

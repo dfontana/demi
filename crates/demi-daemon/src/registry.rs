@@ -495,17 +495,21 @@ impl Registry {
                         | lightweight::SCHEMA_VERSION
                         | lightweight::OPTIONS_SCHEMA_VERSION
                         | conversations::SCHEMA_VERSION
+                        | lightweight::REPOSITORY_SCHEMA_VERSION
+                        | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
                 )
             ) {
                 return Err(format!(
-                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}, {}, {}); \
+                    "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}, {}, {}, {}, {}); \
                      no automatic migration or reset. See docs/OPERATIONS.md before switching versions",
                     version.as_deref().unwrap_or("unknown"),
                     path.display(),
                     authority::SCHEMA_VERSION,
                     lightweight::SCHEMA_VERSION,
                     lightweight::OPTIONS_SCHEMA_VERSION,
-                    conversations::SCHEMA_VERSION
+                    conversations::SCHEMA_VERSION,
+                    lightweight::REPOSITORY_SCHEMA_VERSION,
+                    lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION,
                 ));
             }
             if matches!(
@@ -515,6 +519,8 @@ impl Registry {
                         | lightweight::SCHEMA_VERSION
                         | lightweight::OPTIONS_SCHEMA_VERSION
                         | conversations::SCHEMA_VERSION
+                        | lightweight::REPOSITORY_SCHEMA_VERSION
+                        | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
                 )
             ) {
                 conn.prepare(
@@ -532,6 +538,8 @@ impl Registry {
                     lightweight::SCHEMA_VERSION
                         | lightweight::OPTIONS_SCHEMA_VERSION
                         | conversations::SCHEMA_VERSION
+                        | lightweight::REPOSITORY_SCHEMA_VERSION
+                        | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
                 )
             ) {
                 conn.prepare("SELECT l.name_revision, cr.lead_id, cr.intent_digest FROM lightweight_leads l CROSS JOIN lightweight_creates cr LIMIT 0")
@@ -539,7 +547,12 @@ impl Registry {
             }
             if matches!(
                 version.as_deref(),
-                Some(lightweight::OPTIONS_SCHEMA_VERSION | conversations::SCHEMA_VERSION)
+                Some(
+                    lightweight::OPTIONS_SCHEMA_VERSION
+                        | conversations::SCHEMA_VERSION
+                        | lightweight::REPOSITORY_SCHEMA_VERSION
+                        | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
+                )
             ) {
                 conn.prepare(
                     "SELECT operation_id, model, thinking FROM lightweight_create_options LIMIT 0",
@@ -548,13 +561,33 @@ impl Registry {
                     "incompatible registry: missing project launch options ledger",
                 ))?;
             }
+            if matches!(
+                version.as_deref(),
+                Some(
+                    lightweight::REPOSITORY_SCHEMA_VERSION
+                        | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
+                )
+            ) {
+                conn.prepare(
+                    "SELECT operation_id, requested_source, source, store_root, device, inode
+                     FROM lightweight_create_repositories LIMIT 0",
+                )
+                .map_err(ctx(
+                    "incompatible registry: missing project repository ledger",
+                ))?;
+            }
             // A version marker alone cannot turn a partial ledger into a
             // fresh one. Refuse before creating any dependent views or indexes.
             conn.prepare("SELECT source_root_id, source_parent_id FROM turn_results LIMIT 0")
                 .map_err(ctx(
                     "incompatible registry schema: missing turn identity; see docs/OPERATIONS.md",
                 ))?;
-            rotation_schema = version.as_deref() == Some(conversations::SCHEMA_VERSION);
+            rotation_schema = matches!(
+                version.as_deref(),
+                Some(
+                    conversations::SCHEMA_VERSION | lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION
+                )
+            );
             conversations::check_schema(&conn, rotation_schema)?;
         }
         conn.execute_batch(
@@ -1946,6 +1979,7 @@ impl Registry {
             parent_id: a.parent_id.clone(),
             project_authority: self.authority(&a.id)?,
             lightweight_name_revision,
+            project_repository: None,
             held_recovery: None,
             last_held_recovery: None,
             depth: a.depth,

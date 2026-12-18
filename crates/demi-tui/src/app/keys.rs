@@ -254,7 +254,10 @@ impl App {
                     LeaderAction::ToggleHandler | LeaderAction::RenameOverview
                 )
         }) || (self.project_prompt_page()
-            && matches!(action, Some(LeaderAction::Model | LeaderAction::Thinking)))
+            && matches!(
+                action,
+                Some(LeaderAction::Model | LeaderAction::Thinking | LeaderAction::Repository)
+            ))
         {
             // Suppress explicit repeat events even when registry drift cancels
             // the chord and leaves another input owner underneath.
@@ -922,6 +925,9 @@ impl App {
 
     pub(super) fn leader_action_visible(&self, action: LeaderAction) -> bool {
         use LeaderAction as A;
+        if action == A::Repository {
+            return self.project_repository_controls_available();
+        }
         // An agent hidden behind a read-only reader or Inbox is not an
         // actionable recipient, even if its ID is still stored in `selected`.
         if matches!(self.focus, Focus::Board | Focus::Artifacts | Focus::Inbox) {
@@ -948,6 +954,7 @@ impl App {
                     | A::Notice
                     | A::Model
                     | A::Thinking
+                    | A::Repository
             );
         }
         // A read-only discussion can sit behind a different project's
@@ -1016,6 +1023,7 @@ impl App {
             A::Model | A::Thinking if self.project_prompt_page() => {
                 self.project_launch_controls_available()
             }
+            A::Repository if self.project_repository_controls_available() => true,
             A::Model | A::Thinking => addressed && current && !self.mutation_pending(),
             A::Mcp => {
                 addressed && current && self.key_chat_controls_visible() && self.key_mcp_available()
@@ -1038,6 +1046,7 @@ impl App {
                 addressed && current && self.key_agent_action_available(operation)
             }
             A::Tree(_) => addressed && current,
+            A::Repository => false,
         }
     }
 
@@ -1071,6 +1080,7 @@ impl App {
                 };
                 self.open_project_launch_picker(kind, false, "");
             }
+            A::Repository if self.project_prompt_page() => self.open_project_repository_field(),
             A::Model => self.open_leader_model_picker(),
             A::Thinking => self.cycle_thinking(),
             A::Mcp => self.key_open_mcp(),
@@ -1095,6 +1105,7 @@ impl App {
             A::Open(_) | A::Notice | A::Stash | A::ToggleHandler => {
                 unreachable!("handled with the leader state")
             }
+            A::Repository => unreachable!("handled only in the new-project prompt"),
         }
         None
     }
@@ -1902,6 +1913,9 @@ impl App {
     /// when the draft is not a bare command name or the catalog is unloaded.
     /// An exact name comes first; the rest keep the catalog's order.
     pub(super) fn slash_matches(&self) -> Option<Vec<&AgentCommand>> {
+        if self.project_repository_field_active() {
+            return None;
+        }
         let editor = self.completion_editor()?;
         if !editor.is_inserting() {
             return None;
@@ -2017,13 +2031,19 @@ impl App {
 
     fn completion_editor(&self) -> Option<&crate::editor::Editor> {
         if self.project_prompt_page() {
-            return self.project_draft_editor().map(|(editor, _)| editor);
+            return self
+                .project_repository_field_editor()
+                .or_else(|| self.project_draft_editor())
+                .map(|(editor, _)| editor);
         }
         (self.focus == Focus::Input).then_some(&self.editor)
     }
 
     fn completion_revision(&self) -> (Option<AgentId>, u64) {
-        if let Some((_, revision)) = self.project_draft_editor() {
+        if let Some((_, revision)) = self
+            .project_repository_field_editor()
+            .or_else(|| self.project_draft_editor())
+        {
             (self.project_prompt_root().cloned(), revision)
         } else {
             (self.selected.clone(), self.editor_revision)
@@ -2045,11 +2065,20 @@ impl App {
             }
             let cwd = self.popup.launch_dir.as_deref()?;
             let text = editor.text();
-            if super::desk::project_draft_slash(&text).is_some() {
+            if !self.project_repository_field_active()
+                && super::desk::project_draft_slash(&text).is_some()
+            {
                 return None;
             }
             let token = files::at_token(&text, editor.cursor_offset())?;
             let mut query = files::parse_query(&token.query, cwd, self.popup.home.as_deref());
+            if query
+                .prefix
+                .strip_prefix("~/")
+                .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return None;
+            }
             if let Some(prefix) = query.prefix.strip_prefix("~/") {
                 let home = self.popup.home.as_deref()?.to_str()?;
                 query.prefix = format!("{}/{prefix}", home.trim_end_matches('/'));
@@ -2087,6 +2116,13 @@ impl App {
         }
         let token = files::at_token(&text, self.editor.cursor_offset())?;
         let mut query = files::parse_query(&token.query, cwd, self.popup.home.as_deref());
+        if query
+            .prefix
+            .strip_prefix("~/")
+            .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return None;
+        }
         if let Some(launch) = launch {
             query.anchor(launch, self.popup.home.as_deref());
         }
@@ -2161,7 +2197,11 @@ impl App {
         };
         let end = token.end
             + usize::from(text.ends_with(' ') && editor.text().chars().nth(token.end) == Some(' '));
-        if self.project_prompt_root().is_some() {
+        if self.project_repository_field_active() {
+            self.project_repository_field_edit(|editor| {
+                editor.replace(token.start, end, &text, cursor)
+            });
+        } else if self.project_prompt_root().is_some() {
             self.project_draft_edit(|editor| editor.replace(token.start, end, &text, cursor));
         } else {
             self.editor.replace(token.start, end, &text, cursor);

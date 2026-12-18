@@ -561,6 +561,9 @@ impl Daemon {
         .await
         .map_err(ctx("workspace verification task"))?
         .map_err(|e| format!("agent workspace verification: {e}"))?;
+        if let Some((_, repository)) = self.bound_project(&rec.id)? {
+            self.require_bound_store(&repository, &current)?;
+        }
         Ok(Some((current, guard)))
     }
 
@@ -1133,6 +1136,7 @@ impl Daemon {
         parent_workspace: Option<&WorkspaceRecord>,
         requested_base: Option<&str>,
         source_permits: &mut Vec<crate::authority::Permit>,
+        bound: Option<&(AgentId, crate::workspace::ProjectRepository)>,
     ) -> Result<(WorkspaceRecord, tokio::sync::OwnedMutexGuard<()>)> {
         let (jj, cwd) = (self.cfg.jj.clone(), rec.spec.cwd.clone());
         let (cwd_root, cwd_store) = tokio::task::spawn_blocking(move || jj.location(&cwd))
@@ -1171,6 +1175,19 @@ impl Daemon {
         *source_permits = self
             .admit_creation_source(&source_root, rec.parent_id.as_ref())
             .await?;
+        if let Some((lead, repository)) = bound {
+            if rec.parent_id.as_ref() != Some(lead) && parent_in_store.is_none() {
+                return Err("bound project descendants must dispatch from a managed workspace in the project's repository".into());
+            }
+            self.require_bound_creation_source(
+                lead,
+                repository,
+                rec.parent_id.as_ref(),
+                &source_root,
+                &cwd_store,
+            )
+            .await?;
+        }
         let base_request = requested_base.unwrap_or(if parent_in_store.is_some() {
             "@"
         } else {
@@ -1246,6 +1263,10 @@ impl Daemon {
         } else {
             None
         };
+        let bound = match caller {
+            Some(caller) => self.bound_project(&caller.id)?,
+            None => None,
+        };
         match rec.spec.workspace.clone() {
             Some(WorkspaceReq::Isolated { base }) => {
                 let (workspace, repo_lock) = self
@@ -1254,12 +1275,16 @@ impl Daemon {
                         parent_workspace.as_ref(),
                         base.as_deref(),
                         source_permits,
+                        bound.as_ref(),
                     )
                     .await?;
                 Ok((Some(workspace), Some(repo_lock)))
             }
             Some(WorkspaceReq::Shared) => {
                 if let Some(workspace) = parent_workspace.as_ref() {
+                    if let Some((_, repository)) = &bound {
+                        self.require_bound_store(repository, workspace)?;
+                    }
                     rec.cwd = self
                         .map_cwd_into_workspace(&rec.spec.cwd, workspace)
                         .await?;
@@ -1278,6 +1303,9 @@ impl Daemon {
                     return Err(format!("workspace is {}", workspace.state));
                 }
                 self.can_join_workspace(caller, &workspace)?;
+                if let Some((_, repository)) = &bound {
+                    self.require_bound_store(repository, &workspace)?;
+                }
                 rec.cwd = self
                     .map_cwd_into_workspace(&rec.spec.cwd, &workspace)
                     .await?;
@@ -1443,13 +1471,22 @@ impl Daemon {
         // detect a symlink that lexically appears inside a managed workspace
         // but resolves outside it.
         let requested_cwd = crate::util::lexical_normalize(&spec.cwd);
-        if !requested_cwd.is_absolute() || !requested_cwd.is_dir() {
+        // The bound request must resolve as written, not as if `..` had
+        // been interpreted lexically before following symlinks.
+        let canonical_input = if let Some(lead) = parent.as_ref().filter(|_| from_planning_lead)
+            && self.reg.project_repository(&lead.id)?.is_some()
+        {
+            &spec.cwd
+        } else {
+            &requested_cwd
+        };
+        if !canonical_input.is_absolute() || !canonical_input.is_dir() {
             return Err(format!(
                 "cwd {} is not an absolute directory",
-                requested_cwd.display()
+                canonical_input.display()
             ));
         }
-        spec.cwd = std::fs::canonicalize(&requested_cwd).map_err(ctx("canonical cwd"))?;
+        spec.cwd = std::fs::canonicalize(canonical_input).map_err(ctx("canonical cwd"))?;
         self.reject_workspace_symlink_escape(&requested_cwd, &spec.cwd)?;
         let explicit_shared = matches!(spec.workspace, Some(WorkspaceReq::Shared));
         // The planning process is not an implementation loadout template.

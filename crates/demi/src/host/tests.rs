@@ -25,6 +25,86 @@ fn pre_dispatch_rejection_is_known_but_generic_daemon_refusal_is_not() {
 }
 
 #[test]
+fn project_repository_transport_never_downgrades_a_bound_create() {
+    use demi_tui::ReceiptTransport;
+
+    let tmp = socket_test_dir();
+    let paths = Paths {
+        runtime: tmp.path().join("rt"),
+        state: tmp.path().join("state"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir(&paths.runtime).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let peer = std::thread::spawn(move || {
+        for (advertised, expected) in [(false, None), (false, Some(false)), (true, Some(true))] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            let hello: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(hello["method"], "hello");
+            let mut capabilities = vec![AUTHORITY_CAPABILITY, LIGHTWEIGHT_PROJECTS_CAPABILITY];
+            if advertised {
+                capabilities.push(PROJECT_REPOSITORY_CAPABILITY);
+            }
+            writeln!(stream, "{}", json!({"jsonrpc":"2.0", "id":hello["id"], "result":{
+                "daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION, "capabilities":capabilities
+            }})).unwrap();
+            line.clear();
+            let length = reader.read_line(&mut line).unwrap();
+            let Some(bound) = expected else {
+                assert_eq!(
+                    length, 0,
+                    "must not send an unbound replacement request: {line}"
+                );
+                continue;
+            };
+            assert!(length > 0);
+            let create: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(create["method"], method::PROJECT_CREATE);
+            let mut params = json!({"directorId":"root", "operationId":"op", "text":"Discuss it"});
+            if bound {
+                params["repository"] = json!("/outside/repo with spaces");
+            }
+            assert_eq!(create["params"], params);
+            writeln!(
+                stream,
+                "{}",
+                json!({"jsonrpc":"2.0", "id":create["id"], "result":{
+                    "directorId":"root", "leadId":"lead", "operationId":"op", "name":"Discuss it"
+                }})
+            )
+            .unwrap();
+        }
+    });
+    let transport = TuiReceiptTransport(paths);
+    let bound = ProjectCreateParams {
+        director_id: "root".into(),
+        operation_id: "op".into(),
+        text: "Discuss it".into(),
+        model: None,
+        thinking: None,
+        repository: Some("/outside/repo with spaces".into()),
+    };
+    assert!(matches!(
+        transport.project_create(bound.clone()),
+        Err(OperationError::NotAttempted(reason)) if reason.contains("newer daemon")
+    ));
+    let unbound = ProjectCreateParams {
+        repository: None,
+        ..bound.clone()
+    };
+    assert_eq!(transport.project_create(unbound).unwrap().lead_id.0, "lead");
+    assert_eq!(transport.project_create(bound).unwrap().lead_id.0, "lead");
+    peer.join().unwrap();
+}
+
+#[test]
 fn invalid_foreground_attach_preserves_the_confirmed_handback() {
     use demi_tui::ActionJob;
 

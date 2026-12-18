@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 
 use demi_protocol::daemon::method::*;
-use demi_protocol::env::LIGHTWEIGHT_LEAD;
+use demi_protocol::env::{LIGHTWEIGHT_LEAD, PROJECT_REPOSITORY};
 use demi_protocol::envelope::format_agent_message;
 use demi_protocol::ids::AgentId;
 use serde_json::{Value, json};
@@ -44,6 +44,7 @@ if (cwd / '.jj').is_dir():
 temp = path.with_suffix('.tmp')
 temp.write_text(json.dumps(dict(cwd=str(cwd), argv=argv, base=base,
     marker=os.environ.get('DEMI_LIGHTWEIGHT_LEAD'), parent=os.environ.get('DEMI_PARENT_ID'),
+    repository=os.environ.get('DEMI_PROJECT_REPOSITORY'),
     mcp_snapshot=os.environ.get('PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT'))))
 temp.rename(path)
 os.execv(sys.argv[1], [sys.argv[1], 'scripted-pi', *argv])
@@ -61,6 +62,7 @@ fn world(config: &str) -> World {
         ),
         // Process launch, not inherited environment, grants planning mode.
         (LIGHTWEIGHT_LEAD.into(), "inherited-value".into()),
+        (PROJECT_REPOSITORY.into(), "inherited-value".into()),
         (
             "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT".into(),
             "inherited-value".into(),
@@ -622,6 +624,142 @@ fn assert_implementation(
     }
     assert!(!tools(&witness).contains("request_workspace"));
     path
+}
+
+#[test]
+fn repository_binding_survives_restart_and_refuses_a_replaced_source() {
+    const TEXT: &str = "  Discuss staged exports.  ";
+    const REPLY: &str = "No export work started.";
+    const IMPLEMENT: &str = "Implement the approved staged export.";
+    const DONE: &str = "Staged export implemented.";
+    const WORKSPACES: &str = "SELECT COUNT(*) FROM workspaces";
+    const VERSION: &str = "SELECT value FROM meta WHERE key='schema_version'";
+
+    let mut world = world("");
+    let repo = world.init_repo("source checkout", "seed.txt", "base\n", true);
+    let foreign = world.init_repo("foreign store", "seed.txt", "unrelated\n", true);
+    let linked = world.path("another checkout");
+    world.jj(
+        &repo,
+        &["workspace", "add", "-r", "main", linked.to_str().unwrap()],
+    );
+    let alias = world.path("chosen alias");
+    std::os::unix::fs::symlink(&linked, &alias).unwrap();
+    let source = linked.canonicalize().unwrap();
+    let subdirectory = linked.join("nested");
+    fs::create_dir(&subdirectory).unwrap();
+    fs::write(subdirectory.join("unsnapshotted"), "keep me\n").unwrap();
+    let linked_before = commit(&world, &linked, "@");
+    let main = commit(&world, &repo, "main");
+
+    let mut owner = world.client();
+    let director = ensure_director(&mut owner);
+    let base_marker = sql(&world, VERSION);
+    let mut params = create_params(&director, 30, TEXT);
+    for invalid in [
+        Path::new("relative"),
+        &world.path("missing"),
+        &world.path("missing/../another checkout"),
+        &subdirectory,
+    ] {
+        params["repository"] = json!(invalid);
+        let refused = reject(&mut owner, PROJECT_CREATE, params.clone());
+        assert_eq!(refused["noEffect"], "refused", "{refused}");
+        assert!(
+            owner
+                .ok(PROJECT_CREATE_STATUS, status_params(&director, 30))
+                .is_null()
+        );
+    }
+    assert_eq!(sql(&world, VERSION), base_marker);
+    assert_eq!(world.rows().len(), 1);
+    assert_eq!(sql(&world, WORKSPACES), json!([[0]]));
+
+    params["repository"] = json!(alias);
+    reject(
+        &mut world.agent_client(&director),
+        PROJECT_CREATE,
+        params.clone(),
+    );
+    let opening = hold(&world, TEXT, REPLY);
+    let receipt = owner.ok(PROJECT_CREATE, params.clone());
+    let lead = id(&receipt, "leadId");
+    let release = opening.wait_for_peer();
+    assert_eq!(model_inputs(&world, &lead, 1)[0]["message"], TEXT);
+    assert!(model_inputs(&world, &director, 1).is_empty());
+    let initial = launch(&world, &lead, 1);
+    assert_discussion(&initial, &director);
+    assert_eq!(initial["repository"], json!(source));
+    let director_env = launch(&world, &director, 1);
+    assert!(director_env["repository"].is_null() || director_env["repository"] == "");
+    let row = owner.row(&lead);
+    assert_eq!(row["projectRepository"], json!(source));
+    assert_ne!(row["cwd"], row["projectRepository"]);
+    assert!(row["workspaceId"].is_null());
+    assert_eq!(sql(&world, WORKSPACES), json!([[0]]));
+    assert_eq!(commit(&world, &linked, "@"), linked_before);
+    assert_ne!(sql(&world, VERSION), base_marker);
+
+    let mut planner = world.agent_client(&lead);
+    reject(
+        &mut planner,
+        AGENTS_SPAWN,
+        isolated(&repo, IMPLEMENT, "main"),
+    );
+    assert_eq!(sql(&world, WORKSPACES), json!([[0]]));
+    assert_eq!(commit(&world, &linked, "@"), linked_before);
+    world.expect_prompt(IMPLEMENT, DONE);
+    let worker = planner.id(AGENTS_SPAWN, isolated(&source, IMPLEMENT, "main"));
+    settled(&mut owner, &worker, 1, DONE);
+    let delivery = planner.ok(AGENTS_WAIT, json!({"ids":[worker], "timeoutMs":0}));
+    assert_eq!(delivery["deliveries"][0]["workerId"], worker);
+    let worker_row = owner.row(&worker);
+    let path = assert_implementation(&world, &worker_row, &source, &lead, &main);
+    let worker_env = launch(&world, &worker, 1);
+    assert!(worker_env["repository"].is_null() || worker_env["repository"] == "");
+    let mut implementer = world.agent_client(&worker);
+    reject(
+        &mut implementer,
+        AGENTS_SPAWN,
+        isolated(&foreign, IMPLEMENT, "main"),
+    );
+    let descendant = implementer.id(AGENTS_SPAWN, json!({"role":"worker", "cwd":path}));
+    assert_eq!(
+        owner.idle(&descendant)["workspaceId"],
+        worker_row["workspaceId"]
+    );
+    let mut managed = create_params(&director, 31, TEXT);
+    managed["repository"] = json!(path);
+    reject(&mut owner, PROJECT_CREATE, managed);
+    assert_eq!(world.rows().len(), 4);
+    assert!(subdirectory.join("unsnapshotted").is_file());
+    release.release();
+    settled(&mut owner, &lead, 1, REPLY);
+
+    // A durable receipt describes the original creation even after the
+    // chosen checkout disappears and another valid repository takes its path.
+    world.stop_daemon();
+    fs::rename(&linked, world.path("moved original checkout")).unwrap();
+    world.init_repo("../another checkout", "seed.txt", "replacement\n", true);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    assert_eq!(
+        owner.ok(PROJECT_CREATE_STATUS, status_params(&director, 30)),
+        receipt
+    );
+    assert_eq!(owner.ok(PROJECT_CREATE, params.clone()), receipt);
+    params["repository"] = json!(repo);
+    reject(&mut owner, PROJECT_CREATE, params);
+    assert_eq!(owner.row(&lead)["projectRepository"], json!(source));
+    let mut planner = world.agent_client(&lead);
+    reject(
+        &mut planner,
+        AGENTS_SPAWN,
+        isolated(&source, IMPLEMENT, "main"),
+    );
+    assert_eq!(sql(&world, WORKSPACES), json!([[1]]));
+    assert_eq!(world.rows().len(), 4);
+    assert!(!launch_receipt(&world, &lead, 2).exists());
 }
 
 #[test]

@@ -372,6 +372,10 @@ pub struct AgentRow {
     /// branch's coordination epoch or an authority grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lightweight_name_revision: Option<u64>,
+    /// Owner view of the immutable canonical source on a bound lightweight
+    /// lead. Historical intent, not current verification or a workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_repository: Option<String>,
     pub depth: u8,
     pub harness: HarnessId,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -154,10 +154,11 @@ async fn explicit_project_options_rechecked_on_admission_hold_exact_opening() {
         text: opening.text.clone(),
         model: Some("exact/model".into()),
         thinking: None,
+        repository: None,
     };
     let (created, _) = d
         .reg
-        .insert_lightweight_project(&p, &mut lead, &intent, None)
+        .insert_lightweight_project(&p, &mut lead, &intent, None, None)
         .unwrap();
     let cfg = &mut Arc::get_mut(&mut d).unwrap().cfg;
     cfg.harness = Arc::new(PiHarness {

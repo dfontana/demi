@@ -21,6 +21,9 @@ pub const HEADLESS: &str = "DEMI_HEADLESS";
 /// `1` for a restricted lightweight lead; empty for an ordinary launch.
 /// Demi derives it from the durable agent identity, not dispatched env.
 pub const LIGHTWEIGHT_LEAD: &str = "DEMI_LIGHTWEIGHT_LEAD";
+/// Immutable canonical source of the bound lightweight lead, otherwise unset.
+/// This is launch context, not evidence of a current workspace or grant.
+pub const PROJECT_REPOSITORY: &str = "DEMI_PROJECT_REPOSITORY";
 /// Writer generation for live headless panel registration; empty when attached.
 pub const PANEL_LAUNCH: &str = "DEMI_PANEL_LAUNCH";
 /// The agent's cache directory (DESIGN §4). A launch without one removes any
@@ -85,20 +88,19 @@ pub const STORAGE_ENV: &[&str] = &[
     TEMP,
 ];
 
-/// Reject new dispatch-time values for launch variables whose paths and
-/// lifetimes are controlled by Demi. The names are returned in the error, but
-/// never the caller-provided values.
+/// Reject new dispatch-time values for launch variables controlled by Demi.
+/// The names are returned in the error, but never the caller-provided values.
 pub fn validate_dispatch_env(env: &BTreeMap<String, String>) -> Result<(), String> {
     let names: Vec<_> = env
         .keys()
-        .filter(|name| STORAGE_ENV.contains(&name.as_str()))
+        .filter(|name| is_storage_env(name) || name.as_str() == PROJECT_REPOSITORY)
         .map(String::as_str)
         .collect();
     if names.is_empty() {
         Ok(())
     } else {
         Err(format!(
-            "dispatch env may not override Demi-managed storage variables: {}",
+            "dispatch env may not override Demi-managed variables: {}",
             names.join(", ")
         ))
     }
@@ -128,6 +130,11 @@ mod tests {
         assert!(error.contains("CARGO_BUILD_TARGET_DIR"));
         assert!(!error.contains("/private/build"));
         env.remove("CARGO_BUILD_TARGET_DIR");
+        env.insert(PROJECT_REPOSITORY.into(), "/spoof".into());
+        let error = validate_dispatch_env(&env).unwrap_err();
+        assert!(error.contains(PROJECT_REPOSITORY));
+        assert!(!error.contains("/spoof"));
+        env.remove(PROJECT_REPOSITORY);
         assert_eq!(validate_dispatch_env(&env), Ok(()));
     }
 }

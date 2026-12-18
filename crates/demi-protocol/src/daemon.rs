@@ -223,6 +223,7 @@ macro_rules! notifications {
         /// Server push after `events.subscribe`, or claims for a bridge.
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
         #[serde(tag = "method", content = "params")]
+        #[allow(clippy::large_enum_variant, reason = "keep frequently emitted agent rows inline")]
         pub enum Notification {
             $($(#[$doc])* #[serde(rename = $wire)] $variant $(($payload))?,)*
         }

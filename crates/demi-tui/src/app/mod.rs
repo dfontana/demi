@@ -2217,7 +2217,10 @@ impl App {
         project: bool,
     ) -> Style {
         let (editor, focus, active) = if project {
-            let (editor, _) = self.project_draft_editor().expect("editable project draft");
+            let (editor, _) = self
+                .project_repository_field_editor()
+                .or_else(|| self.project_draft_editor())
+                .expect("editable project draft");
             (editor, Focus::Input, self.input_owner() == InputOwner::Desk)
         } else {
             (&self.editor, self.focus, self.composer_owns_input())
@@ -2242,6 +2245,7 @@ impl App {
         let top = self.hit_rects.transcript_inner.y;
         let height = POPUP_ROWS.min(usize::from(input.y.saturating_sub(top).saturating_sub(2)));
         let project = self.project_prompt_root().is_some();
+        let repository = self.project_repository_field_active();
         let mut selectable = true;
         let (title, rows, fallback) = if !project
             && self.popup.deferred_slash.as_ref().is_some_and(|draft| {
@@ -2268,11 +2272,17 @@ impl App {
         } else if let Some((_, query, state)) = self.at_matches() {
             let title = match &state {
                 AtState::Ready(matches) if !matches.is_empty() => {
-                    " Files · ↑/↓ choose · tab/enter insert · esc close "
+                    if repository {
+                        " Paths · ↑/↓ choose · Tab inserts "
+                    } else {
+                        " Files · ↑/↓ choose · tab/enter insert · esc close "
+                    }
                 }
                 _ => {
                     selectable = false;
-                    if project && matches!(state, AtState::Loading) {
+                    if repository {
+                        " Paths · Esc cancels picker "
+                    } else if project && matches!(state, AtState::Loading) {
                         " Files · listing · Esc closes "
                     } else {
                         " Files · Enter as typed · esc close "
@@ -2281,7 +2291,9 @@ impl App {
             };
             let (rows, fallback) = match state {
                 AtState::Loading => {
-                    let text = if self.path_tab_waiting() {
+                    let text = if repository {
+                        "Listing paths…"
+                    } else if self.path_tab_waiting() {
                         "No path yet · listing files…"
                     } else if project {
                         "Listing files… · Esc to send as typed"
@@ -2306,14 +2318,21 @@ impl App {
                         } else {
                             Style::default()
                         };
-                        Line::styled(
+                        let path = if repository {
+                            // Preserve the distinguishing checkout name; the
+                            // match and insertion still use the full path.
+                            inbox::compact_tail(
+                                &format!("{}{}", query.prefix, entry.path),
+                                usize::from(input.width.saturating_sub(4)),
+                            )
+                        } else {
                             format!(
-                                " {}{} ",
+                                "{}{}",
                                 board::safe_inline(&query.prefix),
                                 board::safe_inline(&entry.path)
-                            ),
-                            style,
-                        )
+                            )
+                        };
+                        Line::styled(format!(" {path} "), style)
                     }),
                     if project {
                         Line::styled("Files hidden · resize or Esc", theme::ATTENTION)

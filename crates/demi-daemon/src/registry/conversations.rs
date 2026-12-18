@@ -121,8 +121,11 @@ pub(super) fn archived_through(c: &Connection, id: &AgentId) -> rusqlite::Result
 
 fn migrated(c: &Connection) -> rusqlite::Result<bool> {
     c.query_row(
-        "SELECT value=?1 FROM meta WHERE key='schema_version'",
-        [SCHEMA_VERSION],
+        "SELECT value IN (?1,?2) FROM meta WHERE key='schema_version'",
+        [
+            SCHEMA_VERSION,
+            lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION,
+        ],
         |r| r.get(0),
     )
 }
@@ -418,7 +421,10 @@ impl Registry {
             if !upgraded {
                 tx.execute_batch(DDL)?;
                 topics::migrate_rotation_fence(tx)?;
-                tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version'", [SCHEMA_VERSION])?;
+                tx.execute(
+                    "UPDATE meta SET value=CASE value WHEN ?1 THEN ?2 ELSE ?3 END WHERE key='schema_version'",
+                    [lightweight::REPOSITORY_SCHEMA_VERSION, lightweight::REPOSITORY_ROTATION_SCHEMA_VERSION, SCHEMA_VERSION],
+                )?;
             }
             if tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM agents WHERE session_ref=?1

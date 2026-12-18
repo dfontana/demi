@@ -12,7 +12,11 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{AgentRecord, Registry, TxError, from_json, now_epoch_ms, to_json};
-use crate::{admission::LaunchIntent, util::Result};
+use crate::{
+    admission::LaunchIntent,
+    util::Result,
+    workspace::{BoardStore, ProjectRepository},
+};
 
 #[cfg(test)]
 mod tests;
@@ -21,6 +25,10 @@ pub(super) const SCHEMA_VERSION: &str = "4";
 // Older daemons must not relaunch a configured lead without checking its
 // exact model selection. Advance only when an override commits.
 pub(super) const OPTIONS_SCHEMA_VERSION: &str = "5";
+// Binding and rotation each keep the original registry readable by older
+// daemons until their first use. Once used, never lower either fence.
+pub(super) const REPOSITORY_SCHEMA_VERSION: &str = "7";
+pub(super) const REPOSITORY_ROTATION_SCHEMA_VERSION: &str = "8";
 pub(crate) const MAX_NAME_BYTES: usize = 160;
 const MAX_AUTO_NAME_COLUMNS: usize = 48;
 
@@ -45,6 +53,14 @@ CREATE TABLE IF NOT EXISTS lightweight_create_options(
     model TEXT,
     thinking TEXT,
     CHECK (model IS NOT NULL OR thinking IS NOT NULL)
+);
+CREATE TABLE IF NOT EXISTS lightweight_create_repositories(
+    operation_id TEXT PRIMARY KEY NOT NULL REFERENCES lightweight_creates(operation_id),
+    requested_source TEXT NOT NULL,
+    source TEXT NOT NULL,
+    store_root TEXT NOT NULL,
+    device INTEGER NOT NULL,
+    inode INTEGER NOT NULL
 );
 ";
 
@@ -142,12 +158,14 @@ struct CreateReceipt {
     digest: String,
     model: Option<String>,
     thinking: Option<String>,
+    requested_repository: Option<String>,
 }
 
 fn receipt_on(c: &Connection, operation_id: &str) -> rusqlite::Result<Option<CreateReceipt>> {
     c.query_row(
-        "SELECT c.director_id,c.lead_id,c.name,c.intent_digest,o.model,o.thinking
+        "SELECT c.director_id,c.lead_id,c.name,c.intent_digest,o.model,o.thinking,r.requested_source
          FROM lightweight_creates c LEFT JOIN lightweight_create_options o USING(operation_id)
+         LEFT JOIN lightweight_create_repositories r USING(operation_id)
          WHERE c.operation_id=?1",
         [operation_id],
         |r| {
@@ -161,6 +179,7 @@ fn receipt_on(c: &Connection, operation_id: &str) -> rusqlite::Result<Option<Cre
                 digest: r.get(3)?,
                 model: r.get(4)?,
                 thinking: r.get(5)?,
+                requested_repository: r.get(6)?,
             })
         },
     )
@@ -179,6 +198,7 @@ fn replay_on(
         || receipt.digest != digest
         || receipt.model != p.model
         || receipt.thinking != p.thinking
+        || receipt.requested_repository != p.repository
     {
         return Err("project create operation belongs to a different intent".into());
     }
@@ -206,6 +226,31 @@ impl Registry {
             Ok(receipt_on(c, &p.operation_id)?
                 .map(|receipt| receipt.created)
                 .filter(|receipt| receipt.director_id == p.director_id))
+        })
+    }
+
+    /// Look up the verified registration for a live lightweight lead only.
+    /// The receipt keeps this evidence after removal, but cannot bind a
+    /// nonexistent agent or mark an ordinary descendant as a lead.
+    pub(crate) fn project_repository(&self, lead: &AgentId) -> Result<Option<ProjectRepository>> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT r.source,r.store_root,r.device,r.inode
+                 FROM lightweight_leads l JOIN lightweight_creates c USING(lead_id)
+                 JOIN lightweight_create_repositories r USING(operation_id) WHERE l.lead_id=?1",
+                [&lead.0],
+                |r| {
+                    Ok(ProjectRepository {
+                        source: r.get(0)?,
+                        store: BoardStore {
+                            root: r.get(1)?,
+                            device: r.get(2)?,
+                            inode: r.get(3)?,
+                        },
+                    })
+                },
+            )
+            .optional()
         })
     }
 
@@ -269,6 +314,7 @@ impl Registry {
         lead: &mut AgentRecord,
         intent: &LaunchIntent,
         max_depth: Option<u8>,
+        repository: Option<&ProjectRepository>,
     ) -> Write<(ProjectCreated, bool)> {
         // Do not copy the owner prompt into operation metadata. It lives in
         // the normal queue/session; the digest only tests exact intent reuse.
@@ -276,6 +322,9 @@ impl Registry {
         self.transaction(|tx| {
             if let Some(receipt) = replay_on(tx, p, &digest)? {
                 return Ok((receipt, false));
+            }
+            if p.repository.is_some() != repository.is_some() {
+                return Err("project repository has no matching verified source".into());
             }
             let root = tx.query_row("SELECT * FROM agents WHERE id=?1", [&p.director_id.0], AgentRecord::from_row).optional()?;
             let root = root.filter(|a| a.is_root_director() && a.depth == 0)
@@ -298,6 +347,19 @@ impl Registry {
             tx.execute("INSERT INTO lightweight_creates(operation_id,director_id,lead_id,intent_digest,name) VALUES(?1,?2,?3,?4,?5)", params![p.operation_id, p.director_id.0, lead.id.0, digest, name])?;
             if p.model.is_some() || p.thinking.is_some() {
                 tx.execute("INSERT INTO lightweight_create_options(operation_id,model,thinking) VALUES(?1,?2,?3)", params![p.operation_id, p.model, p.thinking])?;
+            }
+            if let Some(repo) = repository {
+                tx.execute(
+                    "INSERT INTO lightweight_create_repositories(operation_id,requested_source,source,store_root,device,inode)
+                    VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![p.operation_id, p.repository, repo.source, repo.store.root, repo.store.device, repo.store.inode],
+                )?;
+                tx.execute(
+                    "UPDATE meta SET value=CASE value WHEN ?1 THEN ?2 ELSE ?3 END
+                     WHERE key='schema_version' AND value NOT IN (?2,?3)",
+                    [super::conversations::SCHEMA_VERSION, REPOSITORY_ROTATION_SCHEMA_VERSION, REPOSITORY_SCHEMA_VERSION],
+                )?;
+            } else if p.model.is_some() || p.thinking.is_some() {
                 tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value IN (?2,?3,?4)", params![OPTIONS_SCHEMA_VERSION, super::SCHEMA_VERSION, super::authority::SCHEMA_VERSION, SCHEMA_VERSION])?;
             } else {
                 tx.execute("UPDATE meta SET value=?1 WHERE key='schema_version' AND value IN (?2,?3)", params![SCHEMA_VERSION, super::SCHEMA_VERSION, super::authority::SCHEMA_VERSION])?;
