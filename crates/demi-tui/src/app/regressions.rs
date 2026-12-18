@@ -2413,16 +2413,13 @@ fn clipped_selected_compact_failure_keeps_one_issue_but_a_subtree_keeps_its_summ
             send_error: None,
         })
         .unwrap();
+        app.agents[0].name = "Export validation".into();
         let subtree = chord == " tc";
         if subtree {
             app.agents
                 .push(tree_agent("child", "Child", Some("agent-a")));
         }
         type_text(&mut app, chord);
-        if subtree {
-            screen(&mut app, 40, 22);
-            app.key(code(CrosstermKeyCode::Enter));
-        }
         let Some(Work::Tree(job)) = app.pending.take() else {
             panic!("expected compact command");
         };
@@ -2450,6 +2447,19 @@ fn clipped_selected_compact_failure_keeps_one_issue_but_a_subtree_keeps_its_summ
             details.contains(count) && details.contains("deliberate"),
             "{chord} {banner}\n{details}"
         );
+        if subtree {
+            app.key(code(CrosstermKeyCode::Tab));
+            let summary = screen(&mut app, 120, 22);
+            assert!(
+                summary.contains("2/2")
+                    && summary.contains("1 of 2")
+                    && summary.contains("1 refused")
+                    && summary.contains("deliberate batch refusal"),
+                "{summary}"
+            );
+        } else {
+            assert!(app.notice_text().starts_with("Compact Export validation "));
+        }
     }
 }
 

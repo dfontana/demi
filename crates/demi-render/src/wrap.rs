@@ -242,14 +242,18 @@ fn truncate_measured(
     }
     let (text, styles) = flatten(&line);
     let glyphs = glyphs(&text, &styles, &[]);
-    let total: usize = glyphs.iter().map(|(g, ..)| measure(g)).sum();
-    let clipped = total > width || glyphs.iter().any(|&(g, ..)| g == "\n");
+    let first = glyphs
+        .split(|(g, ..)| *g == "\n")
+        .next()
+        .unwrap_or_default();
+    let clipped = first.len() != glyphs.len()
+        || first.iter().map(|(g, ..)| measure(g)).sum::<usize>() > width;
     let limit = width.saturating_sub(usize::from(clipped));
     let mut used = 0;
     let mut spans = Vec::new();
-    for (g, style, _) in glyphs {
+    for &(g, style, _) in first {
         let cells = measure(g);
-        if g == "\n" || used + cells > limit {
+        if used + cells > limit {
             break;
         }
         used += cells;

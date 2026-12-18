@@ -79,6 +79,9 @@ fn graphemes_survive_wrap_truncation_and_style_boundaries() {
     );
     physical(&crate::wrap::wrap_line(Line::from("界界"), 1), 1);
     assert_eq!(crate::wrap::truncate(Line::from("x"), 0).width(), 0);
+    let (preview, cells, clipped) = crate::wrap::truncate_cells(Line::from(Span::raw("a\nb")), 4);
+    assert_eq!(plain(&[preview]), "a…");
+    assert_eq!((cells, clipped), (2, true));
 }
 
 #[test]

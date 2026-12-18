@@ -1,6 +1,6 @@
 {
   "title": "Start a topic",
-  "caption": "From the project overview, n opens a blank project topic with Demi. Type immediately; this example shows the first message ready to send, not a title field.",
+  "caption": "From the project overview, Space p n opens a blank project topic with Demi. Type immediately; this example shows the first message ready to send, not a title field.",
   "note": "Opening does not save a topic. Esc returns to Normal and keeps the draft; press Esc twice more to get back to Atlas overview. The first accepted message supplies the title.",
   "pair": "",
   "actions": [

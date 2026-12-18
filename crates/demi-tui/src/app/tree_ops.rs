@@ -516,6 +516,13 @@ impl App {
             }
         }
         if finished && let Some(mut run) = self.tree_run.take() {
+            let failed = run.not_attempted + run.refused + run.unconfirmed;
+            // The selected agent's failure already has a complete linked
+            // banner. Don't replace it with a second, batch-style receipt.
+            if run.scope == TreeScope::Selected && failed != 0 {
+                self.dirty = true;
+                return;
+            }
             let outcome = if run.operation == TreeOperation::Interrupt {
                 "requested"
             } else {
@@ -546,7 +553,6 @@ impl App {
             if run.not_attempted != 0 {
                 summary.push_str(&format!(", {} not attempted", run.not_attempted));
             }
-            let failed = run.not_attempted + run.refused + run.unconfirmed;
             if run.refused + run.unconfirmed != 0 {
                 summary.push_str(&format!(
                     ", {} refused, {} not confirmed",
@@ -592,11 +598,6 @@ impl App {
                 );
             }
             self.notice_detail(severity, summary, run.detail.join("\n"));
-            // A selected failure already has its own Issue or Check above.
-            // A subtree summary is a separate receipt for the whole batch.
-            if run.scope == TreeScope::Selected && failed != 0 {
-                self.link_notice_to_latest_issue();
-            }
         }
         self.dirty = true;
     }

@@ -1,7 +1,7 @@
 {
   "title": "Rename project",
   "caption": "Rename the label without changing Atlas’s identity, session or handler.",
-  "note": "Use r on the project row or in its Overview. If another client has renamed it, reopen the form and review the current name.",
+  "note": "Use r on the top-level Desk project row or Space p r in its Overview. If another client has renamed it, reopen the form and review the current name.",
   "pair": "",
   "actions": [
     [
