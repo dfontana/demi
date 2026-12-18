@@ -396,6 +396,15 @@ impl App {
 
     pub(in crate::app) fn begin_desk_update_frame(&mut self) {
         // The frame may not draw the Desk at all (e.g. a full-screen modal).
+        if self
+            .desk
+            .press
+            .as_ref()
+            .is_some_and(|hit| matches!(hit.action, Action::Disclosure { .. }))
+            && self.input_owner() != InputOwner::Desk
+        {
+            self.desk.press = None;
+        }
         self.desk
             .hits
             .retain(|hit| !matches!(hit.action, Action::Acknowledge(..)));

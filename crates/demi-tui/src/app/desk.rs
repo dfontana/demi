@@ -91,7 +91,7 @@ struct Row {
 struct CompactRow {
     /// For each visible edge from the lead: is there a later sibling?
     branch: Vec<bool>,
-    disclosure: &'static str,
+    disclosure: Disclosure,
     handler: Option<HandlerBadge>,
     draft: bool,
     held: bool,
@@ -102,6 +102,27 @@ struct CompactRow {
     /// Selected producer's process/turn context, separate from the cues below.
     work_detail: Option<WorkSelection>,
     wrap_cue: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+enum Disclosure {
+    #[default]
+    Hidden,
+    Blank,
+    Branch {
+        expanded: bool,
+    },
+}
+
+impl Disclosure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Hidden => "",
+            Self::Blank => "  ",
+            Self::Branch { expanded: true } => "▾ ",
+            Self::Branch { expanded: false } => "▸ ",
+        }
+    }
 }
 
 enum HandlerBadge {
@@ -154,6 +175,11 @@ struct Hit {
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
     Row(RowId),
+    Disclosure {
+        lead: AgentId,
+        expand: bool,
+        capacity: usize,
+    },
     Back,
     Lead(AgentId),
     Handoff(AgentId, HandoffAction),
@@ -772,13 +798,13 @@ impl App {
             }
             let name = self.desk_agent_label(&row.id, 24);
             let disclosure = if choose || shelf {
-                ""
+                Disclosure::Hidden
             } else if !last_child.contains_key(&lead) {
-                "  "
-            } else if self.desk.expanded.contains(&lead) {
-                "▾ "
+                Disclosure::Blank
             } else {
-                "▸ "
+                Disclosure::Branch {
+                    expanded: self.desk.expanded.contains(&lead),
+                }
             };
             let needs = self.desk_branch_needs_owner(root, &lead);
             let update = self.desk_latest_update(&lead);
@@ -1172,9 +1198,51 @@ impl App {
         }
     }
 
+    fn activate_desk_disclosure(&mut self, lead: AgentId, expand: bool, capacity: usize) {
+        // The registry may change between paint and release. Require the same
+        // main Desk lead, with a branch still in the state the owner pressed.
+        if self.desk.page() != Some(&Page::Projects) {
+            return;
+        }
+        let Some(index) = self.desk_rows().into_iter().position(|row| {
+            matches!(&row.id, RowId::Lead(id) if *id == lead)
+                && matches!(row.compact.map(|row| row.disclosure),
+                    Some(Disclosure::Branch { expanded }) if expanded != expand)
+        }) else {
+            return;
+        };
+        if expand {
+            self.desk.expanded.insert(lead.clone());
+            // If the later highlight would scroll the just-opened branch
+            // entirely off screen, anchor the Desk to the clicked lead.
+            if self
+                .desk_rows()
+                .iter()
+                .skip(index + capacity)
+                .any(|row| Some(&row.id) == self.desk.selected())
+            {
+                self.desk.select(Some(RowId::Lead(lead)));
+            }
+        } else {
+            self.desk.expanded.remove(&lead);
+            // Keep the highlight unless it would be hidden by this collapse.
+            if let (Some(RowId::Chat(id)), Some(root)) = (self.desk.selected(), &self.desk.root)
+                && self.project_lead_for(root, id).as_ref() == Some(&lead)
+            {
+                self.desk.select(Some(RowId::Lead(lead)));
+            }
+        }
+        self.invalidate_desk_paint();
+    }
+
     fn activate_desk_action(&mut self, action: Action) {
         match action {
             Action::Row(id) => self.activate_desk_row(id),
+            Action::Disclosure {
+                lead,
+                expand,
+                capacity,
+            } => self.activate_desk_disclosure(lead, expand, capacity),
             Action::Back => self.desk_back(),
             Action::Lead(lead) if self.desk_context_target().as_ref() == Some(&lead) => {
                 self.look_at_project_lead()
@@ -1371,7 +1439,9 @@ impl App {
             .cloned();
         match kind {
             MouseEventKind::Down(MouseButton::Left) => self.desk.press = hit,
-            MouseEventKind::Drag(MouseButton::Left) => self.desk.press = None,
+            MouseEventKind::Drag(MouseButton::Left)
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => self.desk.press = None,
             MouseEventKind::Up(MouseButton::Left) => {
                 if let Some(hit) = self
                     .desk
@@ -1784,7 +1854,7 @@ impl App {
             self.desk.selection_visible |= selected;
             let head = Rect::new(at.x, at.y, at.width, 1);
             if let Some(compact) = &row.compact {
-                self.draw_compact_desk_row(frame, head, row, compact, selected);
+                self.draw_compact_desk_row(frame, head, row, compact, selected, capacity);
             } else {
                 let title = format!("{} {}", if selected { "›" } else { " " }, row.title);
                 let (line, _) = desk_columns(head.width, &title, &row.right, row.right_style);
@@ -1873,12 +1943,13 @@ impl App {
     }
 
     fn draw_compact_desk_row(
-        &self,
+        &mut self,
         frame: &mut Frame<'_>,
         area: Rect,
         row: &Row,
         compact: &CompactRow,
         selected: bool,
+        capacity: usize,
     ) {
         let width = usize::from(area.width);
         let right = if row.right.width() <= width / 2 {
@@ -1900,7 +1971,8 @@ impl App {
                 .min(width / 4),
         );
         let branch = format!("{indent}{branch}");
-        let room = room.saturating_sub(branch.width() + compact.disclosure.width());
+        let disclosure = compact.disclosure.label();
+        let room = room.saturating_sub(branch.width() + disclosure.width());
         let mut spare = room.saturating_sub(title_floor);
         let mut cues = String::new();
         for (on, symbol) in [(compact.draft, '✎'), (compact.held, '⏸')] {
@@ -1965,10 +2037,11 @@ impl App {
         } else {
             Style::default()
         };
+        let disclosure_column = marker.width() + branch.width();
         let line = Line::from(vec![
             Span::styled(marker, theme::OWNER),
             Span::styled(branch, theme::MUTED),
-            Span::styled(compact.disclosure, theme::ACCENT),
+            Span::styled(disclosure, theme::ACCENT),
             Span::styled(name, identity),
             Span::styled(handler, handler_style),
             Span::styled(cues, theme::MUTED),
@@ -1977,6 +2050,23 @@ impl App {
             Span::styled(right.to_owned(), row.right_style),
         ]);
         draw_desk_note(frame, area, line);
+        if let (RowId::Lead(lead), Disclosure::Branch { expanded }) = (&row.id, compact.disclosure)
+            && disclosure_column < width
+        {
+            let x = area.x + disclosure_column as u16;
+            // Precede the row hit, but claim only the painted glyph, not its
+            // space padding or a truncation ellipsis on a tiny terminal.
+            if frame.buffer_mut()[(x, area.y)].symbol() == disclosure.trim_end() {
+                self.desk.hits.push(Hit {
+                    area: Rect::new(x, area.y, 1, 1),
+                    action: Action::Disclosure {
+                        lead: lead.clone(),
+                        expand: !expanded,
+                        capacity,
+                    },
+                });
+            }
+        }
     }
 
     /// Two columns with deterministic clipping. Keep an important right

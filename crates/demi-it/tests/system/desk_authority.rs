@@ -48,6 +48,184 @@ fn selected_desk_row(tui: &TuiPty) -> Option<String> {
         .find(|row| row.starts_with('›'))
 }
 
+#[test]
+fn desk_triangle_toggles_only_the_painted_branch_and_preserves_the_chat() {
+    use unicode_width::UnicodeWidthStr;
+
+    const WORKER: &str = "Export worker";
+    const NESTED: &str = "Schema worker";
+    const PLANNING: &str = "Cedar planning";
+    const GENERAL_DRAFT: &str = "Keep this draft in General";
+
+    let (world, mut owner, director) = setup();
+    let lead = spawn_lead(&world, &director, LEAD, None);
+    owner.idle(&lead);
+    let worker = spawn_lead(&world, &lead, WORKER, None);
+    owner.idle(&worker);
+    let nested = spawn_lead(&world, &worker, NESTED, None);
+    owner.idle(&nested);
+    world.expect_prompt(PLANNING, "Planning ready.");
+    let planning = owner.ok(
+        "project.create",
+        json!({"directorId":director,"operationId":"01M9TH7A28JVDZ30P89K9R0001","text":PLANNING}),
+    );
+    let planning_id = planning["leadId"].as_str().unwrap();
+    owner.idle(planning_id);
+    let repo = world.init_repo("cedar", "seed.txt", "fixture base\n", true);
+    let task = "Prepare Cedar implementation";
+    let reply = "Implementation ready.";
+    let settlement = world.pi_gate(reply);
+    let mut exchange = pi_text_exchange(task, reply);
+    exchange["emit"]
+        .as_array_mut()
+        .unwrap()
+        .insert(3, json!({"wait":settlement.path()}));
+    world.expect_case("worker", vec![exchange]);
+    let implementer = world.agent_client(planning_id).id(
+        "agents.spawn",
+        json!({"role":"worker","cwd":repo,"task":task,"workspace":{"kind":"isolated","base":"main"}}),
+    );
+    let implementation_row = owner.row(&implementer);
+    let implementation = implementation_row["name"].as_str().unwrap();
+    let mut result = pi_text_exchange(
+        &format!(
+            "<agent-result id=\"{implementer}\" name=\"{implementation}\" turn=\"1\" status=\"done\">\n{reply}\n</agent-result>"
+        ),
+        "Implementation noted.",
+    );
+    result["expect"]["streamingBehavior"] = json!("followUp");
+    world.expect_case("worker", vec![result]);
+    settlement.release();
+    owner.idle(&implementer);
+    assert!(wait(|| {
+        owner.ok("agents.result", json!({"id":planning_id}))["text"] == "Implementation noted."
+    }));
+
+    let arrow = |tui: &TuiPty, marker: char, lead: &str| {
+        let pattern = format!("{marker} {lead} ");
+        tui.screen_rows()
+            .iter()
+            .enumerate()
+            .find_map(|(row, line)| {
+                line.find(&pattern)
+                    .map(|i| (line[..i].width() + 1, row + 1))
+            })
+    };
+    let mouse = |code, x, y, suffix| format!("\x1b[<{code};{x};{y}{suffix}");
+    let click = |tui: &mut TuiPty, x, y| {
+        tui.send(format!("{}{}", mouse(0, x, y, 'M'), mouse(0, x, y, 'm')).as_bytes());
+    };
+    let selected =
+        |tui: &TuiPty, label: &str| selected_desk_row(tui).is_some_and(|row| row.contains(label));
+
+    for (columns, rows) in [(120, 24), (54, 28), (40, 22)] {
+        let mut tui = TuiPty::spawn(&world, rows, columns, &[("TERM", "xterm-256color")]);
+        show(&mut tui, "To director");
+        tui.key(b"i");
+        tui.paste(GENERAL_DRAFT.as_bytes());
+        show(&mut tui, GENERAL_DRAFT);
+        tui.key(ESC);
+        tui.key(b" w");
+        tui.wait_for("both collapsed projects on the Desk", WAIT, |t| {
+            selected(t, "General")
+                && arrow(t, '▸', LEAD).is_some()
+                && arrow(t, '▸', PLANNING).is_some()
+        });
+        let (x, y) = arrow(&tui, '▸', LEAD).unwrap();
+        click(&mut tui, x + 2, y);
+        tui.wait_for("an unselected row body highlights the lead", WAIT, |t| {
+            selected(t, LEAD) && !t.shown("/ Overview")
+        });
+        let expanded =
+            |t: &TuiPty| arrow(t, '▾', LEAD).is_some() && t.shown(WORKER) && t.shown(NESTED);
+        let collapsed =
+            |t: &TuiPty| arrow(t, '▸', LEAD).is_some() && !t.shown(WORKER) && !t.shown(NESTED);
+        tui.send(b"\x1b[C");
+        tui.wait_for("Right opens the full nested branch", WAIT, expanded);
+        tui.send(b"\x1b[D");
+        tui.wait_for("Left closes the full nested branch", WAIT, collapsed);
+
+        let (x, y) = arrow(&tui, '▸', LEAD).unwrap();
+        tui.key(
+            format!(
+                "{}{}{}",
+                mouse(0, x, y, 'M'),
+                mouse(32, x + 1, y, 'M'),
+                mouse(0, x, y, 'm')
+            )
+            .as_bytes(),
+        );
+        assert!(collapsed(&tui) && selected(&tui, LEAD));
+        click(&mut tui, x, y);
+        tui.wait_for(
+            "the highlighted Atlas triangle opens its branch",
+            WAIT,
+            |t| selected(t, LEAD) && expanded(t),
+        );
+        let (x, y) = arrow(&tui, '▾', LEAD).unwrap();
+        click(&mut tui, x, y);
+        tui.wait_for(
+            "the highlighted Atlas triangle closes its branch",
+            WAIT,
+            |t| selected(t, LEAD) && collapsed(t),
+        );
+
+        let (x, y) = arrow(&tui, '▸', LEAD).unwrap();
+        tui.send(mouse(0, x, y, 'M').as_bytes());
+        tui.send(mouse(65, x, y, 'M').as_bytes());
+        tui.wait_for("wheel changes the highlight during the press", WAIT, |t| {
+            selected(t, PLANNING)
+        });
+        tui.key(mouse(0, x, y, 'm').as_bytes());
+        assert!(collapsed(&tui) && selected(&tui, PLANNING));
+
+        // Leave the lightweight row highlighted while clicking Atlas's arrow.
+        let (x, y) = arrow(&tui, '▸', LEAD).unwrap();
+        click(&mut tui, x, y);
+        tui.wait_for(
+            "the regular disclosure opens only Atlas's branch",
+            WAIT,
+            |t| {
+                t.shown("Project desk")
+                    && selected(t, PLANNING)
+                    && expanded(t)
+                    && !t.shown(implementation)
+            },
+        );
+        let (x, y) = arrow(&tui, '▾', LEAD).unwrap();
+        click(&mut tui, x, y);
+        tui.wait_for("the regular disclosure closes Atlas's branch", WAIT, |t| {
+            selected(t, PLANNING) && collapsed(t)
+        });
+        let (x, y) = arrow(&tui, '▸', PLANNING).unwrap();
+        click(&mut tui, x, y);
+        tui.wait_for(
+            "the highlighted lightweight lead expands without opening Overview",
+            WAIT,
+            |t| {
+                selected(t, PLANNING)
+                    && arrow(t, '▾', PLANNING).is_some()
+                    && t.shown(implementation)
+                    && collapsed(t)
+            },
+        );
+        let (x, y) = arrow(&tui, '▾', PLANNING).unwrap();
+        click(&mut tui, x, y);
+        tui.wait_for("the lightweight lead collapses", WAIT, |t| {
+            selected(t, PLANNING) && arrow(t, '▸', PLANNING).is_some() && !t.shown(implementation)
+        });
+        click(&mut tui, x + 2, y);
+        show(&mut tui, "Cedar planning / Overview");
+        tui.key(ESC);
+        show(&mut tui, "Project desk");
+        tui.key(ESC);
+        tui.wait_for("back in the same General chat and draft", WAIT, |t| {
+            !t.shown("Project desk") && t.shown("To director") && t.shown(GENERAL_DRAFT)
+        });
+    }
+    assert!(model_inputs(&world, &director, 1).is_empty());
+}
+
 fn paint_toggle_target(tui: &mut TuiPty, action: &str, project: &str) {
     tui.key(b" ");
     tui.wait_for("painted explicit leader prefix", WAIT, |t| {

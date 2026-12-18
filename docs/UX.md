@@ -125,6 +125,20 @@ Keep screen-specific feedback scoped to that screen.
 > The frame, heading and footer should stand apart from the background; `Space`
 > should open its usual menu and backing out should return to the same task.
 
+> **Prefer** clicking or tapping the visible `▸` or `▾` to expand or collapse
+> the lead's entire branch in place.
+>
+> **Where this applies** Lead rows in the main Project Desk, including
+> lightweight projects. The row body still selects the lead or opens its Overview.
+>
+> **Why** Reading the worker tree is separate from opening the project or
+> changing where a chat draft goes.
+>
+> **How to check it** Tap the triangle on a selected and an unselected lead.
+> Compare the branch with Right/Left: nested workers appear or disappear, the
+> Desk stays open, and the chat and its draft stay unchanged. A drag or release
+> after scrolling is not a tap.
+
 > **Prefer** opening the published review directly when the owner taps an
 > opted-in artifact phone notification.
 >

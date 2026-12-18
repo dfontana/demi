@@ -383,6 +383,142 @@ fn overview_separates_project_context_from_fully_painted_actions() {
 }
 
 #[test]
+fn compact_desk_disclosure_tracks_scroll_and_ignores_stale_releases() {
+    use MouseEventKind::{Down, Up};
+    let left = MouseButton::Left;
+    let mut app = populated();
+    let lead = AgentId::from("lead-a");
+    for i in 0..20 {
+        app.agents.push(child(&format!("filler-{i}"), "director"));
+    }
+    app.agents.push(child("deep", "worker"));
+    app.open_project_desk();
+    let unscrolled = paint(&mut app, 40, 16);
+    assert!(!unscrolled.contains("lead-a"), "{unscrolled}");
+    app.desk.select(Some(RowId::Lead(lead.clone())));
+    let triangle = |view: &str, marker: char| {
+        let pattern = format!("{marker} lead-a");
+        view.lines()
+            .enumerate()
+            .find_map(|(y, line)| {
+                line.find(&pattern)
+                    .map(|offset| Position::new(line[..offset].width() as u16, y as u16))
+            })
+            .expect("lead disclosure painted")
+    };
+    let view = paint(&mut app, 40, 16);
+    let at = triangle(&view, '▸');
+    assert!(app.desk.scroll > 0);
+
+    app.desk_mouse(Down(left), at);
+    app.desk_mouse(MouseEventKind::ScrollRight, at);
+    app.desk_mouse(Up(left), at);
+    assert!(!app.desk.expanded.contains(&lead));
+
+    app.desk_mouse(Down(left), at);
+    app.open_director_picker();
+    paint(&mut app, 40, 16);
+    app.cancel_chat_picker();
+    paint(&mut app, 40, 16);
+    app.desk_mouse(Up(left), at);
+    assert!(!app.desk.expanded.contains(&lead));
+
+    // Even if the new paint uses the same position, a pre-resize press is stale.
+    app.desk_mouse(Down(left), at);
+    app.terminal_resized();
+    assert_eq!(triangle(&paint(&mut app, 40, 16), '▸'), at);
+    app.desk_mouse(Up(left), at);
+    assert!(!app.desk.expanded.contains(&lead));
+
+    // Release over the space immediately after the glyph: not a disclosure click
+    // and not permission to open the underlying row.
+    app.desk_mouse(Down(left), at);
+    app.desk_mouse(Up(left), Position::new(at.x + 1, at.y));
+    assert_eq!(app.desk.page(), Some(&Page::Projects));
+    assert!(!app.desk.expanded.contains(&lead));
+
+    // The last child can disappear after the press, before a repaint.
+    app.desk_mouse(Down(left), at);
+    app.agents.retain(|row| row.id != "worker".into());
+    app.desk_mouse(Up(left), at);
+    assert_eq!(app.desk.page(), Some(&Page::Projects));
+    assert!(!app.desk.expanded.contains(&lead));
+    app.agents.push(child("worker", "lead-a"));
+    let at = triangle(&paint(&mut app, 40, 16), '▸');
+    app.desk_mouse(Down(left), at);
+    app.desk_mouse(Up(left), at);
+    assert!(app.desk.expanded.contains(&lead));
+
+    // Collapsing a branch that contains the highlight leaves it on the lead.
+    app.desk.select(Some(RowId::Chat("deep".into())));
+    let at = triangle(&paint(&mut app, 40, 16), '▾');
+    app.desk_mouse(Down(left), at);
+    app.desk_mouse(Up(left), at);
+    let view = paint(&mut app, 40, 16);
+    assert!(
+        view.contains("› ▸ lead-a") && !view.contains("deep"),
+        "{view}"
+    );
+    assert_eq!(app.selected, Some("director".into()));
+}
+
+#[test]
+fn expanding_a_long_branch_above_the_highlight_keeps_the_triangle_in_view() {
+    let mut app = populated();
+    for n in 0..20 {
+        app.agents.push(child(&format!("child-{n}"), "lead-a"));
+    }
+    app.open_project_desk();
+    app.desk.select(Some(RowId::Lead("lead-b".into())));
+    paint(&mut app, 40, 16);
+    let at = hit(&app, RowId::Lead("lead-a".into()));
+    let glyph = Position::new(at.x + 2, at.y);
+    app.desk_mouse(MouseEventKind::Down(MouseButton::Left), glyph);
+    app.desk_mouse(MouseEventKind::Up(MouseButton::Left), glyph);
+    let view = paint(&mut app, 40, 16);
+    assert!(
+        view.contains("▾ lead-a") && view.contains("child-0"),
+        "{view}"
+    );
+    assert_eq!(app.selected, Some("director".into()));
+}
+
+#[test]
+fn compact_desk_does_not_bind_a_disclosure_when_the_glyph_is_not_painted() {
+    let mut app = populated();
+    let lead = AgentId::from("lead-a");
+    app.open_project_desk();
+    app.desk.select(Some(RowId::Lead(lead)));
+    for width in [3, 4] {
+        let view = paint(&mut app, width, 16);
+        let hits: Vec<_> = app
+            .desk
+            .hits
+            .iter()
+            .filter(|hit| matches!(hit.action, Action::Disclosure { .. }))
+            .collect();
+        if width == 3 {
+            assert!(!view.contains('▸') && hits.is_empty(), "{view}");
+        } else {
+            assert!(view.contains('▸'), "{view}");
+            let [hit] = hits.as_slice() else {
+                panic!("expected one disclosure hit")
+            };
+            assert_eq!((hit.area.x, hit.area.width, hit.area.height), (2, 1, 1));
+        }
+    }
+    app.open_project_command_target();
+    let view = paint(&mut app, 40, 16);
+    assert!(view.contains("lead-a") && !view.contains('▸'), "{view}");
+    assert!(
+        !app.desk
+            .hits
+            .iter()
+            .any(|hit| matches!(hit.action, Action::Disclosure { .. }))
+    );
+}
+
+#[test]
 fn compact_desk_scroll_and_click_keep_exact_descendant_target() {
     let mut app = populated();
     for i in 2..=21 {
