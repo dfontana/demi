@@ -544,11 +544,15 @@ fn conflicting_pi_session_options_cannot_rotate_or_bypass_the_new_binding_on_sen
     assert_eq!(pi_file(&w, &id), before);
     w.restart();
     let mut owner = w.conversation_tui();
-    owner.ok("director.fresh", review);
+    let receipt = owner.ok("director.fresh", review);
+    assert_eq!(receipt["generation"], 1);
     owner.idle(&id);
     let rotated = pi_file(&w, &id);
     assert_ne!(rotated, before);
-    owner.ok("agents.stop", json!({"id":id,"mode":"kill"}));
+    owner.ok(
+        "agents.stop",
+        json!({"id":id,"mode":"kill","conversationGeneration":receipt["generation"]}),
+    );
     w.stop_daemon();
     w.start_daemon(&[("DEMI_PI_COMMAND", &conflict)]);
     let err = w
