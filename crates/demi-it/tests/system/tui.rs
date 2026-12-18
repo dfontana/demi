@@ -1033,6 +1033,7 @@ fn lost_send_receipt_keeps_a_check_after_reconnect() {
         peer.sent().len() == 1 && t.shown("Sending to w1") && t.shown("private owner draft")
     });
     terminal.key(b"\r");
+    wait_shown(&mut terminal, "Warning: Not sent again");
     assert_eq!(peer.sent().len(), 1);
     terminal.key(b"\x1b[27u");
     peer.release();
@@ -1066,7 +1067,12 @@ fn lost_send_receipt_keeps_a_check_after_reconnect() {
         },
     );
     terminal.key(b" l");
-    wait_shown(&mut terminal, "Issue details");
+    // The second Enter's pending-send warning clipped before the lost receipt.
+    wait_shown(&mut terminal, "Issue details · 1/2");
+    assert!(terminal.shown("Not sent again"));
+    terminal.key(b"\t");
+    wait_shown(&mut terminal, "Issue details · 2/2");
+    assert!(terminal.shown("Check: send to w1"));
     let terminal_entries = count_bytes(terminal.output(), b"\x1b[>7u");
     terminal.key(b"e"); // The fixture's editor is `true`, not a live harness.
     terminal.wait_for(
@@ -1075,7 +1081,8 @@ fn lost_send_receipt_keeps_a_check_after_reconnect() {
         |t| t.shown("Issue details") && count_bytes(t.output(), b"\x1b[>7u") > terminal_entries,
     );
     terminal.key(b"d");
-    wait_shown(&mut terminal, "Dismissed #1 · not resolved");
+    wait_shown(&mut terminal, "Dismissed #2 · not resolved");
+    assert!(terminal.shown("Not sent again"));
     terminal.key(b"\x1b[27u");
     terminal.wait_for("dismissal leaves the draft unchanged", WAIT, |t| {
         !t.shown("Check: send to w1") && t.shown("private owner draft")
@@ -5520,7 +5527,8 @@ fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
     terminal.send(b"\x1b[27u\x1b[27u g");
     wait_shown(&mut terminal, "Directors");
     terminal.send(b"k\r");
-    wait_recipient(&mut terminal, "Lead");
+    wait_recipient(&mut terminal, "director");
+    choose_project_chat(&mut terminal, "Lead");
     wait_shown(&mut terminal, "Lead draft");
 
     first.release();

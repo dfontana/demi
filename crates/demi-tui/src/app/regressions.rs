@@ -3735,7 +3735,7 @@ fn a_real_child_named_general_is_distinct_from_the_general_entry() {
         "overview is not a recipient change"
     );
     screen(&mut app, 40, 20);
-    app.key(key('l'));
+    type_text(&mut app, " pl");
     assert_eq!(app.editor_agent, Some("worker-1".into()));
     assert!(app.pending.is_none());
 }
