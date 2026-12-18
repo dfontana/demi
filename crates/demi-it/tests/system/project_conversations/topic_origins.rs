@@ -10,7 +10,13 @@ fn project_address(root: &str, lead: &str, topic: &str, title: &str, text: &str)
 }
 
 #[test]
-fn overview_n_resumes_a_project_discussion_without_starting_an_independent_project() {
+fn overview_leader_resumes_a_project_discussion_without_starting_an_independent_project() {
+    for (rows, cols) in [(22, 40), (24, 120)] {
+        overview_discussion_journey(rows, cols);
+    }
+}
+
+fn overview_discussion_journey(rows: u16, cols: u16) {
     let mut world = World::sandbox();
     enable_director_witness(&mut world);
     world.start_daemon(&[]);
@@ -30,13 +36,27 @@ fn overview_n_resumes_a_project_discussion_without_starting_an_independent_proje
         .unwrap()
         .remove("streamingBehavior");
     world.expect_case("director", vec![exchange]);
-    let mut tui = open_tui(&world);
+    let mut tui = TuiPty::spawn(&world, rows, cols, &[("TERM", "xterm-256color")]);
+    wait_recipient(&mut tui, "director");
     tui.key(OPEN_PROJECTS);
     select_project_desk_row(&mut tui, LEAD);
     tui.key(b"\r");
     tui.wait_for("Atlas Overview", WAIT, |t| desk_page(t, "Atlas / Overview"));
+    for hint in [
+        "l lead",
+        "n topic",
+        "Enter view chat",
+        "Press n",
+        "n starts one",
+    ] {
+        assert!(!tui.shown(hint), "{}", tui.screen());
+    }
+    tui.key(b"lncr");
+    tui.key(b" p");
+    show(&mut tui, "n  New discussion");
+    assert!(!tui.shown("Rename"), "{}", tui.screen());
     tui.key(b"n");
-    show(&mut tui, "Atlas / Untitled discussion");
+    show(&mut tui, "Topic · Untitled discussion");
     wait_recipient(&mut tui, "director");
     assert!(tui.inserting(""));
     tui.paste(text.as_bytes());
@@ -53,7 +73,7 @@ fn overview_n_resumes_a_project_discussion_without_starting_an_independent_proje
         json!([])
     );
     assert!(prompt_inputs(&world, &root, 1).is_empty());
-    tui.key(b"n");
+    tui.key(b" pn");
     tui.wait_for("exact Atlas discussion draft reopened", WAIT, |t| {
         t.inserting(text)
     });
@@ -61,8 +81,7 @@ fn overview_n_resumes_a_project_discussion_without_starting_an_independent_proje
     show(&mut tui, answer);
     wait_recipient(&mut tui, "director");
     let reply = settled_reply(&mut owner, &root, answer);
-    assert!(tui.quit().success());
-    let topics = owner.ok("director.topics", params)["topics"].clone();
+    let topics = owner.ok("director.topics", params.clone())["topics"].clone();
     let [topic] = topics.as_array().unwrap().as_slice() else {
         panic!("expected one project-origin topic: {topics}");
     };
@@ -70,7 +89,7 @@ fn overview_n_resumes_a_project_discussion_without_starting_an_independent_proje
     assert_eq!(topic["title"], title);
     let topic_id = topic["id"].as_str().unwrap();
     let input = project_address(&root, &lead, topic_id, title, text);
-    assert_eq!(prompt_inputs(&world, &root, 1), vec![input]);
+    assert_eq!(prompt_inputs(&world, &root, 1), [input.as_str()]);
     assert!(prompt_inputs(&world, &lead, 1).is_empty());
     let key = block_key("assistant", reply["messageId"].as_str().unwrap());
     let proof = chat_state(&mut owner, &root, &key)["topicLinks"][0].clone();
@@ -79,6 +98,32 @@ fn overview_n_resumes_a_project_discussion_without_starting_an_independent_proje
         json!({"directorId":root,"leadId":lead})
     );
     assert_eq!(proof["link"]["topicId"], topic_id);
+
+    tui.key(&[ESC, ESC, ESC].concat());
+    tui.wait_for("Overview after sending to the discussion", WAIT, |t| {
+        desk_page(t, "Atlas / Overview")
+    });
+    tui.wait_for("the single discussion is selected", WAIT, |t| {
+        t.screen_rows()
+            .iter()
+            .any(|row| row.starts_with(&format!("› {title} ")))
+    });
+    tui.key(b" p");
+    show(&mut tui, "r  Rename discussion");
+    tui.key(b"r");
+    show(&mut tui, "Title · Enter save");
+    tui.key(b"\x15"); // Ctrl+u: clear the visible title in the existing form.
+    tui.paste(b"CSV headers reviewed");
+    tui.key(b"\r");
+    tui.wait_for("Overview shows the renamed discussion", WAIT, |t| {
+        desk_page(t, "Atlas / Overview") && t.shown("CSV headers reviewed")
+    });
+    let renamed = owner.ok("director.topics", params);
+    assert_eq!(renamed["topics"][0]["id"], topic_id);
+    assert_eq!(renamed["topics"][0]["title"], "CSV headers reviewed");
+    assert_eq!(renamed["topics"][0]["origin"], topic["origin"]);
+    assert_eq!(prompt_inputs(&world, &root, 1), vec![input]);
+    assert!(tui.quit().success());
     assert_eq!(
         owner.ok("agents.list", json!({})).as_array().unwrap().len(),
         2

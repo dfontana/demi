@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 
-use super::{App, Focus, TreeOperation, board, keys::StashTarget, surface};
+use super::{App, Focus, TreeOperation, board, desk::OverviewRename, keys::StashTarget, surface};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeaderMenu {
@@ -29,6 +29,7 @@ pub(super) struct LeaderAnchor {
     desk: Option<String>,
     authority: Option<String>,
     project_direct: Option<super::direct::DirectScope>,
+    overview_rename: Option<OverviewRename>,
     toggle_supported: bool,
     online: bool,
     watch_ready: bool,
@@ -96,6 +97,7 @@ pub(super) enum LeaderAction {
     Latest,
     LookAtLead,
     NewTopic,
+    RenameOverview,
     StartProject,
     ToggleHandler,
     CheckHandler,
@@ -203,6 +205,7 @@ impl LeaderMenu {
         const PROJECT: &[LeaderBinding] = &[
             B::new('l', Action::LookAtLead, "Look at lead"),
             B::new('n', Action::NewTopic, "New discussion"),
+            B::new('r', Action::RenameOverview, "Rename"),
             B::new('h', Action::ToggleHandler, "Project handler"),
             B::new('c', Action::CheckHandler, "Handler status"),
             B::new('s', Action::SetAside, "Set aside"),
@@ -270,6 +273,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|s| self.toggle_supported(s.before.handler)),
             project_direct,
+            overview_rename: self.overview_rename_target(),
             online: self.link.connected,
             watch_ready: self.link.state == super::Link::Up,
             snapshot_inflight: self.link.snapshot_inflight,
@@ -366,6 +370,15 @@ impl App {
             if let Some(hint) = &leader.hint {
                 lines.push(Line::styled(hint.clone(), theme::ATTENTION));
             }
+            let narrow_columns = if matches!(
+                leader.anchor.overview_rename,
+                Some(OverviewRename::Discussion(..))
+            ) && menu == LeaderMenu::Project
+            {
+                2 * " r  Rename discussion".len()
+            } else {
+                40
+            };
             if menu == LeaderMenu::Root && width >= 36 {
                 let split = bindings.partition_point(|b| {
                     !matches!(b.action, LeaderAction::Open(_) | LeaderAction::Quit)
@@ -382,7 +395,9 @@ impl App {
                     width,
                     |b| self.leader_binding_line(b),
                 );
-            } else if (width >= 64 && bindings.len() >= 5) || (width >= 40 && bindings.len() >= 8) {
+            } else if (width >= 64 && bindings.len() >= 5)
+                || (width >= narrow_columns && bindings.len() >= 8)
+            {
                 let (left, right) = bindings.split_at(bindings.len().div_ceil(2));
                 extend_columns(&mut lines, left, right, width, |b| {
                     self.leader_binding_line(b)
@@ -487,6 +502,11 @@ impl App {
                 .key_project_status_label()
                 .unwrap_or(binding.label)
                 .into(),
+            A::RenameOverview => match self.overview_rename_target() {
+                Some(OverviewRename::Project(..)) => "Rename project".into(),
+                Some(OverviewRename::Discussion(..)) => "Rename discussion".into(),
+                None => binding.label.to_owned(),
+            },
             A::Updates => match self.key_update_count() {
                 Some(n) if n > 0 => format!("Updates {n}"),
                 _ => binding.label.to_owned(),
@@ -520,25 +540,12 @@ impl App {
         if let Some(prompt) = self.project_prompt_help() {
             return prompt;
         }
-        if self.lightweight_overview() {
-            return (
-                "Project Overview",
-                &[
-                    ("l", "Discuss in the lead chat"),
-                    ("Enter", "Open selected lead or worker"),
-                    ("r", "Rename this project"),
-                    ("Esc", "Back to Desk"),
-                ],
-            );
-        }
         if self.project_overview() {
             return (
                 "Project Overview",
                 &[
                     ("j k", "Select a row"),
                     ("Enter", "Open the selected row"),
-                    ("l", "View the lead chat"),
-                    ("n", "New discussion"),
                     ("Esc", "Back to Desk"),
                 ],
             );
@@ -549,8 +556,8 @@ impl App {
                 &[
                     ("j k", "Select a row"),
                     ("Enter", "Open the selected row"),
-                    ("n", "New project on Desk · discussion in Overview"),
-                    ("r", "Rename project or its discussion"),
+                    ("n", "New project"),
+                    ("r", "Rename selected project"),
                     ("Esc", "Back"),
                 ],
             );

@@ -182,8 +182,6 @@ enum Action {
     },
     Back,
     Lead(AgentId),
-    Handoff(AgentId, HandoffAction),
-    NewTopic(AgentId),
     Updates,
     Acknowledge(AckKind, AckUpdatesParams),
     NewProject(AgentId),
@@ -193,21 +191,11 @@ enum Action {
     RenameProject(AgentId, AgentId, u64),
 }
 
-#[derive(Clone, PartialEq, Eq)]
-enum HandoffAction {
-    Take(super::direct::DirectScope),
-    Return(super::direct::DirectScope),
-    Inspect,
-}
-
-impl HandoffAction {
-    fn shortcut_and_verb(&self) -> (&'static str, &'static str) {
-        match self {
-            Self::Take(_) => ("Space p h", "Take over"),
-            Self::Return(_) => ("Space p h", "Hand back"),
-            Self::Inspect => ("c", "Check handler"),
-        }
-    }
+// The revision/title here is the same fence used by the existing rename form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OverviewRename {
+    Project(AgentId, u64),
+    Discussion(TopicId, String),
 }
 
 #[derive(Default)]
@@ -381,9 +369,23 @@ impl App {
         self.desk_is_open() && matches!(self.desk.page(), Some(Page::Overview(_)))
     }
 
-    pub(super) fn lightweight_overview(&self) -> bool {
-        self.project_overview()
-            && matches!(self.desk.page(), Some(Page::Overview(lead)) if !self.project_accepts_director_discussion(lead))
+    pub(super) fn overview_rename_target(&self) -> Option<OverviewRename> {
+        if !self.project_overview() {
+            return None;
+        }
+        if let Some((id, title)) = self.selected_topic_rename_target() {
+            return Some(OverviewRename::Discussion(id, title));
+        }
+        self.project_rename_target()
+            .map(|(lead, revision)| OverviewRename::Project(lead, revision))
+    }
+
+    pub(super) fn open_overview_rename(&mut self) {
+        match self.overview_rename_target() {
+            Some(OverviewRename::Project(..)) => self.open_project_rename(),
+            Some(OverviewRename::Discussion(..)) => self.open_topic_rename(),
+            None => {}
+        }
     }
 
     fn desk_verified_lead(&self, root: &AgentId, lead: &AgentId) -> bool {
@@ -1247,14 +1249,6 @@ impl App {
             Action::Lead(lead) if self.desk_context_target().as_ref() == Some(&lead) => {
                 self.look_at_project_lead()
             }
-            Action::Handoff(lead, intent)
-                if self.drain_feed() && self.desk_handoff_action(&lead) == Some(intent.clone()) =>
-            {
-                self.open_desk_handoff(intent)
-            }
-            Action::NewTopic(lead) if self.desk_context_target().as_ref() == Some(&lead) => {
-                self.new_project_topic()
-            }
             Action::Updates => self.open_project_updates(),
             Action::Acknowledge(kind, params) => {
                 self.acknowledge_desk_updates(kind, params);
@@ -1342,12 +1336,7 @@ impl App {
                         self.activate_desk_row(id);
                     }
                 }
-                KeyCode::Char('l')
-                    if matches!(
-                        self.desk.page(),
-                        Some(Page::Overview(_) | Page::Progress(_, _))
-                    ) =>
-                {
+                KeyCode::Char('l') if matches!(self.desk.page(), Some(Page::Progress(_, _))) => {
                     self.look_at_project_lead()
                 }
                 KeyCode::Char('n') if self.desk.page() == Some(&Page::Projects) => {
@@ -1356,25 +1345,11 @@ impl App {
                         self.review_suffix_down = Some(key.code);
                     }
                 }
-                KeyCode::Char('n') if matches!(self.desk.page(), Some(Page::Overview(_))) => {
-                    self.new_project_topic()
-                }
-                KeyCode::Char('r') if self.can_rename_selected_topic() => self.open_topic_rename(),
-                KeyCode::Char('r') if self.project_rename_target().is_some() => {
-                    self.open_project_rename()
-                }
-                KeyCode::Char('c') if matches!(self.desk.page(), Some(Page::Overview(_))) => {
-                    let target = self.desk_context_target();
-                    let action = self.desk.hits.iter().find_map(|hit| match &hit.action {
-                        Action::Handoff(lead, HandoffAction::Inspect)
-                            if Some(lead) == target.as_ref() =>
-                        {
-                            Some(hit.action.clone())
-                        }
-                        _ => None,
-                    });
-                    if let Some(action) = action {
-                        self.activate_desk_action(action);
+                KeyCode::Char('r') if self.desk.page() == Some(&Page::Projects) => {
+                    if self.can_rename_selected_topic() {
+                        self.open_topic_rename();
+                    } else if self.project_rename_target().is_some() {
+                        self.open_project_rename();
                     }
                 }
                 KeyCode::Char('a') => {
@@ -1546,11 +1521,12 @@ impl App {
             }
             surface::draw_row(frame, deck, Line::from(spans));
         }
-        let foot_height = u16::from(area.height >= 4 && !matches!(page, Page::NewProject));
+        let foot_height =
+            u16::from(area.height >= 4 && !matches!(page, Page::NewProject | Page::Overview(_)));
         let rename_height = u16::from(
             area.height >= 8
                 && area.width >= 24
-                && matches!(page, Page::Projects | Page::Overview(_))
+                && page == Page::Projects
                 && self
                     .desk
                     .root
@@ -1592,7 +1568,6 @@ impl App {
         }
         if !area.is_empty() {
             match &page {
-                Page::Overview(lead) => self.draw_overview_controls(frame, area, lead),
                 Page::Projects => self.draw_project_controls(frame, area, standalone_heading),
                 Page::Updates | Page::Progress(_, _) => {
                     self.draw_desk_update_footer(frame, area, &page, excerpt_painted);
@@ -1601,7 +1576,8 @@ impl App {
                 Page::ChooseCommand => {
                     self.desk_line(frame, area, "Enter actions", "", false, None)
                 }
-                Page::NewTopic(_)
+                Page::Overview(_)
+                | Page::NewTopic(_)
                 | Page::RenameTopic(_, _)
                 | Page::NewProject
                 | Page::RenameProject(..) => {}
@@ -1665,53 +1641,6 @@ impl App {
         let hint = surface::action("Enter", "open", theme::MUTED);
         if hint.width() <= usize::from(area.width) {
             surface::draw_row(frame, area, hint);
-        }
-    }
-
-    fn draw_overview_controls(&mut self, frame: &mut Frame<'_>, mut area: Rect, lead: &AgentId) {
-        // A consent verb gets its actual width, not a third of the terminal.
-        // Never turn an ellipsized handback label into a mouse action.
-        if let Some(intent) = self.desk_handoff_action(lead) {
-            let (key, verb) = intent.shortcut_and_verb();
-            let line = surface::action(key, verb, theme::ACCENT);
-            if usize::from(area.width) >= line.width() {
-                let at = Rect::new(
-                    area.right() - line.width() as u16,
-                    area.y,
-                    line.width() as u16,
-                    1,
-                );
-                surface::draw_row(frame, at, line);
-                self.desk.hits.push(Hit {
-                    area: at,
-                    action: Action::Handoff(lead.clone(), intent),
-                });
-                area.width = area.width.saturating_sub(at.width + 2);
-            }
-        }
-        for (key, verb, action) in [
-            ("l", "lead", Some(Action::Lead(lead.clone()))),
-            (
-                "n",
-                if self.local_topic_has_text(Some(lead)) {
-                    "resume"
-                } else {
-                    "topic"
-                },
-                self.project_accepts_director_discussion(lead)
-                    .then(|| Action::NewTopic(lead.clone())),
-            ),
-        ] {
-            let Some(action) = action else { continue };
-            let line = surface::action(key, verb, theme::ACCENT);
-            if usize::from(area.width) >= line.width() {
-                let at = Rect::new(area.x, area.y, line.width() as u16, 1);
-                surface::draw_row(frame, at, line);
-                self.desk.hits.push(Hit { area: at, action });
-                let used = area.width.min(at.width + 2);
-                area.x += used;
-                area.width -= used;
-            }
         }
     }
 
@@ -1786,7 +1715,7 @@ impl App {
                     !row.subtitle.is_empty() && !matches!(row.id, RowId::General(_)),
                 )
             } else {
-                (false, matches!(page, Page::Overview(_)))
+                (false, false)
             }
         });
         let work_detail = summary.and_then(|row| {
@@ -1889,21 +1818,6 @@ impl App {
             && let Some(i) = index
         {
             let row = &rows[i];
-            let action = match row.id {
-                RowId::Lead(_) if *page == Page::Aside => "Enter bring back",
-                RowId::Lead(_) if *page == Page::ChooseCommand => "Enter actions",
-                RowId::Lead(_) => "Enter overview",
-                RowId::Topic(_) if self.can_rename_selected_topic() => "Enter open · r rename",
-                RowId::Topic(_) if row.right == "Read only" => "Enter read history",
-                RowId::Topic(_) => "Enter topic with director",
-                RowId::Decision(_) => "Enter review request",
-                RowId::FirstPrompt(_) => "Enter read first prompt",
-                RowId::HeldRecovery(_, true) => "Enter read recovered input",
-                RowId::HeldRecovery(_, false) => "Enter check exact receipt",
-                RowId::Chat(_) if row.right == "Implementer" => "Enter worker · then Space p w/e",
-                RowId::Chat(_) => "Enter view chat",
-                _ => "Enter open",
-            };
             let mut summary_area = summary_area;
             if let Some(detail) = work_detail {
                 frame.render_widget(
@@ -1920,14 +1834,12 @@ impl App {
             }
             if let Some(cue) = wrapped_cue {
                 frame.render_widget(Paragraph::new(cue), summary_area);
-            } else if show_cue && let Some((key, verb)) = action.split_once(' ') {
-                let action = surface::action(key, verb, theme::ACCENT);
-                let line = if compact_list && !row.subtitle.is_empty() {
-                    Line::from(surface::literal(&row.subtitle, theme::MUTED))
-                } else {
-                    action
-                };
-                draw_desk_note(frame, summary_area, line);
+            } else if show_cue {
+                draw_desk_note(
+                    frame,
+                    summary_area,
+                    Line::from(surface::literal(&row.subtitle, theme::MUTED)),
+                );
             }
         }
         if rows.is_empty() && !area.is_empty() {
@@ -1935,7 +1847,7 @@ impl App {
                 Page::Updates => self.desk_updates_empty(),
                 Page::Aside => "No projects set aside.",
                 Page::ChooseCommand => "No verified projects for this director.",
-                Page::Overview(_) => "No discussions yet. Press n to start one.",
+                Page::Overview(_) => "No discussions yet.",
                 _ => "No chats here yet.",
             };
             frame.render_widget(Paragraph::new(empty).style(theme::MUTED), area);
@@ -2112,7 +2024,6 @@ impl App {
     fn lightweight_rename_context(&self, root: &AgentId) -> bool {
         // Reserve space before recomputing the current frame’s painted row.
         match self.desk.page() {
-            Some(Page::Overview(lead)) => self.desk_row_agent(lead).is_some_and(|r| r.lightweight_name_revision.is_some()),
             Some(Page::Projects) => self.desk.selected().is_some_and(|id| matches!(id, RowId::Lead(lead) if self.desk_verified_lead(root, lead) && self.desk_row_agent(lead).is_some_and(|r| r.lightweight_name_revision.is_some()))),
             _ => false,
         }
@@ -2210,26 +2121,6 @@ impl App {
     fn desk_pinned(&self, lead: &AgentId) -> bool {
         self.direct_ready_authority(lead)
             .is_none_or(|a| a.handler != ProjectHandler::Director)
-    }
-    fn desk_handoff_action(&self, lead: &AgentId) -> Option<HandoffAction> {
-        if self.desk_project_target().as_ref() != Some(lead) {
-            return None;
-        }
-        Some(match self.direct_scope_for(lead) {
-            Some(scope) if scope.before.handler == ProjectHandler::Director => {
-                HandoffAction::Take(scope)
-            }
-            Some(scope) => HandoffAction::Return(scope),
-            _ => HandoffAction::Inspect,
-        })
-    }
-    fn open_desk_handoff(&mut self, action: HandoffAction) {
-        match action {
-            HandoffAction::Take(scope) | HandoffAction::Return(scope) => {
-                self.begin_project_toggle(scope)
-            }
-            HandoffAction::Inspect => self.open_direct_details(),
-        }
     }
     fn open_desk_decision(&mut self, id: &RequestId) -> bool {
         self.open_request_by_id(id)

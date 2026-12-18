@@ -265,7 +265,7 @@ fn mobile(world: &World) -> TuiPty {
     tui
 }
 
-fn look(tui: &mut TuiPty) {
+fn open_overview(tui: &mut TuiPty) {
     tui.key(b" w");
     tui.wait_for("Project desk opens", WAIT, |t| t.shown("Project desk"));
     for _ in 0..4 {
@@ -283,8 +283,11 @@ fn look(tui: &mut TuiPty) {
     });
     tui.key(b"\r");
     show(tui, "Atlas / Overview");
-    show(tui, "l lead");
-    tui.key(b"l");
+}
+
+fn look(tui: &mut TuiPty) {
+    open_overview(tui);
+    tui.key(b" pl");
     show(tui, "To Atlas");
 }
 
@@ -805,6 +808,57 @@ fn mobile_project_handler_toggle_round_trips_same_descendant_chat_without_chat_e
     world.check_script_exit(OTHER);
     owner.idle(&director);
     world.stop_daemon();
+}
+
+#[test]
+fn overview_checks_and_changes_the_exact_handler_only_through_project_commands() {
+    for (rows, cols) in [(22, 40), (24, 120)] {
+        let (mut world, mut owner, director) = setup();
+        let lead = spawn_lead(&world, &director, LEAD, None);
+        owner.idle(&lead);
+        let mut tui = TuiPty::spawn(&world, rows, cols, &[]);
+        show(&mut tui, "To director");
+        open_overview(&mut tui);
+        tui.key(b"ch"); // Neither status nor takeover is a bare key here.
+        assert!(tui.shown("Atlas / Overview") && !tui.shown("Current on read"));
+        assert_eq!(
+            state(&mut owner, &lead)["authority"],
+            authority(&lead, &director, 0, "director")
+        );
+
+        tui.key(b" p");
+        show(&mut tui, "c  Handler status");
+        tui.key(b"c");
+        show(&mut tui, "Transfer details");
+        show(&mut tui, "Current on read: Director · revision 0.");
+        tui.key(ESC);
+        show(&mut tui, "Atlas / Overview");
+        toggle_project(&mut tui, "Take over", LEAD);
+        tui.wait_for("owner-handler fact without a shortcut footer", WAIT, |t| {
+            t.shown("Atlas / Overview")
+                && t.shown("Project · You handling")
+                && !t.shown("Space p h")
+        });
+        assert!(tui.quit().success());
+        // A fresh terminal also observes the persisted owner handler. Do
+        // not open the inverse chord across the first TUI's receipt refresh.
+        let mut tui = TuiPty::spawn(&world, rows, cols, &[]);
+        show(&mut tui, "To director");
+        open_overview(&mut tui);
+        show(&mut tui, "Project · You handling");
+        toggle_project(&mut tui, "Hand back", LEAD);
+        tui.wait_for("Overview returns to director handling", WAIT, |t| {
+            t.shown("Atlas / Overview") && t.shown("Project · director handling")
+        });
+        assert_eq!(
+            state(&mut owner, &lead)["authority"],
+            authority(&lead, &director, 2, "director")
+        );
+        assert!(model_inputs(&world, &lead, 1).is_empty());
+        assert!(model_inputs(&world, &director, 1).is_empty());
+        assert!(tui.quit().success());
+        world.stop_daemon();
+    }
 }
 
 #[test]

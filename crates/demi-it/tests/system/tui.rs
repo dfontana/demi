@@ -2112,8 +2112,7 @@ fn compact_chooser_and_desk_wheel_keep_the_chat_until_explicit_selection() {
     terminal.send(b"\r");
     wait_shown(&mut terminal, "child-11 / Overview");
     assert!(terminal.screen_rows()[0].trim_start().starts_with("w1 ▾"));
-    wait_shown(&mut terminal, "l lead");
-    terminal.send(b"l");
+    terminal.send(b" pl");
     terminal.wait_for("explicit look opens the highlighted lead chat", WAIT, |t| {
         addressed(t, "child-11")
     });
@@ -2810,7 +2809,7 @@ fn project_set_aside_is_immediate_and_does_not_stop_the_lead() {
             t.shown("Project desk") && lead_row(t)
         });
         tui.send(b"j\r");
-        review_operation(&mut tui, "Lead / Overview", "l lead");
+        review_operation(&mut tui, "Lead / Overview", "Lead · lead chat");
         tui.send(b" p\x1b[115;1:2u"); // Enhanced Repeat is not the command press.
         wait_shown(&mut tui, "Space p · Project");
         tui.send(b"s");
@@ -3332,7 +3331,7 @@ fn chat_header_project_journey(cols: u16) {
     wait_shown(&mut terminal, "› ▸ Lead");
     terminal.key(b"\r");
     wait_shown(&mut terminal, "Lead / Overview");
-    terminal.key(b"l");
+    terminal.key(b" pl");
     terminal.wait_for("Lead selected without the director draft", WAIT, |t| {
         chat_addressed_to(t, "Lead") && !t.shown("Agenda draft") && !t.shown("/ Overview")
     });
@@ -4310,10 +4309,10 @@ fn choose_project_chat(terminal: &mut TuiPty, name: &str) {
     terminal.send(b"\r");
     let overview = format!("{name} / Overview");
     terminal.wait_for("chat or its exact project overview", WAIT, |t| {
-        (addressed_to(t, name) && !desk_visible(t)) || (t.shown(&overview) && t.shown("l lead"))
+        (addressed_to(t, name) && !desk_visible(t)) || t.shown(&overview)
     });
     if terminal.shown(&overview) {
-        terminal.send(b"l");
+        terminal.send(b" pl");
         terminal.wait_for("the lead's chat, not its overview", WAIT, |t| {
             addressed_to(t, name) && !t.shown(&overview)
         });
@@ -5401,8 +5400,8 @@ fn tui_tree_parks_and_unparks_only_settled_scoped_workers_without_releasing_held
     wait_shown(&mut terminal, "▸ Lead");
     assert!(!terminal.shown("Deep"));
     terminal.send(b"j\r");
-    review_operation(&mut terminal, "Lead / Overview", "l lead");
-    terminal.send(b"l");
+    review_operation(&mut terminal, "Lead / Overview", "Lead · lead chat");
+    terminal.send(b" pl");
     wait_recipient(&mut terminal, "Lead");
     terminal.send(b"iLead draft\x1b[27u\x1b[27u tp");
     wait_shown(&mut terminal, "Park tree at Lead: 3 of 4 parked, 1 skipped");
@@ -5503,8 +5502,8 @@ fn tui_tree_compacts_hidden_live_descendant_and_interrupts_its_native_wait() {
     wait_shown(&mut terminal, "▸ Lead");
     assert!(!terminal.shown("Deep"));
     terminal.send(b"j\r");
-    review_operation(&mut terminal, "Lead / Overview", "l lead");
-    terminal.send(b"l");
+    review_operation(&mut terminal, "Lead / Overview", "Lead · lead chat");
+    terminal.send(b" pl");
     wait_recipient(&mut terminal, "Lead");
     terminal.send(b"iLead draft\x1b[27u\x1b[27u");
     wait_shown(&mut terminal, "Lead draft");

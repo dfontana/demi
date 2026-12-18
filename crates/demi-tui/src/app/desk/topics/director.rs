@@ -347,8 +347,9 @@ impl App {
         match self.desk.topics.director.pages.get(&root) {
             None => "Checking discussions…",
             Some(Err(_)) => "Discussions unavailable · reopen to refresh",
+            Some(Ok(_)) if self.local_topic_has_text(project) => "Discussion draft held",
             Some(Ok(_)) if self.director_topics_in(&root, project).next().is_none() => {
-                "No discussions yet · n starts one"
+                "No discussions yet"
             }
             _ => "Topics share the director’s session",
         }
@@ -681,22 +682,27 @@ impl App {
             .is_some_and(|lead| self.project_accepts_director_discussion(lead))
     }
 
-    pub(in crate::app::desk) fn can_rename_selected_topic(&self) -> bool {
+    fn selected_writable_topic(&self) -> Option<&DirectorTopic> {
         self.painted_selected_topic()
-            .is_some_and(|topic| self.director_topic_writable(topic))
+            .filter(|topic| self.director_topic_writable(topic))
+    }
+
+    pub(in crate::app::desk) fn can_rename_selected_topic(&self) -> bool {
+        self.selected_writable_topic().is_some()
+    }
+
+    pub(in crate::app::desk) fn selected_topic_rename_target(&self) -> Option<(TopicId, String)> {
+        let topic = self.selected_writable_topic()?;
+        Some((topic.id.clone(), topic.title.clone()))
     }
 
     pub(in crate::app::desk) fn open_topic_rename(&mut self) {
-        let Some(topic) = self
-            .painted_selected_topic()
-            .filter(|topic| self.director_topic_writable(topic))
-            .cloned()
-        else {
+        let Some((id, title)) = self.selected_topic_rename_target() else {
             return;
         };
-        self.desk_open(Page::RenameTopic(topic.id, topic.title.clone()), None, true);
+        self.desk_open(Page::RenameTopic(id, title.clone()), None, true);
         self.clear_topic_subject();
-        self.desk.topics.subject.set_text(&topic.title);
+        self.desk.topics.subject.set_text(&title);
     }
 
     pub(super) fn rename_title_changed(&self) -> bool {

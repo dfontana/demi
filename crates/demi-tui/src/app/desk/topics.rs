@@ -666,7 +666,7 @@ impl App {
 
     pub(super) fn topic_overview_line(&self, lead: &AgentId) -> &'static str {
         if !self.project_accepts_director_discussion(lead) {
-            return "Discuss in the lead chat";
+            return "Discussion is in the lead chat";
         }
         if self.director_topics_available() {
             return self.director_topics_status(Some(lead));
@@ -677,7 +677,7 @@ impl App {
         match self.desk.topics.lists.get(&scope) {
             None => "Checking discussions…",
             Some(Err(_)) => "Discussions unavailable · reopen to refresh",
-            Some(Ok(rows)) if rows.is_empty() => "No discussions yet · n starts one",
+            Some(Ok(rows)) if rows.is_empty() => "No discussions yet",
             _ => "Topics share the director’s session",
         }
     }
@@ -708,7 +708,7 @@ impl App {
             return;
         };
         if !self.project_accepts_director_discussion(&lead) {
-            self.notice(Severity::Info, "Discuss in the lead chat · l lead");
+            self.notice(Severity::Info, "Discussion is in the lead chat");
             return;
         }
         if self.director_topics_available() {

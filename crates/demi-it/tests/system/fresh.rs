@@ -497,7 +497,7 @@ fn fresh_rpc_is_cli_refused_and_new_is_refused_outside_general() {
     });
     tui.key(b"\r");
     tui.wait_for("Atlas overview", WAIT, |t| t.shown("Atlas / Overview"));
-    tui.key(b"l");
+    tui.key(b" pl");
     tui.wait_for("Atlas project chat", WAIT, |t| addressed_to(t, "Atlas"));
     tui.send(b"i/new\r");
     tui.wait_for("non-General /new refusal preserves the draft", WAIT, |t| {

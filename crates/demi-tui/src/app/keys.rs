@@ -969,6 +969,7 @@ impl App {
             A::SetAside if self.key_owner_handles_project() => false,
             A::ToggleHandler => self.project_direct_scope().is_some(),
             A::CheckHandler => self.key_project_status_label().is_some(),
+            A::RenameOverview => self.overview_rename_target().is_some(),
             A::Open(LeaderMenu::Agent | LeaderMenu::Tree) if self.key_desk_is_open() => false,
             _ => true,
         }
@@ -1006,6 +1007,7 @@ impl App {
             A::ToggleHandler => self
                 .project_direct_scope()
                 .is_some_and(|s| current && self.toggle_supported(s.before.handler)),
+            A::RenameOverview => self.overview_rename_target().is_some(),
             A::Desk
             | A::Updates
             | A::LookAtLead
@@ -1060,6 +1062,7 @@ impl App {
             A::Artifacts | A::Review => return self.key_project_reader(action),
             A::Agent(super::help::AgentAction::Delete) => self.open_remove(),
             A::Agent(_) | A::Tree(_) => unreachable!("handled by the session plan"),
+            A::RenameOverview => self.open_overview_rename(),
             A::Desk
             | A::Updates
             | A::Identity

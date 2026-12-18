@@ -1671,7 +1671,7 @@ fn choose_project(tui: &mut TuiPty, recipient: &str) {
     if recipient != "director" {
         let overview = format!("{recipient} / Overview");
         tui.wait_for(&overview, WAIT, |t| desk_page(t, &overview));
-        tui.key(b"l"); // Look, not Work directly.
+        tui.key(b" pl"); // Look, not Work directly.
     }
     wait_recipient(tui, recipient);
 }

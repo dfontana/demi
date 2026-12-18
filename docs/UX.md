@@ -191,6 +191,19 @@ Keep screen-specific feedback scoped to that screen.
 > Issues with `Space l`, read the missing text and dismiss it. Redrawing
 > or resizing must not bring it back.
 
+> **Prefer** using the Project menu for Overview actions, without extra
+> bindings or a footer repeating them.
+>
+> **Where this applies** Regular and lightweight project Overviews, not the
+> top-level Desk, Updates, chats or forms.
+>
+> **Why** Duplicate, inconsistently labeled shortcuts compete with the
+> project's actual rows and leave less room for useful facts.
+>
+> **How to check it** Keep Enter to open the selected row and Esc to go back.
+> At narrow and wide widths, check that the Project menu offers actions for
+> the exact eligible target and Overview has no matching footer or click zone.
+
 ### For agents maintaining this guide
 
 Leave unanswered prompts blank. Keep the owner's wording intact in the form.

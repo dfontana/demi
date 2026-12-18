@@ -328,7 +328,7 @@ fn compact_desk_handler_attention_and_draft_are_independent_and_scoped() {
 }
 
 #[test]
-fn overview_separates_project_context_from_fully_painted_actions() {
+fn overview_keeps_context_and_navigable_rows_without_action_chrome() {
     for (width, height) in [(40, 22), (54, 28), (40, 40), (80, 24), (120, 24)] {
         let mut app = populated();
         app.agents[0].name = "Demi".into();
@@ -363,17 +363,32 @@ fn overview_separates_project_context_from_fully_painted_actions() {
             })
             .starts_with("Project · Demi handling")
         );
-        let handoff = HandoffAction::Take(app.direct_scope_for(&lead).unwrap());
-        let action = &app
+        assert!(
+            app.desk
+                .hits
+                .iter()
+                .all(|hit| { matches!(hit.action, Action::Row(_) | Action::Back) })
+        );
+        let chat = app
             .desk
             .hits
             .iter()
-            .find(|hit| hit.action == Action::Handoff(lead.clone(), handoff.clone()))
-            .unwrap()
-            .area;
-        assert_eq!(text(*action), "Space p h Take over");
-        assert_eq!(buffer[(action.x, action.y)].fg, theme::ACCENT_COLOR);
-        assert!(action.y > pane.y + 1);
+            .find(|hit| hit.action == Action::Row(RowId::Chat(lead.clone())))
+            .unwrap();
+        assert!(text(chat.area).contains("Atlas · lead chat"));
+        let overview = (pane.y..pane.bottom())
+            .map(|y| text(Rect { y, ..pane }))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for hint in [
+            "Enter view chat",
+            "Space p h",
+            "l lead",
+            "n topic",
+            "Check handler",
+        ] {
+            assert!(!overview.contains(hint), "{overview}");
+        }
         assert_eq!(
             app.selected,
             Some("director".into()),

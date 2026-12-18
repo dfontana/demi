@@ -649,6 +649,55 @@ fn offline_director_and_stale_rename_do_not_submit() {
 }
 
 #[test]
+fn overview_project_rename_fences_same_id_revisions_and_stays_off_other_pages() {
+    use crate::app::help::LeaderAction;
+
+    for (cols, rows) in [(40, 22), (120, 24)] {
+        let mut app = app();
+        let lead = AgentId::from("new-lead");
+        add_lead(&mut app, &"director".into(), ProjectHandler::Owner);
+        app.open_project_desk();
+        app.desk.select(Some(RowId::Lead(lead.clone())));
+        paint(&mut app, cols, rows);
+        assert!(!app.leader_action_visible(LeaderAction::RenameOverview));
+
+        app.open_project_overview(lead.clone());
+        let overview = paint(&mut app, cols, rows);
+        assert!(!overview.contains("r rename project"), "{overview}");
+        keys(&mut app, "r");
+        assert_eq!(app.desk.page(), Some(&Page::Overview(lead.clone())));
+        keys(&mut app, " p");
+        let menu = paint(&mut app, cols, rows);
+        assert!(menu.contains("r  Rename project"), "{menu}");
+
+        // The exact same lead and name can have a newer rename revision.
+        app.agents
+            .iter_mut()
+            .find(|row| row.id == lead)
+            .unwrap()
+            .lightweight_name_revision = Some(2);
+        keys(&mut app, "r");
+        assert!(app.leader.is_none());
+        assert_eq!(app.desk.page(), Some(&Page::Overview(lead.clone())));
+        assert!(app.pending.is_none());
+
+        keys(&mut app, " pr");
+        assert_eq!(app.desk.page(), Some(&Page::RenameProject(lead.clone(), 2)));
+        esc(&mut app);
+        keys(&mut app, "%c");
+        app.paste("Renamed demo");
+        enter(&mut app);
+        let Some(Work::DeskWrite(DeskWrite::RenameProject(params))) = &app.pending else {
+            panic!("expected a fenced project rename");
+        };
+        assert_eq!(params.lead_id, lead);
+        assert_eq!(params.director_id.0, "director");
+        assert_eq!(params.expected_name_revision, 2);
+        assert_eq!(params.name, "Renamed demo");
+    }
+}
+
+#[test]
 fn implementation_workspace_requires_explicit_child_navigation() {
     let mut app = app();
     let root = AgentId::from("director");
@@ -669,13 +718,13 @@ fn implementation_workspace_requires_explicit_child_navigation() {
     app.open_project_overview(lead.clone());
     let page = paint(&mut app, 40, 22);
     assert!(
-        page.contains("Implementer") && page.contains("h Hand back"),
+        page.contains("Implementer") && !page.contains("Hand back"),
         "{page}"
     );
     assert_eq!(app.selected.as_ref(), Some(&lead));
     let worker_id = AgentId::from("implementer");
     app.desk.select(Some(RowId::Chat(worker_id.clone())));
-    assert!(paint(&mut app, 40, 22).contains("Space p w/e"));
+    assert!(!paint(&mut app, 40, 22).contains("Enter worker"));
     enter(&mut app);
     assert_eq!(app.selected.as_ref(), Some(&worker_id));
     assert_eq!(app.key_workspace_target(), Some(worker_id));
@@ -692,7 +741,10 @@ fn lightweight_overview_and_leader_offer_its_own_chat_not_director_topics() {
     app.open_project_desk();
     app.open_project_overview(lead.clone());
     let overview = paint(&mut app, 54, 28);
-    assert!(overview.contains("Discuss in the lead chat"), "{overview}");
+    assert!(
+        overview.contains("Discussion is in the lead chat"),
+        "{overview}"
+    );
     assert!(
         !overview.contains("Discuss with director") && !overview.contains("n topic"),
         "{overview}"
@@ -703,7 +755,10 @@ fn lightweight_overview_and_leader_offer_its_own_chat_not_director_topics() {
     keys(&mut app, " pn");
     assert!(app.topic_id().is_none());
     esc(&mut app);
-    keys(&mut app, "l");
+    keys(&mut app, "lcr");
+    assert_eq!(app.desk.page(), Some(&Page::Overview(lead.clone())));
+    keys(&mut app, " pl");
+    assert!(!app.desk_is_open());
     assert_eq!(app.selected.as_ref(), Some(&lead));
 }
 

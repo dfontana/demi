@@ -1648,7 +1648,6 @@ fn regular_project_overview_help_leaves_handler_commands_in_space() {
         app.direct.quiet_take_supported = true;
         app.open_project_desk();
         app.open_project_overview("lead-a".into());
-        assert!(!app.lightweight_overview());
         app.help = true;
         let view = paint(&mut app, 54, 28);
         let popup = view
@@ -1657,10 +1656,20 @@ fn regular_project_overview_help_leaves_handler_commands_in_space() {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            popup.contains("? · Project Overview") && popup.contains("Space commands"),
+            popup.contains("? · Project Overview")
+                && popup.contains("Space commands")
+                && popup.contains("Select a row")
+                && popup.contains("Open the selected row"),
             "{view}"
         );
-        for omitted in ["Space p h", "Space p c", label] {
+        for omitted in [
+            "Space p h",
+            "Space p c",
+            "View the lead chat",
+            "New discussion",
+            "Rename",
+            label,
+        ] {
             assert!(!popup.contains(omitted), "{view}");
         }
         app.key(key(KeyCode::Char(' ')));
@@ -1688,7 +1697,7 @@ fn raw_project_suffix_cannot_reverse_a_completed_overview_toggle() {
     let lead = AgentId::from("lead-a");
     app.open_project_overview(lead.clone());
     let view = paint(&mut app, 40, 22);
-    assert!(view.contains("Space p h Take over"), "{view}");
+    assert!(!view.contains("Take over"), "{view}");
     let toggle = |app: &mut App| {
         for ch in [' ', 'p'] {
             app.key(key(KeyCode::Char(ch)));
@@ -1724,7 +1733,7 @@ fn raw_project_suffix_cannot_reverse_a_completed_overview_toggle() {
     );
     for _ in 0..3 {
         let view = paint(&mut app, 40, 22);
-        assert!(view.contains("Space p h Hand back"), "{view}");
+        assert!(!view.contains("Hand back"), "{view}");
         app.key(key(KeyCode::Char('h')));
         assert!(app.pending.is_none(), "bare h cannot reverse the transfer");
     }
@@ -1737,50 +1746,82 @@ fn raw_project_suffix_cannot_reverse_a_completed_overview_toggle() {
 }
 
 #[test]
-fn desk_handoff_pointer_intent_is_invalid_after_revision_change_or_resize() {
-    let mut app = populated();
-    authority(&mut app, ProjectHandler::Director, 0);
-    app.open_project_desk();
-    app.open_project_overview("lead-a".into());
-    paint(&mut app, 54, 28);
-    let target = app
-        .desk
-        .hits
-        .iter()
-        .find(|hit| matches!(hit.action, Action::Handoff(_, HandoffAction::Take(_))))
-        .unwrap()
-        .area;
-    let left = MouseButton::Left;
-    app.mouse(MouseEventKind::Down(left), target.x, target.y);
-    authority(&mut app, ProjectHandler::Owner, 1);
-    app.mouse(MouseEventKind::Up(left), target.x, target.y);
-    assert!(!app.direct_has_dialog());
-    assert!(app.pending.is_none());
-    app.direct.quiet_supported = true;
-    let return_hit = |app: &App| {
-        app.desk
-            .hits
-            .iter()
-            .find(|hit| matches!(hit.action, Action::Handoff(_, HandoffAction::Return(_))))
-            .unwrap()
-            .area
+fn overview_discussion_rename_fences_painted_id_and_title() {
+    use demi_protocol::topics::{
+        DirectorTopic, DirectorTopicsPage, DirectorTopicsParams, TopicOrigin,
     };
-    let view = paint(&mut app, 54, 28);
-    let shortcut = "Space p h Hand back";
-    assert!(view.contains(shortcut), "{view}");
-    let target = return_hit(&app);
-    assert_eq!(usize::from(target.width), shortcut.width());
-    app.mouse(MouseEventKind::Down(left), target.x, target.y);
-    app.terminal_resized();
+
+    let mut app = populated();
+    app.set_director_topics_available(true);
+    let root = AgentId::from("director");
+    let lead = AgentId::from("lead-a");
+    let id = TopicId::from("topic-one");
+    let load = |app: &mut App, title: &str| {
+        app.director_topics_loaded(
+            DirectorTopicsParams {
+                director_id: root.clone(),
+            },
+            Ok(DirectorTopicsPage {
+                topics: vec![
+                    DirectorTopic {
+                        id: id.clone(),
+                        director_id: root.clone(),
+                        title: title.into(),
+                        origin: TopicOrigin::Project {
+                            lead_id: lead.clone(),
+                        },
+                        linked_lead_id: None,
+                    },
+                    DirectorTopic {
+                        id: "legacy".into(),
+                        director_id: root.clone(),
+                        title: "Legacy".into(),
+                        origin: TopicOrigin::Director,
+                        linked_lead_id: Some(lead.clone()),
+                    },
+                ],
+                session_guard: "exact session guard".into(),
+            }),
+        );
+    };
+    let keys = |app: &mut App, text: &str| {
+        for ch in text.chars() {
+            app.key(key(KeyCode::Char(ch)));
+        }
+    };
+    app.open_project_desk();
+    app.open_project_overview(lead.clone());
+    load(&mut app, "Original title");
+    for row in [RowId::Topic("legacy".into()), RowId::Chat(lead.clone())] {
+        app.desk.select(Some(row));
+        paint(&mut app, 40, 22);
+        keys(&mut app, " p");
+        let menu = paint(&mut app, 40, 22);
+        assert!(!menu.contains("Rename"), "{menu}");
+        app.key(key(KeyCode::Esc));
+    }
+
+    app.desk.select(Some(RowId::Topic(id.clone())));
     paint(&mut app, 40, 22);
-    app.mouse(MouseEventKind::Up(left), target.x, target.y);
-    assert!(!app.direct_has_dialog());
+    keys(&mut app, "r");
+    assert_eq!(app.desk.page(), Some(&Page::Overview(lead.clone())));
+    keys(&mut app, " p");
+    let menu = paint(&mut app, 40, 22);
+    assert!(menu.contains("r  Rename discussion"), "{menu}");
+
+    load(&mut app, "Changed elsewhere");
+    paint(&mut app, 40, 22);
+    keys(&mut app, "r");
+    assert!(app.leader.is_none());
+    assert_eq!(app.desk.page(), Some(&Page::Overview(lead.clone())));
     assert!(app.pending.is_none());
-    let target = return_hit(&app);
-    app.mouse(MouseEventKind::Down(left), target.x, target.y);
-    app.mouse(MouseEventKind::Up(left), target.x, target.y);
-    assert!(!app.direct_has_dialog());
-    assert!(
-        matches!(app.pending.as_ref(), Some(crate::worker::Work::ProjectTransfer { command: crate::app::TransferCommand::HandbackQuiet(p), .. }) if p.lead_id == AgentId::from("lead-a") && p.director_id == AgentId::from("director") && p.expected_revision == 1)
+
+    keys(&mut app, " pr");
+    assert_eq!(
+        app.desk.page(),
+        Some(&Page::RenameTopic(id.clone(), "Changed elsewhere".into()))
     );
+    load(&mut app, "Changed again");
+    app.key(key(KeyCode::Enter));
+    assert!(app.pending.is_none());
 }

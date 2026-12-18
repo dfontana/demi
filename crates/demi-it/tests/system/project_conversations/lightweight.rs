@@ -163,10 +163,15 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
                 && !t.shown("Discuss with director")
         },
     );
-    // On a conventional project, Overview n opens a discussion with the
-    // director. A lightweight lead owns the conversation instead.
-    tui.key(b"n");
-    assert!(desk_page(&tui, "Sketch the release plan / Overview"));
+    // A lightweight lead owns the discussion. Its Overview uses the
+    // Project menu, with no bare rename or discussion actions.
+    for hint in ["r rename", "l lead", "Enter view chat", "Space p h"] {
+        assert!(!tui.shown(hint), "{}", tui.screen());
+    }
+    tui.key(b"lncr");
+    tui.key(b" p");
+    show(&mut tui, "r  Rename project");
+    assert!(!tui.shown("New discussion"), "{}", tui.screen());
     tui.key(b"r");
     show(&mut tui, "Rename project");
     tui.key(&[ESC, b"%c"].concat());
@@ -182,7 +187,7 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
         born,
         "rename does not transfer authority"
     );
-    tui.key(b"l");
+    tui.key(b" pl");
     wait_recipient(&mut tui, RENAMED);
     show(&mut tui, ANSWER);
     composer_for(&tui, RENAMED);
