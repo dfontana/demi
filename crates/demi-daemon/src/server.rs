@@ -1917,8 +1917,17 @@ async fn call(
         rpc_method::AGENTS_STOP => {
             let p: StopParams = params(p)?;
             authorize_target(d, caller_id.as_ref(), &p.id, "stop", false)?;
-            let mode = p.mode;
-            ask(d, &p.id, |reply| Cmd::Stop { mode, reply }).await?;
+            // A legacy owner TUI cannot review a specific rotated
+            // conversation. Its omitted expectation can only address generation 0.
+            let conversation_generation = p
+                .conversation_generation
+                .or((caller_id.is_none() && caller_kind == Some(ClientKind::Tui)).then_some(0));
+            ask(d, &p.id, |reply| Cmd::Stop {
+                mode: p.mode,
+                conversation_generation,
+                reply,
+            })
+            .await?;
             ok(json!({}))
         }
         rpc_method::AGENTS_PARK_IDLE => {
@@ -1926,6 +1935,7 @@ async fn call(
             require_tree_owner(true, caller_kind, caller_id.as_ref())?;
             ask_eligible(d, &p.id, true, |reply| Cmd::Stop {
                 mode: StopMode::Park,
+                conversation_generation: None,
                 reply,
             })
             .await?;

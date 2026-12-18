@@ -200,6 +200,7 @@ pub enum Cmd {
     },
     Stop {
         mode: StopMode,
+        conversation_generation: Option<u32>,
         reply: oneshot::Sender<Result<()>>,
     },
     /// Promptless wake, only after the Tree guard has admitted it.
@@ -1065,7 +1066,7 @@ impl Actor {
                     }
                 }
             }
-            Cmd::Stop { mode, reply } => self.stop(mode, None, Some(reply), guarded).await,
+            Cmd::Stop { mode, reply, .. } => self.stop(mode, None, Some(reply), guarded).await,
             Cmd::Unpark { reply } => {
                 let _ = reply.send(self.unpark().await);
             }

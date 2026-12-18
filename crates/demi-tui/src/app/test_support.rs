@@ -204,7 +204,7 @@ impl Host for FakeHost {
         self.events.send("dequeue").unwrap();
         Ok(InterruptResult::default())
     }
-    fn stop(&mut self, _: &AgentId, mode: StopMode) -> OperationResult<Lifecycle> {
+    fn stop(&mut self, _: &AgentId, mode: StopMode, _: u32) -> OperationResult<Lifecycle> {
         self.events.send("stop").unwrap();
         Ok(match mode {
             StopMode::Park => Lifecycle::Parked { auto: None },

@@ -57,6 +57,7 @@ async fn stop_ahead_of_promotion(failed_launch: bool) {
     let (reply, receipt) = oneshot::channel();
     tx.send(Cmd::Stop {
         mode: StopMode::Kill,
+        conversation_generation: None,
         reply,
     })
     .unwrap();

@@ -91,6 +91,7 @@ pub(crate) enum Work {
         id: AgentId,
         mode: StopMode,
         before: Option<Lifecycle>,
+        conversation_generation: u32,
     },
     /// Resume each agent in order; a refusal does not stop the rest.
     Resume {
@@ -426,8 +427,15 @@ impl Worker {
                         result: run_operation(&mut failed, || host.recover_held(params.clone())),
                         params,
                     },
-                    Work::Stop { id, mode, before } => Completion::Stopped {
-                        result: run_operation(&mut failed, || host.stop(&id, mode)),
+                    Work::Stop {
+                        id,
+                        mode,
+                        before,
+                        conversation_generation,
+                    } => Completion::Stopped {
+                        result: run_operation(&mut failed, || {
+                            host.stop(&id, mode, conversation_generation)
+                        }),
                         id,
                         mode,
                         before,

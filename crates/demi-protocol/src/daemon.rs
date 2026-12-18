@@ -330,6 +330,9 @@ pub struct SendParams {
 pub struct StopParams {
     pub id: AgentId,
     pub mode: StopMode,
+    /// Conversation observed by the owner, checked in actor mailbox order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_generation: Option<u32>,
 }
 
 /// `requests.list`: open requests, all of them by default.

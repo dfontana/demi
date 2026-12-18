@@ -493,7 +493,7 @@ fn interrupt(c: &mut Client, a: &AgentRow) -> Result<()> {
 
 fn stop(c: &mut Client, a: &AgentRow, kill: bool) -> Result<()> {
     let mode = if kill { StopMode::Kill } else { StopMode::Park };
-    c.stop(a.id.clone(), mode)?;
+    c.stop(a.id.clone(), mode, None)?;
     let now = c.agent(&a.id)?.row;
     outln!("{}: {}", a.name, lifecycle(&now.lifecycle));
     Ok(())

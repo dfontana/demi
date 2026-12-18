@@ -754,8 +754,13 @@ impl demi_tui::Host for TuiHost {
         self.operation(|c| c.dequeue(id))
     }
 
-    fn stop(&mut self, id: &AgentId, mode: StopMode) -> OperationResult<Lifecycle> {
-        self.operation(|c| c.stop(id.clone(), mode))?;
+    fn stop(
+        &mut self,
+        id: &AgentId,
+        mode: StopMode,
+        conversation_generation: u32,
+    ) -> OperationResult<Lifecycle> {
+        self.operation(|c| c.stop(id.clone(), mode, Some(conversation_generation)))?;
         self.rpc(|c| c.agent(id))
             .map(|r| r.row.lifecycle)
             .map_err(|error| {

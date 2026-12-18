@@ -341,6 +341,24 @@ impl Actor {
             c.reject("unpark requires Tree eligibility", &mut rejected);
             return;
         }
+        // /new can complete while a Stop confirmed for the old writer is
+        // waiting in this mailbox. Refuse before touching the replacement.
+        if let Cmd::Stop {
+            conversation_generation: Some(expected),
+            ..
+        } = &c
+            && !self
+                .d
+                .reg
+                .conversation(&self.id)
+                .is_ok_and(|conversation| conversation.generation == *expected)
+        {
+            c.reject(
+                "conversation changed or could not be verified; review the current agent before stopping",
+                &mut rejected,
+            );
+            return;
+        }
         // The TUI may have dispatched its old General or discussion draft
         // while another owner's /new was closing this actor's previous Pi.
         // Check in mailbox order, before reserving an operation or a prompt.
@@ -413,6 +431,7 @@ impl Actor {
         match c {
             Cmd::Stop {
                 mode: mode @ StopMode::Park,
+                conversation_generation,
                 reply,
             } if !guarded => match self.park_role_gate() {
                 Ok(()) => {
@@ -420,7 +439,12 @@ impl Actor {
                     self.park_admitted(reply).await;
                 }
                 Err(LifecycleGateError::Refused(reason)) => {
-                    Cmd::Stop { mode, reply }.reject(reason, &mut rejected);
+                    Cmd::Stop {
+                        mode,
+                        conversation_generation,
+                        reply,
+                    }
+                    .reject(reason, &mut rejected);
                 }
                 Err(LifecycleGateError::Lookup(error)) => reply_error(reply, error),
             },

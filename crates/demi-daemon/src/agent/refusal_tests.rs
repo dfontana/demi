@@ -272,6 +272,7 @@ async fn tree_skip_precedes_idle_reset_and_attach_precedes_the_panel_fence() {
     let (cmd, rejected) = rpc_command(
         Cmd::Stop {
             mode: StopMode::Kill,
+            conversation_generation: None,
             reply: oneshot::channel().0,
         },
         false,

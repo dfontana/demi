@@ -1446,6 +1446,8 @@ impl App {
                     !tracked || !pending_command || (self.drain_feed() && self.telemetry_current());
                 if !current || !self.epoch_current(bound) {
                     if pending_command {
+                        // Discard the review along with its never-sent work.
+                        self.take_queued_agent_plan(&work);
                         self.clear_mutation_progress();
                         self.notice(
                             Severity::Warning,

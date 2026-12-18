@@ -1806,6 +1806,8 @@ export interface ScopedModels {
 export interface StopParams {
   id: AgentId;
   mode: StopMode;
+  /** Conversation observed by the owner, checked in actor mailbox order. */
+  conversationGeneration?: number | null;
 }
 
 export type StopMode =

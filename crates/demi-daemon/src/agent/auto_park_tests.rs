@@ -82,6 +82,7 @@ async fn tree_park_rechecks_idle_evidence_and_never_aborts_active_work() {
             .command(Cmd::Rpc {
                 command: Box::new(Cmd::Stop {
                     mode: StopMode::Park,
+                    conversation_generation: None,
                     reply: oneshot::channel().0,
                 }),
                 require_eligible: true,
@@ -102,6 +103,7 @@ async fn tree_park_rechecks_idle_evidence_and_never_aborts_active_work() {
         .command(Cmd::Rpc {
             command: Box::new(Cmd::Stop {
                 mode: StopMode::Park,
+                conversation_generation: None,
                 reply,
             }),
             require_eligible: true,
@@ -116,6 +118,7 @@ async fn tree_park_rechecks_idle_evidence_and_never_aborts_active_work() {
     w.actor
         .command(Cmd::Stop {
             mode: StopMode::Kill,
+            conversation_generation: None,
             reply,
         })
         .await;
@@ -166,6 +169,7 @@ async fn panel_intent_blocks_idle_park_but_not_kill_or_its_writer_proof() {
         .command(Cmd::Rpc {
             command: Box::new(Cmd::Stop {
                 mode: StopMode::Park,
+                conversation_generation: None,
                 reply: oneshot::channel().0,
             }),
             require_eligible: true,
@@ -182,6 +186,7 @@ async fn panel_intent_blocks_idle_park_but_not_kill_or_its_writer_proof() {
     w.actor
         .command(Cmd::Stop {
             mode: StopMode::Kill,
+            conversation_generation: None,
             reply,
         })
         .await;
@@ -535,6 +540,7 @@ async fn actor_does_not_auto_park_over_a_manual_stop() {
     w.actor
         .command(Cmd::Stop {
             mode: StopMode::Park,
+            conversation_generation: None,
             reply: oneshot::channel().0,
         })
         .await;

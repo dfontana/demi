@@ -228,8 +228,17 @@ impl Client {
         }
     }
 
-    pub(crate) fn stop(&mut self, id: AgentId, mode: StopMode) -> CallResult<Empty> {
-        let params = StopParams { id, mode };
+    pub(crate) fn stop(
+        &mut self,
+        id: AgentId,
+        mode: StopMode,
+        conversation_generation: Option<u32>,
+    ) -> CallResult<Empty> {
+        let params = StopParams {
+            id,
+            mode,
+            conversation_generation,
+        };
         self.request(method::AGENTS_STOP, &params, "decode stop result")
     }
 

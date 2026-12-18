@@ -302,6 +302,107 @@ fn stale_general_send_during_another_tuis_reset_keeps_its_draft_out_of_new_pi() 
 }
 
 #[test]
+fn stale_kill_during_another_tuis_reset_does_not_stop_new_pi() {
+    const NEW_PROMPT: &str = "confirm the new writer can still reply";
+    const NEW_REPLY: &str = "FRESH_WRITER_RESPONDS";
+    let mut world = World::sandbox();
+    world.config(format!("[director]\nname = '{DIRECTOR}'\n"));
+    world.delay_pi_exit();
+    world.expect_case("director", vec![pi_text_exchange(NEW_PROMPT, NEW_REPLY)]);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let id = ensure_director(&mut owner);
+    owner.idle(&id);
+    let mut first = open_general(&world, 24, 120);
+    let mut second = open_general(&world, 24, 120);
+    open_review_with_repeats(&mut first);
+    second.send(b" ak");
+    second.wait_for("review Kill for the old running director", WAIT, |t| {
+        t.shown(&format!("Kill {DIRECTOR}?")) && t.shown("Enter kill")
+    });
+    submit_fresh_with_released_enter(&mut first);
+    assert!(common::wait(|| world.path("home/shutting-down").exists()));
+    second.send(&[ENTER_PRESS, ENTER_RELEASE].concat());
+    second.wait_for(
+        "confirmed Kill is pending during old Pi shutdown",
+        WAIT,
+        |t| t.shown(&format!("Killing {DIRECTOR}")),
+    );
+    fs::write(world.path("home/finish"), "").unwrap();
+    wait_for_generation(&mut first, &mut owner, &id, 1);
+    second.wait_for("the queued Kill settles", WAIT, |t| {
+        !t.shown(&format!("Killing {DIRECTOR}")) && t.shown("no messages yet")
+    });
+    let row = owner.ok("agents.get", json!({"id":id}))["row"].clone();
+    assert_eq!(row["conversation"]["launch"], 2, "{row}");
+    assert_eq!(
+        row["lifecycle"]["state"], "running",
+        "Kill confirmed for the old director stopped its new writer: {row}"
+    );
+    assert!(
+        !second.shown(&format!("Killed {DIRECTOR}")),
+        "{}",
+        second.screen()
+    );
+
+    let mut tui_wire = Client::connect(&world.runtime().join("demid.sock"));
+    tui_wire.ok("hello", json!({"client":"tui","protocolVersion":9}));
+    for params in [
+        json!({"id":id,"mode":"kill","conversationGeneration":0}),
+        json!({"id":id,"mode":"kill"}),
+    ] {
+        // The explicit old review and a legacy v9 TUI submission without
+        // an expectation both have proved no effect after rotation.
+        let error = tui_wire.request("agents.stop", params).unwrap_err();
+        assert_eq!(error["code"], RpcError::REFUSED, "{error}");
+        assert_eq!(error["noEffect"], "refused", "{error}");
+        assert!(
+            error["message"]
+                .to_string()
+                .contains("conversation changed"),
+            "{error}"
+        );
+    }
+    second.send(format!("i{NEW_PROMPT}\r").as_bytes());
+    second.wait_for("new Pi accepts a deliberate new message", WAIT, |t| {
+        t.shown(NEW_REPLY)
+    });
+    assert!(prompt_frames(&world, &id, 1).is_empty());
+    assert_eq!(prompt_frames(&world, &id, 2)[0]["message"], NEW_PROMPT);
+    assert!(first.quit().success());
+    assert!(second.quit().success());
+
+    // Explicit CLI stops still address the current agent without a TUI review.
+    owner.ok("agents.stop", json!({"id":id,"mode":"kill"}));
+    assert_eq!(owner.row(&id)["lifecycle"]["state"], "stopped");
+    world.stop_daemon();
+}
+
+#[test]
+fn legacy_tui_stop_still_targets_an_ordinary_worker_after_relaunch() {
+    let mut world = World::sandbox();
+    world.expect_prompt("worker's original task", "worker's original reply");
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let id = owner.spawn(&world.path("work"), "worker's original task");
+    assert!(common::wait(|| {
+        current_transcript(&mut owner, &id)
+            .to_string()
+            .contains("worker's original reply")
+    }));
+    owner.idle(&id);
+    let mut tui_wire = Client::connect(&world.runtime().join("demid.sock"));
+    tui_wire.ok("hello", json!({"client":"tui","protocolVersion":9}));
+    tui_wire.ok("agents.stop", json!({"id":id,"mode":"kill"}));
+    owner.ok("agents.resume", json!({"id":id}));
+    owner.idle(&id);
+    assert!(world.agent_dir(&id).join("launch.2.json").is_file());
+    tui_wire.ok("agents.stop", json!({"id":id,"mode":"kill"}));
+    assert_eq!(owner.row(&id)["lifecycle"]["state"], "stopped");
+    world.stop_daemon();
+}
+
+#[test]
 fn fresh_keeps_project_and_worker_and_reconnects_same_agent_for_two_tui_clients() {
     let (mut world, mut owner, id) = world_with_old_history();
     let mut director_client = world.agent_client(&id);

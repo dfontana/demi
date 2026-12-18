@@ -279,7 +279,12 @@ pub trait Host {
     }
     /// Park or kill; returns the agent's lifecycle afterwards, since stopping
     /// an agent that isn't running may change nothing.
-    fn stop(&mut self, id: &AgentId, mode: StopMode) -> OperationResult<Lifecycle>;
+    fn stop(
+        &mut self,
+        id: &AgentId,
+        mode: StopMode,
+        conversation_generation: u32,
+    ) -> OperationResult<Lifecycle>;
     fn resume(&mut self, id: &AgentId, repair: bool) -> OperationResult<()>;
     /// `agents.remove`: demid enforces every removal rule.
     fn remove(&mut self, id: &AgentId, workspace: RemoveWorkspace)

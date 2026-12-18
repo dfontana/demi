@@ -340,6 +340,7 @@ impl App {
                 id,
                 mode: StopMode::Kill,
                 before: Some(plan.lifecycle.clone()),
+                conversation_generation: plan.generation,
             }),
         };
         if queued {
@@ -672,26 +673,29 @@ impl App {
         )
     }
 
+    pub(super) fn take_queued_agent_plan(&mut self, work: &Work) -> Option<AgentPlan> {
+        let index = self
+            .queued_operations
+            .iter()
+            .position(|plan| plan.matches_work(work))?;
+        Some(self.queued_operations.remove(index))
+    }
+
     /// Check the last local facts again before an exact lifecycle operation
     /// leaves the mailbox. The RPC/actor still arbitrates effective readiness.
     pub(super) fn allow_reviewed_dispatch(&mut self, work: &Work) -> bool {
-        if let Some(index) = self
-            .queued_operations
-            .iter()
-            .position(|plan| plan.matches_work(work))
+        if let Some(plan) = self.take_queued_agent_plan(work)
+            && (!self.drain_feed() || self.agent_plan(plan.operation, true).as_ref() != Ok(&plan))
         {
-            let plan = self.queued_operations.remove(index);
-            if !self.drain_feed() || self.agent_plan(plan.operation, true).as_ref() != Ok(&plan) {
-                if plan.operation == AgentOperation::Attach {
-                    self.action = None;
-                }
-                self.clear_mutation_progress();
-                self.notice(
-                    Severity::Warning,
-                    "Scope or state changed before dispatch. Nothing was sent.",
-                );
-                return false;
+            if plan.operation == AgentOperation::Attach {
+                self.action = None;
             }
+            self.clear_mutation_progress();
+            self.notice(
+                Severity::Warning,
+                "Scope or state changed before dispatch. Nothing was sent.",
+            );
+            return false;
         }
         self.allow_remove_dispatch(work)
     }
@@ -953,6 +957,53 @@ mod tests {
         );
         app.request_quit();
         assert!(app.quit && app.quit_confirmation.is_none());
+    }
+
+    #[test]
+    fn canceling_a_queued_kill_does_not_consume_the_next_review() {
+        let (mut app, _feed) = crate::app::test_support::connected_app();
+        let (events, _rx) = mpsc::channel();
+        let worker = Worker::start(FakeHost {
+            events,
+            send_gate: Default::default(),
+            subscribe_gate: None,
+            send_error: None,
+        })
+        .unwrap();
+        let mut row = app.agents[0].clone();
+        row.role = demi_protocol::agent::Role::Director;
+        row.conversation = Some(demi_protocol::conversation::Conversation {
+            generation: 0,
+            first_launch: 1,
+            launch: 1,
+            turn: 0,
+        });
+        app.notify(demi_protocol::daemon::Notification::Row(row.clone()));
+        app.queue_agent_plan(app.agent_plan(AgentOperation::Kill, false).unwrap());
+        row.conversation = Some(demi_protocol::conversation::Conversation {
+            generation: 1,
+            first_launch: 2,
+            launch: 2,
+            turn: 0,
+        });
+        app.notify(demi_protocol::daemon::Notification::Row(row));
+        app.pump(&worker);
+        assert!(app.notice_text().contains("action not attempted"));
+        assert!(!app.mutation_pending());
+
+        app.queue_agent_plan(app.agent_plan(AgentOperation::Kill, false).unwrap());
+        app.pump(&worker);
+        assert!(
+            app.mutation_pending(),
+            "a confirmed Kill for the new conversation must dispatch: {}",
+            app.notice_text()
+        );
+        assert!(matches!(
+            worker
+                .replies
+                .recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(crate::worker::Completion::Stopped { .. })
+        ));
     }
 
     #[test]
