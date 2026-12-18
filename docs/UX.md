@@ -111,6 +111,20 @@ Keep screen-specific feedback scoped to that screen.
 >
 > **How to check it** …
 
+> **Prefer** a clearly framed, opaque `?` popup that lists local shortcuts
+> and points to `Space commands` once.
+>
+> **Where this applies** Contextual `?` help, not the Space menu, other screens,
+> or what the keys and mouse do.
+>
+> **Why** A borderless sheet blends into a busy screen. The owner uses `?`
+> for nearby shortcuts, not reminders about `i`, clicks, arrow keys or chords
+> already discoverable in the Space menu. Keep `j`/`k` hints where they apply.
+>
+> **How to check it** Open `?` over a busy screen at all three reference sizes.
+> The frame, heading and footer should stand apart from the background; `Space`
+> should open its usual menu and backing out should return to the same task.
+
 > **Prefer** opening the published review directly when the owner taps an
 > opted-in artifact phone notification.
 >

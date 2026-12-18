@@ -960,6 +960,7 @@ struct HitRects {
     project_completion_choice: Option<usize>,
     project_picker_choice: Option<usize>,
     help: Rect,
+    help_rows: u16,
     leader: Rect,
     picker: Rect,
     picker_rows: Option<(Rect, usize)>,

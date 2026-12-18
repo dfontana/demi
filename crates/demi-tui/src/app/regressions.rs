@@ -4562,14 +4562,47 @@ fn wide_composer_help_shows_local_keys_without_other_panes() {
         "Alt+Enter",
         "Ctrl+g",
         "Complete / or @",
+        "Stash / restore",
         "Esc back · Space commands",
     ] {
         assert!(rendered.contains(wanted), "{wanted}: {rendered}");
     }
-    assert!(
-        !rendered.contains("Decline request") && !rendered.contains("Step through blocks"),
-        "{rendered}"
-    );
+    for omitted in [
+        "Decline request",
+        "Step through blocks",
+        "Enter Insert",
+        "Recall your queue",
+        "Same stash",
+        "Open commands",
+        "Space c s",
+        "Space v",
+    ] {
+        assert!(!rendered.contains(omitted), "{omitted}: {rendered}");
+    }
+    assert_eq!(rendered.matches("Space commands").count(), 1, "{rendered}");
+}
+
+#[test]
+fn help_keeps_a_visible_cue_when_resized_below_the_popup_minimum() {
+    let mut app = app();
+    app.key(key('?'));
+    assert!(screen(&mut app, 30, 15).contains("Space commands"));
+    screen(&mut app, 40, 9);
+    app.mouse(MouseEventKind::ScrollDown, 20, 4);
+    assert_eq!(app.help_scroll, 1, "do not skip past the next shortcut");
+    for (width, height) in [(7, 9), (4, 8), (2, 3), (40, 3), (40, 4)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| app.draw_current_help(frame, frame.area()))
+            .unwrap();
+        let text = buffer_rows(terminal.backend().buffer()).join("\n");
+        assert!(text.contains('?'), "{width}x{height}: {text}");
+        if width >= 3 {
+            assert!(text.contains('┏'), "{width}x{height}: {text}");
+        }
+    }
+    app.key(code(CrosstermKeyCode::Esc));
+    assert!(!app.help);
 }
 
 #[test]
@@ -4608,8 +4641,6 @@ fn inbox_ignores_clicks_in_its_list_without_losing_keyboard_selection() {
     }
 }
 
-/// The narrow one-column scrolling help is in demi-it
-/// tui.rs::narrow_terminal_shows_one_pane_at_a_time.
 #[test]
 fn leader_and_contextual_help_keep_actions_visible_at_supported_sizes() {
     for (w, h) in [(40, 22), (40, 40), (54, 28), (80, 24), (120, 24)] {

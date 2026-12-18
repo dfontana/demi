@@ -797,7 +797,15 @@ fn phone_updates_footer_keeps_open_and_both_acknowledgment_hints() {
     }
     app.key(key(KeyCode::Char('?')));
     let help = paint(&mut app, 40, 22);
-    assert!(help.contains("Open progress excerpt"), "{help}");
+    let popup = help
+        .lines()
+        .filter_map(|row| row.split('┃').nth(1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for wanted in ["j k", "Open progress excerpt", "Space commands"] {
+        assert!(popup.contains(wanted), "{help}");
+    }
+    assert!(!popup.contains(['↑', '↓']), "{help}");
 }
 
 #[test]
@@ -1587,7 +1595,7 @@ fn wheel_steps_updates_but_only_pans_an_open_excerpt() {
 }
 
 #[test]
-fn regular_project_overview_help_tracks_the_painted_toggle_direction() {
+fn regular_project_overview_help_leaves_handler_commands_in_space() {
     for (handler, label) in [
         (ProjectHandler::Director, "Take over"),
         (ProjectHandler::Owner, "Hand back"),
@@ -1601,11 +1609,23 @@ fn regular_project_overview_help_tracks_the_painted_toggle_direction() {
         assert!(!app.lightweight_overview());
         app.help = true;
         let view = paint(&mut app, 54, 28);
+        let popup = view
+            .lines()
+            .filter_map(|row| row.split('┃').nth(1))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            view.contains("? · Project Overview")
-                && view
-                    .lines()
-                    .any(|row| row.contains("Space p h") && row.contains(label)),
+            popup.contains("? · Project Overview") && popup.contains("Space commands"),
+            "{view}"
+        );
+        for omitted in ["Space p h", "Space p c", label] {
+            assert!(!popup.contains(omitted), "{view}");
+        }
+        app.key(key(KeyCode::Char(' ')));
+        app.key(key(KeyCode::Char('p')));
+        let view = paint(&mut app, 54, 28);
+        assert!(
+            view.contains("Space p · Project") && view.contains(&format!("h  {label}")),
             "{view}"
         );
         assert!(app.pending.is_none());

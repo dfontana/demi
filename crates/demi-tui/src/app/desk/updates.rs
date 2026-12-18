@@ -344,7 +344,7 @@ impl App {
             Page::Updates => Some((
                 "Updates",
                 &[
-                    ("j k · ↑↓", "Select a row"),
+                    ("j k", "Select a row"),
                     ("Enter", "Open selected row"),
                     ("s", "Open progress excerpt"),
                     ("a", "Ack selected progress and advance"),
@@ -355,7 +355,7 @@ impl App {
             Page::Progress(lead, id) => {
                 const DETAIL_KEYS: &[(&str, &str)] = &[
                     ("a", "Ack if footer shows a"),
-                    ("j k · ↑↓", "Scroll excerpt"),
+                    ("j k", "Scroll excerpt"),
                     ("l", "View lead chat"),
                     ("Esc", "Back to Updates"),
                 ];

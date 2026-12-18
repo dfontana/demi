@@ -132,7 +132,11 @@ impl App {
             InputOwner::Help => {
                 self.transcript_drag = None;
                 if let Some(delta) = wheel.filter(|_| self.hit_rects.help.contains(at)) {
-                    self.help_scroll = self.help_scroll.saturating_add_signed(delta as i16);
+                    // A wheel step must not skip shortcuts in a short popup.
+                    let rows = self.hit_rects.help_rows as i16;
+                    self.help_scroll = self
+                        .help_scroll
+                        .saturating_add_signed((delta as i16).clamp(-rows, rows));
                     self.dirty = true;
                 }
             }

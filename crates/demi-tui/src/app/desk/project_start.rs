@@ -345,7 +345,6 @@ impl App {
                         ("Enter", "Check status / open exact project"),
                         ("d", "After confirmed creation: done, keep stash"),
                         ("Esc", "Back · keep the check"),
-                        ("Space l", "Inspect Issues"),
                     ],
                 ))
             } else {
@@ -353,6 +352,7 @@ impl App {
                     "New project",
                     &[
                         ("Enter", "Send to start this project"),
+                        ("Alt+⇧+s · Alt+Ctrl+s", "Stash / restore"),
                         ("Ctrl+j / Shift+Enter", "Newline · local Helix editing"),
                         ("Ctrl+g", "Open the local $EDITOR"),
                         (
@@ -360,14 +360,8 @@ impl App {
                             "Choose launch preferences, not live settings",
                         ),
                         ("… inherit", "Clear a draft override, even offline"),
-                        (
-                            "Space c m/t",
-                            "Choose model/thinking without altering the prompt",
-                        ),
                         ("@path", "Complete from the TUI launch folder"),
                         ("Esc", "Normal, then back · draft kept"),
-                        ("Space c s", "Stash / restore in Normal"),
-                        ("Space q", "Quit TUI in Normal"),
                     ],
                 ))
             }
@@ -377,7 +371,6 @@ impl App {
                 &[
                     ("Enter", "Rename this exact project"),
                     ("Esc", "Normal, then back"),
-                    ("i", "Enter Insert"),
                 ],
             ))
         }

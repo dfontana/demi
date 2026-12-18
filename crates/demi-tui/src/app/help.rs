@@ -4,7 +4,7 @@ use demi_protocol::ids::{AgentId, RequestId, WorkspaceId};
 use demi_render::{theme, wrap};
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 
 use super::{App, Focus, TreeOperation, board, keys::StashTarget, surface};
 
@@ -417,7 +417,7 @@ impl App {
             self.leader_scope_label(menu, label_width),
             width,
         );
-        let used = draw_help_panel(frame, region, heading, lines, footer, leader.scroll, false);
+        let used = draw_leader_panel(frame, region, heading, lines, footer, leader.scroll);
         self.hit_rects.leader = used.1;
         if let Some(leader) = &mut self.leader {
             leader.scroll = used.0;
@@ -527,8 +527,6 @@ impl App {
                     ("l", "Discuss in the lead chat"),
                     ("Enter", "Open selected lead or worker"),
                     ("r", "Rename this project"),
-                    ("Space p h", "Take over / Hand back"),
-                    ("Space p c", "Check handler or transfer"),
                     ("Esc", "Back to Desk"),
                 ],
             );
@@ -537,12 +535,10 @@ impl App {
             return (
                 "Project Overview",
                 &[
-                    ("j k · ↑↓", "Select a row"),
+                    ("j k", "Select a row"),
                     ("Enter", "Open the selected row"),
                     ("l", "View the lead chat"),
                     ("n", "New discussion"),
-                    ("Space p h", "Take over / Hand back"),
-                    ("Space p c", "Check handler or transfer"),
                     ("Esc", "Back to Desk"),
                 ],
             );
@@ -551,7 +547,7 @@ impl App {
             return (
                 "Project Desk",
                 &[
-                    ("j k · ↑↓", "Select a row"),
+                    ("j k", "Select a row"),
                     ("Enter", "Open the selected row"),
                     ("n", "New project on Desk · discussion in Overview"),
                     ("r", "Rename project or its discussion"),
@@ -563,7 +559,7 @@ impl App {
             return (
                 "Project Desk",
                 &[
-                    ("j k · ↑↓", "Select a row"),
+                    ("j k", "Select a row"),
                     ("Enter", "Open selected row"),
                     ("Esc", "Back"),
                 ],
@@ -573,7 +569,7 @@ impl App {
             Focus::Transcript if self.topic_read_only() => (
                 "Legacy discussion · read only",
                 &[
-                    ("j k · ↑↓", "Scroll"),
+                    ("j k", "Scroll"),
                     ("p", "Load older exchanges"),
                     ("r", "Refresh history"),
                     ("Esc", "Back to Desk or Overview"),
@@ -582,40 +578,30 @@ impl App {
             Focus::Transcript if self.topic_id().is_some() => (
                 "Topic",
                 &[
-                    ("i", "Write in topic"),
-                    ("j k · ↑↓", "Scroll"),
+                    ("j k", "Scroll"),
                     ("p", "Load older exchanges"),
                     ("r", "Refresh history"),
-                    ("Space c l", "Jump to latest in topic"),
                     ("Esc", "Back to Desk or Overview"),
                 ],
             ),
             Focus::Transcript => (
                 "Transcript",
                 &[
-                    ("i", "Write to recipient"),
-                    ("j k · ↑↓", "Scroll"),
+                    ("j k", "Scroll"),
                     (", .", "Step through blocks"),
                     ("Enter", "Collapse / expand"),
-                    ("Click ▾ / ▸", "Collapse / expand"),
                     ("Drag", "Select and copy"),
-                    ("Space c l", "Jump to latest"),
-                    ("Space v", "Show Quiet / All"),
-                    ("Space p h", "Take over / Hand back"),
-                    ("Space p c", "Check project handler"),
                     ("Ctrl+c", "Interrupt named agent"),
                 ],
             ),
             Focus::Input if self.topic_id().is_some() => (
                 "Topic composer",
                 &[
-                    ("i", "Enter Insert"),
                     ("v", "Editor Select"),
                     ("Ctrl+g", "Edit in $EDITOR"),
                     ("Ctrl+j", "Newline"),
                     ("Enter", "Send to this topic"),
-                    ("Space c s", "Stash / restore now · Normal"),
-                    ("Alt+⇧+s · Alt+Ctrl+s", "Same stash"),
+                    ("Alt+⇧+s · Alt+Ctrl+s", "Stash / restore"),
                     ("Esc", "Leave current layer"),
                 ],
             ),
@@ -630,9 +616,7 @@ impl App {
                     &[
                         ("Enter", "Send to the lead"),
                         ("Ctrl+j", "Newline"),
-                        ("Space c s", "Stash / restore in Normal"),
-                        ("Space p h", "Take over / Hand back"),
-                        ("Space p c", "Check project handler"),
+                        ("Alt+⇧+s · Alt+Ctrl+s", "Stash / restore"),
                         ("Esc", "Leave current layer"),
                     ],
                 )
@@ -640,15 +624,12 @@ impl App {
             Focus::Input => (
                 "Composer",
                 &[
-                    ("i", "Enter Insert"),
                     ("v", "Editor Select"),
                     ("Ctrl+g", "Edit in $EDITOR"),
                     ("Ctrl+j", "Newline"),
                     ("Enter", "Send · auto"),
                     ("Alt+Enter", "Follow-up"),
-                    ("Alt+↑", "Recall your queue"),
-                    ("Space c s", "Stash / restore now · Normal"),
-                    ("Alt+⇧+s · Alt+Ctrl+s", "Same stash"),
+                    ("Alt+⇧+s · Alt+Ctrl+s", "Stash / restore"),
                     ("/ · @", "Commands / paths"),
                     ("Tab", "Complete / or @ when shown"),
                     ("Esc", "Leave current layer"),
@@ -658,18 +639,14 @@ impl App {
                 "Chat navigation",
                 &[
                     ("Enter", "Open focused switcher"),
-                    ("Space g n", "New director"),
-                    ("Space w", "Project desk"),
-                    ("i", "Write to recipient"),
                     ("Esc", "Back to transcript"),
                 ],
             ),
             Focus::Inbox if self.inbox.detail_open => (
                 "Inbox request",
                 &[
-                    ("↑↓", "Choose an answer"),
+                    ("j k", "Choose an answer"),
                     ("PgUp / PgDn", "Scroll question"),
-                    ("Alt+←/→", "Change request"),
                     ("Ctrl+x", "Decline request"),
                     ("Enter", "Reveal hidden selection first"),
                     ("Esc", "Back to Inbox"),
@@ -678,16 +655,15 @@ impl App {
             Focus::Inbox => (
                 "Inbox",
                 &[
-                    ("j k · ↑↓", "Select a request"),
+                    ("j k", "Select a request"),
                     ("Enter", "Reveal or open request"),
-                    ("Alt+←/→", "Change request"),
                     ("Esc", "Back to transcript"),
                 ],
             ),
             Focus::Board => (
                 "Boards",
                 &[
-                    ("j k · ↑↓", "Select or scroll"),
+                    ("j k", "Select or scroll"),
                     ("Enter", "Open selected thread"),
                     ("Ctrl+r", "Refresh"),
                     ("Esc", "Back"),
@@ -696,7 +672,7 @@ impl App {
             Focus::Artifacts => (
                 "Artifacts",
                 &[
-                    ("j k · ↑↓", "Select or scroll"),
+                    ("j k", "Select or scroll"),
                     ("Ctrl+r", "Refresh"),
                     ("Esc", "Back"),
                 ],
@@ -705,61 +681,129 @@ impl App {
     }
 
     pub(super) fn draw_current_help(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+        let width = area.width.saturating_sub(2).min(68);
+        let room = area.height - 2 * u16::from(area.height >= 7);
         let (context, keys) = self.help_context();
-        let mut entries = keys.to_vec();
-        if self.focus == Focus::Input && self.chat_presentation_available() {
-            entries.push(("Space v", "Show Quiet / All"));
+        let title = format!("? · {context}");
+        if width < 6 || room < 5 {
+            self.help_scroll = 0;
+            draw_help_cue(frame, area, &title);
+            return;
         }
+        let mut entries = keys.to_vec();
         if self.topic_id().is_none()
             && !self.key_desk_is_open()
             && !matches!(self.focus, Focus::Board | Focus::Artifacts)
         {
-            entries.extend([("Tab / Shift+Tab", "Next / previous focus")]);
+            entries.push(("Tab / Shift+Tab", "Next / previous focus"));
         }
-        entries.push(("Space", "Open commands ›"));
-        let lines = entries
-            .into_iter()
-            .map(|(key, what)| {
-                let what = if key == "Space p h" {
-                    self.project_direct_scope().map_or(what, |s| {
-                        if self.toggle_supported(s.before.handler) {
-                            s.toggle_label()
-                        } else {
-                            "Unavailable on this daemon"
-                        }
-                    })
-                } else {
-                    what
-                };
-                Line::from(vec![
-                    Span::styled(format!(" {key:<16} "), theme::ACCENT.bold()),
-                    Span::raw(what),
-                ])
-            })
-            .collect();
-        let title = format!("? · {context}");
-        let width = usize::from(area.width);
-        let label_width = width.saturating_sub(title.chars().count() + 2);
+        let block = help_frame().padding(Padding::horizontal(1));
+        let text_width = usize::from(block.inner(Rect::new(0, 0, width, room)).width);
+        let lines = help_rows(&entries, text_width);
+        let gap = u16::from(room >= 7);
+        // Two border rows, a heading, a footer, and optional breathing room.
+        let chrome = 4 + 2 * gap;
+        let height = (lines.len() + usize::from(chrome)).min(usize::from(room)) as u16;
+        let popup = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        let inner = block.inner(popup);
+        // Clear a cell on either side as well, so a background rule or a
+        // sliver of clipped text cannot run right into the frame.
+        frame.render_widget(Clear, Rect::new(popup.x - 1, popup.y, width + 2, height));
+        frame.render_widget(block, popup);
+
+        let label_width = text_width.saturating_sub(title.chars().count() + 2);
         let heading = panel_heading(
             &title,
             self.leader_scope_label(LeaderMenu::Root, label_width),
-            width,
+            text_width,
         );
-        let (scroll, hit, _) = draw_help_panel(
+        surface::draw_row(frame, Rect { height: 1, ..inner }, heading);
+        surface::draw_row(
             frame,
-            area,
-            heading,
-            lines,
-            surface::actions(&[
-                ("Esc", "back", theme::MUTED),
-                ("Space", "commands", theme::ACCENT),
-            ]),
-            self.help_scroll,
-            true,
+            Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
+            if text_width < "Esc back · Space commands".chars().count() {
+                surface::action("Space", "commands", theme::ACCENT)
+            } else {
+                surface::actions(&[
+                    ("Esc", "back", theme::MUTED),
+                    ("Space", "commands", theme::ACCENT),
+                ])
+            },
         );
-        self.help_scroll = scroll;
-        self.hit_rects.help = hit;
+
+        let body = Rect::new(inner.x, inner.y + 1 + gap, inner.width, height - chrome);
+        let max_scroll = lines.len().saturating_sub(usize::from(body.height)) as u16;
+        self.help_scroll = self.help_scroll.min(max_scroll);
+        frame.render_widget(Paragraph::new(lines).scroll((self.help_scroll, 0)), body);
+        if max_scroll > 0 {
+            self.hit_rects.help = popup;
+            self.hit_rects.help_rows = body.height;
+        }
     }
+}
+
+fn help_frame() -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Thick)
+        .border_style(theme::ACCENT.bold())
+}
+
+fn draw_help_cue(frame: &mut ratatui::Frame<'_>, area: Rect, title: &str) {
+    if area.is_empty() {
+        return;
+    }
+    // A resized terminal may not fit the body and footer, but it should
+    // still show that help owns input (Esc still dismisses it).
+    let height = area.height.min(3);
+    let popup = Rect::new(
+        area.x,
+        area.y + (area.height - height) / 2,
+        area.width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+    let mut row = popup;
+    if popup.width >= 3 && height >= 3 {
+        let block = help_frame();
+        row = block.inner(popup);
+        frame.render_widget(block, popup);
+    }
+    row.height = 1;
+    surface::draw_row(
+        frame,
+        row,
+        surface::title(if row.width < 3 { "?" } else { title }, theme::ACCENT),
+    );
+}
+
+fn help_rows(entries: &[(&str, &str)], width: usize) -> Vec<Line<'static>> {
+    // Keep room for descriptions on a phone. Long multi-key bindings can take
+    // their own row instead of making the description column too narrow.
+    let key_width = entries
+        .iter()
+        .map(|(key, _)| Line::raw(*key).width())
+        .filter(|len| *len <= width / 3)
+        .max()
+        .unwrap_or(0);
+    let mut rows = Vec::new();
+    for &(key, what) in entries {
+        let mut line = Line::from(Span::styled(key.to_owned(), theme::ACCENT.bold()));
+        let len = line.width();
+        if len > key_width {
+            rows.extend(wrap::wrap_line(line, width));
+            rows.extend(wrap::wrap_line(Line::raw(format!("  {what}")), width));
+        } else {
+            line.spans.push(Span::raw(" ".repeat(key_width + 2 - len)));
+            line.spans.push(Span::raw(what.to_owned()));
+            rows.extend(wrap::wrap_line_indent(line, width, Some(key_width + 2)));
+        }
+    }
+    rows
 }
 
 fn extend_columns(
@@ -802,14 +846,13 @@ fn panel_heading(title: &str, scope: String, width: usize) -> Line<'static> {
     title
 }
 
-fn draw_help_panel(
+fn draw_leader_panel(
     frame: &mut ratatui::Frame<'_>,
     area: Rect,
     heading: Line<'static>,
     lines: Vec<Line<'static>>,
     footer: Line<'static>,
     scroll: u16,
-    center: bool,
 ) -> (u16, Rect, usize) {
     if area.width == 0 || area.height < 3 {
         return (0, Rect::default(), 0);
@@ -817,11 +860,7 @@ fn draw_help_panel(
     let lines = surface::rows(lines, area.width);
     let separator = u16::from(area.height >= 5);
     let height = (lines.len() + 2 + usize::from(separator)).min(area.height.into()) as u16;
-    let above = if center {
-        (area.height - height) / 2
-    } else {
-        area.height - height
-    };
+    let above = area.height - height;
     let popup = Rect::new(area.x, area.y + above, area.width, height);
     let mut inner = surface::sheet(frame, popup, heading, separator > 0);
     inner.height -= 1;

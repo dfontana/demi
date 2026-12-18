@@ -346,8 +346,10 @@ fn a_new_question_rings_the_bell_once_and_help_is_an_overlay() {
     wait_shown(&mut terminal, "Space · Leader");
     terminal.key(b"?");
     wait_shown(&mut terminal, "? · Transcript");
-    assert!(terminal.shown("Open commands") && terminal.shown("Write to recipient"));
+    assert!(terminal.shown("Space commands") && terminal.shown("Step through blocks"));
     for removed in [
+        "Open commands",
+        "Write to recipient",
         "needing input",
         "focus inbox pane",
         "create a named peer director",
@@ -600,7 +602,7 @@ fn narrow_terminal_keeps_inbox_and_transcript_keyboard_accessible() {
     assert!(peer.interrupts().is_empty());
     terminal.key(b"?");
     wait_shown(&mut terminal, "? · Transcript");
-    assert!(terminal.shown("Write to recipient") && !terminal.shown("Decline request"));
+    assert!(terminal.shown("Step through blocks") && !terminal.shown("Decline request"));
     terminal.send(pty::ESC);
     terminal.wait_for("help closed", WAIT, |t| !t.shown("? · Transcript"));
     terminal.send(&[b"i", pty::ESC, b"%vdi/not-a-command"].concat());
@@ -1875,16 +1877,116 @@ fn inbox_pending_editor_command_gets_question_mark_before_help() {
 }
 
 #[test]
+fn contextual_help_frames_local_keys_and_opens_space_at_supported_sizes() {
+    for (width, height) in [(40, 22), (54, 28), (120, 24)] {
+        let (world, peer, mut terminal) = adversarial_world("push", height, width);
+        terminal.wait_for("live transcript feed", WAIT, |_| {
+            peer.call_count("events.subscribe") == 1
+        });
+        let update = json!({"sessionUpdate":"agent_message_chunk","messageId":"busy",
+            "content":{"type":"text","text": (1..=20).map(|n| format!("\nCheck {n:02}: expected output, no pending changes")).collect::<String>()}});
+        peer.add_entry(json!({"at":1,"update":update}));
+        peer.event(json!("w1"), json!({"type":"update","data":update}));
+        wait_shown(&mut terminal, "Check 20:");
+        terminal.key(b"idraft-to-keep\x1b[27u");
+        wait_shown(&mut terminal, "draft-to-keep");
+        terminal.key(b"?");
+        wait_shown(&mut terminal, "? · Composer");
+        let rows = terminal.screen_rows();
+        let (top, (before_left, _)) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, row)| row.split_once('┏').map(|edges| (y, edges)))
+            .expect("top of help frame");
+        let left = before_left.width();
+        let right = rows[top].split_once('┓').unwrap().0.width();
+        let bottom = rows.iter().position(|row| row.contains('┗')).unwrap();
+        for (row, col, glyph) in [
+            (top, left, "┏"),
+            (top, right, "┓"),
+            (bottom, left, "┗"),
+            (bottom, right, "┛"),
+        ] {
+            let cell = terminal.cell(row, col).unwrap();
+            assert_eq!(cell.contents(), glyph);
+            assert_eq!(cell.fgcolor(), Color::Idx(6));
+        }
+        for y in top + 1..bottom {
+            assert_eq!(terminal.cell(y, left).unwrap().contents(), "┃");
+            assert_eq!(terminal.cell(y, right).unwrap().contents(), "┃");
+        }
+        let (y, verb) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, row)| {
+                row.split_once("Editor Select")
+                    .map(|(prefix, _)| (y, prefix.width()))
+            })
+            .unwrap();
+        let key = terminal.cell(y, left + 2).unwrap();
+        assert_eq!(key.contents(), "v");
+        assert_eq!(key.fgcolor(), Color::Idx(6));
+        assert_eq!(terminal.cell(y, verb).unwrap().fgcolor(), Color::Default);
+        // Padding after the heading must replace the busy transcript with
+        // default-background cells, not just paint shortcut text over it.
+        for x in left + 1..right {
+            let cell = terminal.cell(top + 2, x).unwrap();
+            assert!(cell.contents().trim().is_empty());
+            assert_eq!(cell.bgcolor(), Color::Default);
+        }
+        let popup = rows[top + 1..bottom]
+            .iter()
+            .map(|row| row.split('┃').nth(1).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for wanted in [
+            "Editor Select",
+            "Follow-up",
+            "Stash / restore",
+            "Esc back · Space commands",
+        ] {
+            assert!(popup.contains(wanted), "{width}x{height}: {popup}");
+        }
+        for omitted in [
+            "Enter Insert",
+            "Recall your queue",
+            "Open commands",
+            "Space c s",
+            "Space v",
+            "Same stash",
+        ] {
+            assert!(!popup.contains(omitted), "{width}x{height}: {popup}");
+        }
+        assert_eq!(popup.matches("Space").count(), 1);
+        terminal.key(b" ");
+        wait_shown(&mut terminal, "Space · Leader");
+        assert!(!terminal.shown("? · Composer"));
+        terminal.key(b"c");
+        terminal.wait_for("usual Chat submenu", WAIT, |t| {
+            t.shown("Space c · Chat") && t.shown("s  Stash / restore")
+        });
+        terminal.key(pty::ESC);
+        wait_shown(&mut terminal, "draft-to-keep");
+        assert!(addressed(&terminal, "w1") && terminal.footer().contains("NORMAL"));
+        assert!(peer.sent().is_empty() && peer.responses().is_empty());
+        quit_case(&world, &mut terminal);
+    }
+}
+
+#[test]
 fn compact_help_scrolls_with_terminal_wheel_and_returns_to_the_draft() {
     let (world, peer, mut terminal) = adversarial_world("help-mouse", 15, 36);
     terminal.key(b"idraft-to-keep\x1b[27u?");
     wait_shown(&mut terminal, "? · Composer");
-    assert!(terminal.shown("Enter Insert"), "{}", terminal.screen());
-    // SGR mouse wheel reports at one-based column 9, row 7. The terminal
-    // may generate these from a finger swipe; no drag or key is sent here.
-    terminal.key(b"\x1b[<65;9;7M");
+    assert!(terminal.shown("Editor Select"), "{}", terminal.screen());
+    // The one-based SGR coordinates use the left border as the wheel target.
+    // Wheel outside that frame, and drags inside it, must not scroll help.
+    let initial = terminal.screen_rows();
+    terminal.key(b"\x1b[<65;1;7M");
+    assert_eq!(terminal.screen_rows(), initial);
+    terminal.key(b"\x1b[<65;2;7M");
     terminal.wait_for("help content moved up", WAIT, |t| {
-        t.shown("? · Composer") && !t.shown("Enter Insert") && t.shown("Newline")
+        t.shown("? · Composer") && !t.shown("Editor Select") && t.shown("Complete / or @")
     });
     let after_wheel = terminal.screen_rows();
     terminal.key(b"\x1b[<0;9;7M\x1b[<32;9;10M\x1b[<0;9;10m");
@@ -1893,8 +1995,14 @@ fn compact_help_scrolls_with_terminal_wheel_and_returns_to_the_draft() {
         after_wheel,
         "left drag isn't a wheel"
     );
-    terminal.key(b"\x1b[<64;9;7M");
-    wait_shown(&mut terminal, "Enter Insert");
+    terminal.key(b"\x1b[<64;2;7M");
+    wait_shown(&mut terminal, "Editor Select");
+    terminal.key(b"j");
+    terminal.wait_for("j scrolls help by a row", WAIT, |t| {
+        !t.shown("Editor Select") && t.shown("Edit in $EDITOR")
+    });
+    terminal.key(b"k");
+    wait_shown(&mut terminal, "Editor Select");
     terminal.key(pty::ESC);
     wait_shown(&mut terminal, "draft-to-keep");
     assert!(!terminal.shown("? · Composer") && terminal.footer().contains("NORMAL"));
