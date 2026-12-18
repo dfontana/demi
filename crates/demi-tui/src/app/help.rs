@@ -733,7 +733,9 @@ impl App {
         surface::draw_row(
             frame,
             Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-            if text_width < "Esc back · Space commands".chars().count() {
+            if !self.global_shortcuts_available() {
+                surface::action("Esc", "back", theme::MUTED)
+            } else if text_width < "Esc back · Space commands".chars().count() {
                 surface::action("Space", "commands", theme::ACCENT)
             } else {
                 surface::actions(&[

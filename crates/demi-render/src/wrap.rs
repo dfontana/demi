@@ -220,33 +220,47 @@ fn wrap_measured(
 
 /// Cut to `width` cells without splitting a grapheme; append an ellipsis if anything was dropped.
 pub fn truncate(line: Line<'static>, width: usize) -> Line<'static> {
-    truncate_with_status(line, width).0
+    truncate_measured(line, width, UnicodeWidthStr::width).0
 }
 
-/// Also report whether the renderer dropped content, independent of literal ellipses.
-pub fn truncate_with_status(line: Line<'static>, width: usize) -> (Line<'static>, bool) {
+/// Match Paragraph's cell widths for both the cut and the final hit area.
+pub fn truncate_cells(line: Line<'static>, width: usize) -> (Line<'static>, usize, bool) {
+    truncate_measured(line, width, |g| usize::from(g.cell_width()))
+}
+
+fn truncate_measured(
+    line: Line<'static>,
+    width: usize,
+    measure: impl Fn(&str) -> usize,
+) -> (Line<'static>, usize, bool) {
     if width == 0 {
         return (
             Line::default(),
+            0,
             line.spans.iter().any(|s| !s.content.is_empty()),
         );
     }
     let (text, styles) = flatten(&line);
     let glyphs = glyphs(&text, &styles, &[]);
-    let total: usize = glyphs.iter().map(|(g, ..)| g.width()).sum();
+    let total: usize = glyphs.iter().map(|(g, ..)| measure(g)).sum();
     let clipped = total > width || glyphs.iter().any(|&(g, ..)| g == "\n");
     let limit = width.saturating_sub(usize::from(clipped));
     let mut used = 0;
     let mut spans = Vec::new();
     for (g, style, _) in glyphs {
-        if g == "\n" || used + g.width() > limit {
+        let cells = measure(g);
+        if g == "\n" || used + cells > limit {
             break;
         }
-        used += g.width();
+        used += cells;
         spans.push(Span::styled(g.to_owned(), style));
     }
     if clipped {
         spans.push(Span::raw(crate::theme::ELLIPSIS));
     }
-    (Line::from(spans).style(line.style), clipped)
+    (
+        Line::from(spans).style(line.style),
+        used + usize::from(clipped),
+        clipped,
+    )
 }

@@ -592,6 +592,11 @@ impl App {
                 );
             }
             self.notice_detail(severity, summary, run.detail.join("\n"));
+            // A selected failure already has its own Issue or Check above.
+            // A subtree summary is a separate receipt for the whole batch.
+            if run.scope == TreeScope::Selected && failed != 0 {
+                self.link_notice_to_latest_issue();
+            }
         }
         self.dirty = true;
     }

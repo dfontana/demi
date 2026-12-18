@@ -683,6 +683,13 @@ fn overview_project_rename_fences_same_id_revisions_and_stays_off_other_pages() 
 
         keys(&mut app, " pr");
         assert_eq!(app.desk.page(), Some(&Page::RenameProject(lead.clone(), 2)));
+        let before = paint(&mut app, cols, rows);
+        let mut held_r = key(KeyCode::Char('r'));
+        held_r.kind = crossterm::event::KeyEventKind::Repeat;
+        app.key(held_r);
+        assert_eq!(paint(&mut app, cols, rows), before);
+        keys(&mut app, "r");
+        assert_ne!(paint(&mut app, cols, rows), before, "fresh r should type");
         esc(&mut app);
         keys(&mut app, "%c");
         app.paste("Renamed demo");

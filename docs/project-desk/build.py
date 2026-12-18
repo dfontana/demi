@@ -889,9 +889,8 @@ def keyref():
         (
             "Regular project discussion",
             [
-                ("n", "Start from a regular project Overview", "newtopic"),
-                ("Space p n", "Start from its exact project chat", "newtopic"),
-                ("r", "Rename a project-origin discussion", "topic2"),
+                ("Space p n", "Start from a regular project Overview or its exact project chat", "newtopic"),
+                ("Space p r", "Rename a project-origin discussion", "topic2"),
             ],
         ),
         (

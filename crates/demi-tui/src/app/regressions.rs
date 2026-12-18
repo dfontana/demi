@@ -2386,6 +2386,74 @@ fn held_input_does_not_bar_immediate_idle_park_or_compact() {
 }
 
 #[test]
+fn clipped_selected_compact_failure_keeps_one_issue_but_a_subtree_keeps_its_summary() {
+    for (chord, error, count) in [
+        (
+            " ac",
+            OperationError::Refused("deliberate refusal".into()),
+            "1/1",
+        ),
+        (
+            " ac",
+            OperationError::Unconfirmed("deliberate lost receipt".into()),
+            "1/1",
+        ),
+        (
+            " tc",
+            OperationError::Refused("deliberate batch refusal".into()),
+            "1/2",
+        ),
+    ] {
+        let (mut app, _feed) = connected_app();
+        let (events, _rx) = mpsc::channel();
+        let worker = Worker::start(FakeHost {
+            events,
+            subscribe_gate: None,
+            send_gate: Default::default(),
+            send_error: None,
+        })
+        .unwrap();
+        let subtree = chord == " tc";
+        if subtree {
+            app.agents
+                .push(tree_agent("child", "Child", Some("agent-a")));
+        }
+        type_text(&mut app, chord);
+        if subtree {
+            screen(&mut app, 40, 22);
+            app.key(code(CrosstermKeyCode::Enter));
+        }
+        let Some(Work::Tree(job)) = app.pending.take() else {
+            panic!("expected compact command");
+        };
+        app.dispatch_tree(&worker, job);
+        if subtree {
+            app.complete_receipt(Receipt::TreeTarget {
+                batch: ReceiptId(app.next_receipt),
+                id: "child".into(),
+                result: Ok(TreeReceipt::Applied),
+            });
+        }
+        app.complete_receipt(Receipt::TreeTarget {
+            batch: ReceiptId(app.next_receipt),
+            id: "agent-a".into(),
+            result: Err(error),
+        });
+        let banner = screen(&mut app, 40, 22);
+        assert!(
+            banner.contains("Compact") && banner.contains('…'),
+            "{banner}"
+        );
+        app.open_issues();
+        let details = screen(&mut app, 40, 22);
+        assert!(
+            details.contains(count) && details.contains("deliberate"),
+            "{chord} {banner}\n{details}"
+        );
+    }
+}
+
+#[test]
 fn tree_resume_checks_held_input_on_all_and_only_eligible_members() {
     let mut app = app();
     let mut eligible = tree_agent("b", "eligible child", Some("agent-a"));

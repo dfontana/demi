@@ -247,9 +247,14 @@ impl App {
             .iter()
             .find(|binding| is_shortcut_press(key) && key.code == K::Char(binding.key))
             .map(|binding| binding.action);
-        if action.is_some_and(|a| a.is_lifecycle_suffix() || a == LeaderAction::ToggleHandler)
-            || (self.project_prompt_page()
-                && matches!(action, Some(LeaderAction::Model | LeaderAction::Thinking)))
+        if action.is_some_and(|a| {
+            a.is_lifecycle_suffix()
+                || matches!(
+                    a,
+                    LeaderAction::ToggleHandler | LeaderAction::RenameOverview
+                )
+        }) || (self.project_prompt_page()
+            && matches!(action, Some(LeaderAction::Model | LeaderAction::Thinking)))
         {
             // Suppress explicit repeat events even when registry drift cancels
             // the chord and leaves another input owner underneath.

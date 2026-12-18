@@ -15,7 +15,6 @@ use demi_render::{
 };
 use ratatui::{
     Frame,
-    buffer::CellWidth,
     layout::{Position, Rect},
     style::{Color, Style, Stylize},
     text::Line,
@@ -702,16 +701,14 @@ impl App {
             .split_once('\n')
             .map_or_else(|| (notice.text.as_str(), ""), |(first, _)| (first, " …"));
         let limit = usize::from(area.width).min(PREVIEW_WIDTH);
-        let (preview, clipped) = wrap::truncate_with_status(
+        let (preview, width, clipped) = wrap::truncate_cells(
             Line::styled(
                 format!("{}{first}{extra}", notice.severity.prefix()),
                 notice.severity.style(),
             ),
             limit,
         );
-        // Paragraph counts halfwidth sound marks as cells, unlike Line::width.
-        let cells: u16 = preview.spans.iter().map(|s| s.content.cell_width()).sum();
-        let width = cells.min(limit as u16);
+        let width = width as u16;
         let area = Rect::new(area.right().saturating_sub(width), area.y, width, 1);
         self.message.preview = area;
         frame.render_widget(Clear, area);
@@ -719,7 +716,7 @@ impl App {
 
         // A separate receipt isn't clipping. If the banner itself lost text,
         // retain the complete Last notice snapshot, including any receipt.
-        if (!clipped && cells == width && extra.is_empty()) || notice.until <= Instant::now() {
+        if (!clipped && extra.is_empty()) || notice.until <= Instant::now() {
             return;
         }
         match std::mem::replace(&mut notice.issue, NoticeIssue::Retained) {
@@ -1553,7 +1550,11 @@ mod tests {
         paint_banner(&mut app, 17);
         assert_eq!(app.message.preview.width, 17);
         assert!(app.message.issues.is_empty());
-        paint_banner(&mut app, 16);
+        let mut banner = Terminal::new(TestBackend::new(16, 1)).unwrap();
+        banner
+            .draw(|frame| app.draw_notice(frame, frame.area()))
+            .unwrap();
+        assert_eq!(banner.backend().buffer()[(15, 0)].symbol(), "…");
         assert_eq!(app.message.issues[0].diagnostic(), "abcdefghijklmnｶﾞZ");
         app.open_issues();
         let mut terminal = Terminal::new(TestBackend::new(16, 22)).unwrap();

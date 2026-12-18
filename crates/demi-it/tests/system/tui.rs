@@ -1813,6 +1813,12 @@ fn inbox_array_accepts_actual_checked_values_using_phone_width_and_physical_keys
     wait_shown(&mut terminal, "Pause or release Enter, then answer.");
     assert!(terminal.shown("From w2 · array") && terminal.shown("[x] macOS"));
     assert!(peer.responses().is_empty());
+    terminal.key(b"?");
+    wait_shown(&mut terminal, "? · Inbox request");
+    assert!(!terminal.shown("Space commands"));
+    terminal.key(b" ");
+    wait_shown(&mut terminal, "[x] macOS");
+    assert!(!terminal.shown("Space · Leader"));
     terminal.key(b"\x1b[B ");
     wait_shown(&mut terminal, "[x] Linux");
     assert!(peer.responses().is_empty());
