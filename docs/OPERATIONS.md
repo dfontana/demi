@@ -475,6 +475,11 @@ in tuicr rather than opening a missing name. No cleanup deletes tuicr data.
 
 ## Upgrade an existing runtime
 
+**Before starting the upgraded daemon**, remove or narrow any
+`director.exclude_tools` entry that matches Demi's reserved `prior_sessions`
+tool. This includes wildcard patterns such as `*session*` and `p*`.
+The daemon rejects these entries at startup.
+
 **Before the first General `/new`**, take a consistent backup of the registry
 and session data. The first committed reset upgrades a compatible Registry
 2–5 to **Registry 6**, adding the conversation ledger, current generation
@@ -483,6 +488,14 @@ reset does not upgrade it. Later operations do not lower the marker. Older
 runtimes refuse Registry 6. Use a matching daemon/client/bridge thereafter;
 for rollback restore a separate, consistent backup, never edit the marker
 or strip ledger rows.
+
+General `/new` refuses Pi session paths containing a `..` component before
+stopping the old writer or changing the conversation. Pi removes `..` before
+opening the path, which can lead to a different directory when a symlink
+precedes it. A symlink in `XDG_DATA_HOME` without `..` is still supported.
+Set an absolute `XDG_DATA_HOME` without `..` for new setups. If an existing
+director already has a registered path containing `..`, leave its conversation
+in place: changing the environment alone does not update the registered path.
 
 **Before the first project handler change or New project:** back up the quiesced
 registry, session data, workspaces and review bundles. The Project Desk runtime adds its tables to existing **Registry 2** and **Registry 3** state without replacing agents or rewriting Pi history. Merely opening the new runtime does not raise the schema-version marker. A successful default/Inherit lightweight-project create advances an earlier compatible marker to **Registry 4** when needed and records its durable receipt. A successful create carrying an explicit model or thinking choice stores the options ledger and advances the marker to **Registry 5** in that transaction; an options read does not activate Registry 5, and rename or a project handler change neither activates nor lowers it. After a persisted create, older runtimes refuse the newer registry rather than ignoring lightweight-project state. Use the matching new binary thereafter; do not downgrade the live registry, edit its marker or discard its ledgers. Take a consistent backup before the first create so rollback, if required, uses a separate restored copy rather than the live Registry 4 or 5 file.

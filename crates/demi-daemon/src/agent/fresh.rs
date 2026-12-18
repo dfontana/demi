@@ -20,7 +20,7 @@ use demi_protocol::project::valid_project_model;
 use serde::Deserialize;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
@@ -91,6 +91,17 @@ fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
 fn check_paths(old: &SessionRef, new: &SessionRef) -> Result<()> {
     let old = pi_file(old)?;
     let destination = pi_file(new)?;
+    // Pi resolves `..` lexically before opening --session, which can name a
+    // different file from the one the filesystem checks see through a symlink.
+    if [old, destination]
+        .iter()
+        .any(|path| path.components().any(|part| part == Component::ParentDir))
+    {
+        return Err(
+            "cannot start fresh: the Pi session path contains a '..' component (check XDG_DATA_HOME)"
+                .into(),
+        );
+    }
     let dir = old.parent().ok_or("invalid Pi session directory")?;
     if destination == old || destination.parent() != Some(dir) {
         return Err(

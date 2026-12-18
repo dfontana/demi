@@ -51,9 +51,19 @@ impl Fixture {
     }
 
     fn with_old_task(lifecycle: Lifecycle, never_launched_task: Option<&str>) -> Self {
+        Self::with_data_root(lifecycle, never_launched_task, |home| home.join("data"))
+    }
+
+    fn with_data_root(
+        lifecycle: Lifecycle,
+        never_launched_task: Option<&str>,
+        data_root: impl FnOnce(&Path) -> PathBuf,
+    ) -> Self {
         let (home, mut d) = scratch_daemon();
+        let cfg = &mut std::sync::Arc::get_mut(&mut d).unwrap().cfg;
+        cfg.paths.data = data_root(home.path());
         let harness = PiHarness {
-            data: d.cfg.paths.data.clone(),
+            data: cfg.paths.data.clone(),
             command: vec!["/bin/sh".into()],
         };
         let mut rec = director_record(AgentId(ulid()));
@@ -65,10 +75,9 @@ impl Fixture {
         let path = pi_file(&rec.session_ref).unwrap();
         private_dirs(path.parent().unwrap()).unwrap();
         fs::write(path, b"immutable old Pi bytes\n").unwrap();
-        let dir = d.cfg.paths.agent_dir(&rec.id);
+        let dir = cfg.paths.agent_dir(&rec.id);
         private_dirs(&dir).unwrap();
-        std::sync::Arc::get_mut(&mut d).unwrap().cfg.harness =
-            std::sync::Arc::new(Unavailable(harness));
+        cfg.harness = std::sync::Arc::new(Unavailable(harness));
         d.reg.insert_agent(&rec).unwrap();
         if never_launched_task.is_none() {
             d.reg.insert_launch(&rec.id, 1).unwrap();
@@ -96,12 +105,15 @@ impl Fixture {
         conversation_session(self.old.clone(), self.params().expected.generation + 1).unwrap()
     }
 
-    async fn live(mut data: Value, on_eof: &str) -> Self {
-        let mut f = Self::new(Lifecycle::Running);
-        let actor = &mut f.actor;
+    async fn live(data: Value, on_eof: &str) -> Self {
+        Self::new(Lifecycle::Running).start_live(data, on_eof).await
+    }
+
+    async fn start_live(mut self, mut data: Value, on_eof: &str) -> Self {
+        let actor = &mut self.actor;
         let dir = actor.d.cfg.paths.agent_dir(&actor.id);
         let cwd = actor.record().unwrap().cwd;
-        let session_file = pi_file(&f.old).unwrap();
+        let session_file = pi_file(&self.old).unwrap();
         if data["sessionFile"] == "$PI_SESSION_FILE" {
             data["sessionFile"] = json!(session_file);
         }
@@ -143,7 +155,7 @@ impl Fixture {
         actor.codec = Some(actor.d.cfg.harness.driver(actor.id.clone(), 1, cwd));
         actor.rpc_live.store(true, Ordering::Relaxed);
         timeout(PROBE_TIMEOUT, ready.wait()).await.unwrap().unwrap();
-        f
+        self
     }
 
     async fn fresh(&mut self, params: &FreshParams) -> Result<FreshResult> {
@@ -371,6 +383,66 @@ async fn cancelled_first_dispatch_still_owes_its_seed_before_fresh() {
         f.actor.record().unwrap().spec.task.as_deref(),
         Some("old task")
     );
+}
+
+fn symlink_data_root(home: &Path) -> PathBuf {
+    fs::create_dir_all(home.join("actual/target")).unwrap();
+    let alias = home.join("alias");
+    std::os::unix::fs::symlink("actual/target", &alias).unwrap();
+    alias
+}
+
+fn parent_dir_data_root(home: &Path) -> PathBuf {
+    symlink_data_root(home).join("../data/demi")
+}
+
+#[tokio::test]
+async fn parent_dir_in_parked_session_path_is_refused_before_commit() {
+    let parked = Lifecycle::Parked { auto: None };
+    let mut f = Fixture::with_data_root(parked.clone(), None, parent_dir_data_root);
+    let p = f.params();
+    let outcome = f.actor.fresh(&p).await;
+    assert!(
+        matches!(&outcome, Err(FreshError::Refused(reason)) if reason.contains("'..'")),
+        "expected a path refusal without a commit, got {outcome:?}"
+    );
+    f.assert_old(&p);
+    let rec = f.actor.record().unwrap();
+    assert_eq!(rec.lifecycle, parked);
+    assert!(rec.stop_intent.is_none());
+    assert!(f.actor.conn.is_none());
+}
+
+#[tokio::test]
+async fn parent_dir_in_live_session_path_is_refused_before_closing_input() {
+    let mut f = Fixture::with_data_root(Lifecycle::Running, None, parent_dir_data_root)
+        .start_live(state(0), "exit 0")
+        .await;
+    let p = f.params();
+    let outcome = f.actor.fresh(&p).await;
+    assert!(
+        matches!(&outcome, Err(FreshError::Refused(reason)) if reason.contains("'..'")),
+        "expected a path refusal without closing the writer, got {outcome:?}"
+    );
+    f.assert_old(&p);
+    assert!(f.actor.conn.as_ref().unwrap().accepts_input());
+    assert!(f.actor.record().unwrap().stop_intent.is_none());
+    f.finish_old().await;
+}
+
+#[tokio::test]
+async fn symlink_data_root_without_parent_dir_keeps_its_literal_session_path() {
+    let mut f = Fixture::with_data_root(Lifecycle::Parked { auto: None }, None, |home| {
+        symlink_data_root(home).join("demi")
+    });
+    let p = f.params();
+    let new = f.next_session();
+    let receipt = f.fresh(&p).await.unwrap();
+    assert_eq!(receipt.generation, 1);
+    assert_eq!(f.actor.record().unwrap().session_ref, new);
+    let path = pi_file(&new).unwrap();
+    assert!(path.starts_with(f._home.path().join("alias/demi")));
+    assert!(path.parent().unwrap().is_dir());
 }
 
 #[tokio::test]
