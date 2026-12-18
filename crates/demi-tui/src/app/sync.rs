@@ -2073,6 +2073,21 @@ impl App {
                 if previous_lane == CommandLane::Owner {
                     self.clear_mutation_progress();
                 }
+                match reply {
+                    Completion::Dequeued {
+                        id,
+                        result: Ok(receipt),
+                    } => {
+                        self.previous_queue_receipt(&id, "dequeue", receipt);
+                    }
+                    Completion::Interrupted { id, result } => {
+                        self.interrupt_during_attach = false;
+                        if let Ok(receipt) = result {
+                            self.previous_queue_receipt(&id, "interrupt", receipt);
+                        }
+                    }
+                    _ => {}
+                }
                 return;
             }
         }
@@ -2795,6 +2810,58 @@ impl App {
             draft.editor.set_text("");
             draft.revision += 1;
         }
+    }
+
+    /// The receipt confirms these texts were removed from the queue, not
+    /// which writer handled the request. Keep the text out of drafts after a
+    /// conversation change. Returns whether an Issue was recorded.
+    pub(super) fn previous_queue_receipt(
+        &mut self,
+        id: &AgentId,
+        operation: &'static str,
+        receipt: InterruptResult,
+    ) -> bool {
+        use std::fmt::Write as _;
+
+        if receipt.cleared.is_empty()
+            && receipt.native_queue_warning.is_none()
+            && receipt.held_queue_warning.is_none()
+        {
+            return false;
+        }
+
+        let mut detail = format!(
+            "Conversation changed while {operation} for {} was pending. Queue receipt kept locally; no draft changed.",
+            self.agent_name(id)
+        );
+        if let Some(reason) = receipt.native_queue_warning {
+            let _ = write!(detail, "\n\nNative queue: {reason}");
+        }
+        if let Some(reason) = receipt.held_queue_warning {
+            let _ = write!(
+                detail,
+                "\n\nReceipt reports compaction input still held: {reason}"
+            );
+        }
+        for (index, text) in receipt.cleared.iter().enumerate() {
+            let _ = write!(detail, "\n\nReturned message {}:\n", index + 1);
+            // Make controls visible instead of losing them in Issue display sanitization.
+            if text
+                .chars()
+                .any(|ch| ch != '\n' && crate::literal::inline_control(ch))
+            {
+                let _ = write!(detail, "{text:?}");
+            } else {
+                detail.push_str(text);
+            }
+        }
+        self.operation_issue(
+            RecoveryOrigin::Mutation(operation, id.clone()),
+            Severity::Warning,
+            format!("Historical {operation} receipt · see Issues"),
+            detail,
+        );
+        true
     }
 
     /// Restore only the confirmed subset. A partial receipt already has a

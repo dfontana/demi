@@ -1632,6 +1632,206 @@ fn partial_queue_receipts_restore_only_the_subset_and_keep_the_warning() {
     }
 }
 
+fn fresh_queue_test_row(app: &App) -> AgentRow {
+    let mut row = app.agents[0].clone();
+    row.conversation = Some(demi_protocol::conversation::Conversation {
+        generation: 1,
+        first_launch: 2,
+        launch: 2,
+        turn: 1,
+    });
+    row.queued.clear();
+    row.status = RunStatus::Idle;
+    row
+}
+
+fn previous_queue_receipt() -> demi_protocol::daemon::InterruptResult {
+    demi_protocol::daemon::InterruptResult {
+        cleared: vec![
+            format!(
+                "prior queue start\n\n{}\nprior queue tail",
+                "synthetic text ".repeat(80)
+            ),
+            "\tprior text with indentation".into(),
+        ],
+        native_queue_warning: Some("unattributed native entry was retained".into()),
+        held_queue_warning: Some("registry removal not confirmed".into()),
+    }
+}
+
+fn assert_previous_queue_issue(app: &mut App) {
+    assert!(app.pending.is_none() && !app.mutation_pending());
+    let narrow = screen(app, 54, 22);
+    assert!(!narrow.contains("prior queue start"), "{narrow}");
+    app.notice(message::Severity::Info, "Different outcome");
+    app.open_issues();
+    let clipboard = ArtifactClipboard::default();
+    app.clipboard = Box::new(clipboard.clone());
+    let shown = screen(app, 110, 24);
+    assert!(
+        shown.contains("Historical") && shown.contains("receipt"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Check:"), "{shown}");
+    app.key(key('y'));
+    let copies = clipboard.0.borrow();
+    assert_eq!(copies.len(), 1);
+    let copy = &copies[0];
+    assert!(copy.contains("Conversation changed while"), "{copy}");
+    assert!(
+        copy.contains("was pending. Queue receipt kept locally; no draft changed."),
+        "{copy}"
+    );
+    let receipt = previous_queue_receipt();
+    assert!(copy.contains(&receipt.cleared[0]), "{copy}");
+    assert!(copy.contains(r"\tprior text with indentation"), "{copy}");
+    assert!(
+        copy.contains(receipt.native_queue_warning.as_ref().unwrap()),
+        "{copy}"
+    );
+    assert!(
+        copy.contains("Receipt reports compaction input still held"),
+        "{copy}"
+    );
+    assert!(
+        copy.contains(receipt.held_queue_warning.as_ref().unwrap()),
+        "{copy}"
+    );
+}
+
+#[test]
+fn stale_queue_command_receipts_keep_previous_text_out_of_drafts() {
+    for interrupt in [false, true] {
+        let (mut app, feed) = connected_app();
+        let id = app.agents[0].id.clone();
+        app.agents[0].role = Role::Director;
+        app.agents[0].status = RunStatus::Tool;
+        app.agents[0].queued = vec![
+            serde_json::from_value(
+                json!({"text":"old queue preview","followUp":true,"origin":"human"}),
+            )
+            .unwrap(),
+        ];
+        let (events, _calls) = mpsc::channel();
+        let worker = Worker::start(FakeHost {
+            events,
+            subscribe_gate: None,
+            send_gate: Default::default(),
+            send_error: None,
+        })
+        .unwrap();
+        app.focus = Focus::Input;
+        app.key(if interrupt {
+            ctrl('c')
+        } else {
+            KeyEvent::new(CrosstermKeyCode::Up, KeyModifiers::ALT)
+        });
+        app.pump(&worker);
+        assert!(app.command_epoch.is_some());
+        let timeout = std::time::Duration::from_secs(3);
+        let dispatched = worker.replies.recv_timeout(timeout).unwrap();
+        assert!(matches!(
+            (interrupt, dispatched),
+            (true, Completion::Interrupted { .. }) | (false, Completion::Dequeued { .. })
+        ));
+        // The locally addressed conversation changes while the command is
+        // pending. The receipt does not identify the executing writer.
+        feed.send(Feed::Note(Notification::Row(fresh_queue_test_row(&app))))
+            .unwrap();
+        app.drain_feed();
+        app.editor.set_text("new General draft");
+        if interrupt {
+            app.selected = Some("agent-b".into());
+            app.sync_editor_agent();
+            app.editor.set_text("unrelated draft");
+        }
+        let revision = app.editor_revision;
+        let result = Ok(previous_queue_receipt());
+        app.complete(if interrupt {
+            Completion::Interrupted {
+                id: id.clone(),
+                result,
+            }
+        } else {
+            Completion::Dequeued {
+                id: id.clone(),
+                result,
+            }
+        });
+        assert_eq!(app.conversation_generation(&id), 1);
+        assert!(app.agents[0].queued.is_empty());
+        assert_eq!(app.editor_revision, revision);
+        if interrupt {
+            assert_eq!(app.editor.text(), "unrelated draft");
+            app.selected = Some(id);
+            app.sync_editor_agent();
+        }
+        assert_eq!(app.editor.text(), "new General draft");
+        assert_previous_queue_issue(&mut app);
+    }
+}
+
+fn complete_previous_tree_interrupt(receipt: demi_protocol::daemon::InterruptResult) -> App {
+    let (mut app, _feed) = connected_app();
+    let id = app.agents[0].id.clone();
+    app.agents[0].role = Role::Director;
+    app.agents[0].status = RunStatus::Tool;
+    let (events, _calls) = mpsc::channel();
+    let worker = Worker::start(FakeHost {
+        events,
+        subscribe_gate: None,
+        send_gate: Default::default(),
+        send_error: None,
+    })
+    .unwrap();
+    type_text(&mut app, " tx");
+    screen(&mut app, 78, 18);
+    app.key(code(CrosstermKeyCode::Enter));
+    app.pump(&worker);
+    assert!(app.tree_interrupt_pending(&id));
+    let timeout = std::time::Duration::from_secs(3);
+    let Receipt::TreeTarget { batch, .. } = worker.receipts.recv_timeout(timeout).unwrap() else {
+        panic!("tree interrupt not dispatched");
+    };
+    app.notify(Notification::Row(fresh_queue_test_row(&app)));
+    app.editor.set_text("new General draft");
+    let revision = app.editor_revision;
+    app.complete_receipt(Receipt::TreeTarget {
+        batch,
+        id,
+        result: Ok(TreeReceipt::InterruptRequested(receipt)),
+    });
+    assert!(app.tree_run.is_none());
+    assert_eq!(app.editor.text(), "new General draft");
+    assert_eq!(app.editor_revision, revision);
+    let notice = app.notice_text();
+    assert!(notice.contains("1 of 1 requested, 0 skipped"), "{notice}");
+    assert!(
+        notice.contains("conversation changed while awaiting 1 receipt(s)"),
+        "{notice}"
+    );
+    assert!(!notice.contains("returned to their drafts"), "{notice}");
+    app
+}
+
+#[test]
+fn stale_queue_tree_interrupt_receipt_keeps_previous_text_out_of_drafts() {
+    let mut app = complete_previous_tree_interrupt(previous_queue_receipt());
+    assert!(app.notice_text().contains("see Issues for queue details"));
+    assert_previous_queue_issue(&mut app);
+}
+
+#[test]
+fn stale_queue_tree_interrupt_without_returned_text_or_warnings_has_no_issues_hint() {
+    let app = complete_previous_tree_interrupt(Default::default());
+    assert_eq!(app.issue_origins().count(), 0);
+    assert!(
+        !app.notice_text().contains("see Issues"),
+        "{}",
+        app.notice_text()
+    );
+}
+
 #[test]
 fn interrupt_returns_cleared_queue_to_the_draft() {
     let mut app = app();

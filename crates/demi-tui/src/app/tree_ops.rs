@@ -173,6 +173,8 @@ pub(super) struct TreeRun {
     refused: usize,
     unconfirmed: usize,
     returned: usize,
+    previous_interrupts: usize,
+    previous_queue_issue: bool,
     native_queue_warnings: usize,
     held_queue_warnings: usize,
     changed: Option<String>,
@@ -372,6 +374,8 @@ impl App {
             refused: 0,
             unconfirmed: 0,
             returned: 0,
+            previous_interrupts: 0,
+            previous_queue_issue: false,
             native_queue_warnings: 0,
             held_queue_warnings: 0,
             changed: None,
@@ -423,8 +427,16 @@ impl App {
         };
         let mut issue = None;
         let mut queue = None;
+        let previous = expected != generation;
         match result {
-            _ if expected != generation => {
+            Ok(TreeReceipt::InterruptRequested(receipt)) if previous => {
+                run.previous_interrupts += 1;
+                run.detail.push(format!(
+                    "{name} · interrupt requested · conversation changed while awaiting receipt · no draft changed"
+                ));
+                queue = Some(receipt);
+            }
+            _ if previous => {
                 run.skipped += 1;
                 run.detail.push(format!(
                     "{name} · previous conversation receipt not applied"
@@ -489,7 +501,15 @@ impl App {
             self.release_compaction(&id, CompactionOwner::Tree(batch));
         }
         if let Some(receipt) = queue {
-            self.queue_receipt(&id, "interrupt", receipt);
+            if previous {
+                if self.previous_queue_receipt(&id, "interrupt", receipt)
+                    && let Some(run) = &mut self.tree_run
+                {
+                    run.previous_queue_issue = true;
+                }
+            } else {
+                self.queue_receipt(&id, "interrupt", receipt);
+            }
         }
         if let Some((title, origin, error)) = issue {
             match error {
@@ -544,9 +564,21 @@ impl App {
                 TreeScope::Selected if run.skipped == 1 => format!("{}: skipped", run.label),
                 _ => format!(
                     "{}: {} of {} {outcome}, {} skipped",
-                    run.label, run.receipts, run.size, run.skipped
+                    run.label,
+                    run.receipts + run.previous_interrupts,
+                    run.size,
+                    run.skipped
                 ),
             };
+            if run.previous_interrupts != 0 {
+                summary.push_str(&format!(
+                    "; conversation changed while awaiting {} receipt(s)",
+                    run.previous_interrupts
+                ));
+                if run.previous_queue_issue {
+                    summary.push_str(" · see Issues for queue details");
+                }
+            }
             if run.queued != 0 && run.scope == TreeScope::Subtree {
                 summary.push_str(&format!(", {} queued for capacity", run.queued));
             }
