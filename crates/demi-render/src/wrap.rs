@@ -1,6 +1,7 @@
 //! Styled, grapheme-aware greedy wrap. Returned lines are physical screen rows, never
 //! implicitly wrapped again by ratatui. Oversized graphemes become `�` at width one.
 use crate::selection::{CopyRow, Row};
+use ratatui::buffer::CellWidth;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use std::borrow::Cow;
@@ -81,6 +82,16 @@ pub fn wrap_selectable(
         .map(|row| (row.line, row.copy))
 }
 
+/// Use Paragraph's exact cell metric for a literal, selectable reader.
+pub fn wrap_selectable_cells(
+    line: Line<'static>,
+    width: usize,
+) -> impl Iterator<Item = (Line<'static>, CopyRow)> {
+    wrap_measured(line, width, None, &[], |g| usize::from(g.cell_width()))
+        .into_iter()
+        .map(|row| (row.line, row.copy))
+}
+
 pub fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     wrap_line_indent(line, width, None)
 }
@@ -106,6 +117,16 @@ pub(crate) fn wrap_rows_soft(
     width: usize,
     indent: Option<usize>,
     soft_breaks: &[usize],
+) -> Vec<Row> {
+    wrap_measured(line, width, indent, soft_breaks, UnicodeWidthStr::width)
+}
+
+fn wrap_measured(
+    line: Line<'_>,
+    width: usize,
+    indent: Option<usize>,
+    soft_breaks: &[usize],
+    measure: impl Fn(&str) -> usize,
 ) -> Vec<Row> {
     if width == 0 {
         return Vec::new();
@@ -144,7 +165,7 @@ pub(crate) fn wrap_rows_soft(
         let end = (i + 1..glyphs.len())
             .find(|&j| (glyphs[j].0 == " ") != space || glyphs[j].0 == "\n")
             .unwrap_or(glyphs.len());
-        let tw: usize = glyphs[i..end].iter().map(|(g, _, _)| g.width()).sum();
+        let tw: usize = glyphs[i..end].iter().map(|(g, _, _)| measure(g)).sum();
         if w + tw > width && w > indent && (space || tw <= width - indent) {
             if space {
                 // The whitespace is visually elided at a wrap, not deleted from the source.
@@ -161,8 +182,13 @@ pub(crate) fn wrap_rows_soft(
             }
         }
         for &(g, style, ref source) in &glyphs[i..end] {
-            let g = if g.width() > width { "�" } else { g };
-            if w + g.width() > width {
+            let cells = measure(g);
+            let (g, cells) = if cells > width {
+                ("�", 1)
+            } else {
+                (g, cells)
+            };
+            if w + cells > width {
                 flush(&mut out, &mut cur, &mut copy, false);
                 w = 0;
                 continuation = true;
@@ -170,15 +196,15 @@ pub(crate) fn wrap_rows_soft(
             // Delay indent until content arrives; an Indic conjunct can exceed two cells.
             // Prefer a smaller hanging indent to splitting/replacing a grapheme that fits.
             if continuation {
-                w = indent.min(width - g.width());
+                w = indent.min(width - cells);
                 if w > 0 {
                     cur.push(Span::raw(" ".repeat(w)));
                 }
                 continuation = false;
             }
             cur.push(Span::styled(g.to_owned(), style));
-            copy.push(source, w, g.width());
-            w += g.width();
+            copy.push(source, w, cells);
+            w += cells;
         }
         i = end;
     }
@@ -194,8 +220,16 @@ pub(crate) fn wrap_rows_soft(
 
 /// Cut to `width` cells without splitting a grapheme; append an ellipsis if anything was dropped.
 pub fn truncate(line: Line<'static>, width: usize) -> Line<'static> {
+    truncate_with_status(line, width).0
+}
+
+/// Also report whether the renderer dropped content, independent of literal ellipses.
+pub fn truncate_with_status(line: Line<'static>, width: usize) -> (Line<'static>, bool) {
     if width == 0 {
-        return Line::default();
+        return (
+            Line::default(),
+            line.spans.iter().any(|s| !s.content.is_empty()),
+        );
     }
     let (text, styles) = flatten(&line);
     let glyphs = glyphs(&text, &styles, &[]);
@@ -214,5 +248,5 @@ pub fn truncate(line: Line<'static>, width: usize) -> Line<'static> {
     if clipped {
         spans.push(Span::raw(crate::theme::ELLIPSIS));
     }
-    Line::from(spans).style(line.style)
+    (Line::from(spans).style(line.style), clipped)
 }

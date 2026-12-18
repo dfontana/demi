@@ -79,6 +79,9 @@ fn issue_summary<'a>(origins: impl Iterator<Item = (&'a RecoveryOrigin, bool)>) 
         // Discard all payloads, including the static label carried by
         // Mutation. Only the local ordinal is dynamic.
         let (outcome, instruction) = match origin {
+            RecoveryOrigin::TruncatedNotice => {
+                ("truncated notice", "Read the full notice in Issue details.")
+            }
             RecoveryOrigin::Send(_) => (
                 "send not confirmed",
                 "Check the recipient's transcript and queue before sending again.",

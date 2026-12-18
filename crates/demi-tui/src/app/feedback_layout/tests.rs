@@ -440,6 +440,30 @@ fn older_history_wait_and_expired_gap_use_transcript_chrome_not_hit_rows() {
 }
 
 #[test]
+fn clipped_banner_does_not_hide_the_next_fitting_banner() {
+    let mut app = app();
+    app.notice(Severity::Info, "very long notice ".repeat(5));
+    let rows = render(&mut app, 40, 6);
+    assert!(rows.iter().any(|row| row.contains("very long")), "{rows:?}");
+    app.notice(Severity::Info, "Fits");
+    let rows = render(&mut app, 40, 6);
+    assert!(rows.iter().any(|row| row.contains("Fits")), "{rows:?}");
+
+    app.recovery(
+        RecoveryOrigin::Attach("a".into()),
+        Severity::Error,
+        "Attach not confirmed",
+        "check the lease",
+    );
+    app.expire_message(Instant::now() + Duration::from_secs(11));
+    let rows = render(&mut app, 40, 6);
+    assert!(
+        rows.iter().any(|row| row.contains("Check: attach")),
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn passive_notice_does_not_displace_the_only_editable_line() {
     let mut app = app();
     app.focus = Focus::Input;

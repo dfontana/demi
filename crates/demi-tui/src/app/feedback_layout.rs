@@ -85,12 +85,14 @@ impl PaneFeedback {
         // Entries with identical summaries can share screen space without
         // affecting how many entries are inspectable in Issue details.
         let mut seen = std::collections::HashSet::new();
+        let mut saved_notice = None;
         for (origin, summary) in app.recovery_reminders() {
             if !seen.insert(summary.clone()) {
                 continue;
             }
             let line = Line::styled(safe_inline(&summary), theme::ATTENTION);
             match origin {
+                RecoveryOrigin::TruncatedNotice => saved_notice = Some(line),
                 RecoveryOrigin::Send(agent)
                     if input == Some(agent)
                         && feedback.input.is_none()
@@ -109,6 +111,10 @@ impl PaneFeedback {
         }
         if let Some(line) = app.link_feedback() {
             feedback.pane.push(line);
+        }
+        // Never crowd out a live banner or a Check on a short terminal.
+        if !feedback.show_notice {
+            feedback.pane.extend(saved_notice);
         }
         feedback
     }

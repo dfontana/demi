@@ -360,6 +360,7 @@ impl App {
             .map_or_else(|| self.agent_name(id), |d| d.name.clone());
         let shown = safe_inline(&name);
         let ok = result.is_ok();
+        let unconfirmed = matches!(result, Err(OperationError::Unconfirmed(_)));
         let lines = match result {
             Err(OperationError::NotAttempted(error)) => vec![format!(
                 "Delete {shown} not attempted: {}",
@@ -397,6 +398,9 @@ impl App {
                 Severity::Warning
             };
             self.notice_detail(severity, lines[0].clone(), lines[1..].join("\n"));
+            if unconfirmed {
+                self.link_notice_to_latest_issue();
+            }
             return;
         }
         self.remove = Some(RemoveDialog {
@@ -753,6 +757,25 @@ mod tests {
         assert!(painted_at(&receipt, "[*literal*]").is_some());
         assert!(painted_at(&receipt, "Enter/k").is_none());
         assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn hidden_delete_has_only_one_issue_for_a_clipped_unconfirmed_receipt() {
+        let mut app = stopped_creator();
+        app.open_remove();
+        render(&mut app, 54, 28);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        let Some(Work::Remove { id, choice }) = app.pending.take() else {
+            panic!("expected the reviewed deletion");
+        };
+        app.removed(
+            &id,
+            choice,
+            Err(OperationError::Unconfirmed("long diagnostic".repeat(10))),
+        );
+        render(&mut app, 40, 22);
+        assert_eq!(app.issue_categories().count(), 1);
     }
 
     #[test]

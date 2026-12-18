@@ -3454,6 +3454,30 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
 }
 
 #[test]
+fn clipped_notice_can_be_read_and_dismissed_without_losing_the_drafts() {
+    let world = World::for_tui();
+    let mut tui = TuiPty::spawn(&world, 22, 40, &[]);
+    wait_shown(&mut tui, "To director");
+    tui.send(b"ifirst draft\x1b[27u cs");
+    wait_shown(&mut tui, "Draft stashed");
+    tui.send(b"isecond draft\x1b[27u cs");
+    wait_shown(&mut tui, "Warning: Both drafts kept");
+    assert!(!tui.shown("empty editor"));
+    tui.send(b" l");
+    wait_shown(&mut tui, "Issue details · 1/1");
+    assert!(tui.shown("an empty editor"));
+    tui.send(b"d");
+    wait_shown(&mut tui, "No unresolved reminders");
+    tui.send(pty::ESC);
+    wait_shown(&mut tui, "second draft");
+    assert!(tui.shown("● Stashed"));
+    // The same clipped banner can still be on screen after dismissal.
+    tui.send(b" l");
+    wait_shown(&mut tui, "No unresolved reminders");
+    quit_case(&world, &mut tui);
+}
+
+#[test]
 fn unavailable_model_picker_leaves_readable_issue_details() {
     let world = World::for_tui();
     let mut terminal = TuiPty::spawn(&world, 24, 120, &[]);

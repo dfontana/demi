@@ -15,6 +15,7 @@ use demi_render::{
 };
 use ratatui::{
     Frame,
+    buffer::CellWidth,
     layout::{Position, Rect},
     style::{Color, Style, Stylize},
     text::Line,
@@ -69,6 +70,7 @@ pub(super) enum RecoveryOrigin {
     ModelScope(AgentId),
     Mutation(&'static str, AgentId),
     DirectorCreate(String),
+    TruncatedNotice,
 }
 
 impl RecoveryOrigin {
@@ -85,6 +87,7 @@ impl RecoveryOrigin {
             Self::ModelScope(id) => format!("model picker for {}", target(id)),
             Self::Mutation(verb, id) => format!("{} {}", safe_inline(verb), target(id)),
             Self::DirectorCreate(name) => format!("create director {}", safe_inline(name)),
+            Self::TruncatedNotice => "truncated notice".into(),
         };
         let label = if needs_check { "Check" } else { "Issue" };
         format!("{label}: {action}")
@@ -121,6 +124,7 @@ impl Recovery {
             };
         }
         Some(match self.origin {
+            RecoveryOrigin::TruncatedNotice => return None,
             RecoveryOrigin::ProjectCreate(..) => "Check project start in Desk",
             RecoveryOrigin::HeldRecovery(..) => {
                 "Choose Check held recovery in the exact lead’s Overview."
@@ -152,11 +156,30 @@ impl Recovery {
     }
 }
 
+// Track the banner itself: dismissal must survive another paint.
+enum NoticeIssue {
+    None,
+    Existing(IssueId),
+    Retained,
+}
+
 struct Notice {
     severity: Severity,
     text: String,
     detail: Option<String>,
+    issue: NoticeIssue,
     until: Instant,
+}
+
+impl Notice {
+    fn snapshot(&self) -> String {
+        let mut text = format!("{}{}", self.severity.prefix(), self.text);
+        if let Some(detail) = &self.detail {
+            text.push_str("\n\n");
+            text.push_str(detail);
+        }
+        text
+    }
 }
 
 #[derive(Default)]
@@ -215,6 +238,7 @@ impl Feedback {
                 severity,
                 text,
                 detail: None,
+                issue: NoticeIssue::None,
                 until: now + LIFETIME,
             });
             self.preview = Rect::default();
@@ -241,12 +265,7 @@ impl Feedback {
 
     pub(super) fn notice_snapshot(&self, now: Instant) -> Option<String> {
         let notice = self.notice.as_ref().filter(|notice| now < notice.until)?;
-        let mut text = format!("{}{}", notice.severity.prefix(), notice.text);
-        if let Some(detail) = &notice.detail {
-            text.push_str("\n\n");
-            text.push_str(detail);
-        }
-        Some(text)
+        Some(notice.snapshot())
     }
 
     pub(super) fn open_notice_snapshot(&mut self, text: String) {
@@ -373,21 +392,43 @@ impl App {
         summary: String,
         detail: String,
     ) {
-        let reminder = origin.reminder(self, needs_check);
         let banner = if needs_check || detail.is_empty() {
             summary.clone()
         } else {
             format!("{summary}: {detail}")
         };
         self.notice(severity, banner);
+        self.push_issue(
+            origin,
+            needs_check,
+            format!("{}{}", severity.prefix(), message_text(&summary)),
+            message_text(&detail),
+        );
+        self.link_notice_to_latest_issue();
+    }
+
+    pub(super) fn link_notice_to_latest_issue(&mut self) {
+        if let Some(notice) = &mut self.message.notice {
+            notice.issue = NoticeIssue::Existing(self.message.latest_issue);
+        }
+    }
+
+    fn push_issue(
+        &mut self,
+        origin: RecoveryOrigin,
+        needs_check: bool,
+        summary: String,
+        detail: String,
+    ) {
+        let reminder = origin.reminder(self, needs_check);
         self.message.latest_issue += 1;
         self.message.issues.push(Recovery {
             id: self.message.latest_issue,
             origin,
             needs_check,
             reminder,
-            summary: format!("{}{}", severity.prefix(), message_text(&summary)),
-            detail: message_text(&detail),
+            summary,
+            detail,
         });
     }
 
@@ -650,28 +691,54 @@ impl App {
 
     pub(super) fn draw_notice(&mut self, frame: &mut Frame<'_>, area: Rect) {
         self.message.preview = Rect::default();
-        if area.is_empty() || self.message.is_open() || self.panels.active() {
+        if area.is_empty() || self.input_owner() != super::InputOwner::Pane {
             return;
         }
-        let Some(notice) = &self.message.notice else {
+        let Some(notice) = &mut self.message.notice else {
             return;
         };
         let (first, extra) = notice
             .text
             .split_once('\n')
             .map_or_else(|| (notice.text.as_str(), ""), |(first, _)| (first, " …"));
-        let preview = wrap::truncate(
+        let limit = usize::from(area.width).min(PREVIEW_WIDTH);
+        let (preview, clipped) = wrap::truncate_with_status(
             Line::styled(
                 format!("{}{first}{extra}", notice.severity.prefix()),
                 notice.severity.style(),
             ),
-            usize::from(area.width).min(PREVIEW_WIDTH),
+            limit,
         );
-        let width = preview.width() as u16;
+        // Paragraph counts halfwidth sound marks as cells, unlike Line::width.
+        let cells: u16 = preview.spans.iter().map(|s| s.content.cell_width()).sum();
+        let width = cells.min(limit as u16);
         let area = Rect::new(area.right().saturating_sub(width), area.y, width, 1);
         self.message.preview = area;
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(preview), area);
+
+        // A separate receipt isn't clipping. If the banner itself lost text,
+        // retain the complete Last notice snapshot, including any receipt.
+        if (!clipped && cells == width && extra.is_empty()) || notice.until <= Instant::now() {
+            return;
+        }
+        match std::mem::replace(&mut notice.issue, NoticeIssue::Retained) {
+            NoticeIssue::Retained => {}
+            NoticeIssue::None => {
+                let text = notice.snapshot();
+                self.push_issue(RecoveryOrigin::TruncatedNotice, false, text, String::new());
+            }
+            NoticeIssue::Existing(id) => {
+                // The reader clips its summary heading too. Keep it with the
+                // scrollable diagnostic on that same issue, if still present.
+                if let Some(issue) = self.message.issues.iter_mut().rev().find(|i| i.id == id)
+                    && !issue.detail.is_empty()
+                    && !issue.detail.contains(&issue.summary)
+                {
+                    issue.detail = format!("{}\n\n{}", issue.summary, issue.detail);
+                }
+            }
+        }
     }
 
     pub(super) fn draw_message(&mut self, frame: &mut Frame<'_>, body: Rect) {
@@ -1088,7 +1155,7 @@ impl ReaderBody {
         let rows: Vec<_> = text
             .split('\n')
             .flat_map(|line| {
-                wrap::wrap_selectable(Line::raw(line.to_owned()), usize::from(inner.width))
+                wrap::wrap_selectable_cells(Line::raw(line.to_owned()), usize::from(inner.width))
             })
             .collect();
         self.max_scroll = rows.len().saturating_sub(usize::from(inner.height));
@@ -1394,6 +1461,122 @@ mod tests {
                 Instant::now()
             ));
         }
+    }
+
+    fn paint_banner(app: &mut App, width: u16) {
+        let mut terminal = Terminal::new(TestBackend::new(120, 1)).unwrap();
+        terminal
+            .draw(|frame| app.draw_notice(frame, Rect::new(0, 0, width, 1)))
+            .unwrap();
+    }
+
+    #[test]
+    fn only_displayed_clipping_counts_including_the_prefix_and_preview_cap() {
+        let mut app = App::default();
+        app.notice(Severity::Error, "e\u{301}界…");
+        paint_banner(&mut app, 0); // no spare row
+        app.open_issues();
+        paint_banner(&mut app, 8); // hidden behind the reader
+        app.message.close();
+        paint_banner(&mut app, 11); // exact fit, including literal ellipsis
+        assert!(app.message.issues.is_empty());
+        for width in [10, 10, 120, 8] {
+            paint_banner(&mut app, width);
+            assert_eq!(app.message.issues.len(), 1);
+        }
+        assert_eq!(app.message.issues[0].diagnostic(), "Error: e\u{301}界…");
+
+        app.notice(Severity::Info, "a".repeat(PREVIEW_WIDTH));
+        paint_banner(&mut app, 120);
+        assert_eq!(app.message.issues.len(), 1);
+        app.notice(Severity::Info, "a".repeat(PREVIEW_WIDTH + 1));
+        paint_banner(&mut app, 120);
+        assert_eq!(app.message.issues.len(), 2);
+    }
+
+    #[test]
+    fn a_clipped_banner_keeps_the_full_snapshot_but_a_separate_receipt_is_not_clipping() {
+        let mut app = App::default();
+        app.notice_detail(Severity::Info, "Done".into(), "receipt".repeat(50));
+        paint_banner(&mut app, 40);
+        assert!(app.message.issues.is_empty());
+
+        app.notice_detail(
+            Severity::Warning,
+            "First\nsecond".into(),
+            "full \x1b[31mreceipt".into(),
+        );
+        paint_banner(&mut app, 120);
+        let deadline = app.message.notice.as_ref().unwrap().until;
+        app.expire_message(deadline);
+        assert_eq!(app.message.issues.len(), 1);
+        let issue = &app.message.issues[0];
+        assert!(!issue.needs_check);
+        assert_eq!(issue.diagnostic(), "Warning: First\nsecond\n\nfull receipt");
+
+        app.message.replace(
+            Severity::Error,
+            "Expired before paint",
+            Instant::now() - LIFETIME,
+        );
+        paint_banner(&mut app, 8);
+        assert_eq!(app.message.issues.len(), 1);
+    }
+
+    #[test]
+    fn clipped_issue_banners_do_not_add_or_resurrect_entries() {
+        let mut app = App::default();
+        add_issues(&mut app, 1);
+        paint_banner(&mut app, 10);
+        app.recovery(
+            RecoveryOrigin::Send(AgentId::from("agent")),
+            Severity::Error,
+            "Send not confirmed",
+            "inspect queue",
+        );
+        paint_banner(&mut app, 10);
+        assert_eq!(app.message.issues.len(), 2);
+        app.open_issues();
+        press(&mut app, KeyCode::Tab);
+        let mut terminal = Terminal::new(TestBackend::new(40, 22)).unwrap();
+        assert!(issue_screen(&mut app, &mut terminal).contains("inspect queue"));
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Esc);
+        paint_banner(&mut app, 10);
+        assert_eq!(app.message.issues.len(), 1);
+    }
+
+    #[test]
+    fn halfwidth_sound_marks_count_as_cells_in_the_painted_banner() {
+        let mut app = App::default();
+        app.notice(Severity::Info, "abcdefghijklmnｶﾞZ");
+        paint_banner(&mut app, 17);
+        assert_eq!(app.message.preview.width, 17);
+        assert!(app.message.issues.is_empty());
+        paint_banner(&mut app, 16);
+        assert_eq!(app.message.issues[0].diagnostic(), "abcdefghijklmnｶﾞZ");
+        app.open_issues();
+        let mut terminal = Terminal::new(TestBackend::new(16, 22)).unwrap();
+        assert!(issue_screen(&mut app, &mut terminal).contains('Z'));
+    }
+
+    #[test]
+    fn clipped_operation_summary_is_readable_alongside_its_diagnostic() {
+        let mut app = App::default();
+        let name = "very-very-long-name-that-ends-in-a-tail";
+        app.operation_issue(
+            RecoveryOrigin::Attach(AgentId::from(name)),
+            Severity::Error,
+            format!("Attach to {name}"),
+            "permission denied",
+        );
+        paint_banner(&mut app, 40);
+        paint_banner(&mut app, 40);
+        assert_eq!(app.message.issues.len(), 1);
+        assert_eq!(
+            app.message.issues[0].diagnostic(),
+            format!("Error: Attach to {name}\n\npermission denied")
+        );
     }
 
     #[test]

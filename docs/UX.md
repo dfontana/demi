@@ -140,6 +140,16 @@ Keep screen-specific feedback scoped to that screen.
 > automatic file list; explicit discovery should return only that director's
 > existing prior session paths.
 
+> **Prefer** keeping the full text of a clipped banner in Issues until
+> dismissed, so the owner can read what didn't fit even after it expires.
+>
+> **Where this applies** Only in-app notices that were displayed truncated.
+> Fitting banners stay temporary, including summaries with a separate receipt.
+>
+> **How to check it** Narrow the terminal until a banner clips. Open
+> Issues with `Space l`, read the missing text and dismiss it. Redrawing
+> or resizing must not bring it back.
+
 ### For agents maintaining this guide
 
 Leave unanswered prompts blank. Keep the owner's wording intact in the form.
