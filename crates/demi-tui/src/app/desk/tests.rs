@@ -1174,7 +1174,10 @@ fn reset_uncertain_topic_retains_exact_operation_until_accepted_or_refused() {
                 "queued old read survived reset"
             );
         }
-        assert_eq!(app.exit_unconfirmed_topic_operations(), [op.clone()]);
+        assert_eq!(
+            app.exit_unconfirmed_topic_operations(),
+            std::slice::from_ref(&op)
+        );
         assert!(app.recovery_reminders().any(|(origin, text)| {
             *origin == crate::app::message::RecoveryOrigin::TopicSend(director.clone(), op.clone())
                 && text.starts_with("Check:")
@@ -1226,7 +1229,10 @@ fn reset_uncertain_topic_retains_exact_operation_until_accepted_or_refused() {
             op.clone(),
             TopicSendState::Unconfirmed,
         );
-        assert_eq!(app.exit_unconfirmed_topic_operations(), [op.clone()]);
+        assert_eq!(
+            app.exit_unconfirmed_topic_operations(),
+            std::slice::from_ref(&op)
+        );
         assert_eq!(app.editor.text(), "Possibly posted before reset");
         let accepted = matches!(settled, TopicSendState::Accepted { .. });
         show(&mut app, discussion.scope.clone(), op, settled);
@@ -1340,7 +1346,10 @@ fn settled_topic_history_survives_route_change(from_v2: bool, state: TopicSendSt
         }
     };
     show(&mut app, "another operation".into());
-    assert_eq!(app.exit_unconfirmed_topic_operations(), [op.clone()]);
+    assert_eq!(
+        app.exit_unconfirmed_topic_operations(),
+        std::slice::from_ref(op)
+    );
     assert_eq!(app.editor.text(), send.text);
     show(&mut app, op.clone());
     assert!(
@@ -1488,7 +1497,10 @@ fn reset_uncertain_topic_first_send_does_not_retry_and_keeps_exact_undo() {
     app.key(key(KeyCode::Char('d')));
     assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
     rotate_topic_director(&mut app);
-    assert_eq!(app.exit_unconfirmed_topic_operations(), [op.clone()]);
+    assert_eq!(
+        app.exit_unconfirmed_topic_operations(),
+        std::slice::from_ref(op)
+    );
     assert_eq!(app.issue_origins().collect::<Vec<_>>(), [&unrelated]);
     app.key(key(KeyCode::Char('u')));
     assert!(app.recovery_reminders().any(|(origin, text)| {
