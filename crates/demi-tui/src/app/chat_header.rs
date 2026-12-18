@@ -313,8 +313,13 @@ impl App {
                 "Director is no longer available",
             );
         } else {
-            self.select_director_thread(id);
+            // Choosing a director opens General, even when the Desk or a
+            // topic is on top of that same director's chat.
+            self.dismiss_project_desk();
+            self.clear_active_topic();
+            self.selected = Some(id.clone());
             self.focus = Focus::Transcript;
+            self.project_layout_only();
             self.sync_editor_agent();
         }
         self.dirty = true;

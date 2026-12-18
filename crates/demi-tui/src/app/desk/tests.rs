@@ -172,6 +172,48 @@ fn topic_never_offers_or_changes_the_directors_chat_presentation() {
 }
 
 #[test]
+fn choosing_the_current_director_opens_general_from_a_topic_or_its_desk() {
+    for from_desk in [false, true] {
+        let mut app = populated();
+        app.paste("General draft");
+        let item = topic("one");
+        select_topic(&mut app, item.clone());
+        app.key(key(KeyCode::Char('i')));
+        app.paste("Topic draft");
+        app.key(key(KeyCode::Esc));
+        if from_desk {
+            app.open_project_desk();
+            assert!(app.desk_is_open());
+        }
+        for ch in [' ', 'g'] {
+            app.key(key(KeyCode::Char(ch)));
+        }
+        let view = paint(&mut app, 54, 28);
+        let (y, line) = view
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("› director"))
+            .expect("the current director is a selectable row");
+        if from_desk {
+            let x = line[..line.find("director").unwrap()].width();
+            app.mouse(MouseEventKind::Down(MouseButton::Left), x as u16, y as u16);
+        } else {
+            app.key(key(KeyCode::Enter));
+        }
+        assert!(!app.desk_is_open());
+        assert!(app.topic_id().is_none());
+        assert_eq!(app.focus, Focus::Transcript);
+        assert_eq!(app.editor_agent, Some("director".into()));
+        assert_eq!(app.editor.text(), "General draft");
+        assert!(app.pending.is_none());
+
+        select_topic(&mut app, item.clone());
+        assert_eq!(app.topic_id(), Some(&item.id));
+        assert_eq!(app.editor.text(), "Topic draft");
+    }
+}
+
+#[test]
 fn topic_drafts_stashes_and_receipts_keep_exact_identity() {
     let mut app = populated();
     let toggle = |app: &mut App| {

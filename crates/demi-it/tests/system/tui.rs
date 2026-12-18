@@ -3438,14 +3438,17 @@ fn chat_header_switches_projects_and_restores_drafts_at_narrow_and_wide_widths()
 }
 
 #[test]
-fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_draft() {
+fn tui_director_chooser_opens_existing_general_and_keeps_descendant_drafts() {
     let mut world = World::for_tui();
     let repo = world.init_repo("RailRepo", "seed", "rail", true);
     world.scripted_role(
         "director",
         json!({
             "reusable": common::pi_telemetry(),
-            "cases": [[common::pi_text_exchange("Peer request", "Peer reply")]],
+            "cases": [
+                [common::pi_text_exchange("General request", "General reply")],
+                [common::pi_text_exchange("Peer request", "Peer reply")],
+            ],
         }),
     );
     world.start_daemon(&[]);
@@ -3463,6 +3466,11 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
     tui.wait_for("primary transcript ready", WAIT, |t| {
         chat_addressed_to(t, "director")
     });
+    tui.send(b"iGeneral request\r");
+    wait_shown(&mut tui, "General reply");
+    tui.send(b"General draft");
+    wait_shown(&mut tui, "General draft");
+    tui.key(pty::ESC);
     choose_project_chat(&mut tui, "rail-child");
     tui.send(b"iDescendant draft");
     tui.wait_for("descendant selected with an unsent draft", WAIT, |t| {
@@ -3474,11 +3482,35 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
         t.shown("Repository boards · pull-only") && t.shown("/RailRepo")
     });
     tui.send(pty::ESC);
+    let descendant_restored = |t: &TuiPty| {
+        chat_addressed_to(t, "rail-child") && t.shown("Descendant draft") && !t.shown("Peer draft")
+    };
     tui.wait_for(
         "closing repository boards restores the chat and unsent draft",
         WAIT,
-        |t| chat_addressed_to(t, "rail-child") && t.shown("Descendant draft"),
+        descendant_restored,
     );
+    tui.key(b" g");
+    wait_shown(&mut tui, "› director ·");
+    tui.key(pty::ESC);
+    tui.wait_for("cancel keeps the descendant chat", WAIT, |t| {
+        !t.shown("Directors · n new") && descendant_restored(t)
+    });
+    let general_restored = |t: &TuiPty| {
+        chat_addressed_to(t, "director")
+            && t.screen_rows()[0].contains("General ▾")
+            && t.shown("General reply")
+            && t.shown("General draft")
+            && !t.shown("Descendant draft")
+    };
+    pick_director(&mut tui, b"", "director");
+    tui.wait_for(
+        "Enter on the current director opens General",
+        WAIT,
+        general_restored,
+    );
+    choose_project_chat(&mut tui, "rail-child");
+    tui.wait_for("reopen the lead and its draft", WAIT, descendant_restored);
 
     tui.key(b" g");
     wait_shown(&mut tui, "Directors · n new");
@@ -3504,16 +3536,14 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
     tui.send(b"Peer draft");
     wait_shown(&mut tui, "Peer draft");
 
-    let descendant_restored = |t: &TuiPty| {
-        chat_addressed_to(t, "rail-child") && t.shown("Descendant draft") && !t.shown("Peer draft")
-    };
-    // The Directors chooser switches real roots and restores each saved chat.
+    // Switching back to a director with a previously visited descendant
+    // opens that director's General, not the descendant.
     tui.key(pty::ESC);
     pick_director(&mut tui, b"k", "director");
     tui.wait_for(
-        "director chooser restores the child and only its draft",
+        "switching roots opens primary General",
         WAIT,
-        descendant_restored,
+        general_restored,
     );
     pick_director(&mut tui, b"j", "z-Peer");
     tui.wait_for(
@@ -3526,9 +3556,29 @@ fn tui_director_chooser_switches_real_peer_threads_and_restores_the_descendant_d
                 && !t.shown("Descendant draft")
         },
     );
-    pick_director(&mut tui, b"k", "director");
+    // Click the other director's actual painted row with Desk underneath.
+    tui.key(b" w");
+    wait_shown(&mut tui, "Project desk");
+    tui.key(b" g");
+    wait_shown(&mut tui, "Directors · n new");
+    let rows = tui.screen_rows();
+    let (y, x) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(y, line)| {
+            let at = line.find("  director · ")?;
+            Some((y + 1, line[..at + 2].width() + 1))
+        })
+        .expect("painted row for the primary director");
+    tui.send(format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m").as_bytes());
     tui.wait_for(
-        "director chooser restores the descendant draft again",
+        "clicking the director in the picker opens General",
+        WAIT,
+        general_restored,
+    );
+    choose_project_chat(&mut tui, "rail-child");
+    tui.wait_for(
+        "the descendant draft remains in its own chat",
         WAIT,
         descendant_restored,
     );

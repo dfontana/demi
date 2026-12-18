@@ -136,6 +136,19 @@ Keep screen-specific feedback scoped to that screen.
 > **How to check it** The default tap points to the exact review receipt URL.
 > No duplicate Open button. Don't assume the client dismisses the notice.
 
+> **Prefer** opening the selected director’s existing General chat, even
+> when that director is already selected.
+>
+> **Where this applies** Clicking a director row or confirming it with Enter
+> in the `Space g` chooser. Esc leaves the current view alone.
+>
+> **Why** Choosing a director should be a reliable way back to General, not
+> a shortcut to whichever project, worker, or topic was open last.
+>
+> **How to check it** Reselect the director from a descendant chat, topic,
+> or Desk. General opens with its existing transcript and draft; returning
+> to the previous chat or topic restores its own draft.
+
 > **Prefer** starting General afresh without losing the director or feeding
 > it a summary. Make prior sessions discoverable on demand; don't add a
 > history browser or load old text just in case.

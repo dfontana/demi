@@ -510,7 +510,7 @@ impl App {
         );
     }
 
-    pub(super) fn clear_active_topic(&mut self) {
+    pub(in crate::app) fn clear_active_topic(&mut self) {
         if let Some(topic) = self.desk.topics.active.take()
             && let Some(history) = self.desk.topics.history.get_mut(&topic.id)
         {
