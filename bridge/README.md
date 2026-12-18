@@ -11,9 +11,9 @@ TUI action, not a bridge tool.
 
 ## Lightweight-project leads
 
-For these headless leads, Demi launches Pi without discovered extensions (including built-ins) or MCP, declines project-local trust, and selects only native `read`/`ls` and the bridge's workspace request and implementer coordination tools. The bridge also blocks other and nested model tool calls and rejects Pi's native shell RPC. The daemon remains responsible for admitting a verified isolated implementation worker and authorizing coordination. The discussion lead never takes on the worker's tools or attaches to interactive Pi.
+These headless leads use Pi's trusted user extensions (including provider registrations) and user model/auth settings. Demi declines project-local trust, disables MCP, and selects only native `read`/`ls` and the bridge's workspace request and implementer coordination tools. The bridge drops shadowed native names from the active tools, blocks other and nested model tool calls, and rejects Pi's native shell RPC. The daemon remains responsible for admitting a verified isolated implementation worker and authorizing coordination. The discussion lead never takes on the worker's tools or attaches to interactive Pi.
 
-This is a model tool and launch policy, not an OS sandbox. Demi still uses the configured Pi executable and its user model/auth settings. Models that need a separately loaded provider extension are not available in this profile. Custom launchers are trusted to honor Pi's flags; conflicting explicit Pi tool, session, or resource arguments in the configured command prefix are refused. Pi-managed startup of owner-configured packages is distinct from the model tool policy. See [upstream integration notes](../docs/REFERENCE.md#pi-rpc).
+This is a model tool and launch policy, not an OS sandbox. Owner-installed extensions run trusted code. Custom launchers must honor Pi's flags. Demi preserves an explicit `--no-extensions` / `-ne` and refuses conflicting tool, session, or resource arguments in the configured command prefix. See [upstream integration notes](../docs/REFERENCE.md#mcp-extension).
 
 ## Project handling
 
@@ -48,4 +48,4 @@ Use TypeScript 5.4 or newer, Node types for the supported Node version, and the 
 
 Run `node --experimental-strip-types --test bridge/test/pi.journeys.ts` with the Pi 1.6.0 SDK and its matching Pi AI package provisioned under `bridge/node_modules`. The journeys import those packages, not the `pi` executable on `PATH`. The SDK journeys use a scripted provider and disposable Unix peer: no credentials or live model calls. They exercise Pi's extension behavior, not the real daemon or terminal; Rust integration tests exercise those paths with scripted Pi/zmx peers.
 
-To check the restricted tool surface and ordinary model configuration against a local Pi CLI, run `DEMI_TEST_PI_CLI="$(command -v pi)" node --experimental-strip-types --test bridge/test/lightweight.pi.ts`. It uses a disposable configuration, runs Pi offline, and never submits a model prompt. The check has been exercised with Pi 1.6.0 and 1.10.0; that is not a claim about every Pi version.
+To check trusted provider discovery and the restricted tool surface against a local Pi CLI, run `DEMI_TEST_PI_CLI="$(command -v pi)" node --experimental-strip-types --test bridge/test/lightweight.pi.ts`. The check uses disposable configuration and a synthetic user provider; it does not use real credentials or make model requests.

@@ -739,9 +739,9 @@ impl Actor {
         }
     }
 
-    /// Creation already rejected shell and builtin command tokens, and the
-    /// lightweight profile doesn't load command-bearing user resources. Do
-    /// not publish Idle or round-trip the catalogue for a leading path.
+    /// Creation already rejected shell and builtin command tokens. Do not
+    /// publish Idle or round-trip the catalogue for a leading path. Pi may
+    /// still recognize a command from a trusted user extension.
     pub(super) fn send_project_opening(&mut self, prompt: Prompt) {
         self.submit_running_prompt(
             prompt,

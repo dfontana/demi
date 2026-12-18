@@ -43,7 +43,8 @@ if (cwd / '.jj').is_dir():
     ], text=True).strip()
 temp = path.with_suffix('.tmp')
 temp.write_text(json.dumps(dict(cwd=str(cwd), argv=argv, base=base,
-    marker=os.environ.get('DEMI_LIGHTWEIGHT_LEAD'), parent=os.environ.get('DEMI_PARENT_ID'))))
+    marker=os.environ.get('DEMI_LIGHTWEIGHT_LEAD'), parent=os.environ.get('DEMI_PARENT_ID'),
+    mcp_snapshot=os.environ.get('PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT'))))
 temp.rename(path)
 os.execv(sys.argv[1], [sys.argv[1], 'scripted-pi', *argv])
 "#;
@@ -60,6 +61,10 @@ fn world(config: &str) -> World {
         ),
         // Process launch, not inherited environment, grants planning mode.
         (LIGHTWEIGHT_LEAD.into(), "inherited-value".into()),
+        (
+            "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT".into(),
+            "inherited-value".into(),
+        ),
     ]);
     world.start_daemon(&[]);
     world
@@ -112,9 +117,16 @@ fn assert_discussion(launch: &Value, director: &str) {
         .collect()
     );
     assert_eq!(arg(launch, "--mcp"), None);
+    assert_eq!(arg(launch, "--exclude-tools").as_deref(), Some("mcp__*"));
+    let snapshot: Value = serde_json::from_str(launch["mcp_snapshot"].as_str().unwrap()).unwrap();
+    assert_eq!(snapshot, json!({"version":1,"servers":[]}));
     let argv = launch["argv"].as_array().unwrap();
+    assert!(
+        !argv
+            .iter()
+            .any(|arg| arg == "--no-extensions" || arg == "-ne")
+    );
     for flag in [
-        "--no-extensions",
         "--no-mcp",
         "--no-approve",
         "--no-skills",
@@ -601,6 +613,7 @@ fn assert_implementation(
         "{witness}"
     );
     assert_eq!(arg(&witness, "--mcp").as_deref(), Some("fixture-only"));
+    assert_eq!(witness["mcp_snapshot"], "");
     for full in ["edit", "write", "bash", "dispatch"] {
         assert!(
             tools(&witness).contains(full),

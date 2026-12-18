@@ -264,10 +264,16 @@ pub(crate) fn env(
     // in this agent's spec. Never inherit a stale value from demid's startup
     // environment when dispatch had no Pi parent snapshot.
     const MCP_SNAPSHOT_ENV: &str = "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT";
-    if !matches!(rec.spec.mcp.as_ref(), Some(McpSel::Inherit)) {
-        env.remove(MCP_SNAPSHOT_ENV);
-    }
-    let snapshot = env.get(MCP_SNAPSHOT_ENV).cloned().unwrap_or_default();
+    let snapshot = if lightweight_lead {
+        // --no-mcp controls built-in MCP only. A valid empty handoff also
+        // keeps the legacy extension from restoring servers from the session.
+        // Passing --mcp "" instead would fail if no extension defines the flag.
+        r#"{"version":1,"servers":[]}"#.into()
+    } else if matches!(rec.spec.mcp.as_ref(), Some(McpSel::Inherit)) {
+        env.remove(MCP_SNAPSHOT_ENV).unwrap_or_default()
+    } else {
+        String::new()
+    };
     env.insert(MCP_SNAPSHOT_ENV.into(), snapshot);
     // Keep Pi's own resource directory consistent with the MCP catalog Demi
     // resolved, even when the configured override was relative to the daemon.

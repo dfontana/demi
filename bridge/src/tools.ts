@@ -109,13 +109,27 @@ function registerOrdinaryLaunchTools(pi: ExtensionAPI, client: BridgeClient, dir
 
 // Also enforce calls at the Pi invocation boundary. Changing the declared
 // tools alone is not sufficient for nested, deferred, or future tool routes.
-const LEAD_TOOLS = new Set(["read", "ls", "request_workspace", "agents", "send", "wait", "result"]);
+const LEAD_NATIVE_TOOLS = new Set(["read", "ls"]);
+const LEAD_TOOLS = new Set([...LEAD_NATIVE_TOOLS, "request_workspace", "agents", "send", "wait", "result"]);
 const LEAD_BLOCK = "Lightweight project leads can inspect and coordinate only. Use request_workspace for implementation.";
 const EXACT_AGENT_ID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i;
 
 export function registerLightweightGate(pi: ExtensionAPI): void {
+  // Pi's allowlist matches names, and an extension can shadow a native tool.
+  // Never offer an extension's implementation under a native inspection name.
+  const native = (name: string) => pi.getAllTools().some((tool) =>
+    tool.name === name && tool.sourceInfo.path === `builtin:${name}`);
+  const dropShadowed = () => {
+    const active = pi.getActiveTools();
+    const kept = active.filter((name) => !LEAD_NATIVE_TOOLS.has(name) || native(name));
+    if (kept.length !== active.length) pi.setActiveTools(kept);
+  };
+  pi.on("session_start", dropShadowed);
+  pi.on("before_agent_start", dropShadowed);
   pi.on("tool_call", (event) => {
-    if (event.parentToolCallId !== undefined || !LEAD_TOOLS.has(event.toolName)) {
+    const name = event.toolName;
+    if (event.parentToolCallId !== undefined || !LEAD_TOOLS.has(name)
+      || (LEAD_NATIVE_TOOLS.has(name) && !native(name))) {
       return { block: true, reason: LEAD_BLOCK };
     }
   });

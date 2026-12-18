@@ -18,9 +18,9 @@ use crate::tools::{DEMI_BRIDGE_TOOL_NAMES, DIRECTOR_BRIDGE_TOOL_NAMES};
 // plain allowlist, not modifiers to the user's default tools. Pi's find/grep
 // can install helper executables; only native read/ls are offered here.
 const LIGHTWEIGHT_TOOLS: &str = "read,ls,request_workspace,agents,send,wait,result";
+// Leave Pi's user extension discovery alone: providers can be extensions too.
 const LIGHTWEIGHT_FLAGS: &[&str] = &[
-    "--no-extensions",
-    "--no-mcp",
+    "--no-mcp", // built-in MCP; the launcher clears the legacy extension's server selection
     "--no-approve", // decline loading project resources, not tool auto-approval
     "--no-skills",
     "--no-prompt-templates",
@@ -32,8 +32,14 @@ fn validate_lightweight_command(command: &[String]) -> Result<(), String> {
     if !demi_protocol::env::has_command_program(command) {
         return Err("a lightweight project lead needs a configured Pi executable".into());
     }
-    for arg in command.iter().skip(1) {
-        let option = arg.split('=').next().unwrap_or(arg);
+    for (i, arg) in command.iter().enumerate().skip(1) {
+        let (option, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(opt, value)| (opt, Some(value)));
+        // The legacy MCP extension's CLI selection wins over the empty launch
+        // snapshot. Allow an explicit denial, not a selection of servers.
+        let selects_mcp = option == "--mcp"
+            && inline.or_else(|| command.get(i + 1).map(String::as_str)) != Some("");
         // A custom command is trusted, but do not accept explicit Pi options
         // that add resources, change the writer/session, or get overwritten by
         // our fixed loadout (which could relax an owner's explicit denial).
@@ -66,6 +72,7 @@ fn validate_lightweight_command(command: &[String]) -> Result<(), String> {
                 | "-nbt"
                 | "--no-builtin-tools"
         ) || option.starts_with('@')
+            || selects_mcp
         {
             return Err(format!(
                 "the configured Pi launch option {option} conflicts with the lightweight project profile"
@@ -706,7 +713,13 @@ mod tests {
             assert!(argv.windows(2).any(|args| args == pair), "{argv:?}");
         }
         assert_eq!(argv.iter().filter(|arg| *arg == "--extension").count(), 1);
-        for arg in ["--mcp", "--offline", "bash,write,codemode"] {
+        for arg in [
+            "--mcp",
+            "--no-extensions",
+            "-ne",
+            "--offline",
+            "bash,write,codemode",
+        ] {
             assert!(!argv.iter().any(|a| a == arg), "{argv:?}");
         }
 
@@ -720,11 +733,35 @@ mod tests {
             "--extension=/tmp/extra.ts",
             "--session",
             "--exclude-tools",
+            "--mcp",
+            "--mcp=server",
         ] {
             let mut conflicting = h.clone();
             conflicting.command.push(flag.into());
             assert!(!conflicting.supports_lightweight(), "{flag}");
             assert!(conflicting.argv(&launch).unwrap_err().contains("conflicts"));
+        }
+        let mut conflicting = h.clone();
+        conflicting
+            .command
+            .extend(["--mcp".into(), "server".into()]);
+        assert!(!conflicting.supports_lightweight());
+        // Explicit owner denials remain part of the command prefix, including
+        // Pi's spelling for disabling discovery while loading the Demi bridge.
+        for args in [
+            vec!["--no-extensions"],
+            vec!["-ne"],
+            vec!["--mcp="],
+            vec!["--mcp", ""],
+        ] {
+            let mut explicit = h.clone();
+            explicit.command.extend(args.into_iter().map(str::to_owned));
+            assert!(
+                explicit
+                    .argv(&launch)
+                    .unwrap()
+                    .starts_with(&explicit.command)
+            );
         }
     }
 
