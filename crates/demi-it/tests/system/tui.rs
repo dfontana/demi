@@ -201,6 +201,47 @@ fn count_bytes(bytes: &[u8], needle: &[u8]) -> usize {
         .count()
 }
 
+fn wait_for_transcript_chunk(client: &mut Client, id: &str, kind: &str, text: &str) {
+    let mut last = Value::Null;
+    assert!(
+        common::wait(|| {
+            last = client.transcript(id);
+            last["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["update"]["sessionUpdate"] == kind
+                        && entry["update"]["content"]["text"] == text
+                })
+            })
+        }),
+        "transcript never recorded {kind} with {text:?}: {last}"
+    );
+}
+
+fn project_agent_heading_count(terminal: &TuiPty, label: &str) -> usize {
+    terminal
+        .screen_rows()
+        .iter()
+        .filter(|row| {
+            let Some(mut heading) = row.trim().strip_prefix("│ ") else {
+                return false;
+            };
+            heading = heading
+                .strip_prefix("▸ ")
+                .or_else(|| heading.strip_prefix("▾ "))
+                .unwrap_or(heading);
+            heading == label
+        })
+        .count()
+}
+
+fn set_chat_mode(terminal: &mut TuiPty, mode: &str) {
+    // Leave the composer and focus the transcript before its Space v toggle.
+    terminal.key(pty::ESC);
+    terminal.key(pty::ESC);
+    terminal.send(b" v");
+    terminal.wait_for(&format!("{mode} chat mode"), WAIT, |t| chat_mode(t, mode));
+}
+
 #[test]
 fn closing_the_autostarting_tui_pty_mid_turn_keeps_the_same_daemon_and_pi_launch() {
     let world = World::for_tui();
@@ -243,6 +284,84 @@ fn closing_the_autostarting_tui_pty_mid_turn_keeps_the_same_daemon_and_pi_launch
     world.idle("director");
     assert_same();
     quit_case(&world, &mut second);
+}
+
+#[test]
+fn streamed_whitespace_assistant_chunk_has_no_phantom_heading_in_quiet_or_all() {
+    const ROWS: u16 = 28;
+    const COLS: u16 = 54;
+    let mut world = World::for_tui();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = common::ensure_director(&mut owner);
+
+    let prompt = "Summarize the offline fixture";
+    let thought = "I should inspect the fixture first.";
+    let whitespace = " \n\t ";
+    let answer = "The fixture contains synthetic data.";
+    let thought_gate = world.pi_gate("hold after a genuine thought delta");
+    let whitespace_gate = world.pi_gate("hold after whitespace-only text delta");
+    let answer_gate = world.pi_gate("hold after actual assistant text");
+    let mut exchange = common::pi_text_exchange(prompt, answer);
+    exchange["emit"].as_array_mut().unwrap().splice(
+        3..6,
+        [
+            json!({"record":{"type":"message_start","message":{"role":"assistant"}}}),
+            json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":thought}}}),
+            json!({"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":thought}]}}}),
+            json!({"wait":thought_gate.path()}),
+            json!({"record":{"type":"message_start","message":{"role":"assistant"}}}),
+            json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":whitespace}}}),
+            json!({"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":whitespace}]}}}),
+            json!({"wait":whitespace_gate.path()}),
+            json!({"record":{"type":"message_start","message":{"role":"assistant"}}}),
+            json!({"record":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":answer}}}),
+            json!({"wait":answer_gate.path()}),
+            json!({"record":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":answer}],"usage":{"input":10,"output":2}}}}),
+        ],
+    );
+    world.expect_case("director", vec![exchange]);
+
+    let mut terminal = TuiPty::spawn(&world, ROWS, COLS, &[]);
+    terminal.wait_for("General opens in Quiet", WAIT, |t| {
+        addressed(t, "director") && chat_mode(t, "Quiet")
+    });
+    terminal.send(format!("i{prompt}\r").as_bytes());
+    let after_thought = thought_gate.wait_for_peer();
+    wait_for_transcript_chunk(&mut owner, &root, "agent_thought_chunk", thought);
+    terminal.wait_for("streaming thought is hidden in Quiet", WAIT, |t| {
+        chat_mode(t, "Quiet") && t.shown(prompt) && !t.shown(thought)
+    });
+
+    after_thought.release();
+    let after_whitespace = whitespace_gate.wait_for_peer();
+    wait_for_transcript_chunk(&mut owner, &root, "agent_message_chunk", whitespace);
+    after_whitespace.release();
+    let after_answer = answer_gate.wait_for_peer();
+    wait_for_transcript_chunk(&mut owner, &root, "agent_message_chunk", answer);
+    terminal.wait_for("actual answer paints in Quiet", WAIT, |t| {
+        chat_mode(t, "Quiet") && t.shown(answer) && !t.shown(thought)
+    });
+    assert_eq!(
+        project_agent_heading_count(&terminal, "director"),
+        1,
+        "{}",
+        terminal.screen()
+    );
+
+    set_chat_mode(&mut terminal, "All");
+    terminal.wait_for("thought and answer remain visible in All", WAIT, |t| {
+        chat_mode(t, "All") && t.shown(thought) && t.shown(answer)
+    });
+    assert_eq!(
+        project_agent_heading_count(&terminal, "director"),
+        1,
+        "{}",
+        terminal.screen()
+    );
+    after_answer.release();
+    owner.idle(&root);
+    quit_case(&world, &mut terminal);
 }
 
 #[test]

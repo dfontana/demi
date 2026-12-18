@@ -17,6 +17,7 @@ not personal preferences inferred from the code.
 | What needs my attention? | Keep progress in Updates, decisions in Inbox, and local diagnostics in Issues. Opening an excerpt leaves progress pending until acknowledgment. | The owner can inspect a situation without changing it. |
 | What will this key do? | Match the visible hint to the working key. Routine navigation should be immediate. For a consequential action, show the target, effect and way back before commitment. | A fast keyboard path should still make its consequences clear. |
 | What survives a narrow screen? | Keep the target, current state and next action legible. Let the owner reach long details without losing context. | A clipped name or hidden action can change which project the owner believes they are controlling. |
+| Is there a reply to read or open? | In Quiet and All, show an assistant heading only with a visible body or an intentional fold. Keep actionable links separate. | A blank streaming chunk should not move the transcript or create a keyboard or mouse target. |
 
 ## Examples to compare
 

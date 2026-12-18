@@ -540,7 +540,8 @@ impl TranscriptView {
         }
     }
 
-    /// Whether `id` has an explicit durable chat block state entry.
+    /// Whether `id` has an eligible durable chat block state entry. Fold
+    /// actions also require a painted heading or indicator from the layout.
     pub fn chat_block_is_selectable(&self, id: ItemId) -> bool {
         self.general_link(id).is_none()
             && self
@@ -635,6 +636,7 @@ impl TranscriptView {
         let mut previous = None;
         let mut after_prompt = false;
         let mut end = 0;
+        let mut focused_was_hidden = false;
         for item in items {
             let activity = self.project_activity.get(&item.id);
             let projection = groups.project(
@@ -677,17 +679,6 @@ impl TranscriptView {
                 Projection::CoordinationNotice { .. } => Class::Notice,
                 _ => Class::Project,
             };
-            // A notice between prose and a block doesn't hide the change; the
-            // owner's own messages always get a blank row above and below.
-            let changed = here != Class::Notice && previous.is_some_and(|before| before != here);
-            let prompt = projection == Projection::Native
-                && matches!(item.body, ItemBody::User(_) | ItemBody::DirectorInput(_));
-            let separator =
-                changed || after_prompt || (prompt || here == Class::Project) && end != 0;
-            if here != Class::Notice {
-                previous = Some(here);
-            }
-            after_prompt = prompt;
             let key = Key {
                 rev: item.rev,
                 width,
@@ -766,6 +757,32 @@ impl TranscriptView {
                         .into_mut()
                 }
             };
+            // An unfolded assistant's speaker label is only meaningful with
+            // a rendered body. Look at physical rows, not Markdown source or
+            // copy text: e.g. a definition is hidden, but a rule still paints.
+            // An explicit fold or a projected navigation link has its own UI.
+            let empty_assistant = matches!(item.body, ItemBody::Assistant(_))
+                && matches!(
+                    entry.key.projection,
+                    Projection::Native | Projection::Agent { .. }
+                )
+                && entry.key.chat_seen != Some(Some(true))
+                && entry.body.is_empty();
+            if empty_assistant {
+                focused_was_hidden |= self.focused == Some(item.id);
+                continue;
+            }
+            // Spacing depends only on placed items. A notice between prose and
+            // a block doesn't hide the change; owner messages get blank rows.
+            let changed = here != Class::Notice && previous.is_some_and(|before| before != here);
+            let prompt = entry.key.projection == Projection::Native
+                && matches!(item.body, ItemBody::User(_) | ItemBody::DirectorInput(_));
+            let separator =
+                changed || after_prompt || (prompt || here == Class::Project) && end != 0;
+            if here != Class::Notice {
+                previous = Some(here);
+            }
+            after_prompt = prompt;
             let placed = Placed {
                 id: item.id,
                 start: end + usize::from(separator),
@@ -781,7 +798,7 @@ impl TranscriptView {
             }
             self.placed.push(placed);
         }
-        if scope.is_some()
+        if (scope.is_some() || focused_was_hidden)
             && self
                 .focused
                 .is_some_and(|id| !self.placed.iter().any(|p| p.id == id && p.focusable()))

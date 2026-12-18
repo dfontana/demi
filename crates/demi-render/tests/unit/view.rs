@@ -174,6 +174,132 @@ fn separator_before_an_empty_item_remains_a_physical_non_hit_row() {
 }
 
 #[test]
+fn empty_assistant_markdown_has_no_native_or_general_geometry() {
+    let thought = |text: &str| TranscriptEntry {
+        at: Timestamp(1),
+        update: SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+            TextContent::new(text),
+        ))),
+    };
+    let entries = [
+        thought("before thought"),
+        msg(false, "empty", "", DemiMeta::default()),
+        msg(false, "whitespace", " \n\t ", DemiMeta::default()),
+        msg(
+            false,
+            "definition",
+            "[unused]: https://example.test",
+            DemiMeta::default(),
+        ),
+        thought("after thought"),
+    ];
+    let mut view = TranscriptView::from_entries(&entries);
+    view.set_chat_blocks(HashMap::from([
+        (1, Some(false)),
+        (2, Some(false)),
+        (3, Some(false)),
+    ]));
+    let empty_ids = [1, 2, 3];
+
+    // Native view: the blank Markdown entries cannot split two block rows.
+    assert_eq!(
+        plain(&view.snapshot_lines(80)),
+        ["  before thought", "  after thought"]
+    );
+    for id in empty_ids {
+        assert_eq!(view.item_start(id), None);
+        assert_eq!(view.chat_heading_row(id), None);
+        assert!(view.fully_visible_items(80).all(|(placed, _)| placed != id));
+    }
+    assert_eq!(view.hit(0), Some(Hit::Tool(0)));
+    assert_eq!(view.hit(1), Some(Hit::Tool(4)));
+    assert!(view.chat_indicators().next().is_none());
+    let copy: Vec<_> = view.visible_copy_rows(80).cloned().collect();
+    assert_eq!(
+        copy.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+        ["before thought", "after thought"]
+    );
+    assert_eq!(
+        crate::selection::selected_text(&copy, (0, 0), (1, 80)),
+        "before thought\nafter thought"
+    );
+
+    // Quiet hides thoughts; All retains both thoughts, with no spacer or fake
+    // ▾ Assistant heading contributed by the empty, mapped Markdown entries.
+    general(&mut view, "Demi", "Atlas", false);
+    assert!(view.snapshot_lines(80).is_empty());
+    assert!(view.visible_copy_rows(80).next().is_none());
+    assert_eq!(view.hit(0), None);
+    for id in empty_ids {
+        assert_eq!(view.item_start(id), None);
+        assert_eq!(view.chat_heading_row(id), None);
+        assert!(view.fully_visible_items(80).all(|(placed, _)| placed != id));
+    }
+    general(&mut view, "Demi", "Atlas", true);
+    assert_eq!(
+        plain(&view.snapshot_lines(80)),
+        ["  before thought", "  after thought"]
+    );
+    assert_eq!(view.hit(0), Some(Hit::Tool(0)));
+    assert_eq!(view.hit(1), Some(Hit::Tool(4)));
+    assert!(view.chat_indicators().next().is_none());
+}
+
+#[test]
+fn streaming_empty_assistant_becomes_visible_in_quiet_and_all() {
+    for all in [false, true] {
+        let mut entries = [msg(false, "stream", " \n ", DemiMeta::default())];
+        let mut view = TranscriptView::from_entries(&entries);
+        general(&mut view, "Demi", "Atlas", all);
+
+        assert!(view.snapshot_lines(80).is_empty());
+        assert_eq!(view.item_start(0), None);
+        assert_eq!(view.chat_heading_row(0), None);
+        assert!(view.visible_copy_rows(80).next().is_none());
+        assert_eq!(view.hit(0), None);
+        assert!(!view.click(0));
+        assert!(view.chat_indicators().next().is_none());
+
+        entries[0] = msg(
+            false,
+            "stream",
+            "Streamed answer.\n\n---",
+            DemiMeta::default(),
+        );
+        view.sync_entries(&entries, &HashSet::from([0]));
+        assert_eq!(
+            plain(&view.snapshot_lines(80)),
+            ["│ Demi", "│ Streamed answer.", "│ ", "│ ---"]
+        );
+        assert_eq!(view.item_start(0), Some(0));
+        assert_eq!(view.chat_heading_row(0), None);
+        assert!(view.chat_indicators().next().is_none());
+        assert_eq!(view.hit(0), Some(Hit::Item(0)));
+        assert!(!view.click(0), "unmapped projected prose is not foldable");
+    }
+}
+
+#[test]
+fn explicit_fold_keeps_its_real_assistant_heading_in_quiet_and_all() {
+    let mut view = TranscriptView::from_entries(&[msg(
+        false,
+        "folded",
+        "Visible first line.\n\nImportant second paragraph.",
+        DemiMeta::default(),
+    )]);
+    view.set_chat_blocks(HashMap::from([(0, Some(true))]));
+    for all in [false, true] {
+        general(&mut view, "Demi", "Atlas", all);
+        assert_eq!(plain(&view.snapshot_lines(80)), ["│ ▸ Demi"]);
+        assert_eq!(view.item_start(0), Some(0));
+        assert_eq!(view.chat_heading_row(0), Some(0));
+        assert_eq!(view.chat_indicators().collect::<Vec<_>>(), [(0, 0, 2..3)]);
+        assert_eq!(view.hit(0), Some(Hit::Item(0)));
+        assert!(!view.fully_visible_bodies(80).any(|(id, _)| id == 0));
+    }
+}
+
+#[test]
 fn clipped_rows_and_provenance_share_the_last_prepared_placement() {
     let entry = |user, id, text| msg(user, id, text, DemiMeta::default());
     let mut view = TranscriptView::from_entries(&[
