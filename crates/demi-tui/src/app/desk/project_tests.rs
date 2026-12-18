@@ -1245,4 +1245,51 @@ fn historical_director_scope_opens_read_only_even_if_display_linked() {
     assert_eq!(app.focus, Focus::Transcript);
     assert!(app.pending.is_none());
     assert!(app.editor.text().is_empty());
+
+    keys(&mut app, " wj");
+    paint(&mut app, 54, 28);
+    enter(&mut app);
+    assert!(paint(&mut app, 54, 28).contains("lead-a / Overview"));
+    keys(&mut app, " p");
+    let menu = paint(&mut app, 54, 28);
+    assert!(
+        menu.contains("Space p · Project") && menu.contains("Look at lead"),
+        "{menu}"
+    );
+    esc(&mut app);
+    esc(&mut app);
+    esc(&mut app);
+    assert!(app.topic_read_only());
+    assert_eq!(app.topic_id(), Some(&id));
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn overview_keeps_a_local_discussion_draft_visible_when_loading_fails() {
+    let mut app = app();
+    app.set_director_topics_available(true);
+    app.open_project_desk();
+    app.open_project_overview("lead-a".into());
+    app.new_project_topic();
+    app.paste("Held text");
+    let topic = app.topic_id().cloned();
+    esc(&mut app);
+    esc(&mut app);
+    esc(&mut app);
+    assert!(app.project_overview());
+    app.director_topics_loaded(
+        demi_protocol::topics::DirectorTopicsParams {
+            director_id: "director".into(),
+        },
+        Err("Unavailable".into()),
+    );
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("draft held") && view.contains("unavailable"),
+        "{view}"
+    );
+    keys(&mut app, " pn");
+    assert_eq!(app.topic_id(), topic.as_ref());
+    assert_eq!(app.editor.text(), "Held text");
+    assert!(app.pending.is_none());
 }

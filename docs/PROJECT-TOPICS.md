@@ -5,9 +5,7 @@
 - For an existing regular project, use `Space p n` in its Overview or exact project chat. This opens a separate project-origin discussion with the director; it is not a new project or an implementation-worker request.
 - A lightweight project is different: its owner-held lead chat is already the project discussion. It does not offer or admit a second director-topic composer/send. Use the lead chat for that project; use `New project` in General or at the top of the Desk to start another lightweight project.
 - Opening an empty regular-project discussion does not save a topic or send anything. Its local draft stays bound to that project's exact director and lead. The first accepted message creates the discussion and supplies its display title from the first nonblank line (up to 48 terminal columns and 160 UTF-8 bytes); the owner text itself remains verbatim.
-- To change a regular project discussion's display title, select its row and press `r`. A changed title does not change the discussion identity or its original evidence. `Space c s` stashes/restores text only in the current exact conversation.
-
-To rename a regular project's existing discussion, select its row in Overview and choose **Rename discussion** (`Space p r`). Renaming changes the display title, not the discussion identity or history.
+- To rename a regular project's existing discussion, select its row in Overview and choose **Rename discussion** (`Space p r`). Renaming changes the display title, not the discussion identity or history. `Space c s` stashes/restores text only in the current exact conversation.
 
 ## Existing director-origin discussions
 

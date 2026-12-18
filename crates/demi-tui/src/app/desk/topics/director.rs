@@ -344,10 +344,17 @@ impl App {
         let Some(root) = self.desk_root() else {
             return "Director unavailable";
         };
-        match self.desk.topics.director.pages.get(&root) {
+        let page = self.desk.topics.director.pages.get(&root);
+        if self.local_topic_has_text(project) {
+            return match page {
+                None => "Discussion draft held · checking list",
+                Some(Err(_)) => "Discussion draft held · list unavailable",
+                Some(Ok(_)) => "Discussion draft held",
+            };
+        }
+        match page {
             None => "Checking discussions…",
             Some(Err(_)) => "Discussions unavailable · reopen to refresh",
-            Some(Ok(_)) if self.local_topic_has_text(project) => "Discussion draft held",
             Some(Ok(_)) if self.director_topics_in(&root, project).next().is_none() => {
                 "No discussions yet"
             }

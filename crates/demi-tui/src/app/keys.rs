@@ -942,7 +942,16 @@ impl App {
                     | A::Thinking
             );
         }
-        if self.topic_read_only() {
+        // A read-only discussion can sit behind a different project's
+        // Overview. Route the visible page's commands to its own exact lead.
+        if self.topic_read_only()
+            && !(self.project_overview()
+                && (action == A::Open(LeaderMenu::Project)
+                    || LeaderMenu::Project
+                        .bindings()
+                        .iter()
+                        .any(|b| b.action == action)))
+        {
             return matches!(
                 action,
                 A::Desk
