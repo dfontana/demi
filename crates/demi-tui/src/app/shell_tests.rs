@@ -394,7 +394,10 @@ fn pending_labels_share_echo_only_with_confirmed_work() {
     echo_and_label(&mut app, "Sending to Demi…", false);
     app.link.snapshot_inflight = false;
     app.pending = None;
-    let _ = app.queue(Work::Interrupt(id.clone()));
+    let _ = app.queue(Work::Interrupt {
+        id: id.clone(),
+        conversation_generation: 0,
+    });
     let interrupting = screen(&mut app, 54, 28);
     assert!(
         interrupting.contains("Interrupting Demi…"),

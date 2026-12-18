@@ -20,10 +20,11 @@ use demi_protocol::control::{
 };
 use demi_protocol::conversation::{FRESH_CAPABILITY, FreshParams, FreshResult};
 use demi_protocol::daemon::{
-    DirectorCreateParams, Disposition, EligibleParams, Empty, IdParams, InterruptResult, NoEffect,
-    Notification, RequestsListParams, RespondParams, ResumeParams, RpcError, SendMode, SendParams,
-    SpawnResult, StopMode, SubscribeParams, TREE_ELIGIBILITY_CAPABILITY, TREE_PARK_CAPABILITY,
-    TUI_SETTLED_INPUT_CAPABILITY, TuiPresenceParams, UnparkResult, method,
+    DirectorCreateParams, Disposition, EligibleParams, Empty, IdParams, InterruptParams,
+    InterruptResult, NoEffect, Notification, RequestsListParams, RespondParams, ResumeParams,
+    RpcError, SendMode, SendParams, SpawnResult, StopMode, SubscribeParams,
+    TREE_ELIGIBILITY_CAPABILITY, TREE_PARK_CAPABILITY, TUI_SETTLED_INPUT_CAPABILITY,
+    TuiPresenceParams, UnparkResult, method,
 };
 use demi_protocol::history::{RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptPosition};
 use demi_protocol::ids::{AgentId, Cursor, RequestId};
@@ -328,7 +329,12 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
         client.compact(id, instructions).map_err(operation_error)
     }
 
-    fn tree_target(&self, operation: TreeOperation, id: AgentId) -> OperationResult<TreeReceipt> {
+    fn tree_target(
+        &self,
+        operation: TreeOperation,
+        id: AgentId,
+        conversation_generation: u32,
+    ) -> OperationResult<TreeReceipt> {
         let mut client = self.connect()?;
         let capability = match operation {
             TreeOperation::Park | TreeOperation::Unpark => TREE_PARK_CAPABILITY,
@@ -356,7 +362,10 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
             TreeOperation::Interrupt => client
                 .request::<_, InterruptResult>(
                     method::AGENTS_INTERRUPT,
-                    &guarded(IdParams { id }),
+                    &guarded(InterruptParams {
+                        id,
+                        conversation_generation: Some(conversation_generation),
+                    }),
                     "decode interrupt",
                 )
                 .map(TreeReceipt::InterruptRequested),
@@ -731,8 +740,12 @@ impl demi_tui::Host for TuiHost {
         TuiReceiptTransport(self.paths.clone())
     }
 
-    fn interrupt(&mut self, id: &AgentId) -> OperationResult<InterruptResult> {
-        self.operation(|c| c.interrupt(id))
+    fn interrupt(
+        &mut self,
+        id: &AgentId,
+        conversation_generation: u32,
+    ) -> OperationResult<InterruptResult> {
+        self.operation(|c| c.interrupt(id, Some(conversation_generation)))
     }
 
     fn recover_held(
@@ -923,11 +936,13 @@ impl demi_tui::Host for TuiHost {
         &mut self,
         id: &AgentId,
         action: AgentControl,
+        conversation_generation: Option<u32>,
     ) -> OperationResult<AgentControlResult> {
         self.operation(|c| {
             c.control(AgentControlParams {
                 id: id.clone(),
                 action,
+                conversation_generation,
             })
         })
     }

@@ -75,7 +75,10 @@ async fn tree_actor_rechecks_live_eligibility_before_encoding_or_resetting_idle(
     let (skip, skipped) = oneshot::channel();
     w.actor
         .command(Cmd::Rpc {
-            command: Box::new(Cmd::Interrupt { reply }),
+            command: Box::new(Cmd::Interrupt {
+                conversation_generation: None,
+                reply,
+            }),
             require_eligible: true,
             rejected: skip,
         })
@@ -116,7 +119,10 @@ async fn tree_actor_rechecks_live_eligibility_before_encoding_or_resetting_idle(
     let (skip, skipped) = oneshot::channel();
     w.actor
         .command(Cmd::Rpc {
-            command: Box::new(Cmd::Interrupt { reply }),
+            command: Box::new(Cmd::Interrupt {
+                conversation_generation: None,
+                reply,
+            }),
             require_eligible: true,
             rejected: skip,
         })
@@ -227,7 +233,10 @@ async fn tree_interrupt_returns_held_tail_but_never_invents_a_queue_receipt() {
     let (skip, skipped) = oneshot::channel();
     w.actor
         .command(Cmd::Rpc {
-            command: Box::new(Cmd::Interrupt { reply }),
+            command: Box::new(Cmd::Interrupt {
+                conversation_generation: None,
+                reply,
+            }),
             require_eligible: true,
             rejected: skip,
         })

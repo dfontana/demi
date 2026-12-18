@@ -7,7 +7,7 @@ use crate::registry::AgentRecord;
 use demi_adapters::driver::Idle;
 use demi_protocol::agent::{Lifecycle, Role, RunStatus};
 use demi_protocol::attach::LeaseState;
-use demi_protocol::control::AgentCommand;
+use demi_protocol::control::{AgentCommand, AgentControl};
 use demi_protocol::daemon::StopMode;
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
@@ -207,7 +207,7 @@ impl Cmd {
             Self::SendTopic { reply, .. } | Self::SendDirectorTopic { reply, .. } => {
                 let _ = reply.send(Err(super::topics::TopicSendError::Refused(reason.into())));
             }
-            Self::Interrupt { reply } | Self::Dequeue { reply } => reply_error(reply, reason),
+            Self::Interrupt { reply, .. } | Self::Dequeue { reply } => reply_error(reply, reason),
             Self::Fresh { reply, .. } => {
                 let _ = reply.send(Err(super::FreshError::Refused(reason.into())));
             }
@@ -341,22 +341,38 @@ impl Actor {
             c.reject("unpark requires Tree eligibility", &mut rejected);
             return;
         }
-        // /new can complete while a Stop confirmed for the old writer is
+        // /new can finish while a writer control for the old conversation is
         // waiting in this mailbox. Refuse before touching the replacement.
-        if let Cmd::Stop {
-            conversation_generation: Some(expected),
-            ..
-        } = &c
+        let writer_control = match &c {
+            Cmd::Stop {
+                conversation_generation: Some(expected),
+                ..
+            } => Some((
+                *expected,
+                "conversation changed or could not be verified; review the current agent before stopping",
+            )),
+            Cmd::Interrupt {
+                conversation_generation: Some(expected),
+                ..
+            }
+            | Cmd::Control {
+                action: AgentControl::SetSessionName { .. },
+                conversation_generation: Some(expected),
+                ..
+            } => Some((
+                *expected,
+                "conversation changed or could not be verified; review the current conversation",
+            )),
+            _ => None,
+        };
+        if let Some((expected, reason)) = writer_control
             && !self
                 .d
                 .reg
                 .conversation(&self.id)
-                .is_ok_and(|conversation| conversation.generation == *expected)
+                .is_ok_and(|conversation| conversation.generation == expected)
         {
-            c.reject(
-                "conversation changed or could not be verified; review the current agent before stopping",
-                &mut rejected,
-            );
+            c.reject(reason, &mut rejected);
             return;
         }
         // The TUI may have dispatched its old General or discussion draft

@@ -170,7 +170,7 @@ fn attach_interrupt_cue_uses_the_same_target_as_the_key_and_hides_under_modal_ow
     assert!(!has_cue(&app));
     app.focus = Focus::Inbox;
     app.key(interrupt);
-    assert!(matches!(&app.pending, Some(Work::Interrupt(id)) if id.0 == "b"));
+    assert!(matches!(&app.pending, Some(Work::Interrupt { id, .. }) if id.0 == "b"));
     assert!(
         !has_cue(&app),
         "a second interrupt is blocked by the pending write"

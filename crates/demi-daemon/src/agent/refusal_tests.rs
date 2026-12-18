@@ -131,7 +131,14 @@ fn respond(reply: oneshot::Sender<Result<()>>) -> Cmd {
 
 #[test]
 fn cmd_interrupt_can_end_release_wait_only_before_close() {
-    check_cmd(|reply| Cmd::Interrupt { reply }, true, ATTACH_LEASE_REFUSAL);
+    check_cmd(
+        |reply| Cmd::Interrupt {
+            conversation_generation: None,
+            reply,
+        },
+        true,
+        ATTACH_LEASE_REFUSAL,
+    );
 }
 
 #[test]
@@ -250,7 +257,13 @@ async fn tree_skip_precedes_idle_reset_and_attach_precedes_the_panel_fence() {
     a.idle_since = idle;
 
     let (reply, receipt) = oneshot::channel();
-    let (cmd, rejected) = rpc_command(Cmd::Interrupt { reply }, true);
+    let (cmd, rejected) = rpc_command(
+        Cmd::Interrupt {
+            conversation_generation: None,
+            reply,
+        },
+        true,
+    );
     a.command(cmd).await;
     assert_eq!(
         rejected.await.unwrap(),
@@ -291,7 +304,13 @@ async fn tree_skip_precedes_idle_reset_and_attach_precedes_the_panel_fence() {
     ] {
         a.attach.closed = closed;
         let (reply, receipt) = oneshot::channel();
-        let (cmd, rejected) = rpc_command(Cmd::Interrupt { reply }, false);
+        let (cmd, rejected) = rpc_command(
+            Cmd::Interrupt {
+                conversation_generation: None,
+                reply,
+            },
+            false,
+        );
         a.command(cmd).await;
         assert_eq!(rejected.await.unwrap(), AdmissionRejection::Refused(reason));
         assert!(receipt.await.is_err());

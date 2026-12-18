@@ -520,7 +520,8 @@ async fn actor_blockers_reset_confirmed_idle() {
             "queued command" => {
                 assert!(
                     w.tx.send(Cmd::Interrupt {
-                        reply: oneshot::channel().0
+                        conversation_generation: None,
+                        reply: oneshot::channel().0,
                     })
                     .is_ok()
                 );

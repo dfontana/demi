@@ -91,7 +91,7 @@ methods! {
     AGENTS_MODELS: "agents.models", IdParams => ModelsResult;
     AGENTS_SCOPED_MODELS: "agents.scopedModels", IdParams => ScopedModels;
     AGENTS_CONTROL: "agents.control", AgentControlParams => AgentControlResult;
-    AGENTS_INTERRUPT: "agents.interrupt", IdParams => InterruptResult;
+    AGENTS_INTERRUPT: "agents.interrupt", InterruptParams => InterruptResult;
     AGENTS_DEQUEUE: "agents.dequeue", IdParams => InterruptResult;
     AGENTS_STOP: "agents.stop", StopParams => Empty;
     AGENTS_PARK_IDLE: "agents.parkIdle", IdParams => Empty;

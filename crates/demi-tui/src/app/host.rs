@@ -266,7 +266,11 @@ pub trait Host {
     /// runs one-shot Send and Compact calls off the command worker.
     fn receipt_transport(&self) -> impl ReceiptTransport;
     /// Returns the queued messages the interrupt cleared, so they are not lost.
-    fn interrupt(&mut self, id: &AgentId) -> OperationResult<InterruptResult>;
+    fn interrupt(
+        &mut self,
+        id: &AgentId,
+        conversation_generation: u32,
+    ) -> OperationResult<InterruptResult>;
     /// Returns the queued messages taken back; the running turn continues.
     fn dequeue(&mut self, id: &AgentId) -> OperationResult<InterruptResult>;
     fn recover_held(
@@ -333,6 +337,7 @@ pub trait Host {
         &mut self,
         id: &AgentId,
         action: AgentControl,
+        conversation_generation: Option<u32>,
     ) -> OperationResult<AgentControlResult>;
     /// Create the job for an action without blocking: it is called on the
     /// host worker thread, and the job then runs on its own thread and transport.
@@ -427,7 +432,7 @@ pub trait ReceiptTransport: Send + Sync + 'static {
         ))
     }
     fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult>;
-    fn tree_target(&self, _: TreeOperation, _: AgentId) -> OperationResult<TreeReceipt> {
+    fn tree_target(&self, _: TreeOperation, _: AgentId, _: u32) -> OperationResult<TreeReceipt> {
         Err(OperationError::NotAttempted(
             "Tree operations unavailable".into(),
         ))

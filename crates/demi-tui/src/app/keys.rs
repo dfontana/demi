@@ -540,7 +540,10 @@ impl App {
                 if !self.mutation_pending() {
                     self.interrupt_during_attach = self.action.as_ref().is_some_and(|a| a.attach);
                 }
-                self.queue(Work::Interrupt(id));
+                self.queue(Work::Interrupt {
+                    conversation_generation: self.conversation_generation(&id),
+                    id,
+                });
             } else {
                 self.notice(Severity::Warning, NO_AGENT_SELECTED);
             }
@@ -1659,6 +1662,8 @@ impl App {
                 };
                 self.queue_lifecycle(
                     Work::Control {
+                        conversation_generation: (!arguments.is_empty())
+                            .then(|| self.conversation_generation(&submission.id)),
                         id: submission.id,
                         action,
                         revision: submission.revision,
@@ -1688,6 +1693,7 @@ impl App {
                         id: submission.id,
                         action,
                         revision: submission.revision,
+                        conversation_generation: None,
                     },
                     format!("Running /{} for {name}…", command.name),
                 );

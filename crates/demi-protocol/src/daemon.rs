@@ -283,6 +283,15 @@ pub struct IdParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct InterruptParams {
+    pub id: AgentId,
+    /// Conversation observed by the owner, checked in actor mailbox order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_generation: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct ResumeParams {
     pub id: AgentId,
     /// Opt-in from a targeted owner CLI/TUI action, never resume-all.

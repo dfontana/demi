@@ -477,7 +477,7 @@ fn configured(
 }
 
 fn interrupt(c: &mut Client, a: &AgentRow) -> Result<()> {
-    let receipt = c.interrupt(&a.id)?;
+    let receipt = c.interrupt(&a.id, None)?;
     if let Some(reason) = receipt.native_queue_warning {
         eprintln!("{}: warning: {reason}", a.name);
     }

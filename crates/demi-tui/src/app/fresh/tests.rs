@@ -4,6 +4,7 @@ use crate::app::{AgentDraft, Hydration, Link, Snapshot};
 use crate::worker::{Completion, Feed, Receipt, Worker};
 use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
 use demi_protocol::agent::AgentRow;
+use demi_protocol::control::{AgentControl, AgentControlResult};
 use demi_protocol::conversation::Conversation;
 use demi_protocol::daemon::{Disposition, Notification};
 use demi_protocol::event::EventEnvelope;
@@ -459,6 +460,104 @@ fn reset_definite_chat_refusal_keeps_draft_without_an_uncertain_check() {
     assert!(!app.chat_draft_is_unconfirmed());
     assert_eq!(app.recovery_reminders().count(), 0);
     assert!(app.pending.is_none());
+}
+
+#[test]
+fn known_refusals_for_old_interrupt_and_session_name_remain_visible() {
+    let id = AgentId::from("agent-a");
+    let other = AgentId::from("agent-b");
+    let reason = "conversation changed";
+    let refused = || OperationError::Refused(reason.into());
+    let interrupt = |error| {
+        (
+            Work::Interrupt {
+                id: id.clone(),
+                conversation_generation: INITIAL.generation,
+            },
+            Completion::Interrupted {
+                id: id.clone(),
+                result: Err(error),
+            },
+        )
+    };
+    let control = |action: AgentControl, result| {
+        (
+            Work::Control {
+                id: id.clone(),
+                action: action.clone(),
+                revision: 0,
+                conversation_generation: matches!(action, AgentControl::SetSessionName { .. })
+                    .then_some(INITIAL.generation),
+            },
+            Completion::Controlled {
+                id: id.clone(),
+                action,
+                result,
+            },
+        )
+    };
+    let setter = AgentControl::SetSessionName {
+        name: "old label".into(),
+    };
+    for ((work, reply), expected) in [
+        (
+            interrupt(refused()),
+            format!("Interrupt {NAME} refused: {reason}"),
+        ),
+        (
+            control(setter.clone(), Err(refused())),
+            format!("Name {NAME} refused: {reason}"),
+        ),
+        (
+            interrupt(OperationError::Unconfirmed(reason.into())),
+            String::new(),
+        ),
+        (
+            control(AgentControl::GetSessionName, Err(refused())),
+            String::new(),
+        ),
+        (
+            control(
+                setter,
+                Ok(AgentControlResult::SessionName {
+                    name: Some("old label".into()),
+                }),
+            ),
+            String::new(),
+        ),
+    ] {
+        let (mut app, feed) = app();
+        let (events, _calls) = mpsc::channel();
+        let worker = Worker::start(FakeHost {
+            events,
+            subscribe_gate: None,
+            send_gate: Default::default(),
+            send_error: None,
+        })
+        .unwrap();
+        assert!(app.queue(work));
+        app.pump(&worker);
+        assert!(app.command_epoch.is_some());
+
+        // The command left the mailbox under INITIAL. Paint the new draft and
+        // deliver NEXT before consuming its completion; no timing involved.
+        app.editor.set_text("new General draft");
+        app.editor_revision = 12;
+        let draft = app.drafts.entry(other.clone()).or_default();
+        draft.editor.set_text("other agent draft");
+        draft.revision = 24;
+        let mut row = app.agents[0].clone();
+        row.conversation = Some(NEXT);
+        feed.send(Feed::Note(Notification::Row(row))).unwrap();
+        app.complete(reply);
+
+        assert_eq!(app.conversation_generation(&id), NEXT.generation);
+        assert_eq!(app.notice_text(), expected);
+        assert_eq!(app.editor.text(), "new General draft");
+        assert_eq!(app.editor_revision, 12);
+        assert_eq!(app.drafts[&other].editor.text(), "other agent draft");
+        assert_eq!(app.drafts[&other].revision, 24);
+    }
 }
 
 #[test]

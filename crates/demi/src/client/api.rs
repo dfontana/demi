@@ -13,9 +13,9 @@ use demi_protocol::control::{
     ConfigureParams, ConfigureResult, ModelsResult,
 };
 use demi_protocol::daemon::{
-    AgentDetail, DaemonStatus, DirectorCreateParams, Disposition, Empty, IdParams, InterruptResult,
-    RequestsListParams, ResolveParams, RespondParams, SendMode, SendParams, SpawnResult, StopMode,
-    StopParams, SubscribeParams, TuiPresence, TuiPresenceParams, method,
+    AgentDetail, DaemonStatus, DirectorCreateParams, Disposition, Empty, IdParams, InterruptParams,
+    InterruptResult, RequestsListParams, ResolveParams, RespondParams, SendMode, SendParams,
+    SpawnResult, StopMode, StopParams, SubscribeParams, TuiPresence, TuiPresenceParams, method,
 };
 use demi_protocol::history::{
     RemoveParams, RemoveResult, RemoveWorkspace, TranscriptPage, TranscriptParams,
@@ -122,8 +122,19 @@ impl Client {
         self.by_id(method::AGENTS_GET, id, "decode agent")
     }
 
-    pub(crate) fn interrupt(&mut self, id: &AgentId) -> CallResult<InterruptResult> {
-        self.by_id(method::AGENTS_INTERRUPT, id, "decode interrupt")
+    pub(crate) fn interrupt(
+        &mut self,
+        id: &AgentId,
+        conversation_generation: Option<u32>,
+    ) -> CallResult<InterruptResult> {
+        self.request(
+            method::AGENTS_INTERRUPT,
+            &InterruptParams {
+                id: id.clone(),
+                conversation_generation,
+            },
+            "decode interrupt",
+        )
     }
 
     pub(crate) fn dequeue(&mut self, id: &AgentId) -> CallResult<InterruptResult> {

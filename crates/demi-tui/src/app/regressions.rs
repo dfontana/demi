@@ -1579,7 +1579,7 @@ fn inbox_interrupt_targets_request_agent_and_cancel_is_unambiguous() {
     app.key(code(CrosstermKeyCode::Enter));
     app.key(ctrl('c'));
     assert!(
-        matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b"))
+        matches!(app.pending.take(), Some(Work::Interrupt { id, .. }) if id == AgentId::from("agent-b"))
     );
     app.command_lane = sync::CommandLane::Idle;
     let revision = app.inbox.revision;
@@ -2015,7 +2015,9 @@ fn delayed_interrupt_queue_stays_with_origin_across_switch_and_enter() {
     app.focus = Focus::Input;
     app.paste("draft for w1");
     app.key(ctrl('c'));
-    assert!(matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("w1")));
+    assert!(
+        matches!(app.pending.take(), Some(Work::Interrupt { id, .. }) if id == AgentId::from("w1"))
+    );
 
     app.selected = Some("w2".into());
     app.sync_editor_agent();
@@ -2096,7 +2098,7 @@ fn inbox_interrupt_queue_returns_to_the_request_agents_draft() {
     app.open_inbox();
     app.key(ctrl('c'));
     assert!(
-        matches!(app.pending.take(), Some(Work::Interrupt(id)) if id == AgentId::from("agent-b"))
+        matches!(app.pending.take(), Some(Work::Interrupt { id, .. }) if id == AgentId::from("agent-b"))
     );
 
     app.complete(Completion::Interrupted {
@@ -3356,7 +3358,7 @@ fn leader_owns_direct_shortcuts_until_cancelled_and_help_can_return_to_it() {
     assert!(!app.help && app.leader.is_none());
     app.key(ctrl('c'));
     assert!(
-        matches!(app.pending, Some(Work::Interrupt(ref id)) if id == &AgentId::from("agent-b"))
+        matches!(app.pending, Some(Work::Interrupt { ref id, .. }) if id == &AgentId::from("agent-b"))
     );
 }
 
@@ -5648,7 +5650,10 @@ fn lost_background_reply_does_not_leave_queued_work_permanently_fenced() {
     app.pump(&worker);
     assert!(matches!(rx.try_recv(), Ok(Work::Subscribe(_))));
     app.editor.set_text("keep this draft");
-    assert!(app.queue(Work::Interrupt("agent-a".into())));
+    assert!(app.queue(Work::Interrupt {
+        id: "agent-a".into(),
+        conversation_generation: 0
+    }));
     drop(tx);
     drop(rx);
     app.pump(&worker);
@@ -5873,6 +5878,7 @@ fn successful_session_name_control_reports_agent_and_clears_its_draft() {
             name: "daily".into()
         },
         revision: 3,
+        conversation_generation: Some(0),
     }));
     assert!(app.editor.text().is_empty(), "consumed on admission");
     app.pending.take();

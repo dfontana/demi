@@ -17,14 +17,14 @@ use demi_protocol::chat::{
     self, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
 };
 use demi_protocol::control::{
-    AgentControlParams, CommandAction, CommandSource, CompactParams, ConfigureParams,
+    AgentControl, AgentControlParams, CommandAction, CommandSource, CompactParams, ConfigureParams,
     ModelScopeQuery, ModelScopeReply,
 };
 use demi_protocol::daemon::{
     AgentDetail, ClientKind, DaemonInfo, DaemonStatus, DirectorCreateParams, EligibleParams, Empty,
-    Hello, IdParams, NoEffect, Notification, RequestsListParams, ResolveParams, RespondParams,
-    ResumeParams, RpcError, RpcRequest, RpcResponse, SendParams, StopMode, StopParams,
-    SubscribeParams, TuiPresence,
+    Hello, IdParams, InterruptParams, NoEffect, Notification, RequestsListParams, ResolveParams,
+    RespondParams, ResumeParams, RpcError, RpcRequest, RpcResponse, SendParams, StopMode,
+    StopParams, SubscribeParams, TuiPresence,
 };
 use demi_protocol::daemon::{method as rpc_method, notification};
 use demi_protocol::delivery::{BridgeAckParams, ResultParams, WaitParams};
@@ -919,6 +919,16 @@ async fn ask_eligible<T, E: Refusal>(
             .map_err(|_| refused("agent task ended"))?
             .map_err(Refusal::into_rpc),
     }
+}
+
+/// An old unbound TUI cannot review a rotated conversation. Other callers
+/// can still omit the expectation to address the current agent.
+fn tui_conversation_generation(
+    generation: Option<u32>,
+    kind: Option<ClientKind>,
+    caller: Option<&AgentId>,
+) -> Option<u32> {
+    generation.or((caller.is_none() && kind == Some(ClientKind::Tui)).then_some(0))
 }
 
 fn require_tree_owner(
@@ -1881,8 +1891,19 @@ async fn call(
         rpc_method::AGENTS_CONTROL => {
             let p: AgentControlParams = params(p)?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "control")?;
+            let conversation_generation = if matches!(p.action, AgentControl::SetSessionName { .. })
+            {
+                tui_conversation_generation(
+                    p.conversation_generation,
+                    caller_kind,
+                    caller_id.as_ref(),
+                )
+            } else {
+                None
+            };
             ok(ask(d, &p.id, |reply| Cmd::Control {
                 action: p.action,
+                conversation_generation,
                 reply,
             })
             .await?)
@@ -1891,10 +1912,21 @@ async fn call(
             let EligibleParams {
                 target: p,
                 require_eligible,
-            }: EligibleParams<IdParams> = params(p)?;
+            }: EligibleParams<InterruptParams> = params(p)?;
             require_tree_owner(require_eligible, caller_kind, caller_id.as_ref())?;
             authorize_target(d, caller_id.as_ref(), &p.id, "interrupt", false)?;
-            ok(ask_eligible(d, &p.id, require_eligible, |reply| Cmd::Interrupt { reply }).await?)
+            let conversation_generation = tui_conversation_generation(
+                p.conversation_generation,
+                caller_kind,
+                caller_id.as_ref(),
+            );
+            ok(
+                ask_eligible(d, &p.id, require_eligible, |reply| Cmd::Interrupt {
+                    conversation_generation,
+                    reply,
+                })
+                .await?,
+            )
         }
         rpc_method::AGENTS_DEQUEUE => {
             let p: IdParams = params(p)?;
@@ -1917,11 +1949,11 @@ async fn call(
         rpc_method::AGENTS_STOP => {
             let p: StopParams = params(p)?;
             authorize_target(d, caller_id.as_ref(), &p.id, "stop", false)?;
-            // A legacy owner TUI cannot review a specific rotated
-            // conversation. Its omitted expectation can only address generation 0.
-            let conversation_generation = p
-                .conversation_generation
-                .or((caller_id.is_none() && caller_kind == Some(ClientKind::Tui)).then_some(0));
+            let conversation_generation = tui_conversation_generation(
+                p.conversation_generation,
+                caller_kind,
+                caller_id.as_ref(),
+            );
             ask(d, &p.id, |reply| Cmd::Stop {
                 mode: p.mode,
                 conversation_generation,

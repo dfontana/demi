@@ -167,6 +167,9 @@ pub enum AgentControl {
 pub struct AgentControlParams {
     pub id: AgentId,
     pub action: AgentControl,
+    /// Conversation observed by the owner for `SetSessionName` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_generation: Option<u32>,
 }
 
 /// Normalized session token totals from Pi's `get_session_stats` response.

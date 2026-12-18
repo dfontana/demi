@@ -361,6 +361,13 @@ impl App {
             );
             return;
         }
+        let generations: HashMap<_, _> =
+            job.members.iter().map(|m| (&m.id, m.generation)).collect();
+        let targets = job
+            .targets
+            .iter()
+            .map(|(id, _)| (id.clone(), generations[id]))
+            .collect();
         self.tree_run = Some(TreeRun {
             key,
             scope: job.scope,
@@ -391,10 +398,9 @@ impl App {
             remaining: job
                 .targets
                 .iter()
-                .map(|(id, name)| (id.clone(), (name.clone(), self.conversation_generation(id))))
+                .map(|(id, name)| (id.clone(), (name.clone(), generations[id])))
                 .collect(),
         });
-        let targets = job.targets.into_iter().map(|(id, _)| id).collect();
         for receipt in worker.spawn_tree(key, operation, targets) {
             self.complete_receipt(receipt);
         }

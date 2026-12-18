@@ -1,6 +1,6 @@
 //! Owner General fresh-conversation journeys through the real CLI, daemon and
 //! PTY TUI. Pi is a strict offline scripted peer; no provider is contacted.
-use std::{fs, time::Duration};
+use std::{fs, io::Write, time::Duration};
 
 use demi_protocol::daemon::RpcError;
 use serde_json::{Value, json};
@@ -614,4 +614,321 @@ fn fresh_rpc_is_cli_refused_and_new_is_refused_outside_general() {
         "a refused non-General command must not become additional director input"
     );
     assert!(tui.quit().success());
+}
+
+fn control_frames(world: &World, id: &str, launch: u32, direction: &str) -> Vec<Value> {
+    fs::read_to_string(world.agent_dir(id).join(format!("events.{launch}.log")))
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(4, '\t');
+            (fields.nth(1)? == direction).then(|| serde_json::from_str(fields.nth(1)?).ok())?
+        })
+        .collect()
+}
+
+fn world_with_gated_fresh() -> (World, Client, String, TuiPty, TuiPty) {
+    let mut world = World::sandbox();
+    world.config(format!("[director]\nname = '{DIRECTOR}'\n"));
+    world.delay_pi_exit();
+    world.expect_case("director", vec![pi_text_exchange(OLD_PROMPT, OLD_REPLY)]);
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let id = ensure_director(&mut owner);
+    owner.idle(&id);
+    owner.ok("agents.send", json!({"id":id,"text":OLD_PROMPT}));
+    owner.idle(&id);
+    let mut first = open_general(&world, 26, 120);
+    let mut second = open_general(&world, 26, 120);
+    for tui in [&mut first, &mut second] {
+        tui.wait_for("old General transcript", WAIT, |t| t.shown(OLD_REPLY));
+    }
+    open_review_with_repeats(&mut first);
+    submit_fresh_with_released_enter(&mut first);
+    assert!(common::wait(|| world.path("home/shutting-down").exists()));
+    assert_eq!(conversation(&mut owner, &id)["generation"], 0);
+    (world, owner, id, first, second)
+}
+
+fn replacement_state(world: &World, id: &str) -> (Vec<Value>, Value) {
+    let old = pi_session(&launch_manifest(world, id, 1));
+    let stem = old.file_stem().unwrap().to_str().unwrap();
+    let mut telemetry = common::pi_telemetry().as_array().unwrap().clone();
+    let mut state = telemetry.remove(0);
+    state["emit"][0]["reply"]["data"]["sessionFile"] =
+        json!(old.with_file_name(format!("{stem}.fresh-1.jsonl")));
+    (telemetry, state)
+}
+
+fn legacy_tui_client(world: &World) -> Client {
+    let mut legacy = Client::connect(&world.runtime().join("demid.sock"));
+    legacy.ok("hello", json!({"client":"tui","protocolVersion":9}));
+    legacy
+}
+
+fn assert_conversation_refusal(error: Value) {
+    assert_eq!(error["code"], RpcError::REFUSED, "{error}");
+    assert_eq!(error["noEffect"], "refused", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("conversation changed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn adjacent_writer_stale_name_cannot_label_replacement_general() {
+    const OLD_LABEL: &str = "label for previous conversation";
+    const NEW_LABEL: &str = "current General label";
+    let (mut world, mut owner, id, mut first, mut second) = world_with_gated_fresh();
+    let (telemetry, initial_state) = replacement_state(&world, &id);
+    let mut named_state = initial_state.clone();
+    named_state["emit"][0]["reply"]["data"]["sessionName"] = json!(OLD_LABEL);
+    let mut new_state = initial_state.clone();
+    new_state["emit"][0]["reply"]["data"]["sessionName"] = json!(NEW_LABEL);
+    // Only launch 2 can accept these names. Its initial state has neither.
+    world.scripted_role("director", json!({"reusable":telemetry,"cases":[
+        [initial_state],
+        [
+            {"expect":{"type":"set_session_name","name":OLD_LABEL},"emit":[{"reply":{"success":true}}]},
+            named_state
+        ],
+        [
+            {"expect":{"type":"set_session_name","name":NEW_LABEL},"emit":[{"reply":{"success":true}}]},
+            new_state
+        ]
+    ]}));
+    second.send(format!("i/name {OLD_LABEL}").as_bytes());
+    second.wait_for("old conversation name draft", WAIT, |t| {
+        t.inserting(&format!("/name {OLD_LABEL}")) && t.shown(OLD_REPLY)
+    });
+    submit_fresh_with_released_enter(&mut second);
+    second.wait_for("rename submitted during old writer exit", WAIT, |t| {
+        t.shown(&format!("Updating {DIRECTOR}'s session name")) && t.shown(OLD_REPLY)
+    });
+    assert_eq!(conversation(&mut owner, &id)["generation"], 0);
+    assert!(!world.agent_dir(&id).join("launch.2.json").exists());
+    fs::write(world.path("home/finish"), "").unwrap();
+    wait_for_generation(&mut first, &mut owner, &id, 1);
+    wait_for_generation(&mut second, &mut owner, &id, 1);
+    second.wait_for("stale rename is visibly refused", WAIT, |t| {
+        t.shown(&format!("Name {DIRECTOR} refused")) && t.shown("conversation changed")
+    });
+    // The row can arrive before the mutation receipt. Check the actual writer.
+    let old = control_frames(&world, &id, 1, "i");
+    let replacement = control_frames(&world, &id, 2, "i");
+    let rename = replacement.iter().find(|f| f["type"] == "set_session_name");
+    let receipts = control_frames(&world, &id, 2, "o");
+    let confirmed = rename.is_some_and(|request| {
+        receipts.iter().any(|receipt| {
+            receipt["id"] == request["id"]
+                && receipt["command"] == "set_session_name"
+                && receipt["success"] == true
+        })
+    });
+    let named_state = receipts
+        .iter()
+        .any(|f| f["data"]["sessionName"] == OLD_LABEL);
+    let distinct_sessions = pi_session(&launch_manifest(&world, &id, 1))
+        != pi_session(&launch_manifest(&world, &id, 2));
+    assert!(distinct_sessions);
+    assert!(!old.iter().any(|f| f["type"] == "set_session_name"));
+    assert!(
+        rename.is_none(),
+        "an old /name reached replacement Pi: {rename:?}; native ack={confirmed}, named get_state={named_state}"
+    );
+    assert_conversation_refusal(
+        legacy_tui_client(&world)
+            .request(
+                "agents.control",
+                json!({"id":id,"action":{"kind":"set_session_name","data":{"name":OLD_LABEL}}}),
+            )
+            .unwrap_err(),
+    );
+
+    second.key(ESC);
+    second.send(format!("i/name {NEW_LABEL}").as_bytes());
+    second.wait_for("current name draft", WAIT, |t| {
+        t.inserting(&format!("/name {NEW_LABEL}"))
+    });
+    submit_fresh_with_released_enter(&mut second);
+    second.wait_for("current name confirmed", WAIT, |t| {
+        t.shown(&format!("Updated {DIRECTOR}'s session name to {NEW_LABEL}"))
+    });
+    let names = control_frames(&world, &id, 2, "i")
+        .into_iter()
+        .filter(|f| f["type"] == "set_session_name")
+        .map(|f| f["name"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(names, [json!(NEW_LABEL)]);
+    assert!(first.quit().success());
+    assert!(second.quit().success());
+    world.stop_daemon();
+}
+
+fn active_prompt(message: &str) -> Value {
+    json!({
+        "expect":{"type":"prompt","message":message,"streamingBehavior":"steer"},
+        "emit":[
+            {"reply":{"success":true,"data":{"disposition":"started"}}},
+            {"record":{"type":"agent_start"}},
+            {"record":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":message}]}}}
+        ]
+    })
+}
+
+fn abort_turn() -> [Value; 2] {
+    [
+        json!({"expect":{"type":"clear_queue"},"emit":[{"reply":{"success":true,"data":{"steering":[],"followUp":[]}}}]}),
+        json!({"expect":{"type":"abort"},"emit":[{"record":{"type":"agent_settled","aborted":true}},{"reply":{"success":true}}]}),
+    ]
+}
+
+#[test]
+fn adjacent_writer_stale_interrupt_cannot_abort_independently_started_replacement_turn() {
+    const NEW_PROMPT: &str = "current director turn from a separate CLI";
+    const NEXT_PROMPT: &str = "next director turn for deliberate direct interrupt";
+    const WORKER_PROMPT: &str = "active subordinate to test mixed generations";
+    let (mut world, mut owner, id, mut first, mut second) = world_with_gated_fresh();
+    world.expect_case("director", vec![active_prompt(NEW_PROMPT)]);
+    let [clear, abort] = abort_turn();
+    world.expect_case(
+        "director",
+        vec![
+            clear.clone(),
+            abort.clone(),
+            active_prompt(NEXT_PROMPT),
+            clear,
+            abort,
+        ],
+    );
+    let [clear, mut abort] = abort_turn();
+    // The worker acknowledges the request without settling in this journey.
+    // No child result delivery can start another director turn here.
+    abort["emit"] = json!([{"reply":{"success":true}}]);
+    world.expect_case("worker", vec![active_prompt(WORKER_PROMPT), clear, abort]);
+    // The explicit CLI send is addressed to the stable director ID, with
+    // intentional latest-conversation semantics (no observed generation).
+    let mut cli = world.client();
+    writeln!(
+        cli.w,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"agents.send","id":60,"params":{"id":id,"text":NEW_PROMPT}})
+    )
+    .unwrap();
+    cli.r
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    assert!(cli.line().is_none(), "CLI send did not wait behind Fresh");
+    cli.r.get_ref().set_read_timeout(Some(WAIT)).unwrap();
+    second.send(b"\x03");
+    second.wait_for("Ctrl+C submitted against the old conversation", WAIT, |t| {
+        t.shown(&format!("Interrupting {DIRECTOR}")) && t.shown(OLD_REPLY)
+    });
+    assert_eq!(conversation(&mut owner, &id)["generation"], 0);
+    assert!(!world.agent_dir(&id).join("launch.2.json").exists());
+    fs::write(world.path("home/finish"), "").unwrap();
+    let sent = cli.line().expect("separate CLI prompt receipt");
+    assert_eq!(sent["id"], 60);
+    assert_eq!(sent["result"], "sent", "{sent}");
+    owner.until(&id, "replacement launched", |row| {
+        row["conversation"]["generation"] == 1 && row["conversation"]["launch"] == 2
+    });
+    second.wait_for(
+        "old interrupt settles without touching the new turn",
+        WAIT,
+        |t| {
+            t.shown(NEW_PROMPT)
+                && !t.shown(OLD_REPLY)
+                && t.shown(&format!("Interrupt {DIRECTOR} refused"))
+                && t.shown("conversation changed")
+        },
+    );
+    let replacement = control_frames(&world, &id, 2, "i");
+    let relevant: Vec<_> = replacement
+        .iter()
+        .filter_map(|f| {
+            f["type"]
+                .as_str()
+                .filter(|kind| matches!(*kind, "prompt" | "clear_queue" | "abort"))
+        })
+        .collect();
+    let aborted_started_turn = control_frames(&world, &id, 2, "o")
+        .iter()
+        .filter_map(|f| {
+            f["type"].as_str().and_then(|kind| match kind {
+                "agent_start" => Some("start"),
+                "agent_settled" if f["aborted"] == true => Some("aborted"),
+                _ => None,
+            })
+        })
+        .collect::<Vec<_>>()
+        == ["start", "aborted"];
+    assert_eq!(
+        relevant,
+        ["prompt"],
+        "stale Ctrl+C reached replacement Pi after independent send; simulated turn aborted={aborted_started_turn}"
+    );
+    assert_eq!(owner.row(&id)["status"], "thinking");
+    let mut legacy = legacy_tui_client(&world);
+    for params in [json!({"id":id}), json!({"id":id,"requireEligible":true})] {
+        assert_conversation_refusal(legacy.request("agents.interrupt", params).unwrap_err());
+    }
+
+    // A current Tree review includes the generation-1 director and its
+    // generation-0 child. Neither generation can substitute for the other.
+    let child = world
+        .agent_client(&id)
+        .spawn_named(&world.path("work"), WORKER_PROMPT, "Beacon");
+    owner.until(&child, "worker active", |row| row["status"] == "thinking");
+    second.wait_for("child appears in current director tree", WAIT, |t| {
+        t.shown("1 worker")
+    });
+    second.send(b" tx");
+    second.wait_for("review of the current Tree Interrupt", WAIT, |t| {
+        t.shown(&format!("Interrupt tree at {DIRECTOR}"))
+            && t.shown("Enter interrupt")
+            && t.shown("2 candidate(s), 0 skipped")
+    });
+    submit_fresh_with_released_enter(&mut second);
+    second.wait_for(
+        "current mixed-generation Tree Interrupt receipt",
+        WAIT,
+        |t| t.shown("2 of 2 requested, 0 skipped"),
+    );
+    owner.idle(&id);
+    assert!(
+        control_frames(&world, &child, 1, "i")
+            .iter()
+            .any(|f| f["type"] == "abort")
+    );
+    let skipped = legacy
+        .request("agents.interrupt", json!({"id":id,"requireEligible":true}))
+        .unwrap_err();
+    assert_eq!(skipped["code"], RpcError::NOT_ELIGIBLE, "{skipped}");
+
+    // Unlike the stale Ctrl+C above, an explicit Ctrl+C in current General
+    // must reach launch 2 after it displays the new active turn.
+    owner.ok("agents.send", json!({"id":id,"text":NEXT_PROMPT}));
+    second.wait_for("current direct interrupt target", WAIT, |t| {
+        t.shown(NEXT_PROMPT)
+    });
+    second.send(b"\x03");
+    second.wait_for("current Ctrl+C receipt", WAIT, |t| {
+        t.shown(&format!("Interrupt requested for {DIRECTOR}"))
+    });
+    owner.idle(&id);
+    let aborted = |id, launch| {
+        control_frames(&world, id, launch, "o")
+            .into_iter()
+            .filter(|f| f["type"] == "agent_settled" && f["aborted"] == true)
+            .count()
+    };
+    assert_eq!(aborted(&id, 2), 2);
+    assert!(first.quit().success());
+    assert!(second.quit().success());
+    world.stop_daemon();
 }

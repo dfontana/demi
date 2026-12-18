@@ -81,7 +81,10 @@ pub(crate) enum Work {
         before: Option<TranscriptPosition>,
     },
     Send(Submission),
-    Interrupt(AgentId),
+    Interrupt {
+        id: AgentId,
+        conversation_generation: u32,
+    },
     Tree(TreeJob),
     /// Take the agent's queued messages back without interrupting it.
     Dequeue(AgentId),
@@ -142,6 +145,7 @@ pub(crate) enum Work {
         id: AgentId,
         action: AgentControl,
         revision: u64,
+        conversation_generation: Option<u32>,
     },
     Action(HostAction),
     Presence(TuiPresenceParams),
@@ -415,8 +419,13 @@ impl Worker {
                     | Work::ProjectCreate(_) => {
                         unreachable!("receipt work does not enter the command mailbox")
                     }
-                    Work::Interrupt(id) => Completion::Interrupted {
-                        result: run_operation(&mut failed, || host.interrupt(&id)),
+                    Work::Interrupt {
+                        id,
+                        conversation_generation,
+                    } => Completion::Interrupted {
+                        result: run_operation(&mut failed, || {
+                            host.interrupt(&id, conversation_generation)
+                        }),
                         id,
                     },
                     Work::Dequeue(id) => Completion::Dequeued {
@@ -518,8 +527,15 @@ impl Worker {
                         revision,
                         cycle,
                     },
-                    Work::Control { id, action, .. } => Completion::Controlled {
-                        result: run_operation(&mut failed, || host.control(&id, action.clone())),
+                    Work::Control {
+                        id,
+                        action,
+                        conversation_generation,
+                        ..
+                    } => Completion::Controlled {
+                        result: run_operation(&mut failed, || {
+                            host.control(&id, action.clone(), conversation_generation)
+                        }),
                         id,
                         action,
                     },
@@ -575,7 +591,7 @@ impl Worker {
         &self,
         batch: ReceiptId,
         operation: TreeOperation,
-        ids: Vec<AgentId>,
+        targets: Vec<(AgentId, u32)>,
     ) -> Vec<Receipt> {
         let lanes = match operation {
             TreeOperation::Resume => 1,
@@ -584,8 +600,8 @@ impl Worker {
             | TreeOperation::Park
             | TreeOperation::Unpark => 8,
         };
-        let count = lanes.min(ids.len());
-        let targets = Arc::new(Mutex::new(VecDeque::from(ids)));
+        let count = lanes.min(targets.len());
+        let targets = Arc::new(Mutex::new(VecDeque::from(targets)));
         let mut started = false;
         let mut error = String::new();
         for _ in 0..count {
@@ -594,13 +610,14 @@ impl Worker {
             let targets = Arc::clone(&targets);
             match spawn_named("demi-tree", "Tree receipt worker", move || {
                 loop {
-                    let Some(id) = targets.lock().unwrap().pop_front() else {
+                    let Some((id, generation)) = targets.lock().unwrap().pop_front() else {
                         break;
                     };
                     // Each target gets a fresh connection. A panic for one
                     // target cannot orphan its receipt or the rest of this lane.
-                    let result =
-                        run_operation(&mut false, || transport.tree_target(operation, id.clone()));
+                    let result = run_operation(&mut false, || {
+                        transport.tree_target(operation, id.clone(), generation)
+                    });
                     if finished
                         .send(Receipt::TreeTarget { batch, id, result })
                         .is_err()
@@ -620,7 +637,7 @@ impl Worker {
                 .lock()
                 .unwrap()
                 .drain(..)
-                .map(|id| Receipt::TreeTarget {
+                .map(|(id, _)| Receipt::TreeTarget {
                     batch,
                     id,
                     result: Err(OperationError::NotAttempted(error.clone())),
@@ -753,7 +770,12 @@ mod receipt_tests {
             unreachable!()
         }
 
-        fn tree_target(&self, _: TreeOperation, id: AgentId) -> OperationResult<TreeReceipt> {
+        fn tree_target(
+            &self,
+            _: TreeOperation,
+            id: AgentId,
+            _: u32,
+        ) -> OperationResult<TreeReceipt> {
             assert_ne!(id.0, "panic", "lost Tree transport");
             Ok(TreeReceipt::Applied)
         }
@@ -771,7 +793,7 @@ mod receipt_tests {
             finished,
             receipt_transport: Arc::new(PanickingTree),
         };
-        let targets = vec!["panic".into(), "healthy".into()];
+        let targets = vec![("panic".into(), 0), ("healthy".into(), 0)];
         let batch = ReceiptId(1);
         assert!(
             worker

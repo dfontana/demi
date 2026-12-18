@@ -176,6 +176,7 @@ pub enum Cmd {
     },
     /// Replies with the texts cleared from the harness's queue.
     Interrupt {
+        conversation_generation: Option<u32>,
         reply: oneshot::Sender<Result<InterruptResult>>,
     },
     /// Replies with the texts cleared from the harness's queue; the turn runs on.
@@ -243,6 +244,7 @@ pub enum Cmd {
     },
     Control {
         action: AgentControl,
+        conversation_generation: Option<u32>,
         reply: oneshot::Sender<Result<AgentControlResult>>,
     },
 }
@@ -1007,7 +1009,7 @@ impl Actor {
             Cmd::SendDirectorTopic { params, reply } => {
                 self.send_director_topic(params, reply).await
             }
-            Cmd::Interrupt { reply } => {
+            Cmd::Interrupt { reply, .. } => {
                 if let Err(e) = self.interrupt(Some(reply), guarded).await {
                     eprintln!("demid: {}: interrupt: {e}", self.id);
                 }
@@ -1120,7 +1122,7 @@ impl Actor {
                 reply,
             } => self.configure(model, thinking, reply).await,
             Cmd::Models { reply } => self.models(reply).await,
-            Cmd::Control { action, reply } => self.control(action, reply).await,
+            Cmd::Control { action, reply, .. } => self.control(action, reply).await,
             Cmd::Remove { workspace, reply } => {
                 let result = if self.conn.is_some() {
                     Err("the agent has a live harness; stop it before removal".into())

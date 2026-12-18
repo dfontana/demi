@@ -92,7 +92,12 @@ impl ReceiptTransport for FakeReceiptTransport {
         ))
     }
 
-    fn tree_target(&self, operation: TreeOperation, id: AgentId) -> OperationResult<TreeReceipt> {
+    fn tree_target(
+        &self,
+        operation: TreeOperation,
+        id: AgentId,
+        _: u32,
+    ) -> OperationResult<TreeReceipt> {
         match operation {
             TreeOperation::Resume if id.0 == "agent-b" => {
                 Err(OperationError::Refused("the agent is running".into()))
@@ -196,7 +201,7 @@ impl Host for FakeHost {
             send_error: self.send_error.clone(),
         }
     }
-    fn interrupt(&mut self, _: &AgentId) -> OperationResult<InterruptResult> {
+    fn interrupt(&mut self, _: &AgentId, _: u32) -> OperationResult<InterruptResult> {
         self.events.send("interrupt").unwrap();
         Ok(InterruptResult::default())
     }
@@ -251,7 +256,12 @@ impl Host for FakeHost {
     fn scoped_models(&mut self, _: &AgentId) -> Result<ModelsResult, String> {
         Err("scoped model discovery is unavailable".into())
     }
-    fn control(&mut self, _: &AgentId, _: AgentControl) -> OperationResult<AgentControlResult> {
+    fn control(
+        &mut self,
+        _: &AgentId,
+        _: AgentControl,
+        _: Option<u32>,
+    ) -> OperationResult<AgentControlResult> {
         Err(OperationError::NotAttempted(
             "session control is unavailable".into(),
         ))

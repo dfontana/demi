@@ -181,7 +181,9 @@ impl App {
                 ProgressOwner::Pane,
                 format!("Discussion creation · {}", params.title),
             ),
-            Work::Interrupt(id) => (ProgressOwner::Pane, format!("Interrupting {}…", name(id))),
+            Work::Interrupt { id, .. } => {
+                (ProgressOwner::Pane, format!("Interrupting {}…", name(id)))
+            }
             Work::Tree(job) => (ProgressOwner::Pane, job.label()),
             Work::Dequeue(id) => (
                 ProgressOwner::Pane,
@@ -672,7 +674,7 @@ impl App {
         let id = match work {
             Work::Send(submission) => &submission.id,
             Work::Commands(id)
-            | Work::Interrupt(id)
+            | Work::Interrupt { id, .. }
             | Work::Dequeue(id)
             | Work::Stop { id, .. }
             | Work::Compact { id, .. }
@@ -1243,7 +1245,7 @@ impl App {
                 );
                 return false;
             }
-            Work::Interrupt(id)
+            Work::Interrupt { id, .. }
             | Work::Dequeue(id)
             | Work::RecoverHeld(demi_protocol::project::ProjectRecoverHeldParams { id, .. })
                 if self.tree_interrupt_pending(id) =>
@@ -1519,7 +1521,7 @@ impl App {
                     let not_attempted = || Err(OperationError::NotAttempted(reason.into()));
                     match &work {
                         Work::Models { .. } => self.popup.pending_picker = None,
-                        Work::Interrupt(_) => self.interrupt_during_attach = false,
+                        Work::Interrupt { .. } => self.interrupt_during_attach = false,
                         _ => {}
                     }
                     if matches!(work, Work::BoardRead { .. }) {
@@ -2070,6 +2072,27 @@ impl App {
         if let Some(epoch) = self.command_epoch.take() {
             self.drain_feed();
             if !self.epoch_current(&epoch) {
+                // A typed refusal proves no effect. Report it without
+                // applying any part of a previous conversation's completion.
+                let refusal = match &reply {
+                    Completion::Interrupted {
+                        id,
+                        result: Err(OperationError::Refused(reason)),
+                    } => Some(("Interrupt", id, reason)),
+                    Completion::Controlled {
+                        id,
+                        action: AgentControl::SetSessionName { .. },
+                        result: Err(OperationError::Refused(reason)),
+                    } => Some(("Name", id, reason)),
+                    _ => None,
+                };
+                if let Some((verb, id, reason)) = refusal
+                    && id == &epoch.id
+                    && self.conversation_generation(id) > epoch.generation
+                {
+                    let name = self.agent_name(id);
+                    self.notice(Severity::Error, format!("{verb} {name} refused: {reason}"));
+                }
                 if previous_lane == CommandLane::Owner {
                     self.clear_mutation_progress();
                 }
