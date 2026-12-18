@@ -20,6 +20,7 @@ pub(super) async fn dispatch(
     method: &str,
     input: Value,
     owner: bool,
+    implicit_send_generation: Option<u32>,
 ) -> RpcResult {
     if !owner {
         return Err(no_effect(NoEffect::Refused, "Project Desk is owner-only"));
@@ -31,7 +32,8 @@ pub(super) async fn dispatch(
             .director_topic_history(params(input)?)
             .map_err(refused)?),
         DIRECTOR_TOPIC_SEND => {
-            let p: DirectorTopicSendParams = params(input)?;
+            let mut p: DirectorTopicSendParams = params(input)?;
+            p.conversation_generation = p.conversation_generation.or(implicit_send_generation);
             d.reg
                 .check_writable_desk_send(&p)
                 .map_err(transaction_write_error)?;
@@ -62,7 +64,8 @@ pub(super) async fn dispatch(
         }
         PROJECT_TOPIC_HISTORY => ok(d.reg.topic_history(params(input)?).map_err(refused)?),
         PROJECT_TOPIC_SEND => {
-            let p: TopicSendParams = params(input)?;
+            let mut p: TopicSendParams = params(input)?;
+            p.conversation_generation = p.conversation_generation.or(implicit_send_generation);
             let director = p.scope.director_id.clone();
             ok(ask(d, &director, |reply| Cmd::SendTopic { params: p, reply }).await?)
         }

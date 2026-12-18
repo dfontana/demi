@@ -1463,7 +1463,11 @@ async fn call(
         ));
     }
     let owner = is_owner_client(caller_kind, caller_id.as_ref());
-    let topic = |p| topics_rpc::dispatch(d, method, p, owner);
+    // Protocol-9 TUIs without a draft fence only know generation zero.
+    // Let the actor compare in mailbox order, including during Fresh shutdown.
+    let implicit_send_generation =
+        (caller_id.is_none() && caller_kind == Some(ClientKind::Tui)).then_some(0);
+    let topic = |p| topics_rpc::dispatch(d, method, p, owner, implicit_send_generation);
     match method {
         rpc_method::PROJECT_LAUNCH_OPTIONS => {
             require_project_owner(owner)?;
@@ -1806,7 +1810,7 @@ async fn call(
             let mode = p.mode;
             let origin = caller_origin(d, caller_id.as_ref())?;
             ok(ask(d, &p.id, |reply| Cmd::Send {
-                conversation_generation: p.conversation_generation,
+                conversation_generation: p.conversation_generation.or(implicit_send_generation),
                 text,
                 mode,
                 origin,

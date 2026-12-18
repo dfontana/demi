@@ -47,6 +47,11 @@ promptless startup does not roll it back. Neither state authorizes replay.
 Launch and settlement numbers stay monotonic. Transcript pages, subscription
 cursors and client display caches respect the new conversation boundary;
 old receipts and topic submissions keep their original session keys.
+An unbound TUI send (General or discussion) with no draft generation
+is bound to generation zero for protocol-9 compatibility. The actor checks
+it after earlier mailbox commands, so an older TUI can still send before
+the first rotation but cannot send into the replacement conversation.
+CLI and agent callers retain their omission semantics.
 
 The director's optional `prior_sessions` tool is a metadata lookup, not a
 second history store. The bridge supplies no target ID or filename; the
