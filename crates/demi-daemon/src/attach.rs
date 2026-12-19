@@ -183,6 +183,24 @@ pub(crate) fn lightweight_profile(d: &Daemon, rec: &AgentRecord) -> Result<bool>
     Ok(marked)
 }
 
+pub(crate) const MCP_SNAPSHOT_ENV: &str = "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT";
+
+/// Existing planning leads have no stored MCP selection. Apply the owner
+/// default without rewriting a session/spec or borrowing the director's state.
+pub(crate) fn mcp_selection<'a>(
+    cfg: &'a Config,
+    rec: &'a AgentRecord,
+    lightweight_lead: bool,
+) -> Option<&'a McpSel> {
+    rec.spec.mcp.as_ref().or_else(|| {
+        if lightweight_lead {
+            Some(cfg.defaults.mcp.as_ref().unwrap_or(&McpSel::Inherit))
+        } else {
+            None
+        }
+    })
+}
+
 /// The harness argv for `rec`, headless or for the interactive TUI.
 pub(crate) fn argv(
     cfg: &Config,
@@ -215,7 +233,7 @@ pub(crate) fn argv(
         } else {
             &[]
         },
-        mcp: rec.spec.mcp.as_ref(),
+        mcp: mcp_selection(cfg, rec, lightweight_lead),
         headless,
     })
 }
@@ -264,16 +282,13 @@ pub(crate) fn env(
     // A provider snapshot is captured by the bridge at dispatch and persisted
     // in this agent's spec. Never inherit a stale value from demid's startup
     // environment when dispatch had no Pi parent snapshot.
-    const MCP_SNAPSHOT_ENV: &str = "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT";
-    let snapshot = if lightweight_lead {
-        // --no-mcp controls built-in MCP only. A valid empty handoff also
-        // keeps the legacy extension from restoring servers from the session.
-        // Passing --mcp "" instead would fail if no extension defines the flag.
-        r#"{"version":1,"servers":[]}"#.into()
-    } else if matches!(rec.spec.mcp.as_ref(), Some(McpSel::Inherit)) {
-        env.remove(MCP_SNAPSHOT_ENV).unwrap_or_default()
-    } else {
-        String::new()
+    let snapshot = match mcp_selection(cfg, rec, lightweight_lead) {
+        Some(McpSel::Inherit) => env.remove(MCP_SNAPSHOT_ENV).unwrap_or_default(),
+        // The legacy extension consumes this before falling back to its
+        // branch; an absent/blank value would restore prior enabled servers.
+        // The Pi adapter separately disables stock MCP with --no-mcp.
+        Some(McpSel::None) => r#"{"version":1,"servers":[]}"#.into(),
+        Some(McpSel::Names(_)) | None => String::new(),
     };
     env.insert(MCP_SNAPSHOT_ENV.into(), snapshot);
     // Keep Pi's own resource directory consistent with the MCP catalog Demi
@@ -585,6 +600,37 @@ mod tests {
                 "child-value",
             ]
         );
+    }
+
+    #[test]
+    fn legacy_planning_mcp_fallback_respects_explicit_selection() {
+        let (_temp, mut d) = scratch_daemon();
+        let cfg = &mut std::sync::Arc::get_mut(&mut d).unwrap().cfg;
+        let mut lead = record("legacy".into());
+        assert_eq!(mcp_selection(cfg, &lead, true), Some(&McpSel::Inherit));
+        assert_eq!(mcp_selection(cfg, &lead, false), None);
+        cfg.defaults.mcp = Some(McpSel::None);
+        assert_eq!(mcp_selection(cfg, &lead, true), Some(&McpSel::None));
+        let places = Default::default();
+        let snapshot =
+            r#"{"version":1,"servers":[{"name":"fixture","identity":"0123456789abcdef"}]}"#;
+        lead.spec
+            .env
+            .insert(MCP_SNAPSHOT_ENV.into(), snapshot.into());
+        let launch_env = |rec: &AgentRecord| env(cfg, rec, true, &places, true).unwrap();
+        let disabled = r#"{"version":1,"servers":[]}"#;
+        assert_eq!(launch_env(&lead)[MCP_SNAPSHOT_ENV], disabled);
+        lead.spec.mcp = Some(McpSel::None);
+        assert_eq!(
+            env(cfg, &lead, false, &places, false).unwrap()[MCP_SNAPSHOT_ENV],
+            disabled
+        );
+        lead.spec.mcp = Some(McpSel::Inherit);
+        assert_eq!(launch_env(&lead)[MCP_SNAPSHOT_ENV], snapshot);
+        let names = McpSel::Names(vec!["explicit".into()]);
+        lead.spec.mcp = Some(names.clone());
+        assert_eq!(mcp_selection(cfg, &lead, true), Some(&names));
+        assert_eq!(launch_env(&lead)[MCP_SNAPSHOT_ENV], "");
     }
 
     fn attach_sandbox(d: &Daemon) -> (AgentRecord, Lease, PathBuf) {

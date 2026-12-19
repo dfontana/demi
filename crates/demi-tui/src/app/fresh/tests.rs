@@ -486,8 +486,7 @@ fn known_refusals_for_old_interrupt_and_session_name_remain_visible() {
                 id: id.clone(),
                 action: action.clone(),
                 revision: 0,
-                conversation_generation: matches!(action, AgentControl::SetSessionName { .. })
-                    .then_some(INITIAL.generation),
+                conversation_generation: Some(INITIAL.generation),
             },
             Completion::Controlled {
                 id: id.clone(),
@@ -515,6 +514,13 @@ fn known_refusals_for_old_interrupt_and_session_name_remain_visible() {
         (
             control(AgentControl::GetSessionName, Err(refused())),
             String::new(),
+        ),
+        (
+            control(
+                AgentControl::ExportHtml { output_path: None },
+                Err(refused()),
+            ),
+            format!("Export {NAME} refused: {reason}"),
         ),
         (
             control(

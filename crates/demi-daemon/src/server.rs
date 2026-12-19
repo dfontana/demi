@@ -17,7 +17,7 @@ use demi_protocol::chat::{
     self, ChatStateParams, SetChatBlockSeenParams, SetChatPresentationParams,
 };
 use demi_protocol::control::{
-    AgentControl, AgentControlParams, CommandAction, CommandSource, CompactParams, ConfigureParams,
+    AgentControlParams, CommandAction, CommandSource, CompactParams, ConfigureParams,
     ModelScopeQuery, ModelScopeReply,
 };
 use demi_protocol::daemon::{
@@ -1876,9 +1876,15 @@ async fn call(
             }: EligibleParams<CompactParams> = params(p)?;
             require_tree_owner(require_eligible, caller_kind, caller_id.as_ref())?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "compact")?;
+            let conversation_generation = tui_conversation_generation(
+                p.conversation_generation,
+                caller_kind,
+                caller_id.as_ref(),
+            );
             ok(
                 ask_eligible(d, &p.id, require_eligible, |reply| Cmd::Compact {
                     instructions: p.instructions,
+                    conversation_generation,
                     reply,
                 })
                 .await?,
@@ -1895,9 +1901,15 @@ async fn call(
                     "model and thinking values must not be empty",
                 ));
             }
+            let conversation_generation = tui_conversation_generation(
+                p.conversation_generation,
+                caller_kind,
+                caller_id.as_ref(),
+            );
             ok(ask(d, &p.id, |reply| Cmd::Configure {
                 model: p.model,
                 thinking: p.thinking,
+                conversation_generation,
                 reply,
             })
             .await?)
@@ -1917,16 +1929,11 @@ async fn call(
         rpc_method::AGENTS_CONTROL => {
             let p: AgentControlParams = params(p)?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "control")?;
-            let conversation_generation = if matches!(p.action, AgentControl::SetSessionName { .. })
-            {
-                tui_conversation_generation(
-                    p.conversation_generation,
-                    caller_kind,
-                    caller_id.as_ref(),
-                )
-            } else {
-                None
-            };
+            let conversation_generation = tui_conversation_generation(
+                p.conversation_generation,
+                caller_kind,
+                caller_id.as_ref(),
+            );
             ok(ask(d, &p.id, |reply| Cmd::Control {
                 action: p.action,
                 conversation_generation,

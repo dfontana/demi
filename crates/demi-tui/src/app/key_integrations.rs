@@ -116,11 +116,12 @@ impl App {
     }
 
     pub(super) fn key_mcp_available(&self) -> bool {
-        self.agents.iter().any(|row| {
-            Some(&row.id) == self.selected.as_ref()
-                && row.harness == HarnessId::Pi
-                && row.lightweight_name_revision.is_none()
-                && row.lifecycle == Lifecycle::Running
+        self.live_composer_address().is_some_and(|scope| {
+            self.agents.iter().any(|row| {
+                Some(&row.id) == scope.writer()
+                    && row.harness == HarnessId::Pi
+                    && row.lifecycle == Lifecycle::Running
+            })
         })
     }
 

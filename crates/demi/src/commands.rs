@@ -454,7 +454,7 @@ fn model(c: &mut Client, agent: String, model: Option<String>) -> Result<()> {
         }
         return Ok(());
     };
-    let result = c.configure(a.id, Some(model), None)?;
+    let result = c.configure(a.id, Some(model), None, None)?;
     configured(
         &a.name,
         ("model", result.model),

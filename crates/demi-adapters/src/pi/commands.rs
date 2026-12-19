@@ -137,7 +137,14 @@ pub(super) fn discover_commands(data: &Value) -> Vec<AgentCommand> {
 }
 
 fn requires_pi_ui(name: &str, description: Option<&str>) -> bool {
-    if matches!(name, "mcp" | "llama") {
+    // Pi disambiguates colliding names with a numeric suffix. A manager
+    // command in that catalogue is still a UI action, not a model prompt.
+    // A verified native producer can offer that exact suffixed invocation.
+    let base = name
+        .rsplit_once(':')
+        .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit()))
+        .map_or(name, |(base, _)| base);
+    if matches!(base, "mcp" | "llama") {
         return true;
     }
     let description = description.unwrap_or_default().to_ascii_lowercase();
@@ -165,6 +172,14 @@ pub fn validate_prompt(text: &str) -> Result<(), String> {
         return Ok(());
     };
     let name = command.split_ascii_whitespace().next().unwrap_or_default();
+    // Unlike arbitrary unknown slash text (which can be a path), the
+    // interactive managers never fall through to a prompt, including when
+    // a collision alias was typed before discovery.
+    if requires_pi_ui(name, None) {
+        return Err(format!(
+            "Pi command `/{name}` needs Pi's TUI or a native panel; use Demi's slash picker"
+        ));
+    }
     let info = builtin_commands().into_iter().find(|c| c.name == name);
     match info.map(|c| c.action) {
         Some(CommandAction::AttachOnly | CommandAction::NativePanel) => Err(format!(
@@ -201,7 +216,8 @@ mod tests {
             {"name": "review:2", "source": "extension", "description": "Review"},
             {"name": "skill:lint", "source": "skill"},
             {"name": "fix", "source": "prompt", "description": "Fix tests"},
-            {"name": "panel", "source": "extension", "description": "Uses ui.custom()"}
+            {"name": "panel", "source": "extension", "description": "Uses ui.custom()"},
+            {"name": "mcp:1", "source": "extension", "description": "Manage servers"}
         ]}));
         assert_eq!(commands[0].name, "review:1");
         assert_eq!(commands[0].source, CommandSource::Extension);
@@ -209,6 +225,7 @@ mod tests {
         assert_eq!(commands[2].source, CommandSource::Skill);
         assert_eq!(commands[3].source, CommandSource::Prompt);
         assert_eq!(commands[4].action, CommandAction::AttachOnly);
+        assert_eq!(commands[5].action, CommandAction::AttachOnly);
         assert!(commands.iter().any(|c| c.name == "compact"));
         assert!(!commands.iter().any(|c| c.name == "review"));
     }
@@ -229,6 +246,8 @@ mod tests {
             "/settings",
             "/new",
             "/llama",
+            "/mcp",
+            "/mcp:1",
             "/resume",
             "/name feature",
             "/session",

@@ -1,7 +1,5 @@
 use super::test_support::{app, connected_app};
-use super::{
-    App, Focus, InputOwner, OperationError, PendingPicker, PickerIntent, Submission, Work,
-};
+use super::{App, Focus, InputOwner, OperationError, Submission, Work};
 use crate::worker::{Feed, Receipt};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::daemon::{Disposition, Notification, SendMode};
@@ -164,25 +162,14 @@ fn pending_and_unconfirmed_sends_cannot_be_stashed_or_replayed() {
 }
 
 #[test]
-fn deferred_slash_or_picker_submission_keeps_the_exact_draft() {
-    for picker in [false, true] {
-        let mut app = app();
-        normal_draft(&mut app, "/command stays");
-        let draft = submission(&app);
-        if picker {
-            app.popup.pending_picker = Some(PendingPicker {
-                agent: draft.id.clone(),
-                revision: draft.revision,
-                intent: PickerIntent::Submit(draft),
-            });
-        } else {
-            app.popup.deferred_slash = Some(draft);
-        }
-        keys(&mut app, " cs");
-        assert_eq!(app.editor.text(), "/command stays");
-        assert!(app.pending.is_none() && !app.has_current_stash());
-        assert!(app.popup.pending_picker.is_some() || app.popup.deferred_slash.is_some());
-    }
+fn deferred_slash_keeps_the_exact_draft() {
+    let mut app = app();
+    normal_draft(&mut app, "/command stays");
+    app.popup.deferred_slash = Some(submission(&app));
+    keys(&mut app, " cs");
+    assert_eq!(app.editor.text(), "/command stays");
+    assert!(app.pending.is_none() && !app.has_current_stash());
+    assert!(app.popup.deferred_slash.is_some());
 }
 
 #[test]

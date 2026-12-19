@@ -481,17 +481,12 @@ fn escape_cancels_only_the_current_deferred_slash_even_with_modal_input() {
     app.key(escape);
     assert!(!app.message.is_open() && app.popup.deferred_slash.is_some());
 
-    // A kitty release is not the input's Escape, and the same revision in
-    // another pane/agent is not the waiting composer.
+    // A kitty release is not the input's Escape.
     app.key(KeyEvent {
         kind: KeyEventKind::Release,
         ..escape
     });
-    app.selected = Some("agent-b".into());
-    app.key(escape);
     assert!(app.popup.deferred_slash.is_some());
-    app.selected = Some("agent-a".into());
-    app.focus = Focus::Input;
     app.key(escape);
     assert!(app.popup.deferred_slash.is_none());
     assert_eq!(app.notice_text(), "Submission cancelled; draft retained");
@@ -503,6 +498,25 @@ fn escape_cancels_only_the_current_deferred_slash_even_with_modal_input() {
     assert!(app.pending.is_none() && !app.mutation_pending());
     assert_eq!(app.editor.text(), "/compact");
     assert_eq!(app.editor_revision, revision);
+}
+
+#[test]
+fn deferred_slash_cannot_run_after_a_visit_to_a_different_chat() {
+    let mut app = app();
+    app.focus = Focus::Input;
+    app.editor.set_text("/compact");
+    app.key(code(CrosstermKeyCode::Enter));
+    assert!(app.popup.deferred_slash.is_some());
+    app.selected = Some("agent-b".into());
+    app.sync_editor_agent();
+    app.selected = Some("agent-a".into());
+    app.sync_editor_agent();
+    app.complete(Completion::Commands {
+        id: "agent-a".into(),
+        result: Ok(commands(&[("compact", "compact")])),
+    });
+    assert!(app.pending.is_none() && app.popup.deferred_slash.is_none());
+    assert_eq!(app.editor.text(), "/compact");
 }
 
 #[test]
@@ -797,12 +811,14 @@ fn compaction_receipt_does_not_complete_another_wait_or_clear_new_drafts() {
     app.complete_receipt(Receipt::Compacted {
         id: a.clone(),
         key: other_key,
+        generation: Some(0),
         result: Ok(reply.clone()),
     });
     assert!(app.compacting.contains_key(&a));
     app.complete_receipt(Receipt::Compacted {
         id: a.clone(),
         key,
+        generation: Some(0),
         result: Ok(reply),
     });
     assert_eq!(app.command_lane, sync::CommandLane::Background);
@@ -813,6 +829,21 @@ fn compaction_receipt_does_not_complete_another_wait_or_clear_new_drafts() {
     app.selected = Some(a);
     app.sync_editor_agent();
     assert_eq!(app.editor.text(), "new A draft");
+}
+
+#[test]
+fn compact_refusal_is_visible_after_fresh_clears_the_previous_progress() {
+    let mut app = app();
+    let id = app.selected.clone().unwrap();
+    let key = app.receipt_key();
+    app.observe_conversation_epoch(&id, 1);
+    app.complete_receipt(Receipt::Compacted {
+        key,
+        id,
+        generation: Some(0),
+        result: Err(OperationError::Refused("conversation changed".into())),
+    });
+    assert!(app.notice_text().contains("refused: conversation changed"));
 }
 
 #[test]
@@ -8352,27 +8383,34 @@ fn model_picker_accepts_pasted_typeahead_before_reply_and_query_submission_seeds
         "openai/gpt-6-sol"
     );
 
-    let mut app = slash_app();
-    type_text(&mut app, "/model sol");
-    app.key(code(CrosstermKeyCode::Enter));
-    let Some(Work::Models {
-        id,
-        kind: PickerKind::Model,
-        revision,
-        cycle: false,
-    }) = app.pending.take()
-    else {
-        panic!("submitted `/model QUERY` opens a seeded picker, not direct configure");
-    };
-    app.complete(Completion::Models {
-        id,
-        kind: PickerKind::Model,
-        revision,
-        cycle: false,
-        result: Ok(prefix_ranked_models()),
-    });
-    assert_eq!(app.popup.picker.as_ref().unwrap().query, "sol");
-    assert!(app.pending.is_none());
+    for (draft, query) in [
+        ("/model sol", "sol"),
+        ("  /model sol", "sol"),
+        ("  /model", ""),
+    ] {
+        let mut app = slash_app();
+        app.paste(draft);
+        app.key(code(CrosstermKeyCode::Enter));
+        let Some(Work::Models {
+            id,
+            kind: PickerKind::Model,
+            revision,
+            cycle: false,
+        }) = app.pending.take()
+        else {
+            panic!("submitted {draft:?} should open a seeded picker, not direct configure");
+        };
+        app.complete(Completion::Models {
+            id,
+            kind: PickerKind::Model,
+            revision,
+            cycle: false,
+            result: Ok(prefix_ranked_models()),
+        });
+        assert_eq!(app.popup.picker.as_ref().unwrap().query, query);
+        assert!(app.pending.is_none());
+        assert_eq!(app.editor.text(), draft);
+    }
 }
 
 #[test]
@@ -8440,7 +8478,7 @@ fn model_picker_rows_payloads_and_switching_progress_have_distinct_labels() {
         );
         assert!(app.notice_text().is_empty());
         assert!(matches!(app.pending.take(), Some(Work::Configure {
-            id, model: Some(model), thinking: None, revision: sent,
+            id, model: Some(model), thinking: None, revision: sent, conversation_generation: 0,
         }) if id == AgentId::from("agent-a") && model == value && sent == Some(revision)));
         assert_eq!(app.editor.text(), "", "consumed on queue admission");
     }
@@ -8539,7 +8577,7 @@ fn thinking_picker_materializes_levels_and_keeps_navigation_and_configure_payloa
     );
     assert!(app.notice_text().is_empty());
     assert!(matches!(app.pending.take(), Some(Work::Configure {
-        id, model: None, thinking: Some(level), revision: sent,
+        id, model: None, thinking: Some(level), revision: sent, conversation_generation: 0,
     }) if id == AgentId::from("agent-a") && level == "low" && sent == Some(revision)));
 }
 
@@ -8723,7 +8761,8 @@ fn typing_thinking_with_an_argument_straight_through_applies_it() {
         matches!(app.pending.take(), Some(Work::Configure { thinking: Some(t), .. }) if t == "high")
     );
 
-    // Enter before the load answers: the command runs once it does.
+    // Enter before the load answers cannot turn the read into a deferred
+    // write. The owner must confirm the current draft after it finishes.
     let mut app = slash_app();
     type_text(&mut app, "/thinking ");
     let Some(Work::Models { revision, .. }) = app.pending.take() else {
@@ -8733,6 +8772,8 @@ fn typing_thinking_with_an_argument_straight_through_applies_it() {
     type_text(&mut app, "high");
     app.key(code(CrosstermKeyCode::Enter));
     assert!(app.pending.is_none(), "one action at a time");
+    assert!(app.notice_text().contains("press Enter again"));
+    app.command_lane = sync::CommandLane::Idle;
     app.complete(Completion::Models {
         id: "agent-a".into(),
         kind: PickerKind::Thinking,
@@ -8741,13 +8782,16 @@ fn typing_thinking_with_an_argument_straight_through_applies_it() {
         result: Ok(thinking_levels()),
     });
     assert!(app.popup.picker.is_none());
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "/thinking high");
+    app.key(code(CrosstermKeyCode::Enter));
     assert!(
         matches!(app.pending.take(), Some(Work::Configure { thinking: Some(t), .. }) if t == "high")
     );
 }
 
 #[test]
-fn escape_abandons_thinking_picker_and_its_deferred_submission() {
+fn escape_abandons_thinking_picker_without_submitting() {
     for args in ["", "high"] {
         let mut app = slash_app();
         type_text(&mut app, "/thinking ");
@@ -8764,12 +8808,7 @@ fn escape_abandons_thinking_picker_and_its_deferred_submission() {
         type_text(&mut app, args);
         if !args.is_empty() {
             app.key(code(CrosstermKeyCode::Enter));
-            assert!(
-                app.popup
-                    .pending_picker
-                    .as_ref()
-                    .is_some_and(|p| { matches!(p.intent, PickerIntent::Submit(_)) })
-            );
+            assert!(app.notice_text().contains("press Enter again"));
         }
         app.key(code(CrosstermKeyCode::Esc));
         app.complete(Completion::Models {

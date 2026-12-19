@@ -463,9 +463,12 @@ impl App {
                 .is_some_and(|a| self.header_handler_target(id).as_ref() == Some(&a.lead_id));
         match ready.map(|a| a.handler) {
             Some(ProjectHandler::Director) => {
-                hints.push(("View only", theme::ATTENTION));
+                hints.push(("Send unavailable", theme::ATTENTION));
                 if exact_scope && self.toggle_supported(ProjectHandler::Director) {
                     hints.push(("Space p h Take over", theme::MUTED));
+                }
+                if transcript && global {
+                    hints.push(("i compose", theme::MUTED));
                 }
             }
             Some(ProjectHandler::Owner) => {

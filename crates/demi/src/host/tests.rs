@@ -543,7 +543,10 @@ fn typed_host_reconnects_and_restores_presence_without_replaying_a_refusal() {
                         json!({})
                     }
                     "agents.configure" => {
-                        assert_eq!(request["params"], json!({"id":"AAA", "thinking":"low"}));
+                        assert_eq!(
+                            request["params"],
+                            json!({"id":"AAA", "thinking":"low", "conversationGeneration":0})
+                        );
                         json!({"model":"fake/fake-2", "thinking":"low"})
                     }
                     _ => unreachable!(),
@@ -565,13 +568,13 @@ fn typed_host_reconnects_and_restores_presence_without_replaying_a_refusal() {
         focused_agent_id: Some(AgentId::from("AAA")),
     });
     assert_eq!(
-        host.configure(&AgentId::from("AAA"), None, Some("low".into()))
+        host.configure(&AgentId::from("AAA"), None, Some("low".into()), Some(0))
             .unwrap_err(),
         OperationError::Unconfirmed("refused".into())
     );
     assert!(host.client.is_none());
     let result = host
-        .configure(&AgentId::from("AAA"), None, Some("low".into()))
+        .configure(&AgentId::from("AAA"), None, Some("low".into()), Some(0))
         .unwrap();
     assert_eq!(result.thinking.as_deref(), Some("low"));
     assert_eq!(result.model.as_deref(), Some("fake/fake-2"));

@@ -7,7 +7,7 @@ use crate::registry::AgentRecord;
 use demi_adapters::driver::Idle;
 use demi_protocol::agent::{Lifecycle, Role, RunStatus};
 use demi_protocol::attach::LeaseState;
-use demi_protocol::control::{AgentCommand, AgentControl};
+use demi_protocol::control::AgentCommand;
 use demi_protocol::daemon::StopMode;
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;
@@ -355,8 +355,15 @@ impl Actor {
                 conversation_generation: Some(expected),
                 ..
             }
+            | Cmd::Compact {
+                conversation_generation: Some(expected),
+                ..
+            }
+            | Cmd::Configure {
+                conversation_generation: Some(expected),
+                ..
+            }
             | Cmd::Control {
-                action: AgentControl::SetSessionName { .. },
                 conversation_generation: Some(expected),
                 ..
             } => Some((

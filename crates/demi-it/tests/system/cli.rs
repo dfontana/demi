@@ -283,18 +283,18 @@ fn dispatch_persists_launch_options_and_rejects_invalid_tools_before_creation() 
         )
         .unwrap();
         let argv = launch["argv"].as_array().unwrap();
-        if selection == "none" {
-            assert!(argv.windows(2).any(|pair| pair == ["--mcp", ""]));
-        } else {
-            assert!(!argv.iter().any(|arg| arg == "--mcp"));
-            assert!(
-                launch["env"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|key| { key == "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT" })
-            );
-        }
+        assert!(!argv.iter().any(|arg| arg == "--mcp"));
+        assert_eq!(
+            argv.iter().any(|arg| arg == "--no-mcp"),
+            selection == "none"
+        );
+        assert!(
+            launch["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key == "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT")
+        );
     }
 }
 

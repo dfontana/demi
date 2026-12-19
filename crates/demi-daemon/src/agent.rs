@@ -232,11 +232,13 @@ pub enum Cmd {
     },
     Compact {
         instructions: Option<String>,
+        conversation_generation: Option<u32>,
         reply: oneshot::Sender<Result<CompactResult>>,
     },
     Configure {
         model: Option<String>,
         thinking: Option<String>,
+        conversation_generation: Option<u32>,
         reply: oneshot::Sender<Result<ConfigureResult>>,
     },
     Models {
@@ -1114,6 +1116,7 @@ impl Actor {
             Cmd::Compact {
                 instructions,
                 reply,
+                ..
             } => {
                 if let Err(e) = self.compact(instructions, reply).await {
                     eprintln!("demid: {}: compact: {e}", self.id);
@@ -1123,6 +1126,7 @@ impl Actor {
                 model,
                 thinking,
                 reply,
+                ..
             } => self.configure(model, thinking, reply).await,
             Cmd::Models { reply } => self.models(reply).await,
             Cmd::Control { action, reply, .. } => self.control(action, reply).await,

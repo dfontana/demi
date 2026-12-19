@@ -340,9 +340,16 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
             .map_err(operation_error)
     }
 
-    fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult> {
+    fn compact(
+        &self,
+        id: AgentId,
+        instructions: Option<String>,
+        conversation_generation: Option<u32>,
+    ) -> OperationResult<CompactResult> {
         let mut client = self.connect()?;
-        client.compact(id, instructions).map_err(operation_error)
+        client
+            .compact(id, instructions, conversation_generation)
+            .map_err(operation_error)
     }
 
     fn tree_target(
@@ -391,6 +398,7 @@ impl demi_tui::ReceiptTransport for TuiReceiptTransport {
                     &guarded(CompactParams {
                         id,
                         instructions: None,
+                        conversation_generation: Some(conversation_generation),
                     }),
                     "decode compact result",
                 )
@@ -886,6 +894,10 @@ impl demi_tui::Host for TuiHost {
             Ok((commands, routes))
         })?;
         let known = self.panel_routes.entry(id.clone()).or_default();
+        // `/mcp` is a native control even before a writer has advertised a
+        // route. A missing panel (or a same-name Pi command) must never turn
+        // this spelling into an ordinary Send.
+        known.entry("mcp".into()).or_insert(None);
         for handle in known.values_mut() {
             *handle = None;
         }
@@ -902,7 +914,7 @@ impl demi_tui::Host for TuiHost {
                 if route.is_some() {
                     "Open native panel"
                 } else {
-                    "Native panel unavailable; attach with space a a"
+                    "Native panel unavailable; requires Pi's TUI if Attach is available"
                 }
                 .into(),
             );
@@ -950,8 +962,9 @@ impl demi_tui::Host for TuiHost {
         id: &AgentId,
         model: Option<String>,
         thinking: Option<String>,
+        conversation_generation: Option<u32>,
     ) -> OperationResult<ConfigureResult> {
-        self.operation(|c| c.configure(id.clone(), model, thinking))
+        self.operation(|c| c.configure(id.clone(), model, thinking, conversation_generation))
     }
 
     fn models(&mut self, id: &AgentId) -> Result<ModelsResult> {

@@ -19,9 +19,9 @@ export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<voi
   const launch = rawLaunch && /^[1-9][0-9]{0,9}$/.test(rawLaunch) ? Number(rawLaunch) : undefined;
   let closed = false;
   let rpcSession: ExtensionContext | undefined;
-  const client = createBridgeClient({ socketPath, agentId, panelLaunch: () => !lightweightLead && rpcSession ? launch : undefined,
+  const client = createBridgeClient({ socketPath, agentId, panelLaunch: () => rpcSession ? launch : undefined,
     log: (message) => process.stderr.write(`${message}\n`) });
-  if (!lightweightLead && validPanelLaunch(launch)) registerNativePanels(pi, client, launch);
+  if (validPanelLaunch(launch)) registerNativePanels(pi, client, launch);
   const role = process.env.DEMI_ROLE;
   registerProjectOrigin(pi, role === "director" || role === "worker");
   pi.on("session_start", (_event, ctx) => {

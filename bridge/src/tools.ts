@@ -110,26 +110,36 @@ function registerOrdinaryLaunchTools(pi: ExtensionAPI, client: BridgeClient, dir
 // Also enforce calls at the Pi invocation boundary. Changing the declared
 // tools alone is not sufficient for nested, deferred, or future tool routes.
 const LEAD_NATIVE_TOOLS = new Set(["read", "ls"]);
-const LEAD_TOOLS = new Set([...LEAD_NATIVE_TOOLS, "request_workspace", "agents", "send", "wait", "result"]);
+const LEAD_TOOLS = new Set(["request_workspace", "agents", "send", "wait", "result"]);
+const MCP_RESOURCE_TOOLS = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
+const MCP_SNAPSHOT_ENV = "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT";
 const LEAD_BLOCK = "Lightweight project leads can inspect and coordinate only. Use request_workspace for implementation.";
 const EXACT_AGENT_ID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i;
 
 export function registerLightweightGate(pi: ExtensionAPI): void {
-  // Pi's allowlist matches names, and an extension can shadow a native tool.
-  // Never offer an extension's implementation under a native inspection name.
-  const native = (name: string) => pi.getAllTools().some((tool) =>
-    tool.name === name && tool.sourceInfo.path === `builtin:${name}`);
-  const dropShadowed = () => {
+  // Pi's allowlist matches names, not sources. Keep the native read/ls
+  // implementations and Pi's own MCP tools, not tools that shadow either.
+  // The legacy MCP proxy and its command come from the same extension.
+  const toolSource = (name: string) => pi.getAllTools().find((tool) => tool.name === name)?.sourceInfo.path;
+  const allowed = (name: string): boolean => {
+    if (LEAD_TOOLS.has(name)) return true;
+    if (LEAD_NATIVE_TOOLS.has(name)) return toolSource(name) === `builtin:${name}`;
+    if (name.startsWith("mcp__") || MCP_RESOURCE_TOOLS.has(name)) return toolSource(name) === "builtin:mcp";
+    if (name !== "mcp") return false;
+    const source = toolSource(name);
+    return !!source && pi.getCommands().some((command) =>
+      command.source === "extension" && /^mcp(?::[1-9][0-9]*)?$/.test(command.name)
+      && command.sourceInfo.path === source);
+  };
+  const dropDisallowed = () => {
     const active = pi.getActiveTools();
-    const kept = active.filter((name) => !LEAD_NATIVE_TOOLS.has(name) || native(name));
+    const kept = active.filter(allowed);
     if (kept.length !== active.length) pi.setActiveTools(kept);
   };
-  pi.on("session_start", dropShadowed);
-  pi.on("before_agent_start", dropShadowed);
+  pi.on("session_start", dropDisallowed);
+  pi.on("before_agent_start", dropDisallowed);
   pi.on("tool_call", (event) => {
-    const name = event.toolName;
-    if (event.parentToolCallId !== undefined || !LEAD_TOOLS.has(name)
-      || (LEAD_NATIVE_TOOLS.has(name) && !native(name))) {
+    if (event.parentToolCallId !== undefined || !allowed(event.toolName)) {
       return { block: true, reason: LEAD_BLOCK };
     }
   });
@@ -154,10 +164,16 @@ function registerWorkspaceRequest(pi: ExtensionAPI, client: BridgeClient): void 
       if (!isAbsolute(repo) || repo.includes("\0")) throw new Error("repo must be an explicit absolute path to a jj checkout");
       if (!task.trim()) throw new Error("task must be a nonblank implementation brief");
       if (base !== undefined && !base.trim()) throw new Error("base must be a nonblank jj revset when supplied");
+      // Use the same live provider as ordinary dispatch, but a planning
+      // request can carry only MCP's bounded names/identity handoff.
+      const snapshot = collectSubagentEnvironment()[MCP_SNAPSHOT_ENV];
+      const env = typeof snapshot === "string" && snapshot && Buffer.byteLength(snapshot) <= 16 * 1024
+        ? { [MCP_SNAPSHOT_ENV]: snapshot } : undefined;
       try {
         const worker = await client.callWith(method.AGENTS_SPAWN, {
           role: "worker", cwd: repo, task,
           workspace: { kind: "isolated", ...(base === undefined ? {} : { base }) },
+          ...(env === undefined ? {} : { env }),
         }, { signal });
         return {
           content: [{ type: "text", text: `Implementation worker ${worker.name} (${worker.id}) admitted. Use agents to check placement and status; use this worker's exact ID for follow-ups.` }],

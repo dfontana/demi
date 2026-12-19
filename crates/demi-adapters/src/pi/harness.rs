@@ -14,13 +14,15 @@ use super::{PiCodec, commands, entry_tail, wire};
 use crate::driver::{ControlResponse, Driver, Harness, Launch, Output};
 use crate::tools::{DEMI_BRIDGE_TOOL_NAMES, DIRECTOR_BRIDGE_TOOL_NAMES};
 
-// Keep in sync with the embedded bridge's lightweight-lead tool gate. Use a
-// plain allowlist, not modifiers to the user's default tools. Pi's find/grep
-// can install helper executables; only native read/ls are offered here.
-const LIGHTWEIGHT_TOOLS: &str = "read,ls,request_workspace,agents,send,wait,result";
+// Keep in sync with the bridge's lightweight-lead tool gate. Use a plain
+// allowlist so neither the owner's ordinary tools nor unrelated extensions are
+// offered. Pi's MCP extension selection is the same as in General.
+const LIGHTWEIGHT_TOOLS: &str = concat!(
+    "read,ls,request_workspace,agents,send,wait,result,",
+    "mcp,mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource",
+);
 // Leave Pi's user extension discovery alone: providers can be extensions too.
 const LIGHTWEIGHT_FLAGS: &[&str] = &[
-    "--no-mcp", // built-in MCP; the launcher clears the legacy extension's server selection
     "--no-approve", // decline loading project resources, not tool auto-approval
     "--no-skills",
     "--no-prompt-templates",
@@ -36,10 +38,11 @@ fn validate_lightweight_command(command: &[String]) -> Result<(), String> {
         let (option, inline) = arg
             .split_once('=')
             .map_or((arg.as_str(), None), |(opt, value)| (opt, Some(value)));
-        // The legacy MCP extension's CLI selection wins over the empty launch
-        // snapshot. Allow an explicit denial, not a selection of servers.
-        let selects_mcp = option == "--mcp"
-            && inline.or_else(|| command.get(i + 1).map(String::as_str)) != Some("");
+        let missing_mcp_value = option == "--mcp"
+            && inline.is_none()
+            && command
+                .get(i + 1)
+                .is_none_or(|value| value.starts_with(['-', '@']));
         // A custom command is trusted, but do not accept explicit Pi options
         // that add resources, change the writer/session, or get overwritten by
         // our fixed loadout (which could relax an owner's explicit denial).
@@ -72,7 +75,7 @@ fn validate_lightweight_command(command: &[String]) -> Result<(), String> {
                 | "-nbt"
                 | "--no-builtin-tools"
         ) || option.starts_with('@')
-            || selects_mcp
+            || missing_mcp_value
         {
             return Err(format!(
                 "the configured Pi launch option {option} conflicts with the lightweight project profile"
@@ -289,29 +292,50 @@ impl Harness for PiHarness {
         }
         if l.lightweight_lead {
             argv.extend(LIGHTWEIGHT_FLAGS.iter().map(|flag| (*flag).to_owned()));
-            // In Pi 1.10 a plain allowlist can still keep MCP tools for deferred
-            // callers. No MCP should be registered; explicitly exclude them too.
-            let excluded = l.exclude_tools.iter().map(String::as_str).chain(["mcp__*"]);
-            argv.extend([
-                "--tools".into(),
-                LIGHTWEIGHT_TOOLS.into(),
-                "--exclude-tools".into(),
-                excluded.collect::<Vec<_>>().join(","),
-            ]);
-        } else {
-            if let Some(tools) = l.tools {
-                argv.extend(["--tools".into(), tools_with_bridge(tools, l.role)]);
+            argv.extend(["--tools".into(), LIGHTWEIGHT_TOOLS.into()]);
+        } else if let Some(tools) = l.tools {
+            argv.extend(["--tools".into(), tools_with_bridge(tools, l.role)]);
+        }
+        // `--tools -name` only removes Pi's built-in tools; `--exclude-tools`
+        // also removes extension tools (Pi 1.4.0).
+        if !l.exclude_tools.is_empty() {
+            argv.extend(["--exclude-tools".into(), l.exclude_tools.join(",")]);
+        }
+        let has_flag = |flag: &str| self.command.iter().skip(1).any(|arg| arg == flag);
+        let no_extensions = has_flag("--no-extensions") || has_flag("-ne");
+        // Pi takes the last occurrence of a legacy extension flag. Preserve
+        // an explicitly empty selection, including a list of only separators.
+        let configured_mcp = self
+            .command
+            .iter()
+            .enumerate()
+            .skip(1)
+            .rev()
+            .find_map(|(i, arg)| {
+                if arg == "--mcp" {
+                    self.command.get(i + 1).map(String::as_str)
+                } else {
+                    arg.strip_prefix("--mcp=")
+                }
+            })
+            .map(|value| !tool_names(value).is_empty());
+        match l.mcp {
+            Some(McpSel::None) => {
+                if !has_flag("--no-mcp") {
+                    argv.push("--no-mcp".into());
+                }
+                // The legacy extension consumes an empty snapshot (supplied
+                // by the launcher). Only a configured positive CLI selection
+                // outranks that snapshot and needs an explicit empty override.
+                // Stock Pi does not declare --mcp, so never add it by default.
+                if !no_extensions && configured_mcp == Some(true) {
+                    argv.extend(["--mcp".into(), String::new()]);
+                }
             }
-            // `--tools -name` only removes Pi's built-in tools; `--exclude-tools`
-            // also removes extension tools (Pi 1.4.0).
-            if !l.exclude_tools.is_empty() {
-                argv.extend(["--exclude-tools".into(), l.exclude_tools.join(",")]);
+            Some(McpSel::Names(names)) if !no_extensions && configured_mcp != Some(false) => {
+                argv.extend(["--mcp".into(), names.join(",")]);
             }
-            match l.mcp {
-                Some(McpSel::Names(names)) => argv.extend(["--mcp".into(), names.join(",")]),
-                Some(McpSel::None) => argv.extend(["--mcp".into(), String::new()]),
-                Some(McpSel::Inherit) | None => {}
-            }
+            Some(McpSel::Inherit | McpSel::Names(_)) | None => {}
         }
         Ok(argv)
     }
@@ -702,11 +726,9 @@ mod tests {
                 .all(|f| argv.iter().any(|a| a == f))
         );
         for pair in [
-            [
-                "--tools",
-                "read,ls,request_workspace,agents,send,wait,result",
-            ],
-            ["--exclude-tools", "owner-denied-tool,mcp__*"],
+            ["--tools", LIGHTWEIGHT_TOOLS],
+            ["--exclude-tools", "owner-denied-tool"],
+            ["--mcp", "configured"],
             ["--model", "configured/model"],
             ["--thinking", "high"],
         ] {
@@ -714,7 +736,7 @@ mod tests {
         }
         assert_eq!(argv.iter().filter(|arg| *arg == "--extension").count(), 1);
         for arg in [
-            "--mcp",
+            "--no-mcp",
             "--no-extensions",
             "-ne",
             "--offline",
@@ -734,33 +756,86 @@ mod tests {
             "--session",
             "--exclude-tools",
             "--mcp",
-            "--mcp=server",
         ] {
             let mut conflicting = h.clone();
             conflicting.command.push(flag.into());
             assert!(!conflicting.supports_lightweight(), "{flag}");
             assert!(conflicting.argv(&launch).unwrap_err().contains("conflicts"));
         }
-        let mut conflicting = h.clone();
-        conflicting
-            .command
-            .extend(["--mcp".into(), "server".into()]);
-        assert!(!conflicting.supports_lightweight());
+        let mut inherit = launch;
+        inherit.mcp = Some(&McpSel::Inherit);
+        for args in [vec!["--mcp", "server"], vec!["--mcp=server"]] {
+            let mut configured = h.clone();
+            configured
+                .command
+                .extend(args.into_iter().map(str::to_owned));
+            assert!(configured.supports_lightweight());
+            assert!(
+                configured
+                    .argv(&inherit)
+                    .unwrap()
+                    .starts_with(&configured.command)
+            );
+        }
+        let mut no_builtin = h.clone();
+        no_builtin.command.push("--no-mcp".into());
+        assert!(
+            no_builtin
+                .argv(&inherit)
+                .unwrap()
+                .starts_with(&no_builtin.command)
+        );
+        let mut disabled = inherit;
+        disabled.mcp = Some(&McpSel::None);
+        for lightweight_lead in [true, false] {
+            for headless in if lightweight_lead {
+                &[true][..]
+            } else {
+                &[true, false][..]
+            } {
+                let disabled = Launch {
+                    lightweight_lead,
+                    headless: *headless,
+                    ..disabled
+                };
+                let argv = h.argv(&disabled).unwrap();
+                assert!(argv.ends_with(&["--no-mcp".into()]));
+                assert!(!argv.iter().any(|arg| arg == "--mcp"));
+            }
+        }
+        let argv = no_builtin.argv(&disabled).unwrap();
+        assert_eq!(argv.iter().filter(|arg| *arg == "--no-mcp").count(), 1);
+        for args in [vec!["--mcp", "server"], vec!["--mcp=server"]] {
+            let mut explicit = h.clone();
+            explicit.command.extend(args.into_iter().map(str::to_owned));
+            assert!(explicit.argv(&disabled).unwrap().ends_with(&[
+                "--no-mcp".into(),
+                "--mcp".into(),
+                String::new()
+            ]));
+        }
         // Explicit owner denials remain part of the command prefix, including
         // Pi's spelling for disabling discovery while loading the Demi bridge.
+        let names = McpSel::Names(vec!["configured".into()]);
+        let selected = Launch {
+            mcp: Some(&names),
+            ..disabled
+        };
         for args in [
             vec!["--no-extensions"],
             vec!["-ne"],
             vec!["--mcp="],
             vec!["--mcp", ""],
+            vec!["--mcp= , "],
         ] {
             let mut explicit = h.clone();
             explicit.command.extend(args.into_iter().map(str::to_owned));
+            let argv = explicit.argv(&selected).unwrap();
+            assert!(argv.starts_with(&explicit.command));
             assert!(
-                explicit
-                    .argv(&launch)
-                    .unwrap()
-                    .starts_with(&explicit.command)
+                !argv[explicit.command.len()..]
+                    .iter()
+                    .any(|arg| arg == "--mcp")
             );
         }
     }

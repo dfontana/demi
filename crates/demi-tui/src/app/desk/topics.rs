@@ -24,11 +24,10 @@ use super::{App, Focus, Page, Row, RowId, safe_inline};
 use crate::app::host::{DeskRead, DeskWrite};
 use crate::app::message::{RecoveryOrigin, Severity};
 use crate::app::{
-    AgentDraft, ExternalEditorTarget, Link, OperationError, OperationResult, Submission,
-    TopicSendRoute, take_rows,
+    AgentDraft, Link, OperationError, OperationResult, Submission, TopicSendRoute, take_rows,
 };
-use crate::editor::{self, Editor, Outcome, StashedPrompt, SubmitKind};
-use crate::worker::{Work, Worker};
+use crate::editor::{self, Editor, Outcome, StashedPrompt};
+use crate::worker::Work;
 
 mod director;
 pub(super) use director::TopicEdit;
@@ -45,6 +44,15 @@ pub(in crate::app) enum DraftScope {
     Chat(AgentId),
     Topic(AgentId, TopicId),
     NewProject(AgentId),
+}
+
+impl DraftScope {
+    pub(in crate::app) fn writer(&self) -> Option<&AgentId> {
+        match self {
+            Self::Chat(id) | Self::Topic(id, _) => Some(id),
+            Self::NewProject(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,6 +409,20 @@ impl App {
         self.active_topic().map(|topic| &topic.id)
     }
 
+    /// The topic's director is the writer, not an independent topic process
+    /// or a shortcut to whichever chat is selected. Do not fall back while
+    /// a stale topic/draft binding is being reconciled.
+    pub(in crate::app) fn live_composer_address(&self) -> Option<DraftScope> {
+        if self.desk_is_open() {
+            return None;
+        }
+        if self.desk.topics.active.is_some() || self.bound_topic().is_some() {
+            let topic = self.active_topic()?;
+            return Some(DraftScope::Topic(topic.director.clone(), topic.id.clone()));
+        }
+        self.selected.clone().map(DraftScope::Chat)
+    }
+
     pub(in crate::app) fn current_prompt_scope(&self) -> Option<DraftScope> {
         let agent = self.editor_agent.as_ref()?;
         self.active_topic()
@@ -450,13 +472,13 @@ impl App {
         let same_draft = |send: &super::super::Submission| {
             self.editor_agent.as_ref() == Some(&send.id)
                 && self.editor_revision == send.revision
-                && self.bound_topic() == send.topic.as_ref().map(|(_, id, _)| id)
+                && send.command_scope.as_ref().map_or_else(
+                    || self.bound_topic() == send.topic.as_ref().map(|(_, id, _)| id),
+                    |scope| self.current_prompt_scope().as_ref() == Some(scope),
+                )
         };
         if self.current_draft_send_pending()
             || self.popup.deferred_slash.as_ref().is_some_and(same_draft)
-            || self.popup.pending_picker.as_ref().is_some_and(|p| {
-                matches!(&p.intent, super::super::PickerIntent::Submit(send) if same_draft(send))
-            })
         {
             self.notice(
                 Severity::Info,
@@ -1195,59 +1217,27 @@ impl App {
         self.dirty = true;
     }
 
-    pub(in crate::app) fn topic_input_key(
-        &mut self,
-        key: KeyEvent,
-        worker: Option<&Worker>,
-    ) -> bool {
-        let Some(topic) = self.active_topic().cloned() else {
-            return false;
+    pub(in crate::app) fn submit_topic_text(&mut self, mut submission: Submission) {
+        let Some(topic) = self.active_topic().cloned().filter(|topic| {
+            self.bound_topic() == Some(&topic.id) && topic.director == submission.id
+        }) else {
+            return;
         };
-        if self.focus != Focus::Input {
-            return false;
-        }
-        let previous = self.editor.text();
-        let outcome = self.editor.handle_key(key);
-        if previous != self.editor.text() {
-            self.editor_revision += 1;
-            self.reset_popup_choice();
-        }
-        match outcome {
-            Outcome::Submit(SubmitKind::Default) if key.kind == KeyEventKind::Press => {
-                self.submit_topic(topic)
-            }
-            Outcome::Submit(SubmitKind::FollowUp) if key.kind == KeyEventKind::Press => {
-                self.notice(Severity::Info, "Use Enter to send to this discussion")
-            }
-            Outcome::Escape => self.focus = Focus::Transcript,
-            Outcome::ExternalEditor => self.edit_externally(ExternalEditorTarget::Input, worker),
-            Outcome::Yank(text) => self.yank(text),
-            _ => {}
-        }
-        self.dirty = true;
-        true
-    }
-
-    fn submit_topic(&mut self, topic: ActiveTopic) {
         if self.topic_read_only() {
             return;
         }
-        let text = self.editor.text();
-        if text.trim().is_empty() || text.len() > MAX_TOPIC_TEXT_BYTES {
+        if submission.mode != SendMode::Auto {
+            self.notice(Severity::Info, "Use Enter to send to this discussion");
+            return;
+        }
+        if submission.text.trim().is_empty() || submission.text.len() > MAX_TOPIC_TEXT_BYTES {
             self.notice(
                 Severity::Warning,
                 "Discussion message is empty or too long; draft kept",
             );
             return;
         }
-        if text.trim_start().starts_with(['/', '!']) {
-            self.notice(
-                Severity::Info,
-                "Commands belong to General, not a discussion; draft kept",
-            );
-            return;
-        }
-        if self.link.state != Link::Up || self.bound_topic() != Some(&topic.id) {
+        if self.link.state != Link::Up {
             return;
         }
         if let Some(op) = self.current_topic_send_unconfirmed() {
@@ -1267,12 +1257,6 @@ impl App {
                 return;
             }
         };
-        let mut submission = Submission::new(
-            topic.director.clone(),
-            text,
-            SendMode::Auto,
-            self.editor_revision,
-        );
         let route = if topic.v2 {
             let Some(route) = self.director_send_route(&topic) else {
                 return;
@@ -1542,6 +1526,7 @@ impl App {
             return false;
         };
         self.hit_rects.transcript_hidden = true;
+        self.hit_rects.transcript_inner = area;
         if let Some(history) = self.desk.topics.history.get_mut(&topic.id) {
             history.decision = None;
             history.rect = Rect::default();

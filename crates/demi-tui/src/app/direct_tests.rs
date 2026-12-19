@@ -501,7 +501,11 @@ fn viewing_delegated_lead_blocks_send_and_never_takes_over() {
     );
     assert!(app.can_work_directly());
     assert!(!app.can_hand_back());
-    assert!(app.direct_composer_hint().unwrap().contains("View only"));
+    assert!(
+        app.direct_composer_hint()
+            .unwrap()
+            .contains("Send unavailable")
+    );
     app.editor.set_text("my draft");
     app.submit_input(Submission::new(
         id("lead"),

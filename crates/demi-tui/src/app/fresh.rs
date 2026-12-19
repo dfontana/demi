@@ -63,8 +63,7 @@ impl Fresh {
 impl App {
     pub(super) fn fresh_offered(&self, id: &AgentId) -> bool {
         self.fresh.available
-            && self.selected.as_ref() == Some(id)
-            && self.topic_id().is_none()
+            && matches!(self.live_composer_address(), Some(super::desk::DraftScope::Chat(writer)) if &writer == id)
             && self.focus == Focus::Input
             && self.input_owner() == InputOwner::Pane
             && self.agent_telemetry(id).is_some_and(|row| {

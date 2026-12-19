@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use demi_adapters::driver::Harness;
 use demi_protocol::agent::StopReason;
-use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec, WorkspaceReq};
+use demi_protocol::agent::{
+    HarnessId, Lifecycle, McpSel, Role, RunStatus, SpawnSpec, WorkspaceReq,
+};
 use demi_protocol::attach::{ATTACH_EXEC_COMMAND, ExitReceipt, LeaseState};
 use demi_protocol::daemon::{Notification, SpawnResult};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace};
@@ -1489,8 +1491,14 @@ impl Daemon {
         spec.cwd = std::fs::canonicalize(canonical_input).map_err(ctx("canonical cwd"))?;
         self.reject_workspace_symlink_escape(&requested_cwd, &spec.cwd)?;
         let explicit_shared = matches!(spec.workspace, Some(WorkspaceReq::Shared));
-        // The planning process is not an implementation loadout template.
-        // Resolve from the owner's normal defaults, not its tool/MCP profile.
+        // Use the same MCP selection precedence as ordinary dispatch, without
+        // inheriting the planning cwd or model/tool choices for implementation.
+        if let Some(lead) = parent.as_ref().filter(|_| from_planning_lead) {
+            spec.mcp = crate::attach::mcp_selection(&self.cfg, lead, true).cloned();
+            if spec.mcp != Some(McpSel::Inherit) {
+                spec.env.remove(crate::attach::MCP_SNAPSHOT_ENV);
+            }
+        }
         let loadout_parent = parent.as_ref().filter(|_| !from_planning_lead);
         resolve_launch_fields(&mut spec, loadout_parent, &self.cfg.defaults);
         if let Some(thinking) = spec.thinking.as_deref() {
@@ -1794,13 +1802,52 @@ pub(crate) fn validate_implementation_spec(spec: &SpawnSpec) -> Result<()> {
         || spec.thinking.is_some()
         || spec.tools.is_some()
         || spec.mcp.is_some()
-        || !spec.env.is_empty()
         || spec.limits.is_some()
         || spec.no_queue
     {
         return Err("request_workspace requires a worker task, absolute JJ source, and isolated workspace with optional base; launch overrides are not allowed".into());
     }
+    if !spec.env.is_empty()
+        && (spec.env.len() != 1
+            || !spec
+                .env
+                .get(crate::attach::MCP_SNAPSHOT_ENV)
+                .is_some_and(|value| valid_mcp_snapshot(value)))
+    {
+        return Err("request_workspace accepts only a bounded MCP enabled-server snapshot".into());
+    }
     Ok(())
+}
+
+/// Allow only the supported extension's v1 names and identities onto the
+/// otherwise fixed planning request; never accept server definitions or creds.
+fn valid_mcp_snapshot(value: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Snapshot {
+        version: u8,
+        servers: Vec<Server>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Server {
+        name: String,
+        identity: String,
+    }
+    value.len() <= 16 * 1024
+        && serde_json::from_str::<Snapshot>(value).is_ok_and(|snapshot| {
+            snapshot.version == 1
+                && snapshot.servers.len() <= 256
+                && snapshot.servers.into_iter().all(|server| {
+                    !server.name.trim().is_empty()
+                        && !server.name.chars().any(char::is_control)
+                        && server.identity.len() == 16
+                        && server
+                            .identity
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        })
 }
 
 /// Fill unset launch fields: explicit dispatch → the caller's persisted

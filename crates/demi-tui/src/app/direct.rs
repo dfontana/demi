@@ -282,9 +282,11 @@ impl App {
         };
         match authority.handler {
             ProjectHandler::Director if self.direct.quiet_take_supported => {
-                Some("View only · Space p h Take over")
+                Some("Send unavailable · Space p h Take over")
             }
-            ProjectHandler::Director => Some("View only · Take over needs an up-to-date daemon"),
+            ProjectHandler::Director => {
+                Some("Send unavailable · Take over needs an up-to-date daemon")
+            }
             ProjectHandler::Owner if self.pending_project_request(&authority.lead_id).is_some() => {
                 Some("Request pending · Enter in chat")
             }
@@ -292,10 +294,12 @@ impl App {
         }
     }
 
-    pub(super) fn direct_send_fence(&mut self, id: &AgentId) -> Option<Option<AuthorityFence>> {
+    pub(super) fn direct_send_admission(
+        &self,
+        id: &AgentId,
+    ) -> Result<Option<AuthorityFence>, &'static str> {
         if let Some(reason) = self.direct_send_block(id) {
-            self.notice(Severity::Warning, reason);
-            return None;
+            return Err(reason);
         }
         let current = self.direct_ready_authority(id).as_ref().map(fence);
         if let Some(current) = &current
@@ -307,13 +311,19 @@ impl App {
                     at == id && painted == current && *epoch == self.direct.epoch
                 })
         {
-            self.notice(
-                Severity::Warning,
-                "Review the current handler before sending; draft kept",
-            );
-            return None;
+            return Err("Review the current handler before sending; draft kept");
         }
-        Some(current)
+        Ok(current)
+    }
+
+    pub(super) fn direct_send_fence(&mut self, id: &AgentId) -> Option<Option<AuthorityFence>> {
+        match self.direct_send_admission(id) {
+            Ok(fence) => Some(fence),
+            Err(reason) => {
+                self.notice(Severity::Warning, reason);
+                None
+            }
+        }
     }
 
     pub(super) fn direct_clear_composer_paint(&mut self) {

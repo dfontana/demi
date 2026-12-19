@@ -266,8 +266,13 @@ impl Client {
         &mut self,
         id: AgentId,
         instructions: Option<String>,
+        conversation_generation: Option<u32>,
     ) -> CallResult<CompactResult> {
-        let params = CompactParams { id, instructions };
+        let params = CompactParams {
+            id,
+            instructions,
+            conversation_generation,
+        };
         self.request(method::AGENTS_COMPACT, &params, "decode compact result")
     }
 
@@ -276,11 +281,13 @@ impl Client {
         id: AgentId,
         model: Option<String>,
         thinking: Option<String>,
+        conversation_generation: Option<u32>,
     ) -> CallResult<ConfigureResult> {
         let params = ConfigureParams {
             id,
             model,
             thinking,
+            conversation_generation,
         };
         self.request(method::AGENTS_CONFIGURE, &params, "decode configure result")
     }

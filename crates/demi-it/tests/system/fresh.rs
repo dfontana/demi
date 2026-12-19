@@ -768,6 +768,87 @@ fn adjacent_writer_stale_name_cannot_label_replacement_general() {
     world.stop_daemon();
 }
 
+#[test]
+fn adjacent_writer_stale_controls_cannot_change_replacement_general() {
+    const INSTRUCTIONS: &str = "summarize the previous conversation only";
+    let (mut world, mut owner, id, mut first, mut second) = world_with_gated_fresh();
+    let (mut telemetry, state) = replacement_state(&world, &id);
+    // If a stale command reaches launch 2, let the fake Pi actually accept
+    // it. A fixture mismatch must not be mistaken for an admission refusal.
+    telemetry.push(state);
+    world.scripted_role(
+        "director",
+        json!({"reusable":telemetry,"cases":[
+            [{"expect":{"type":"set_thinking_level","level":"high"},"emit":[{"reply":{"success":true}}]}],
+            [{"expect":{"type":"compact","customInstructions":INSTRUCTIONS},"emit":[{"reply":{"success":true,"data":{"tokensBefore":10,"estimatedTokensAfter":2}}}]}]
+        ]}),
+    );
+
+    let generation = conversation(&mut owner, &id)["generation"].clone();
+    assert_eq!(generation, 0);
+    let mut stale = Client::connect(&world.runtime().join("demid.sock"));
+    stale.ok(
+        "hello",
+        json!({"client":"tui","protocolVersion":demi_protocol::PROTOCOL_VERSION}),
+    );
+    for (request, method, params) in [
+        (
+            60,
+            "agents.configure",
+            json!({"id":id,"conversationGeneration":generation,"thinking":"high"}),
+        ),
+        (
+            61,
+            "agents.compact",
+            json!({"id":id,"conversationGeneration":generation,"instructions":INSTRUCTIONS}),
+        ),
+        // Presence is handled on the connection itself after it has read
+        // both controls. The gated writer is still exiting at this point.
+        (62, "tui.presence", json!({"visible":false})),
+    ] {
+        writeln!(
+            stale.w,
+            "{}",
+            json!({"jsonrpc":"2.0","id":request,"method":method,"params":params})
+        )
+        .unwrap();
+    }
+    let barrier = stale.line().expect("presence receipt while Fresh is gated");
+    assert_eq!(
+        barrier["id"], 62,
+        "control completed before Fresh: {barrier}"
+    );
+    assert!(barrier.get("result").is_some(), "{barrier}");
+    assert_eq!(conversation(&mut owner, &id)["generation"], generation);
+    assert!(!world.agent_dir(&id).join("launch.2.json").exists());
+    fs::write(world.path("home/finish"), "").unwrap();
+
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        let reply = stale.line().expect("generation-fenced control receipt");
+        let error = reply
+            .get("error")
+            .unwrap_or_else(|| panic!("stale control was not refused: {reply}"));
+        assert_conversation_refusal(error.clone());
+        replies.push(reply["id"].as_u64().expect("RPC reply id"));
+    }
+    replies.sort_unstable();
+    assert_eq!(replies, [60, 61]);
+    wait_for_generation(&mut first, &mut owner, &id, 1);
+    wait_for_generation(&mut second, &mut owner, &id, 1);
+    let calls = control_frames(&world, &id, 2, "i");
+    assert!(
+        !calls.iter().any(|frame| matches!(
+            frame["type"].as_str(),
+            Some("set_thinking_level" | "compact")
+        )),
+        "a stale control reached replacement Pi: {calls:?}"
+    );
+    assert!(first.quit().success());
+    assert!(second.quit().success());
+    world.stop_daemon();
+}
+
 fn active_prompt(message: &str) -> Value {
     json!({
         "expect":{"type":"prompt","message":message,"streamingBehavior":"steer"},

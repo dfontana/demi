@@ -527,7 +527,7 @@ fn discovered_native_selection_after_bridge_loss_is_not_sent_as_a_prompt() {
     let _replacement = world.agent_client(&director);
     tui.send(b"ory\r");
     tui.wait_for("stale panel remains native", Duration::from_secs(8), |t| {
-        t.shown("Panel unavailable") || t.shown("Stale panel")
+        t.shown("Native panel unavailable") || t.shown("Stale panel")
     });
     tui.expect_signal_exit(nix::sys::signal::Signal::SIGTERM);
     assert!(

@@ -86,6 +86,7 @@ impl ReceiptTransport for FakeReceiptTransport {
         &self,
         _: AgentId,
         _: Option<String>,
+        _: Option<u32>,
     ) -> OperationResult<demi_protocol::control::CompactResult> {
         Err(OperationError::NotAttempted(
             "compaction is unavailable".into(),
@@ -245,6 +246,7 @@ impl Host for FakeHost {
         _: &AgentId,
         _: Option<String>,
         _: Option<String>,
+        _: Option<u32>,
     ) -> OperationResult<ConfigureResult> {
         Err(OperationError::NotAttempted(
             "model configuration is unavailable".into(),

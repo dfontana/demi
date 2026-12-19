@@ -24,6 +24,7 @@ mod fresh;
 mod history;
 mod hydration;
 mod image_read;
+mod input_parity;
 mod jj;
 mod lightweight;
 mod panels;

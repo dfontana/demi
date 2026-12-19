@@ -340,6 +340,7 @@ pub trait Host {
         id: &AgentId,
         model: Option<String>,
         thinking: Option<String>,
+        conversation_generation: Option<u32>,
     ) -> OperationResult<ConfigureResult>;
     fn models(&mut self, id: &AgentId) -> Result<ModelsResult, String>;
     /// Models available to this agent's owner in the current launch scope.
@@ -442,7 +443,12 @@ pub trait ReceiptTransport: Send + Sync + 'static {
             "Hand back is unavailable on this daemon".into(),
         ))
     }
-    fn compact(&self, id: AgentId, instructions: Option<String>) -> OperationResult<CompactResult>;
+    fn compact(
+        &self,
+        id: AgentId,
+        instructions: Option<String>,
+        conversation_generation: Option<u32>,
+    ) -> OperationResult<CompactResult>;
     fn tree_target(&self, _: TreeOperation, _: AgentId, _: u32) -> OperationResult<TreeReceipt> {
         Err(OperationError::NotAttempted(
             "Tree operations unavailable".into(),

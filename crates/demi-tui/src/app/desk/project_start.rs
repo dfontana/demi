@@ -732,7 +732,8 @@ impl App {
                     return;
                 }
                 if text.len() > demi_protocol::topics::MAX_TOPIC_TEXT_BYTES
-                    || text.trim_start().starts_with('!')
+                    || crate::app::text::classify_input(&text)
+                        == crate::app::text::ComposerText::Shell
                 {
                     self.project_draft_feedback(
                         Severity::Warning,
@@ -913,54 +914,39 @@ impl App {
             self.cancel_project_repository_field();
             return true;
         }
-        if self.project_draft_editor().is_some() && self.route_project_completion(key) {
-            return true;
-        }
-        let result = if let Some(draft) = root.as_ref().and_then(|root| {
-            self.desk
-                .lightweight
-                .drafts
-                .get_mut(root)
-                .filter(|d| d.attempt.is_none())
-        }) {
-            if let Some(field) = draft.repository_field.as_mut() {
-                let before = (
-                    field.editor.text(),
-                    field.editor.cursor_offset(),
-                    field.editor.is_inserting(),
-                );
-                let result = field.editor.handle_key(key);
-                if (
-                    field.editor.text(),
-                    field.editor.cursor_offset(),
-                    field.editor.is_inserting(),
-                ) != before
-                {
-                    field.revision += 1;
-                    self.reset_popup_choice();
-                }
-                result
-            } else {
-                let before = (
-                    draft.editor.text(),
-                    draft.editor.cursor_offset(),
-                    draft.editor.is_inserting(),
-                );
-                let result = draft.editor.handle_key(key);
-                if (
-                    draft.editor.text(),
-                    draft.editor.cursor_offset(),
-                    draft.editor.is_inserting(),
-                ) != before
-                {
-                    draft.revision += 1;
-                    if draft.editor.text() != before.0 {
-                        draft.feedback = None;
-                    }
-                    self.reset_popup_choice();
-                }
-                result
+        if self.project_draft_editor().is_some() {
+            if self.route_composer_completion(key) {
+                return true;
             }
+            if !self.project_repository_field_active() {
+                self.input_editor_key(key, worker);
+                return true;
+            }
+        }
+        let result = if let Some(field) = root.as_ref().and_then(|root| {
+            let draft = self.desk.lightweight.drafts.get_mut(root)?;
+            draft
+                .attempt
+                .is_none()
+                .then_some(draft.repository_field.as_mut())
+                .flatten()
+        }) {
+            let before = (
+                field.editor.text(),
+                field.editor.cursor_offset(),
+                field.editor.is_inserting(),
+            );
+            let result = field.editor.handle_key(key);
+            if (
+                field.editor.text(),
+                field.editor.cursor_offset(),
+                field.editor.is_inserting(),
+            ) != before
+            {
+                field.revision += 1;
+                self.reset_popup_choice();
+            }
+            result
         } else if root.is_none() && self.desk.lightweight.renaming.is_none() {
             self.desk.lightweight.rename.handle_key(key)
         } else if press && key.modifiers.is_empty() {
@@ -1000,7 +986,49 @@ impl App {
         true
     }
 
-    fn edit_unsent_project_externally(&mut self, worker: Option<&Worker>) {
+    pub(in crate::app) fn project_draft_key(
+        &mut self,
+        edit: impl FnOnce(&mut Editor) -> Outcome,
+    ) -> Outcome {
+        let root = self
+            .project_prompt_root()
+            .cloned()
+            .expect("new project address");
+        let draft = self
+            .desk
+            .lightweight
+            .drafts
+            .get_mut(&root)
+            .expect("editable project draft");
+        let before = (
+            draft.editor.text(),
+            draft.editor.cursor_offset(),
+            draft.editor.is_inserting(),
+        );
+        let outcome = edit(&mut draft.editor);
+        let text = draft.editor.text();
+        if (
+            text.as_str(),
+            draft.editor.cursor_offset(),
+            draft.editor.is_inserting(),
+        ) != (before.0.as_str(), before.1, before.2)
+        {
+            draft.revision += 1;
+            if text != before.0 {
+                draft.feedback = None;
+            }
+            self.reset_popup_choice();
+        }
+        outcome
+    }
+
+    pub(in crate::app) fn submit_project_prompt(&mut self) {
+        if let Some(action) = self.project_prompt_action() {
+            self.activate_project_prompt_action(action);
+        }
+    }
+
+    pub(in crate::app) fn edit_unsent_project_externally(&mut self, worker: Option<&Worker>) {
         let Some((root, visit)) = self.project_prompt_stash_scope() else {
             return;
         };

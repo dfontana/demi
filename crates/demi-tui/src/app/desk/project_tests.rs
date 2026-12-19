@@ -1142,38 +1142,79 @@ fn lightweight_overview_and_leader_offer_its_own_chat_not_director_topics() {
 }
 
 #[test]
-fn lightweight_lead_absolute_prompt_uses_fenced_send_without_catalog_or_popup() {
+fn lightweight_lead_uses_the_catalog_and_retains_fenced_absolute_prompt_send() {
     let mut app = app();
     let root = AgentId::from("director");
     let lead = AgentId::from("new-lead");
     add_lead(&mut app, &root, ProjectHandler::Owner);
     app.desk_open_chat(lead.clone());
-    assert!(!app.commands_due);
+    assert!(app.commands_due);
     app.focus_input();
-    keys(&mut app, "/home/owner/repo");
-    app.key(key(KeyCode::Tab));
-    assert_ne!(
-        app.focus,
-        Focus::Input,
-        "disabled slash completion swallowed Tab"
-    );
-    assert!(!app.commands_due);
-    assert_eq!(app.editor.text(), "/home/owner/repo");
-    app.focus_input();
-    keys(&mut app, " is the source");
-    assert!(!app.commands_due);
-    let view = paint(&mut app, 54, 28);
-    assert!(
-        !view.contains("Slash commands") && !view.contains("Loading slash"),
-        "{view}"
-    );
+    keys(&mut app, "/home/owner/repo is the source");
+    paint(&mut app, 54, 28);
     enter(&mut app);
+    assert!(app.pending.is_none() && app.popup.deferred_slash.is_some());
+    app.complete(crate::worker::Completion::Commands {
+        id: lead.clone(),
+        result: Ok(Vec::new()),
+    });
+    // The Send fence is still the one the owner saw at Enter.
     let Some(Work::Send(send)) = app.pending.take() else {
-        panic!("ordinary fenced send expected")
+        panic!("ordinary fenced send expected");
     };
     assert_eq!(send.id, lead);
     assert_eq!(send.text, "/home/owner/repo is the source");
     assert!(send.authority.is_some() && send.topic.is_none());
+}
+
+#[test]
+fn owner_controls_and_completion_use_the_exact_planning_lead_under_either_handler() {
+    use demi_protocol::control::{AgentCommand, CommandAction, CommandSource};
+    use demi_protocol::panel::{PanelCall, PanelOp};
+
+    for handler in [ProjectHandler::Director, ProjectHandler::Owner] {
+        let mut app = app();
+        let root = AgentId::from("director");
+        let lead = AgentId::from("new-lead");
+        add_lead(&mut app, &root, handler);
+        app.desk_open_chat(lead.clone());
+        app.focus_input();
+
+        keys(&mut app, "@fixture");
+        assert!(
+            app.at_query().is_some(),
+            "paths must not be gated by profile"
+        );
+        app.editor.set_text("/com");
+        app.key(key(KeyCode::Tab));
+        app.complete(crate::worker::Completion::Commands {
+            id: lead.clone(),
+            result: Ok(vec![AgentCommand {
+                name: "compact".into(),
+                description: None,
+                action: CommandAction::Compact,
+                source: CommandSource::Builtin,
+            }]),
+        });
+        assert!(app.pending.is_none());
+        let view = paint(&mut app, 54, 28);
+        assert!(view.contains("/compact"), "{view}");
+        enter(&mut app);
+        assert!(matches!(app.pending.take(), Some(Work::Compact { id, .. }) if id == lead));
+
+        // The real native /mcp route does not depend on the Send fence or
+        // on a previously discovered provider/extension name.
+        app.editor.set_text("/mcp");
+        enter(&mut app);
+        assert!(matches!(
+            app.panel_work(),
+            Some(Work::Panel { call: PanelCall { agent_id, op: PanelOp::Catalog }, .. })
+                if agent_id == lead
+        ));
+        assert!(app.pending.is_none());
+        assert_eq!(app.selected.as_ref(), Some(&lead));
+        assert_eq!(app.editor.text(), "/mcp");
+    }
 }
 
 #[test]

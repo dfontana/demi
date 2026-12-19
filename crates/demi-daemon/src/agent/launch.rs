@@ -332,8 +332,8 @@ impl Actor {
             }
         } else {
             self.d.artifacts.stage_env(&rec.id, &mut env).await;
-            env.insert(demi_protocol::env::PANEL_LAUNCH.into(), n.to_string());
         }
+        env.insert(demi_protocol::env::PANEL_LAUNCH.into(), n.to_string());
         let unset = attach::unset(cfg, &places, &env);
         let env: Vec<_> = env.into_iter().collect();
         let manifest = json!({

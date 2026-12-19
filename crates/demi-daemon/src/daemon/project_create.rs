@@ -133,7 +133,7 @@ impl Daemon {
                 tools: None,
                 cwd: cwd.clone(),
                 workspace: None,
-                mcp: None,
+                mcp: Some(self.cfg.defaults.mcp.clone().unwrap_or(McpSel::Inherit)),
                 env: Default::default(),
                 limits: None,
                 no_queue: false,

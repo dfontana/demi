@@ -307,6 +307,144 @@ fn topic_drafts_stashes_and_receipts_keep_exact_identity() {
 }
 
 #[test]
+fn topic_runs_controls_on_its_named_director_and_never_spends_a_general_draft() {
+    use demi_protocol::control::{AgentCommand, CommandAction, CommandSource};
+    use demi_protocol::panel::{PanelCall, PanelOp};
+
+    let mut app = populated();
+    app.editor.set_text("General draft, same revision");
+    let item = topic("native-topic-controls");
+    select_topic(&mut app, item.clone());
+    app.focus_input();
+    let director = item.scope.director_id.clone();
+    app.complete(Completion::Commands {
+        id: director.clone(),
+        result: Ok(vec![AgentCommand {
+            name: "compact".into(),
+            description: None,
+            source: CommandSource::Builtin,
+            action: CommandAction::Compact,
+        }]),
+    });
+    app.editor.set_text("/comp");
+    let view = paint(&mut app, 54, 28);
+    assert!(
+        view.contains("director · Commands") && view.contains("/compact"),
+        "{view}"
+    );
+    app.key(key(KeyCode::Enter));
+    assert!(matches!(app.pending.take(), Some(Work::Compact { id, .. }) if id == director));
+    assert!(app.editor.text().is_empty());
+    assert_eq!(app.topic_id(), Some(&item.id));
+
+    app.editor.set_text("/mcp");
+    app.key(key(KeyCode::Enter));
+    let view = paint(&mut app, 54, 28);
+    assert!(view.contains("/mcp · director"), "{view}");
+    assert!(matches!(
+        app.panel_work(),
+        Some(Work::Panel { call: PanelCall { agent_id, op: PanelOp::Catalog }, .. })
+            if agent_id == director
+    ));
+    assert!(app.pending.is_none());
+    assert_eq!(app.topic_id(), Some(&item.id));
+    assert_eq!(app.editor.text(), "/mcp");
+    app.dismiss_panel();
+    app.desk_open_chat(director);
+    assert_eq!(app.editor.text(), "General draft, same revision");
+}
+
+#[test]
+fn topic_refuses_prompt_commands_and_general_rotation_without_any_send() {
+    use demi_protocol::control::{AgentCommand, CommandAction, CommandSource};
+
+    for use_v2 in [false, true] {
+        let mut app = populated();
+        if use_v2 {
+            app.set_director_topics_available(true);
+            app.open_project_desk();
+            app.open_project_overview("lead-a".into());
+            app.new_project_topic();
+        } else {
+            select_topic(&mut app, topic("prompt-like-command"));
+        }
+        app.focus_input();
+        let topic_id = app.topic_id().cloned().unwrap();
+        app.fresh.available = true;
+        app.complete(Completion::Commands {
+            id: "director".into(),
+            result: Ok(vec![AgentCommand {
+                name: "fixture-prompt".into(),
+                description: None,
+                source: CommandSource::Extension,
+                action: CommandAction::Prompt,
+            }]),
+        });
+        for (text, expected) in [
+            (
+                "/fixture-prompt arguments",
+                "cannot be attributed to this topic on director",
+            ),
+            ("/new", "only available in owner General"),
+            ("/fixture/reference.txt", "use @path"),
+        ] {
+            app.editor.set_text(text);
+            app.key(key(KeyCode::Enter));
+            assert!(
+                app.notice_text().contains(expected),
+                "{}",
+                app.notice_text()
+            );
+            assert!(app.pending.is_none() && !app.panels.active());
+            assert_eq!(app.topic_id(), Some(&topic_id));
+            assert_eq!(app.editor.text(), text);
+        }
+    }
+}
+
+#[test]
+fn an_absolute_at_reference_is_topic_text_not_a_slash_command() {
+    let mut app = populated();
+    let item = topic("reference-topic");
+    select_topic(&mut app, item.clone());
+    app.focus_input();
+    app.editor.set_text("@/fixture/reference.txt ");
+    app.key(key(KeyCode::Enter));
+    let Some(Work::Send(send)) = app.pending.take() else {
+        panic!("expected a topic send, not a control");
+    };
+    assert_eq!(send.id, item.scope.director_id);
+    assert_eq!(send.topic.unwrap().1, item.id);
+    assert_eq!(send.text, "@/fixture/reference.txt ");
+}
+
+#[test]
+fn a_deferred_topic_command_cannot_run_from_another_topic_or_general() {
+    use demi_protocol::control::{AgentCommand, CommandAction, CommandSource};
+
+    let mut app = populated();
+    app.editor.set_text("/compact");
+    select_topic(&mut app, topic("previous"));
+    app.focus_input();
+    app.editor.set_text("/compact");
+    app.key(key(KeyCode::Enter));
+    assert!(app.popup.deferred_slash.is_some());
+    select_topic(&mut app, topic("next"));
+    app.desk_open_chat("director".into());
+    app.complete(Completion::Commands {
+        id: "director".into(),
+        result: Ok(vec![AgentCommand {
+            name: "compact".into(),
+            description: None,
+            source: CommandSource::Builtin,
+            action: CommandAction::Compact,
+        }]),
+    });
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "/compact");
+}
+
+#[test]
 fn loss_of_topic_lead_disarms_same_director_fallback_and_keeps_both_drafts() {
     use demi_protocol::daemon::{IdParams, Notification};
 

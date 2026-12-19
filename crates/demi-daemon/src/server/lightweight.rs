@@ -17,6 +17,8 @@ pub(super) fn admit(
         rpc_method::HELLO
         | rpc_method::BRIDGE_ACK
         | rpc_method::BRIDGE_MODEL_SCOPE_REPLY
+        | rpc_method::BRIDGE_PANEL_REPLY
+        | rpc_method::BRIDGE_PANEL_SETTLE
         | rpc_method::AGENTS_LIST
         | rpc_method::AGENTS_RESOLVE
         | rpc_method::AGENTS_WAIT => Ok(()),
@@ -40,7 +42,12 @@ pub(super) fn admit(
             // request narrow even for fields it would silently ignore.
             if payload.as_object().is_some_and(|keys| {
                 keys.keys()
-                    .all(|k| matches!(k.as_str(), "role" | "cwd" | "task" | "workspace"))
+                    .all(|k| matches!(k.as_str(), "role" | "cwd" | "task" | "workspace" | "env"))
+                    && keys.get("env").is_none_or(|env| {
+                        env.as_object().is_some_and(|env| {
+                            env.len() == 1 && env.contains_key(crate::attach::MCP_SNAPSHOT_ENV)
+                        })
+                    })
             }) && payload
                 .get("workspace")
                 .and_then(Value::as_object)
@@ -52,7 +59,7 @@ pub(super) fn admit(
             } else {
                 Err(no_effect(
                     NoEffect::Refused,
-                    "request_workspace takes only a task, absolute JJ source, and isolated workspace with optional base",
+                    "request_workspace takes a task, absolute JJ source, isolated workspace with optional base, and an optional MCP snapshot",
                 ))
             }
         }
@@ -244,6 +251,10 @@ mod tests {
         let places = Default::default();
         let ordinary = crate::attach::env(&d.cfg, &director, true, &places, false).unwrap();
         assert_eq!(marked[demi_protocol::env::LIGHTWEIGHT_LEAD], "1");
+        // The legacy lead has no stored MCP selection. An empty environment
+        // value clears the daemon's inherited snapshot without suppressing
+        // the extension's own active-branch restore.
+        assert_eq!(marked[crate::attach::MCP_SNAPSHOT_ENV], "");
         assert_eq!(ordinary[demi_protocol::env::LIGHTWEIGHT_LEAD], "");
         for launch_env in [&ordinary, &marked] {
             assert!(!launch_env.contains_key(repository_env));
@@ -258,6 +269,31 @@ mod tests {
         let request = json!({"role":"worker", "cwd":"/repo", "task":"implement plan",
             "workspace":{"kind":"isolated", "base":"trunk()"}});
         assert!(spawn(request.clone()).is_ok());
+        let key = crate::attach::MCP_SNAPSHOT_ENV;
+        let snapshot =
+            r#"{"version":1,"servers":[{"name":"fixture","identity":"0123456789abcdef"}]}"#;
+        let mut inherited = request.clone();
+        inherited["env"] = json!({(key): snapshot});
+        assert!(spawn(inherited).is_ok());
+        for method in [
+            rpc_method::BRIDGE_PANEL_REPLY,
+            rpc_method::BRIDGE_PANEL_SETTLE,
+        ] {
+            assert!(admit(&d, Some(&planning.id), method, &json!({})).is_ok());
+        }
+        assert!(admit(&d, Some(&planning.id), rpc_method::PANEL_CALL, &json!({})).is_err());
+        for env in [
+            json!({(key): snapshot, "OTHER": "not an override"}),
+            json!({"PATH": "/not-an-override"}),
+            json!({(key): "x".repeat(16 * 1024 + 1)}),
+            json!({(key): r#"{"version":1,"servers":[{"name":"fixture","identity":"0123456789abcdef","token":"unexpected"}]}"#}),
+            json!({(key): r#"{"version":2,"servers":[]}"#}),
+            json!({(key): "not-json"}),
+        ] {
+            let mut spec = request.clone();
+            spec["env"] = env;
+            assert!(spawn(spec).is_err());
+        }
         for (field, invalid) in [
             ("parentId", json!(director.id)),
             ("name", json!("override")),

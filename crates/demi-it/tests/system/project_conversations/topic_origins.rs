@@ -19,6 +19,17 @@ fn overview_leader_resumes_a_project_discussion_without_starting_an_independent_
 fn overview_discussion_journey(rows: u16, cols: u16) {
     let mut world = World::sandbox();
     enable_director_witness(&mut world);
+    let mut telemetry = common::pi_telemetry();
+    let commands = telemetry
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|step| step["expect"]["type"] == "get_commands")
+        .unwrap();
+    commands["emit"][0]["reply"]["data"]["commands"] = json!([{
+        "name":"review","source":"prompt","description":"Fixture prompt template"
+    }]);
+    world.scripted_role("director", json!({"reusable":telemetry,"cases":[]}));
     world.start_daemon(&[]);
     let mut owner = world.client();
     let root = ensure_director(&mut owner);
@@ -98,6 +109,26 @@ fn overview_discussion_journey(rows: u16, cols: u16) {
         json!({"directorId":root,"leadId":lead})
     );
     assert_eq!(proof["link"]["topicId"], topic_id);
+
+    if cols == 120 {
+        world.expect_case("director", vec![json!({
+            "expect":{"type":"compact"},
+            "emit":[
+                {"record":{"type":"compaction_start","reason":"manual"}},
+                {"record":{"type":"compaction_end","reason":"manual","result":{"summary":"fixture summary"}}},
+                {"reply":{"success":true,"data":{"tokensBefore":12,"estimatedTokensAfter":2}}}
+            ]
+        })]);
+        assert!(tui.inserting(""), "{}", tui.screen());
+        tui.key(b"/compact\r");
+        show(&mut tui, "Compacted director");
+        show(&mut tui, "To director · same session");
+        tui.key(b"/review\r");
+        show(&mut tui, "cannot be attributed to this topic on director");
+        assert!(tui.inserting("/review"), "{}", tui.screen());
+        assert_eq!(prompt_inputs(&world, &root, 1), [input.as_str()]);
+        assert!(prompt_inputs(&world, &lead, 1).is_empty());
+    }
 
     tui.key(&[ESC, ESC, ESC].concat());
     tui.wait_for("Overview after sending to the discussion", WAIT, |t| {

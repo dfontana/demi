@@ -250,7 +250,7 @@ fn phone_waiting_request_hint_matches_the_transcript_route() {
                 "{footer}"
             );
             if handler == ProjectHandler::Director {
-                assert!(footer.contains("View only"), "{footer}");
+                assert!(footer.contains("Send unavailable"), "{footer}");
                 if width >= 54 {
                     assert!(footer.contains("Space p h Take over"), "{footer}");
                 }

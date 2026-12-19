@@ -132,6 +132,39 @@ fn missing_or_stale_mcp_route_has_only_a_read_only_attach_explanation() {
 }
 
 #[test]
+fn missing_mcp_never_offers_attach_when_placement_or_lifecycle_refuses_it() {
+    for planning in [false, true] {
+        let mut a = app();
+        a.editor.set_text("/mcp");
+        if planning {
+            a.agents[0].lightweight_name_revision = Some(1);
+        }
+        a.open_mcp_manager();
+        let Some(Work::Panel { generation, .. }) = a.panel_work() else {
+            panic!("expected exact MCP catalog read");
+        };
+        a.panel_reply(generation, None, Ok(PanelReply::Catalog { routes: vec![] }));
+        if !planning {
+            a.agents[0].lifecycle = Lifecycle::Starting;
+        }
+        for height in [3, 8] {
+            let text: String = draw_panel(&mut a, 40, height)
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("No native /mcp route"), "{text}");
+            assert!(
+                !text.contains("Space a a") && !text.contains("Attaching lets"),
+                "{text}"
+            );
+        }
+        assert!(a.panel_work().is_none() && a.pending.is_none());
+        assert_eq!(a.editor.text(), "/mcp");
+    }
+}
+
+#[test]
 fn mcp_uses_a_full_width_rule_and_keeps_chat_and_guidance_on_phone() {
     use ratatui::{Terminal, backend::TestBackend};
 

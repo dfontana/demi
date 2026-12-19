@@ -41,7 +41,25 @@ pub(super) fn plain_text(text: &str) -> String {
     out
 }
 
-pub(super) fn slash_parts(text: &str) -> Option<(&str, &str)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposerText<'a> {
+    Text,
+    Shell,
+    Slash(&'a str, &'a str),
+}
+
+pub(super) fn classify_input(text: &str) -> ComposerText<'_> {
+    let text = text.trim_start();
+    if text.starts_with('!') {
+        ComposerText::Shell
+    } else if let Some((name, arguments)) = slash_parts(text) {
+        ComposerText::Slash(name, arguments)
+    } else {
+        ComposerText::Text
+    }
+}
+
+fn slash_parts(text: &str) -> Option<(&str, &str)> {
     let body = text.strip_prefix('/')?;
     let end = body.find(char::is_whitespace).unwrap_or(body.len());
     Some((&body[..end], body[end..].trim_start()))

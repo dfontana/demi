@@ -516,6 +516,10 @@ pub(crate) struct Submission {
     pub(crate) revision: u64,
     pub(crate) authority: Option<demi_protocol::authority::AuthorityFence>,
     authority_checked: bool,
+    // Keep the command's original pane while the catalog is loading; a
+    // topic is not the director's General draft even at the same revision.
+    command_scope: Option<desk::DraftScope>,
+    command_send_block: Option<&'static str>,
     held_review: Option<outbox::HeldWitness>,
     topic: Option<(TopicSendRoute, demi_protocol::topics::TopicId, String)>,
     catalogued_prompt: bool,
@@ -549,6 +553,8 @@ impl Submission {
             revision,
             authority: None,
             authority_checked: false,
+            command_scope: None,
+            command_send_block: None,
             held_review: None,
             catalogued_prompt: false,
             topic: None,
@@ -925,11 +931,9 @@ enum PickerIntent {
     /// Follow the live `/model` query while the composer still owns input.
     Model,
     /// A chooser from Space c m never writes the draft as the owner filters.
-    LeaderModel(LeaderAnchor),
+    LeaderModel(Box<LeaderAnchor>),
     /// Open choices only for the exact draft that requested them.
     Thinking,
-    /// Enter during the thinking load: run the unchanged submission instead.
-    Submit(Submission),
 }
 
 impl PendingPicker {
@@ -966,9 +970,9 @@ struct PopupState {
     launch_dir: Option<PathBuf>,
     listings: HashMap<Source, Listing>,
     at_ranked: Option<(Query, Vec<Entry>)>,
-    at_dismissed: Option<(Option<AgentId>, u64)>,
+    at_dismissed: Option<(Option<desk::DraftScope>, u64)>,
     /// A completion key was pressed before its path listing had a match.
-    path_tab_wait: Option<(AgentId, u64)>,
+    path_tab_wait: Option<(desk::DraftScope, u64)>,
 }
 
 #[derive(Default)]
@@ -1360,10 +1364,9 @@ impl App {
             && match &pending.intent {
                 PickerIntent::Model => model_query_from_draft(&self.editor.text()).is_some(),
                 PickerIntent::LeaderModel(scope) => {
-                    self.leader_anchor() == *scope && pending.revision == self.editor_revision
+                    self.leader_anchor() == **scope && pending.revision == self.editor_revision
                 }
                 PickerIntent::Thinking => pending.revision == self.editor_revision,
-                PickerIntent::Submit(draft) => draft.revision == self.editor_revision,
             }
     }
 
@@ -1383,7 +1386,6 @@ impl App {
                     !self.can_show_leader_model() || !self.picker_draft_is_current(pending)
                 }
                 PickerIntent::Thinking => !self.can_show_picker(),
-                PickerIntent::Submit(_) => false,
             }
         {
             // Drop the chooser intent, not its in-flight query.
@@ -2244,10 +2246,7 @@ impl App {
             self.direct_paint_composer(&agent.id);
         }
         let border = self.paint_composer_editor(frame, area, false);
-        let completion = if self.composer_owns_input()
-            && self.topic_id().is_none()
-            && self.slash_catalog_supported(&agent.id)
-        {
+        let completion = if self.composer_owns_input() {
             self.draw_slash_popup(frame, area, feedback.scoped_picker.as_ref())
         } else {
             None
@@ -2294,9 +2293,12 @@ impl App {
         let repository = self.project_repository_field_active();
         let mut selectable = true;
         let (title, rows, fallback) = if !project
-            && self.popup.deferred_slash.as_ref().is_some_and(|draft| {
-                self.selected.as_ref() == Some(&draft.id) && self.editor_revision == draft.revision
-            }) {
+            && self
+                .popup
+                .deferred_slash
+                .as_ref()
+                .is_some_and(|draft| self.command_draft_current(draft))
+        {
             let line = Line::styled("Will run once loaded if unchanged", theme::ACCENT);
             (
                 " Loading commands · Esc cancels ",
@@ -2304,17 +2306,11 @@ impl App {
                 line,
             )
         } else if let Some(line) = scoped_picker {
-            let title = if self
-                .popup
-                .pending_picker
-                .as_ref()
-                .is_some_and(|pending| matches!(pending.intent, PickerIntent::Submit(_)))
-            {
-                " Will run if unchanged · Esc cancels "
-            } else {
-                " Picker · Esc cancels "
-            };
-            (title, (0, vec![line.clone()]), line.clone())
+            (
+                " Picker · Esc cancels ",
+                (0, vec![line.clone()]),
+                line.clone(),
+            )
         } else if let Some((_, query, state)) = self.at_matches() {
             let title = match &state {
                 AtState::Ready(matches) if !matches.is_empty() => {
@@ -2417,9 +2413,8 @@ impl App {
                     && is_slash_command_prefix(&self.editor.text()) =>
                 {
                     if let Some(error) = self
-                        .selected
-                        .as_ref()
-                        .and_then(|id| self.slash_catalog_error(id))
+                        .live_composer_address()
+                        .and_then(|scope| self.slash_catalog_error(scope.writer()?))
                     {
                         let compact = if !self.command_worker_open() {
                             title = " Commands unavailable · Esc closes ";
@@ -2441,6 +2436,21 @@ impl App {
                 None => return None,
             };
             (title, rows, fallback)
+        };
+        let named_title;
+        let title = if matches!(
+            self.live_composer_address(),
+            Some(desk::DraftScope::Topic(..))
+        ) {
+            let topic = self.active_topic().expect("topic address");
+            named_title = format!(
+                " {} · {}",
+                self.agent_label(&topic.director, usize::from(input.width / 3)),
+                title.trim_start()
+            );
+            named_title.as_str()
+        } else {
+            title
         };
         let painted = if height > 0 {
             draw_popup(frame, input, top, title, rows)
@@ -2669,6 +2679,18 @@ impl App {
                 " Choose thinking level · ↑/↓ move · enter select · esc cancel ".into()
             }
         };
+        let title = if let (Some(topic), PickerTarget::Chat { agent, .. }) =
+            (self.active_topic(), &picker.target)
+            && &topic.director == agent
+        {
+            format!(
+                " {} · {}",
+                self.agent_label(agent, width / 3),
+                title.trim_start()
+            )
+        } else {
+            title
+        };
         let block = Block::default()
             .title(Line::styled(title, theme::ACCENT))
             .borders(Borders::ALL)
@@ -2791,8 +2813,10 @@ impl App {
 }
 
 fn model_query_from_draft(text: &str) -> Option<String> {
-    let (name, arguments) = text::slash_parts(text)?;
-    (name == "model").then(|| arguments.chars().filter(|ch| !ch.is_control()).collect())
+    let text::ComposerText::Slash("model", arguments) = text::classify_input(text) else {
+        return None;
+    };
+    Some(arguments.chars().filter(|ch| !ch.is_control()).collect())
 }
 
 fn external_edit(text: &str) -> Result<String, String> {

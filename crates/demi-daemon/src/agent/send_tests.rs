@@ -97,6 +97,7 @@ async fn tree_actor_rechecks_live_eligibility_before_encoding_or_resetting_idle(
         .command(Cmd::Rpc {
             command: Box::new(Cmd::Compact {
                 instructions: None,
+                conversation_generation: None,
                 reply,
             }),
             require_eligible: true,

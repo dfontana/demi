@@ -566,8 +566,8 @@ fn mcp_modes_and_tool_modifiers_survive_launch_resume_attach_and_return() {
             "none",
             json!({"kind":"none"}),
             json!({"PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT":"dispatch-snapshot"}),
-            Some(""),
-            "set:".to_owned(),
+            None,
+            r#"set:{"version":1,"servers":[]}"#.to_owned(),
         ),
         (
             "inherit-snapshot",
@@ -654,6 +654,7 @@ fn mcp_modes_and_tool_modifiers_survive_launch_resume_attach_and_return() {
                 ),
                 None => assert!(!argv.iter().any(|arg| arg == "--mcp"), "{name}: {argv:?}"),
             }
+            assert_eq!(argv.iter().any(|arg| arg == "--no-mcp"), name == "none");
             assert_eq!(launch["mcpSnapshot"], json!(expected_snapshot), "{name}");
         }
     }

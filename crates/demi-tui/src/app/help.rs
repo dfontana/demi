@@ -24,6 +24,7 @@ pub(super) enum LeaderMenu {
 pub(super) struct LeaderAnchor {
     focus: Focus,
     agent: Option<AgentId>,
+    writer_address: Option<super::desk::DraftScope>,
     row: Option<TargetRow>,
     request: Option<RequestId>,
     desk: Option<String>,
@@ -252,6 +253,7 @@ impl App {
         LeaderAnchor {
             focus: self.focus,
             agent: self.selected.clone(),
+            writer_address: self.live_composer_address(),
             row: row.map(|row| TargetRow {
                 name: row.name.clone(),
                 parent: row.parent_id.clone(),
@@ -643,25 +645,11 @@ impl App {
                     ("Ctrl+j", "Newline"),
                     ("Enter", "Send to this topic"),
                     ("Alt+⇧+s · Alt+Ctrl+s", "Stash / restore"),
+                    ("/ · @", "Director controls / paths"),
+                    ("Tab", "Complete / or @ when shown"),
                     ("Esc", "Leave current layer"),
                 ],
             ),
-            Focus::Input
-                if self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|id| !self.slash_catalog_supported(id)) =>
-            {
-                (
-                    "Discussion lead composer",
-                    &[
-                        ("Enter", "Send to the lead"),
-                        ("Ctrl+j", "Newline"),
-                        ("Alt+⇧+s · Alt+Ctrl+s", "Stash / restore"),
-                        ("Esc", "Leave current layer"),
-                    ],
-                )
-            }
             Focus::Input => (
                 "Composer",
                 &[

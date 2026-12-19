@@ -2,7 +2,7 @@ use super::desk::DraftScope;
 use super::help::{LeaderAction, LeaderMenu, LeaderState, help_key_press};
 use super::host::HostAction;
 use super::message::Severity;
-use super::text::{slash_parts, unquote_path};
+use super::text::{ComposerText, classify_input, unquote_path};
 use super::{
     App, AtState, DirectorCreateDialog, ExternalEditorTarget, Focus, HISTORY, InputOwner, Listing,
     NO_AGENT_SELECTED, NO_THINKING_LEVELS, PAGE_ROWS, PendingPicker, PickerIntent, PickerKind,
@@ -15,7 +15,7 @@ use crate::terminal::input_key;
 use crate::worker::{Work, Worker, spawn_listing};
 use crossterm::event::KeyCode as CrosstermKeyCode;
 use crossterm::event::{KeyEvent, KeyEventKind, KeyModifiers};
-use demi_protocol::agent::Role;
+use demi_protocol::agent::{Lifecycle, Role};
 use demi_protocol::control::{AgentCommand, AgentControl, CommandAction, ModelsResult};
 use demi_protocol::daemon::SendMode;
 use demi_protocol::ids::AgentId;
@@ -465,30 +465,24 @@ impl App {
         {
             return false;
         }
-        let Some(agent) = self
-            .editor_agent
-            .as_ref()
-            .filter(|id| Some(*id) == self.selected.as_ref())
-        else {
-            return false;
-        };
-        let revision = self.editor_revision;
         let deferred_slash = self
             .popup
             .deferred_slash
-            .take_if(|submission| &submission.id == agent && submission.revision == revision)
-            .is_some();
+            .as_ref()
+            .is_some_and(|draft| self.command_draft_current(draft));
+        if deferred_slash {
+            self.popup.deferred_slash = None;
+        }
         let pending = self
             .popup
             .pending_picker
             .as_ref()
             .filter(|pending| self.picker_draft_is_current(pending));
-        let deferred_submit = pending.is_some_and(|p| matches!(p.intent, PickerIntent::Submit(_)));
         let has_pending = pending.is_some();
         if has_pending {
             self.popup.pending_picker = None;
         }
-        if deferred_slash || deferred_submit {
+        if deferred_slash {
             self.notice(Severity::Info, "Submission cancelled; draft retained");
         } else if has_pending {
             self.notice(Severity::Info, "Picker closed; draft retained");
@@ -673,6 +667,7 @@ impl App {
                 };
                 self.queue_lifecycle(
                     Work::Configure {
+                        conversation_generation: self.conversation_generation(&id),
                         id,
                         model,
                         thinking,
@@ -1237,24 +1232,17 @@ impl App {
     }
 
     pub(super) fn input_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {
-        if self.topic_input_key(event, worker) {
-            return;
-        }
-        self.popup.path_tab_wait = None;
         if event.kind == KeyEventKind::Press
             && event.code == CrosstermKeyCode::Enter
             && !event.modifiers.contains(KeyModifiers::SHIFT)
+            && classify_input(&self.editor.text()) == ComposerText::Text
             && self.inspect_unconfirmed_chat()
         {
             return;
         }
-        if self.route_input_history(event) {
-            return;
-        }
-        let plain = event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT;
-        if self.route_at_completion(event, plain)
-            || self.route_slash_completion(event, plain)
-            || self.route_slash_tab_completion(event)
+        if (matches!(self.live_composer_address(), Some(DraftScope::Chat(_)))
+            && self.route_input_history(event))
+            || self.route_composer_completion(event)
         {
             return;
         }
@@ -1283,7 +1271,7 @@ impl App {
             })
     }
 
-    pub(super) fn route_project_completion(&mut self, event: KeyEvent) -> bool {
+    pub(super) fn route_composer_completion(&mut self, event: KeyEvent) -> bool {
         self.popup.path_tab_wait = None;
         let plain = event.modifiers.is_empty() || event.modifiers == KeyModifiers::SHIFT;
         self.route_at_completion(event, plain)
@@ -1311,7 +1299,7 @@ impl App {
             // Nothing to choose from on a finished listing: Enter sends as typed.
             _ if event.code == CrosstermKeyCode::Tab && event.modifiers.is_empty() => {
                 let (scope, revision) = self.completion_revision();
-                self.popup.path_tab_wait = scope.map(|agent| (agent, revision));
+                self.popup.path_tab_wait = scope.map(|scope| (scope, revision));
                 self.dirty = true;
                 return true;
             }
@@ -1419,85 +1407,101 @@ impl App {
             && self.complete_slash_command()
     }
 
-    fn input_editor_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {
-        let before = self.editor.text();
-        let outcome = self.editor.handle_key(event);
-        let text = self.editor.text();
-        if text != before {
-            self.editor_revision += 1;
-            self.reset_popup_choice();
-            if let Some(id) = self.selected.clone() {
-                if text.starts_with('/') && !self.commands.contains_key(&id) {
-                    self.request_catalog();
-                }
-                // `/model ` or `/thinking `: open the picker as soon as the
-                // space is typed; esc keeps the draft for typed arguments.
-                if self.slash_catalog_supported(&id)
-                    && text.strip_suffix(' ') == Some(before.as_str())
-                    && self.editor.is_inserting()
-                    && let Some(name) = text.strip_prefix('/').and_then(|t| t.strip_suffix(' '))
-                    && !name.contains(char::is_whitespace)
-                    && let Some(command) = self
-                        .commands
-                        .get(&id)
-                        .and_then(|commands| commands.iter().find(|c| c.name == name))
-                        .filter(|c| {
+    /// One editor/key path. Only the addressed draft and its admission differ.
+    pub(super) fn input_editor_key(&mut self, event: KeyEvent, worker: Option<&Worker>) {
+        let project =
+            self.project_draft_editor().is_some() && !self.project_repository_field_active();
+        let edit = |editor: &mut crate::editor::Editor| editor.handle_key(event);
+        let outcome = if project {
+            self.project_draft_key(edit)
+        } else {
+            let before = self.editor.text();
+            let outcome = edit(&mut self.editor);
+            let text = self.editor.text();
+            if text != before {
+                self.editor_revision += 1;
+                self.reset_popup_choice();
+                if let Some(scope) = self.live_composer_address()
+                    && let Some(id) = scope.writer()
+                {
+                    if text.starts_with('/') && !self.commands.contains_key(id) {
+                        self.request_catalog();
+                    }
+                    // Opening a model/thinking picker on space is the same
+                    // command route as Enter, not an implicit prompt.
+                    if text.strip_suffix(' ') == Some(before.as_str())
+                        && self.editor.is_inserting()
+                        && let ComposerText::Slash(name, "") = classify_input(&text)
+                        && self.catalog_command(id, name).is_some_and(|c| {
                             matches!(c.action, CommandAction::Model | CommandAction::Thinking)
                         })
-                        .cloned()
-                {
-                    self.run_slash_command(
-                        Submission::new(id, text, SendMode::Auto, self.editor_revision),
-                        command,
-                        "",
-                    );
-                    return;
+                    {
+                        self.submit_composer_text(SendMode::Auto);
+                        return;
+                    }
                 }
             }
-        }
+            outcome
+        };
         match outcome {
-            Outcome::Submit(_) if event.kind != KeyEventKind::Press => {}
-            Outcome::Submit(kind) => {
-                let Some(id) = self.selected.clone() else {
-                    self.notice(Severity::Warning, NO_AGENT_SELECTED);
-                    return;
-                };
-                let mode = match kind {
-                    SubmitKind::Default => SendMode::Auto,
-                    SubmitKind::FollowUp => SendMode::FollowUp,
-                };
-                let submission =
-                    Submission::new(id, self.editor.text(), mode, self.editor_revision);
-                if submission.text.trim().is_empty() {
-                    self.notice(Severity::Warning, "Message is empty");
-                } else if self.mutation_pending()
-                    && let Some(pending) = &mut self.popup.pending_picker
-                    && pending.agent == submission.id
-                {
-                    match pending.intent {
-                        PickerIntent::Model
-                            if model_query_from_draft(&submission.text).is_some() =>
-                        {
-                            // Enter before choices are visible cannot select one.
-                        }
-                        PickerIntent::Model | PickerIntent::LeaderModel(_) => {
-                            self.submit_input(submission)
-                        }
-                        _ => pending.intent = PickerIntent::Submit(submission),
+            Outcome::Submit(kind) if event.kind == KeyEventKind::Press => {
+                if project {
+                    if kind == SubmitKind::Default && event.modifiers.is_empty() {
+                        self.submit_project_prompt();
+                    } else if kind == SubmitKind::FollowUp {
+                        self.notice(Severity::Info, "Use Enter to start this project");
                     }
                 } else {
-                    self.submit_input(submission);
+                    self.submit_composer_text(match kind {
+                        SubmitKind::Default => SendMode::Auto,
+                        SubmitKind::FollowUp => SendMode::FollowUp,
+                    });
                 }
             }
+            Outcome::Escape if project => self.desk_back(),
             Outcome::Escape => self.focus = Focus::Transcript,
-            Outcome::ExternalEditor => {
-                self.edit_externally(ExternalEditorTarget::Input, worker);
-            }
+            Outcome::ExternalEditor if project => self.edit_unsent_project_externally(worker),
+            Outcome::ExternalEditor => self.edit_externally(ExternalEditorTarget::Input, worker),
             Outcome::Yank(text) => self.yank(text),
-            Outcome::Handled => {}
-            Outcome::Ignored => {
+            Outcome::Ignored if !project => {
                 self.shared_key(event);
             }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn submit_composer_text(&mut self, mode: SendMode) {
+        let Some(scope) = self.live_composer_address() else {
+            self.notice(Severity::Warning, NO_AGENT_SELECTED);
+            return;
+        };
+        let Some(id) = scope.writer().cloned() else {
+            return;
+        };
+        let mut submission = Submission::new(id, self.editor.text(), mode, self.editor_revision);
+        submission.command_scope = Some(scope);
+        if submission.text.trim().is_empty() {
+            self.notice(Severity::Warning, "Message is empty");
+        } else if self.mutation_pending()
+            && let Some(pending) = &self.popup.pending_picker
+            && pending.agent == submission.id
+        {
+            match pending.intent {
+                PickerIntent::Model if model_query_from_draft(&submission.text).is_some() => {
+                    // Enter before choices are visible cannot select one.
+                }
+                PickerIntent::Model | PickerIntent::LeaderModel(_) => self.submit_input(submission),
+                PickerIntent::Thinking if pending.revision != self.editor_revision => {
+                    self.notice(
+                        Severity::Info,
+                        "Reading thinking levels · press Enter again after loading; draft kept",
+                    );
+                }
+                PickerIntent::Thinking => {}
+            }
+        } else {
+            self.submit_input(submission);
         }
     }
 
@@ -1512,12 +1516,9 @@ impl App {
         if body.chars().any(char::is_whitespace) {
             return false;
         }
-        let Some(id) = self.selected.clone() else {
+        if self.live_composer_address().is_none() {
             self.notice(Severity::Warning, NO_AGENT_SELECTED);
             return true;
-        };
-        if !self.slash_catalog_supported(&id) {
-            return false;
         }
         let Some(matches) = self.slash_matches() else {
             self.request_catalog();
@@ -1533,14 +1534,128 @@ impl App {
         true
     }
 
+    pub(super) fn command_draft_current(&self, draft: &Submission) -> bool {
+        let expected = draft
+            .command_scope
+            .clone()
+            .unwrap_or_else(|| DraftScope::Chat(draft.id.clone()));
+        self.current_prompt_scope().as_ref() == Some(&expected)
+            && self.live_composer_address().as_ref() == Some(&expected)
+            && self.editor_revision == draft.revision
+            && self.editor.text() == draft.text
+    }
+
+    fn catalog_command(&self, id: &AgentId, name: &str) -> Option<&AgentCommand> {
+        // A reserved native invocation wins even if another command collides.
+        let mut commands = self
+            .commands
+            .get(id)?
+            .iter()
+            .filter(|command| command.name == name);
+        let first = commands.next()?;
+        if first.action == CommandAction::NativePanel {
+            Some(first)
+        } else {
+            commands
+                .find(|command| command.action == CommandAction::NativePanel)
+                .or(Some(first))
+        }
+    }
+
     pub(super) fn submit_input(&mut self, mut submission: Submission) {
-        // Never pass Demi's reserved name to Pi (including a colliding
-        // extension/native panel), even on unsupported or non-General targets.
-        if slash_parts(submission.text.trim_start()).is_some_and(|(name, _)| name == "new") {
+        if submission.command_scope.is_some() && !self.command_draft_current(&submission) {
+            return;
+        }
+        let topic = matches!(submission.command_scope, Some(DraftScope::Topic(..)));
+        let input = classify_input(&submission.text);
+        if matches!(input, ComposerText::Slash("new", _)) {
+            // Reserved, even when unavailable. A topic's selected row may
+            // be the director but only actual General can rotate the session.
             self.open_fresh_review(&submission);
             return;
         }
+        if input == ComposerText::Shell {
+            self.notice(
+                Severity::Warning,
+                format!(
+                    "Pi shell commands are attach-only.{}",
+                    self.attach_command_hint()
+                ),
+            );
+            return;
+        }
+        if let ComposerText::Slash(name, arguments) = input {
+            if name == "mcp" {
+                if self.composer_owns_input() {
+                    if arguments.is_empty() {
+                        self.open_mcp_manager();
+                    } else {
+                        self.notice(Severity::Warning, "/mcp takes no arguments; draft kept");
+                    }
+                }
+                return;
+            }
+            if !self.commands.contains_key(&submission.id) {
+                if !self.request_catalog() {
+                    self.slash_submission_not_attempted("host worker unavailable");
+                    return;
+                }
+                // Native controls remain available under either handler.
+                // If this turns out to be an ordinary prompt, however, a
+                // pending catalog read cannot make a blocked Send valid.
+                if !topic {
+                    match self.direct_send_admission(&submission.id) {
+                        Ok(fence) => {
+                            submission.authority = fence;
+                            submission.authority_checked = true;
+                        }
+                        Err(reason) => submission.command_send_block = Some(reason),
+                    }
+                }
+                self.popup.deferred_slash = Some(submission);
+                self.dirty = true;
+                return;
+            }
+            let command = self.catalog_command(&submission.id, name).cloned();
+            if let Some(command) = command.filter(|command| command.action != CommandAction::Prompt)
+            {
+                let args = arguments.to_owned();
+                if topic && !self.topic_command_writer_live(&submission.id) {
+                    return;
+                }
+                if !topic && command.action != CommandAction::NativePanel {
+                    self.remember_input(&submission);
+                }
+                self.run_slash_command(submission, command, &args);
+                return;
+            }
+            if topic {
+                let message = if name.contains('/')
+                    && !name.starts_with("skill:")
+                    && self.catalog_command(&submission.id, name).is_none()
+                {
+                    "A leading slash is not topic text · use @path or put the path in a sentence; draft kept".into()
+                } else {
+                    format!(
+                        "/{} cannot be attributed to this topic on {} · draft kept; nothing sent",
+                        super::board::safe_inline(name),
+                        self.agent_name(&submission.id)
+                    )
+                };
+                self.notice(Severity::Warning, message);
+                return;
+            }
+            submission.catalogued_prompt = self.catalog_command(&submission.id, name).is_some();
+        }
+        if topic {
+            self.submit_topic_text(submission);
+            return;
+        }
         if self.block_unconfirmed_submission(&submission) {
+            return;
+        }
+        if let Some(reason) = submission.command_send_block {
+            self.notice(Severity::Warning, reason);
             return;
         }
         let Some(current) = self.direct_send_fence(&submission.id) else {
@@ -1552,84 +1667,61 @@ impl App {
         }
         submission.authority = current;
         submission.authority_checked = true;
-        let text = &submission.text;
-        let id = &submission.id;
-        let catalog_supported = self.slash_catalog_supported(id);
-        if text.trim_start().starts_with('!') {
-            self.notice(
-                Severity::Warning,
-                if catalog_supported {
-                    "Pi shell commands are attach-only; use `space a a`"
-                } else {
-                    "Shell commands are unavailable on the discussion lead"
-                },
-            );
-            self.dirty = true;
-            return;
-        }
-        let slash = if catalog_supported && let Some((name, arguments)) = slash_parts(text) {
-            let Some(commands) = self.commands.get(id) else {
-                if !self.request_catalog() {
-                    self.slash_submission_not_attempted("host worker unavailable");
-                    return;
-                }
-                self.popup.deferred_slash = Some(submission);
-                self.dirty = true;
-                return;
-            };
-            let mut matches = commands.iter().filter(|command| command.name == name);
-            let first = matches.next();
-            // A reserved native route wins even if a host lists the same
-            // name earlier as an ordinary prompt or another command.
-            let native = |command: &&AgentCommand| command.action == CommandAction::NativePanel;
-            let command = first
-                .filter(native)
-                .or_else(|| matches.find(native))
-                .or(first);
-            if command.is_some_and(|command| command.action == CommandAction::NativePanel) {
-                if self.composer_owns_input() {
-                    self.begin_panel(id.clone(), name, arguments);
-                }
-                return;
-            }
-            command.map(|command| (command.clone(), arguments.to_owned()))
-        } else {
-            None
-        };
-        let history = self.history.entry(id.clone()).or_default();
-        if history.last() != Some(text) {
-            history.push(text.clone());
+        self.remember_input(&submission);
+        self.queue(Work::Send(submission));
+    }
+
+    fn remember_input(&mut self, submission: &Submission) {
+        let history = self.history.entry(submission.id.clone()).or_default();
+        if history.last() != Some(&submission.text) {
+            history.push(submission.text.clone());
             if history.len() > HISTORY {
                 history.remove(0);
             }
         }
         self.history_pos = None;
-        if let Some((command, arguments)) = slash {
-            self.run_slash_command(submission, command, &arguments);
-            return;
+    }
+
+    fn topic_command_writer_live(&mut self, id: &AgentId) -> bool {
+        if self
+            .agents
+            .iter()
+            .any(|row| &row.id == id && row.lifecycle == Lifecycle::Running)
+        {
+            true
+        } else {
+            self.notice(
+                Severity::Warning,
+                format!(
+                    "{} has no live writer · command not attempted; draft kept",
+                    self.agent_name(id)
+                ),
+            );
+            false
         }
-        self.queue(Work::Send(submission));
     }
 
     fn run_slash_command(
         &mut self,
-        mut submission: Submission,
+        submission: Submission,
         command: AgentCommand,
         arguments: &str,
     ) {
         let name = self.agent_name(&submission.id);
         match command.action {
-            CommandAction::NativePanel => self.begin_panel(submission.id, &command.name, arguments),
-            CommandAction::Prompt => {
-                submission.catalogued_prompt = true;
-                self.queue(Work::Send(submission));
+            CommandAction::NativePanel => {
+                if self.composer_owns_input() {
+                    self.begin_panel(submission.id, &command.name, arguments);
+                }
             }
+            CommandAction::Prompt => unreachable!("a catalog prompt needs Send admission"),
             CommandAction::AttachOnly => {
                 self.notice(
                     Severity::Warning,
                     format!(
-                        "Pi command `/{}` needs Pi's TUI; attach with `space a a`",
-                        command.name
+                        "Pi command `/{}` needs Pi's TUI.{}",
+                        command.name,
+                        self.attach_command_hint()
                     ),
                 );
                 self.dirty = true;
@@ -1673,6 +1765,7 @@ impl App {
                 } else {
                     self.queue_lifecycle(
                         Work::Configure {
+                            conversation_generation: self.conversation_generation(&submission.id),
                             id: submission.id,
                             model: None,
                             thinking: Some(arguments.to_owned()),
@@ -1692,8 +1785,7 @@ impl App {
                 };
                 self.queue_lifecycle(
                     Work::Control {
-                        conversation_generation: (!arguments.is_empty())
-                            .then(|| self.conversation_generation(&submission.id)),
+                        conversation_generation: Some(self.conversation_generation(&submission.id)),
                         id: submission.id,
                         action,
                         revision: submission.revision,
@@ -1720,10 +1812,10 @@ impl App {
                 };
                 self.queue_lifecycle(
                     Work::Control {
+                        conversation_generation: Some(self.conversation_generation(&submission.id)),
                         id: submission.id,
                         action,
                         revision: submission.revision,
-                        conversation_generation: None,
                     },
                     format!("Running /{} for {name}…", command.name),
                 );
@@ -1828,7 +1920,7 @@ impl App {
         let pending = PendingPicker {
             agent: agent.clone(),
             revision: self.editor_revision,
-            intent: PickerIntent::LeaderModel(self.leader_anchor()),
+            intent: PickerIntent::LeaderModel(Box::new(self.leader_anchor())),
         };
         if self.queue(Work::Models {
             id: agent,
@@ -1919,6 +2011,7 @@ impl App {
         let status = format!("Setting {} thinking to {level}…", self.agent_name(&id));
         self.queue_lifecycle(
             Work::Configure {
+                conversation_generation: self.conversation_generation(&id),
                 id,
                 model: None,
                 thinking: Some(level),
@@ -1947,10 +2040,8 @@ impl App {
         let commands = if self.project_prompt_root().is_some() {
             self.project_draft_commands()
         } else {
-            let id = self.selected.as_ref()?;
-            if !self.slash_catalog_supported(id) {
-                return None;
-            }
+            let scope = self.live_composer_address()?;
+            let id = scope.writer()?;
             let local = self.fresh_offered(id);
             let remote = self.commands.get(id);
             if !local && remote.is_none() {
@@ -2030,13 +2121,16 @@ impl App {
         }
         if !extend
             && name != "new"
-            && let Some(id) = self.selected.clone()
-            && self.commands.get(&id).is_some_and(|cs| {
-                cs.iter()
-                    .any(|c| c.name == name && c.action == CommandAction::NativePanel)
-            })
+            && name != "mcp"
+            && let Some(scope) = self.live_composer_address()
+            && let Some(id) = scope.writer()
+            && self
+                .catalog_command(id, &name)
+                .is_some_and(|c| c.action == CommandAction::NativePanel)
         {
-            self.begin_panel(id, &name, "");
+            if !matches!(scope, DraftScope::Topic(..)) || self.topic_command_writer_live(id) {
+                self.begin_panel(id.clone(), &name, "");
+            }
             return false;
         }
         let completed = format!("/{name}");
@@ -2058,14 +2152,19 @@ impl App {
         (self.focus == Focus::Input).then_some(&self.editor)
     }
 
-    fn completion_revision(&self) -> (Option<AgentId>, u64) {
+    fn completion_revision(&self) -> (Option<DraftScope>, u64) {
         if let Some((_, revision)) = self
             .project_repository_field_editor()
             .or_else(|| self.project_draft_editor())
         {
-            (self.project_prompt_root().cloned(), revision)
+            (
+                self.project_prompt_root()
+                    .cloned()
+                    .map(DraftScope::NewProject),
+                revision,
+            )
         } else {
-            (self.selected.clone(), self.editor_revision)
+            (self.live_composer_address(), self.editor_revision)
         }
     }
 
@@ -2106,13 +2205,9 @@ impl App {
             query.anchor(cwd, None);
             return Some((token, query));
         }
-        let selected = self.selected.as_ref()?;
+        let scope = self.live_composer_address()?;
+        let selected = scope.writer()?;
         let agent = self.agents.iter().find(|a| &a.id == selected)?;
-        if agent.lightweight_name_revision.is_some() {
-            // A created lightweight session has neither a visible path
-            // popup nor a checkout. Do not intercept Enter for hidden paths.
-            return None;
-        }
         // The director's tools resolve relative paths against its empty
         // private cwd, so it completes from the launch directory and gets
         // `~/` or absolute paths.
@@ -2123,11 +2218,12 @@ impl App {
             .filter(|_| agent.role == Role::Director);
         let cwd = launch.unwrap_or(&agent.cwd);
         let text = self.editor.text();
-        if self.slash_catalog_supported(selected) && is_slash_command_prefix(&text) {
+        if is_slash_command_prefix(&text) {
             return None;
         }
         // A recalled message is resent as it was until the owner edits it.
         if let Some((agent, pos)) = &self.history_pos
+            && matches!(scope, DraftScope::Chat(_))
             && agent == selected
             && self.history.get(agent).and_then(|h| h.get(*pos)) == Some(&text)
         {

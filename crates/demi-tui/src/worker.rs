@@ -132,6 +132,7 @@ pub(crate) enum Work {
     },
     Configure {
         id: AgentId,
+        conversation_generation: u32,
         model: Option<String>,
         thinking: Option<String>,
         revision: Option<u64>,
@@ -286,6 +287,7 @@ pub(crate) enum Receipt {
     Compacted {
         key: ReceiptId,
         id: AgentId,
+        generation: Option<u32>,
         result: OperationResult<CompactResult>,
     },
     TreeTarget {
@@ -514,11 +516,14 @@ impl Worker {
                     },
                     Work::Configure {
                         id,
+                        conversation_generation,
                         model,
                         thinking,
                         ..
                     } => Completion::Configured {
-                        result: run_operation(&mut failed, || host.configure(&id, model, thinking)),
+                        result: run_operation(&mut failed, || {
+                            host.configure(&id, model, thinking, Some(conversation_generation))
+                        }),
                         id,
                     },
                     Work::Models {
@@ -685,7 +690,12 @@ impl ReceiptTransport for NoReceiptTransport {
         panic!("unexpected send")
     }
 
-    fn compact(&self, _: AgentId, _: Option<String>) -> OperationResult<CompactResult> {
+    fn compact(
+        &self,
+        _: AgentId,
+        _: Option<String>,
+        _: Option<u32>,
+    ) -> OperationResult<CompactResult> {
         panic!("unexpected compact")
     }
 }
@@ -775,7 +785,12 @@ mod receipt_tests {
             unreachable!()
         }
 
-        fn compact(&self, _: AgentId, _: Option<String>) -> OperationResult<CompactResult> {
+        fn compact(
+            &self,
+            _: AgentId,
+            _: Option<String>,
+            _: Option<u32>,
+        ) -> OperationResult<CompactResult> {
             unreachable!()
         }
 

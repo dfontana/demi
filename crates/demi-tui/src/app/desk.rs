@@ -605,7 +605,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn desk_back(&mut self) {
+    pub(super) fn desk_back(&mut self) {
         if matches!(
             self.desk.page(),
             Some(Page::NewTopic(_) | Page::RenameTopic(_, _))

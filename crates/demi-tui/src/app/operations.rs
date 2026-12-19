@@ -349,6 +349,18 @@ impl App {
         }
     }
 
+    pub(super) fn attach_command_available(&self) -> bool {
+        self.agent_plan(AgentOperation::Attach, false).is_ok()
+    }
+
+    pub(super) fn attach_command_hint(&self) -> &'static str {
+        if self.attach_command_available() {
+            " Use Pi's TUI (Space a a)."
+        } else {
+            " Attach isn't available here."
+        }
+    }
+
     pub(super) fn agent_plan(
         &self,
         operation: AgentOperation,

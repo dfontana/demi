@@ -258,14 +258,14 @@ fn bare_deferred_thinking_cannot_start_another_query_behind_a_confirmation() {
 }
 
 #[test]
-fn submitted_thinking_argument_can_finish_once_while_viewing_inbox() {
+fn thinking_picker_completion_in_inbox_never_applies_the_draft() {
     let mut app = chat();
     let completion = request_thinking(&mut app);
     for ch in "high".chars() {
         press(&mut app, KeyCode::Char(ch));
     }
     press(&mut app, KeyCode::Enter);
-    assert!(screen(&mut app).contains("Will run if unchanged"));
+    assert!(app.notice_text().contains("press Enter again"));
     click_transcript(&mut app);
     press(&mut app, KeyCode::Char(' '));
     press(&mut app, KeyCode::Char('i'));
@@ -273,7 +273,6 @@ fn submitted_thinking_argument_can_finish_once_while_viewing_inbox() {
     app.complete(completion);
     assert_eq!(app.focus, Focus::Inbox);
     assert!(!screen(&mut app).contains("Choose thinking level"));
-    assert!(matches!(app.pending.take(), Some(Work::Configure {
-        id, model: None, thinking: Some(level), ..
-    }) if id == AgentId::from("agent") && level == "high"));
+    assert!(app.pending.is_none());
+    assert_eq!(app.editor.text(), "/thinking high");
 }

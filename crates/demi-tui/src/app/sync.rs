@@ -351,19 +351,8 @@ impl App {
         self.command_lane != CommandLane::Closed
     }
 
-    pub(super) fn slash_catalog_supported(&self, id: &AgentId) -> bool {
-        self.agents
-            .iter()
-            .find(|row| &row.id == id)
-            .is_none_or(|row| row.lightweight_name_revision.is_none())
-    }
-
     pub(super) fn request_catalog(&mut self) -> bool {
-        self.commands_due = self.command_worker_open()
-            && self
-                .selected
-                .as_ref()
-                .is_some_and(|id| self.slash_catalog_supported(id));
+        self.commands_due = self.command_worker_open() && self.live_composer_address().is_some();
         self.commands_due
     }
 
@@ -399,8 +388,9 @@ impl App {
 
     fn has_unloaded_catalog_popup(&self, id: &AgentId) -> bool {
         self.focus == Focus::Input
-            && self.selected.as_ref() == Some(id)
-            && self.slash_catalog_supported(id)
+            && self
+                .live_composer_address()
+                .is_some_and(|scope| scope.writer() == Some(id))
             && self.editor.is_inserting()
             && !self.commands.contains_key(id)
             && self
@@ -1300,7 +1290,15 @@ impl App {
         if let Some((id, revision)) = slash_draft {
             // Session controls consume at admission. Chat prompts always
             // keep their exact draft until a matching Send receipt.
-            self.clear_sent_draft(id, revision);
+            if let Some(super::desk::DraftScope::Topic(writer, topic)) =
+                self.live_composer_address()
+                && &writer == id
+                && self.bound_topic() == Some(&topic)
+            {
+                self.clear_topic_draft_after_send(&topic, revision);
+            } else {
+                self.clear_sent_draft(id, revision);
+            }
             self.popup.picker = None;
             self.reset_popup_choice();
             self.dirty = true;
@@ -1403,14 +1401,14 @@ impl App {
         {
             Some(work)
         } else if self.commands_due
-            && !self.project_prompt_page()
             && !self.panels.active()
-            && let Some(id) = self.selected.clone()
+            && let Some(id) = self
+                .live_composer_address()
+                .and_then(|scope| scope.writer().cloned())
         {
             self.commands_due = false;
             self.dirty |= self.command_errors.remove(&id).is_some();
-            self.slash_catalog_supported(&id)
-                .then_some(Work::Commands(id))
+            Some(Work::Commands(id))
         } else if self.transcript.hydrate_due
             && self
                 .selected
@@ -1630,16 +1628,11 @@ impl App {
         // Mutating Host calls are guarded in the worker and send their typed
         // receipt before retiring it. The owner-slot Models read can lose its
         // reply here, but cannot have applied a configuration change.
-        let deferred_picker_submit = if lane == CommandLane::Owner {
+        if lane == CommandLane::Owner {
             self.clear_mutation_progress();
             self.interrupt_during_attach = false;
-            self.popup
-                .pending_picker
-                .take()
-                .is_some_and(|picker| matches!(picker.intent, PickerIntent::Submit(_)))
-        } else {
-            false
-        };
+            self.popup.pending_picker = None;
+        }
         // These waits are owned by the command worker, not the editor or
         // the detached receipt lanes. Losing a read cannot submit the draft.
         self.commands_due = false;
@@ -1657,7 +1650,7 @@ impl App {
             );
         }
         self.chat_command_worker_closed();
-        if deferred_slash || deferred_picker_submit {
+        if deferred_slash {
             self.slash_submission_not_attempted("host worker stopped");
         }
         // Setup only constructs a job. Neither a queued setup nor a lost
@@ -1876,9 +1869,15 @@ impl App {
                     },
                 );
                 let target = id.clone();
+                let generation = epoch.map(|bound| bound.generation);
                 worker.spawn_receipt(
-                    move |transport| transport.compact(target, instructions),
-                    move |result| Receipt::Compacted { key, id, result },
+                    move |transport| transport.compact(target, instructions, generation),
+                    move |result| Receipt::Compacted {
+                        key,
+                        id,
+                        generation,
+                        result,
+                    },
                 )
             }
             Work::Tree(job) => {
@@ -2093,6 +2092,15 @@ impl App {
                         action: AgentControl::SetSessionName { .. },
                         result: Err(OperationError::Refused(reason)),
                     } => Some(("Name", id, reason)),
+                    Completion::Configured {
+                        id,
+                        result: Err(OperationError::Refused(reason)),
+                    } => Some(("Configure", id, reason)),
+                    Completion::Controlled {
+                        id,
+                        action: AgentControl::ExportHtml { .. },
+                        result: Err(OperationError::Refused(reason)),
+                    } => Some(("Export", id, reason)),
                     _ => None,
                 };
                 if let Some((verb, id, reason)) = refusal
@@ -2307,9 +2315,7 @@ impl App {
                         self.command_errors.remove(&id);
                         self.commands.insert(id.clone(), commands);
                         if let Some(submission) = deferred
-                            && self.selected.as_ref() == Some(&id)
-                            && self.editor_agent.as_ref() == Some(&id)
-                            && self.editor_revision == submission.revision
+                            && self.command_draft_current(&submission)
                         {
                             self.submit_input(submission);
                         }
@@ -2480,8 +2486,20 @@ impl App {
                     }
                 }
             }
-            Receipt::Compacted { key, id, result } => {
+            Receipt::Compacted {
+                key,
+                id,
+                generation,
+                result,
+            } => {
                 if !self.release_compaction(&id, CompactionOwner::Slash(key)) {
+                    // A reset clears the previous writer's progress slot. A
+                    // typed refusal can still explain why the action didn't run.
+                    if generation.is_some_and(|old| old < self.conversation_generation(&id))
+                        && let Err(error @ OperationError::Refused(_)) = result
+                    {
+                        self.mutation_error("compact", id, error, "");
+                    }
                     return;
                 }
                 self.dirty = true;
@@ -2722,10 +2740,6 @@ impl App {
             return;
         }
         let leader_scope = match pending.intent {
-            PickerIntent::Submit(submission) => {
-                self.submit_input(submission);
-                return;
-            }
             PickerIntent::LeaderModel(scope) if self.can_show_leader_model() => Some(scope),
             PickerIntent::LeaderModel(_) => return,
             _ if self.can_show_picker() => None,
@@ -2744,7 +2758,7 @@ impl App {
                     ..
                 } = &mut picker.target
                 {
-                    *scope = leader_scope.map(Box::new);
+                    *scope = leader_scope;
                 }
                 if picker.all_options.is_empty() {
                     match kind {
@@ -2789,9 +2803,12 @@ impl App {
         {
             self.root_selection.insert(root, previous.clone());
         }
-        self.request_catalog();
         // Retargeting ends this composer visit, even for an A → B → A round trip.
         self.dismiss_pickers();
+        self.popup.deferred_slash = None;
+        if topic.is_some() || self.bound_topic().is_some() {
+            self.dismiss_panel();
+        }
         if let Some(leader) = &mut self.leader {
             leader.stash_target = None;
         }
@@ -2825,6 +2842,7 @@ impl App {
             self.editor_revision = 0;
         }
         self.editor_agent = self.selected.clone();
+        self.request_catalog();
         if agent_changed {
             self.refresh_visible_desk_updates();
         }

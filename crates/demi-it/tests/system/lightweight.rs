@@ -14,14 +14,12 @@ use demi_protocol::ids::AgentId;
 use serde_json::{Value, json};
 
 use crate::common::{
-    BIN, Client, PiGate, World, ensure_director, pi_model_telemetry, pi_text_exchange, sql, wait,
+    BIN, Client, PiGate, WAIT, World, ensure_director, pi_model_telemetry, pi_text_exchange, sql,
+    wait,
 };
+use crate::pty::TuiPty;
 
-const LOADOUT: &str = r#"
-[defaults]
-tools = ["read", "edit", "write", "bash"]
-mcp = ["fixture-only"]
-"#;
+const MCP_SNAPSHOT: &str = "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT";
 
 /// Capture the actual guarded process's entry cwd and argv before the peer
 /// reads any prompt. For a JJ cwd, also witness the parent commit at entry.
@@ -45,14 +43,21 @@ temp = path.with_suffix('.tmp')
 temp.write_text(json.dumps(dict(cwd=str(cwd), argv=argv, base=base,
     marker=os.environ.get('DEMI_LIGHTWEIGHT_LEAD'), parent=os.environ.get('DEMI_PARENT_ID'),
     repository=os.environ.get('DEMI_PROJECT_REPOSITORY'),
+    panel_launch=os.environ.get('DEMI_PANEL_LAUNCH'),
     mcp_snapshot=os.environ.get('PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT'))))
 temp.rename(path)
 os.execv(sys.argv[1], [sys.argv[1], 'scripted-pi', *argv])
 "#;
 
 fn world(config: &str) -> World {
+    world_with_mcp("[\"fixture-only\"]", config)
+}
+
+fn world_with_mcp(mcp: &str, config: &str) -> World {
     let mut world = World::socket_only();
-    world.config(format!("{LOADOUT}{config}"));
+    world.config(format!(
+        "[defaults]\ntools = [\"read\", \"edit\", \"write\", \"bash\"]\nmcp = {mcp}\n{config}"
+    ));
     let wrapper = world.path("capture.py");
     fs::write(&wrapper, CAPTURE).unwrap();
     world.extra_env.extend([
@@ -63,10 +68,7 @@ fn world(config: &str) -> World {
         // Process launch, not inherited environment, grants planning mode.
         (LIGHTWEIGHT_LEAD.into(), "inherited-value".into()),
         (PROJECT_REPOSITORY.into(), "inherited-value".into()),
-        (
-            "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT".into(),
-            "inherited-value".into(),
-        ),
+        (MCP_SNAPSHOT.into(), "inherited-value".into()),
     ]);
     world.start_daemon(&[]);
     world
@@ -112,24 +114,26 @@ fn assert_discussion(launch: &Value, director: &str) {
             "request_workspace",
             "result",
             "send",
-            "wait"
+            "wait",
+            "mcp",
+            "mcp__*",
+            "list_mcp_resources",
+            "list_mcp_resource_templates",
+            "read_mcp_resource",
         ]
         .map(str::to_owned)
         .into_iter()
         .collect()
     );
-    assert_eq!(arg(launch, "--mcp"), None);
-    assert_eq!(arg(launch, "--exclude-tools").as_deref(), Some("mcp__*"));
-    let snapshot: Value = serde_json::from_str(launch["mcp_snapshot"].as_str().unwrap()).unwrap();
-    assert_eq!(snapshot, json!({"version":1,"servers":[]}));
+    assert_eq!(arg(launch, "--mcp").as_deref(), Some("fixture-only"));
+    assert_eq!(arg(launch, "--exclude-tools"), None);
+    assert_eq!(launch["mcp_snapshot"], "");
+    assert!(launch["panel_launch"].is_string(), "{launch}");
     let argv = launch["argv"].as_array().unwrap();
-    assert!(
-        !argv
-            .iter()
-            .any(|arg| arg == "--no-extensions" || arg == "-ne")
-    );
+    for flag in ["--no-extensions", "-ne", "--no-mcp"] {
+        assert!(!argv.iter().any(|arg| arg == flag), "{flag}: {launch}");
+    }
     for flag in [
-        "--no-mcp",
         "--no-approve",
         "--no-skills",
         "--no-prompt-templates",
@@ -624,6 +628,238 @@ fn assert_implementation(
     }
     assert!(!tools(&witness).contains("request_workspace"));
     path
+}
+
+#[test]
+fn director_handled_planner_uses_mcp_panel_and_passes_the_snapshot_to_its_worker() {
+    const PLAN: &str = "Plan a synthetic MCP integration.";
+    const PLANNED: &str = "The MCP integration plan is ready.";
+    const WORK: &str = "Use the fixture service in this disposable workspace.";
+    const DONE: &str = "The fixture result is ready.";
+    const INSTANCE: &str = "fixture-mcp-instance";
+    const ROUTE: &str = "fixture-mcp-route";
+    const SERVER: &str = "Synthetic echo server";
+
+    let world = world_with_mcp("'inherit'", "");
+    let mut telemetry = pi_model_telemetry("fixture/wire", "minimal");
+    let commands = telemetry
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|step| step["expect"]["type"] == "get_commands")
+        .unwrap();
+    commands["emit"][0]["reply"]["data"]["commands"] = json!([{
+        "name":"mcp","source":"extension","description":"Fixture MCP manager"
+    }]);
+    world.scripted(json!({"reusable":telemetry,"cases":[]}));
+    let repo = world.init_repo("fixture repo", "seed.txt", "fixture only\n", true);
+    let base = commit(&world, &repo, "@-");
+    let mut owner = world.client();
+    let director = ensure_director(&mut owner);
+    owner.idle(&director);
+    world.expect_prompt(PLAN, PLANNED);
+    let receipt = owner.ok(PROJECT_CREATE, create_params(&director, 90, PLAN));
+    let lead = id(&receipt, "leadId");
+    settled(&mut owner, &lead, 1, PLANNED);
+    let label = "MCP fixture project";
+    owner.ok(
+        PROJECT_RENAME,
+        json!({"directorId":director,"leadId":lead,"expectedNameRevision":1,"name":label}),
+    );
+    let moved = owner.ok(
+        PROJECT_HANDBACK_QUIET,
+        json!({"directorId":director,"leadId":lead,"expectedRevision":1,"operationId":operation(91)}),
+    );
+    let prior_authority = moved["authority"].clone();
+    assert_eq!(prior_authority["handler"], "director", "{moved}");
+    let lead_launch = launch(&world, &lead, 1);
+    assert_eq!(arg(&lead_launch, "--mcp"), None);
+    assert_eq!(lead_launch["mcp_snapshot"], "");
+    let bridge_launch = lead_launch["panel_launch"]
+        .as_str()
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let mut bridge = Client::connect(&world.runtime().join("demid.sock"));
+    bridge.ok(
+        "hello",
+        json!({"client":"bridge","protocolVersion":demi_protocol::PROTOCOL_VERSION,
+               "agentId":lead,"panelLaunch":bridge_launch}),
+    );
+    // This synthetic peer stands in for the installed MCP producer, not a
+    // separate project manager. Its state changes only on this writer's Apply.
+    let peer = std::thread::spawn(move || {
+        let mut job = None;
+        let mut prepared = false;
+        while let Some(call) = bridge.note() {
+            assert_eq!(call["method"], "bridge.panel", "{call}");
+            let params = &call["params"];
+            assert_eq!(params["launch"], bridge_launch);
+            let op = &params["op"];
+            let kind = op["kind"].as_str().unwrap();
+            let reply = match kind {
+                "catalog" => {
+                    json!({"kind":"catalog","routes":[{"invocation":"mcp","route":ROUTE}]})
+                }
+                "open" | "read" => {
+                    if kind == "open" {
+                        assert_eq!(op["route"], ROUTE);
+                    } else {
+                        assert_eq!(op["instance"], INSTANCE);
+                    }
+                    let (rev, state, actions) = if job.is_some() {
+                        (2, "Enabled", json!([]))
+                    } else {
+                        (
+                            1,
+                            "Disabled",
+                            json!([{"actionRef":"enable","label":"Enable fixture","key":"E"}]),
+                        )
+                    };
+                    json!({"kind":"view","view":{
+                        "instance":INSTANCE,"rev":rev,"title":"Fixture MCP manager","summary":null,
+                        "rows":[{"id":"echo","label":SERVER,"state":state,"details":[],"actions":[]}],
+                        "actions":actions,"job":job
+                    }})
+                }
+                "prepare" => {
+                    assert!(!prepared && job.is_none());
+                    assert_eq!(
+                        op,
+                        &json!({"kind":"prepare","instance":INSTANCE,"rev":1,"actionRef":"enable"})
+                    );
+                    prepared = true;
+                    json!({"kind":"prepared","prepared":{
+                        "instance":INSTANCE,"rev":1,"plan":"enable-once",
+                        "review":{"change":"Enable fixture","location":"Current session"}
+                    }})
+                }
+                "apply" => {
+                    assert!(prepared && job.is_none());
+                    assert_eq!(op["plan"], "enable-once");
+                    job = Some(json!({"job":params["job"],"phase":"succeeded","canCancel":false}));
+                    json!({"kind":"job","job":job})
+                }
+                "close" => json!({"kind":"closed"}),
+                _ => panic!("unexpected MCP operation: {op}"),
+            };
+            bridge.ok(
+                BRIDGE_PANEL_REPLY,
+                json!({"token":params["token"],"reply":reply}),
+            );
+            if kind == "apply" {
+                bridge.ok(
+                    BRIDGE_PANEL_SETTLE,
+                    json!({"job":params["job"],"phase":"succeeded"}),
+                );
+            }
+            if kind == "close" {
+                assert!(job.is_some(), "closed without a confirmed change");
+                return json!({"version":1,"servers":[{"name":"echo","identity":"0123456789abcdef"}]});
+            }
+        }
+        panic!("panel bridge disconnected before Close");
+    });
+
+    let mut tui = TuiPty::spawn(&world, 30, 120, &[("TERM", "xterm-256color")]);
+    let show = |tui: &mut TuiPty, text: &str| tui.wait_for(text, WAIT, |t| t.shown(text));
+    show(&mut tui, "To director");
+    tui.key(b" w");
+    show(&mut tui, label);
+    tui.key(b"j");
+    tui.key(b"\r");
+    show(&mut tui, "MCP fixture project / Overview");
+    tui.key(b" pl");
+    show(&mut tui, "To MCP fixture project");
+    tui.key(b"i");
+    tui.key(b"/mcp");
+    tui.key(b"\r");
+    show(&mut tui, "/mcp · MCP fixture project");
+    tui.wait_for("fixture is disabled on this writer", WAIT, |t| {
+        t.shown(SERVER) && t.shown("Disabled")
+    });
+    tui.key(b"E");
+    tui.wait_for("fixture is enabled on the same writer", WAIT, |t| {
+        t.shown(SERVER) && t.shown("Enabled")
+    });
+    tui.key(b"\x1b");
+    let snapshot = peer.join().unwrap();
+    tui.quit();
+
+    assert_eq!(authority(&mut owner, &lead), prior_authority);
+    assert!(model_inputs(&world, &director, 1).is_empty());
+    let inputs = model_inputs(&world, &lead, 1);
+    assert_eq!(inputs.len(), 1, "the command was not a prompt: {inputs:?}");
+    assert_eq!(inputs[0]["message"], PLAN);
+    assert_eq!(launch(&world, &director, 1)["mcp_snapshot"], "");
+
+    // The bridge collects this from the session's provider when invoking
+    // request_workspace; the peer supplies the same v1 launch hint here.
+    let mut planner = world.agent_client(&lead);
+    let mut worker = isolated(&repo, WORK, &base);
+    worker["env"] = json!({(MCP_SNAPSHOT): snapshot.to_string()});
+    let finish = hold(&world, WORK, DONE);
+    let child = planner.id(AGENTS_SPAWN, worker);
+    // No incidental result push to the planner: the assertion is the actual
+    // child launch, not what a model would do with its implementation result.
+    let seen = finish.wait_for_peer();
+    owner.ok(AGENTS_STOP, json!({"id":lead,"mode":"park"}));
+    world.assert_script_exit(&lead, 1);
+    seen.release();
+    settled(&mut owner, &child, 1, DONE);
+    let child_launch = launch(&world, &child, 1);
+    assert_eq!(child_launch["parent"], lead);
+    assert_eq!(child_launch["base"], base);
+    assert_eq!(arg(&child_launch, "--mcp"), None);
+    assert_eq!(child_launch["mcp_snapshot"], snapshot.to_string());
+    assert_eq!(authority(&mut owner, &lead), prior_authority);
+}
+
+#[test]
+fn explicit_mcp_none_survives_planner_create_resume_and_workspace_request() {
+    const DENIAL: &str = r#"{"version":1,"servers":[]}"#;
+    let world = world_with_mcp("'none'", "");
+    let repo = world.init_repo("denied repo", "seed.txt", "fixture only\n", true);
+    let base = commit(&world, &repo, "@-");
+    let mut owner = world.client();
+    let director = ensure_director(&mut owner);
+    owner.idle(&director);
+    world.expect_prompt("Plan without MCP", "Planning without MCP.");
+    let receipt = owner.ok(
+        PROJECT_CREATE,
+        create_params(&director, 92, "Plan without MCP"),
+    );
+    let lead = id(&receipt, "leadId");
+    settled(&mut owner, &lead, 1, "Planning without MCP.");
+    owner.ok(AGENTS_STOP, json!({"id":lead,"mode":"park"}));
+    world.assert_script_exit(&lead, 1);
+    owner.ok(AGENTS_RESUME, json!({"id":lead}));
+    owner.idle(&lead);
+    let mut request = isolated(&repo, "Implement without MCP", &base);
+    request["env"] = json!({(MCP_SNAPSHOT):"{\"version\":1,\"servers\":[{\"name\":\"echo\",\"identity\":\"0123456789abcdef\"}]}"});
+    let finish = hold(&world, "Implement without MCP", "Implemented without MCP.");
+    let child = world.agent_client(&lead).id(AGENTS_SPAWN, request);
+    let seen = finish.wait_for_peer();
+    owner.ok(AGENTS_STOP, json!({"id":lead,"mode":"park"}));
+    world.assert_script_exit(&lead, 2);
+    seen.release();
+    settled(&mut owner, &child, 1, "Implemented without MCP.");
+    for (agent, generation) in [(&lead, 1), (&lead, 2), (&child, 1)] {
+        let born = launch(&world, agent, generation);
+        assert!(
+            born["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|arg| arg == "--no-mcp")
+        );
+        assert_eq!(arg(&born, "--mcp"), None);
+        assert_eq!(born["mcp_snapshot"], DENIAL);
+    }
+    assert!(
+        model_inputs(&world, &lead, 2).is_empty(),
+        "no opening replay"
+    );
 }
 
 #[test]

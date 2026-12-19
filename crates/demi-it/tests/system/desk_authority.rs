@@ -485,7 +485,7 @@ fn mobile_project_toggle_reviews_pending_work_and_hands_back_without_extra_discl
     look(&mut tui);
     show(&mut tui, "Director handling");
     attempt_prompt(&mut tui, DRAFT);
-    show(&mut tui, "View only");
+    show(&mut tui, "Send unavailable");
     show(&mut tui, DRAFT);
     tui.key(ESC);
     tui.key(ESC);

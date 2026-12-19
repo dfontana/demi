@@ -83,6 +83,7 @@ struct Shown {
 }
 struct Sheet {
     id: AgentId,
+    address: super::desk::DraftScope,
     invocation: String,
     /// A slash-opened panel belongs to that draft; the menu opens the
     /// selected writer independently of the contents or revision of its draft.
@@ -106,6 +107,7 @@ struct Sheet {
     due: Instant,
     notice: String,
     blocked: bool,
+    attach_fallback: bool,
 }
 impl Sheet {
     fn possible_effect(&self) -> bool {
@@ -363,18 +365,18 @@ fn brief_label(text: &str, width: usize) -> String {
 
 impl App {
     /// Resolve only a native offer for the exact /mcp invocation on the
-    /// selected writer, without interpreting the draft or dispatching a slash
+    /// addressed writer, without interpreting the draft or dispatching a slash
     /// command. The daemon and bridge verify the offered route on this lane.
     pub(super) fn open_mcp_manager(&mut self) {
         if !self.popup_chat_available() {
             self.notice(Severity::Info, "Open a chat to inspect its MCP panel");
             return;
         }
-        let Some(row) = self
-            .selected
-            .as_ref()
-            .and_then(|id| self.agents.iter().find(|row| &row.id == id))
-        else {
+        let Some(row) = self.live_composer_address().and_then(|scope| {
+            self.agents
+                .iter()
+                .find(|row| Some(&row.id) == scope.writer())
+        }) else {
             self.notice(Severity::Info, "Select a chat first");
             return;
         };
@@ -441,10 +443,18 @@ impl App {
     }
 
     fn mount_panel(&mut self, id: AgentId, invocation: &str, menu_open: bool) {
+        let Some(address) = self
+            .live_composer_address()
+            .filter(|scope| scope.writer() == Some(&id))
+        else {
+            self.notice(Severity::Warning, "Composer changed; panel not opened");
+            return;
+        };
         self.begin_chat_popup();
         self.panels.generation = self.panels.generation.wrapping_add(1);
         self.panels.sheet = Some(Sheet {
             id,
+            address,
             invocation: invocation.into(),
             editor_rev: (!menu_open).then_some(self.editor_revision),
             menu_open,
@@ -470,6 +480,7 @@ impl App {
             due: Instant::now(),
             notice: "Opening native panel…".into(),
             blocked: false,
+            attach_fallback: false,
         });
     }
     pub(super) fn dismiss_panel(&mut self) {
@@ -512,7 +523,7 @@ impl App {
     }
     pub(super) fn check_panel_target(&mut self) {
         if self.panels.sheet.as_ref().is_some_and(|s| {
-            self.selected.as_ref() != Some(&s.id)
+            self.live_composer_address().as_ref() != Some(&s.address)
                 || s.editor_rev.is_some_and(|rev| self.editor_revision != rev)
                 || self
                     .agents
@@ -647,6 +658,7 @@ impl App {
                 } else {
                     s.notice = "No native /mcp route for this session.".into();
                     s.blocked = true;
+                    s.attach_fallback = true;
                 }
             }
             Ok(PanelReply::View { view }) => {
@@ -718,7 +730,7 @@ impl App {
                         PanelRefusal::Busy => "Writer or panel job busy",
                         PanelRefusal::Unknown => "Panel result unavailable",
                         PanelRefusal::Unavailable if s.menu_open => "Native /mcp route unavailable",
-                        PanelRefusal::Unavailable => "Panel unavailable; attach with space a a",
+                        PanelRefusal::Unavailable => "Native panel unavailable",
                         PanelRefusal::Invalid => "Invalid panel",
                         PanelRefusal::Unsupported => "Unsupported panel",
                     }
@@ -726,6 +738,8 @@ impl App {
                 s.layer = Layer::List;
                 s.next = None;
                 s.blocked = true;
+                s.attach_fallback =
+                    s.menu_open && !s.effect_possible && reason == PanelRefusal::Unavailable;
             }
             _ => {
                 s.effect_possible |= s.sent_apply;
@@ -734,7 +748,7 @@ impl App {
                 } else if s.menu_open {
                     "Native /mcp route unavailable"
                 } else {
-                    "Panel unavailable; close and reopen or attach"
+                    "Panel unavailable; close and reopen"
                 }
                 .into();
                 s.layer = Layer::List;
@@ -853,10 +867,20 @@ impl App {
     }
     pub(super) fn draw_panel(&mut self, f: &mut Frame<'_>, input: Rect, transcript_top: u16) {
         let width = usize::from(input.width);
-        let target_label = self.panels.sheet.as_ref().filter(|s| s.menu_open).map(|s| {
-            // Reserve title cells for list controls even with long names.
-            self.agent_label(&s.id, width.saturating_sub(22).max(4))
-        });
+        let attach_available = self.attach_command_available();
+        let target_label = self
+            .panels
+            .sheet
+            .as_ref()
+            .filter(|s| {
+                s.menu_open
+                    || s.invocation == "mcp"
+                    || matches!(s.address, super::desk::DraftScope::Topic(..))
+            })
+            .map(|s| {
+                // Reserve title cells for list controls even with long names.
+                self.agent_label(&s.id, width.saturating_sub(22).max(4))
+            });
         let Some(s) = self.panels.sheet.as_mut() else {
             return;
         };
@@ -1036,22 +1060,17 @@ impl App {
             }
         } else if lines.len() < height {
             use demi_render::wrap::wrap_line;
-            let attach_review = s.menu_open
-                && s.blocked
-                && self.link.connected
-                && self.agents.iter().any(|row| {
-                    row.id == s.id
-                        && row.harness == HarnessId::Pi
-                        && row.lifecycle == Lifecycle::Running
-                });
+            let attach_review = s.attach_fallback && attach_available;
             let compact = "Unavailable · Esc, Space a a";
             if attach_review && height <= 2 && compact.width() <= width {
                 lines.push(Line::styled(compact, theme::ATTENTION));
             } else {
-                lines.extend(wrap_line(
-                    Line::styled(s.notice.clone(), theme::MUTED),
-                    width,
-                ));
+                let notice = if s.attach_fallback && !attach_available {
+                    format!("{} Attach isn't available here.", s.notice)
+                } else {
+                    s.notice.clone()
+                };
+                lines.extend(wrap_line(Line::styled(notice, theme::MUTED), width));
             }
             if attach_review && height > 2 {
                 lines.extend(wrap_line(

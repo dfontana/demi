@@ -7,7 +7,10 @@ use demi_protocol::project::{
 };
 
 use super::*;
-use crate::app::{Picker, PickerOption, PickerTarget, text::slash_parts};
+use crate::app::{
+    Picker, PickerOption, PickerTarget,
+    text::{ComposerText, classify_input},
+};
 
 const READING_HINTS: &str = "Reading launch hints · choose again once ready";
 
@@ -28,8 +31,14 @@ impl OptionsRead {
 /// Reserve leading command-shaped tokens, including unknown commands. A
 /// slash-delimited absolute path is still a literal first prompt.
 pub(in crate::app) fn project_draft_slash(text: &str) -> Option<(&str, &str)> {
-    slash_parts(text.trim_start())
-        .filter(|(name, _)| !name.contains('/') || name.starts_with("skill:"))
+    match classify_input(text) {
+        ComposerText::Slash(name, arguments)
+            if !name.contains('/') || name.starts_with("skill:") =>
+        {
+            Some((name, arguments))
+        }
+        _ => None,
+    }
 }
 
 impl App {
@@ -214,6 +223,10 @@ impl App {
                 self.help = true;
                 self.dirty = true;
             }
+            "new" => self.project_draft_feedback(
+                Severity::Warning,
+                "/new is only available in owner General · draft kept",
+            ),
             _ => self.project_draft_feedback(
                 Severity::Warning,
                 "Command not run: no project session · for files, use @path",

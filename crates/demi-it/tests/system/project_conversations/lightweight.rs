@@ -230,7 +230,7 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
         t.inserting(LEAD_DRAFT)
     });
     tui.key(b"\r");
-    show(&mut tui, "View only");
+    show(&mut tui, "Send unavailable");
     show(&mut tui, LEAD_DRAFT);
     transcript_focus(&mut tui);
     tui.key(b" p");

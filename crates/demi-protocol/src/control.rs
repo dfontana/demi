@@ -70,6 +70,9 @@ pub struct CompactParams {
     /// Extra instructions for the summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Match the conversation that the owner addressed before touching its writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_generation: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -92,6 +95,9 @@ pub struct ConfigureParams {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
+    /// Match the conversation that the owner addressed before touching its writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_generation: Option<u32>,
 }
 
 /// The session's model and thinking level after `agents.configure` (the

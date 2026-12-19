@@ -1477,7 +1477,7 @@ fn late_panel_journey(open: &[u8], title: &str) {
         terminal.key(b"i");
     }
     terminal.key(b"\r");
-    wait_shown(&mut terminal, "Panel unavailable; attach with space a a");
+    wait_shown(&mut terminal, "Native panel unavailable");
     assert_eq!(peer.call_count("agents.commands"), catalogs);
     assert!(peer.sent().is_empty());
     terminal.key(pty::ESC);
@@ -4660,7 +4660,7 @@ fn agent_compact_shortcut_is_immediate_guarded_and_keeps_the_draft() {
     quit_case(&world, &mut terminal);
     assert_eq!(
         peer.params_for("agents.compact"),
-        vec![json!({"id":"w1","requireEligible":true})]
+        vec![json!({"id":"w1","conversationGeneration":0,"requireEligible":true})]
     );
     assert!(peer.sent().is_empty());
 }
@@ -5269,7 +5269,18 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
     terminal.send(b" ");
     let loaded = levels.wait_for_peer();
     terminal.send(b"high\r");
-    wait_shown(&mut terminal, "Will run if unchanged");
+    wait_shown(&mut terminal, "press Enter again after loading; draft kept");
+    loaded.release();
+    terminal.wait_for("the read finished without running the draft", WAIT, |t| {
+        t.shown("/thinking high") && !t.shown("Loading thinking levels")
+    });
+    assert!(
+        !fs::read_to_string(&worker_log)
+            .unwrap()
+            .contains("set_thinking_level")
+    );
+    terminal.key(b"\r");
+    let configured = configure.wait_for_peer();
 
     let click = |terminal: &mut TuiPty, text: &str| {
         let (x, y) = terminal
@@ -5286,8 +5297,6 @@ fn tui_kill_confirmation_waits_for_an_explicitly_submitted_thinking_command() {
     click(&mut terminal, TRANSCRIPT);
     terminal.send(b" ak");
     wait_shown(&mut terminal, KILL);
-    loaded.release();
-    let configured = configure.wait_for_peer();
 
     // This press must not consume the confirmation or be replayed when the
     // preceding explicit configure completes.
