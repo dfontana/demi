@@ -668,21 +668,18 @@ impl App {
             })
     }
 
-    pub(super) fn topic_overview_line(&self, lead: &AgentId) -> &'static str {
+    pub(super) fn overview_discussion_status(&self, lead: &AgentId) -> Option<&'static str> {
         if !self.project_accepts_director_discussion(lead) {
-            return "Discussion is in the lead chat";
+            return None;
         }
         if self.director_topics_available() {
             return self.director_topics_status(Some(lead));
         }
-        let Some(scope) = self.topic_scope_for(lead) else {
-            return "Project no longer registered";
-        };
+        let scope = self.topic_scope_for(lead)?;
         match self.desk.topics.lists.get(&scope) {
-            None => "Checking discussions…",
-            Some(Err(_)) => "Discussions unavailable · reopen to refresh",
-            Some(Ok(rows)) if rows.is_empty() => "No discussions yet",
-            _ => "Topics share the director’s session",
+            None => Some("Checking discussions…"),
+            Some(Err(_)) => Some("Discussions unavailable · reopen to refresh"),
+            Some(Ok(_)) => None,
         }
     }
 
@@ -1403,7 +1400,10 @@ impl App {
                 if let Some(lead) = topic.return_lead
                     && self.desk_verified_lead(&topic.director, &lead)
                 {
-                    self.open_project_overview(lead);
+                    self.load_desk_topics(&lead);
+                    let selected = (!self.is_local_director_topic(&topic.id))
+                        .then_some(RowId::Topic(topic.id));
+                    self.desk_open(Page::Overview(lead), selected, true);
                 } else {
                     let row = if self.is_local_director_topic(&topic.id) {
                         RowId::General(topic.director)

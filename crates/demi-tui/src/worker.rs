@@ -10,7 +10,7 @@ use std::sync::{
 };
 
 use demi_protocol::agent::Lifecycle;
-use demi_protocol::artifact::ArtifactListResult;
+use demi_protocol::artifact::{ArtifactListResult, ArtifactUnpublishResult};
 use demi_protocol::authority::{AuthorityFence, ProjectAuthorityResult, TransferReceipt};
 use demi_protocol::chat::{
     ChatStateParams, ChatStateV2, SetChatBlockSeenParams, SetChatPresentationParams,
@@ -29,6 +29,7 @@ use demi_protocol::project::{
     ProjectCreateParams, ProjectCreateStatusParams, ProjectCreated, ProjectRecoverHeldParams,
 };
 
+use crate::app::UnpublishPlan;
 use crate::app::{
     ActionJob, ActionOutput, BoardRead, BoardReadResult, DeskRead, DeskReadResult, DeskWrite,
     DeskWriteResult, ForegroundAction, Host, HostAction, OperationError, OperationResult,
@@ -66,6 +67,7 @@ pub(crate) enum Work {
     },
     DirectorRepos(u64),
     ArtifactsList(u64),
+    ArtifactUnpublish(Box<UnpublishPlan>),
     BoardRead {
         generation: u64,
         request: BoardRead,
@@ -170,6 +172,7 @@ pub(crate) enum Completion {
         result: OperationResult<SpawnResult>,
     },
     ArtifactsListed(u64, Result<ArtifactListResult, String>),
+    ArtifactUnpublished(Box<UnpublishPlan>, OperationResult<ArtifactUnpublishResult>),
     BoardRead {
         generation: u64,
         request: BoardRead,
@@ -369,6 +372,12 @@ impl Worker {
                     }
                     Work::ArtifactsList(generation) => {
                         Completion::ArtifactsListed(generation, host.artifacts_list())
+                    }
+                    Work::ArtifactUnpublish(plan) => {
+                        let result = run_operation(&mut failed, || {
+                            host.artifact_unpublish(plan.params.clone())
+                        });
+                        Completion::ArtifactUnpublished(plan, result)
                     }
                     Work::BoardRead {
                         generation,

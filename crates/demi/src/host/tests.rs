@@ -25,6 +25,87 @@ fn pre_dispatch_rejection_is_known_but_generic_daemon_refusal_is_not() {
 }
 
 #[test]
+fn artifact_unpublish_never_falls_back_or_retries_after_lost_reply() {
+    use demi_protocol::artifact::{ArtifactPublication, ArtifactUnpublishScope};
+
+    let tmp = socket_test_dir();
+    let paths = Paths {
+        runtime: tmp.path().join("rt"),
+        state: tmp.path().join("state"),
+        data: tmp.path().join("data"),
+        cache: tmp.path().join("cache"),
+    };
+    std::fs::create_dir(&paths.runtime).unwrap();
+    let listener = UnixListener::bind(paths.socket()).unwrap();
+    let peer = std::thread::spawn(move || {
+        for supports in [false, true] {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut frame = String::new();
+            assert!(reader.read_line(&mut frame).unwrap() > 0);
+            let hello: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(hello["method"], method::HELLO);
+            let mut capabilities = vec!["artifacts.v1"];
+            if supports {
+                capabilities.push(ARTIFACT_UNPUBLISH_CAPABILITY);
+            }
+            writeln!(socket, "{}", json!({"jsonrpc":"2.0", "id": hello["id"], "result": {
+                "daemonVersion":"fixture", "protocolVersion":PROTOCOL_VERSION, "capabilities": capabilities
+            }})).unwrap();
+            frame.clear();
+            let len = reader.read_line(&mut frame).unwrap();
+            if supports {
+                assert!(len > 0);
+                let request: Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(request["method"], method::ARTIFACTS_UNPUBLISH);
+                assert_eq!(
+                    request["params"],
+                    json!({
+                        "creator":"worker", "scope":"lead", "scope_kind":"subtree", "key":"review",
+                    "lineage":["worker", "lead", "root"],
+                        "publication":{"instance":"edition-instance", "edition":3}
+                    })
+                );
+                // A disconnect supplies no proof of removal or refusal.
+            } else {
+                assert_eq!(len, 0, "no legacy fallback RPC");
+            }
+        }
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    });
+    let params = ArtifactUnpublishParams {
+        creator: "worker".into(),
+        key: "review".into(),
+        scope: "lead".into(),
+        scope_kind: ArtifactUnpublishScope::Subtree,
+        lineage: ["worker", "lead", "root"]
+            .into_iter()
+            .map(AgentId::from)
+            .collect(),
+        publication: ArtifactPublication {
+            instance: "edition-instance".into(),
+            edition: 3,
+        },
+    };
+    let mut host = TuiHost::new(paths);
+    assert!(matches!(
+        host.artifact_unpublish(params.clone()),
+        Err(OperationError::NotAttempted(_))
+    ));
+    assert!(matches!(
+        host.artifact_unpublish(params),
+        Err(OperationError::Unconfirmed(_))
+    ));
+    peer.join().unwrap();
+}
+
+#[test]
 fn project_repository_transport_never_downgrades_a_bound_create() {
     use demi_tui::ReceiptTransport;
 

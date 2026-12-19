@@ -1594,79 +1594,70 @@ fn authority(app: &mut App, handler: ProjectHandler, revision: u64) {
 }
 
 #[test]
-fn set_aside_chord_updates_only_the_exact_local_filter() {
-    for (width, height) in [(40, 22), (54, 28)] {
-        let mut app = populated();
-        authority(&mut app, ProjectHandler::Director, 0);
-        app.paste("General draft");
-        app.open_project_desk();
-        app.desk.select(Some(RowId::Lead("lead-a".into())));
-        for ch in [' ', 'p', 's'] {
-            app.key(key(KeyCode::Char(ch)));
-        }
-        assert_eq!(app.desk.aside, HashSet::from(["lead-a".into()]));
-        assert_eq!(app.desk.page(), Some(&Page::Projects));
-        assert_eq!(app.desk.selected(), Some(&RowId::Aside));
-        let shown = paint(&mut app, width, height);
-        assert!(
-            shown.contains("Set aside") && shown.contains("hidden · Enter open"),
-            "{shown}"
-        );
-        app.key(KeyEvent::new_with_kind(
-            KeyCode::Char('s'),
-            KeyModifiers::NONE,
-            KeyEventKind::Repeat,
-        ));
-        assert_eq!(app.desk.aside.len(), 1);
-        assert_eq!(app.selected, Some("director".into()));
-        assert_eq!(app.editor.text(), "General draft");
-        assert!(app.pending.is_none(), "only the active list changed");
-    }
-}
-
-#[test]
-fn set_aside_leaves_desk_unchanged_when_a_deferred_slash_owns_input() {
+fn retired_set_aside_chords_do_not_change_desk_or_draft() {
     let mut app = populated();
     authority(&mut app, ProjectHandler::Director, 0);
+    app.paste("General draft");
     app.open_project_desk();
     app.desk.select(Some(RowId::Lead("lead-a".into())));
-    app.key(key(KeyCode::Char(' ')));
-    app.key(key(KeyCode::Char('p')));
-    app.popup.deferred_slash = Some(crate::app::Submission::new(
-        "director".into(),
-        "/pending".into(),
-        demi_protocol::daemon::SendMode::Auto,
-        app.editor_revision,
-    ));
-    app.key(key(KeyCode::Char('s')));
-    assert!(app.desk.aside.is_empty());
-    assert_eq!(app.desk.selected(), Some(&RowId::Lead("lead-a".into())));
-    assert!(app.popup.deferred_slash.is_some());
-}
+    let pages = app.desk.pages.clone();
+    let authorities = app
+        .agents
+        .iter()
+        .map(|row| row.project_authority.clone())
+        .collect::<Vec<_>>();
+    let lifecycles = app
+        .agents
+        .iter()
+        .map(|row| row.lifecycle.clone())
+        .collect::<Vec<_>>();
 
-#[test]
-fn set_aside_does_not_retarget_on_registry_or_desk_drift() {
-    use crate::worker::Feed;
-    use demi_protocol::daemon::Notification;
-    for drift in ["selection", "handler", "revision", "lagged"] {
-        let mut app = populated();
-        authority(&mut app, ProjectHandler::Director, 0);
-        app.open_project_desk();
-        app.desk.select(Some(RowId::Lead("lead-a".into())));
+    for suffix in ['s', 'f'] {
         app.key(key(KeyCode::Char(' ')));
         app.key(key(KeyCode::Char('p')));
-        assert!(paint(&mut app, 40, 22).contains("Set aside"));
-        let (tx, rx) = std::sync::mpsc::channel();
-        app.link.feed = Some(rx);
-        match drift {
-            "selection" => app.desk.select(Some(RowId::Lead("lead-b".into()))),
-            "handler" => authority(&mut app, ProjectHandler::Owner, 1),
-            "revision" => authority(&mut app, ProjectHandler::Director, 1),
-            _ => tx.send(Feed::Note(Notification::Lagged)).unwrap(),
-        }
-        app.key(key(KeyCode::Char('s')));
-        assert!(app.desk.aside.is_empty(), "{drift}");
-        assert!(app.pending.is_none(), "{drift}");
+        let menu = paint(&mut app, 80, 24);
+        assert!(menu.contains("Space p · Project"), "{menu}");
+        assert!(!menu.contains("Set aside"), "{menu}");
+        assert!(
+            crate::app::help::LeaderMenu::Project
+                .bindings()
+                .iter()
+                .all(|binding| !matches!(binding.key, 's' | 'f'))
+        );
+
+        app.key(key(KeyCode::Char(suffix)));
+        let hint = paint(&mut app, 80, 24);
+        assert!(
+            hint.contains(&format!("No command for p {suffix}")),
+            "{hint}"
+        );
+        assert_eq!(app.desk.pages, pages, "{suffix}");
+        assert!(matches!(
+            app.leader.as_ref().map(|leader| leader.menu),
+            Some(crate::app::help::LeaderMenu::Project)
+        ));
+        assert_eq!(app.selected, Some("director".into()));
+        assert_eq!(app.editor.text(), "General draft");
+        assert!(app.pending.is_none(), "{suffix}");
+        assert_eq!(
+            app.agents
+                .iter()
+                .map(|row| row.project_authority.clone())
+                .collect::<Vec<_>>(),
+            authorities,
+            "{suffix}"
+        );
+        assert_eq!(
+            app.agents
+                .iter()
+                .map(|row| row.lifecycle.clone())
+                .collect::<Vec<_>>(),
+            lifecycles,
+            "{suffix}"
+        );
+        app.key(key(KeyCode::Esc));
+        assert!(app.leader.is_none());
+        assert_eq!(app.desk.pages, pages, "Escape must retain navigation");
     }
 }
 
@@ -1709,19 +1700,22 @@ fn project_rows_show_question_and_lifecycle_without_treating_draft_or_new_as_glo
         assert!(!view.contains("private-native") && !view.contains("not-a-desk-preview"));
         assert!(!view.contains("New · Proj") && !view.contains("New · lead-a"));
     }
-    assert_eq!(app.desk_label(&"lead-b".into()).unwrap().1, "stopped");
     app.key(key(KeyCode::Enter));
     let view = paint(&mut app, 54, 28);
     assert!(
-        view.contains("Discuss with director") && view.contains("lead-a · lead chat"),
+        view.contains("lead-a · lead chat") && !view.contains("Discuss with director"),
         "{view}"
     );
     assert!(view.contains(question) && !view.contains("New · lead-a"));
+    assert_eq!(app.desk.selected(), Some(&RowId::Chat("lead-a".into())));
+    for _ in 0..2 {
+        app.key(key(KeyCode::Down));
+        paint(&mut app, 54, 28);
+    }
     assert_eq!(
         app.desk.selected(),
         Some(&RowId::Decision("exact-question".into()))
     );
-    app.key(key(KeyCode::Enter));
     app.key(key(KeyCode::Enter));
     assert_eq!(app.inbox_detail_id(), Some(&"exact-question".into()));
     assert!(app.pending.is_none());
@@ -1802,21 +1796,17 @@ fn phone_desk_update_never_replaces_current_worker_activity_with_old_success() {
 }
 
 #[test]
-fn wheel_steps_short_overview_chooser_and_aside_lists_without_opening() {
+fn wheel_steps_short_overview_and_chooser_without_opening() {
     let left = MouseButton::Left;
     for (page, next) in [
         (
             Page::Overview("lead-a".into()),
-            RowId::Topic("second".into()),
+            RowId::Chat("worker".into()),
         ),
-        (Page::ChooseCommand, RowId::Lead("lead-b".into())),
-        (Page::Aside, RowId::Lead("lead-b".into())),
+        (Page::ChooseCommand, RowId::Lead("lead-a".into())),
     ] {
         let mut app = populated();
         app.paste("Keep this draft");
-        if page == Page::Aside {
-            app.desk.aside.extend(["lead-a".into(), "lead-b".into()]);
-        }
         app.desk_open(page.clone(), None, false);
         let first = topic("first");
         app.desk_topics_loaded(first.scope.clone(), Ok(vec![first, topic("second")]));
@@ -1842,10 +1832,6 @@ fn wheel_steps_short_overview_chooser_and_aside_lists_without_opening() {
         assert!(app.desk.selection_visible);
         assert!(!app.has_explicit_project_scope());
         assert!(app.topic_id().is_none());
-        assert_eq!(
-            app.desk.aside.len(),
-            if page == Page::Aside { 2 } else { 0 }
-        );
         assert_eq!(app.selected, Some("director".into()));
         assert_eq!(app.editor.text(), "Keep this draft");
         assert!(app.pending.is_none());
@@ -1962,6 +1948,7 @@ fn regular_project_overview_help_leaves_handler_commands_in_space() {
             "Space p h",
             "Space p c",
             "View the lead chat",
+            "Discuss with",
             "New discussion",
             "Rename",
             label,
@@ -1975,8 +1962,33 @@ fn regular_project_overview_help_leaves_handler_commands_in_space() {
             view.contains("Space p · Project") && view.contains(&format!("h  {label}")),
             "{view}"
         );
+        assert!(view.contains("n  Discuss with director"), "{view}");
         assert!(app.pending.is_none());
     }
+}
+
+#[test]
+fn discussion_command_names_the_actual_director_at_phone_width() {
+    let mut app = populated();
+    app.agents
+        .iter_mut()
+        .find(|row| row.id == "director".into())
+        .unwrap()
+        .name = "Workshop 西".into();
+    app.open_project_desk();
+    app.open_project_overview("lead-a".into());
+    app.key(key(KeyCode::Char(' ')));
+    app.key(key(KeyCode::Char('p')));
+    for (width, height) in [(40, 22), (54, 28), (120, 24)] {
+        let view = paint(&mut app, width, height);
+        assert!(
+            view.contains("n  Discuss with Workshop 西"),
+            "{width}x{height}: {view}"
+        );
+        assert!(!view.contains("n  New discussion"), "{view}");
+    }
+    assert_eq!(app.selected, Some("director".into()));
+    assert!(app.pending.is_none());
 }
 
 #[test]

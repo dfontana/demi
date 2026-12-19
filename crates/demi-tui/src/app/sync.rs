@@ -157,6 +157,10 @@ impl App {
                 let text = format!("Answering {}’s request…", name(agent));
                 (ProgressOwner::Answer(agent.clone(), id.clone()), text)
             }
+            Work::ArtifactUnpublish(plan) => (
+                ProgressOwner::Pane,
+                format!("Unpublishing {}’s artifact…", name(&plan.params.creator)),
+            ),
             Work::DirectorFresh { params, .. } => (
                 ProgressOwner::Pane,
                 format!("Starting a fresh conversation with {}…", params.name),
@@ -1594,6 +1598,10 @@ impl App {
                             request,
                             Err(OperationError::NotAttempted(reason.into())),
                         ),
+                        Work::ArtifactUnpublish(plan) => self.artifact_unpublished(
+                            *plan,
+                            Err(OperationError::NotAttempted(reason.into())),
+                        ),
                         Work::ArtifactsList(generation) => {
                             self.artifacts
                                 .complete(generation, Err("Host worker unavailable".into()));
@@ -2164,6 +2172,9 @@ impl App {
                         format!("Creation was not confirmed: {error}. Inspect your director threads before creating {requested_name} again. Demi did not retry."),
                     ),
                 }
+            }
+            Completion::ArtifactUnpublished(plan, result) => {
+                self.artifact_unpublished(*plan, result)
             }
             Completion::ArtifactsListed(generation, result) => {
                 if self.check_artifacts_target() {

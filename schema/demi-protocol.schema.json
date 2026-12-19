@@ -5709,6 +5709,17 @@
             "string",
             "null"
           ]
+        },
+        "publication": {
+          "description": "Present only in ready catalog reads by the owner TUI.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ArtifactPublication"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -5717,6 +5728,24 @@
         "title",
         "entry",
         "updated_at_ms"
+      ]
+    },
+    "ArtifactPublication": {
+      "description": "Not a review link or authorization: identifies one committed edition.",
+      "type": "object",
+      "properties": {
+        "instance": {
+          "type": "string"
+        },
+        "edition": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "instance",
+        "edition"
       ]
     },
     "ArtifactListParams": {

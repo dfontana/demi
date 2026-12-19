@@ -1,7 +1,8 @@
 {
+  "historical": true,
   "title": "Set aside · 1",
-  "caption": "Cedar left the main list. Kit is still working. The chat remains findable under Set aside, and the work count is unchanged.",
-  "note": "This is TUI-local visibility. Use Space p f for Set aside, then Enter to bring the exact project back. Work and handling continue. A new owner request can surface an otherwise filtered project.",
+  "caption": "Historical v0.1.1 illustration only. These controls are retired and are not current navigation or instructions; this hand-edited grid is not a release capture.",
+  "note": "Retained as a read-only source-history record for the v0.1.1 Set aside and Set aside list controls. The static reference disables its old controls and local links; use current Project Desk navigation instead.",
   "pair": "",
   "actions": [
     [

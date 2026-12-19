@@ -543,7 +543,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            artifacts.receipt(item.clone()).url.unwrap(),
+            artifacts.receipt(item.clone(), None).url.unwrap(),
             format!("http://{authority}{shell}")
         );
         let live = Arc::new(AtomicBool::new(true));

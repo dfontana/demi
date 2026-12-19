@@ -102,8 +102,6 @@ pub(super) enum LeaderAction {
     Repository,
     ToggleHandler,
     CheckHandler,
-    SetAside,
-    SetAsideList,
     Artifacts,
     Review,
     Workspace,
@@ -118,7 +116,6 @@ impl LeaderAction {
         matches!(
             self,
             Self::Quit
-                | Self::SetAside
                 | Self::Agent(
                     AgentAction::Attach
                         | AgentAction::Resume
@@ -210,8 +207,6 @@ impl LeaderMenu {
             B::new('r', Action::RenameOverview, "Rename"),
             B::new('h', Action::ToggleHandler, "Project handler"),
             B::new('c', Action::CheckHandler, "Handler status"),
-            B::new('s', Action::SetAside, "Set aside"),
-            B::new('f', Action::SetAsideList, "Set aside list"),
             B::new('a', Action::Artifacts, "Artifacts"),
             B::new('e', Action::Review, "External review"),
             B::new('w', Action::Workspace, "Workspace"),
@@ -299,6 +294,15 @@ impl App {
         if matches!(self.focus, Focus::Board | Focus::Artifacts) {
             return self.help_context().0.into();
         }
+        if menu == LeaderMenu::Project
+            && let Some(root) = self.desk_general_command_target()
+        {
+            let prefix = "General · ";
+            return format!(
+                "{prefix}{}",
+                self.key_agent_label(&root, width.saturating_sub(prefix.chars().count()))
+            );
+        }
         let desk = self
             .key_desk_scope()
             .map(|(_, label)| board::safe_inline(&label));
@@ -336,6 +340,11 @@ impl App {
             return;
         };
         let menu = leader.menu;
+        let title = if menu == LeaderMenu::Project && self.desk_general_command_target().is_some() {
+            "Space p · General"
+        } else {
+            menu.title()
+        };
         let width = usize::from(area.width);
         if width == 0 || area.height < 3 {
             return;
@@ -372,6 +381,12 @@ impl App {
             if let Some(hint) = &leader.hint {
                 lines.push(Line::styled(hint.clone(), theme::ATTENTION));
             }
+            // A named recipient should get a full row when the command and
+            // name do not fit a narrow menu column.
+            let discussion_fits_column = bindings
+                .iter()
+                .find(|b| b.action == LeaderAction::NewTopic)
+                .is_none_or(|&b| self.leader_binding_line(b).width() <= width.div_ceil(2));
             let narrow_columns = if matches!(
                 leader.anchor.overview_rename,
                 Some(OverviewRename::Discussion(..))
@@ -397,8 +412,9 @@ impl App {
                     width,
                     |b| self.leader_binding_line(b),
                 );
-            } else if (width >= 64 && bindings.len() >= 5)
-                || (width >= narrow_columns && bindings.len() >= 8)
+            } else if discussion_fits_column
+                && ((width >= 64 && bindings.len() >= 5)
+                    || (width >= narrow_columns && bindings.len() >= 8))
             {
                 let (left, right) = bindings.split_at(bindings.len().div_ceil(2));
                 extend_columns(&mut lines, left, right, width, |b| {
@@ -428,12 +444,8 @@ impl App {
             height: height_room,
             ..area
         };
-        let label_width = width.saturating_sub(menu.title().chars().count() + 2);
-        let heading = panel_heading(
-            menu.title(),
-            self.leader_scope_label(menu, label_width),
-            width,
-        );
+        let label_width = width.saturating_sub(title.chars().count() + 2);
+        let heading = panel_heading(title, self.leader_scope_label(menu, label_width), width);
         let used = draw_leader_panel(frame, region, heading, lines, footer, leader.scroll);
         self.hit_rects.leader = used.1;
         if let Some(leader) = &mut self.leader {
@@ -448,6 +460,16 @@ impl App {
         let label = match binding.action {
             A::Latest if self.topic_id().is_some() => "Jump to latest in topic".into(),
             A::ToggleActivity if self.chat_all_activity() => "Show Quiet".into(),
+            A::NewTopic => self
+                .desk_project_target()
+                .and_then(|lead| self.director_root_for(&lead))
+                .map_or_else(
+                    || binding.label.to_owned(),
+                    |director| format!("Discuss with {}", self.key_agent_label(&director, 24)),
+                ),
+            A::Artifacts if self.key_general_artifacts_target().is_some() => {
+                binding.label.to_owned()
+            }
             A::Artifacts if self.key_artifacts_target() != self.key_project_target() => {
                 self.key_artifacts_target().map_or_else(
                     || binding.label.to_owned(),
@@ -549,6 +571,16 @@ impl App {
                     ("j k", "Select a row"),
                     ("Enter", "Open the selected row"),
                     ("Esc", "Back to Desk"),
+                ],
+            );
+        }
+        if self.choosing_command_target() {
+            return (
+                "Choose target",
+                &[
+                    ("j k", "Select a target"),
+                    ("Enter", "Open target actions"),
+                    ("Esc", "Back"),
                 ],
             );
         }
@@ -682,6 +714,8 @@ impl App {
                 "Artifacts",
                 &[
                     ("j k", "Select or scroll"),
+                    ("Enter/y", "Copy review URL"),
+                    ("u", "Review Unpublish (when available)"),
                     ("Ctrl+r", "Refresh"),
                     ("Esc", "Back"),
                 ],

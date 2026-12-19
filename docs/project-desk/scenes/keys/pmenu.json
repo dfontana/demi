@@ -1,7 +1,8 @@
 {
+  "working_tree": true,
   "title": "Project",
-  "caption": "These are Project commands in a regular project chat. Complete Space p h to take over, or Space p c to read Handler status. Set aside changes visibility only.",
-  "note": "A clean Take over is immediate. A real request opens a separate review; accepting changes only the handler. Workspace and review are depicted separately from the implementation worker’s chat; this regular-project menu does not select that worker.",
+  "caption": "These are current Project commands in a regular project chat. Space p a lists artifacts for this exact selected project; use the exact implementation worker chat for its own subtree.",
+  "note": "A clean Take over is immediate. A real request opens a separate review; accepting changes only the handler. Workspace and review are depicted separately from the implementation worker’s chat; this regular-project menu does not select that worker. All displayed names and publication rows are illustrative, not live owner state.",
   "actions": [
     [
       "l",
@@ -10,7 +11,7 @@
     ],
     [
       "n",
-      "New discussion",
+      "Discuss with Demi",
       "newtopic"
     ],
     [
@@ -22,16 +23,6 @@
       "c",
       "Handler status",
       "handlerstatus"
-    ],
-    [
-      "Example",
-      "Compare Set aside on Cedar",
-      "xhidden"
-    ],
-    [
-      "f",
-      "Set aside list",
-      "xshelf"
     ],
     [
       "a",
@@ -63,10 +54,10 @@
     "54": [
       "{pine-bold}Project{}                                   {muted}Atlas · Mira{}",
       "{pine-bold:take}h{} Take over",
-      "{pine-bold:watch}l{} Look at lead             {pine-bold:xshelf}f{} Set aside list",
-      "{pine-bold:newtopic}n{} New discussion           {pine-bold:artifactsproject}a{} Artifacts",
+      "{pine-bold:watch}l{} Look at lead",
+      "{pine-bold:newtopic}n{} Discuss with Demi           {pine-bold:artifactsproject}a{} Artifacts",
       "{pine-bold:handlerstatus}c{} Handler status           {pine-bold}e{} External review",
-      "{pine-bold}s{} Set aside                {pine-bold}w{} Workspace",
+      "{pine-bold}w{} Workspace",
       "",
       "",
       "",
@@ -93,10 +84,10 @@
     "p": [
       "{pine-bold}Project{}                     {muted}Atlas · Mira{}",
       "{pine-bold:take}h{} Take over",
-      "{pine-bold:watch}l{} Look at lead      {pine-bold:xshelf}f{} Set aside list",
-      "{pine-bold:newtopic}n{} New discussion    {pine-bold:artifactsproject}a{} Artifacts",
+      "{pine-bold:watch}l{} Look at lead",
+      "{pine-bold:newtopic}n{} Discuss with Demi    {pine-bold:artifactsproject}a{} Artifacts",
       "{pine-bold:handlerstatus}c{} Handler status    {pine-bold}e{} External review",
-      "{pine-bold}s{} Set aside         {pine-bold}w{} Workspace",
+      "{pine-bold}w{} Workspace",
       "",
       "",
       "",
@@ -135,10 +126,10 @@
     "k": [
       "{pine-bold}Project{}                     {muted}Atlas · Mira{}",
       "{pine-bold:take}h{} Take over",
-      "{pine-bold:watch}l{} Look at lead      {pine-bold:xshelf}f{} Set aside list",
-      "{pine-bold:newtopic}n{} New discussion    {pine-bold:artifactsproject}a{} Artifacts",
+      "{pine-bold:watch}l{} Look at lead",
+      "{pine-bold:newtopic}n{} Discuss with Demi    {pine-bold:artifactsproject}a{} Artifacts",
       "{pine-bold:handlerstatus}c{} Handler status    {pine-bold}e{} External review",
-      "{pine-bold}s{} Set aside         {pine-bold}w{} Workspace",
+      "{pine-bold}w{} Workspace",
       "",
       "",
       "",
@@ -159,10 +150,10 @@
     "80": [
       "{pine-bold}Project{}                                                             {muted}Atlas · Mira{}",
       "{pine-bold:take}h{} Take over",
-      "{pine-bold:watch}l{} Look at lead                          {pine-bold:xshelf}f{} Set aside list",
-      "{pine-bold:newtopic}n{} New discussion                        {pine-bold:artifactsproject}a{} Artifacts",
+      "{pine-bold:watch}l{} Look at lead",
+      "{pine-bold:newtopic}n{} Discuss with Demi                        {pine-bold:artifactsproject}a{} Artifacts",
       "{pine-bold:handlerstatus}c{} Handler status                        {pine-bold}e{} External review",
-      "{pine-bold}s{} Set aside                             {pine-bold}w{} Workspace",
+      "{pine-bold}w{} Workspace",
       "",
       "",
       "",
@@ -185,10 +176,10 @@
     "120": [
       "{pine-bold}Project{}                                                                                                     {muted}Atlas · Mira{}",
       "{pine-bold:take}h{} Take over",
-      "{pine-bold:watch}l{} Look at lead                                              {pine-bold:xshelf}f{} Set aside list",
-      "{pine-bold:newtopic}n{} New discussion                                            {pine-bold:artifactsproject}a{} Artifacts",
+      "{pine-bold:watch}l{} Look at lead",
+      "{pine-bold:newtopic}n{} Discuss with Demi                                            {pine-bold:artifactsproject}a{} Artifacts",
       "{pine-bold:handlerstatus}c{} Handler status                                            {pine-bold}e{} External review",
-      "{pine-bold}s{} Set aside                                                 {pine-bold}w{} Workspace",
+      "{pine-bold}w{} Workspace",
       "",
       "",
       "",

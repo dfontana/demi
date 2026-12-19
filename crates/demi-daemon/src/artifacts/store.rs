@@ -12,6 +12,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use demi_protocol::artifact::{
+    ArtifactPublication, ArtifactUnpublishParams, ArtifactUnpublishResult,
+};
 use demi_protocol::ids::AgentId;
 use nix::NixPath;
 use nix::dir::Dir;
@@ -23,6 +26,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
 use super::preview::{Prepared, review_media_mime};
 use crate::cache::fs::{self as scoped_fs, Identity};
+use crate::registry::Registry;
 
 mod feedback;
 
@@ -466,6 +470,29 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(super) fn list_publications(
+        &self,
+        creator: Option<&AgentId>,
+    ) -> Result<Vec<(Item, Option<ArtifactPublication>)>> {
+        let db = self.db()?;
+        let mut stmt = db.prepare(
+            "SELECT i.creator, i.key, i.title, i.id, i.entry, i.updated_at_ms, r.notebook, r.edition
+             FROM items i LEFT JOIN review_editions r ON r.id = i.id
+             WHERE ?1 IS NULL OR i.creator = ?1
+             ORDER BY i.updated_at_ms DESC, i.id LIMIT ?2",
+        )?;
+        Ok(stmt
+            .query_map(params![creator.map(|a| &a.0), MAX_ITEMS], |row| {
+                let publication = row
+                    .get::<_, Option<String>>(6)?
+                    .zip(row.get::<_, Option<i64>>(7)?)
+                    .filter(|(instance, edition)| valid_notebook(instance) && *edition > 0)
+                    .map(|(instance, edition)| ArtifactPublication { instance, edition });
+                Ok((item_from_row(row)?, publication))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn item(&self, id: &str) -> Result<Option<Item>> {
         if !valid_id(id) {
             return Ok(None);
@@ -589,6 +616,44 @@ impl Store {
             "DELETE FROM items WHERE creator = ?1 AND key = ?2",
             params![&creator.0, key],
         )? != 0)
+    }
+
+    pub(super) fn unpublish(
+        &self,
+        registry: &Registry,
+        p: &ArtifactUnpublishParams,
+    ) -> Result<ArtifactUnpublishResult> {
+        use ArtifactUnpublishResult::{Removed, ScopeChanged, Stale};
+
+        if !valid_key(&p.key)
+            || !valid_notebook(&p.publication.instance)
+            || p.publication.edition <= 0
+        {
+            return Ok(Stale);
+        }
+        // Review reads also acquire the store lock before consulting the registry.
+        let db = self.db()?;
+        let deleted = registry
+            .with_artifact_lineage(p, || {
+                db.execute(
+                    "DELETE FROM items WHERE creator = ?1 AND key = ?2 AND EXISTS (
+                        SELECT 1 FROM review_editions r WHERE r.id = items.id
+                          AND r.notebook = ?3 AND r.edition = ?4
+                     )",
+                    params![
+                        &p.creator.0,
+                        &p.key,
+                        &p.publication.instance,
+                        p.publication.edition
+                    ],
+                )
+            })
+            .map_err(anyhow::Error::msg)?;
+        Ok(match deleted {
+            None => ScopeChanged,
+            Some(0) => Stale,
+            Some(_) => Removed,
+        })
     }
 
     pub(crate) fn reap(&self, creator: &AgentId) -> Result<StageCleanup> {

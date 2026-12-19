@@ -31,6 +31,9 @@ use crate::worker::{Work, Worker};
 
 #[cfg(test)]
 mod compact_tests;
+mod overview;
+#[cfg(test)]
+mod overview_tests;
 mod project_start;
 #[cfg(test)]
 mod project_tests;
@@ -56,12 +59,17 @@ enum Page {
     Overview(AgentId),
     Updates,
     Progress(AgentId, DeliveryId),
-    Aside,
     ChooseCommand,
     NewTopic(AgentId),
     RenameTopic(TopicId, String),
     NewProject,
     RenameProject(AgentId, u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommandTarget {
+    General(AgentId),
+    Project { root: AgentId, lead: AgentId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +79,6 @@ enum RowId {
     Chat(AgentId),
     FirstPrompt(AgentId),
     HeldRecovery(demi_protocol::project::ProjectRecoverHeldParams, bool),
-    Aside,
     Topic(TopicId),
     Decision(RequestId),
     Progress(AgentId, DeliveryId),
@@ -204,9 +211,8 @@ pub(super) struct Desk {
     root: Option<AgentId>,
     pages: Vec<(Page, Option<RowId>)>,
     return_focus: Option<Focus>,
-    chosen_for_command: Option<(AgentId, AgentId)>,
+    chosen_for_command: Option<CommandTarget>,
     expanded: HashSet<AgentId>,
-    aside: HashSet<AgentId>,
     scroll: usize,
     selection_visible: bool,
     hits: Vec<Hit>,
@@ -370,6 +376,10 @@ impl App {
         self.desk_is_open() && matches!(self.desk.page(), Some(Page::Overview(_)))
     }
 
+    pub(super) fn choosing_command_target(&self) -> bool {
+        self.desk_is_open() && matches!(self.desk.page(), Some(Page::ChooseCommand))
+    }
+
     pub(super) fn overview_rename_target(&self) -> Option<OverviewRename> {
         if !self.project_overview() {
             return None;
@@ -428,10 +438,15 @@ impl App {
                     _ => return None,
                 },
             }
-        } else if let Some((chosen_root, lead)) = &self.desk.chosen_for_command
-            && chosen_root == &root
-        {
-            lead.clone()
+        } else if let Some(target) = &self.desk.chosen_for_command {
+            match target {
+                CommandTarget::General(_) => return None,
+                CommandTarget::Project {
+                    root: chosen_root,
+                    lead,
+                } if chosen_root == &root => lead.clone(),
+                CommandTarget::Project { .. } => return None,
+            }
         } else if let Some(topic) = self.active_topic() {
             topic.lead.clone()?
         } else {
@@ -444,7 +459,25 @@ impl App {
         self.desk_context_target()
     }
 
+    pub(super) fn desk_general_command_target(&self) -> Option<AgentId> {
+        let Some(CommandTarget::General(root)) = &self.desk.chosen_for_command else {
+            return None;
+        };
+        let row = self.desk_row_agent(root)?;
+        (self.desk_root().as_ref() == Some(root)
+            && row.role == Role::Director
+            && self.director_root_for(root).as_ref() == Some(root))
+        .then(|| root.clone())
+    }
+
     pub(super) fn has_explicit_project_scope(&self) -> bool {
+        matches!(
+            self.desk.chosen_for_command.as_ref(),
+            Some(CommandTarget::Project { .. })
+        )
+    }
+
+    pub(super) fn has_explicit_command_target(&self) -> bool {
         self.desk.chosen_for_command.is_some()
     }
 
@@ -463,8 +496,7 @@ impl App {
                 Some(self.agent_name(lead))
             }
             Page::Updates => Some("Updates".into()),
-            Page::Aside => Some("Set aside".into()),
-            Page::ChooseCommand => Some("Choose project".into()),
+            Page::ChooseCommand => Some("Choose target".into()),
             Page::RenameTopic(_, _) => Some("Rename topic".into()),
             Page::NewProject => Some("New project".into()),
             Page::RenameProject(..) => Some("Rename project".into()),
@@ -472,6 +504,11 @@ impl App {
     }
 
     pub(super) fn desk_leader_scope(&self) -> Option<(String, String)> {
+        if let Some(root) = self.desk_general_command_target() {
+            let name = format!("General · {}", self.agent_name(&root));
+            let token = format!("general:{root}:{name:?}");
+            return Some((token, name));
+        }
         let lead = self.desk_context_target()?;
         let root = self.desk_root()?;
         let authority = self.desk_authority_token(&lead);
@@ -550,37 +587,6 @@ impl App {
         };
         self.refresh_desk_updates(&root);
         self.desk_open(Page::Updates, None, true);
-    }
-
-    pub(super) fn open_project_set_aside(&mut self) {
-        self.desk_open(Page::Aside, None, true);
-    }
-
-    pub(super) fn desk_aside_target(&self) -> Option<AgentId> {
-        if !self.desk_open_available() {
-            return None;
-        }
-        self.session_snapshot_ready().ok()?;
-        let root = self.desk_root()?;
-        let lead = self.desk_context_target()?; // already checked against the root
-        let authority = self.direct_ready_authority(&lead)?;
-        (authority.handler == ProjectHandler::Director && authority.director_id == root)
-            .then_some(lead)
-    }
-
-    pub(super) fn set_aside_project(&mut self) {
-        // The Leader rechecked the exact Desk scope and authority after
-        // draining push events. This only changes a local filter.
-        let Some(lead) = self.desk_aside_target() else {
-            return;
-        };
-        self.desk.aside.insert(lead.clone());
-        self.open_project_desk();
-        self.desk.select(Some(RowId::Aside));
-        self.notice(
-            Severity::Info,
-            format!("{} set aside · work continues", self.agent_name(&lead)),
-        );
     }
 
     pub(super) fn dismiss_project_desk(&mut self) {
@@ -679,22 +685,8 @@ impl App {
             })
     }
 
-    fn desk_is_filtered(&self, root: &AgentId, lead: &AgentId) -> bool {
-        self.desk.aside.contains(lead)
-            && !self.desk_pinned(lead)
-            && !self.desk_branch_needs_owner(root, lead)
-    }
-
     fn desk_agent_label(&self, id: &AgentId, width: usize) -> String {
         self.agent_label(id, width)
-    }
-
-    fn desk_label(&self, id: &AgentId) -> Option<(String, String)> {
-        let row = self.desk_row_agent(id)?;
-        Some((
-            self.desk_agent_label(id, 24),
-            safe_inline(&super::chat_details::session_status(row)),
-        ))
     }
 
     fn desk_project_rows(&self, page: &Page) -> Vec<Row> {
@@ -732,16 +724,13 @@ impl App {
             };
         };
         let choose = *page == Page::ChooseCommand;
-        let shelf = *page == Page::Aside;
-        let mut rows = Vec::new();
-        if !choose && !shelf {
-            rows.push(Row::new(
-                RowId::General(root.clone()),
-                "General",
-                self.agent_name(root),
-                "Owner and director conversation",
-            ));
-        }
+        // General is a target in the chooser as well as a chat in Desk.
+        let mut rows = vec![Row::new(
+            RowId::General(root.clone()),
+            "General",
+            self.agent_name(root),
+            "Owner and director conversation",
+        )];
         // chat_rows is parent-first in natural sibling order. Record the last
         // child on each *registered parent edge*, not the last row in a shared
         // workspace, so guides continue across intervening subtrees.
@@ -751,10 +740,9 @@ impl App {
             .filter_map(|member| Some((member.row.parent_id.as_ref()?, &member.row.id)))
             .collect();
         let mut branch = Vec::new();
-        let mut hidden = 0;
         for member in &tree {
             let row = member.row;
-            if member.root.is_none() && !shelf && !choose {
+            if member.root.is_none() && !choose {
                 rows.push(self.compact_chat_row(
                     row,
                     Vec::new(),
@@ -770,11 +758,8 @@ impl App {
             let Some(lead) = self.project_lead_for(root, &row.id) else {
                 continue;
             };
-            let filtered = self.desk_is_filtered(root, &lead);
             if row.id != lead {
                 if !choose
-                    && !shelf
-                    && !filtered
                     && self.desk.expanded.contains(&lead)
                     && let Some(parent) = &row.parent_id
                 {
@@ -793,14 +778,8 @@ impl App {
                 continue;
             }
             branch.clear();
-            if filtered {
-                hidden += 1;
-            }
-            if (shelf && !self.desk.aside.contains(&lead)) || (!choose && !shelf && filtered) {
-                continue;
-            }
             let name = self.desk_agent_label(&row.id, 24);
-            let disclosure = if choose || shelf {
+            let disclosure = if choose {
                 Disclosure::Hidden
             } else if !last_child.contains_key(&lead) {
                 Disclosure::Blank
@@ -899,21 +878,7 @@ impl App {
                     ),
             );
         }
-        let aside = self
-            .desk
-            .aside
-            .iter()
-            .filter(|id| self.desk_verified_lead(root, id))
-            .count();
-        if !shelf && !choose && aside > 0 {
-            rows.push(Row::new(
-                RowId::Aside,
-                "Set aside",
-                aside.to_string(),
-                format!("{hidden} hidden · Enter open · work runs"),
-            ));
-        }
-        if !choose && !shelf && self.director_topics_available() {
+        if !choose && self.director_topics_available() {
             rows.extend(self.director_topic_rows(None));
         }
         rows
@@ -1002,102 +967,8 @@ impl App {
 
     fn desk_rows(&self) -> Vec<Row> {
         match self.desk.page() {
-            Some(page @ (Page::Projects | Page::Aside | Page::ChooseCommand)) => {
-                self.desk_project_rows(page)
-            }
-            Some(Page::Overview(lead)) => {
-                let is_lightweight = self
-                    .desk_row_agent(lead)
-                    .is_some_and(|row| row.lightweight_name_revision.is_some());
-                let mut rows = if is_lightweight {
-                    Vec::new()
-                } else {
-                    self.desk_topic_rows(lead)
-                };
-                if !is_lightweight && let Some(root) = &self.desk.root {
-                    rows.extend(self.desk_requests(root, Some(lead)));
-                }
-                if let Some((name, state)) = self.desk_label(lead)
-                    && let Some(row) = self.desk_row_agent(lead)
-                {
-                    let location = super::workspace_header_label(row)
-                        .unwrap_or_else(|| compact_tail(&row.cwd.to_string_lossy(), 25));
-                    let mut context = self
-                        .lightweight_stage_label(lead)
-                        .map_or_else(|| safe_inline(&location), str::to_owned);
-                    if let Some(diff) = row.diffstat {
-                        context.push_str(&format!(" · +{} -{}", diff.added, diff.removed));
-                    }
-                    if self.desk_chat_draft_present(lead) {
-                        context.push_str(" · Draft held");
-                    }
-                    if row.held > 0 {
-                        context.push_str(&format!(" · {} held", row.held));
-                    }
-                    if self.project_history_incomplete(lead) {
-                        context.push_str(" · History incomplete");
-                    }
-                    rows.push(Row::new(
-                        RowId::Chat(lead.clone()),
-                        format!("{name} · lead chat"),
-                        state,
-                        context,
-                    ));
-                }
-                if is_lightweight {
-                    rows.extend(
-                        self.local_held_checks(lead)
-                            .map(|(params, status, number)| {
-                                Row::new(
-                                    RowId::HeldRecovery(params.clone(), false),
-                                    "Check held recovery",
-                                    number.map_or_else(
-                                        || "Read only".into(),
-                                        |n| format!("Check #{n}"),
-                                    ),
-                                    status,
-                                )
-                            }),
-                    );
-                    if let Some(params) = self.latest_recovered_input(lead) {
-                        rows.push(Row::new(
-                            RowId::HeldRecovery(params.clone(), true),
-                            "Recovered input",
-                            "Read only",
-                            "Latest confirmed recovery",
-                        ));
-                    }
-                    if let Some(root) = &self.desk.root {
-                        rows.extend(self.lightweight_workers(root, lead).map(|worker| {
-                            let name = self.desk_agent_label(&worker.id, 26);
-                            let location = super::workspace_header_label(worker)
-                                .unwrap_or_else(|| "Managed workspace".into());
-                            Row::new(
-                                RowId::Chat(worker.id.clone()),
-                                name,
-                                "Implementer",
-                                safe_inline(&location),
-                            )
-                        }));
-                        rows.extend(self.desk_requests(root, Some(lead)));
-                    }
-                    if self
-                        .desk
-                        .root
-                        .as_ref()
-                        .is_some_and(|root| self.project_first_prompt(root, lead).is_some())
-                    {
-                        rows.push(Row::new(
-                            RowId::FirstPrompt(lead.clone()),
-                            "First prompt",
-                            "Local copy",
-                            "Read only · this TUI",
-                        ));
-                    }
-                    rows.extend(self.desk_topic_rows(lead));
-                }
-                rows
-            }
+            Some(page @ (Page::Projects | Page::ChooseCommand)) => self.desk_project_rows(page),
+            Some(Page::Overview(lead)) => self.desk_overview_rows(lead),
             Some(Page::Updates) => self.desk_updates_rows(),
             _ => Vec::new(),
         }
@@ -1111,6 +982,16 @@ impl App {
             return;
         }
         match id {
+            RowId::General(root) if page == Page::ChooseCommand => {
+                let Some(current_root) = self.desk.root.clone().filter(|current| {
+                    current == &root && self.desk_root().as_ref() == Some(current)
+                }) else {
+                    return;
+                };
+                self.close_desk();
+                self.desk.chosen_for_command = Some(CommandTarget::General(current_root));
+                self.finish_project_command_target();
+            }
             RowId::General(id) | RowId::Chat(id) => self.desk_open_chat(id),
             RowId::FirstPrompt(lead) => self.open_project_first_prompt(&lead),
             RowId::HeldRecovery(params, historical) => {
@@ -1126,21 +1007,12 @@ impl App {
                     return;
                 };
                 self.close_desk();
-                self.desk.chosen_for_command = Some((root, lead));
+                self.desk.chosen_for_command = Some(CommandTarget::Project { root, lead });
                 self.finish_project_command_target();
-            }
-            RowId::Lead(lead) if page == Page::Aside => {
-                self.desk.aside.remove(&lead);
-                self.desk.select(None);
-                self.notice(
-                    Severity::Info,
-                    format!("{} restored to the Desk", self.agent_name(&lead)),
-                );
             }
             RowId::Lead(lead) => self.open_project_overview(lead),
             RowId::Progress(lead, id) => self.desk_open_progress_source(lead, id),
             RowId::Topic(id) => self.desk_activate_topic(&id),
-            RowId::Aside => self.open_project_set_aside(),
             RowId::Decision(id) => {
                 self.open_desk_decision(&id);
             }
@@ -1464,10 +1336,9 @@ impl App {
         let title = match &page {
             Page::Projects => "Project desk".to_owned(),
             Page::Overview(lead) => format!("{} / Overview", self.agent_name(lead)),
-            Page::Aside => "Desk / Set aside".to_owned(),
             Page::Updates => "Updates".to_owned(),
             Page::Progress(lead, _) => format!("Updates / {}", self.agent_name(lead)),
-            Page::ChooseCommand => "Choose project for commands".to_owned(),
+            Page::ChooseCommand => "Choose target for commands".to_owned(),
             Page::NewTopic(lead) => format!("{} / New discussion", self.agent_name(lead)),
             Page::RenameTopic(_, _) => "Rename discussion".into(),
             Page::NewProject => "New project".into(),
@@ -1504,7 +1375,6 @@ impl App {
                         .map(|root| self.desk_agent_label(root, 20)),
                 ),
                 Page::Overview(lead) => ("Project", Some(self.desk_handler(lead))),
-                Page::Aside => ("Work continues", None),
                 Page::Updates | Page::Progress(..) => (
                     "Project activity",
                     self.desk
@@ -1512,7 +1382,7 @@ impl App {
                         .as_ref()
                         .map(|root| self.desk_agent_label(root, 20)),
                 ),
-                Page::ChooseCommand => ("Only this director’s projects", None),
+                Page::ChooseCommand => ("General or this director’s projects", None),
                 Page::NewTopic(..) | Page::RenameTopic(..) => {
                     ("Discussion with the director", None)
                 }
@@ -1576,7 +1446,6 @@ impl App {
                 Page::Updates | Page::Progress(_, _) => {
                     self.draw_desk_update_footer(frame, area, &page, excerpt_painted);
                 }
-                Page::Aside => self.desk_line(frame, area, "Enter bring back", "", false, None),
                 Page::ChooseCommand => {
                     self.desk_line(frame, area, "Enter actions", "", false, None)
                 }
@@ -1670,55 +1539,11 @@ impl App {
                 None,
             );
         }
-        if let Page::Overview(lead) = page
-            && area.height > 4
-        {
-            if self.project_accepts_director_discussion(lead)
-                && let Some(root) = &self.desk.root
-            {
-                let recipient = self.desk_agent_label(root, 21);
-                self.desk_line(
-                    frame,
-                    take_rows(&mut area, 1),
-                    &format!("Discuss with {recipient}"),
-                    "",
-                    false,
-                    None,
-                );
-            }
-            self.desk_line(
-                frame,
-                take_rows(&mut area, 1),
-                self.topic_overview_line(lead),
-                "",
-                false,
-                None,
-            );
-            if let Some(repository) = self
-                .desk_row_agent(lead)
-                .and_then(|row| row.project_repository.as_deref())
-            {
-                let row = take_rows(&mut area, 1);
-                let label = "Repository · ";
-                let path = super::inbox::compact_tail(
-                    repository,
-                    usize::from(row.width).saturating_sub(label.width()),
-                );
-                draw_desk_note(
-                    frame,
-                    row,
-                    Line::from(vec![
-                        Span::styled(label, theme::ACCENT),
-                        Span::styled(path, theme::OWNER),
-                    ]),
-                );
-            }
-            if area.height >= 10 {
-                take_rows(&mut area, 1);
-            }
+        if let Page::Overview(lead) = page {
+            self.draw_overview_notes(frame, &mut area, lead);
         }
         let rows = self.desk_rows();
-        let compact_list = matches!(page, Page::Projects | Page::Aside | Page::ChooseCommand);
+        let compact_list = matches!(page, Page::Projects | Page::ChooseCommand);
         let index = match self.desk.selected() {
             Some(id) => rows.iter().position(|row| &row.id == id),
             None => {
@@ -1808,8 +1633,12 @@ impl App {
             if let Some(compact) = &row.compact {
                 self.draw_compact_desk_row(frame, head, row, compact, selected, capacity);
             } else {
-                let title = format!("{} {}", if selected { "›" } else { " " }, row.title);
-                let (line, _) = desk_columns(head.width, &title, &row.right, row.right_style);
+                let line = if let (Page::Overview(lead), RowId::Chat(agent)) = (page, &row.id) {
+                    self.overview_chat_line(head.width, lead, agent, row, selected)
+                } else {
+                    let title = format!("{} {}", if selected { "›" } else { " " }, row.title);
+                    desk_columns(head.width, &title, &row.right, row.right_style).0
+                };
                 draw_desk_note(
                     frame,
                     head,
@@ -1865,12 +1694,10 @@ impl App {
                 );
             }
         }
-        if rows.is_empty() && !area.is_empty() {
+        if rows.is_empty() && !area.is_empty() && !matches!(page, Page::Overview(_)) {
             let empty = match page {
                 Page::Updates => self.desk_updates_empty(),
-                Page::Aside => "No projects set aside.",
-                Page::ChooseCommand => "No verified projects for this director.",
-                Page::Overview(_) => "No discussions yet.",
+                Page::ChooseCommand => "Choose General or a verified project.",
                 _ => "No chats here yet.",
             };
             frame.render_widget(Paragraph::new(empty).style(theme::MUTED), area);
@@ -2083,7 +1910,7 @@ impl App {
     pub(super) fn desk_implementation_target(&self) -> Option<AgentId> {
         if self.desk_is_open()
             || self.active_topic().is_some()
-            || self.has_explicit_project_scope()
+            || self.has_explicit_command_target()
             || !self.has_addressed_chat()
         {
             return None;
@@ -2140,10 +1967,6 @@ impl App {
             || "unverified".into(),
             |a| format!("{}:{:?}", a.revision, a.handler),
         )
-    }
-    fn desk_pinned(&self, lead: &AgentId) -> bool {
-        self.direct_ready_authority(lead)
-            .is_none_or(|a| a.handler != ProjectHandler::Director)
     }
     fn open_desk_decision(&mut self, id: &RequestId) -> bool {
         self.open_request_by_id(id)

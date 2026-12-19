@@ -13,11 +13,6 @@
       "Demo",
       "Only workers",
       "xothers"
-    ],
-    [
-      "Demo",
-      "Set aside a chat",
-      "xhidden"
     ]
   ],
   "screens": {
@@ -33,7 +28,7 @@
       "   Atlas · Mira                        waiting on Q17 ",
       "   └ Vale                                        tool ",
       "   Beacon · Noor                                 idle ",
-      "{:xhidden}   Cedar · Kit                                   tool ",
+      "   Cedar · Kit                                   tool ",
       "",
       "{pine-bold}2 workers active",
       "Vale is reading the CSV fixture. Kit is running the CI",
@@ -62,7 +57,7 @@
       "   Atlas · Mira          waiting on Q17 ",
       "   └ Vale                          tool ",
       "   Beacon · Noor                   idle ",
-      "{:xhidden}   Cedar · Kit                     tool ",
+      "   Cedar · Kit                     tool ",
       "",
       "{pine-bold}2 workers active",
       "Vale is reading the CSV fixture. Kit is ",
@@ -104,7 +99,7 @@
       "   Atlas · Mira          waiting on Q17 ",
       "   └ Vale                          tool ",
       "   Beacon · Noor                   idle ",
-      "{:xhidden}   Cedar · Kit                     tool ",
+      "   Cedar · Kit                     tool ",
       "",
       "{pine-bold}2 workers active",
       "Vale is reading the CSV fixture. Kit is ",
@@ -129,7 +124,7 @@
       "   Atlas · Mira                                                  waiting on Q17 ",
       "   └ Vale                                                                  tool ",
       "   Beacon · Noor                                                           idle ",
-      "{:xhidden}   Cedar · Kit                                                             tool ",
+      "   Cedar · Kit                                                             tool ",
       "",
       "{pine-bold}2 workers active",
       "Vale is reading the CSV fixture. Kit is running the CI retry.                   ",
@@ -155,7 +150,7 @@
       "   Atlas · Mira                                                                                          waiting on Q17 ",
       "   └ Vale                                                                                                          tool ",
       "   Beacon · Noor                                                                                                   idle ",
-      "{:xhidden}   Cedar · Kit                                                                                                     tool ",
+      "   Cedar · Kit                                                                                                     tool ",
       "",
       "{pine-bold}2 workers active",
       "Vale is reading the CSV fixture. Kit is running the CI retry.                                                           ",

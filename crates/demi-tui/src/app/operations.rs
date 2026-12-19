@@ -285,6 +285,7 @@ impl ConfirmationKind {
             Self::Quit(_) => ReviewAccept::Letter('q', "quit TUI"),
             Self::Agent(plan) => plan.accept_action(),
             Self::Tree(job) => job.accept_action(),
+            Self::Artifact(_) => ReviewAccept::Enter("unpublish"),
         }
     }
 
@@ -568,6 +569,12 @@ impl App {
         self.dirty = true;
     }
 
+    pub(super) fn artifact_review_open(&self) -> bool {
+        self.quit_confirmation
+            .as_ref()
+            .is_some_and(|confirm| matches!(confirm.kind, ConfirmationKind::Artifact(_)))
+    }
+
     pub(super) fn refresh_confirmation(&mut self) {
         let Some(confirm) = &self.quit_confirmation else {
             return;
@@ -593,9 +600,12 @@ impl App {
                 self.agent_plan(plan.operation, false).as_ref() == Ok(plan)
             }
             ConfirmationKind::Tree(job) => self.tree_job_is_current(job),
+            ConfirmationKind::Artifact(plan) => self.unpublish_current(plan),
         };
         if !valid {
-            if matches!(confirm.kind.accept_action(), ReviewAccept::Letter(..)) {
+            if matches!(confirm.kind.accept_action(), ReviewAccept::Letter(..))
+                || matches!(confirm.kind, ConfirmationKind::Artifact(_))
+            {
                 let confirm = self.quit_confirmation.as_mut().expect("review present");
                 confirm.disarmed = Some(ReviewDisarmed::State);
                 confirm.clear_hits();
@@ -616,7 +626,10 @@ impl App {
         }
         self.refresh_confirmation();
         if let Some(confirm) = &mut self.quit_confirmation {
-            if confirm.kind.accept_action().disarms(key) {
+            let stray_text = matches!(confirm.kind, ConfirmationKind::Artifact(_))
+                && matches!(key.code, KeyCode::Char(ch) if !ch.is_control())
+                && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT);
+            if stray_text || confirm.kind.accept_action().disarms(key) {
                 // A phrase entered in the wrong pane may start a review.
                 // Don't let a later matching letter or the burst's tail escape it.
                 confirm.disarmed.get_or_insert(ReviewDisarmed::Input);
@@ -653,6 +666,11 @@ impl App {
             ConfirmationKind::Quit(_) => self.quit = true,
             ConfirmationKind::Tree(job) => self.queue_tree(job),
             ConfirmationKind::Agent(plan) => self.queue_agent_plan(plan),
+            ConfirmationKind::Artifact(plan) => {
+                if self.queue(Work::ArtifactUnpublish(plan)) {
+                    self.artifacts.fence_enter_after_unpublish = true;
+                }
+            }
         }
         self.dirty = true;
     }
@@ -697,6 +715,16 @@ impl App {
             );
             return false;
         }
+        if let Work::ArtifactUnpublish(plan) = work
+            && (!self.drain_feed() || !self.unpublish_current(plan))
+        {
+            self.clear_mutation_progress();
+            self.notice(
+                Severity::Warning,
+                "Artifact selection changed · Unpublish not attempted",
+            );
+            return false;
+        }
         self.allow_remove_dispatch(work)
     }
 
@@ -707,6 +735,7 @@ impl App {
             ConfirmationKind::Quit(plan) => plan.lines(width),
             ConfirmationKind::Agent(plan) => plan.text.clone(),
             ConfirmationKind::Tree(job) => job.review_lines(),
+            ConfirmationKind::Artifact(plan) => plan.review_lines(width),
         };
         if let Some(reason) = confirm.disarmed {
             button = Line::default();
@@ -717,7 +746,13 @@ impl App {
                 "Review"
             };
             text.push(Line::styled(reason.label(name), surface::CONSEQUENCE));
-        } else if self.mutation_pending() && !confirm.kind.can_accept_while_pending() {
+        } else if confirm.held_enter_hint {
+            text.push(Line::styled(
+                "Release Enter, then press it again.",
+                theme::MUTED,
+            ));
+        }
+        if self.mutation_pending() && !confirm.kind.can_accept_while_pending() {
             button = Line::default();
             text.push(Line::styled(
                 "Waiting for the current command.",
@@ -743,6 +778,7 @@ impl App {
             }
             ConfirmationKind::Agent(_) => ("Review held input", 2),
             ConfirmationKind::Tree(_) => ("One branch · eligible agents only", 2),
+            ConfirmationKind::Artifact(_) => ("One publication · cannot be undone", 5),
         };
         let cancel_button = surface::action("Esc", "Cancel", theme::MUTED);
         let accept_width = button.width();

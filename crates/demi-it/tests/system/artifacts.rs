@@ -64,7 +64,7 @@ fn publication(key: &str, title: &str, files: &[&str]) -> Value {
     json!({"key":key, "title":title, "entry":files[0], "files":files})
 }
 
-fn publish(world: &World, id: &str, key: &str, title: &str, files: &[&str]) -> Value {
+pub(super) fn publish(world: &World, id: &str, key: &str, title: &str, files: &[&str]) -> Value {
     // The fake Pi is offline, so the test supplies its bridge-side RPC.
     world
         .agent_client(id)
@@ -85,7 +85,7 @@ fn unpublish(world: &World, creator: &str, key: &str) {
     assert_eq!(result["removed"], true);
 }
 
-fn list(world: &World, creator: Option<&str>) -> Value {
+pub(super) fn list(world: &World, creator: Option<&str>) -> Value {
     let mut args = vec!["data", "artifacts", "ls", "--json"];
     if let Some(id) = creator {
         args.extend(["--creator", id]);
@@ -112,16 +112,18 @@ impl Shelf {
 
     pub(super) fn path<'a>(&self, url: &'a str) -> &'a str {
         let path = url.strip_prefix(&format!("http://{}", self.0)).unwrap();
-        assert!(
-            path.starts_with('/'),
-            "expected a loopback viewer URL: {url}"
-        );
+        assert!(path.starts_with('/'), "expected a loopback viewer URL");
         path
     }
 
     pub(super) fn get(&self, path: &str, status: u16) -> String {
         let (_, body) = self.request("GET", path, status);
-        String::from_utf8(body).unwrap()
+        String::from_utf8(body).unwrap_or_else(|_| panic!("invalid UTF-8 from loopback viewer"))
+    }
+
+    pub(super) fn post_json(&self, path: &str, status: u16, body: &Value) -> Vec<u8> {
+        self.exchange("POST", path, status, Some(&body.to_string()))
+            .1
     }
 
     fn request(&self, method: &str, path: &str, status: u16) -> (String, Vec<u8>) {
@@ -164,16 +166,25 @@ impl Shelf {
             .expect("HTTP response");
         let body = response.split_off(boundary + 4);
         response.truncate(boundary);
-        let head = String::from_utf8(response).unwrap();
+        let head = String::from_utf8(response)
+            .unwrap_or_else(|_| panic!("invalid UTF-8 in loopback viewer headers"));
+        // Paths, Location headers, and page bodies may contain live review URLs.
+        let route = match path.split('/').nth(1) {
+            Some("r") => "review",
+            Some("b") => "asset",
+            Some("a") => "annotation alias",
+            Some("v") => "annotation content",
+            Some("feedback") => "feedback",
+            _ => "other",
+        };
         assert_eq!(
             head.split_whitespace()
                 .nth(1)
-                .unwrap()
+                .expect("HTTP status")
                 .parse::<u16>()
-                .unwrap(),
+                .expect("numeric HTTP status"),
             status,
-            "{method} {path}: {head}\n{}",
-            String::from_utf8_lossy(&body)
+            "{method} {route} in loopback viewer"
         );
         (head, body)
     }
@@ -301,11 +312,7 @@ fn submitted_review_reaches_the_creator_once_as_a_follow_up() {
     let mut exchange = common::pi_text_exchange(&input, "Updated rollout.");
     exchange["expect"]["streamingBehavior"] = json!("followUp");
     world.expect_case("director", vec![exchange]);
-    let submit = |batch: &Value, status| {
-        shelf
-            .exchange("POST", &endpoint, status, Some(&batch.to_string()))
-            .1
-    };
+    let submit = |batch: &Value, status| shelf.post_json(&endpoint, status, batch);
     let receipt: Value = serde_json::from_slice(&submit(&payload, 200)).unwrap();
     assert_eq!(receipt["status"], "accepted");
     assert!(receipt["receipt"].as_str().is_some_and(|s| !s.is_empty()));
@@ -649,7 +656,13 @@ fn artifact_ntfy_config(shelf: &Shelf, server_url: &str, artifact_links: Option<
     )
 }
 
-fn stage_file(world: &World, id: &str, key: &str, name: &str, contents: &str) -> PathBuf {
+pub(super) fn stage_file(
+    world: &World,
+    id: &str,
+    key: &str,
+    name: &str,
+    contents: &str,
+) -> PathBuf {
     let stage = world
         .path("home/data/demi/artifacts/v1/stage")
         .join(id)

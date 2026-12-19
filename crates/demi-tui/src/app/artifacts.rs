@@ -1,8 +1,12 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use demi_protocol::agent::{AgentRow, Role};
-use demi_protocol::artifact::{ArtifactListResult, ArtifactReceipt, ArtifactStatus};
+use demi_protocol::artifact::{
+    ArtifactListResult, ArtifactReceipt, ArtifactStatus, ArtifactUnpublishParams,
+    ArtifactUnpublishResult, ArtifactUnpublishScope,
+};
 use demi_protocol::forest::Registration;
 use demi_protocol::ids::AgentId;
 use demi_render::theme;
@@ -11,8 +15,13 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use super::{
-    App, Focus, Link, board::safe_inline, feedback_layout::form_issue, message::Severity,
-    scroll_into_view, surface, tree::row_forest,
+    App, ConfirmationKind, Focus, Link, OperationError, OperationResult,
+    board::safe_inline,
+    feedback_layout::form_issue,
+    inbox::LEGACY_REVIEW_QUIET,
+    message::{RecoveryOrigin, Severity},
+    scroll_into_view, surface,
+    tree::row_forest,
 };
 use crate::worker::Work;
 
@@ -21,17 +30,29 @@ struct ArtifactScope {
     root: AgentId,
     parents: HashMap<AgentId, Option<AgentId>>,
     verified_subtree: bool,
+    general: bool,
 }
 
 impl ArtifactScope {
     fn from_rows(root: &AgentId, rows: &[AgentRow]) -> Option<Self> {
+        Self::build(root, rows, false)
+    }
+
+    fn build(root: &AgentId, rows: &[AgentRow], general: bool) -> Option<Self> {
         let forest = row_forest(rows);
         let selected = &rows[forest.lookup(root).unique()?];
+        if general && (selected.role != Role::Director || selected.parent_id.is_some()) {
+            return None;
+        }
         let mut scope = Self {
             root: root.clone(),
             parents: HashMap::from([(root.clone(), selected.parent_id.clone())]),
             verified_subtree: false,
+            general,
         };
+        if general {
+            return Some(scope);
+        }
         // A uniquely registered selection always identifies its own receipts.
         // To include others, verify its lineage without the chat chooser's
         // visual fallback for malformed or orphaned rows.
@@ -63,6 +84,39 @@ impl ArtifactScope {
     }
 }
 
+/// Immutable intent from one painted catalog receipt. Never include its URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnpublishPlan {
+    pub params: ArtifactUnpublishParams,
+    generation: u64,
+    title: String,
+    creator_name: String,
+}
+
+impl UnpublishPlan {
+    pub(super) fn review_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let field = |label: &str, value: &str| {
+            surface::field(
+                label,
+                &clip_artifact_text(&safe_inline(value), width.saturating_sub(label.len() + 2)),
+            )
+        };
+        vec![
+            surface::title("Unpublish artifact?", theme::ACCENT),
+            field("Artifact", &self.title),
+            field("Creator", &self.creator_name),
+            surface::field("Creator ID", &self.params.creator.0),
+            surface::field("Key", &self.params.key),
+            surface::field("Edition", &self.params.publication.edition.to_string()),
+            Line::styled(
+                "Revokes the review link and deletes stored feedback.",
+                surface::CONSEQUENCE,
+            ),
+            Line::raw("Does not retract input already sent to the creator."),
+        ]
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Artifacts {
     scope: Option<ArtifactScope>,
@@ -75,9 +129,37 @@ pub(super) struct Artifacts {
     index: usize,
     scroll: usize,
     wheel_unpainted: bool,
+    painted_selection: Option<(u64, usize)>,
+    last_enter: Option<Instant>,
+    pub(super) fence_enter_after_unpublish: bool,
 }
 
 impl Artifacts {
+    pub(super) fn enter_held(&mut self, key: KeyEvent, now: Instant) -> bool {
+        if key.code != KeyCode::Enter || !key.modifiers.is_empty() {
+            return false;
+        }
+        if key.kind == KeyEventKind::Release {
+            self.last_enter = None;
+            self.fence_enter_after_unpublish = false;
+            return false;
+        }
+        // Byte-only terminals send the same bytes for a held key. An Enter
+        // used to choose a target (or copy a URL) must not confirm removal.
+        let recent = self
+            .last_enter
+            .replace(now)
+            .is_some_and(|last| now.saturating_duration_since(last) < LEGACY_REVIEW_QUIET);
+        let held = recent || key.kind == KeyEventKind::Repeat;
+        if !held {
+            self.fence_enter_after_unpublish = false;
+        }
+        held
+    }
+    pub(super) fn invalidate_paint(&mut self) {
+        self.painted_selection = None;
+    }
+
     fn refresh(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.due = true;
@@ -85,6 +167,7 @@ impl Artifacts {
         self.index = 0;
         self.scroll = 0;
         self.wheel_unpainted = false;
+        self.painted_selection = None;
     }
 
     pub(super) fn take_due(&mut self) -> Option<Work> {
@@ -100,6 +183,7 @@ impl Artifacts {
         if generation == self.generation
             && let Some(scope) = &self.scope
         {
+            self.painted_selection = None;
             self.result = Some(result.map(|mut result| {
                 result
                     .receipts
@@ -136,10 +220,14 @@ impl Artifacts {
     }
 
     fn move_selection(&mut self, delta: isize) {
-        self.index = self
+        let next = self
             .index
             .saturating_add_signed(delta)
             .min(self.receipts().len().saturating_sub(1));
+        if next != self.index {
+            self.index = next;
+            self.painted_selection = None;
+        }
     }
 
     fn summary(&self) -> Line<'static> {
@@ -157,7 +245,11 @@ impl Artifacts {
                     return form_issue(Severity::Warning, "Artifact hosting is unavailable");
                 }
                 ArtifactStatus::Ready if result.receipts.is_empty() => {
-                    "No published artifacts in this subtree".into()
+                    if self.scope.as_ref().is_some_and(|scope| scope.general) {
+                        "No published artifacts in General".into()
+                    } else {
+                        "No published artifacts in this subtree".into()
+                    }
                 }
                 ArtifactStatus::Ready => format!(
                     "{}/{} · {}",
@@ -181,8 +273,140 @@ impl App {
             && !self.link.snapshot_inflight
     }
 
-    fn artifact_scope(&self, root: &AgentId) -> Option<ArtifactScope> {
-        ArtifactScope::from_rows(root, &self.agents)
+    fn artifact_scope(&self, root: &AgentId, general: bool) -> Option<ArtifactScope> {
+        if general {
+            ArtifactScope::build(root, &self.agents, true)
+        } else {
+            ArtifactScope::from_rows(root, &self.agents)
+        }
+    }
+
+    fn unpublish_plan(&self) -> Option<UnpublishPlan> {
+        let state = &self.artifacts;
+        let scope = state.scope.as_ref()?;
+        let receipt = state.selected_receipt()?;
+        let publication = receipt.publication.clone()?;
+        if !self.artifact_tree_current()
+            || self.terminal_blurred
+            || self.focus != Focus::Artifacts
+            || state.origin != self.selected
+            || state.painted_selection != Some((state.generation, state.index))
+            || !scope.parents.contains_key(&receipt.creator)
+            || publication.instance.is_empty()
+            || publication.edition <= 0
+            || state
+                .receipts()
+                .iter()
+                .filter(|other| other.creator == receipt.creator && other.key == receipt.key)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        let forest = row_forest(&self.agents);
+        let mut lineage = Vec::new();
+        for registration in forest.lineage(&receipt.creator) {
+            let row = &self.agents[registration.unique()?];
+            lineage.push(row.id.clone());
+            if row.parent_id.is_none() {
+                break;
+            }
+            if row.role == Role::Director {
+                return None;
+            }
+        }
+        let registry_scope = &self.agents[forest.lookup(&scope.root).unique()?];
+        if !lineage.contains(&scope.root)
+            || self.agents[forest.lookup(lineage.last()?).unique()?]
+                .parent_id
+                .is_some()
+            || (registry_scope.role == Role::Director) != scope.general
+        {
+            return None;
+        }
+        Some(UnpublishPlan {
+            params: ArtifactUnpublishParams {
+                creator: receipt.creator.clone(),
+                key: receipt.key.clone(),
+                scope: scope.root.clone(),
+                scope_kind: if scope.general {
+                    ArtifactUnpublishScope::General
+                } else {
+                    ArtifactUnpublishScope::Subtree
+                },
+                lineage,
+                publication,
+            },
+            generation: state.generation,
+            title: receipt.title.clone(),
+            creator_name: self.agent_name(&receipt.creator),
+        })
+    }
+
+    pub(super) fn unpublish_current(&self, plan: &UnpublishPlan) -> bool {
+        self.unpublish_plan().as_ref() == Some(plan)
+    }
+
+    pub(super) fn blur_artifacts(&mut self) {
+        self.artifacts.invalidate_paint();
+        if let Some(confirm) = &mut self.quit_confirmation
+            && matches!(confirm.kind, ConfirmationKind::Artifact(_))
+        {
+            confirm.disarmed = Some(super::ReviewDisarmed::State);
+            confirm.clear_hits();
+        }
+        if self
+            .pending
+            .take_if(|work| matches!(work, Work::ArtifactUnpublish(_)))
+            .is_some()
+        {
+            self.clear_mutation_progress();
+            self.notice(Severity::Warning, "Focus changed · Unpublish not attempted");
+        }
+    }
+
+    pub(super) fn artifact_unpublished(
+        &mut self,
+        plan: UnpublishPlan,
+        result: OperationResult<ArtifactUnpublishResult>,
+    ) {
+        use ArtifactUnpublishResult as Receipt;
+        let scope_changed = matches!(result, Ok(Receipt::ScopeChanged));
+        match result {
+            Ok(Receipt::Removed) => self.notice(Severity::Info, "Artifact unpublished"),
+            Ok(Receipt::Stale) => self.notice(
+                Severity::Warning, "No unpublish: changed or gone", 
+            ),
+            Ok(Receipt::ScopeChanged) => self.notice(
+                Severity::Warning, "No unpublish: scope changed. Reopen Artifacts.",
+            ),
+            Ok(Receipt::Unavailable) => self.notice(
+                Severity::Warning, "No unpublish: unavailable",
+            ),
+            Err(OperationError::NotAttempted(error)) => self.notice(
+                Severity::Warning, format!("Unpublish not attempted: {error}"),
+            ),
+            Err(OperationError::Refused(error)) => self.notice(
+                Severity::Warning, format!("Unpublish refused: {error}"),
+            ),
+            Err(OperationError::Unconfirmed(error)) => self.recovery(
+                RecoveryOrigin::Mutation("Unpublish artifact from", plan.params.creator.clone()),
+                Severity::Error,
+                "Unpublish not confirmed · check Artifacts",
+                format!("Unpublish of key {} by {} was not confirmed: {error}. Check the exact publication before acting again. Demi did not retry.",
+                    plan.params.key, plan.params.creator.0),
+            ),
+        }
+        if self.focus == Focus::Artifacts && self.artifacts.generation == plan.generation {
+            if scope_changed {
+                self.close_artifacts();
+            } else {
+                // Refresh only the read; never replay a write or leave its old
+                // selection available for a second Unpublish press.
+                self.artifacts.refresh();
+            }
+        }
+        self.dirty = true;
     }
 
     pub(super) fn check_artifacts_topology(&mut self) {
@@ -193,7 +417,7 @@ impl App {
             .artifacts
             .scope
             .as_ref()
-            .and_then(|scope| self.artifact_scope(&scope.root));
+            .and_then(|scope| self.artifact_scope(&scope.root, scope.general));
         if self.artifacts.scope != current {
             self.invalidate_artifacts();
         }
@@ -207,8 +431,12 @@ impl App {
             self.close_artifacts();
             self.notice(
                 Severity::Warning,
-                "Artifact snapshot is offline or stale; reconnect and reopen with Space p a",
+                "Artifact snapshot is offline or stale; reconnect and reopen Artifacts",
             );
+            return false;
+        }
+        self.check_artifacts_topology();
+        if self.focus != Focus::Artifacts {
             return false;
         }
         if self.artifacts.scope.is_none() || self.artifacts.origin != self.selected {
@@ -223,7 +451,7 @@ impl App {
             self.close_artifacts();
             self.notice(
                 Severity::Warning,
-                "Artifact scope changed; reopen the exact scope with Space p a",
+                "Artifact scope changed; reopen the exact target in Artifacts",
             );
         }
     }
@@ -236,15 +464,27 @@ impl App {
     }
 
     pub(super) fn open_project_artifacts(&mut self, root: &AgentId) -> bool {
+        self.open_artifact_scope(root, false)
+    }
+
+    pub(super) fn open_general_artifacts(&mut self, director: &AgentId) -> bool {
+        self.open_artifact_scope(director, true)
+    }
+
+    fn open_artifact_scope(&mut self, root: &AgentId, general: bool) -> bool {
         let before = self.leader_anchor();
         if !self.drain_feed() || !self.artifact_tree_current() || self.leader_anchor() != before {
             self.notice(Severity::Warning, "Artifact tree is not current; try again");
             return false;
         }
-        let Some(scope) = self.artifact_scope(root) else {
+        let Some(scope) = self.artifact_scope(root, general) else {
             self.notice(
                 Severity::Warning,
-                "Could not verify the exact project artifact scope",
+                if general {
+                    "Could not verify General’s director"
+                } else {
+                    "Could not verify the exact project artifact scope"
+                },
             );
             return false;
         };
@@ -265,6 +505,7 @@ impl App {
         self.artifacts.origin = None;
         self.artifacts.due = false;
         self.artifacts.result = None;
+        self.artifacts.painted_selection = None;
         self.focus = self
             .artifacts
             .return_focus
@@ -282,7 +523,21 @@ impl App {
             return;
         }
         match (key.code, key.modifiers) {
-            (KeyCode::Esc, KeyModifiers::NONE) => self.close_artifacts(),
+            (KeyCode::Esc, KeyModifiers::NONE) if key.kind == KeyEventKind::Press => {
+                self.close_artifacts()
+            }
+            (KeyCode::Char('u'), KeyModifiers::NONE) if key.kind == KeyEventKind::Press => {
+                if self.mutation_pending() {
+                    self.pending_submission_notice();
+                } else if let Some(plan) = self.unpublish_plan() {
+                    self.open_operation_review(ConfirmationKind::Artifact(Box::new(plan)));
+                } else if self.artifacts.selected_receipt().is_some() {
+                    self.notice(
+                        Severity::Warning,
+                        "Can't verify this publication for Unpublish",
+                    );
+                }
+            }
             (KeyCode::Char('r'), KeyModifiers::CONTROL) if key.kind == KeyEventKind::Press => {
                 self.artifacts.refresh();
             }
@@ -320,9 +575,13 @@ impl App {
         let title = scope.map_or_else(
             || "Artifacts".to_owned(),
             |scope| {
-                let label =
-                    self.agent_label(&scope.root, usize::from(body.width).saturating_sub(12));
-                format!("Artifacts · {label}")
+                if scope.general {
+                    "General · Artifacts".into()
+                } else {
+                    let label =
+                        self.agent_label(&scope.root, usize::from(body.width).saturating_sub(12));
+                    format!("Artifacts · {label}")
+                }
             },
         );
         frame.render_widget(
@@ -372,6 +631,8 @@ impl App {
                     scope.parents.len(),
                     if scope.parents.len() == 1 { "" } else { "s" }
                 )
+            } else if scope.general {
+                "director only".to_owned()
             } else {
                 "selected only".to_owned()
             };
@@ -452,17 +713,6 @@ impl App {
             }
         }
 
-        if footer_rows > 0 {
-            let hint = artifact_hint(
-                usize::from(body.width),
-                self.artifacts.selected_url().is_some() && !offline,
-                !self.artifacts.receipts().is_empty(),
-            );
-            frame.render_widget(
-                Paragraph::new(Line::styled(hint, theme::MUTED)),
-                Rect::new(body.x, body.bottom() - 1, body.width, 1),
-            );
-        }
         let rows = Rect::new(
             content.x,
             content.y,
@@ -472,8 +722,22 @@ impl App {
         self.hit_rects.artifact_rows = rows;
         let state = &mut self.artifacts;
         scroll_into_view(&mut state.scroll, state.index, usize::from(rows.height));
+        state.painted_selection = None;
         if !rows.is_empty() && state.selected_receipt().is_some() {
             state.wheel_unpainted = false;
+            state.painted_selection = Some((state.generation, state.index));
+        }
+        if footer_rows > 0 {
+            let hint = artifact_hint(
+                usize::from(body.width),
+                self.artifacts.selected_url().is_some() && !offline,
+                !self.artifacts.receipts().is_empty(),
+                self.unpublish_plan().is_some() && !self.mutation_pending(),
+            );
+            frame.render_widget(
+                Paragraph::new(Line::styled(hint, theme::MUTED)),
+                Rect::new(body.x, body.bottom() - 1, body.width, 1),
+            );
         }
         let state = &self.artifacts;
         let creator_width = usize::from(rows.width)
@@ -540,7 +804,15 @@ fn clip_artifact_text(text: &str, width: usize) -> String {
     output
 }
 
-fn artifact_hint(width: usize, copyable: bool, has_rows: bool) -> &'static str {
+fn artifact_hint(width: usize, copyable: bool, has_rows: bool, unpublish: bool) -> &'static str {
+    if unpublish {
+        return match (width >= 60, copyable) {
+            (true, true) => "Enter/y copy URL · u Unpublish · Ctrl+r refresh · Esc close",
+            (false, true) => "↵/y copy u Unpublish ^R refresh Esc back",
+            (true, false) => "u Unpublish · Ctrl+r refresh · Esc close",
+            (false, false) => "u Unpublish ^R refresh Esc close",
+        };
+    }
     if width >= 54 {
         if copyable {
             "Enter/y copy URL · Ctrl+r refresh · Esc close"
@@ -562,6 +834,263 @@ fn artifact_hint(width: usize, copyable: bool, has_rows: bool) -> &'static str {
 mod tests {
     use super::*;
     use crate::app::test_support::row;
+
+    fn unpublish_fixture() -> App {
+        use demi_protocol::artifact::ArtifactPublication;
+
+        let mut app = crate::app::test_support::app();
+        app.authoritative_snapshot_received = true;
+        app.link.state = Link::Up;
+        app.editor.set_text("an unsent draft");
+        let scope = AgentId::from("agent-a");
+        app.agents[1].parent_id = Some(scope.clone());
+        app.agents[0].name = "same name".into();
+        app.agents[1].name = "same name".into();
+        assert!(app.open_project_artifacts(&scope));
+        let Some(Work::ArtifactsList(generation)) = app.artifacts.take_due() else {
+            panic!()
+        };
+        app.artifacts.complete(
+            generation,
+            Ok(ArtifactListResult {
+                status: ArtifactStatus::Ready,
+                catalog_url: None,
+                receipts: ["agent-a", "agent-b"]
+                    .into_iter()
+                    .map(|id| ArtifactReceipt {
+                        creator: id.into(),
+                        key: "long-key-identical-for-both-workers-and-longer-than-one-row".into(),
+                        title: "Same title".into(),
+                        entry: "index.html".into(),
+                        updated_at_ms: 1,
+                        url: None,
+                        publication: Some(ArtifactPublication {
+                            instance: format!("instance-{id}"),
+                            edition: 2,
+                        }),
+                    })
+                    .collect(),
+            }),
+        );
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn unpublish_reviews_only_a_painted_selection_and_fresh_enter() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = unpublish_fixture();
+        let mut terminal = Terminal::new(TestBackend::new(40, 22)).unwrap();
+        press(&mut app, KeyCode::Char('u'));
+        assert!(!app.artifact_review_open(), "unpainted result");
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('u'));
+        assert!(!app.artifact_review_open(), "unpainted movement");
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Char('u'));
+        assert!(app.artifact_review_open());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.pending.is_none(), "forwarded Enter before review paint");
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(!app.quit_confirmation.as_ref().unwrap().accept.is_empty());
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for text in [
+            "Unpublish artifact?",
+            "Creator ID: agent-b",
+            "longer-than-one-row",
+            "stored feedback",
+            "already sent",
+            "Enter unpublish",
+        ] {
+            assert!(rendered.contains(text), "{text}: {rendered}");
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(app.pending.is_none(), "legacy Enter still held");
+        app.key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert!(app.pending.is_none(), "typed Enter repeat");
+        app.key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        press(&mut app, KeyCode::Enter);
+        let Some(Work::ArtifactUnpublish(plan)) = app.pending.take() else {
+            panic!("fresh Enter must queue just this edition")
+        };
+        assert_eq!(plan.params.creator, "agent-b".into());
+        assert_eq!(plan.params.scope, "agent-a".into());
+        assert_eq!(plan.params.scope_kind, ArtifactUnpublishScope::Subtree);
+        assert_eq!(
+            plan.params.lineage,
+            [AgentId::from("agent-b"), AgentId::from("agent-a")]
+        );
+        assert_eq!(plan.params.publication.instance, "instance-agent-b");
+        assert_eq!(app.editor.text(), "an unsent draft");
+        assert_eq!(app.selected, Some("agent-a".into()));
+        assert!(app.allow_reviewed_dispatch(&Work::ArtifactUnpublish(plan.clone())));
+        app.artifact_unpublished(
+            *plan,
+            Err(OperationError::Unconfirmed("lost response".into())),
+        );
+        assert!(app.notice_text().contains("not confirmed"));
+        assert!(matches!(
+            app.artifacts.take_due(),
+            Some(Work::ArtifactsList(_))
+        ));
+        assert!(app.artifacts.take_due().is_none());
+        assert!(app.pending.is_none(), "refresh does not replay");
+    }
+
+    #[test]
+    fn unpublish_enter_tail_cannot_copy_old_or_next_link() {
+        use ratatui::{Terminal, backend::TestBackend};
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Clipboard(Rc<RefCell<Vec<String>>>);
+        impl crate::clipboard::TextClipboard for Clipboard {
+            fn set_text(&mut self, text: String) -> Result<(), String> {
+                self.0.borrow_mut().push(text);
+                Ok(())
+            }
+        }
+
+        let mut app = unpublish_fixture();
+        let copied = Rc::new(RefCell::new(Vec::new()));
+        app.clipboard = Box::new(Clipboard(copied.clone()));
+        let Some(Ok(list)) = &mut app.artifacts.result else {
+            panic!("loaded shelf")
+        };
+        list.receipts[0].url = Some("http://fixture.invalid/old/".into());
+        let mut next = list.clone();
+        next.receipts.remove(0);
+        next.receipts[0].url = Some("http://fixture.invalid/next/".into());
+        let mut terminal = Terminal::new(TestBackend::new(40, 22)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Char('u'));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Enter);
+
+        let Some(Work::ArtifactUnpublish(plan)) = app.pending.take() else {
+            panic!("review accepted")
+        };
+        press(&mut app, KeyCode::Enter); // Raw CR repeat before the receipt.
+        assert!(copied.borrow().is_empty());
+
+        app.artifact_unpublished(*plan, Ok(ArtifactUnpublishResult::Removed));
+        let Some(Work::ArtifactsList(generation)) = app.artifacts.take_due() else {
+            panic!("refresh due")
+        };
+        app.artifacts.complete(generation, Ok(next));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Enter); // Raw CR repeat with another row painted.
+        assert!(copied.borrow().is_empty());
+
+        app.key(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(&*copied.borrow(), &["http://fixture.invalid/next/"]);
+    }
+
+    #[test]
+    fn unpublish_mouse_requires_matching_press_and_scope_at_dispatch() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = unpublish_fixture();
+        let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Char('u'));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let button = app.quit_confirmation.as_ref().unwrap().accept;
+        app.mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y);
+        assert!(app.pending.is_none(), "release is not a click");
+        app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
+        app.mouse(MouseEventKind::Drag(MouseButton::Left), button.x, button.y);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y);
+        assert!(
+            app.pending.is_none(),
+            "a drag within the action is not a click"
+        );
+        app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y);
+        let work = app.pending.take().expect("click queues exact review");
+        app.agents[0].parent_id = Some("now-missing".into());
+        assert!(!app.allow_reviewed_dispatch(&work));
+        assert!(app.notice_text().contains("not attempted"));
+    }
+
+    #[test]
+    fn unpublish_disarms_between_pointer_events_on_lost_focus() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = unpublish_fixture();
+        let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Char('u'));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let button = app.quit_confirmation.as_ref().unwrap().accept;
+        app.mouse(MouseEventKind::Down(MouseButton::Left), button.x, button.y);
+        app.project_terminal_focus(false);
+        app.project_terminal_focus(true);
+        app.mouse(MouseEventKind::Up(MouseButton::Left), button.x, button.y);
+        assert!(app.pending.is_none());
+        assert!(app.quit_confirmation.as_ref().unwrap().disarmed.is_some());
+        press(&mut app, KeyCode::Esc);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Char('u'));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.pending, Some(Work::ArtifactUnpublish(_))));
+        app.project_terminal_focus(false);
+        app.project_terminal_focus(true);
+        assert!(app.pending.is_none(), "only undispatched work is canceled");
+        assert!(app.notice_text().contains("not attempted"));
+    }
+
+    #[test]
+    fn unverified_or_old_receipts_are_copy_only_and_scope_change_disarms() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = unpublish_fixture();
+        let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Char('u'));
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        app.selected = Some("agent-b".into());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.pending.is_none());
+        assert!(app.quit_confirmation.as_ref().unwrap().disarmed.is_some());
+        press(&mut app, KeyCode::Esc);
+
+        let mut app = unpublish_fixture();
+        let Some(Ok(list)) = &mut app.artifacts.result else {
+            panic!()
+        };
+        list.receipts[0].publication = None;
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        press(&mut app, KeyCode::Char('u'));
+        assert!(!app.artifact_review_open());
+        assert!(app.notice_text().contains("verify"));
+    }
 
     #[test]
     fn artifact_scope_never_crosses_ambiguous_or_malformed_edges() {
@@ -642,6 +1171,7 @@ mod tests {
             entry: "index.html".into(),
             updated_at_ms: 1_700_000_000_123,
             url: Some(url.into()),
+            publication: None,
         };
         app.artifacts.complete(
             generation,
@@ -783,6 +1313,7 @@ mod tests {
                 root: AgentId::from("lead"),
                 parents: HashMap::from([(AgentId::from("lead"), None)]),
                 verified_subtree: false,
+                general: false,
             }),
             ..Default::default()
         };
@@ -798,6 +1329,7 @@ mod tests {
                     entry: "index.html".into(),
                     updated_at_ms: 1,
                     url: Some("http://old.invalid/".into()),
+                    publication: None,
                 }],
             }),
         );
@@ -817,10 +1349,12 @@ mod tests {
         use unicode_width::UnicodeWidthStr;
 
         for width in [40, 54, 80, 120] {
-            let hint = artifact_hint(width, true, true);
-            assert!(UnicodeWidthStr::width(hint) <= width, "{width}: {hint}");
+            for unpublish in [false, true] {
+                let hint = artifact_hint(width, true, true, unpublish);
+                assert!(UnicodeWidthStr::width(hint) <= width, "{width}: {hint}");
+            }
         }
-        assert!(artifact_hint(40, true, true).contains("copy URL"));
-        assert!(!artifact_hint(40, false, false).contains("copy URL"));
+        assert!(artifact_hint(40, true, true, false).contains("copy URL"));
+        assert!(!artifact_hint(40, false, false, false).contains("copy URL"));
     }
 }

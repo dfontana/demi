@@ -6,8 +6,8 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 
 use demi_protocol::artifact::{
-    ArtifactListResult, ArtifactPublishParams, ArtifactPublishResult, ArtifactReceipt,
-    ArtifactStatus,
+    ArtifactListResult, ArtifactPublication, ArtifactPublishParams, ArtifactPublishResult,
+    ArtifactReceipt, ArtifactStatus, ArtifactUnpublishParams, ArtifactUnpublishResult,
 };
 use demi_protocol::ids::AgentId;
 use tokio::net::TcpListener;
@@ -59,6 +59,19 @@ impl Default for Artifacts {
 }
 
 impl Artifacts {
+    #[cfg(test)]
+    pub(crate) fn test_with_store(root: &std::path::Path, status: ArtifactStatus) -> Self {
+        Self {
+            store: Some(store::Store::open(root).unwrap()),
+            status,
+            endpoint: (status == ArtifactStatus::Ready).then(|| Endpoint {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                authority: "127.0.0.1:5150".into(),
+            }),
+            ..Self::default()
+        }
+    }
+
     pub(crate) async fn open(cfg: &Config, reg: &Registry) -> (Self, Option<TcpListener>) {
         let mut this = Self::default();
         let root = cfg.paths.data.join("artifacts/v1");
@@ -180,7 +193,11 @@ impl Artifacts {
             .map(|ep| ep.url(&format!("/r/{id}/")))
     }
 
-    fn receipt(&self, row: store::Item) -> ArtifactReceipt {
+    fn receipt(
+        &self,
+        row: store::Item,
+        publication: Option<ArtifactPublication>,
+    ) -> ArtifactReceipt {
         ArtifactReceipt {
             url: self.review_url(&row.id),
             creator: row.creator,
@@ -188,6 +205,7 @@ impl Artifacts {
             title: row.title,
             entry: row.entry,
             updated_at_ms: row.updated_at_ms,
+            publication,
         }
     }
 
@@ -227,7 +245,7 @@ impl Artifacts {
                     db.publish(&creator, &p.key, &p.title, bundle)
                         .map_err(|e| e.to_string())?
                 };
-                let receipt = d.artifacts.receipt(row);
+                let receipt = d.artifacts.receipt(row, None);
                 // Notify only after the store commits, even if the bridge
                 // disconnects before reading its receipt. Never wait for ntfy.
                 if let Some(url) = &receipt.url {
@@ -248,6 +266,7 @@ impl Artifacts {
         d: Arc<Daemon>,
         creator: Option<AgentId>,
         owner: bool,
+        owner_tui: bool,
     ) -> Result<ArtifactListResult> {
         tokio::task::spawn_blocking(move || {
             let a = &d.artifacts;
@@ -257,12 +276,17 @@ impl Artifacts {
                 receipts: Vec::new(),
             };
             if let Some(db) = &a.store {
-                result.receipts = db
-                    .list(creator.as_ref())
-                    .map_err(|_| "artifact list unavailable")?
+                let rows = if owner_tui && a.status == ArtifactStatus::Ready {
+                    db.list_publications(creator.as_ref())
+                } else {
+                    db.list(creator.as_ref())
+                        .map(|rows| rows.into_iter().map(|row| (row, None)).collect())
+                }
+                .map_err(|_| "artifact list unavailable")?;
+                result.receipts = rows
                     .into_iter()
-                    .filter(|row| d.reg.agent_exists(&row.creator).unwrap_or(false))
-                    .map(|row| a.receipt(row))
+                    .filter(|(row, _)| d.reg.agent_exists(&row.creator).unwrap_or(false))
+                    .map(|(row, publication)| a.receipt(row, publication))
                     .collect();
                 if owner {
                     result.catalog_url = a
@@ -294,6 +318,30 @@ impl Artifacts {
         })
         .await
         .map_err(|_| "artifact removal did not finish".to_string())?
+    }
+
+    pub(crate) async fn unpublish(
+        d: Arc<Daemon>,
+        p: ArtifactUnpublishParams,
+    ) -> Result<ArtifactUnpublishResult> {
+        const UNCONFIRMED: &str = "artifact unpublish did not confirm its outcome";
+        tokio::task::spawn_blocking(move || {
+            let a = &d.artifacts;
+            let _gate = a.mutation.lock().unwrap();
+            let Some(db) = a
+                .store
+                .as_ref()
+                .filter(|_| a.status == ArtifactStatus::Ready)
+            else {
+                return Ok(ArtifactUnpublishResult::Unavailable);
+            };
+            if d.closing() {
+                return Ok(ArtifactUnpublishResult::Unavailable);
+            }
+            db.unpublish(&d.reg, &p).map_err(|_| UNCONFIRMED.to_owned())
+        })
+        .await
+        .map_err(|_| UNCONFIRMED.to_owned())?
     }
 
     pub(crate) async fn delete_creator(d: Arc<Daemon>, creator: AgentId) -> Result<()> {

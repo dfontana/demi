@@ -1,7 +1,8 @@
 {
+  "working_tree": true,
   "title": "Project",
-  "caption": "A lightweight Overview offers Rename project and Hand back, not New discussion or Set aside while you hold the branch. Handler status is read-only.",
-  "note": "This is an excerpt for the exact lightweight lead. A clean Space p h hands back coordination without sending text. Open the exact implementation chat before asking for its workspace or review.",
+  "caption": "A lightweight lead's Project menu keeps Rename project, Hand back, Handler status and Artifacts in this exact project context. The lead chat is not a worker chat.",
+  "note": "This is an excerpt for the exact lightweight lead. Space p a lists the selected project scope; an exact implementation worker chat lists that worker's subtree. A clean Space p h hands back coordination without sending text. Open the exact worker chat before asking for its workspace or review.",
   "actions": [
     [
       "l",
@@ -24,9 +25,9 @@
       "handlerstatus"
     ],
     [
-      "f",
-      "Set aside list",
-      "xshelf"
+      "a",
+      "Artifacts for the exact selected project",
+      "artifactsproject"
     ],
     [
       "Esc",
@@ -42,12 +43,12 @@
   "screens": {
     "54": [
       "{pine-bold}Project{}                           {muted}Atlas · You handling{}",
+      "",
       "{pine-bold:handbackproject}h{} Hand back",
       "{pine-bold:lightlead}l{} Look at lead",
       "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:handlerstatus}c{} Handler status",
-      "{pine-bold:xshelf}f{} Set aside list",
-      "{pine-bold}a{} Artifacts",
+      "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{muted}w Workspace",
       "",
@@ -72,12 +73,12 @@
     ],
     "p": [
       "{pine-bold}Project{}             {muted}Atlas · You handling{}",
+      "",
       "{pine-bold:handbackproject}h{} Hand back",
       "{pine-bold:lightlead}l{} Look at lead",
       "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:handlerstatus}c{} Handler status",
-      "{pine-bold:xshelf}f{} Set aside list",
-      "{pine-bold}a{} Artifacts",
+      "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{muted}w Workspace",
       "",
@@ -114,12 +115,12 @@
     ],
     "k": [
       "{pine-bold}Project{}             {muted}Atlas · You handling{}",
+      "",
       "{pine-bold:handbackproject}h{} Hand back",
       "{pine-bold:lightlead}l{} Look at lead",
       "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:handlerstatus}c{} Handler status",
-      "{pine-bold:xshelf}f{} Set aside list",
-      "{pine-bold}a{} Artifacts",
+      "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{muted}w Workspace",
       "",
@@ -138,12 +139,12 @@
     ],
     "80": [
       "{pine-bold}Project{}                                                     {muted}Atlas · You handling{}",
+      "",
       "{pine-bold:handbackproject}h{} Hand back",
       "{pine-bold:lightlead}l{} Look at lead",
       "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:handlerstatus}c{} Handler status",
-      "{pine-bold:xshelf}f{} Set aside list",
-      "{pine-bold}a{} Artifacts",
+      "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{muted}w Workspace",
       "",
@@ -164,12 +165,12 @@
     ],
     "120": [
       "{pine-bold}Project{}                                                                                             {muted}Atlas · You handling{}",
+      "",
       "{pine-bold:handbackproject}h{} Hand back",
       "{pine-bold:lightlead}l{} Look at lead",
       "{pine-bold:renameproject}r{} Rename project",
       "{pine-bold:handlerstatus}c{} Handler status",
-      "{pine-bold:xshelf}f{} Set aside list",
-      "{pine-bold}a{} Artifacts",
+      "{pine-bold:artifactsproject}a{} Artifacts",
       "{muted}e External review",
       "{muted}w Workspace",
       "",

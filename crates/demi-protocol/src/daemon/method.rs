@@ -127,4 +127,5 @@ methods! {
     ARTIFACTS_PUBLISH: "artifacts.publish", ArtifactPublishParams => ArtifactPublishResult;
     ARTIFACTS_LIST: "artifacts.list", ArtifactListParams => ArtifactListResult;
     ARTIFACTS_REMOVE: "artifacts.remove", ArtifactRemoveParams => ArtifactRemoveResult;
+    ARTIFACTS_UNPUBLISH: "artifacts.unpublish", ArtifactUnpublishParams => ArtifactUnpublishResult;
 }

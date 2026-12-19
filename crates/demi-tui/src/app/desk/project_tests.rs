@@ -70,6 +70,172 @@ fn add_lead(app: &mut App, root: &AgentId, handler: ProjectHandler) {
 }
 
 #[test]
+fn choose_target_has_a_distinct_general_row_without_projects() {
+    let mut app = app();
+    app.agents.truncate(1);
+    let root = AgentId::from("director");
+    app.open_project_command_target();
+    let view = paint(&mut app, 40, 22);
+    assert!(
+        view.contains("Choose target for commands") && view.contains("General"),
+        "{view}"
+    );
+    assert_eq!(app.desk.selected(), Some(&RowId::General(root.clone())));
+    assert_eq!(
+        app.desk_rows()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        vec![RowId::General(root)]
+    );
+}
+
+#[test]
+fn general_command_target_routes_artifacts_without_retargeting_chat_or_draft() {
+    use crate::app::help::LeaderAction;
+
+    let mut app = app();
+    app.focus_input();
+    app.paste("General draft stays here");
+    app.editor.handle_key(key(KeyCode::Left));
+    app.editor.handle_key(key(KeyCode::Esc));
+    assert!(app.global_shortcuts_available());
+    let caret = app.editor.cursor_offset();
+    let root = app.selected.clone().unwrap();
+
+    keys(&mut app, " p");
+    assert_eq!(app.desk.page(), Some(&Page::ChooseCommand));
+    let chooser = paint(&mut app, 54, 28);
+    assert!(
+        chooser.contains("Choose target") && chooser.contains("General"),
+        "{chooser}"
+    );
+    assert_eq!(app.desk.selected(), Some(&RowId::General(root.clone())));
+    assert_eq!(
+        app.desk_rows()
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>(),
+        vec![
+            RowId::General(root.clone()),
+            RowId::Lead("lead-a".into()),
+            RowId::Lead("lead-b".into()),
+        ],
+        "only the exact director's verified direct project leads are candidates"
+    );
+    enter(&mut app);
+
+    assert_eq!(app.desk.page(), None);
+    assert_eq!(
+        app.leader.as_ref().map(|leader| leader.menu),
+        Some(crate::app::help::LeaderMenu::Project)
+    );
+    assert_eq!(app.desk_general_command_target(), Some(root.clone()));
+    assert_eq!(app.key_project_target(), None);
+    assert_eq!(app.key_artifacts_target(), Some(root.clone()));
+    assert!(app.leader_action_visible(LeaderAction::Artifacts));
+    assert!(app.key_project_reader_available(LeaderAction::Artifacts));
+    for action in [
+        LeaderAction::LookAtLead,
+        LeaderAction::NewTopic,
+        LeaderAction::RenameOverview,
+        LeaderAction::ToggleHandler,
+        LeaderAction::CheckHandler,
+        LeaderAction::Review,
+        LeaderAction::Workspace,
+    ] {
+        assert!(!app.leader_action_visible(action), "{action:?}");
+    }
+    let menu = paint(&mut app, 54, 28);
+    assert!(
+        menu.contains("Space p · General")
+            && menu.contains("General · director")
+            && menu.contains("Artifacts"),
+        "{menu}"
+    );
+    for hidden in [
+        "Look at lead",
+        "Discuss with",
+        "New discussion",
+        "Rename project",
+        "Project handler",
+        "Handler status",
+        "Set aside",
+        "Set aside list",
+        "External review",
+        "Workspace",
+    ] {
+        assert!(!menu.contains(hidden), "unexpected {hidden:?} in:\n{menu}");
+    }
+    assert_eq!(app.focus, Focus::Input);
+    assert_eq!(app.selected.as_ref(), Some(&root));
+    assert_eq!(app.editor.text(), "General draft stays here");
+    assert_eq!(app.editor.cursor_offset(), caret);
+    assert!(app.pending.is_none());
+
+    esc(&mut app);
+    assert_eq!(app.focus, Focus::Input);
+    assert_eq!(app.selected.as_ref(), Some(&root));
+    assert_eq!(app.editor.text(), "General draft stays here");
+    assert_eq!(app.editor.cursor_offset(), caret);
+    assert!(!app.has_explicit_command_target());
+
+    app.open_project_desk();
+    let lead = AgentId::from("lead-a");
+    app.desk.select(Some(RowId::Lead(lead.clone())));
+    assert_eq!(app.key_project_target(), Some(lead.clone()));
+    assert_eq!(app.key_artifacts_target(), Some(lead));
+    assert_eq!(app.key_general_artifacts_target(), None);
+}
+
+#[test]
+fn zero_project_target_chooser_help_lists_only_its_keys() {
+    let mut app = app();
+    let root = app.selected.clone().unwrap();
+    app.agents.retain(|row| row.id == root);
+    app.set_director_topics_available(true);
+    keys(&mut app, " p");
+    paint(&mut app, 40, 22);
+    assert_eq!(app.desk.selected(), Some(&RowId::General(root)));
+    app.key(key(KeyCode::Char('?')));
+    let screen = paint(&mut app, 40, 22);
+    assert!(
+        screen.contains("? · Choose target") && screen.contains("Open target actions"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("Rename selected project") && !screen.contains("New project"),
+        "{screen}"
+    );
+    app.key(key(KeyCode::Esc));
+    assert_eq!(app.desk.page(), Some(&Page::ChooseCommand));
+}
+
+#[test]
+fn a_general_command_menu_cancels_when_its_director_target_changes() {
+    let mut app = app();
+    app.focus_input();
+    app.editor.handle_key(key(KeyCode::Esc));
+    keys(&mut app, " p");
+    paint(&mut app, 54, 28);
+    enter(&mut app);
+    assert!(app.leader.is_some());
+    assert!(app.desk_general_command_target().is_some());
+
+    app.agents
+        .iter_mut()
+        .find(|row| row.id == AgentId::from("director"))
+        .unwrap()
+        .role = demi_protocol::agent::Role::Worker;
+    app.key(key(KeyCode::Char('a')));
+
+    assert!(app.leader.is_none());
+    assert!(!app.has_explicit_command_target());
+    assert_eq!(app.focus, Focus::Input);
+    assert!(app.pending.is_none());
+}
+
+#[test]
 fn new_project_is_local_scoped_and_stashable_at_phone_sizes() {
     for (cols, rows) in [(40, 22), (54, 28)] {
         let mut app = app();
@@ -924,7 +1090,11 @@ fn implementation_workspace_requires_explicit_child_navigation() {
     app.open_project_overview(lead.clone());
     let page = paint(&mut app, 40, 22);
     assert!(
-        page.contains("Implementer") && !page.contains("Hand back"),
+        page.contains("implementer")
+            && page.contains("ws:isolated")
+            && !page.contains("Implementer")
+            && !page.contains("see Desk")
+            && !page.contains("Hand back"),
         "{page}"
     );
     assert_eq!(app.selected.as_ref(), Some(&lead));
@@ -948,11 +1118,14 @@ fn lightweight_overview_and_leader_offer_its_own_chat_not_director_topics() {
     app.open_project_overview(lead.clone());
     let overview = paint(&mut app, 54, 28);
     assert!(
-        overview.contains("Discussion is in the lead chat"),
+        overview.contains("Demo repo · lead chat") && overview.contains("No workspace"),
         "{overview}"
     );
     assert!(
-        !overview.contains("Discuss with director") && !overview.contains("n topic"),
+        !overview.contains("Discuss with director")
+            && !overview.contains("Discussion is in the lead chat")
+            && !overview.contains("No discussions yet")
+            && !overview.contains("n topic"),
         "{overview}"
     );
     keys(&mut app, "n");

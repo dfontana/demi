@@ -1,5 +1,7 @@
 use demi_protocol::agent::{AgentRow, Lifecycle};
-use demi_protocol::artifact::ArtifactListResult;
+use demi_protocol::artifact::{
+    ArtifactListResult, ArtifactUnpublishParams, ArtifactUnpublishResult,
+};
 use demi_protocol::authority::{
     AuthorityFence, HandbackQuietParams, ProjectAuthorityParams, ProjectAuthorityResult,
     TakeParams, TransferReceipt,
@@ -227,6 +229,14 @@ pub trait Host {
     /// Fetch the bounded owner list on demand; the app filters it to the current subtree.
     fn artifacts_list(&mut self) -> Result<ArtifactListResult, String> {
         Err("Artifacts unavailable".into())
+    }
+    fn artifact_unpublish(
+        &mut self,
+        _: ArtifactUnpublishParams,
+    ) -> OperationResult<ArtifactUnpublishResult> {
+        Err(OperationError::NotAttempted(
+            "Guarded Unpublish unavailable".into(),
+        ))
     }
     /// Fetch one bounded board view on demand; boards are never pushed.
     fn board_read(&mut self, request: BoardRead) -> Result<BoardReadResult, String>;

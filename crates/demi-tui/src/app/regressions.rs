@@ -2912,6 +2912,7 @@ fn artifact_ready(entries: &[(&str, Option<&str>)]) -> demi_protocol::artifact::
                 entry: "index.html".into(),
                 updated_at_ms: 0,
                 url: url.map(str::to_owned),
+                publication: None,
             })
             .collect(),
     }

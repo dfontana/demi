@@ -27,7 +27,13 @@ impl App {
         }
         match owner {
             InputOwner::Confirmation => {
-                if let Some(confirm) = &mut self.quit_confirmation {
+                if self.artifact_review_open()
+                    && let Some(confirm) = &mut self.quit_confirmation
+                {
+                    confirm.disarmed.get_or_insert(super::ReviewDisarmed::Input);
+                    confirm.clear_hits();
+                    self.dirty = true;
+                } else if let Some(confirm) = &mut self.quit_confirmation {
                     confirm.pressed_accept = false;
                 }
             }
@@ -221,7 +227,9 @@ impl App {
                         self.accept_confirmation();
                     }
                 }
-                MouseEventKind::Drag(Left) if confirm.accept.contains(at) => {}
+                MouseEventKind::Drag(Left)
+                    if !matches!(confirm.kind, super::ConfirmationKind::Artifact(_))
+                        && confirm.accept.contains(at) => {}
                 _ => confirm.pressed_accept = false,
             }
         }
@@ -236,6 +244,13 @@ impl App {
         now: Instant,
     ) {
         let Position { x, y } = at;
+        if self.focus == Focus::Artifacts {
+            if let Some(delta) = wheel.filter(|_| self.hit_rects.artifact_rows.contains(at)) {
+                self.artifacts.wheel(delta);
+                self.dirty = true;
+            }
+            return;
+        }
         if self.drag_mouse(kind, x, y, now) {
             return;
         }
@@ -248,13 +263,6 @@ impl App {
         if matches!(self.focus, Focus::Input | Focus::Transcript)
             && self.active_topic_mouse(kind, at)
         {
-            return;
-        }
-        if self.focus == Focus::Artifacts {
-            if let Some(delta) = wheel.filter(|_| self.hit_rects.artifact_rows.contains(at)) {
-                self.artifacts.wheel(delta);
-                self.dirty = true;
-            }
             return;
         }
         if self.focus == Focus::Board {

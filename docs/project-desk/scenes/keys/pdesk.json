@@ -1,11 +1,12 @@
 {
+  "working_tree": true,
   "title": "Project commands · scoped from General",
   "caption": "From General, Space p opens a chooser. Enter on Atlas scopes the Project menu to Atlas without opening its chat or changing General’s draft. This is a menu excerpt.",
-  "note": "Only the selected exact project is acted on; no descendant workspace or artifact creator is inferred. The chosen scope is temporary. Esc cancels it and returns to General.",
+  "note": "Only the exact selected project is acted on; its artifact list uses that project scope and does not infer ownership from staging files. The chosen scope is temporary. Esc cancels it and returns to General.",
   "actions": [
     [
       "n",
-      "New discussion for Atlas",
+      "Discuss with Demi",
       "newtopic"
     ],
     [
@@ -15,18 +16,8 @@
     ],
     [
       "a",
-      "Artifacts for the Atlas subtree",
+      "Artifacts for the exact Atlas project",
       "artifactsproject"
-    ],
-    [
-      "Example",
-      "Compare Set aside on Cedar",
-      "xhidden"
-    ],
-    [
-      "f",
-      "Set aside list",
-      "xshelf"
     ],
     [
       "Esc",
@@ -38,11 +29,11 @@
     "54": [
       "{pine-bold}Project{} · Atlas from General",
       "",
-      "{pine-bold:newtopic}n{} New discussion",
+      "",
+      "",
+      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
-      "{pine-bold}s{} Set aside",
-      "{pine-bold:xshelf}f{} Set aside list",
       "",
       "",
       "",
@@ -68,11 +59,11 @@
     "p": [
       "{pine-bold}Project{} · Atlas from General",
       "",
-      "{pine-bold:newtopic}n{} New discussion",
+      "",
+      "",
+      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
-      "{pine-bold}s{} Set aside",
-      "{pine-bold:xshelf}f{} Set aside list",
       "",
       "",
       "",
@@ -110,11 +101,11 @@
     "k": [
       "{pine-bold}Project{} · Atlas from General",
       "",
-      "{pine-bold:newtopic}n{} New discussion",
+      "",
+      "",
+      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
-      "{pine-bold}s{} Set aside",
-      "{pine-bold:xshelf}f{} Set aside list",
       "",
       "",
       "",
@@ -134,11 +125,11 @@
     "80": [
       "{pine-bold}Project{} · Atlas from General",
       "",
-      "{pine-bold:newtopic}n{} New discussion",
+      "",
+      "",
+      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
-      "{pine-bold}s{} Set aside",
-      "{pine-bold:xshelf}f{} Set aside list",
       "",
       "",
       "",
@@ -160,11 +151,11 @@
     "120": [
       "{pine-bold}Project{} · Atlas from General",
       "",
-      "{pine-bold:newtopic}n{} New discussion",
+      "",
+      "",
+      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:handlerstatus}c{} Handler status",
       "{pine-bold:artifactsproject}a{} Artifacts",
-      "{pine-bold}s{} Set aside",
-      "{pine-bold:xshelf}f{} Set aside list",
       "",
       "",
       "",

@@ -1,7 +1,8 @@
 {
+  "historical": true,
   "title": "Cedar is running",
-  "caption": "A set-aside project can remain busy. This filter distinguishes activity and local drafts without adding a progress badge.",
-  "note": "Enter brings the exact project back to the Desk, without wake, resume, send or progress acknowledgment. Draft and stash remain in their own chat.",
+  "caption": "Historical v0.1.1 illustration only. Set aside list is retired and is not current navigation or instructions; this hand-edited grid is not a release capture.",
+  "note": "Retained as a read-only source-history record for the v0.1.1 Set aside list. Its old control hints are not current; the static reference disables them and all local links.",
   "pair": "",
   "actions": [
     [

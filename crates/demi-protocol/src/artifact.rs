@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::AgentId;
 
+pub const ARTIFACT_UNPUBLISH_CAPABILITY: &str = "artifacts.unpublish.v1";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ArtifactStatus {
@@ -22,6 +24,17 @@ pub struct ArtifactReceipt {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Present only in ready catalog reads by the owner TUI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<ArtifactPublication>,
+}
+
+/// Not a review link or authorization: identifies one committed edition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactPublication {
+    pub instance: String,
+    pub edition: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -66,4 +79,33 @@ pub struct ArtifactRemoveParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ArtifactRemoveResult {
     pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactUnpublishParams {
+    pub creator: AgentId,
+    pub key: String,
+    pub publication: ArtifactPublication,
+    pub scope: AgentId,
+    pub scope_kind: ArtifactUnpublishScope,
+    /// Creator through the registered parentless root, inclusive.
+    pub lineage: Vec<AgentId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactUnpublishScope {
+    General,
+    Subtree,
+}
+
+/// A successful reply confirms removal or explicitly establishes no effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactUnpublishResult {
+    Removed,
+    Stale,
+    ScopeChanged,
+    Unavailable,
 }

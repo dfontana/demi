@@ -23,6 +23,7 @@ use demi_protocol::agent::{
     AgentRow, AutoPark, Diffstat, ExtensionWidget, HarnessId, LastActivity, Lifecycle, Role,
     RunStatus, SessionRef, SpawnSpec, StopReason, UsageSnapshot,
 };
+use demi_protocol::artifact::{ArtifactUnpublishParams, ArtifactUnpublishScope};
 use demi_protocol::daemon::StopMode;
 use demi_protocol::event::{AgentEvent, QueuedMessage};
 use demi_protocol::ids::DeliveryId;
@@ -1139,6 +1140,62 @@ impl Registry {
         }
     }
 
+    /// Validate the painted artifact scope against live registrations, retaining
+    /// the registry lock for the effect. The caller must already hold the store
+    /// lock: review resource reads also take store before registry.
+    pub(crate) fn with_artifact_lineage<T>(
+        &self,
+        request: &ArtifactUnpublishParams,
+        effect: impl FnOnce() -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        self.with(|c| {
+            let expected_role = match request.scope_kind {
+                ArtifactUnpublishScope::General
+                    if request.scope == request.creator && request.lineage.len() == 1 =>
+                {
+                    Role::Director
+                }
+                ArtifactUnpublishScope::General => return Ok(None),
+                ArtifactUnpublishScope::Subtree => Role::Worker,
+            };
+            if request.lineage.first() != Some(&request.creator)
+                || !request.lineage.contains(&request.scope)
+            {
+                return Ok(None);
+            }
+            let mut seen = HashSet::new();
+            let mut read = c.prepare("SELECT role, parent_id FROM agents WHERE id = ?1")?;
+            for (index, id) in request.lineage.iter().enumerate() {
+                if !seen.insert(id) {
+                    return Ok(None);
+                }
+                let parent = request.lineage.get(index + 1);
+                let registered = read
+                    .query_row([&id.0], |row| {
+                        Ok((
+                            from_json::<Role>(&row.get::<_, String>(0)?)?,
+                            row.get::<_, Option<String>>(1)?,
+                        ))
+                    })
+                    .optional()?;
+                let Some((role, registered_parent)) = registered else {
+                    return Ok(None);
+                };
+                if registered_parent.as_deref() != parent.map(|p| p.0.as_str()) {
+                    return Ok(None);
+                }
+                // Do not reinterpret an old General confirmation as a worker
+                // subtree after replacement leaves the same ID registered.
+                if (role == Role::Director && parent.is_some())
+                    || (id == &request.scope && role != expected_role)
+                {
+                    return Ok(None);
+                }
+            }
+            effect().map(Some)
+        })
+    }
+
     pub fn agents(&self) -> Result<Vec<AgentRecord>> {
         self.with(|c| {
             let mut st = c.prepare("SELECT * FROM agents ORDER BY created_at, id")?;
@@ -2164,6 +2221,130 @@ mod tests {
                 .unwrap_err()
                 .contains("ancestry cycle")
         );
+    }
+
+    #[test]
+    fn artifact_lineage_requires_the_live_complete_path_without_crossing_directors() {
+        use demi_protocol::artifact::ArtifactPublication;
+
+        let (_dir, reg) = temp_registry();
+        let first = director("FIRST", "first");
+        let second = director("SECOND", "second");
+        let mut edge = record("EDGE", "edge");
+        let mut nested = record("NESTED", "nested");
+        let mut leaf = record("LEAF", "leaf");
+        edge.parent_id = Some(first.id.clone());
+        nested.parent_id = Some(edge.id.clone());
+        leaf.parent_id = Some(nested.id.clone());
+        for row in [&first, &second, &edge, &nested, &leaf] {
+            reg.insert_agent(row).unwrap();
+        }
+        let check_mode = |scope_kind, creator: &str, scope: &str, lineage: &[&str]| {
+            reg.with_artifact_lineage(
+                &ArtifactUnpublishParams {
+                    creator: creator.into(),
+                    key: "test".into(),
+                    publication: ArtifactPublication {
+                        instance: "test".into(),
+                        edition: 1,
+                    },
+                    scope: scope.into(),
+                    scope_kind,
+                    lineage: lineage.iter().map(|id| (*id).into()).collect(),
+                },
+                || Ok(true),
+            )
+            .unwrap()
+            .is_some()
+        };
+        let check = |creator, scope, lineage: &[&str]| {
+            check_mode(ArtifactUnpublishScope::Subtree, creator, scope, lineage)
+        };
+        assert!(check(
+            "LEAF",
+            "NESTED",
+            &["LEAF", "NESTED", "EDGE", "FIRST"]
+        ));
+        assert!(check("LEAF", "LEAF", &["LEAF", "NESTED", "EDGE", "FIRST"]));
+        assert!(!check("FIRST", "FIRST", &["FIRST"]));
+        assert!(check_mode(
+            ArtifactUnpublishScope::General,
+            "FIRST",
+            "FIRST",
+            &["FIRST"]
+        ));
+        assert!(!check_mode(
+            ArtifactUnpublishScope::General,
+            "FIRST",
+            "FIRST",
+            &["FIRST", "SECOND"]
+        ));
+        assert!(!check("LEAF", "NESTED", &["LEAF", "NESTED"]));
+        assert!(!check(
+            "LEAF",
+            "FIRST",
+            &["LEAF", "NESTED", "EDGE", "FIRST"]
+        ));
+        assert!(!check(
+            "LEAF",
+            "SECOND",
+            &["LEAF", "NESTED", "EDGE", "FIRST"]
+        ));
+        assert!(!check(
+            "NESTED",
+            "NESTED",
+            &["LEAF", "NESTED", "EDGE", "FIRST"]
+        ));
+
+        let reparent = |parent: Option<&str>| {
+            reg.exec(
+                "UPDATE agents SET parent_id = ?1 WHERE id = 'EDGE'",
+                [parent],
+            )
+            .unwrap()
+        };
+        reparent(Some("SECOND"));
+        assert!(!check(
+            "LEAF",
+            "NESTED",
+            &["LEAF", "NESTED", "EDGE", "FIRST"]
+        ));
+        assert!(check(
+            "LEAF",
+            "NESTED",
+            &["LEAF", "NESTED", "EDGE", "SECOND"]
+        ));
+
+        reparent(None);
+        assert!(!check_mode(
+            ArtifactUnpublishScope::General,
+            "EDGE",
+            "EDGE",
+            &["EDGE"]
+        ));
+        assert!(check("EDGE", "EDGE", &["EDGE"]));
+        assert!(check("LEAF", "EDGE", &["LEAF", "NESTED", "EDGE"]));
+        reparent(Some("ABSENT"));
+        assert!(!check(
+            "LEAF",
+            "EDGE",
+            &["LEAF", "NESTED", "EDGE", "ABSENT"]
+        ));
+        reparent(Some("LEAF"));
+        assert!(!check("LEAF", "EDGE", &["LEAF", "NESTED", "EDGE", "LEAF"]));
+
+        reparent(Some("SECOND"));
+        reg.exec(
+            "UPDATE agents SET role = ?1 WHERE id = 'EDGE'",
+            [to_json(&Role::Director)],
+        )
+        .unwrap();
+        assert!(!check(
+            "LEAF",
+            "NESTED",
+            &["LEAF", "NESTED", "EDGE", "SECOND"]
+        ));
+        assert!(!check("EDGE", "EDGE", &["EDGE", "SECOND"]));
     }
 
     #[test]

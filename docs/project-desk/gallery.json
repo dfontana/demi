@@ -458,6 +458,7 @@
     "scenes/review/notesready.json",
     "scenes/review/notesheld.json",
     "scenes/review/artifacts.json",
+    "scenes/review/unpublish.json",
     "scenes/review/artifactsproject.json",
     "scenes/review/copiedurl.json",
     "scenes/review/artifactnone.json",

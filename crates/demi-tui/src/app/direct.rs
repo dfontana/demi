@@ -437,6 +437,7 @@ impl App {
             .is_some_and(|a| a.handler == ProjectHandler::Director)
     }
 
+    #[cfg(test)]
     pub(super) fn can_hand_back(&self) -> bool {
         self.direct_project_target()
             .and_then(|id| self.direct_ready_authority(&id))

@@ -39,7 +39,7 @@ impl App {
 
     fn key_unrooted_target(&self) -> Option<AgentId> {
         if self.desk_is_open()
-            || self.has_explicit_project_scope()
+            || self.has_explicit_command_target()
             || self.desk_root().is_some()
             || !self.has_addressed_chat()
         {
@@ -74,10 +74,6 @@ impl App {
         self.direct_status_command()
     }
 
-    pub(super) fn key_owner_handles_project(&self) -> bool {
-        self.can_hand_back()
-    }
-
     pub(super) fn key_update_count(&self) -> Option<usize> {
         self.desk_update_count()
     }
@@ -98,14 +94,13 @@ impl App {
         use LeaderAction as A;
         match action {
             A::Desk => self.has_projects_control(),
-            A::Updates | A::SetAsideList => self.desk_root().is_some(),
+            A::Updates => self.desk_root().is_some(),
             A::NewTopic => {
                 self.link.connected
                     && self
                         .desk_project_target()
                         .is_some_and(|lead| self.project_accepts_director_discussion(&lead))
             }
-            A::SetAside => self.desk_aside_target().is_some(),
             A::CheckHandler => self.key_project_status_label().is_some(),
             A::LookAtLead => self.desk_project_target().is_some(),
             A::Identity | A::Active => self.chat_detail_available(),
@@ -154,14 +149,27 @@ impl App {
     }
 
     pub(super) fn key_artifacts_target(&self) -> Option<AgentId> {
-        if self.desk_is_open() || self.has_explicit_project_scope() || self.topic_id().is_some() {
+        if self.has_explicit_command_target() {
+            return self
+                .desk_general_command_target()
+                .or_else(|| self.desk_project_target());
+        }
+        if self.desk_is_open() || self.topic_id().is_some() {
             return self.desk_project_target();
         }
         // From a chat, the artifact subtree begins at the exact addressed
-        // worker, including nested and standalone workers.
+        // worker, including nested and standalone workers. A director root is
+        // routed separately to its own General catalog by the reader action.
         self.has_addressed_chat()
             .then(|| self.selected.clone())
             .flatten()
+    }
+
+    pub(super) fn key_general_artifacts_target(&self) -> Option<AgentId> {
+        let target = self.key_artifacts_target()?;
+        let row = self.agents.iter().find(|row| row.id == target)?;
+        (row.role == Role::Director && self.director_root_for(&target).as_ref() == Some(&target))
+            .then_some(target)
     }
 
     pub(super) fn key_project_reader_available(&self, action: LeaderAction) -> bool {
@@ -182,7 +190,9 @@ impl App {
                 self.open_project_external_review(&id)
             }
             LeaderAction::Artifacts => {
-                if let Some(id) = self.key_artifacts_target() {
+                if let Some(id) = self.key_general_artifacts_target() {
+                    self.open_general_artifacts(&id);
+                } else if let Some(id) = self.key_artifacts_target() {
                     self.open_project_artifacts(&id);
                 }
                 None
@@ -257,8 +267,6 @@ impl App {
             A::Updates => self.open_project_updates(),
             A::LookAtLead => self.look_at_project_lead(),
             A::NewTopic => self.new_project_topic(),
-            A::SetAside => self.set_aside_project(),
-            A::SetAsideList => self.open_project_set_aside(),
             A::CheckHandler => self.open_direct_details(),
             A::Identity => self.open_identity_usage(),
             A::Active => self.open_active_tree(),

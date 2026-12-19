@@ -53,7 +53,7 @@ fn overview_discussion_journey(rows: u16, cols: u16) {
     }
     tui.key(b"lncr");
     tui.key(b" p");
-    show(&mut tui, "n  New discussion");
+    show(&mut tui, "n  Discuss with director");
     assert!(!tui.shown("Rename"), "{}", tui.screen());
     tui.key(b"n");
     show(&mut tui, "Topic · Untitled discussion");
@@ -250,8 +250,7 @@ fn persisted_topic_origin_compacts_exact_opening_and_reply_but_not_owner_exchang
     tui.key(b"\r");
     tui.wait_for("Atlas Overview with the linked topic selected", WAIT, |t| {
         desk_page(t, "Atlas / Overview")
-            && t.shown("Discuss with director")
-            && t.shown("Topics share the director’s session")
+            && t.shown("Atlas · lead chat")
             && t.screen_rows()
                 .iter()
                 .filter_map(|line| desk_row(line, false))

@@ -6,6 +6,7 @@ mod common;
 mod pty;
 
 mod artifacts;
+mod artifacts_journey;
 mod artifacts_subtree;
 mod attach;
 #[path = "../boards/mod.rs"]

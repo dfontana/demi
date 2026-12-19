@@ -1,6 +1,6 @@
 {
   "title": "Choose a project",
-  "caption": "General has no implicit lead. If an action needs a project, choose one by stable ID. When viewing a project, Space p opens its commands directly.",
+  "caption": "General has no implicit lead. Select one of this director’s projects; Enter opens that project’s Project commands, and Esc returns to General. Project actions appear only after target selection.",
   "note": "General has no addressed lead. Select a project before acting. Choosing a Project scope does not send the General draft, open the lead chat or change authority.",
   "pair": "",
   "actions": [
@@ -43,8 +43,8 @@
       "",
       "",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Enter actions · Esc cancel",
-      "{muted}Esc back"
+      "{pine-bold}Select · Enter actions · Esc back",
+      ""
     ],
     "p": [
       "{pine-bold}Choose project for commands{}",
@@ -85,8 +85,8 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter actions · Esc cancel",
-      "{muted}Esc back"
+      "{pine-bold}Select · Enter actions · Esc back",
+      ""
     ],
     "k": [
       "{pine-bold}Choose project for commands{}",
@@ -109,8 +109,8 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Enter actions · Esc cancel",
-      "{muted}Esc back"
+      "{pine-bold}Select · Enter actions · Esc back",
+      ""
     ],
     "80": [
       "{pine-bold}Choose project for commands{}",
@@ -135,8 +135,8 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter actions · Esc cancel",
-      "{muted}Esc back"
+      "{pine-bold}Select · Enter actions · Esc back",
+      ""
     ],
     "120": [
       "{pine-bold}Choose project for commands{}",
@@ -161,8 +161,8 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Enter actions · Esc cancel",
-      "{muted}Esc back"
+      "{pine-bold}Select · Enter actions · Esc back",
+      ""
     ]
   }
 }

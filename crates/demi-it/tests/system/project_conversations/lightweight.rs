@@ -159,7 +159,7 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
         WAIT,
         |t| {
             desk_page(t, "Sketch the release plan / Overview")
-                && t.shown("Discussion · no workspace")
+                && t.shown("No workspace")
                 && !t.shown("Discuss with director")
         },
     );
@@ -171,7 +171,11 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
     tui.key(b"lncr");
     tui.key(b" p");
     show(&mut tui, "r  Rename project");
-    assert!(!tui.shown("New discussion"), "{}", tui.screen());
+    assert!(
+        !tui.shown("n  Discuss with") && !tui.shown("n  New discussion"),
+        "{}",
+        tui.screen()
+    );
     tui.key(b"r");
     show(&mut tui, "Rename project");
     tui.key(&[ESC, b"%c"].concat());
@@ -560,7 +564,7 @@ fn new_project_repository_journey() {
         select_project_desk_row(&mut tui, NAME);
         tui.key(b"\r");
         tui.wait_for("Overview distinguishes source from placement", WAIT, |t| {
-            t.shown("Discussion · no workspace") && t.shown("external checkout")
+            t.shown("No workspace") && t.shown("external checkout")
         });
         // The fake harness does not make tool calls. Drive the same bound RPC
         // an explicitly authorized implementation would use, not another UI send.
@@ -583,9 +587,10 @@ fn new_project_repository_journey() {
             "isolated worker appears separately in Overview",
             WAIT,
             |t| {
-                t.shown("Implementation")
-                    && t.shown("external checkout")
+                t.shown("external checkout")
                     && t.shown(&workspace_label)
+                    && !t.shown("Implementer")
+                    && !t.shown("see Desk")
             },
         );
         assert!(tui.quit().success());
@@ -677,7 +682,15 @@ fn mobile_creation_is_durable_even_if_pi_drops_the_only_prompt_and_demi_never_re
     assert_eq!(authority(&mut owner, &lead), born);
     status(&mut owner);
     let mut tui = mobile(&world);
-    choose_project(&mut tui, text);
+    tui.key(OPEN_PROJECTS);
+    select_project_desk_row(&mut tui, text);
+    tui.key(b"\r");
+    tui.wait_for("new TUI can still open the registered lead", WAIT, |t| {
+        desk_page(t, &overview) && t.shown("lead chat")
+    });
+    assert!(!tui.shown("First prompt"), "{}", tui.screen());
+    tui.key(b"\r");
+    wait_recipient(&mut tui, text);
     assert!(tui.quit().success());
     assert_eq!(prompt_inputs(&world, &lead, 1), vec![text]);
     assert!(!world.agent_dir(&lead).join("events.2.log").exists());

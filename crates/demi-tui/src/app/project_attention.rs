@@ -39,6 +39,7 @@ impl App {
         if !focused {
             self.cancel_chat_intent();
             self.invalidate_desk_paint();
+            self.blur_artifacts();
             self.transcript_drag = None;
         }
         self.dirty = true;

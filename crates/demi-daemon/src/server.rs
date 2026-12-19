@@ -348,6 +348,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                 rpc_method::PROJECT_RECOVER_HELD
                     | rpc_method::PROJECT_TAKE_QUIET
                     | rpc_method::PROJECT_HANDBACK_QUIET
+                    | rpc_method::ARTIFACTS_UNPUBLISH
             )
         {
             continue;
@@ -976,6 +977,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
     if is_owner_client(Some(h.client), h.agent_id.as_ref()) {
         if h.client == ClientKind::Tui {
             capabilities.push(demi_protocol::conversation::FRESH_CAPABILITY.into());
+            capabilities.push(demi_protocol::artifact::ARTIFACT_UNPUBLISH_CAPABILITY.into());
         }
         capabilities.push(chat::CAPABILITY.into());
         capabilities.push(authority::AUTHORITY_CAPABILITY.into());
@@ -1418,6 +1420,20 @@ fn authorize_workspace_forget(
     Ok(())
 }
 
+fn require_artifact_owner_tui(
+    kind: Option<ClientKind>,
+    caller: Option<&AgentId>,
+) -> std::result::Result<(), RpcError> {
+    if kind == Some(ClientKind::Tui) && is_owner_client(kind, caller) {
+        Ok(())
+    } else {
+        Err(no_effect(
+            NoEffect::Refused,
+            "artifact unpublish is owner TUI only",
+        ))
+    }
+}
+
 fn artifact_scope(
     d: &Daemon,
     kind: Option<ClientKind>,
@@ -1617,11 +1633,13 @@ async fn call(
         }
         rpc_method::ARTIFACTS_LIST => {
             let p: demi_protocol::artifact::ArtifactListParams = params(p)?;
-            let owner = is_owner_client(caller_kind, caller_id.as_ref());
             let creator = artifact_scope(d, caller_kind, caller_id.as_ref(), p.creator)?;
-            ok(crate::artifacts::Artifacts::list(d.clone(), creator, owner)
-                .await
-                .map_err(refused)?)
+            let owner_tui = owner && caller_kind == Some(ClientKind::Tui);
+            ok(
+                crate::artifacts::Artifacts::list(d.clone(), creator, owner, owner_tui)
+                    .await
+                    .map_err(refused)?,
+            )
         }
         rpc_method::ARTIFACTS_REMOVE => {
             let p: demi_protocol::artifact::ArtifactRemoveParams = params(p)?;
@@ -1631,6 +1649,14 @@ async fn call(
                 .await
                 .map_err(refused)?;
             ok(demi_protocol::artifact::ArtifactRemoveResult { removed })
+        }
+        rpc_method::ARTIFACTS_UNPUBLISH => {
+            require_artifact_owner_tui(caller_kind, caller_id.as_ref())?;
+            ok(
+                crate::artifacts::Artifacts::unpublish(d.clone(), params(p)?)
+                    .await
+                    .map_err(refused)?,
+            )
         }
         rpc_method::BOARDS_THREADS => {
             board_rpc::call(p, |p| d.reg.boards_threads(caller_id.as_ref(), p))
@@ -2264,6 +2290,389 @@ mod tests {
         .unwrap()
         .unwrap();
         serde_json::from_slice(&response).unwrap()
+    }
+
+    async fn stage_test_artifact(d: &Daemon, creator: &AgentId) {
+        let mut env = std::collections::BTreeMap::new();
+        d.artifacts.stage_env(creator, &mut env).await;
+        let key = std::path::Path::new(&env[demi_protocol::env::ARTIFACT_STAGE]).join("test");
+        std::fs::create_dir(&key).unwrap();
+        std::fs::write(key.join("index.html"), "<p>test</p>").unwrap();
+    }
+
+    #[tokio::test]
+    async fn unpublish_is_owner_tui_only_and_pins_the_creator_key_and_edition() {
+        use crate::daemon::test_support::{director_record, record, scratch_daemon};
+        use demi_protocol::artifact::{
+            ARTIFACT_UNPUBLISH_CAPABILITY, ArtifactPublication, ArtifactStatus,
+            ArtifactUnpublishParams, ArtifactUnpublishScope,
+        };
+
+        let (temp, mut d) = scratch_daemon();
+        Arc::get_mut(&mut d).unwrap().artifacts = crate::artifacts::Artifacts::test_with_store(
+            &temp.path().join("artifacts"),
+            ArtifactStatus::Ready,
+        );
+        let root = director_record("00000000000000000000000000".into());
+        let mut worker = record("00000000000000000000000001".into());
+        worker.parent_id = Some(root.id.clone());
+        worker.spec.parent_id = worker.parent_id.clone();
+        for creator in [&root, &worker] {
+            d.reg.insert_agent(creator).unwrap();
+            stage_test_artifact(&d, &creator.id).await;
+        }
+
+        let req =
+            |method, params| json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
+        let handshake = |client, agent_id: Option<&AgentId>| {
+            req(
+                rpc_method::HELLO,
+                json!({"client": client, "protocolVersion": PROTOCOL_VERSION, "agentId": agent_id}),
+            )
+        };
+        let publish = || {
+            req(
+                rpc_method::ARTIFACTS_PUBLISH,
+                json!({
+                    "key":"test", "title":"Test", "entry":"index.html", "files":["index.html"]
+                }),
+            )
+        };
+        let list = |creator: &AgentId| req(rpc_method::ARTIFACTS_LIST, json!({"creator":creator}));
+        let unpublish =
+            |p: &ArtifactUnpublishParams| req(rpc_method::ARTIFACTS_UNPUBLISH, json!(p));
+        let has_capability = |hello: &Value| {
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(ARTIFACT_UNPUBLISH_CAPABILITY))
+        };
+        let (root_task, mut root_bridge) =
+            connected_rpc(d.clone(), temp.path().join("root.sock")).await;
+        assert!(!has_capability(
+            &rpc(&mut root_bridge, handshake("bridge", Some(&root.id)))
+                .await
+                .result
+                .unwrap()
+        ));
+        assert!(
+            rpc(&mut root_bridge, publish()).await.result.unwrap()["receipt"]
+                .get("publication")
+                .is_none()
+        );
+        let (bridge_task, mut bridge) =
+            connected_rpc(d.clone(), temp.path().join("bridge.sock")).await;
+        assert!(!has_capability(
+            &rpc(&mut bridge, handshake("bridge", Some(&worker.id)))
+                .await
+                .result
+                .unwrap()
+        ));
+        let first = rpc(&mut bridge, publish()).await.result.unwrap();
+        assert!(first["receipt"].get("publication").is_none());
+        let (tui_task, mut owner) = connected_rpc(d.clone(), temp.path().join("tui.sock")).await;
+        assert!(has_capability(
+            &rpc(&mut owner, handshake("tui", None))
+                .await
+                .result
+                .unwrap()
+        ));
+        let first_list = rpc(&mut owner, list(&worker.id)).await.result.unwrap();
+        let first_publication: ArtifactPublication =
+            serde_json::from_value(first_list["receipts"][0]["publication"].clone()).unwrap();
+        let mut target = ArtifactUnpublishParams {
+            creator: worker.id.clone(),
+            key: "test".into(),
+            publication: first_publication.clone(),
+            scope: worker.id.clone(),
+            scope_kind: ArtifactUnpublishScope::Subtree,
+            lineage: vec![worker.id.clone(), root.id.clone()],
+        };
+
+        let denied = rpc(&mut bridge, unpublish(&target)).await.error.unwrap();
+        assert_eq!(denied.no_effect(), Some(NoEffect::Refused));
+        assert!(
+            rpc(&mut bridge, list(&worker.id)).await.result.unwrap()["receipts"][0]
+                .get("publication")
+                .is_none()
+        );
+        assert!(rpc(&mut bridge, list(&root.id)).await.error.is_some());
+        for (idx, (client, agent)) in [
+            ("cli", None),
+            ("cli", Some(&worker.id)),
+            ("tui", Some(&worker.id)),
+            ("mcp", Some(&worker.id)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (task, mut client_conn) =
+                connected_rpc(d.clone(), temp.path().join(format!("other{idx}.sock"))).await;
+            assert!(!has_capability(
+                &rpc(&mut client_conn, handshake(client, agent))
+                    .await
+                    .result
+                    .unwrap()
+            ));
+            assert_eq!(
+                rpc(&mut client_conn, unpublish(&target))
+                    .await
+                    .error
+                    .unwrap()
+                    .no_effect(),
+                Some(NoEffect::Refused)
+            );
+            if client == "cli" {
+                let receipt = &rpc(&mut client_conn, list(&worker.id))
+                    .await
+                    .result
+                    .unwrap()["receipts"][0];
+                assert!(
+                    receipt == &first["receipt"],
+                    "legacy receipt shape stays unchanged"
+                );
+            }
+            drop(client_conn);
+            task.await.unwrap();
+        }
+
+        let second = rpc(&mut bridge, publish()).await.result.unwrap();
+        assert!(
+            first["receipt"]["url"] == second["receipt"]["url"],
+            "replacement preserves URL"
+        );
+        assert_eq!(
+            rpc(&mut owner, unpublish(&target)).await.result.unwrap(),
+            json!("stale")
+        );
+        let current = rpc(&mut owner, list(&worker.id)).await.result.unwrap();
+        let current: ArtifactPublication =
+            serde_json::from_value(current["receipts"][0]["publication"].clone()).unwrap();
+        assert!(
+            current.instance == first_publication.instance,
+            "replacement preserves instance"
+        );
+        assert_eq!(current.edition, first_publication.edition + 1);
+        assert!(
+            !second["receipt"]["url"]
+                .as_str()
+                .unwrap()
+                .contains(&current.instance)
+        );
+        target.publication = current;
+        target.scope = root.id.clone();
+        assert_eq!(
+            rpc(&mut owner, unpublish(&target)).await.result.unwrap(),
+            json!("scope_changed")
+        );
+        target.scope = worker.id.clone();
+        assert_eq!(
+            rpc(&mut owner, unpublish(&target)).await.result.unwrap(),
+            json!("removed")
+        );
+        assert_eq!(
+            rpc(&mut owner, unpublish(&target)).await.result.unwrap(),
+            json!("stale")
+        );
+        assert!(
+            rpc(&mut owner, list(&worker.id)).await.result.unwrap()["receipts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            rpc(&mut owner, list(&root.id)).await.result.unwrap()["receipts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let recreated = rpc(&mut bridge, publish()).await.result.unwrap();
+        assert!(
+            recreated["receipt"]["url"] != first["receipt"]["url"],
+            "recreation changes URL"
+        );
+        let recreated_list = rpc(&mut owner, list(&worker.id)).await.result.unwrap();
+        assert_eq!(
+            recreated_list["receipts"][0]["publication"]["edition"],
+            first_publication.edition
+        );
+        target.publication = first_publication;
+        assert_eq!(
+            rpc(&mut owner, unpublish(&target)).await.result.unwrap(),
+            json!("stale")
+        );
+
+        // An admitted project unpublish fences replacement the same way as
+        // legacy Mutate. A replacement already in flight gives no effect.
+        target.publication =
+            serde_json::from_value(recreated_list["receipts"][0]["publication"].clone()).unwrap();
+        let permits = admit_rpc(
+            &d,
+            rpc_method::ARTIFACTS_UNPUBLISH,
+            &json!(target),
+            None,
+            Some(ClientKind::Tui),
+        )
+        .unwrap();
+        assert_eq!(permits[0].leads(), std::slice::from_ref(&worker.id));
+        assert!(d.reg.coordination.replace(&d.reg, &root.id).is_err());
+        drop(permits);
+
+        let root_list = rpc(&mut owner, list(&root.id)).await.result.unwrap();
+        let general = ArtifactUnpublishParams {
+            creator: root.id.clone(),
+            scope: root.id.clone(),
+            scope_kind: ArtifactUnpublishScope::General,
+            lineage: vec![root.id.clone()],
+            publication: serde_json::from_value(root_list["receipts"][0]["publication"].clone())
+                .unwrap(),
+            key: "test".into(),
+        };
+        let replacement = d.reg.coordination.replace(&d.reg, &root.id).unwrap();
+        let error = rpc(&mut owner, unpublish(&target)).await.error.unwrap();
+        assert_eq!(error.no_effect(), Some(NoEffect::Refused));
+        assert!(error.message.contains("coordination is changing"));
+
+        // Commit actual replacement: the worker's root changes and the
+        // original director becomes a standalone worker at the same ID.
+        let next = director_record("00000000000000000000000002".into());
+        d.reg.replace_director(&root.id, &next, None, None).unwrap();
+        drop(replacement);
+        for stale_scope in [&target, &general] {
+            assert_eq!(
+                rpc(&mut owner, unpublish(stale_scope))
+                    .await
+                    .result
+                    .unwrap(),
+                json!("scope_changed")
+            );
+        }
+        assert!(
+            rpc(&mut owner, list(&root.id)).await.result.unwrap() == root_list,
+            "retired General publication remains intact"
+        );
+        assert!(
+            rpc(&mut owner, list(&worker.id)).await.result.unwrap() == recreated_list,
+            "reparented worker publication remains intact"
+        );
+        let new_scope = ArtifactUnpublishParams {
+            scope_kind: ArtifactUnpublishScope::Subtree,
+            ..general
+        };
+        assert_eq!(
+            rpc(&mut owner, unpublish(&new_scope)).await.result.unwrap(),
+            json!("removed")
+        );
+        assert_eq!(
+            rpc(
+                &mut bridge,
+                req(rpc_method::ARTIFACTS_REMOVE, json!({"key":"test"}))
+            )
+            .await
+            .result
+            .unwrap(),
+            json!({"removed":true})
+        );
+
+        drop((owner, bridge, root_bridge));
+        for task in [tui_task, bridge_task, root_task] {
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_tui_unpublish_requires_a_request_and_ready_store() {
+        use crate::daemon::test_support::{record, scratch_daemon};
+        use demi_protocol::artifact::ArtifactStatus;
+
+        let (temp, mut d) = scratch_daemon();
+        let id = record("00000000000000000000000001".into());
+        d.reg.insert_agent(&id).unwrap();
+        let root = temp.path().join("artifacts");
+        Arc::get_mut(&mut d).unwrap().artifacts =
+            crate::artifacts::Artifacts::test_with_store(&root, ArtifactStatus::Ready);
+        stage_test_artifact(&d, &id.id).await;
+        let publish = call(
+            &d,
+            rpc_method::ARTIFACTS_PUBLISH,
+            json!({
+                "key":"test", "title":"Test", "entry":"index.html", "files":["index.html"]
+            }),
+            Some(id.id.clone()),
+            Some(ClientKind::Bridge),
+        )
+        .await
+        .unwrap();
+        let list = async |d: &Arc<Daemon>| {
+            call(
+                d,
+                rpc_method::ARTIFACTS_LIST,
+                json!({}),
+                None,
+                Some(ClientKind::Tui),
+            )
+            .await
+            .unwrap()
+        };
+        let publication = list(&d).await["receipts"][0]["publication"].clone();
+        assert!(publication.is_object());
+        let unpublish = json!({
+            "creator": id.id, "key":"test", "publication":publication, "scope":id.id,
+            "scope_kind":"subtree", "lineage":[id.id]
+        });
+        let (task, mut owner) = connected_rpc(d.clone(), temp.path().join("notice.sock")).await;
+        assert!(
+            rpc(
+                &mut owner,
+                json!({
+                    "jsonrpc":"2.0", "id":1, "method":rpc_method::HELLO,
+                    "params":{"client":"tui", "protocolVersion":PROTOCOL_VERSION}
+                })
+            )
+            .await
+            .result
+            .is_some()
+        );
+        let mut notice = serde_json::to_vec(&json!({
+            "jsonrpc":"2.0", "method":rpc_method::ARTIFACTS_UNPUBLISH, "params":unpublish
+        }))
+        .unwrap();
+        notice.push(b'\n');
+        owner.get_mut().write_all(&notice).await.unwrap();
+        drop(owner);
+        task.await.unwrap();
+        // Let any wrongly admitted detached mutation finish before inspecting.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while Arc::strong_count(&d) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            list(&d).await["receipts"][0]["publication"] == publication,
+            "notification cannot unpublish"
+        );
+        for status in [ArtifactStatus::Off, ArtifactStatus::Unavailable] {
+            Arc::get_mut(&mut d).unwrap().artifacts =
+                crate::artifacts::Artifacts::test_with_store(&root, status);
+            let listing = list(&d).await;
+            assert_eq!(listing["status"], json!(status));
+            let receipt = &listing["receipts"][0];
+            assert_eq!(receipt["key"], publish["receipt"]["key"]);
+            assert!(receipt.get("publication").is_none());
+            let result = call(
+                &d,
+                rpc_method::ARTIFACTS_UNPUBLISH,
+                unpublish.clone(),
+                None,
+                Some(ClientKind::Tui),
+            )
+            .await;
+            assert_eq!(result.unwrap(), json!("unavailable"));
+        }
     }
 
     #[tokio::test]

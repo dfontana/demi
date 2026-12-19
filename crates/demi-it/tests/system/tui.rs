@@ -2918,7 +2918,7 @@ fn quit_warns_before_losing_the_exact_check_for_an_unconfirmed_project_start() {
 }
 
 #[test]
-fn project_set_aside_is_immediate_and_does_not_stop_the_lead() {
+fn retired_project_set_aside_chords_do_not_navigate_or_mutate() {
     let mut world = World::for_tui();
     world.start_daemon(&[]);
     let mut owner = world.client();
@@ -2936,28 +2936,39 @@ fn project_set_aside_is_immediate_and_does_not_stop_the_lead() {
     for (height, width) in [(22, 40), (28, 54)] {
         let mut tui = TuiPty::spawn(&world, height, width, &[]);
         wait_recipient(&mut tui, "director");
+        tui.send(b"iRetained General draft\x1b[27u");
+        wait_shown(&mut tui, "Retained General draft");
         tui.send(b" w");
         tui.wait_for("Lead on the Desk", WAIT, |t| {
             t.shown("Project desk") && lead_row(t)
         });
         tui.send(b"j\r");
         review_operation(&mut tui, "Lead / Overview", "Lead · lead chat");
-        tui.send(b" p\x1b[115;1:2u"); // Enhanced Repeat is not the command press.
-        wait_shown(&mut tui, "Space p · Project");
-        tui.send(b"s");
-        tui.wait_for("only the local Desk list changed", WAIT, |t| {
-            t.shown("Project desk") && t.shown("Set aside") && !lead_row(t)
-        });
-        assert_eq!(owner.row(&lead)["lifecycle"]["state"], "running");
-        tui.send(b"\r"); // Set aside selects its disclosure row.
-        review_operation(&mut tui, "Desk / Set aside", "Enter bring back");
-        assert!(tui.shown("Lead"));
-        tui.send(b"\r");
-        wait_shown(&mut tui, "No projects set aside.");
+
+        for suffix in *b"sf" {
+            tui.send(b" p");
+            wait_shown(&mut tui, "Space p · Project");
+            tui.send(&[suffix]);
+            let command = format!("No command for p {}", char::from(suffix));
+            wait_shown(&mut tui, &command);
+            assert!(!tui.shown("Desk / Set aside"));
+            assert_eq!(owner.row(&lead)["lifecycle"]["state"], "running");
+            tui.send(pty::ESC);
+            tui.wait_for("unknown chord leaves the Overview open", WAIT, |t| {
+                !t.shown("Space p · Project") && t.shown("Lead / Overview")
+            });
+        }
+
         tui.send(pty::ESC);
-        tui.wait_for("Lead restored to the Desk", WAIT, |t| {
-            !t.shown("Desk / Set aside") && lead_row(t)
+        tui.wait_for("Overview returns to the project list", WAIT, |t| {
+            lead_row(t) && t.shown("Project desk")
         });
+        tui.send(pty::ESC);
+        tui.wait_for(
+            "the retained draft is still addressed to General",
+            WAIT,
+            |t| addressed(t, "director") && t.shown("Retained General draft"),
+        );
         quit_case(&world, &mut tui);
     }
 }

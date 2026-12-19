@@ -32,7 +32,11 @@ for path in gallery["scenes"]:
     if key in meta or not re.fullmatch("[a-z0-9]+", key):
         raise ValueError(f"Duplicate or invalid scene ID: {path}")
     meta[key] = scene
-    meta[key]["g"] = Path(path).parent.name.title().replace("Mcp", "MCP")
+    meta[key]["g"] = (
+        "Historical"
+        if scene.get("historical")
+        else Path(path).parent.name.title().replace("Mcp", "MCP")
+    )
     screens = scene.pop("screens")
     if screens.keys() != sizes.keys():
         raise ValueError(f"{key}: need a grid for every viewport")
@@ -226,6 +230,7 @@ order = [
     "Tree",
     "Boards",
     "Review",
+    "Historical",
     "Return",
     "Today",
 ]
@@ -243,6 +248,7 @@ grouptitles = {
     "Desk": "Project desk",
     "Projects": "Lightweight projects",
     "Topics": "Historical director discussion · read-only",
+    "Historical": "Historical Project Desk · v0.1.1 · read only",
     "Chat": "General & usage",
     "Activity": "Working chat",
     "Outbox": "Message delivery",
@@ -380,6 +386,10 @@ def echo_png(cells):
 
 def scene_kind(k):
     scene = meta[k]
+    if scene.get("historical"):
+        return "Historical v0.1.1 illustration · read only"
+    if scene.get("working_tree"):
+        return "Current working-tree illustration · unreleased"
     if scene["g"] == "Today":
         return "Historical PTY capture"
     if scene["g"] == "Topics":
@@ -488,7 +498,7 @@ def begin(k):
             "xbusy": "Working chat",
             "xrestored": "Restored",
             "longerr": "Long error",
-            "xhidden": "Set aside",
+            "xhidden": "Set aside · v0.1.1",
             "xwaiting": "Waiting",
             "xmcp": "MCP",
             "permission": "Permission",
@@ -614,7 +624,10 @@ def render(k):
             + "</div>"
         )
         actclass = "triage"
-    elif g == "Topics":
+    elif kind in (
+        "Historical illustration · read only",
+        "Historical v0.1.1 illustration · read only",
+    ):
         buttons = '<span class="retired">Historical illustration · retired controls are not simulated.</span>'
         actclass = "historical"
     elif kind == "Design only" or g == "Today":
@@ -641,6 +654,8 @@ def render(k):
         comparison = {
             "Historical PTY capture": "Compare historical capture →",
             "Historical illustration · read only": "Compare historical illustration →",
+            "Historical v0.1.1 illustration · read only": "Compare v0.1.1 historical illustration →",
+            "Current working-tree illustration · unreleased": "Compare current working-tree illustration →",
             "Design only": "Compare design proposal →",
             "v0.1.1 illustration": "Compare v0.1.1 illustration →",
         }[scene_kind(pair)]
@@ -648,6 +663,8 @@ def render(k):
     simulation = {
         "Historical PTY capture": "Offline Pi fixture · older terminal capture.",
         "Historical illustration · read only": "Retired controls are not simulated.",
+        "Historical v0.1.1 illustration · read only": "Retired v0.1.1 controls are not simulated.",
+        "Current working-tree illustration · unreleased": "Hand-edited illustration of approved unreleased behavior, not a release capture.",
         "Design only": "Proposal, not a current key or feature reference.",
         "v0.1.1 illustration": "Sample terminal cells · links illustrate effects, not a running app.",
     }[kind]
@@ -738,7 +755,6 @@ def listing():
                 ("xbusy", "Who is working?"),
                 ("files", "Files, paste & external editing"),
                 ("xrestored", "Stash an unsent prompt"),
-                ("xhidden", "Set aside a whole chat"),
                 ("xmcp", "MCP & native panels"),
             ],
         ),
@@ -768,7 +784,14 @@ def listing():
             ],
         ),
         (
-            "04 / Historical illustrations · read only",
+            "04 / Historical v0.1.1 Project Desk controls · read only",
+            [
+                ("xhidden", "Set aside project · v0.1.1 only"),
+                ("xshelf", "Set aside list · v0.1.1 only"),
+            ],
+        ),
+        (
+            "05 / Historical director-discussion illustrations · read only",
             [
                 ("directorzero", "Old director-topic creation, rename & link"),
                 ("directorhistory", "Historical director-topic evidence"),
@@ -818,7 +841,9 @@ def listing():
                             named.get(
                                 k,
                                 (
-                                    "Historical · " if g in ("Topics", "Today")
+                                    "Current working tree · unreleased · " if meta[k].get("working_tree")
+                                    else "Historical · v0.1.1 · " if g == "Historical"
+                                    else "Historical · " if g in ("Topics", "Today")
                                     else "Design only · " if meta[k].get("design_only")
                                     else ""
                                 ) + title(k),
@@ -850,7 +875,7 @@ def keyref():
     out += rule(
         "The big changes",
         "<b>v → Space v</b> toggles Quiet / All from the transcript or a focused Normal composer, not Insert. <b>m → Space c n</b> reads a fresh notice. <b>Space q</b> quits a clean TUI immediately; only a nonempty unsent local draft or the exact TUI-local ID needed to inspect an unsettled handoff/operation opens <b>Quit Demi?</b>. An empty New project composer, other active agents, or an attached Pi alone do not; <b>q quit TUI</b> accepts the warning. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
-        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. <b>Space a</b> opens Agent: <b>a</b> attaches/rejoins, <b>r</b> resumes, <b>p</b> parks, <b>w</b> wakes and <b>c</b> compacts immediately when eligible. Resume shows <b>r resume</b> only when it may release held input. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Tree <b>r/p/w/c</b> likewise acts immediately on eligible members of the addressed registered branch; only a Resume that may release held input needs an explicit review. <b>Space p s</b> immediately sets aside the exact project. No shifted twins.",
+        "Artifacts move from <b>Space a</b> to <b>Space p a</b>. From General, choose General in the <b>Space p</b> target chooser and press Enter; <b>Space p · General</b> shows only <b>a Artifacts</b> for that director across <b>/new</b>. From a project/topic/Overview or exact worker chat, <b>Space p a</b> keeps that selected project or worker subtree. Enter or <b>y</b> copies the selected receipt’s reusable link, which opens its latest edition; <b>Ctrl+r</b> refreshes only that scope, and <b>u</b> opens an edition-pinned Unpublish review. Stale scope never falls back or retries; changed or missing unpublish targets report <b>No unpublish: changed or gone</b>. <b>Space a</b> opens Agent: <b>a</b> attaches/rejoins, <b>r</b> resumes, <b>p</b> parks, <b>w</b> wakes and <b>c</b> compacts immediately when eligible. Resume shows <b>r resume</b> only when it may release held input. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Tree <b>r/p/w/c</b> likewise acts immediately on eligible members of the addressed registered branch; only a Resume that may release held input needs an explicit review. Set aside and Set aside list are retired, not aliases. No shifted twins.",
         "These are current bindings, not aliases for the retired keys. Direct means immediate <em>in the owning context</em>, not a key that overrides every dialog.",
     )
     out += rule(
@@ -859,7 +884,7 @@ def keyref():
     )
     out += rule(
         "Routine chords act immediately; keep only real consequence reviews",
-        "A complete action chord runs the named command on its exact current target without another menu or acceptance key. A clean <b>Space q</b>, <b>Space p s</b>, and eligible Agent/Tree Resume, Park, Wake and Compact do not open confirmation screens. Attach/rejoin goes straight to the existing host handoff progress. If Quit would lose a local draft or check ID, show the named loss and require <b>q quit TUI</b>. If Resume may release held input, show only the exact selected/eligible target(s) whose input may be released and require <b>r resume</b>; never include skipped members or submit text to them.",
+        "A complete action chord runs the named command on its exact current target without another menu or acceptance key. A clean <b>Space q</b> and eligible Agent/Tree Resume, Park, Wake and Compact do not open confirmation screens. Attach/rejoin goes straight to the existing host handoff progress. If Quit would lose a local draft or check ID, show the named loss and require <b>q quit TUI</b>. If Resume may release held input, show only the exact selected/eligible target(s) whose input may be released and require <b>r resume</b>; never include skipped members or submit text to them.",
         "Commands use the exact focused target or registered Tree branch, not a name match. Demi rechecks branch membership and displayed eligibility before dispatch. Park, Wake, Compact and Attach are not reviews. For a handler toggle, the scoped action must be visible before pressing h; there is no timed delay or repeat-letter acceptance for a clean toggle.",
         "Retain explicit acceptance for Kill, each Delete choice, Tree Interrupt, a Take over that reviews an actual open request, Inbox answers, explicit send/retry, and other extension-owned effects. A clean Space p h handler toggle executes directly. A painted consequence review still requires its displayed fresh accept key, rejects enhanced Repeat events, and is invalidated by target/selection/eligibility drift. Legacy byte-only terminals cannot always distinguish held-key raw bytes from fast taps; document that limit without imposing a timed pause. Enter stays navigation or selection where advertised; do not alias controls.",
     )
@@ -930,11 +955,11 @@ def keyref():
             [
                 ("Enter", "From Desk project row: open Overview", "project"),
                 ("Enter", "Open the selected row in Overview", "implementation"),
-                ("Space p n", "New discussion · regular project only", "newtopic"),
+                ("Space p n", "Discuss with Demi · regular project only", "newtopic"),
                 ("Space p r", "Rename the selected writable discussion", "renamediscussion"),
                 ("Space p r", "Rename the lightweight project", "renameproject"),
                 ("Space p c", "Check handler or exact transfer receipt", "check"),
-                ("Space p s", "Set aside the scoped project if eligible", "xhidden"),
+                ("Space p a", "List artifacts for this exact project", "artifactsproject"),
             ],
         ),
         (
@@ -942,7 +967,10 @@ def keyref():
             [
                 ("Space p w", "Read Workspace details", "workspace"),
                 ("Space p e", "Open external review when eligible", "review"),
-                ("Space p a", "List this chat’s artifact subtree", "artifacts"),
+                ("Space p a", "List this exact worker subtree’s artifacts", "artifacts"),
+                ("Enter / y", "Copy the selected edition link to open", "copiedurl"),
+                ("u", "Open Unpublish artifact? for the selected edition", "unpublish"),
+                ("Ctrl+r", "Refresh this exact artifact scope", "artifacts"),
             ],
         ),
         (
@@ -1155,7 +1183,7 @@ def design():
     )
     out += rule(
         "07 · Publications follow their creator",
-        "The selected project or chat limits the list. The agent that actually published an artifact owns it and receives its feedback. A director can publish from General even when a worker prepared the staging files; a project list may not show that publication. Deleting the worker does not remove a director-owned artifact; /new preserves the director identity. Use <b>Review artifacts</b> in the owner guide for exact-creator lookup and removal. " + a("artifacts", "Read the artifact example →"),
+        "The selected project or chat limits the list. From General, choose the exact General target and press Enter; <b>Space p · General</b> has only <b>a Artifacts</b> and shows that director across /new. Project/topic/Overview uses the selected project; an exact worker chat uses its worker subtree. The agent that actually published an artifact owns it and receives its feedback. A director can publish from General even when a worker prepared the staging files; a project list may not show that publication. Deleting the worker does not remove a director-owned artifact. Enter or <b>y</b> copies the receipt’s link to its latest edition, <b>Ctrl+r</b> refreshes only the scope, and <b>u</b> opens edition-pinned Unpublish; confirm with Enter or a deliberate click on the painted action, or Esc to cancel. Unpublish revokes link access and deletes saved feedback, but already-sent input remains sent. If the target changed or disappeared, show <b>No unpublish: changed or gone</b> and do not substitute another artifact. Use <b>Review artifacts</b> in the owner guide for exact-creator lookup and removal. " + a("artifacts", "Read the artifact example →"),
     )
     out += rule(
         "08 · Five reference grids",

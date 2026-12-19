@@ -54,6 +54,12 @@ impl App {
         worker: Option<&Worker>,
     ) -> Option<HostAction> {
         let owner = self.input_owner();
+        let held_enter = self.artifacts.enter_held(key, Instant::now());
+        if held_enter && self.artifacts.fence_enter_after_unpublish {
+            // A byte-only terminal can repeat Enter as a fresh-looking press.
+            // Never let the tail of confirmation copy the next link or reach chat.
+            return None;
+        }
         if key.kind == KeyEventKind::Press {
             self.cancel_project_prompt_pointer();
             if let Some(picker) = &mut self.popup.picker {
@@ -109,6 +115,12 @@ impl App {
                 self.fresh_key(key, Instant::now());
             } else if self.outbox.review_open() {
                 self.outbox_key(key);
+            } else if self.artifact_review_open() && held_enter {
+                // Do not forward a repeat or an Enter still held from the chooser.
+                if let Some(confirm) = &mut self.quit_confirmation {
+                    confirm.held_enter_hint = true;
+                    self.dirty = true;
+                }
             } else {
                 self.confirmation_key(key);
             }
@@ -185,7 +197,8 @@ impl App {
         if self.try_open_context_help(key) {
             return;
         }
-        if self.active_topic_key(key) || self.topic_read_only() {
+        if self.focus != Focus::Artifacts && (self.active_topic_key(key) || self.topic_read_only())
+        {
             return;
         }
         let focus = self.focus;
@@ -792,7 +805,7 @@ impl App {
     }
 
     pub(super) fn finish_project_command_target(&mut self) {
-        if self.key_project_target().is_some() {
+        if self.key_project_target().is_some() || self.desk_general_command_target().is_some() {
             self.open_leader(LeaderMenu::Project);
         }
     }
@@ -980,6 +993,18 @@ impl App {
                     | A::Latest
             );
         }
+        if self
+            .leader
+            .as_ref()
+            .is_some_and(|leader| leader.menu == LeaderMenu::Project)
+            && self.desk_general_command_target().is_some()
+            && LeaderMenu::Project
+                .bindings()
+                .iter()
+                .any(|binding| binding.action == action)
+        {
+            return action == A::Artifacts;
+        }
         match action {
             A::ToggleActivity => self.topic_id().is_none() && !self.key_desk_is_open(),
             A::StartProject => self.can_start_project_from_general(),
@@ -990,7 +1015,6 @@ impl App {
             {
                 false
             }
-            A::SetAside if self.key_owner_handles_project() => false,
             A::ToggleHandler => self.project_direct_scope().is_some(),
             A::CheckHandler => self.key_project_status_label().is_some(),
             A::RenameOverview => self.overview_rename_target().is_some(),
@@ -1009,7 +1033,9 @@ impl App {
             A::Open(LeaderMenu::Agent | LeaderMenu::Tree) | A::Latest => addressed,
             A::Board => self.key_board_target().is_some(),
             A::Open(LeaderMenu::Project) => {
-                self.key_project_target().is_some() || self.has_projects_control()
+                self.key_project_target().is_some()
+                    || self.desk_general_command_target().is_some()
+                    || self.has_projects_control()
             }
             A::Directors | A::Issues | A::Quit | A::RepoBoards | A::Open(_) => true,
             A::Inbox => self.focus != Focus::Inbox,
@@ -1033,14 +1059,9 @@ impl App {
                 .project_direct_scope()
                 .is_some_and(|s| current && self.toggle_supported(s.before.handler)),
             A::RenameOverview => self.overview_rename_target().is_some(),
-            A::Desk
-            | A::Updates
-            | A::LookAtLead
-            | A::NewTopic
-            | A::CheckHandler
-            | A::SetAside
-            | A::SetAsideList
-            | A::Workspace => self.key_integrated_action_available(action),
+            A::Desk | A::Updates | A::LookAtLead | A::NewTopic | A::CheckHandler | A::Workspace => {
+                self.key_integrated_action_available(action)
+            }
             A::Artifacts | A::Review => self.key_project_reader_available(action),
             A::Agent(operation) => {
                 addressed && current && self.key_agent_action_available(operation)
@@ -1097,8 +1118,6 @@ impl App {
             | A::LookAtLead
             | A::NewTopic
             | A::CheckHandler
-            | A::SetAside
-            | A::SetAsideList
             | A::Workspace => {
                 self.key_integrated_action(action);
             }

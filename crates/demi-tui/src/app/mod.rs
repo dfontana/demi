@@ -47,6 +47,7 @@ pub use tree::resume_all_order;
 pub(crate) use tree_ops::TreeJob;
 
 use artifacts::Artifacts;
+pub(crate) use artifacts::UnpublishPlan;
 use board::BoardState;
 use feedback_layout::{PaneFeedback, draw_feedback_rows, form_issue, take_rows};
 use help::{LeaderAnchor, LeaderState};
@@ -1023,6 +1024,7 @@ enum ConfirmationKind {
     Quit(Box<operations::ExitPlan>),
     Agent(operations::AgentPlan),
     Tree(tree_ops::TreeJob),
+    Artifact(Box<artifacts::UnpublishPlan>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1037,6 +1039,7 @@ struct Confirmation {
     accept: Rect,
     cancel: Rect,
     pressed_accept: bool,
+    held_enter_hint: bool,
     disarmed: Option<ReviewDisarmed>,
 }
 
@@ -1048,6 +1051,7 @@ impl Confirmation {
             accept: Rect::default(),
             cancel: Rect::default(),
             pressed_accept: false,
+            held_enter_hint: false,
             disarmed: None,
         }
     }
@@ -1564,6 +1568,7 @@ impl App {
         self.composer_chrome.activity_hit = Rect::default();
         self.message.invalidate_hits();
         self.outbox.invalidate_paint();
+        self.artifacts.invalidate_paint();
         self.fresh.clear_paint();
         if let Some(dialog) = &mut self.remove {
             dialog.clear_hits();
@@ -1622,7 +1627,9 @@ impl App {
                     || owner == InputOwner::Leader
                     || self.review_letter(owner).is_some()
                     || self.review_suffix_down.is_some()
-                    || self.fresh.review_open(),
+                    || self.fresh.review_open()
+                    || self.focus == Focus::Artifacts
+                    || self.artifact_review_open(),
             )
             .map_err(|error| format!("set local keyboard mode: {error}"))?;
             if self.dirty {
@@ -1844,7 +1851,14 @@ impl App {
             Focus::Board => self.draw_board(frame, body),
             Focus::Artifacts => {
                 self.draw_artifacts(frame, body);
-                body
+                // Let transient notices cover the divider, not the exact scope
+                // heading or an actionable row on a phone-width terminal.
+                Rect::new(
+                    body.x,
+                    body.y.saturating_add(1),
+                    body.width,
+                    body.height.saturating_sub(1),
+                )
             }
             Focus::Inbox => {
                 let feedback = PaneFeedback::collect(self, false, self.inbox.detail_open);

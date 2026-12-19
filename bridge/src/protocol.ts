@@ -2290,6 +2290,14 @@ export interface ArtifactReceipt {
   entry: string;
   updated_at_ms: number;
   url?: string | null;
+  /** Present only in ready catalog reads by the owner TUI. */
+  publication?: ArtifactPublication | null;
+}
+
+/** Not a review link or authorization: identifies one committed edition. */
+export interface ArtifactPublication {
+  instance: string;
+  edition: number;
 }
 
 export interface ArtifactListParams {

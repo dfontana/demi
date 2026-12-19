@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use demi_daemon::paths::Paths;
 use demi_daemon::util::Result;
 use demi_protocol::agent::Lifecycle;
-use demi_protocol::artifact::{ArtifactListParams, ArtifactListResult};
+use demi_protocol::artifact::{
+    ARTIFACT_UNPUBLISH_CAPABILITY, ArtifactListParams, ArtifactListResult, ArtifactUnpublishParams,
+    ArtifactUnpublishResult,
+};
 use demi_protocol::authority::{
     AUTHORITY_CAPABILITY, AuthorityFence, AuthorityParams, HandbackQuietParams,
     ProjectAuthorityParams, ProjectAuthorityResult, QUIET_HANDBACK_CAPABILITY,
@@ -549,6 +552,24 @@ impl demi_tui::Host for TuiHost {
                 demi_protocol::daemon::method::ARTIFACTS_LIST,
                 &ArtifactListParams::default(),
                 "decode artifacts list",
+            )
+        })
+    }
+
+    fn artifact_unpublish(
+        &mut self,
+        params: ArtifactUnpublishParams,
+    ) -> OperationResult<ArtifactUnpublishResult> {
+        self.operation(|client| {
+            if !client.has_capability(ARTIFACT_UNPUBLISH_CAPABILITY) {
+                return Err(CallError::not_attempted(
+                    "Guarded Unpublish is not supported by this daemon",
+                ));
+            }
+            client.request(
+                method::ARTIFACTS_UNPUBLISH,
+                &params,
+                "decode Unpublish receipt",
             )
         })
     }

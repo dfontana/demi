@@ -37,10 +37,9 @@
     "label": "Project · regular project chat",
     "commands": {
       "l": "Look at lead",
-      "n": "New discussion",
+      "n": "Discuss with Demi",
       "h": "Take over",
       "c": "Handler status",
-      "f": "Set aside list",
       "a": "Artifacts"
     }
   },
@@ -52,7 +51,7 @@
       "r": "Rename project",
       "h": "Hand back",
       "c": "Handler status",
-      "f": "Set aside list"
+      "a": "Artifacts"
     }
   },
   "bmenu": {
@@ -101,7 +100,7 @@
     "prefix": "p",
     "label": "Project · regular Overview",
     "commands": {
-      "n": "New discussion",
+      "n": "Discuss with Demi",
       "r": "Rename discussion",
       "h": "Take over",
       "c": "Handler status"

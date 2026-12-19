@@ -10,6 +10,7 @@ use pty::{ESC, TuiPty};
 
 mod director_topics;
 mod lightweight;
+mod overview;
 mod topic_origins;
 
 const LEAD: &str = "Atlas";
