@@ -84,6 +84,10 @@ pub(crate) enum Action<'a> {
         fence: Option<&'a AuthorityFence>,
         legacy_cli: bool,
     },
+    /// Only for the exact publisher resolved by the checked viewer submission.
+    ArtifactFeedback {
+        fence: Option<&'a AuthorityFence>,
+    },
     Respond {
         fence: Option<&'a AuthorityFence>,
     },
@@ -137,6 +141,9 @@ impl Coordinator {
                 leads: Vec::new(),
             });
         }
+        if matches!(action, Action::ArtifactFeedback { .. }) && caller.is_some() {
+            return Err("artifact feedback requires a checked viewer submission".into());
+        }
         let to = reg.authority(target)?;
         let from = caller.map(|id| reg.authority(id)).transpose()?.flatten();
         let mut leads = Vec::new();
@@ -185,6 +192,16 @@ impl Coordinator {
                     {
                         return Err("work directly with the project and refresh its authority before sending".into());
                     }
+                    if reg.owner_decision_pending(target)? {
+                        return Err("resolve the outstanding owner decision before sending".into());
+                    }
+                }
+                Action::ArtifactFeedback { fence } => {
+                    // This is an internal snapshot, not an optional legacy RPC fence.
+                    if fence.is_none() && to.is_some() {
+                        return Err("project authority changed; refresh before acting".into());
+                    }
+                    check_fence(to.as_ref(), fence)?;
                     if reg.owner_decision_pending(target)? {
                         return Err("resolve the outstanding owner decision before sending".into());
                     }

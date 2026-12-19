@@ -199,7 +199,9 @@ async fn unified_shell_starts_passive_and_only_embeds_its_exact_opaque_rendition
     assert_eq!(
         shell_response.csp(),
         format!(
-            "{DENY_POLICY}; script-src {}; style-src {}; connect-src {ORIGIN}/feedback/{id}/1; frame-src {ORIGIN}/b/{id}/ {ORIGIN}{doc_url}",
+            "{DENY_POLICY}; script-src {}; style-src {}; \
+             connect-src {ORIGIN}/feedback/{id}/1 {ORIGIN}/feedback/{id}/1/receipt {ORIGIN}/feedback/{id}/1/retry; \
+             frame-src {ORIGIN}/b/{id}/ {ORIGIN}{doc_url}",
             *SHELL_HASHES, *STYLE_HASH,
         )
     );

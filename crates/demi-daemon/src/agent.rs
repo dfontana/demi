@@ -998,6 +998,9 @@ impl Actor {
                 ..
             } => self.send(Prompt { text, mode, origin }, reply).await,
             Cmd::ArtifactFeedback { text, reply } => {
+                // Human selects the existing inbound queue, recovery and
+                // transfer rules, not verified owner attribution. The prompt
+                // identifies this input as untrusted external review.
                 let prompt = Prompt {
                     text,
                     mode: SendMode::FollowUp,

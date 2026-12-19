@@ -830,9 +830,11 @@ test('verifies ranges and preserves UTF-16 offsets, line spans and blank lines',
   assert.match(await txt.copyReport(), /hello\n\nworld\n/);
 });
 
-const submitReview = 'Submit and continue';
+const submitReview = 'Send to creating agent';
+const retryReview = 'Retry delivery';
+const checkReview = 'Check receipt';
 const receipt = 'r'.repeat(32);
-const reply = status => ({status: 200, async json() { return {receipt, status}; }});
+const reply = (status, extra = {}) => ({status: 200, async json() { return {receipt, status, ...extra}; }});
 
 test('local saves stay private until a single trusted submit and accepted rounds start fresh', async () => {
   const db = storage();
@@ -843,6 +845,7 @@ test('local saves stay private until a single trusted submit and accepted rounds
   await s.save('second');
   const staged = structuredClone(db.rows.get(NOTEBOOK).notes);
   s.open();
+  assert.match(s.text(), /Send #1, #2 as external feedback to the creating agent \(creator\)/);
   s.click(submitReview, {isTrusted: false});
   await tick();
   assert.equal(requests.length, 0);
@@ -891,28 +894,217 @@ test('only verified current notes are staged and an open edit must be resolved f
   assert.deepEqual(db.rows.get(NOTEBOOK).notes.map(n => n.number), [1]);
 });
 
-test('lost response retries the identical payload, stale editions and bad receipts preserve local comments', async () => {
+test('a lost first response is retained across reload and never offered as a new send or receipt check', async () => {
   const db = storage();
   const sent = [];
-  const s = shell(db, edition, paragraph, {submit(body) {
-    sent.push(body);
-    if (sent.length === 1) throw new Error('lost response');
-    if (sent.length === 2) return {status: 409};
-    if (sent.length === 3) return reply('unknown');
-    return reply('accepted');
-  }});
+  const options = {submit(body) { sent.push(JSON.parse(body)); throw new Error('lost response'); }};
+  const s = shell(db, edition, paragraph, options);
   await s.save('please check');
   s.open();
-  for (const message of [/Submission unconfirmed/, /Reload and check/, /Submission unconfirmed/]) {
-    s.click(submitReview);
-    await tick();
-    assert.match(s.text(), message);
-    assert.equal(db.rows.get(NOTEBOOK).notes.length, 1);
-  }
   s.click(submitReview);
   await tick();
-  assert.equal(new Set(sent).size, 1);
+  assert.match(s.text(), /Submission unconfirmed/);
+  const reopened = shell(db, edition, paragraph, options);
+  await tick();
+  reopened.open();
+  assert.match(reopened.text(), /Submission unconfirmed.*check Demi/);
+  assert.match(await reopened.copyReport(), /please check/);
+  assert.ok([submitReview, retryReview, checkReview].every(label => !reopened.findButton(label)));
+  reopened.outside();
+  await reopened.save('another concern');
+  reopened.open();
+  reopened.click(submitReview);
+  await tick();
+  assert.deepEqual(sent.map(body => body.notes.map(n => n.number)), [[1], [2]]);
+});
+
+test('attempt is an optional uint32 only on held receipts; malformed replies cannot enable recovery', async () => {
+  for (const [status, attempt] of [['held', -1], ['held', 1.5], ['held', 2 ** 32], ['held', '1'],
+    ['held', null], ['received', 0], ['accepted', 1]]) {
+    const db = storage();
+    const s = shell(db, edition, paragraph, {submit: () => reply(status, {attempt})});
+    await s.save('retain this');
+    s.open();
+    s.click(submitReview);
+    await tick();
+    assert.match(s.text(), /Submission unconfirmed/);
+    assert.ok([submitReview, retryReview, checkReview].every(label => !s.findButton(label)));
+    assert.equal(db.rows.get(NOTEBOOK).notes.length, 1);
+  }
+});
+
+test('legacy held batch verifies exact membership without sending, then explicitly retries generation 0 and 1', async () => {
+  const db = storage();
+  const requests = [];
+  const options = {submit(body, action) {
+    requests.push({body, action: {...action}});
+    if (requests.length === 1) return reply('held');
+    if (requests.length === 2) return reply('held', {attempt: 1});
+    return reply('accepted');
+  }};
+  const before = shell(db);
+  await before.save('one');
+  await before.save('two');
+  const saved = db.rows.get(NOTEBOOK);
+  const body = JSON.stringify({notes: saved.notes});
+  saved.lastSubmission = {receipt, status: 'held'};
+  saved.notes.forEach(n => { n.submitted = saved.lastSubmission; });
+  const upgraded = shell(db, edition, paragraph, options);
+  await tick();
+  upgraded.open();
+  assert.match(upgraded.text(), /Older held review.*Check the receipt.*won't send feedback/);
+  assert.equal(upgraded.findButton(retryReview), undefined);
+  upgraded.click(checkReview);
+  await tick();
+  assert.match(upgraded.text(), /Check Demi.*creating agent \(creator\).*open decision.*active attach.*retry this exact batch/);
+  upgraded.click(retryReview, {isTrusted: false});
+  upgraded.click(retryReview);
+  await tick();
+  assert.equal(db.rows.get(NOTEBOOK).lastSubmission.attempt, 1);
+  assert.equal(requests.length, 2, 'new held generation did not retry itself');
+  upgraded.click(retryReview);
+  await tick();
+  assert.deepEqual(requests, [{body, action: {receipt}}, {body, action: {retry: `${receipt}:0`}},
+    {body, action: {retry: `${receipt}:1`}}]);
   assert.equal(db.rows.get(NOTEBOOK).notes.length, 0);
+});
+
+test('incomplete legacy data can only check, and 409 retains the comments without offering delivery', async () => {
+  const db = storage();
+  const initial = shell(db);
+  await initial.save('remaining piece');
+  const saved = db.rows.get(NOTEBOOK);
+  saved.notes[0].submitted = {receipt, status: 'held'};
+  const requests = [];
+  const s = shell(db, edition, paragraph, {submit(_body, action) {
+    requests.push({...action});
+    return {status: 409};
+  }});
+  await tick();
+  s.open();
+  s.click(checkReview);
+  await tick();
+  assert.deepEqual(requests, [{receipt}]);
+  assert.match(s.text(), /Reload and check Demi/);
+  assert.match(await s.copyReport(), /remaining piece/);
+  assert.ok([submitReview, retryReview, checkReview].every(label => !s.findButton(label)));
+});
+
+test('edited, deleted and earlier-edition held batches never check or retry as a subset', async () => {
+  for (const change of ['edit', 'delete', 'previous edition']) {
+    const db = storage();
+    let requests = 0;
+    const options = {submit() { requests++; return reply('held'); }};
+    let s = shell(db, edition, paragraph, options);
+    await s.save('first');
+    await s.save('second');
+    s.open();
+    s.click(submitReview);
+    await tick();
+    assert.ok(s.findButton(retryReview));
+    if (change === 'previous edition') {
+      s = shell(db, {...edition, edition: '2'}, paragraph, options);
+      await tick();
+      s.open();
+    } else {
+      s.click('Edit #2');
+      if (change === 'edit') {
+        s.type('changed comment');
+        s.click('Save');
+      } else {
+        s.click('Delete');
+        s.click('Yes');
+      }
+      await tick();
+    }
+    assert.match(s.text(), /Retry requires all the unchanged comments from the current edition/);
+    assert.ok([submitReview, retryReview, checkReview].every(label => !s.findButton(label)));
+    assert.match(await s.copyReport(), /first/);
+    assert.equal(requests, 1);
+  }
+});
+
+test('lost retry response can only check the same exact receipt and body, even after reopening', async () => {
+  for (const terminal of ['received', 'accepted']) {
+    const db = storage();
+    const requests = [];
+    const options = {submit(body, action) {
+      requests.push({body, action: {...action}});
+      if (requests.length === 1) return reply('held');
+      if (requests.length === 2) throw new Error('lost retry response');
+      return reply(terminal);
+    }};
+    const s = shell(db, edition, paragraph, options);
+    await s.save('held concern');
+    s.open();
+    s.click(submitReview);
+    await tick();
+    s.click(retryReview);
+    await tick();
+    assert.match(s.text(), /Check receipt.*without sending/);
+    const reopened = shell(db, edition, paragraph, options);
+    await tick();
+    reopened.open();
+    assert.equal(reopened.findButton(retryReview), undefined);
+    reopened.click(checkReview);
+    await tick();
+    const body = requests[0].body;
+    assert.deepEqual(requests, [{body, action: {}}, {body, action: {retry: `${receipt}:0`}},
+      {body, action: {receipt}}]);
+    assert.ok([submitReview, retryReview].every(label => !reopened.findButton(label)));
+    assert.equal(Boolean(reopened.findButton(checkReview)), terminal === 'received');
+    assert.equal(db.rows.get(NOTEBOOK).notes.length, terminal === 'received' ? 1 : 0);
+  }
+});
+
+test('in-progress retry stays read-only until a later exact check confirms held again', async () => {
+  const db = storage();
+  const requests = [];
+  const options = {submit(body, action) {
+    requests.push({body, action: {...action}});
+    if (requests.length === 2) throw new Error('lost retry response');
+    return [reply('held'), null, reply('received'), reply('held', {attempt: 1}), reply('accepted')][requests.length - 1];
+  }};
+  const s = shell(db, edition, paragraph, options);
+  await s.save('same concern');
+  s.open();
+  for (const label of [submitReview, retryReview, checkReview]) {
+    s.click(label);
+    await tick();
+  }
+  const reopened = shell(db, edition, paragraph, options);
+  await tick();
+  reopened.open();
+  assert.ok(!reopened.findButton(submitReview) && !reopened.findButton(retryReview));
+  assert.match(reopened.text(), /Check the receipt again without sending/);
+  reopened.click(checkReview);
+  await tick();
+  assert.equal(requests.length, 4, 'confirmed held did not trigger a send');
+  reopened.click(retryReview);
+  await tick();
+  const body = requests[0].body;
+  assert.deepEqual(requests, [{body, action: {}}, {body, action: {retry: `${receipt}:0`}},
+    {body, action: {receipt}}, {body, action: {receipt}}, {body, action: {retry: `${receipt}:1`}}]);
+  assert.equal(db.rows.get(NOTEBOOK).notes.length, 0);
+});
+
+test('409 on a retry asks for reload and retains the exact notes instead of reoffering the attempt', async () => {
+  const db = storage();
+  const actions = [];
+  const s = shell(db, edition, paragraph, {submit(_body, action) {
+    actions.push({...action});
+    return actions.length === 1 ? reply('held', {attempt: 2}) : {status: 409};
+  }});
+  await s.save('held concern');
+  s.open();
+  s.click(submitReview);
+  await tick();
+  s.click(retryReview);
+  await tick();
+  assert.match(s.text(), /Reload and check Demi/);
+  assert.match(await s.copyReport(), /held concern/);
+  assert.ok([submitReview, retryReview, checkReview].every(label => !s.findButton(label)));
+  assert.deepEqual(actions, [{}, {retry: `${receipt}:2`}]);
 });
 
 test('held and unconfirmed submissions remain copyable and stay out of the next round', async () => {
@@ -928,6 +1120,14 @@ test('held and unconfirmed submissions remain copyable and stay out of the next 
     assert.match(s.text(), status === 'held' ? /Delivery held/ : /Delivery unconfirmed/);
     assert.match(await s.copyReport(), /first/);
     assert.equal(s.findButton(submitReview), undefined);
+    if (status === 'received') {
+      s.click('Edit #1');
+      s.type('local edit after unconfirmed delivery');
+      s.click('Save');
+      await tick();
+      assert.ok([submitReview, retryReview, checkReview].every(label => !s.findButton(label)));
+      assert.match(await s.copyReport(), /local edit after unconfirmed delivery/);
+    }
     const other = shell(db, edition, paragraph, options);
     await tick();
     await other.save('second');
@@ -952,20 +1152,23 @@ test('submit blocks stale lists and preserves a concurrent edit while awaiting a
   await tick();
   assert.equal(calls, 0);
   assert.match(stale.text(), /another tab/);
-  const other = shell(db, edition, paragraph, options);
-  await tick();
   s.open();
   s.click(submitReview);
   await tick();
   assert.equal(calls, 1);
+  const other = shell(db, edition, paragraph, options);
+  await tick();
   other.open();
   other.click('Edit #1');
   other.type('edited while submitting');
   other.click('Save');
   await tick();
+  other.outside();
+  await other.save('added while submitting');
   resolve(reply('accepted'));
   await tick();
-  assert.deepEqual(db.rows.get(NOTEBOOK).notes.map(n => n.request), ['edited while submitting']);
+  assert.deepEqual(db.rows.get(NOTEBOOK).notes.map(n => n.request),
+    ['edited while submitting', 'added while submitting']);
 });
 
 test('submit size limit counts UTF-8 bytes before sending', async () => {

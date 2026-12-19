@@ -9,6 +9,7 @@
   const MAX_NOTES = 128;
   const MAX_RECORD = 256 * 1024;
   const MAX_REQUEST = 4096;
+  const MAX_ATTEMPT = 0xffff_ffff;
   const MAX_QUOTE = 8192;
   const MAX_LABEL = 1024;
   const BACKDROP_TAP_DISTANCE = 8;
@@ -80,14 +81,26 @@
     return {v: VERSION, ...id, revision: 0, next: 1, notes: []};
   }
 
-  const validReceipt = r => hasKeys(r, ['receipt', 'status']) &&
+  const validReceipt = r => hasKeys(r, ['receipt', 'status'], ['attempt']) &&
     bounded(r.receipt, 32) && /^[\w-]{32}$/.test(r.receipt) &&
-    ['received', 'accepted', 'held'].includes(r.status);
+    ['received', 'accepted', 'held'].includes(r.status) && (!Object.hasOwn(r, 'attempt') ||
+      (r.status === 'held' && Number.isSafeInteger(r.attempt) && r.attempt >= 0 && r.attempt <= MAX_ATTEMPT));
 
   function receiptText({receipt, status}) {
     const outcome = status === 'accepted' ? 'Sent to the agent or queued.' :
-      status === 'held' ? 'Delivery held. Check Demi.' : 'Delivery unconfirmed. Check Demi.';
+      status === 'held' ? 'Delivery held. Check Demi before retrying.' :
+        'Delivery unconfirmed. Check Demi; do not resend.';
     return `Review saved. ${outcome} Receipt ${receipt}`;
+  }
+
+  function validDelivery(note) {
+    if (Object.hasOwn(note, 'submitted') && !validReceipt(note.submitted)) return false;
+    if (Object.hasOwn(note, 'batchSize') && (!['held', 'received'].includes(note.submitted?.status) ||
+        !positive(note.batchSize) || note.batchSize > MAX_NOTES)) return false;
+    if (!Object.hasOwn(note, 'delivery')) return true;
+    if (note.delivery === 'checking') return note.submitted?.status === 'held' && Boolean(note.batchSize);
+    if (note.delivery === 'unconfirmed') return !note.submitted;
+    return note.delivery === 'changed';
   }
 
   function readRecord(value, id) {
@@ -99,8 +112,8 @@
         value.notes.length > MAX_NOTES) throw unreadable();
     let previous = 0;
     for (const n of value.notes) {
-      if (!hasKeys(n, ['number', 'anchor', 'request'], ['original', 'submitted']) || !positive(n.number) ||
-          ('submitted' in n && !validReceipt(n.submitted)) ||
+      if (!hasKeys(n, ['number', 'anchor', 'request'], ['original', 'submitted', 'batchSize', 'delivery']) ||
+          !positive(n.number) || !validDelivery(n) ||
           n.number <= previous || n.number >= value.next || !validAnchor(n.anchor) ||
           ('original' in n && !validAnchor(n.original)) ||
           !bounded(n.request, MAX_REQUEST) || !n.request.trim()) throw unreadable();
@@ -124,7 +137,13 @@
       else if (type === 'delete') result.notes.splice(at, 1);
       else if (type === 'reattach') result.notes[at] = {...n, anchor, original: n.original ?? n.anchor};
       else throw new Error('Could not update comments.');
-      if (type === 'reattach' || (type === 'edit' && request !== n.request)) delete result.notes[at].submitted;
+      // Never turn an edited submission into another send. Retain the local
+      // edit, but it can no longer represent the batch on its receipt.
+      if (type === 'reattach' || type === 'delete' || (type === 'edit' && request !== n.request)) {
+        const receipt = n.submitted?.receipt;
+        result.notes = result.notes.map(note => (receipt && note.submitted?.receipt === receipt) ||
+            (note.number === n.number && n.delivery) ? {...note, delivery: 'changed'} : note);
+      }
     }
     if (!positive(result.next) || !positive(result.revision) || result.notes.length > MAX_NOTES ||
         JSON.stringify(result).length > MAX_RECORD) {
@@ -169,7 +188,7 @@
           value = readRecord(req.result, id);
           if (update) {
             value = update(value);
-            store.put(value);
+            if (value !== req.result) store.put(value);
           }
         } catch (e) {
           error = e;
@@ -220,7 +239,7 @@
     let db, snapshot = empty(id), loading = true, busy = false, failure = '';
     let popup, backdrop, invoker, inertFrameHost, showingList = false;
     let draft, reattach, warned = false, editorMarked = false;
-    let reveal, referenceButtons = [], submissionMessage = '';
+    let reveal, referenceButtons = [], submissionMessage = '', needsReload = false;
     const changed = () => Boolean(draft && draft.request !== draft.initial);
     const notifySaved = () => savedChanged(snapshot.notes.map(note => note.anchor));
     function clearEditorMark(force = false) {
@@ -411,7 +430,7 @@
         busy = false;
         warnOnClose();
       }
-      submissionMessage = '';
+      if (!needsReload) submissionMessage = '';
       notifySaved();
       return true;
     }
@@ -530,63 +549,150 @@
       return control;
     }
 
-    function submitControls(listed) {
-      if (!submit || failure || draft || reattach) return;
-      const pending = listed.notes.filter(n => !n.submitted && !status(n.anchor, meta, validateTarget));
-      if (!pending.length) return;
-      const body = JSON.stringify({notes: pending.map(({number, anchor, request}) => ({number, anchor, request}))});
+    async function reconcileBatch(sent, receipt) {
+      const exact = new Map(sent.map(n => [n.number, JSON.stringify(n)]));
+      let matched = false;
+      snapshot = await transaction(db, id, current => {
+        const notes = current.notes.flatMap(n => {
+          if (exact.get(n.number) !== JSON.stringify(n)) return [n];
+          matched = true;
+          if (receipt?.status === 'accepted') return [];
+          const next = {...n};
+          delete next.delivery;
+          delete next.batchSize;
+          if (receipt) next.submitted = receipt;
+          // A known held batch may be checked while its retry is still in
+          // flight. Keep its exact membership so a later check can finish.
+          if (receipt?.status === 'held' || (receipt?.status === 'received' && n.submitted)) {
+            next.batchSize = sent.length;
+          }
+          return [next];
+        });
+        if (!matched) return current;
+        return readRecord({...current, notes, revision: current.revision + 1,
+          ...(receipt && {lastSubmission: receipt})}, id);
+      });
+      if (receipt && !matched) submissionMessage = `${receiptText(receipt)} Local comments were changed in another tab.`;
+      notifySaved();
+    }
+
+    function batchControl(listed, batch, description, kind) {
+      const known = kind !== 'send' ? batch[0].submitted : null;
+      const attempt = known?.attempt ?? 0;
+      const body = JSON.stringify({notes: batch.map(({number, anchor, request}) => ({number, anchor, request}))});
       if (new TextEncoder().encode(body).length > 64 * 1024) {
-        popup.append(feedback('Review exceeds 64 KiB. Shorten it or use Copy all.'));
+        popup.append(feedback('Review exceeds 64 KiB. Use Copy all.'));
         return;
       }
       const result = feedback();
-      const send = primaryAction('Submit and continue', async () => {
-        if (!send.isConnected || listed !== snapshot) return;
+      const label = kind === 'retry' ? 'Retry delivery' : kind === 'check' ? 'Check receipt' : 'Send to creating agent';
+      const control = (kind === 'send' ? primaryAction : action)(label, async () => {
+        if (!control.isConnected || listed !== snapshot || needsReload) return;
         busy = true;
-        send.disabled = true;
+        control.disabled = true;
         warnOnClose();
-        result.textContent = 'Submitting…';
+        result.textContent = kind === 'check' ? 'Checking receipt…' : 'Sending feedback…';
         submissionMessage = '';
         try {
-          // Confirm the exact set visible on click, including edits from other tabs.
-          const persisted = await transaction(db, id);
-          if (JSON.stringify(persisted) !== JSON.stringify(listed)) {
-            failure = conflict().message;
+          const exactList = current => {
+            if (JSON.stringify(current) !== JSON.stringify(listed)) throw conflict();
+          };
+          let sent = batch;
+          try {
+            if (kind === 'check') exactList(await transaction(db, id));
+            else {
+              // Record intent before the request. Losing the response or closing
+              // the tab must not make the batch eligible for another send.
+              const numbers = new Set(batch.map(n => n.number));
+              snapshot = await transaction(db, id, current => {
+                exactList(current);
+                const notes = current.notes.map(n => !numbers.has(n.number) ? n :
+                  {...n, delivery: kind === 'retry' ? 'checking' : 'unconfirmed'});
+                return readRecord({...current, notes, revision: current.revision + 1}, id);
+              });
+              sent = snapshot.notes.filter(n => numbers.has(n.number));
+            }
+          } catch (e) {
+            failure = e.message === conflict().message ? e.message :
+              'Could not verify and save the review in this browser. No feedback request was made.';
             return;
           }
-          const response = await submit(body);
+          const options = kind === 'check' ? {receipt: known.receipt} :
+            kind === 'retry' ? {retry: `${known.receipt}:${attempt}`} : undefined;
+          const response = await submit(body, options);
           if (response.status === 409) {
-            submissionMessage = 'This version is no longer current. Reload and check your comments.';
+            needsReload = true;
+            submissionMessage = 'Feedback was refused: the edition, comments, or receipt may have changed. Reload and check Demi. Your comments are kept here.';
+            if (kind === 'send') await reconcileBatch(sent, null);
             return;
           }
           if (response.status !== 200) throw new Error();
           const receipt = await response.json();
-          if (!validReceipt(receipt)) throw new Error();
-          // Remove accepted notes only. Keep held and unconfirmed comments
-          // available for copying without mixing them into the next batch.
-          try {
-            snapshot = await transaction(db, id, current => {
-              const sent = new Map(pending.map(n => [n.number, JSON.stringify(n)]));
-              const notes = current.notes.flatMap(n => {
-                if (sent.get(n.number) !== JSON.stringify(n)) return [n];
-                return receipt.status === 'accepted' ? [] : [{...n, submitted: receipt}];
-              });
-              return readRecord({...current, notes, revision: current.revision + 1, lastSubmission: receipt}, id);
-            });
-            notifySaved();
-          } catch {
+          if (!validReceipt(receipt) || (known && receipt.receipt !== known.receipt) ||
+              (known && receipt.status === 'held' && (receipt.attempt ?? 0) < attempt + (kind === 'retry' ? 1 : 0))) {
+            throw new Error();
+          }
+          // Clear only exact accepted notes. Never overwrite a local edit or
+          // pull another draft into the accepted/held/unconfirmed batch.
+          try { await reconcileBatch(sent, receipt); }
+          catch {
             failure = `${receiptText(receipt)} Could not update local comments. Check Demi before sending again.`;
           }
         } catch {
-          submissionMessage = 'Submission unconfirmed. Retry the unchanged review to check for a receipt.';
+          if (!needsReload) submissionMessage = kind === 'send' ?
+            'Submission unconfirmed. Check Demi before sending more feedback. These comments remain here.' :
+            'Delivery unconfirmed. Use Check receipt to look up this review without sending it again.';
         } finally {
           busy = false;
           warnOnClose();
           if (popup && showingList) list();
         }
       });
-      popup.append(element('p', `Send ${pending.map(n => '#' + n.number).join(', ')} to the creating agent (${meta.creator}) for follow-up.`),
-        actions(send), result);
+      popup.append(element('p', description), actions(control), result);
+    }
+
+    function submitControls(listed) {
+      if (!submit || failure || draft || reattach || needsReload) return;
+      const current = n => !status(n.anchor, meta, validateTarget);
+      const numbers = batch => batch.map(n => `#${n.number}`).join(', ');
+      const recoverable = new Map();
+      for (const n of listed.notes) {
+        if (n.submitted?.status !== 'held' && !(n.submitted?.status === 'received' && n.batchSize)) continue;
+        const group = recoverable.get(n.submitted.receipt);
+        if (group) group.push(n);
+        else recoverable.set(n.submitted.receipt, [n]);
+      }
+      for (const batch of recoverable.values()) {
+        const first = batch[0], attempt = first.submitted.attempt ?? 0;
+        const inProgress = first.submitted.status === 'received';
+        const eligible = batch.every(n => current(n) && n.delivery !== 'changed' &&
+          n.submitted.status === first.submitted.status && n.batchSize === first.batchSize &&
+          (n.submitted.attempt ?? 0) === attempt) &&
+          (!first.batchSize || first.batchSize === batch.length);
+        if (!eligible) {
+          popup.append(feedback(`Cannot retry ${numbers(batch)}. Retry requires all the unchanged comments from the current edition. Check Demi or use Copy all.`));
+        } else if (inProgress) {
+          batchControl(listed, batch,
+            `Delivery unconfirmed for ${numbers(batch)}. Check the receipt again without sending feedback.`, 'check');
+        } else if (!first.batchSize || batch.some(n => n.delivery === 'checking')) {
+          // Legacy data has no batch count. Verify with the read-only exact
+          // receipt endpoint before allowing Retry, just as for a lost reply.
+          const description = first.batchSize ?
+            `Last retry unconfirmed for ${numbers(batch)}. Check the receipt without sending feedback again.` :
+            `Older held review (${numbers(batch)}). Check the receipt to verify the original batch before you retry. This won't send feedback.`;
+          batchControl(listed, batch, description, 'check');
+        } else if (attempt < MAX_ATTEMPT) {
+          batchControl(listed, batch,
+            `Delivery held for ${numbers(batch)}. Check Demi for the creating agent (${meta.creator}): ` +
+            'resolve an open decision or held input, resume a stopped agent, or wait for compaction, an active attach, or a ' +
+            'coordination change to finish. Then retry this exact batch as external feedback.', 'retry');
+        } else {
+          popup.append(feedback(`Cannot retry ${numbers(batch)}. Check Demi or use Copy all.`));
+        }
+      }
+      const pending = listed.notes.filter(n => !n.submitted && !n.delivery && current(n));
+      if (pending.length) batchControl(listed, pending,
+        `Send ${numbers(pending)} as external feedback to the creating agent (${meta.creator}) for follow-up.`, 'send');
     }
 
     function list(message = '', focusClear = false) {
@@ -641,7 +747,9 @@
         request.className += ' notebook-request';
         item.append(row, request);
         if (state) item.append(element('p', state));
-        if (n.submitted) item.append(element('p', n.submitted.receipt === listed.lastSubmission?.receipt
+        if (n.delivery === 'changed') item.append(element('p', 'This submitted batch changed. Kept locally.'));
+        else if (n.delivery === 'unconfirmed') item.append(element('p', 'Submission unconfirmed. Kept locally; check Demi.'));
+        else if (n.submitted) item.append(element('p', n.submitted.receipt === listed.lastSubmission?.receipt
           ? 'Included in the last review.' : receiptText(n.submitted)));
         if (!draft && !reattach && state && meta.available && requestPick) {
           item.append(action(`Reattach #${n.number}…`, () => {

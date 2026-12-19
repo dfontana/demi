@@ -506,6 +506,145 @@ async fn admitted_director_send_outlives_socket_loss_and_drains_before_take() {
 }
 
 #[tokio::test]
+async fn artifact_feedback_reaches_exact_worker_under_either_handler() {
+    use std::time::Duration;
+
+    async fn outcome(d: &Arc<Daemon>, id: &AgentId, text: &str) -> &'static str {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            artifact_feedback(d, id, text.into()),
+        )
+        .await
+        .expect("feedback did not return a status")
+    }
+
+    async fn offer(
+        d: &Arc<Daemon>,
+        id: &AgentId,
+        mailbox: &mut mpsc::UnboundedReceiver<Cmd>,
+    ) -> (
+        tokio::task::JoinHandle<&'static str>,
+        oneshot::Sender<Result<Disposition, String>>,
+    ) {
+        let (d, id) = (d.clone(), id.clone());
+        let delivery =
+            tokio::spawn(async move { artifact_feedback(&d, &id, "review".into()).await });
+        let Cmd::Rpc { command, .. } = tokio::time::timeout(Duration::from_secs(5), mailbox.recv())
+            .await
+            .expect("feedback did not reach the publisher")
+            .unwrap()
+        else {
+            panic!("missing actor admission")
+        };
+        let Cmd::ArtifactFeedback { text, reply } = *command else {
+            panic!("feedback must not enter as generic Send")
+        };
+        assert_eq!(text, "review");
+        (delivery, reply)
+    }
+
+    let (_tmp, d) = scratch_daemon();
+    let t = tree(&d);
+    let (h, mut mailbox) = crate::agent::Handle::stub_live_writer();
+    install_handle(&d, t.worker.id.clone(), h);
+    let mut owner = Peer::new(&d, "tui", None).await;
+    owner
+        .refusal(
+            rpc_method::AGENTS_SEND,
+            json!({"id":t.worker.id,"text":"no implicit owner Send","authority":t.fence(0)}),
+        )
+        .await;
+    assert!(mailbox.try_recv().is_err());
+
+    let (director_delivery, reply) = offer(&d, &t.worker.id, &mut mailbox).await;
+    assert!(d.reg.coordination.replace(&d.reg, &t.root.id).is_err());
+    let op = t.take(0, None);
+    let take = tokio::spawn(async move {
+        owner
+            .result::<TransferReceipt>(rpc_method::PROJECT_TAKE, json!(op))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while d
+            .reg
+            .coordination
+            .can_read(&d.reg, Some(&t.root.id), &t.worker.id)
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Take did not begin draining the feedback permit");
+    assert!(!take.is_finished());
+    assert_eq!(outcome(&d, &t.worker.id, "during Take").await, "held");
+    assert!(mailbox.try_recv().is_err());
+    reply.send(Ok(Disposition::Queued)).unwrap();
+    assert_eq!(director_delivery.await.unwrap(), "accepted");
+    assert_eq!(take.await.unwrap().authority.handler, ProjectHandler::Owner);
+
+    let (owner_delivery, reply) = offer(&d, &t.worker.id, &mut mailbox).await;
+    drop(reply);
+    assert_eq!(owner_delivery.await.unwrap(), "received");
+    assert!(d.existing_handle(&t.lead.id).is_none());
+    assert!(d.existing_handle(&t.root.id).is_none());
+
+    d.reg
+        .open_request(&question("needs answer", &t.lead.id, 20), 1)
+        .unwrap();
+    assert_eq!(
+        outcome(&d, &t.worker.id, "decision outstanding").await,
+        "held"
+    );
+    assert!(mailbox.try_recv().is_err());
+    let stopped = Lifecycle::Stopped(demi_protocol::agent::StopReason::User);
+    d.reg.set_lifecycle(&t.sibling.id, &stopped).unwrap();
+    assert_eq!(outcome(&d, &t.sibling.id, "must not resume").await, "held");
+    assert_eq!(
+        d.reg.require_agent(&t.sibling.id).unwrap().lifecycle,
+        stopped
+    );
+}
+
+#[test]
+fn artifact_feedback_requires_current_exact_fence_and_excludes_replacement() {
+    let (_tmp, d) = scratch_daemon();
+    let t = tree(&d);
+    let admit = |caller, target, fence| {
+        d.reg
+            .coordination
+            .admit(&d.reg, caller, target, Action::ArtifactFeedback { fence })
+    };
+    let current = authority::AuthorityFence {
+        lead_id: t.lead.id.clone(),
+        revision: 0,
+    };
+    let stale = authority::AuthorityFence {
+        revision: 1,
+        ..current.clone()
+    };
+    let wrong_branch = authority::AuthorityFence {
+        lead_id: t.sibling.id.clone(),
+        ..current.clone()
+    };
+    assert!(admit(Some(&t.root.id), &t.worker.id, Some(&current)).is_err());
+    assert!(admit(None, &t.worker.id, None).is_err());
+    assert!(admit(None, &t.worker.id, Some(&stale)).is_err());
+    assert!(admit(None, &t.worker.id, Some(&wrong_branch)).is_err());
+    assert!(admit(None, &t.root.id, Some(&current)).is_err());
+    assert_eq!(
+        admit(None, &t.worker.id, Some(&current)).unwrap().leads(),
+        std::slice::from_ref(&t.lead.id)
+    );
+
+    assert!(admit(None, &t.root.id, None).is_ok());
+    let replacement = d.reg.coordination.replace(&d.reg, &t.root.id).unwrap();
+    assert!(admit(None, &t.worker.id, Some(&current)).is_err());
+    drop(replacement);
+    assert!(admit(None, &t.worker.id, Some(&current)).is_ok());
+}
+
+#[tokio::test]
 async fn quiet_take_requires_fresh_exact_empty_or_reviewed_branch_and_preserves_input() {
     use crate::admission::{LaunchIntent, Prompt};
     use crate::daemon::test_support::daemon;

@@ -418,6 +418,12 @@ impl Actor {
                 c.reject("review needs attention in Demi", &mut rejected);
                 return;
             }
+            // The durable compaction queue is for owner input. A browser
+            // review can be tried explicitly after this writer is ready.
+            if self.conn.is_some() && self.runtime().compaction_blocks_live_send() {
+                c.reject("review is held while the agent compacts", &mut rejected);
+                return;
+            }
         }
         if matches!(
             c,
@@ -604,4 +610,58 @@ impl Actor {
         }
         None
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn external_review_compaction_refusal_is_no_effect_and_owner_queue_still_works() {
+    use crate::agent::connected_actor::ConnectedActor;
+    use demi_protocol::daemon::{Disposition, SendMode};
+    use demi_protocol::envelope::format_external_review;
+    use demi_protocol::meta::Origin;
+
+    let mut w = ConnectedActor::new("review-during-compaction");
+    w.actor.status = RunStatus::Compacting;
+    let text = format_external_review("report", 1, "{}");
+    let (reply, receipt) = oneshot::channel();
+    let (rejected, rejection) = oneshot::channel();
+    w.actor
+        .command(Cmd::Rpc {
+            command: Box::new(Cmd::ArtifactFeedback {
+                text: text.clone(),
+                reply,
+            }),
+            require_eligible: false,
+            rejected,
+        })
+        .await;
+    assert!(
+        matches!(rejection.await.unwrap(), AdmissionRejection::Refused(reason) if reason.contains("compacts"))
+    );
+    assert!(receipt.await.is_err());
+    assert!(w.actor.d.reg.held_prompts(&w.actor.id).unwrap().is_empty());
+    assert!(w.encoded.lock().unwrap().is_empty());
+    assert!(crate::journal::read_log(&w.journal, 0).unwrap().is_empty());
+
+    // Identical text from ordinary Send still uses the established owner queue.
+    let (reply, receipt) = oneshot::channel();
+    let (rejected, rejection) = oneshot::channel();
+    w.actor
+        .command(Cmd::Rpc {
+            command: Box::new(Cmd::Send {
+                conversation_generation: None,
+                text: text.clone(),
+                mode: SendMode::FollowUp,
+                origin: Origin::Human,
+                reply,
+            }),
+            require_eligible: false,
+            rejected,
+        })
+        .await;
+    assert!(rejection.await.is_err());
+    assert_eq!(receipt.await.unwrap().unwrap(), Disposition::Queued);
+    let held = w.actor.d.reg.held_prompts(&w.actor.id).unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].text, text);
 }

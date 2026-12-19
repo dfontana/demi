@@ -42,6 +42,67 @@ fn owner_prompt_excerpts_skip_demis_prepended_paragraphs() {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn external_review_does_not_set_or_replace_settled_owner_attribution() {
+    use crate::agent::connected_actor::ConnectedActor;
+    use crate::daemon::test_support::FakeDriver;
+    use demi_adapters::driver::Settlement;
+    use demi_protocol::delivery::TurnStatus;
+    use demi_protocol::envelope::format_external_review;
+    use serde_json::json;
+
+    let mut w = ConnectedActor::new("review-provenance");
+    let review = format_external_review("report", 1, "{}");
+    let resume = crate::daemon::RESUME_MESSAGE
+        .replace("{reason}", "its process ended")
+        .replace("{time}", "now");
+    let wrapped = format!("{resume}\n\n{OLD_STALE_NOTE} (details).\n\n{review}");
+    let quote = format!("I am quoting a note below:\n{review}");
+    for (inputs, expected) in [
+        (vec![review.as_str()], None),
+        (vec![wrapped.as_str()], None),
+        (
+            vec!["ordinary owner input", review.as_str()],
+            Some("ordinary owner input".into()),
+        ),
+        (
+            vec![quote.as_str()],
+            Some(demi_protocol::delivery::owner_prompt_excerpt(&quote)),
+        ),
+    ] {
+        let mut outputs: Vec<_> = inputs
+            .into_iter()
+            .map(|text| {
+                Output::Event(AgentEvent::Update(
+                    serde_json::from_value(json!({
+                        "sessionUpdate":"user_message_chunk",
+                        "content":{"type":"text","text":text},
+                        "_meta":{"demi":{"origin":"human"}},
+                    }))
+                    .unwrap(),
+                ))
+            })
+            .collect();
+        outputs.push(Output::Settled(Settlement {
+            source_message_id: None,
+            status: TurnStatus::Done,
+            text: "reviewed".into(),
+            error: None,
+            usage: None,
+        }));
+        w.actor.codec = Some(Box::new(FakeDriver {
+            outputs,
+            ..FakeDriver::default()
+        }));
+        w.actor
+            .record_frame(Dir::Out, b"normalized settlement".to_vec())
+            .await;
+        let result = w.actor.d.reg.result(&w.actor.id, false).unwrap().unwrap();
+        assert_eq!(result.owner_prompt, expected);
+    }
+}
+
+#[cfg(test)]
 #[path = "emission_tests.rs"]
 mod emission_tests;
 #[cfg(test)]
@@ -58,8 +119,13 @@ fn owner_prompt(event: &AgentEvent) -> Option<String> {
     let ContentBlock::Text(text) = &chunk.content else {
         return None;
     };
-    (DemiMeta::read(chunk.meta.as_ref()).origin == Some(Origin::Human))
-        .then(|| demi_protocol::delivery::owner_prompt_excerpt(owners_words(&text.text)))
+    let words = owners_words(&text.text);
+    // Artifact feedback shares the durable inbound lane. The reserved
+    // external header can suppress positive owner attribution, never prove
+    // a sender or authorize an operation.
+    (DemiMeta::read(chunk.meta.as_ref()).origin == Some(Origin::Human)
+        && !demi_protocol::envelope::has_external_review_header(words))
+    .then(|| demi_protocol::delivery::owner_prompt_excerpt(words))
 }
 
 /// The owner's own text, without the paragraphs Demi prepends to a prompt

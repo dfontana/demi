@@ -623,9 +623,17 @@ test('only the shell builds the exact same-origin feedback endpoint', async () =
   assert.equal(requests.length, 0);
   const body = '{"notes":[]}';
   await app.notebook.submit(body);
-  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [{
+  const base = {
     url: `/feedback/${TOKEN}/9007199254740993`,
     init: {method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error', referrerPolicy: 'origin',
       headers: {'Content-Type': 'application/json'}, body},
-  }]);
+  };
+  const receipt = 'r'.repeat(32);
+  await app.notebook.submit(body, {retry: `${receipt}:0`});
+  await app.notebook.submit(body, {receipt});
+  assert.throws(() => app.notebook.submit(body, {retry: `${receipt}:0`, receipt}), /separate actions/);
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [base,
+    {url: `${base.url}/retry`, init: {...base.init, headers: {...base.init.headers, 'X-Demi-Feedback-Retry': `${receipt}:0`}}},
+    {url: `${base.url}/receipt`, init: {...base.init, headers: {...base.init.headers, 'X-Demi-Feedback-Receipt': receipt}}},
+  ]);
 });

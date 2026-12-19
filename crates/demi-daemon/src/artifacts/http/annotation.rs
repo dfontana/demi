@@ -14,8 +14,9 @@ use sha2::{Digest, Sha256};
 use super::super::preview::review_media_mime;
 use super::super::store::{ReviewResource, ReviewView, valid_path};
 use super::{
-    DENY_POLICY, Response, Viewer, escape_html, html, not_found, payload_policy, response,
-    unavailable,
+    DENY_POLICY, Response, Viewer, escape_html,
+    feedback::{RECEIPT_PATH, RETRY_PATH},
+    html, not_found, payload_policy, response, unavailable,
 };
 
 const SHELL_SCRIPTS: [&str; 3] = [
@@ -98,10 +99,11 @@ pub(super) fn shell(viewer: &Viewer, id: &str, head: bool) -> Response {
             view.edition, view.item.entry,
         );
     }
-    // Only the trusted shell may submit to this exact publication and edition.
+    // Allow only the three exact feedback URLs for this publication and edition.
     let feedback = format!("{origin}/feedback/{id}/{}", view.edition);
     let csp = HeaderValue::try_from(format!(
-        "{DENY_POLICY}; script-src {}; style-src {}; connect-src {feedback}; frame-src {frame_src}",
+        "{DENY_POLICY}; script-src {}; style-src {}; \
+         connect-src {feedback} {feedback}/{RECEIPT_PATH} {feedback}/{RETRY_PATH}; frame-src {frame_src}",
         *SHELL_HASHES, *STYLE_HASH,
     ))
     .expect("validated annotation URL and fixed policy");

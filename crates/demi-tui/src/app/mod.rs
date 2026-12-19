@@ -2828,6 +2828,11 @@ fn may_dequeue(queued: &QueuedMessage) -> bool {
     matches!(queued.origin, None | Some(Origin::Human))
 }
 
+fn show_owner_queue_hint(queued: &QueuedMessage) -> bool {
+    queued.origin == Some(Origin::Human)
+        && !demi_protocol::envelope::has_external_review_header(&queued.text)
+}
+
 /// Extension widgets, the queue and extension status entries, as Pi draws
 /// them around its input: (lines above, lines below).
 fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
@@ -2882,7 +2887,7 @@ fn around_input(agent: &AgentRow) -> (Vec<Line<'static>>, Vec<Line<'static>>) {
             theme::MUTED,
         ));
     }
-    if agent.queued.iter().any(|q| q.origin == Some(Origin::Human)) {
+    if agent.queued.iter().any(show_owner_queue_hint) {
         above.push(Line::styled(
             "↳ alt+↑ to edit your queued messages",
             theme::MUTED,
@@ -2934,6 +2939,30 @@ mod tests {
             "nativeId":"native-1", "body": body
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn external_review_queue_preview_retains_recall_without_the_owner_hint() {
+        let input =
+            demi_protocol::envelope::format_external_review(&"x".repeat(64), i64::MAX, "{}");
+        let queued = QueuedMessage {
+            text: input.lines().next().unwrap().chars().take(240).collect(),
+            follow_up: true,
+            origin: Some(Origin::Human),
+        };
+        assert!(may_dequeue(&queued));
+        assert!(!show_owner_queue_hint(&queued));
+        for text in [
+            "ordinary owner message",
+            "External artifact review for example",
+        ] {
+            let owner = QueuedMessage {
+                text: text.into(),
+                ..queued.clone()
+            };
+            assert!(may_dequeue(&owner));
+            assert!(show_owner_queue_hint(&owner));
+        }
     }
 
     #[test]

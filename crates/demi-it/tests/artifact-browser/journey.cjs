@@ -3,22 +3,26 @@
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { createServer: httpServer, get } = require('node:http');
+const { createServer: httpServer, get, request } = require('node:http');
 const { createServer: tcpServer } = require('node:net');
 const { join } = require('node:path');
 const { setTimeout: sleep } = require('node:timers/promises');
 
-const [chrome, directory, phase, readHref, adapterPort] = process.argv.slice(2);
+const [chrome, directory, phase, readHref, adapterPort, expectedCreator] = process.argv.slice(2);
 const downstream = new URL(readHref);
 assert.match(downstream.href, /^http:\/\/127\.0\.0\.1:\d+\/r\/[A-Za-z0-9_-]{32}\/$/);
-assert(['desktop', 'current-phone', 'phone', 'native', 'markdown'].includes(phase));
-const shellTitle = phase === 'markdown' ? 'Large Markdown review' : 'Deployment review';
+assert(['desktop', 'current-phone', 'phone', 'native', 'markdown', 'feedback-held', 'feedback-retry'].includes(phase));
+const feedbackRoute = phase === 'feedback-held' ? `/feedback/${downstream.pathname.split('/')[2]}/1` :
+  phase === 'feedback-retry' ? `/feedback/${downstream.pathname.split('/')[2]}/1/retry` : null;
+const shellTitle = phase === 'markdown' ? 'Large Markdown review' :
+  phase.startsWith('feedback-') ? 'Browser feedback review' : 'Deployment review';
 const currentPhone = phase === 'current-phone';
 const phone = currentPhone || phase === 'phone', secure = phase === 'native';
 const hostname = secure ? downstream.hostname : 'review.example.test';
 const bearer = downstream.pathname.split('/')[2];
 const read = new URL(downstream);
 const requestProblems = [];
+const feedbackRequests = [];
 const failedStylesheets = new Set();
 let blocked = [];
 let stylesheetGate;
@@ -29,9 +33,24 @@ let checkpoint = 'browser launch';
 // the daemon's authority checks. Translate only the fixture authority, CSP
 // origin and the bootstrap's data-origin attribute, not any script bytes.
 async function originAdapter(req, res) {
-  if (req.headers.host !== read.host || req.method !== 'GET' ||
-    !new RegExp(`^/(?:r|a|b|v)/${bearer}/[A-Za-z0-9/_.-]*$`).test(req.url)) {
+  const readRequest = req.method === 'GET' &&
+    new RegExp(`^/(?:r|a|b|v)/${bearer}/[A-Za-z0-9/_.-]*$`).test(req.url);
+  const feedbackRequest = feedbackRoute && req.method === 'POST' && req.url === feedbackRoute;
+  if (req.headers.host !== read.host || (!readRequest && !feedbackRequest)) {
     res.writeHead(404).end();
+    return;
+  }
+  if (feedbackRequest) {
+    const headers = { ...req.headers, host: downstream.host, origin: downstream.origin };
+    const upstream = request({ hostname: downstream.hostname, port: downstream.port,
+      path: req.url, method: 'POST', headers, agent: false }, incoming => {
+      res.writeHead(incoming.statusCode, incoming.headers);
+      incoming.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    req.on('error', () => upstream.destroy());
+    res.on('close', () => upstream.destroy());
+    req.pipe(upstream);
     return;
   }
   const gate = stylesheetGate;
@@ -128,7 +147,11 @@ function connect(child) {
       clicks.set(token, { trusted, matched, hit });
     } else if (method === 'Network.requestWillBeSent') {
       const { url, method } = params.request;
-      if (!url.startsWith(read.origin + '/') || method !== 'GET') requestProblems.push(`${method} ${url}`);
+      const expectedFeedbackPost = method === 'POST' && feedbackRoute && new URL(url).pathname === feedbackRoute;
+      if (!url.startsWith(read.origin + '/') || (method !== 'GET' && !expectedFeedbackPost)) {
+        requestProblems.push(`${method} ${url}`);
+      }
+      if (expectedFeedbackPost) feedbackRequests.push(url);
       if (blocked.includes(url)) stylesheetRequests.add(key(sessionId, params.requestId));
     } else if (method === 'Network.loadingFailed' && params.blockedReason === 'inspector' &&
       stylesheetRequests.has(key(sessionId, params.requestId))) {
@@ -697,6 +720,87 @@ async function exercise(cdp) {
     return;
   }
 
+  if (phase === 'feedback-held' || phase === 'feedback-retry') {
+    assert.equal(typeof expectedCreator, 'string', 'feedback phase requires the exact synthetic publisher ID');
+    const actualCreator = await shell(`JSON.parse(document.querySelector('textarea#review-data').value).creator`);
+    assert.equal(actualCreator, expectedCreator, 'review capability names the exact publisher');
+    const comment = 'Name the approving owner.';
+    const quote = 'Ship today.';
+
+    if (phase === 'feedback-held') {
+      await clickControl(mode, 'Comment mode');
+      const modeState = await until('visible feedback Comment mode state', () => shell(`(() => {
+        const input = ${mode}, frame = ${rendition};
+        const visible = e => e?.checkVisibility({visibilityProperty:true, opacityProperty:true});
+        const passive = ${passive};
+        if (visible(input?.closest('label')) && input.checked && visible(frame) && passive?.hidden) return 'ready';
+        if (document.querySelector('.review-status')?.textContent.includes('unavailable')) return 'unavailable';
+      })()`));
+      assert.equal(modeState, 'ready', 'Comment mode must stay active for the feedback selection');
+      await until('feedback paragraph indexed and rendition bound', inFrame('/v/',
+        `document.querySelector('p[data-demi-node]')?.getAttribute('tabindex') === '0'`));
+      const paragraph = 'p[data-demi-node]';
+      const start = await inFrame('/v/',
+        `document.querySelector(${JSON.stringify(paragraph)})?.textContent.indexOf(${JSON.stringify(quote)})`)();
+      assert.equal(start, 0, 'the expected quote is the complete first paragraph');
+      await dragWord(paragraph, start, start + quote.length, quote);
+      await anchored(quote);
+      await replaceField(editor, comment);
+      await click('Save');
+      await closed();
+      await click('Comments');
+      await notes([comment]);
+      await until('explicit Send to creating agent action', () => shell(`Boolean(${control('Send to creating agent')})`));
+      const description = await shell(`document.querySelector(${JSON.stringify(popover)})?.innerText`);
+      assert(description.includes(`as external feedback to the creating agent (${expectedCreator})`), description);
+      await click('Send to creating agent');
+      await waitText('Delivery held. Check Demi before retrying.');
+      await until('held feedback offers Retry delivery', () => shell(`Boolean(${control('Retry delivery')})`));
+      const records = await readNotebook();
+      assert.equal(records.length, 1);
+      assert.equal(records[0].creator, expectedCreator);
+      assert.equal(records[0].key, 'browser-feedback');
+      assert.equal(records[0].notes.length, 1);
+      assert.equal(records[0].notes[0].anchor.quote, quote);
+      assert.equal(records[0].notes[0].request, comment);
+      assert.equal(records[0].notes[0].submitted.status, 'held');
+      assert.equal(records[0].notes[0].submitted.attempt, undefined);
+      assert.equal(records[0].notes[0].batchSize, 1);
+      assert.equal(records[0].lastSubmission.status, 'held');
+      assert.equal(records[0].lastSubmission.receipt, records[0].notes[0].submitted.receipt);
+      assert.deepEqual(feedbackRequests, [`${read.origin}${feedbackRoute}`]);
+      assert.deepEqual(requestProblems, [], 'only the known fixture feedback POST is permitted');
+      console.log('feedback-held: exact publisher shown; local Save; one fixture Submit returned held; Retry delivery visible; no prompt while publisher stopped');
+      return;
+    }
+
+    const before = await readNotebook();
+    assert.equal(before.length, 1);
+    assert.equal(before[0].creator, expectedCreator);
+    assert.equal(before[0].notes.length, 1, 'held comment survives the first browser process');
+    assert.equal(before[0].notes[0].submitted.status, 'held');
+    const heldReceipt = before[0].notes[0].submitted.receipt;
+    await click('Comments');
+    await notes([comment]);
+    await until('held feedback offers Retry delivery', () => shell(`Boolean(${control('Retry delivery')})`));
+    const description = await shell(`document.querySelector(${JSON.stringify(popover)})?.innerText`);
+    assert(description.includes(`the creating agent (${expectedCreator})`), description);
+    await click('Retry delivery');
+    await waitText('Sent to the agent or queued.');
+    const after = await readNotebook();
+    assert.equal(after.length, 1);
+    assert.equal(after[0].creator, expectedCreator);
+    assert.equal(after[0].notes.length, 0, 'accepted held comment is removed from the pending local list');
+    assert.equal(after[0].lastSubmission.status, 'accepted');
+    assert.equal(after[0].lastSubmission.receipt, heldReceipt, 'Retry retains the original receipt identity');
+    assert.deepEqual(feedbackRequests, [`${read.origin}${feedbackRoute}`]);
+    assert.deepEqual(requestProblems, [], 'only the known fixture retry POST is permitted');
+    assert.equal(await shell(`Boolean(${control('Retry delivery')})`), false);
+    assert.equal(await shell(`Boolean(${control('Send to creating agent')})`), false);
+    console.log('feedback-retry: same browser-local held receipt retried after resume; accepted once; exact receipt retained; no other transport');
+    return;
+  }
+
   if (phase === 'desktop') {
     const assets = await until('passive frame renders safe author content and links', inFrame('/b/', `(() => {
       const p = document.querySelector('#opening'), img = document.querySelector('figure img');
@@ -833,8 +937,9 @@ async function exercise(cdp) {
 
     await click('Comments');
     await notes([draft, figureComment]);
-    assert(!(await shell(`[...document.querySelectorAll('#demi-notebook button')].some(e =>
-      /^(Send|Targets|Add note|Review report|Delete)\\b/.test(e.innerText))`)));
+    assert.deepEqual(await shell(`[...document.querySelectorAll('#demi-notebook button')]
+      .map(e => e.innerText.trim()).filter(text => /^(Send|Targets|Add note|Review report|Delete)\\b/.test(text))`),
+    ['Send to creating agent']);
     assert(await shell(`(() => {
       const pencil = ${editButton(1)};
       const row = pencil?.closest('li');

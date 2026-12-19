@@ -124,10 +124,18 @@
 
     const notebook = window.DemiNotebook?.mount(meta, {
       validateTarget: target => Boolean(resolveAnchor(meta, target)),
-      submit: body => window.fetch(`/feedback/${bearer}/${meta.edition}`, {
-        method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error', referrerPolicy: 'origin',
-        headers: {'Content-Type': 'application/json'}, body,
-      }),
+      submit(body, {retry, receipt} = {}) {
+        const headers = {'Content-Type': 'application/json'};
+        if (retry !== undefined && receipt !== undefined) throw new Error('Feedback retry and check are separate actions.');
+        if (retry !== undefined) headers['X-Demi-Feedback-Retry'] = retry;
+        if (receipt !== undefined) headers['X-Demi-Feedback-Receipt'] = receipt;
+        // Older daemons ignore these headers on the ordinary submit route.
+        const operation = retry !== undefined ? '/retry' : receipt !== undefined ? '/receipt' : '';
+        return window.fetch(`/feedback/${bearer}/${meta.edition}${operation}`, {
+          method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error', referrerPolicy: 'origin',
+          headers, body,
+        });
+      },
       canShowTarget: () => !mode.disabled,
       showTarget(target, lease) {
         const anchor = resolveAnchor(meta, target);

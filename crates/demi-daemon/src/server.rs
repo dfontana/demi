@@ -856,8 +856,8 @@ impl Refusal for AttachReleaseError {
     }
 }
 
-/// The endpoint resolves the exact creator from the stored edition. A
-/// submission never takes ownership, changes recipients or replays input.
+/// Only the viewer's checked publication transaction calls this, with the
+/// stored edition's exact creator. This is not owner Send or an ownership claim.
 pub(crate) async fn artifact_feedback(d: &Arc<Daemon>, id: &AgentId, text: String) -> &'static str {
     let Ok(authority) = d.reg.authority(id) else {
         return "held";
@@ -866,9 +866,8 @@ pub(crate) async fn artifact_feedback(d: &Arc<Daemon>, id: &AgentId, text: Strin
         lead_id: a.lead_id,
         revision: a.revision,
     });
-    let action = Action::Send {
+    let action = Action::ArtifactFeedback {
         fence: fence.as_ref(),
-        legacy_cli: false,
     };
     let Ok(_permit) = d.reg.coordination.admit(&d.reg, None, id, action) else {
         return "held";
