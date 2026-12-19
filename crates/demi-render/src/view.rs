@@ -29,6 +29,7 @@ struct Placed {
     separator: bool,
     rendered: Arc<Rendered>,
     tool: bool,
+    image_read: bool,
     excerpt: bool,
     chat_selectable: bool,
 }
@@ -97,6 +98,7 @@ struct Key {
     graphics: Option<Kitty>,
     projection: Projection,
     direct_excerpt: bool,
+    quiet: bool,
 }
 
 struct Rendered {
@@ -265,6 +267,7 @@ fn render_item(
     width: usize,
     expanded: bool,
     chat_state: Option<Option<bool>>,
+    quiet: bool,
     gfx: Option<&mut Gfx<'_>>,
 ) -> project::RenderedRows {
     let seen = chat_state.map(|state| state.unwrap_or(false));
@@ -340,7 +343,12 @@ fn render_item(
             (lines, body_start)
         }
         ItemBody::Tool(tool) => {
-            let lines = indented(crate::tool::tool_rows(tool, inner, expanded, gfx), indent);
+            let rows = if crate::tool::image_read(tool).is_some() {
+                crate::tool::image_read_rows(tool, inner, expanded, quiet, gfx)
+            } else {
+                crate::tool::tool_rows(tool, inner, expanded, gfx)
+            };
+            let lines = indented(rows, indent);
             let body_start = if expanded { 1 } else { lines.len() };
             (lines, body_start)
         }
@@ -665,6 +673,8 @@ impl TranscriptView {
             if projection == Projection::LinkedReply {
                 continue;
             }
+            let image_read = projection == Projection::Native
+                && matches!(&item.body, ItemBody::Tool(tool) if crate::tool::image_read(tool).is_some());
             let local_collapsed = (projection == Projection::Native
                 && matches!(item.body, ItemBody::AgentMail { .. }))
             .then(|| self.expanded.contains(&item.id));
@@ -688,7 +698,7 @@ impl TranscriptView {
                     if quiet
                         && !chat_selectable
                         && (matches!(item.body, ItemBody::Thinking { .. })
-                            || matches!(&item.body, ItemBody::Tool(t) if !project::plausible_mail(t)))
+                            || matches!(&item.body, ItemBody::Tool(t) if !project::plausible_mail(t) && !image_read))
                     {
                         continue;
                     }
@@ -709,6 +719,7 @@ impl TranscriptView {
                 graphics: self.graphics,
                 projection,
                 direct_excerpt: scope.is_some() && excerpt,
+                quiet: quiet && image_read,
             };
             // Vacant entries render once, even if the result has no lines.
             let entry = self.cache.entry(item.id);
@@ -747,6 +758,7 @@ impl TranscriptView {
                                 width - indent,
                                 key.expanded,
                                 key.chat_seen,
+                                key.quiet,
                                 gfx.as_mut(),
                             );
                             if indent > 0 {
@@ -830,6 +842,7 @@ impl TranscriptView {
                 separator,
                 rendered: Arc::clone(entry),
                 tool: here == Class::Block,
+                image_read,
                 excerpt,
                 chat_selectable,
             };
@@ -1020,11 +1033,20 @@ impl TranscriptView {
         let row = self.scroll.checked_add(y)?;
         let i = self.placed.partition_point(|p| p.end() <= row);
         let p = self.placed.get(i).filter(|p| row >= p.start)?;
-        Some(if p.tool && (p.rendered.heading == 0 || row == p.start) {
-            Hit::Tool(p.id)
-        } else {
-            Hit::Item(p.id)
-        })
+        let heading = row == p.start + p.rendered.heading;
+        Some(
+            if p.tool
+                && if p.image_read {
+                    heading
+                } else {
+                    p.rendered.heading == 0 || row == p.start
+                }
+            {
+                Hit::Tool(p.id)
+            } else {
+                Hit::Item(p.id)
+            },
+        )
     }
 
     pub fn toggle(&mut self, id: ItemId) {

@@ -1073,13 +1073,15 @@ impl App {
             if self.chat.ready {
                 self.save_chat_context();
                 if let Some(id) = self.transcript.agent.clone()
-                    && let Some(context) = self
+                    && let Some(mut context) = self
                         .transcript_context
                         .get(&(id.clone(), self.chat.all_activity))
                         .cloned()
                 {
-                    // The first switch keeps the same logical place when
-                    // possible; later visits restore their own anchor.
+                    // Keep the logical place on the first switch, but don't turn
+                    // a Quiet preview into expanded All details, or vice versa.
+                    // Later visits restore that mode's own folds and anchor.
+                    context.expanded.retain(|fold| !fold.mode_local);
                     self.transcript_context
                         .entry((id, all_activity))
                         .or_insert(context);
@@ -1245,6 +1247,74 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(opening, opening_claim)],
         );
+    }
+
+    #[test]
+    fn first_activity_switch_seeds_focus_without_inheriting_read_expansions() {
+        use crate::app::test_support::row;
+        use crate::app::{Snapshot, Transcript};
+        use demi_protocol::acp::{ImageContent, ToolKind};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let tool = |id: &'static str, kind: ToolKind, status, content| TranscriptEntry {
+            at: Timestamp(1),
+            update: SessionUpdate::ToolCall(
+                ToolCall::new(id, id)
+                    .kind(kind)
+                    .status(status)
+                    .content(content),
+            ),
+        };
+        let entries = vec![
+            tool(
+                "read screenshot.png",
+                ToolKind::Read,
+                ToolCallStatus::Completed,
+                vec![ToolCallContent::Content(Content::new(ContentBlock::Image(
+                    ImageContent::new(
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+                        "image/png",
+                    ),
+                )))],
+            ),
+            tool(
+                "read not-finished.png",
+                ToolKind::Read,
+                ToolCallStatus::InProgress,
+                vec![],
+            ),
+            tool("bash", ToolKind::Execute, ToolCallStatus::Completed, vec![]),
+        ];
+        for from_all in [false, true] {
+            let mut director = row("director");
+            director.role = Role::Director;
+            let mut app = App::default();
+            app.link.state = Link::Up;
+            app.link.connected = true;
+            app.apply_snapshot(Ok(Snapshot {
+                primary_director_id: Some(director.id.clone()),
+                agents: vec![director],
+                ..Snapshot::default()
+            }));
+            app.transcript.agent = app.selected.clone();
+            app.transcript.hydration = Hydration::Ready(None);
+            app.transcript.model = Transcript::from_entries(entries.clone());
+            app.transcript.reset_entries();
+            app.chat.ready = true;
+            app.chat.all_activity = from_all;
+            app.focus = Focus::Transcript;
+            app.transcript.view.focused = Some(0);
+            app.transcript.view.expanded.extend([0, 1, 2]);
+
+            let mut term = Terminal::new(TestBackend::new(54, 28)).unwrap();
+            term.draw(|frame| app.draw(frame)).unwrap();
+            app.apply_chat_presentation(!from_all);
+            assert_eq!(app.transcript.view.focused, Some(0));
+            assert_eq!(app.transcript.view.expanded, [2].into());
+            term.draw(|frame| app.draw(frame)).unwrap();
+            app.apply_chat_presentation(from_all);
+            assert_eq!(app.transcript.view.expanded, [0, 1, 2].into());
+        }
     }
 
     #[test]

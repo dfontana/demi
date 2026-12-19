@@ -123,7 +123,8 @@ fn images_show_a_label_without_graphics_and_placeholders_with_them() {
     assert!(is_image_row(&rows[0]));
     assert_eq!(rows[0].width(), 4);
 
-    // A read tool: one row with the image size; expanded, the image.
+    // All folds exact text but shows a bounded image thumbnail; expanded,
+    // the original text and one strictly validated image remain.
     let tool = Tool {
         name: "read".into(),
         kind: ToolKind::Read,
@@ -138,9 +139,11 @@ fn images_show_a_label_without_graphics_and_placeholders_with_them() {
     let mut t = view(vec![ItemBody::Tool(tool)]);
     t.graphics = Some(KITTY);
     let collapsed = t.snapshot_lines(80);
-    assert_eq!(collapsed.len(), 1);
+    assert!(collapsed.len() > 1);
     assert!(plain(&collapsed).contains("  image/png 40×20"));
-    assert!(t.visible_images(10).is_empty());
+    assert!(!plain(&collapsed).contains("Read image file"));
+    assert_eq!(collapsed.iter().filter(|l| is_image_row(l)).count(), 1);
+    assert_eq!(t.visible_images(10).len(), 1);
     t.toggle(0);
     let expanded = t.snapshot_lines(80);
     assert!(expanded.iter().any(is_image_row));
@@ -248,6 +251,218 @@ fn normalized_image_blocks_render_from_entries() {
     let rows = v.snapshot_lines(80);
     assert_eq!(rows.iter().filter(|l| is_image_row(l)).count(), 2);
     assert_eq!(v.visible_images(10).len(), 2);
+}
+
+#[test]
+fn normalized_image_reads_preview_only_when_approved_and_keep_exact_heading_hits() {
+    use demi_protocol::acp::{
+        Content, ContentBlock, ImageContent, SessionUpdate, TextContent, ToolCall, ToolCallContent,
+        ToolCallStatus, ToolKind as AcpKind,
+    };
+    use demi_protocol::event::TranscriptEntry;
+    use demi_protocol::ids::{AgentId, Timestamp};
+
+    let valid = png(4_000, 2_000);
+    let mut truncated = STANDARD.decode(&valid.data).unwrap();
+    truncated.truncate(truncated.len() - 12);
+    let invalid = Image {
+        mime: "image/png".into(),
+        data: STANDARD.encode(truncated),
+    };
+    let call = |id: &'static str,
+                title: &'static str,
+                kind: AcpKind,
+                status: ToolCallStatus,
+                image: Option<&Image>,
+                text: Option<&str>| {
+        let mut content = Vec::new();
+        if let Some(text) = text {
+            content.push(ToolCallContent::Content(Content::new(ContentBlock::Text(
+                TextContent::new(text),
+            ))));
+        }
+        if let Some(image) = image {
+            content.push(ToolCallContent::Content(Content::new(ContentBlock::Image(
+                ImageContent::new(image.data.clone(), image.mime.clone()),
+            ))));
+        }
+        ToolCall::new(id, title)
+            .kind(kind)
+            .status(status)
+            .content(content)
+    };
+    let entries = [
+        call(
+            "read-valid",
+            "read /private/project/screenshots/final-shot.png",
+            AcpKind::Read,
+            ToolCallStatus::Completed,
+            Some(&valid),
+            Some("Read image file [image/png]"),
+        ),
+        call(
+            "read-invalid",
+            "read /private/project/screenshots/broken-shot.png",
+            AcpKind::Read,
+            ToolCallStatus::Completed,
+            Some(&invalid),
+            Some("Read image file [image/png]"),
+        ),
+        call(
+            "read-failed",
+            "read failed.png",
+            AcpKind::Read,
+            ToolCallStatus::Failed,
+            Some(&valid),
+            Some("failed output"),
+        ),
+        call(
+            "read-text",
+            "read notes.txt",
+            AcpKind::Read,
+            ToolCallStatus::Completed,
+            None,
+            Some("ordinary text output"),
+        ),
+        call(
+            "exec-image",
+            "exec image.bin",
+            AcpKind::Execute,
+            ToolCallStatus::Completed,
+            Some(&valid),
+            Some("ordinary tool output"),
+        ),
+    ]
+    .into_iter()
+    .map(|update| TranscriptEntry {
+        at: Timestamp(1),
+        update: SessionUpdate::ToolCall(update),
+    })
+    .collect::<Vec<_>>();
+
+    let mut view = TranscriptView::from_entries(&entries);
+    view.graphics = Some(KITTY);
+    let all = view.snapshot_lines(54);
+    let all_text = plain(&all);
+    assert!(all_text.contains("final-shot.png"), "{all_text}");
+    assert!(all_text.contains("4000×2000"), "{all_text}");
+    assert!(!all_text.contains("Read image file"), "{all_text}");
+    assert!(all_text.contains("unreadable"), "{all_text}");
+    assert!(
+        !all_text.contains("broken-shot.png 4000×2000"),
+        "{all_text}"
+    );
+    assert_eq!(all.iter().filter(|line| is_image_row(line)).count(), 6);
+    let preview = view.visible_images(all.len());
+    assert_eq!(preview.len(), 1);
+    assert!(usize::from(preview[0].rows) <= crate::graphics::READ_PREVIEW_MAX_ROWS);
+    assert!(usize::from(preview[0].cols) <= crate::graphics::READ_PREVIEW_MAX_COLS);
+    let preview_id = preview[0].id;
+
+    // Changing width reuses the same bounded raster/placement while the result
+    // remains in the viewport; scrolling beyond the item drops the viewport ref.
+    let wide = view.snapshot_lines(120);
+    let wide_preview = view.visible_images(wide.len());
+    assert_eq!(wide_preview[0].id, preview_id);
+    assert!(std::sync::Arc::ptr_eq(
+        &preview[0].png,
+        &wide_preview[0].png
+    ));
+    let below = view.item_start(2).unwrap();
+    view.scroll = below;
+    assert!(view.visible_images(3).is_empty());
+    view.scroll = 0;
+
+    let header = view.item_start(0).unwrap();
+    assert!(matches!(view.hit(header), Some(crate::view::Hit::Tool(0))));
+    assert!(matches!(
+        view.hit(header + 1),
+        Some(crate::view::Hit::Item(0))
+    ));
+    assert!(view.click(header + 1));
+    assert!(
+        !view.expanded.contains(&0),
+        "thumbnail click is not a toggle"
+    );
+    view.toggle_focused(); // keyboard Enter on the focused result
+    let expanded = view.snapshot_lines(54);
+    let expanded_text = plain(&expanded);
+    assert_eq!(
+        expanded_text.matches("Read image file [image/png]").count(),
+        1
+    );
+    assert_eq!(view.visible_images(expanded.len()).len(), 1);
+    let full_id = view.visible_images(expanded.len())[0].id;
+    assert_ne!(
+        full_id, preview_id,
+        "the resized raster has its own placement key"
+    );
+    view.toggle(0);
+    view.snapshot_lines(54);
+    assert_eq!(view.image_ids(), [preview_id].into());
+
+    // Quiet exposes only completed image reads. It never places a thumbnail
+    // until the exact heading is selected, then its body click stays inert.
+    view.expanded.clear();
+    let root = AgentId::from("root");
+    view.general_scope(Some((&root, "Director", Default::default(), false)));
+    let quiet = plain(&view.snapshot_lines(54));
+    assert!(quiet.contains("▸ read"), "{quiet}");
+    assert!(
+        quiet.contains("final-shot.png") && quiet.contains("4000×2000"),
+        "{quiet}"
+    );
+    assert!(
+        quiet.contains("broken-shot.png") && quiet.contains("unreadable"),
+        "{quiet}"
+    );
+    assert!(!quiet.contains("failed.png"), "{quiet}");
+    assert!(!quiet.contains("notes.txt"), "{quiet}");
+    assert!(!quiet.contains("image.bin"), "{quiet}");
+    assert!(view.image_ids().is_empty());
+    assert!(view.visible_images(quiet.lines().count()).is_empty());
+
+    view.focused = None;
+    assert!(view.focus_step(true, 10));
+    assert_eq!(view.focused, Some(0));
+    view.toggle_focused();
+    let preview_rows = view.snapshot_lines(54);
+    let preview_text = plain(&preview_rows);
+    assert!(preview_text.contains("▾ read"), "{preview_text}");
+    assert!(!preview_text.contains("Read image file"), "{preview_text}");
+    assert_eq!(view.visible_images(preview_rows.len()).len(), 1);
+    let preview_body = view.item_start(0).unwrap() + 1;
+    assert!(matches!(
+        view.hit(preview_body),
+        Some(crate::view::Hit::Item(0))
+    ));
+    assert!(view.click(preview_body));
+    assert!(
+        view.expanded.contains(&0),
+        "preview body click does not collapse"
+    );
+    assert!(view.click(view.item_start(0).unwrap()));
+    view.snapshot_lines(54);
+    assert!(
+        !view.expanded.contains(&0),
+        "exact heading click closes preview"
+    );
+    assert!(view.image_ids().is_empty());
+
+    // On a text-only terminal the same explicit Quiet action remains useful,
+    // but is one honest textual row rather than an attempted empty drawing.
+    view.graphics = None;
+    view.focused = None;
+    view.snapshot_lines(54);
+    assert!(view.focus_step(true, 10));
+    view.toggle_focused();
+    let fallback = plain(&view.snapshot_lines(54));
+    assert!(
+        fallback.contains("[image: image/png 4000×2000]"),
+        "{fallback}"
+    );
+    assert!(!fallback.contains("Read image file"), "{fallback}");
+    assert!(view.image_ids().is_empty());
 }
 
 #[test]

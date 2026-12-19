@@ -376,9 +376,15 @@ enum ViewportKey {
     Native(TranscriptItemKey),
 }
 
+#[derive(Clone)]
+struct ViewportFold {
+    key: ViewportKey,
+    mode_local: bool,
+}
+
 #[derive(Clone, Default)]
 struct TranscriptContext {
-    expanded: Vec<ViewportKey>,
+    expanded: Vec<ViewportFold>,
     focused: Option<ViewportKey>,
     scroll: usize,
     anchor: Option<(ViewportKey, isize)>,
@@ -420,7 +426,26 @@ impl TranscriptContext {
                 })
         };
         Self {
-            expanded: view.expanded.iter().copied().filter_map(key).collect(),
+            expanded: view
+                .expanded
+                .iter()
+                .copied()
+                .filter_map(|id| {
+                    // Quiet previews an image; All expands its tool details.
+                    // Even a pending read may finish as an image in the new mode.
+                    let mode_local = usize::try_from(id)
+                        .ok()
+                        .and_then(|index| view.items.get(index))
+                        .is_some_and(|item| {
+                            matches!(&item.body, demi_render::model::ItemBody::Tool(tool)
+                                if tool.kind == demi_render::model::ToolKind::Read)
+                        });
+                    Some(ViewportFold {
+                        key: key(id)?,
+                        mode_local,
+                    })
+                })
+                .collect(),
             focused: view.focused.and_then(key),
             scroll: view.scroll,
             anchor: anchor.and_then(|(id, offset)| Some((key(id)?, offset))),
@@ -443,6 +468,7 @@ impl TranscriptContext {
         let needs_native = self
             .expanded
             .iter()
+            .map(|fold| &fold.key)
             .chain(&self.focused)
             .chain(self.anchor.iter().map(|(key, _)| key))
             .any(|key| matches!(key, ViewportKey::Native(_)));
@@ -459,7 +485,7 @@ impl TranscriptContext {
         view.expanded = self
             .expanded
             .iter()
-            .filter_map(|key| indices.get(key).copied())
+            .filter_map(|fold| indices.get(&fold.key).copied())
             .collect();
         view.focused = self
             .focused

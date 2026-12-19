@@ -35,6 +35,12 @@ pub struct Kitty {
 /// An image never takes more rows than this; wider-than-tall images are
 /// limited by the pane width instead.
 const MAX_ROWS: usize = 30;
+/// Read-result previews are thumbnails, not a second full-size image view.
+pub(crate) const READ_PREVIEW_MAX_ROWS: usize = 6;
+/// Keep previews from becoming panoramic in exceptionally wide chat panes.
+pub(crate) const READ_PREVIEW_MAX_COLS: usize = 48;
+const READ_PREVIEW_MAX_PIXEL_WIDTH: u32 = 768;
+const READ_PREVIEW_MAX_PIXEL_HEIGHT: u32 = 192;
 /// Maximum width or height accepted from an image header.
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const TOO_LARGE_TO_SHOW: &str = "too large to show";
@@ -104,6 +110,8 @@ const DIACRITICS: [char; 297] = [
 pub struct Png {
     pub width: u32,
     pub height: u32,
+    source_width: u32,
+    source_height: u32,
     base64: Arc<str>,
     key: u64,
 }
@@ -114,6 +122,8 @@ impl Png {
         Png {
             width,
             height,
+            source_width: width,
+            source_height: height,
             base64: STANDARD.encode(bytes).into(),
             key,
         }
@@ -237,6 +247,22 @@ fn dimensions(img: &Image) -> Result<(u32, u32), String> {
     dims
 }
 
+/// Once the stricter read path disproves header-only dimensions, retain only
+/// that bounded source-level failure so a later folded heading stays honest.
+fn remember_read_error(image_key: u64, error: &str) {
+    let detail = if error == TOO_LARGE_TO_SHOW {
+        TOO_LARGE_TO_SHOW
+    } else {
+        "unreadable"
+    };
+    if let Ok(mut dims) = DIMS.lock() {
+        if dims.len() >= DIMENSION_CACHE_ENTRY_LIMIT {
+            dims.clear();
+        }
+        dims.insert(image_key, Err(detail.to_owned()));
+    }
+}
+
 /// The image as PNG for kitty. A clean base64 PNG is used as it is; anything
 /// else is decoded (bounded) and re-encoded, and the pixels are dropped.
 pub fn prepare(img: &Image) -> Result<Arc<Png>, String> {
@@ -249,6 +275,8 @@ pub fn prepare(img: &Image) -> Result<Arc<Png>, String> {
             return Ok(Png {
                 width,
                 height,
+                source_width: width,
+                source_height: height,
                 base64: img.data.trim().into(),
                 key,
             });
@@ -263,11 +291,223 @@ pub fn prepare(img: &Image) -> Result<Arc<Png>, String> {
     })
 }
 
+fn cache_key(tag: &str, image_key: u64, suffix: &[String]) -> u64 {
+    let image_key = image_key.to_string();
+    let mut parts = vec![tag, image_key.as_str()];
+    parts.extend(suffix.iter().map(String::as_str));
+    key_of(&parts)
+}
+
+fn decode_checked(
+    img: &Image,
+) -> Result<(Option<::image::ImageFormat>, ::image::DynamicImage), String> {
+    let bytes = decode(&img.data)?;
+    let reader = reader(&bytes)?;
+    let format = reader.format();
+    // Some PNG decoders accept a missing IEND CRC because they stop after the
+    // last frame. Reject that cheap, common truncation before rendering.
+    if format == Some(::image::ImageFormat::Png)
+        && !bytes.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82])
+    {
+        return Err("unreadable: missing PNG end chunk".into());
+    }
+    let pixels = reader.decode().map_err(|e| format!("unreadable: {e}"))?;
+    Ok((format, pixels))
+}
+
+/// Strict full-resolution preparation for an expanded All read. This separate
+/// cache key prevents a previously header-only PNG fast-path from bypassing
+/// the validation required by this route.
+pub(crate) fn prepare_read_image(img: &Image) -> Result<Arc<Png>, String> {
+    let image_key = image_key(img)?;
+    let cache_key = cache_key("read-full-validated-v1", image_key, &[]);
+    let prepared = cached(cache_key, || {
+        let (format, pixels) = decode_checked(img)?;
+        let (width, height) = (pixels.width(), pixels.height());
+        if format == Some(::image::ImageFormat::Png) && clean_base64(img.data.trim()) {
+            return Ok(Png {
+                width,
+                height,
+                source_width: width,
+                source_height: height,
+                base64: img.data.trim().into(),
+                key: image_key,
+            });
+        }
+        let mut png = Vec::new();
+        pixels
+            .write_to(&mut Cursor::new(&mut png), ::image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        Ok(Png::from_bytes(&png, width, height, image_key))
+    });
+    if let Err(error) = &prepared {
+        remember_read_error(image_key, error);
+    }
+    prepared
+}
+
+/// Strictly validate and prepare a bounded raster only when pixels are actually
+/// requested. The result is cached by source and cell metrics; large originals
+/// are not retained as per-read full-resolution PNGs merely to draw thumbnails.
+pub(crate) fn prepare_read_preview(img: &Image, kitty: Kitty) -> Result<Arc<Png>, String> {
+    let image_key = image_key(img)?;
+    let suffix = [kitty.cell_width.to_string(), kitty.cell_height.to_string()];
+    let prepare_key = cache_key("read-preview-raster-v1", image_key, &suffix);
+    let prepared = cached(prepare_key, || {
+        let (format, pixels) = decode_checked(img)?;
+        let (source_width, source_height) = (pixels.width(), pixels.height());
+        let cell_width = u32::from(if kitty.cell_width == 0 {
+            FALLBACK_CELL_WIDTH
+        } else {
+            kitty.cell_width
+        });
+        let cell_height = u32::from(if kitty.cell_height == 0 {
+            FALLBACK_CELL_HEIGHT
+        } else {
+            kitty.cell_height
+        });
+        let max_width =
+            (READ_PREVIEW_MAX_COLS as u32 * cell_width).clamp(1, READ_PREVIEW_MAX_PIXEL_WIDTH);
+        let max_height =
+            (READ_PREVIEW_MAX_ROWS as u32 * cell_height).clamp(1, READ_PREVIEW_MAX_PIXEL_HEIGHT);
+        let needs_resize = source_width > max_width || source_height > max_height;
+        let small_source = img.data.len() <= (1 << 20);
+        if !needs_resize && small_source {
+            if format == Some(::image::ImageFormat::Png) && clean_base64(img.data.trim()) {
+                return Ok(Png {
+                    width: source_width,
+                    height: source_height,
+                    source_width,
+                    source_height,
+                    base64: img.data.trim().into(),
+                    key: image_key,
+                });
+            }
+            let mut png = Vec::new();
+            pixels
+                .write_to(&mut Cursor::new(&mut png), ::image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            return Ok(Png::from_bytes(
+                &png,
+                source_width,
+                source_height,
+                image_key,
+            ));
+        }
+        let raster = pixels.thumbnail(max_width, max_height);
+        let (width, height) = (raster.width(), raster.height());
+        let mut png = Vec::new();
+        raster
+            .write_to(&mut Cursor::new(&mut png), ::image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        let raster_key = cache_key(
+            "read-preview-thumbnail-v1",
+            image_key,
+            &[kitty.cell_width.to_string(), kitty.cell_height.to_string()],
+        );
+        let mut prepared = Png::from_bytes(&png, width, height, raster_key);
+        prepared.source_width = source_width;
+        prepared.source_height = source_height;
+        Ok(prepared)
+    });
+    if let Err(error) = &prepared {
+        remember_read_error(image_key, error);
+    }
+    prepared
+}
+
 /// `image/png 800×600` (or why it can't be shown), for summaries and labels.
 pub fn describe(img: &Image) -> String {
     match dimensions(img) {
         Ok((w, h)) => format!("{} {w}×{h}", img.mime),
         Err(e) => format!("{}, {e}", img.mime),
+    }
+}
+
+/// A summary for the source image. Without an active pixel preview, the
+/// ordinary bounded header parser reports file dimensions; a requested but
+/// rejected preview replaces those with an honest error.
+pub(crate) fn describe_read_preview(
+    img: &Image,
+    prepared: Option<&Result<Arc<Png>, String>>,
+) -> String {
+    match prepared {
+        Some(Ok(png)) => format!("{} {}×{}", img.mime, png.source_width, png.source_height),
+        Some(Err(error)) => format!("{}, {}", img.mime, preview_error(error)),
+        None => describe(img),
+    }
+}
+
+fn preview_error(error: &str) -> &str {
+    if error == TOO_LARGE_TO_SHOW {
+        TOO_LARGE_TO_SHOW
+    } else {
+        "unreadable"
+    }
+}
+
+/// One physical row for a textual image fallback: previews are bounded even
+/// in a very narrow pane. The compact header already carries the full summary.
+fn preview_fallback(img: &Image, width: usize, detail: &str) -> Vec<Row> {
+    if width == 0 {
+        Vec::new()
+    } else {
+        let detail = if detail.starts_with(&img.mime) {
+            detail.to_owned()
+        } else {
+            format!("{}, {detail}", img.mime)
+        };
+        vec![Row::image(crate::wrap::truncate(
+            Line::styled(format!("[image: {detail}]"), theme::MUTED_ITALIC),
+            width,
+        ))]
+    }
+}
+
+/// A bounded read-result thumbnail, with an honest text fallback when the
+/// terminal cannot draw it or the payload fails strict validation.
+pub(crate) fn read_preview_lines(
+    img: &Image,
+    prepared: Option<&Result<Arc<Png>, String>>,
+    width: usize,
+    mut gfx: Option<&mut Gfx<'_>>,
+    text_fallback_without_graphics: bool,
+) -> Vec<Row> {
+    if width == 0 {
+        return Vec::new();
+    }
+    match (prepared, gfx.as_mut()) {
+        (Some(Ok(png)), Some(gfx)) => place_with_limits(
+            Arc::clone(png),
+            width,
+            gfx,
+            READ_PREVIEW_MAX_ROWS,
+            Some(READ_PREVIEW_MAX_COLS),
+        ),
+        (Some(Err(error)), _) => preview_fallback(img, width, preview_error(error)),
+        (None, None) if text_fallback_without_graphics => {
+            preview_fallback(img, width, &describe_read_preview(img, None))
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Strict image output for an expanded All read. It retains the renderer's
+/// normal width/row fit limits, unlike the compact thumbnail routes.
+pub(crate) fn read_image_lines(
+    img: &Image,
+    prepared: Option<&Result<Arc<Png>, String>>,
+    width: usize,
+    mut gfx: Option<&mut Gfx<'_>>,
+) -> Vec<Row> {
+    if width == 0 {
+        return Vec::new();
+    }
+    match (prepared, gfx.as_mut()) {
+        (Some(Ok(png)), Some(gfx)) => place_with_max_rows(Arc::clone(png), width, gfx, MAX_ROWS),
+        (Some(Err(error)), _) => preview_fallback(img, width, preview_error(error)),
+        (None, None) => preview_fallback(img, width, &describe_read_preview(img, None)),
+        _ => Vec::new(),
     }
 }
 
@@ -295,15 +535,29 @@ pub(crate) fn lines(img: &Image, width: usize, gfx: Option<&mut Gfx<'_>>) -> Vec
 /// (one image pixel per screen pixel), shrunk to the width and [`MAX_ROWS`].
 /// kitty fits the image into this box keeping its aspect ratio.
 fn fit(png: &Png, width: usize, kitty: Kitty) -> (u16, u16) {
+    fit_with_limits(png, width, kitty, MAX_ROWS, None)
+}
+
+fn fit_with_limits(
+    png: &Png,
+    width: usize,
+    kitty: Kitty,
+    max_rows: usize,
+    max_width: Option<usize>,
+) -> (u16, u16) {
     let or_fallback = |cell: u16, fallback: u16| u64::from(if cell == 0 { fallback } else { cell });
     let cw = or_fallback(kitty.cell_width, FALLBACK_CELL_WIDTH);
     let ch = or_fallback(kitty.cell_height, FALLBACK_CELL_HEIGHT);
     let (w, h) = (u64::from(png.width.max(1)), u64::from(png.height.max(1)));
-    let max_cols = (width.min(DIACRITICS.len()) as u64).max(1);
+    let max_cols = width
+        .min(DIACRITICS.len())
+        .min(max_width.unwrap_or(usize::MAX))
+        .max(1) as u64;
     let mut cols = w.div_ceil(cw).clamp(1, max_cols);
     let mut rows = (cols * cw * h).div_ceil(w * ch).max(1);
-    if rows > MAX_ROWS as u64 {
-        rows = MAX_ROWS as u64;
+    let max_rows = max_rows.max(1) as u64;
+    if rows > max_rows {
+        rows = max_rows;
         cols = (rows * ch * w / (h * cw)).clamp(1, max_cols);
     }
     (cols as u16, rows as u16)
@@ -337,7 +591,30 @@ fn id_for(key: u64, cols: u16, rows: u16) -> u32 {
 /// Placeholder rows for `png` at most `width` columns wide, recording the
 /// placement they refer to.
 pub(crate) fn place(png: Arc<Png>, width: usize, gfx: &mut Gfx<'_>) -> Vec<Row> {
-    let (cols, rows) = fit(&png, width, gfx.kitty);
+    place_with_max_rows(png, width, gfx, MAX_ROWS)
+}
+
+fn place_with_max_rows(
+    png: Arc<Png>,
+    width: usize,
+    gfx: &mut Gfx<'_>,
+    max_rows: usize,
+) -> Vec<Row> {
+    place_with_limits(png, width, gfx, max_rows, None)
+}
+
+fn place_with_limits(
+    png: Arc<Png>,
+    width: usize,
+    gfx: &mut Gfx<'_>,
+    max_rows: usize,
+    max_width: Option<usize>,
+) -> Vec<Row> {
+    let (cols, rows) = if max_width.is_none() && max_rows == MAX_ROWS {
+        fit(&png, width, gfx.kitty)
+    } else {
+        fit_with_limits(&png, width, gfx.kitty, max_rows, max_width)
+    };
     let id = id_for(png.key, cols, rows);
     let lines = placeholder_rows(id, cols, rows)
         .into_iter()
@@ -419,6 +696,8 @@ mod tests {
         Png {
             width,
             height,
+            source_width: width,
+            source_height: height,
             base64: "QUJD".into(),
             key: 7,
         }
@@ -479,6 +758,8 @@ mod tests {
             png: Arc::new(Png {
                 width: 1,
                 height: 1,
+                source_width: 1,
+                source_height: 1,
                 base64: data.clone().into(),
                 key: 1,
             }),

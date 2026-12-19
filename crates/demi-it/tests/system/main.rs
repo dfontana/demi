@@ -23,6 +23,7 @@ mod desk_authority;
 mod fresh;
 mod history;
 mod hydration;
+mod image_read;
 mod jj;
 mod lightweight;
 mod panels;

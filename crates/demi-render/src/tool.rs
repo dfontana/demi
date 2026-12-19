@@ -1,7 +1,7 @@
 //! Tool rows. Collapsed: exactly one row, `name <state> <params…>  <summary>`, truncated to
 //! width (params shrink first). Expanded: the row plus a kind-specific body indented 2 columns.
 use crate::graphics::Gfx;
-use crate::model::{Tool, ToolKind, ToolOut, ToolStatus};
+use crate::model::{Image, Tool, ToolKind, ToolOut, ToolStatus};
 use crate::selection::Row;
 use crate::theme;
 use crate::wrap::{truncate, wrap_rows};
@@ -24,6 +24,20 @@ fn glyph(s: ToolStatus) -> Span<'static> {
         ToolStatus::Done => Span::styled(theme::TOOL_DONE_GLYPH, theme::OK.patch(theme::MUTED)),
         ToolStatus::Failed => Span::styled(theme::TOOL_FAILED_GLYPH, theme::FAILURE),
     }
+}
+
+/// A completed normalized read containing image output is eligible for the
+/// image-read visibility treatment. Keep pending/failed and non-read tools on
+/// their existing presentation path.
+pub(crate) fn image_read(t: &Tool) -> Option<&Image> {
+    (t.kind == ToolKind::Read && t.status == ToolStatus::Done)
+        .then(|| {
+            t.output.iter().find_map(|out| match out {
+                ToolOut::Image(image) => Some(image),
+                _ => None,
+            })
+        })
+        .flatten()
 }
 
 pub(crate) fn summary(t: &Tool) -> String {
@@ -86,14 +100,27 @@ pub(crate) fn header(t: &Tool, width: usize) -> Line<'static> {
 }
 
 pub(crate) fn header_with_summary(t: &Tool, width: usize, sum: String) -> Line<'static> {
+    header_with_summary_params(t, width, sum, &t.params, true)
+}
+
+fn header_with_summary_params(
+    t: &Tool,
+    width: usize,
+    sum: String,
+    params_text: &str,
+    keep_min_params: bool,
+) -> Line<'static> {
     let fixed = t.name.width() + 3; // "name ✓ "
     let sum_w = if sum.is_empty() { 0 } else { sum.width() + 2 };
     // Params get what's left after name/state/summary, but at least 12 cols when present.
-    let params_room = width
-        .saturating_sub(fixed + sum_w)
-        .max(12.min(t.params.width()));
+    let params_room = width.saturating_sub(fixed + sum_w);
+    let params_room = if keep_min_params {
+        params_room.max(12.min(params_text.width()))
+    } else {
+        params_room
+    };
     let params = truncate(
-        Line::from(Span::styled(t.params.clone(), theme::MUTED)),
+        Line::from(Span::styled(params_text.to_owned(), theme::MUTED)),
         params_room,
     );
     // Keep tool details secondary to agent prose, but make the tool title easy to scan.
@@ -146,7 +173,20 @@ fn cap(mut v: Vec<Row>, from_end: bool) -> Vec<Row> {
 }
 
 /// An expanded tool body, drawing images (and Mermaid in prose) when `gfx` is given.
-pub(crate) fn body_rows(t: &Tool, width: usize, mut gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
+pub(crate) fn body_rows(t: &Tool, width: usize, gfx: Option<&mut Gfx<'_>>) -> Vec<Row> {
+    body_rows_with_read_validation(t, width, gfx, false, None)
+}
+
+fn body_rows_with_read_validation(
+    t: &Tool,
+    width: usize,
+    mut gfx: Option<&mut Gfx<'_>>,
+    strict_read_images: bool,
+    first_prepared: Option<(
+        &Image,
+        &Result<std::sync::Arc<crate::graphics::Png>, String>,
+    )>,
+) -> Vec<Row> {
     let indent = content_indent(width);
     let w = width - indent;
     let cap = |v, end| {
@@ -200,6 +240,16 @@ pub(crate) fn body_rows(t: &Tool, width: usize, mut gfx: Option<&mut Gfx<'_>>) -
                     .collect(),
                 false,
             ),
+            ToolOut::Image(img) if strict_read_images => {
+                let prepared = first_prepared
+                    .filter(|(first, _)| std::ptr::eq(*first, img))
+                    .map(|(_, prepared)| prepared.clone())
+                    .or_else(|| {
+                        gfx.is_some()
+                            .then(|| crate::graphics::prepare_read_image(img))
+                    });
+                crate::graphics::read_image_lines(img, prepared.as_ref(), w, gfx.as_deref_mut())
+            }
             ToolOut::Image(img) => crate::graphics::lines(img, w, gfx.as_deref_mut()),
         };
         out.extend(lines.into_iter().map(|mut l| {
@@ -259,6 +309,146 @@ pub(crate) fn mail_lines(
     } else {
         vec![Row::from(truncate(crate::markdown::gist(text), width))]
     }
+}
+
+fn compact_path(params: &str, room: usize) -> String {
+    if params.width() <= room {
+        return params.to_owned();
+    }
+    let basename = params.rsplit('/').next().unwrap_or(params);
+    if basename.width() <= room {
+        let shortened = format!("…/{basename}");
+        if shortened.width() <= room {
+            shortened
+        } else {
+            basename.to_owned()
+        }
+    } else {
+        truncate(Line::raw(basename.to_owned()), room)
+            .spans
+            .into_iter()
+            .map(|span| span.content.into_owned())
+            .collect()
+    }
+}
+
+fn image_read_header(
+    t: &Tool,
+    width: usize,
+    expanded: bool,
+    quiet: bool,
+    summary: &str,
+) -> Vec<Row> {
+    let marker_width = if quiet { 2 } else { 0 };
+    let base_width = width.saturating_sub(marker_width);
+    let fixed = t.name.width() + 3;
+    let basename = t.params.rsplit('/').next().unwrap_or(&t.params);
+    let full = summary.to_owned();
+    let dimensions = summary
+        .split_whitespace()
+        .find(|part| part.contains('×'))
+        .map(str::to_owned)
+        .or_else(|| {
+            summary
+                .contains("too large to show")
+                .then(|| "too large to show".into())
+        })
+        .or_else(|| summary.contains("unreadable").then(|| "unreadable".into()))
+        .unwrap_or_else(|| summary.to_owned());
+    let room_for = |sum: &str| {
+        base_width.saturating_sub(fixed + if sum.is_empty() { 0 } else { sum.width() + 2 })
+    };
+    // Keep the basename and dimensions ahead of MIME in a tight pane.
+    let summary = if basename.width() > room_for(&full) && basename.width() <= room_for(&dimensions)
+    {
+        dimensions
+    } else {
+        full
+    };
+    let params_room = room_for(&summary);
+    let path_continuation = (basename.width() > params_room).then(|| basename.to_owned());
+    let params = if path_continuation.is_some() {
+        String::new()
+    } else {
+        compact_path(&t.params, params_room)
+    };
+    let header = header_with_summary_params(t, base_width, summary, &params, false);
+    let line = if quiet {
+        let marker = if expanded { "▾" } else { "▸" };
+        let mut spans = vec![Span::styled(marker, theme::MUTED), " ".into()];
+        spans.extend(header.spans);
+        Line::from(spans)
+    } else {
+        header
+    };
+    let mut rows = vec![Row::from(truncate(line, width))];
+    if let Some(path) = path_continuation {
+        rows.push(Row::from(truncate(
+            Line::from(vec!["  ".into(), Span::styled(path, theme::MUTED)]),
+            width,
+        )));
+    }
+    rows
+}
+
+/// The approved image-read view: All keeps exact output text folded until
+/// expanded, while Quiet exposes an explicit image-only preview action.
+pub(crate) fn image_read_rows(
+    t: &Tool,
+    width: usize,
+    expanded: bool,
+    quiet: bool,
+    gfx: Option<&mut Gfx<'_>>,
+) -> Vec<Row> {
+    let image =
+        image_read(t).expect("image-read rendering requires a completed read with an image");
+    let prepared = match gfx.as_ref() {
+        Some(_) if expanded && !quiet => Some(crate::graphics::prepare_read_image(image)),
+        Some(graphics) if expanded || !quiet => {
+            Some(crate::graphics::prepare_read_preview(image, graphics.kitty))
+        }
+        _ => None,
+    };
+    let summary = crate::graphics::describe_read_preview(image, prepared.as_ref());
+    let mut rows = image_read_header(t, width, expanded, quiet, &summary);
+    if expanded {
+        if quiet {
+            let indent = content_indent(width);
+            let mut preview = crate::graphics::read_preview_lines(
+                image,
+                prepared.as_ref(),
+                width - indent,
+                gfx,
+                true,
+            );
+            for row in &mut preview {
+                row.indent(indent);
+            }
+            rows.extend(preview);
+        } else {
+            rows.extend(body_rows_with_read_validation(
+                t,
+                width,
+                gfx,
+                true,
+                prepared.as_ref().map(|prepared| (image, prepared)),
+            ));
+        }
+    } else if !quiet && let Some(gfx) = gfx {
+        let indent = content_indent(width);
+        let mut preview = crate::graphics::read_preview_lines(
+            image,
+            prepared.as_ref(),
+            width - indent,
+            Some(gfx),
+            false,
+        );
+        for row in &mut preview {
+            row.indent(indent);
+        }
+        rows.extend(preview);
+    }
+    rows
 }
 
 pub(crate) fn tool_rows(
