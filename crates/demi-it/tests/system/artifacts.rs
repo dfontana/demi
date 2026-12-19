@@ -902,6 +902,12 @@ fn annotation_browser_journey() {
 }
 
 #[test]
+#[ignore = "requires an explicit path to a locally cached headless Chromium"]
+fn annotation_markdown_large_manifest_browser_journey() {
+    artifact_browser::markdown_journey();
+}
+
+#[test]
 fn a_busy_viewer_port_does_not_block_demi() {
     let mut world = World::socket_only();
     let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

@@ -11,7 +11,8 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const [chrome, directory, phase, readHref, adapterPort] = process.argv.slice(2);
 const downstream = new URL(readHref);
 assert.match(downstream.href, /^http:\/\/127\.0\.0\.1:\d+\/r\/[A-Za-z0-9_-]{32}\/$/);
-assert(['desktop', 'current-phone', 'phone', 'native'].includes(phase));
+assert(['desktop', 'current-phone', 'phone', 'native', 'markdown'].includes(phase));
+const shellTitle = phase === 'markdown' ? 'Large Markdown review' : 'Deployment review';
 const currentPhone = phase === 'current-phone';
 const phone = currentPhone || phase === 'phone', secure = phase === 'native';
 const hostname = secure ? downstream.hostname : 'review.example.test';
@@ -582,7 +583,7 @@ async function exercise(cdp) {
 
   await navigate(read);
   await until('minimal canonical header and a passive preview', () => shell(`
-    document.querySelector('#review-header h1')?.innerText.includes('Deployment review') &&
+    document.querySelector('#review-header h1')?.innerText.includes(${JSON.stringify(shellTitle)}) &&
     (${passive})${vis} && (${mode})${vis} && !!(${control('Comments')})`));
   assert.equal(await shell('location.href'), read.href);
   assert.deepEqual(await shell(`({secure:isSecureContext, clipboard:typeof navigator.clipboard})`), {
@@ -622,6 +623,78 @@ async function exercise(cdp) {
     await send('Browser.grantPermissions', {
       origin: read.origin, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
     });
+  }
+
+  if (phase === 'markdown') {
+    // Probe the actual rendition response as a top-level opaque document first.
+    // Its fixed frame controller returns immediately when there is no parent,
+    // leaving Chromium's parsed manifest available even if the old controller
+    // later rejects the same split text node in the normal iframe journey.
+    await navigate(new URL(`/v/${bearer}/1/large.md`, read.origin));
+    const chunkStats = await until('large Markdown manifest parsed by Chromium', () => shell(`(() => {
+      const script = document.querySelector('script[data-page]');
+      const template = script?.previousElementSibling;
+      if (!template?.matches('template[data-demi-manifest]')) return false;
+      const parts = [...template.content.childNodes].filter(node => node.nodeType === Node.TEXT_NODE);
+      const raw = parts.map(node => node.data).join('');
+      return {chars:raw.length, lengths:parts.map(node => node.data.length), records:JSON.parse(raw).length};
+    })()`));
+    assert(chunkStats.chars > 65_536, `Markdown manifest was too short: ${JSON.stringify(chunkStats)}`);
+    assert(chunkStats.lengths.length > 1, `Chromium did not split the large manifest: ${JSON.stringify(chunkStats)}`);
+    assert(chunkStats.records > 100, `expected many Markdown records: ${JSON.stringify(chunkStats)}`);
+    console.log(`markdown manifest probe: ${chunkStats.chars} characters, text node lengths ${JSON.stringify(chunkStats.lengths)}`);
+
+    await navigate(read);
+    await waitText('Large Markdown review');
+    await until('passive Markdown preview restored after manifest probe', inFrame('/b/',
+      `document.querySelector('main p')?.textContent.includes('browser-local evidence')`));
+    await clickControl(mode, 'Comment mode');
+    const modeState = await until('visible Markdown Comment mode state', () => shell(`(() => {
+      const input = ${mode}, frame = ${rendition};
+      const visible = e => e?.checkVisibility({visibilityProperty:true, opacityProperty:true});
+      const passive = ${passive};
+      if (visible(input?.closest('label')) && input.checked && visible(frame) && passive?.hidden) return 'ready';
+      if (document.querySelector('.review-status')?.textContent.includes('unavailable')) return 'unavailable';
+    })()`));
+    assert.equal(modeState, 'ready', 'the large Markdown index must leave visible Comment mode active');
+
+    const manifest = await until('large Chromium-chunked Markdown manifest', inFrame('/v/', `(() => {
+      const script = document.querySelector('script[data-page]');
+      const template = script?.previousElementSibling;
+      if (!template?.matches('template[data-demi-manifest]')) return false;
+      const chunks = [...template.content.childNodes].filter(node => node.nodeType === Node.TEXT_NODE);
+      const raw = chunks.map(node => node.data).join('');
+      return {chars:raw.length, lengths:chunks.map(node => node.data.length), records:JSON.parse(raw).length};
+    })()`));
+    assert(manifest.chars > 65_536, `Markdown manifest was too short: ${JSON.stringify(manifest)}`);
+    assert(manifest.lengths.length > 1, `Chromium did not split the large manifest text: ${JSON.stringify(manifest)}`);
+    assert(manifest.records > 100, `expected many Markdown records: ${JSON.stringify(manifest)}`);
+    assert.deepEqual(manifest.lengths, chunkStats.lengths, 'same Markdown response has same Chromium text-node chunks in the rendition');
+    await until('large Markdown targets indexed and frame bound', inFrame('/v/', `
+      document.querySelector('main p[data-demi-node]')?.getAttribute('tabindex') === '0'`));
+
+    const quote = 'browser-local evidence';
+    const paragraph = 'main p[data-demi-node]';
+    const start = await inFrame('/v/', `document.querySelector(${JSON.stringify(paragraph)})?.textContent.indexOf(${JSON.stringify(quote)})`)();
+    assert(Number.isInteger(start) && start >= 0, `selection phrase missing from first Markdown paragraph: ${start}`);
+    await dragWord(paragraph, start, start + quote.length, quote);
+    await anchored(quote);
+    const comment = 'Keep this synthetic comment in browser storage only.';
+    await replaceField(editor, comment);
+    await click('Save');
+    await closed();
+    await click('Comments');
+    await notes([comment]);
+    const notebooks = await readNotebook();
+    assert.equal(notebooks.length, 1, 'Save should persist one notebook only in this browser profile');
+    assert.equal(notebooks[0].notes.length, 1);
+    assert.equal(notebooks[0].notes[0].anchor.quote, quote);
+    assert.equal(notebooks[0].notes[0].anchor.kind, 'selection');
+    assert.equal(notebooks[0].notes[0].anchor.source, 'rendered');
+    assert.equal(notebooks[0].notes[0].request, comment);
+    assert.deepEqual(requestProblems, [], 'the journey must not submit feedback or contact another origin');
+    console.log(`markdown: visible Comment mode; ${manifest.chars} manifest characters in ${manifest.lengths.length} Chromium text chunks; trusted selection saved only to browser-local notebook`);
+    return;
   }
 
   if (phase === 'desktop') {

@@ -58,10 +58,14 @@
   function manifest() {
     // The only handle is the trusted current script's immediately preceding template.
     const template = current.previousElementSibling;
-    if (!template || template.localName !== "template" || !template.hasAttribute("data-demi-manifest")
-      || template.content.childNodes.length !== 1 || template.content.firstChild.nodeType !== Node.TEXT_NODE) return false;
-    const raw = template.content.firstChild.data;
-    if (raw.length > 256 * 1024) return false;
+    if (!template || template.localName !== "template" || template.namespaceURI !== "http://www.w3.org/1999/xhtml"
+      || !template.hasAttribute("data-demi-manifest")) return false;
+    // HTML parsers can split long template text into adjacent Text nodes.
+    let raw = "";
+    for (const chunk of template.content.childNodes) {
+      if (chunk.nodeType !== Node.TEXT_NODE || raw.length + chunk.data.length > 256 * 1024) return false;
+      raw += chunk.data;
+    }
     let records;
     try { records = JSON.parse(raw); } catch { return false; }
     if (!Array.isArray(records) || records.length > MAX_NODES) return false;

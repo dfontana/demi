@@ -45,6 +45,8 @@ function childrenOf(el) {
   return el.children.flatMap(child => child.children ? [child, ...childrenOf(child)] : [child]);
 }
 
+const textNode = data => ({ nodeType: 3, data });
+
 function fixture(options = {}) {
   const html = element("html", null, options.outline ? { "data-demi-outline-only": "" } : {});
   const body = element("body", html);
@@ -76,8 +78,10 @@ function fixture(options = {}) {
   if (options.badParent) records[2].parent = 1;
   if (options.badTag) records[0].tag = "th";
   if (options.badText) records[0].text += "missing";
-  const template = element("template", body, { "data-demi-manifest": "" });
-  template.content = { childNodes: [{}], firstChild: { data: JSON.stringify(records), nodeType: 3 } };
+  const template = Object.assign(element("template", body, { "data-demi-manifest": "" }), options.templateProps);
+  const raw = JSON.stringify(records);
+  const childNodes = options.manifestChildren?.(raw) ?? [textNode(raw)];
+  template.content = { childNodes, firstChild: childNodes[0] ?? null };
   const bootstrap = [];
   const replies = [];
   const timeouts = new Map();
@@ -247,6 +251,63 @@ test("manifest drift, a missing stylesheet, or outline-only marker fails closed"
     assert.equal(f.bootstrap[0][0].type, "unsupported");
     f.bind();
     assert.equal(f.replies.length, 0);
+  }
+});
+
+test("contiguous manifest text works across parser chunk and total-size boundaries", () => {
+  const chunkSize = 65_536;
+  const maxLength = 256 * 1024;
+  for (const [length, type] of [
+    [chunkSize - 1, "ready"], [chunkSize, "ready"], [chunkSize + 1, "ready"],
+    [maxLength - 1, "ready"], [maxLength, "ready"], [maxLength + 1, "unsupported"],
+  ]) {
+    const f = fixture({ manifestChildren: raw => {
+      const padded = raw.slice(0, -1).padEnd(length - 1) + "]";
+      return Array.from({ length: Math.ceil(length / chunkSize) }, (_, i) =>
+        textNode(padded.slice(i * chunkSize, (i + 1) * chunkSize)));
+    } });
+    assert.deepEqual(f.bootstrap.map(([message]) => message.type), [type], `${length} code units`);
+  }
+
+  const f = fixture({ manifestChildren: raw => {
+    const split = raw.indexOf("🐈") + 1; // Inside a UTF-16 surrogate pair, inside a JSON string.
+    return [textNode(raw.slice(0, 1)), textNode(raw.slice(1, split)), textNode(raw.slice(split))];
+  } });
+  assert.equal(f.bootstrap[0][0].type, "ready");
+  f.bind();
+  f.select(11, 15); // Select that exact grapheme in the rendered paragraph.
+  f.command("selectionNow", 1);
+  const { node, start, end } = f.replies.find(reply => reply.type === "selectionResult");
+  assert.deepEqual([node, start, end], [1, 11, 15]);
+});
+
+test("manifest still requires the marked HTML template and only text children", () => {
+  for (const options of [
+    { templateProps: { localName: "div" } },
+    { templateProps: { namespaceURI: "http://www.w3.org/2000/svg" } },
+    { templateProps: { hasAttribute: () => false } },
+    { manifestChildren: () => [] },
+    { manifestChildren: raw => [textNode(raw.slice(0, -1))] },
+    ...[1, 4, 8].map(nodeType => ({ manifestChildren: raw =>
+      [textNode(raw.slice(0, 1)), { nodeType, data: "" }, textNode(raw.slice(1))] })),
+  ]) {
+    const f = fixture(options);
+    assert.deepEqual(f.bootstrap.map(([message]) => message.type), ["unsupported"]);
+    f.bind();
+    assert.deepEqual(f.replies, []);
+  }
+});
+
+test("chunking does not bypass the manifest record count or DOM checks", () => {
+  const manifestChildren = raw => [textNode(raw.slice(0, 7)), textNode(raw.slice(7))];
+  for (const [options, type] of [
+    [{ lines: Array(1_024).fill("line") }, "ready"],
+    [{ lines: Array(1_025).fill("line") }, "unsupported"],
+    [{ badParent: true }, "unsupported"],
+    [{ badTag: true }, "unsupported"],
+  ]) {
+    const f = fixture({ ...options, manifestChildren });
+    assert.deepEqual(f.bootstrap.map(([message]) => message.type), [type]);
   }
 });
 
