@@ -67,7 +67,23 @@ struct PaintedChatIndicator {
     scroll: usize,
     visit: u64,
     all_activity: bool,
-    params: SetChatBlockSeenParams,
+    target: IndicatorTarget,
+}
+
+#[derive(PartialEq, Clone)]
+enum IndicatorTarget {
+    // Correspondence is view state only. A local marker carries no RPC target.
+    Local { collapsed: bool },
+    Seen(SetChatBlockSeenParams),
+}
+
+impl IndicatorTarget {
+    fn collapsed(&self) -> bool {
+        match self {
+            Self::Local { collapsed } => *collapsed,
+            Self::Seen(params) => !params.seen,
+        }
+    }
 }
 
 pub(super) struct ChatIndicatorPress {
@@ -79,6 +95,19 @@ pub(super) struct ChatIndicatorPress {
 enum ChatBlockIntent {
     Keyboard((ItemId, SetChatBlockSeenParams)),
     Indicator(PaintedChatIndicator),
+}
+
+impl ChatBlockIntent {
+    fn into_params(self) -> Option<SetChatBlockSeenParams> {
+        match self {
+            Self::Keyboard((_, params))
+            | Self::Indicator(PaintedChatIndicator {
+                target: IndicatorTarget::Seen(params),
+                ..
+            }) => Some(params),
+            Self::Indicator(_) => None,
+        }
+    }
 }
 
 fn assistant_keys(entries: &[TranscriptEntry]) -> HashMap<ItemId, ChatBlockKey> {
@@ -177,6 +206,7 @@ impl App {
         };
         self.transcript.view.set_director_conversation(director);
         self.transcript.view.set_coordination_labels(labels);
+        self.transcript.view.defer_local_markers(!self.chat.ready);
         self.transcript
             .view
             .general_scope(Some((&agent.id, &agent.name, children, all)));
@@ -446,6 +476,14 @@ impl App {
                     GeneralLink::Updates { .. } => {}
                 }
             }
+        } else if self.transcript.view.local_message_fold(item).is_some() {
+            if self.chat.indicators.iter().any(|hit| {
+                hit.item == item
+                    && matches!(hit.target, IndicatorTarget::Local { .. })
+                    && self.live_chat_indicator(hit)
+            }) {
+                self.toggle_local_message(item);
+            }
         } else if self.chat.keys.contains_key(&item) {
             self.request_chat_block(item, None);
         } else {
@@ -485,7 +523,7 @@ impl App {
         self.chat.painted_link = self.visible_general_link();
         self.chat.indicators = if self.can_target_indicator() {
             let view = &self.transcript.view;
-            view.chat_indicators()
+            view.fold_indicators()
                 .filter_map(|(item, row, cols)| {
                     let viewport = self.hit_rects.transcript_inner;
                     let row = row.checked_sub(view.scroll)?;
@@ -499,11 +537,11 @@ impl App {
                         cols.len() as u16,
                         1,
                     );
-                    let params = self.chat_block_params(item)?;
+                    let target = self.indicator_target(item)?;
                     if !self.chat_indicator_uncovered(area)
                         || area.width != 1
                         || frame.buffer_mut()[(area.x, area.y)].symbol()
-                            != fold_marker(!params.seen)
+                            != fold_marker(target.collapsed())
                     {
                         return None;
                     }
@@ -514,7 +552,7 @@ impl App {
                         scroll: view.scroll,
                         visit: self.chat.visit,
                         all_activity: self.chat.all_activity,
-                        params,
+                        target,
                     })
                 })
                 .collect()
@@ -565,7 +603,30 @@ impl App {
         self.focus = Focus::Transcript;
         self.transcript.view.align_heading = false;
         self.transcript.view.focused = Some(hit.item);
-        self.request_chat_block(hit.item, Some(hit));
+        match hit.target {
+            IndicatorTarget::Local { .. } => self.toggle_local_message(hit.item),
+            IndicatorTarget::Seen(_) => self.request_chat_block(hit.item, Some(hit)),
+        }
+    }
+
+    fn toggle_local_message(&mut self, item: ItemId) {
+        self.project_layout_only();
+        self.transcript.view.toggle(item);
+        // Opening a long folded message at the live tail should show its
+        // beginning, not move the owner to its last screenful.
+        self.transcript.restore_follow_bottom = Some(false);
+    }
+
+    fn indicator_target(&self, item: ItemId) -> Option<IndicatorTarget> {
+        if let Some(collapsed) = self.transcript.view.local_message_fold(item) {
+            // The initial presentation read may still replace the viewport.
+            // After it lands no per-message read baseline is needed.
+            self.chat
+                .ready
+                .then_some(IndicatorTarget::Local { collapsed })
+        } else {
+            self.chat_block_params(item).map(IndicatorTarget::Seen)
+        }
     }
 
     fn chat_intent_is_painted(&self, intent: &ChatBlockIntent) -> bool {
@@ -576,7 +637,8 @@ impl App {
                         && self.visible_keyboard_intent().as_ref() == Some(painted)
                 }
                 ChatBlockIntent::Indicator(hit) => {
-                    self.transcript.view.focused == Some(hit.item)
+                    matches!(hit.target, IndicatorTarget::Seen(_))
+                        && self.transcript.view.focused == Some(hit.item)
                         && self.chat.indicators.contains(hit)
                         && self.live_chat_indicator(hit)
                 }
@@ -613,8 +675,8 @@ impl App {
             && hit.scroll == view.scroll
             && view.layout_width() == Some(usize::from(hit.viewport.width))
             && self.chat_indicator_uncovered(hit.area)
-            && self.chat_block_params(hit.item).as_ref() == Some(&hit.params)
-            && view.chat_indicators().any(|(item, row, cols)| {
+            && self.indicator_target(hit.item).as_ref() == Some(&hit.target)
+            && view.fold_indicators().any(|(item, row, cols)| {
                 item == hit.item
                     && row.checked_sub(view.scroll)
                         == Some(usize::from(hit.area.y - hit.viewport.y))
@@ -735,11 +797,12 @@ impl App {
     pub(super) fn chat_command_worker_closed(&mut self) {
         // Admitted writes already have typed receipts. Drop queued writes,
         // not cached folds.
-        if let Some(intent) = self.chat.explicit.take() {
-            let params = match intent {
-                ChatBlockIntent::Keyboard((_, params)) => params,
-                ChatBlockIntent::Indicator(hit) => hit.params,
-            };
+        if let Some(params) = self
+            .chat
+            .explicit
+            .take()
+            .and_then(ChatBlockIntent::into_params)
+        {
             self.chat_worker_not_attempted("fold state", params.id);
         }
         if let Some(params) = self.chat.presentation.take() {
@@ -760,13 +823,11 @@ impl App {
         if let Some(intent) = self.chat.explicit.take()
             && !self.chat.writing
             && self.chat_intent_is_painted(&intent)
+            && let Some(params) = intent.into_params()
         {
             self.chat.writing = true;
             self.project_layout_only();
-            return Some(Work::SetChatBlockSeen(match intent {
-                ChatBlockIntent::Keyboard((_, params)) => params,
-                ChatBlockIntent::Indicator(hit) => hit.params,
-            }));
+            return Some(Work::SetChatBlockSeen(params));
         }
         if let Some(params) = self.chat.presentation.take()
             && self.can_toggle_chat_presentation()
@@ -995,6 +1056,19 @@ impl App {
     fn apply_chat_presentation(&mut self, all_activity: bool) {
         if self.chat.all_activity != all_activity {
             self.cancel_older_step();
+            let is_correspondence = |items: &[Item], id: ItemId| {
+                items
+                    .get(id as usize)
+                    .is_some_and(|item| matches!(item.body, ItemBody::AgentMail { .. }))
+            };
+            let view = &self.transcript.view;
+            let local_folds = self.chat.ready.then(|| {
+                view.expanded
+                    .iter()
+                    .copied()
+                    .filter(|&id| is_correspondence(&view.items, id))
+                    .collect::<Vec<_>>()
+            });
             // A newly hydrated default view has not yet been visited.
             if self.chat.ready {
                 self.save_chat_context();
@@ -1014,6 +1088,15 @@ impl App {
             self.chat.all_activity = all_activity;
             self.install_chat_blocks();
             self.restore_chat_context(all_activity);
+            if let Some(folds) = local_folds {
+                // A presentation changes the surrounding rows, not the
+                // correspondence itself. Keep the current folds even when
+                // restoring a previously visited presentation's viewport.
+                let view = &mut self.transcript.view;
+                view.expanded
+                    .retain(|&id| !is_correspondence(&view.items, id));
+                view.expanded.extend(folds);
+            }
             self.transcript_drag = None;
             self.project_layout_only();
         }
@@ -1161,6 +1244,94 @@ mod tests {
             confirmed_topic_links(&request, vec![opening_claim.clone(), foreign, answer_claim])
                 .collect::<Vec<_>>(),
             [(opening, opening_claim)],
+        );
+    }
+
+    #[test]
+    fn local_mail_marker_uses_the_painted_presentation_not_a_pending_initial_view() {
+        use crate::app::test_support::row;
+        use crate::app::{Snapshot, Transcript};
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut director = row("director");
+        director.role = Role::Director;
+        let mut app = App::default();
+        app.link.state = Link::Up;
+        app.link.connected = true;
+        app.apply_snapshot(Ok(Snapshot {
+            primary_director_id: Some(director.id.clone()),
+            agents: vec![director],
+            ..Snapshot::default()
+        }));
+        app.transcript.agent = app.selected.clone();
+        app.transcript.hydration = Hydration::Ready(None);
+        let mut entry = message(
+            true,
+            "mail",
+            DemiMeta {
+                origin: Some(Origin::Agent),
+                ..Default::default()
+            },
+        );
+        let SessionUpdate::UserMessageChunk(chunk) = &mut entry.update else {
+            unreachable!()
+        };
+        chunk.content = ContentBlock::Text(TextContent::new(
+            demi_protocol::envelope::format_agent_message(
+                "Scout",
+                &AgentId::from("scout"),
+                "First line.\n\nAnother paragraph.",
+            ),
+        ));
+        app.transcript.model = Transcript::from_entries(vec![entry]);
+        app.transcript.reset_entries();
+        app.rebuild_chat_keys();
+        app.focus = Focus::Transcript;
+        app.transcript.view.focused = Some(0);
+        app.refresh_chat();
+        let Some(Work::ChatState(request)) = app.chat_work() else {
+            panic!("initial presentation read")
+        };
+        assert!(request.params.keys.is_empty(), "mail has no durable key");
+        let mut terminal = Terminal::new(TestBackend::new(54, 28)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let inner = app.hit_rects.transcript_inner;
+        assert_eq!(
+            terminal.backend().buffer()[(inner.x + 2, inner.y)].symbol(),
+            "S"
+        );
+        assert!(app.transcript.view.fold_indicators().next().is_none());
+        assert!(
+            app.press_chat_indicator(Position::new(inner.x + 2, inner.y))
+                .is_none()
+        );
+        app.enter_chat_block();
+        assert_eq!(app.transcript.view.local_message_fold(0), Some(false));
+
+        app.chat_state_loaded(
+            request,
+            Ok(ChatState {
+                all_activity: true,
+                blocks: vec![],
+                topic_links: vec![],
+                lead: None,
+            }),
+        );
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(app.chat.all_activity);
+        let hit = app
+            .chat
+            .indicators
+            .first()
+            .expect("fresh local marker")
+            .area;
+        let at = Position::new(hit.x, hit.y);
+        let press = app.press_chat_indicator(at).unwrap();
+        app.release_chat_indicator(press, at);
+        assert_eq!(app.transcript.view.local_message_fold(0), Some(true));
+        assert!(
+            app.chat.explicit.is_none(),
+            "local fold must not queue a write"
         );
     }
 

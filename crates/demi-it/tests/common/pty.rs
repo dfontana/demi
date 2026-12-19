@@ -167,6 +167,25 @@ impl TuiPty {
         }
     }
 
+    #[allow(dead_code, reason = "shared with suites that open a fixed-size PTY")]
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        self.master
+            .as_ref()
+            .expect("live PTY")
+            .resize(size)
+            .expect("resize PTY");
+        self.parser
+            .set_size(rows.try_into().unwrap(), cols.try_into().unwrap());
+        self.rows = rows;
+        self.cols = cols;
+    }
+
     pub fn key(&mut self, bytes: &[u8]) {
         self.send(bytes);
         self.collect(Duration::from_millis(50));

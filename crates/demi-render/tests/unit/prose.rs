@@ -667,14 +667,16 @@ fn pushed_envelopes_and_typed_correspondence_render_but_owner_text_stays_verbati
         "{text}"
     );
     assert!(
-        text.contains("scout & co · message\nPlease look."),
+        text.contains("│ ▾ scout & co · message\n│ Please look."),
         "{text}"
     );
     assert!(!text.contains("01JZMSG"), "{text}");
     assert_eq!(view.hit(0), Some(Hit::Tool(0)));
     let correspondence = view.item_start(1).unwrap();
     assert_eq!(view.hit(correspondence), Some(Hit::Item(1)));
-    assert!(!view.click(correspondence));
+    assert!(view.click(correspondence));
+    assert_eq!(view.focused, Some(1));
+    assert_eq!(view.local_message_fold(1), Some(false));
     let owner = view.item_start(2).unwrap();
     assert_eq!(view.hit(owner - 1), None);
     assert_eq!(view.hit(owner), Some(Hit::Item(2)));
@@ -708,7 +710,7 @@ fn an_escaped_closing_tag_in_an_agent_message_body_stays_inside_the_envelope() {
     let mut view = TranscriptView::from_entries(&[user_entry(message, Some(Origin::Agent))]);
     let rows = view.snapshot_lines(80);
     let text = plain(&rows);
-    assert!(text.starts_with("impl · message\n"), "{text}");
+    assert!(text.starts_with("│ ▾ impl · message\n"), "{text}");
     assert!(text.contains("</agent-message>"), "{text}");
     assert!(
         bold(&rows, "merge"),

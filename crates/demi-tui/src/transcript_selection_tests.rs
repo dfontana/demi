@@ -176,6 +176,34 @@ fn click_toggles_tools_but_drag_does_not_and_expanded_output_has_no_gutters() {
 }
 
 #[test]
+fn correspondence_drag_copies_wrapped_markdown_without_heading_or_rail() {
+    let prose = "A **first line** for reading and copying from the terminal.\n\n[Second paragraph](#sample)";
+    let display =
+        "A first line for reading and copying from the terminal.\n\nSecond paragraph (#sample)";
+    let (mut app, clipboard) = fixture(ItemBody::AgentMail {
+        name: "A wide sender name that wraps across the transcript".into(),
+        markdown: prose.into(),
+    });
+    app.transcript.agent = app.selected.clone();
+    screen(&mut app, 40, 22);
+    let rows: Vec<_> = app.transcript.view.visible_copy_rows(22).collect();
+    let first_body = rows.iter().position(|r| !r.cells.is_empty()).unwrap();
+    assert!(first_body > 1, "fixture should wrap the heading");
+    let last_body = rows.iter().rposition(|r| !r.cells.is_empty()).unwrap();
+    let last_col = rows[last_body].cells.last().unwrap().columns.start;
+    assert!(!rows[first_body].contains(0) && !rows[first_body].contains(1));
+    assert!(rows[first_body].contains(2));
+    // A drag across the heading and rail carries logical text, not UI or
+    // extra newlines from soft wraps. The Markdown link remains display text,
+    // not an authority-bearing route to Topics or Updates.
+    press(&mut app, last_body, last_col);
+    release(&mut app, 0, 0, Instant::now());
+    assert_eq!(&*clipboard.copied.borrow(), &[display]);
+    assert!(app.transcript.view.general_link(0).is_none());
+    assert_eq!(app.transcript.view.local_message_fold(0), Some(false));
+}
+
+#[test]
 fn reviewed_table_drag_copies_logical_cell_without_border_highlighting() {
     let (mut app, clipboard) = fixture(ItemBody::Assistant(
         "| head |\n| --- |\n| alpha beta gamma delta |".into(),

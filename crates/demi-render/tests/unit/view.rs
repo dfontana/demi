@@ -213,7 +213,7 @@ fn empty_assistant_markdown_has_no_native_or_general_geometry() {
     }
     assert_eq!(view.hit(0), Some(Hit::Tool(0)));
     assert_eq!(view.hit(1), Some(Hit::Tool(4)));
-    assert!(view.chat_indicators().next().is_none());
+    assert!(view.fold_indicators().next().is_none());
     let copy: Vec<_> = view.visible_copy_rows(80).cloned().collect();
     assert_eq!(
         copy.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
@@ -242,7 +242,7 @@ fn empty_assistant_markdown_has_no_native_or_general_geometry() {
     );
     assert_eq!(view.hit(0), Some(Hit::Tool(0)));
     assert_eq!(view.hit(1), Some(Hit::Tool(4)));
-    assert!(view.chat_indicators().next().is_none());
+    assert!(view.fold_indicators().next().is_none());
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn streaming_empty_assistant_becomes_visible_in_quiet_and_all() {
         assert!(view.visible_copy_rows(80).next().is_none());
         assert_eq!(view.hit(0), None);
         assert!(!view.click(0));
-        assert!(view.chat_indicators().next().is_none());
+        assert!(view.fold_indicators().next().is_none());
 
         entries[0] = msg(
             false,
@@ -273,7 +273,7 @@ fn streaming_empty_assistant_becomes_visible_in_quiet_and_all() {
         );
         assert_eq!(view.item_start(0), Some(0));
         assert_eq!(view.chat_heading_row(0), None);
-        assert!(view.chat_indicators().next().is_none());
+        assert!(view.fold_indicators().next().is_none());
         assert_eq!(view.hit(0), Some(Hit::Item(0)));
         assert!(!view.click(0), "unmapped projected prose is not foldable");
     }
@@ -293,7 +293,7 @@ fn explicit_fold_keeps_its_real_assistant_heading_in_quiet_and_all() {
         assert_eq!(plain(&view.snapshot_lines(80)), ["│ ▸ Demi"]);
         assert_eq!(view.item_start(0), Some(0));
         assert_eq!(view.chat_heading_row(0), Some(0));
-        assert_eq!(view.chat_indicators().collect::<Vec<_>>(), [(0, 0, 2..3)]);
+        assert_eq!(view.fold_indicators().collect::<Vec<_>>(), [(0, 0, 2..3)]);
         assert_eq!(view.hit(0), Some(Hit::Item(0)));
         assert!(!view.fully_visible_bodies(80).any(|(id, _)| id == 0));
     }
@@ -499,7 +499,7 @@ fn director_quiet_compacts_only_verified_sources_and_topics_without_writing_read
             !quiet.contains("Verified check passed") && !quiet.contains("Verified relay passed")
         );
         assert!(!quiet.contains("Check both headers?") && !quiet.contains("▸ "));
-        assert!(v.chat_indicators().next().is_none());
+        assert!(v.fold_indicators().next().is_none());
         assert!(
             v.fully_visible_bodies(usize::MAX)
                 .all(|(id, _)| ![1, 3, 5, 6].contains(&id))
@@ -689,7 +689,7 @@ fn coordination_notices_are_reversible_status_rows_not_receipts_or_links() {
     for id in [0, 2] {
         assert!(v.general_link(id).is_none() && !v.chat_block_is_selectable(id));
     }
-    assert!(v.chat_indicators().next().is_none());
+    assert!(v.fold_indicators().next().is_none());
     assert!(v.child_source_keys(&lane().root_id).next().is_none());
     assert!(
         v.fully_visible_bodies(usize::MAX)
@@ -1107,7 +1107,7 @@ fn historical_labels_and_keys_require_exact_normalized_parent_sources() {
             assert!(rows.contains(visible), "{rows}");
         }
         assert_eq!(
-            v.chat_indicators().map(|(id, _, _)| id).collect::<Vec<_>>(),
+            v.fold_indicators().map(|(id, _, _)| id).collect::<Vec<_>>(),
             [0]
         );
     }
@@ -1554,7 +1554,7 @@ fn only_real_replies_get_rails_with_exact_marker_columns_in_either_view() {
                 );
             }
             assert_eq!(
-                v.chat_indicators().collect::<Vec<_>>(),
+                v.fold_indicators().collect::<Vec<_>>(),
                 (0..3)
                     .map(|id| (id, extent(&v, id).start, 2..3))
                     .collect::<Vec<_>>()
@@ -1562,7 +1562,7 @@ fn only_real_replies_get_rails_with_exact_marker_columns_in_either_view() {
         }
         v.set_chat_blocks(HashMap::from([(0, false)]));
         v.snapshot_lines(0); // No terminal cell for the arrow.
-        assert_eq!(v.chat_indicators().count(), 0);
+        assert_eq!(v.fold_indicators().count(), 0);
     }
 }
 
@@ -1647,7 +1647,7 @@ fn typed_and_older_prompts_ignore_stale_fold_data_in_either_view() {
         assert!(v.chat_block_is_selectable(0));
         assert!((1..5).all(|id| !v.chat_block_is_selectable(id)));
         assert_eq!(
-            v.chat_indicators().collect::<Vec<_>>(),
+            v.fold_indicators().collect::<Vec<_>>(),
             [(0, extent(&v, 0).start, 2..3)]
         );
     }
@@ -1702,7 +1702,7 @@ fn correspondence_requires_agent_origin_and_one_intact_envelope_in_both_views() 
         general(&mut v, "Worker", "Child", all);
         let lines = v.snapshot_lines(100);
         let mail = extent(&v, 0);
-        assert_eq!(lines[mail.start].to_string(), "review & co� · message");
+        assert_eq!(lines[mail.start].to_string(), "│ ▾ review & co� · message");
         assert_ne!(lines[mail.start + 1].style, theme::OWNER);
         assert!(
             v.visible_copy_rows(100)
@@ -1734,8 +1734,12 @@ fn correspondence_requires_agent_origin_and_one_intact_envelope_in_both_views() 
             // Preserve the actual source, including Markdown markers and the guarded end tag.
             assert_eq!(rows, input.trim_end_matches('\n'));
         }
-        assert_eq!(v.chat_indicators().count(), 0);
+        assert_eq!(
+            v.fold_indicators().collect::<Vec<_>>(),
+            [(0, mail.start, 2..3), (1, extent(&v, 1).start, 2..3)]
+        );
         assert!((0..entries.len() as ItemId).all(|id| !v.chat_block_is_selectable(id)));
+        assert!((0..entries.len() as ItemId).all(|id| v.general_link(id).is_none()));
     }
 }
 
@@ -1749,7 +1753,7 @@ fn all_wait_has_separate_tool_chrome_body_and_receipt_hit() {
     let rows = v.snapshot_lines(80);
     assert!(rows[0].to_string().starts_with("  wait ✓"));
     assert_eq!(rows[1].to_string(), "│ ▾ Atlas · wait result");
-    assert_eq!(v.chat_indicators().collect::<Vec<_>>(), [(0, 1, 2..3)]);
+    assert_eq!(v.fold_indicators().collect::<Vec<_>>(), [(0, 1, 2..3)]);
     assert!(v.visible_copy_rows(10).nth(1).unwrap().cells.is_empty());
     assert!(!plain(&rows).join("\n").contains("Expanded wait detail."));
 
@@ -1771,7 +1775,7 @@ fn all_wait_has_separate_tool_chrome_body_and_receipt_hit() {
     let rows = v.snapshot_lines(80);
     assert_eq!(rows.len(), 2);
     assert!(rows[0].to_string().starts_with("  wait ✓"));
-    assert_eq!(v.chat_indicators().collect::<Vec<_>>(), [(0, 1, 2..3)]);
+    assert_eq!(v.fold_indicators().collect::<Vec<_>>(), [(0, 1, 2..3)]);
     assert!(v.click(0)); // Still selectable, but do not secretly toggle hidden raw output.
     assert!(v.expanded.contains(&0));
     v.set_chat_blocks(HashMap::from([(0, false)]));
@@ -1779,9 +1783,9 @@ fn all_wait_has_separate_tool_chrome_body_and_receipt_hit() {
     assert!(v.click(0));
     assert_eq!(v.snapshot_lines(80).len(), 3);
     v.prepare(2);
-    assert_eq!(v.chat_indicators().collect::<Vec<_>>(), [(0, 1, 1..2)]);
+    assert_eq!(v.fold_indicators().collect::<Vec<_>>(), [(0, 1, 1..2)]);
     v.prepare(0);
-    assert_eq!(v.chat_indicators().count(), 0);
+    assert_eq!(v.fold_indicators().count(), 0);
 }
 
 #[test]

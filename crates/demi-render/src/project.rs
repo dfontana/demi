@@ -477,6 +477,61 @@ fn fold_heading(label: &str, collapsed: bool, style: Style) -> Line<'static> {
     ])
 }
 
+/// A transcript message heading and rail, shared by projected replies, result
+/// sources, and incoming correspondence. Folded bodies aren't rendered at all.
+fn message_rows(
+    label: &str,
+    label_style: Style,
+    rail: Style,
+    width: usize,
+    collapsed: Option<bool>,
+    show_marker: bool,
+    append_body: impl FnOnce(&mut Vec<Row>, usize),
+) -> RenderedRows {
+    let indent = rail_indent(width);
+    let inner = width - indent;
+    let heading = match collapsed.filter(|_| show_marker) {
+        Some(collapsed) => fold_heading(label, collapsed, label_style),
+        None => Line::from(Span::styled(
+            label.to_owned(),
+            theme::STRONG.patch(label_style),
+        )),
+    };
+    let mut rows = wrap_rows(heading, inner);
+    for row in &mut rows {
+        // Heading and rail are UI, never part of the copied message.
+        row.copy = CopyRow::default();
+    }
+    let start = rows.len();
+    if collapsed != Some(true) {
+        append_body(&mut rows, inner);
+    }
+    let end = rows.len();
+    with_rail(rows, start..end, indent, rail)
+}
+
+pub(crate) fn agent_mail_rows(
+    name: &str,
+    markdown: &str,
+    width: usize,
+    collapsed: bool,
+    show_marker: bool,
+    gfx: Option<&mut Gfx<'_>>,
+) -> RenderedRows {
+    let label = format!("{} · message", display_name(name, "Agent"));
+    message_rows(
+        &label,
+        theme::MUTED,
+        DIRECT_RAIL,
+        width,
+        Some(collapsed),
+        show_marker,
+        |rows, inner| {
+            rows.extend(correspondence_rows(markdown, inner, gfx));
+        },
+    )
+}
+
 pub(crate) fn rows(
     projection: &Projection,
     body: &ItemBody,
@@ -485,8 +540,7 @@ pub(crate) fn rows(
     chat_state: Option<Option<bool>>,
     mut gfx: Option<&mut Gfx<'_>>,
 ) -> RenderedRows {
-    let folded = chat_state == Some(Some(true));
-    let seen = chat_state.map(|state| state.unwrap_or(false));
+    let collapsed = chat_state.map(|state| state.unwrap_or(false));
     let (label, style) = match projection {
         Projection::Source { label, rail, .. } => (label, *rail),
         Projection::Agent { label } => (label, DIRECT_RAIL),
@@ -508,8 +562,6 @@ pub(crate) fn rows(
         }
         Projection::Native | Projection::LinkedReply => unreachable!("not a correspondence row"),
     };
-    let indent = rail_indent(width);
-    let inner = width - indent;
     let label_style = if matches!(projection, Projection::Agent { .. }) {
         theme::MUTED
     } else {
@@ -524,18 +576,14 @@ pub(crate) fn rows(
     } else {
         label.clone()
     };
-    let heading = match seen {
-        Some(seen) => fold_heading(&label, seen, label_style),
-        None => Line::from(Span::styled(label, theme::STRONG.patch(label_style))),
-    };
-    let mut rows = wrap_rows(heading, inner);
-    for label_row in &mut rows {
-        // The label and gutter are UI, not part of either underlying message.
-        label_row.copy = CopyRow::default();
-    }
-    let body_start = rows.len();
-    if !folded {
-        match (projection, body) {
+    let mut rendered = message_rows(
+        &label,
+        label_style,
+        style,
+        width,
+        collapsed,
+        true,
+        |rows, inner| match (projection, body) {
             (
                 Projection::Source { raw: false, .. },
                 ItemBody::User(text) | ItemBody::Mail(text),
@@ -568,17 +616,21 @@ pub(crate) fn rows(
                 rows.extend(graphics::lines(image, inner, gfx));
             }
             _ => {}
-        }
-    }
-    let body_end = rows.len();
-    let mut rendered = with_rail(rows, body_start..body_end, indent, style);
+        },
+    );
     if let Some(tool) = all_wait {
         // Keep the ordinary wait header, even when its child result is
         // folded. It carries no result text and never supplies a marker.
-        let mut chrome = Row::from(crate::tool::header_with_summary(tool, inner, String::new()));
+        let indent = rail_indent(width);
+        let mut chrome = Row::from(crate::tool::header_with_summary(
+            tool,
+            width - indent,
+            String::new(),
+        ));
         chrome.indent(indent);
         rendered.rows.insert(0, chrome);
-        rendered.body = body_start + 1..body_end + 1;
+        rendered.body.start += 1;
+        rendered.body.end += 1;
         rendered.heading = 1;
     }
     rendered

@@ -255,16 +255,20 @@ fn desk_update(tui: &TuiPty, name: &str) -> bool {
             })
 }
 
-fn expand(tui: &mut TuiPty, needle: &str) {
-    let (row, col) = tui
-        .screen_rows()
+fn screen_cell(tui: &TuiPty, needle: &str) -> (usize, usize) {
+    use unicode_width::UnicodeWidthStr;
+    tui.screen_rows()
         .iter()
         .enumerate()
         .find_map(|(y, row)| {
             row.find(needle)
-                .map(|byte| (y + 1, row[..byte].chars().count() + 1))
+                .map(|byte| (y + 1, row[..byte].width() + 1))
         })
-        .expect("row shown before expansion");
+        .expect("text shown in PTY")
+}
+
+fn expand(tui: &mut TuiPty, needle: &str) {
+    let (row, col) = screen_cell(tui, needle);
     tui.key(format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").as_bytes());
 }
 
@@ -1218,7 +1222,8 @@ fn owner_paste_and_agent_correspondence_keep_distinct_rendering_after_replay() {
     assert_eq!(sent["_meta"]["demi"]["origin"], "agent");
     owner.idle(&root);
 
-    let mut tui = open_tui(&world);
+    let mut tui = TuiPty::spawn(&world, 24, 120, &[("TERM", "xterm-256color")]);
+    wait_recipient(&mut tui, "director");
     show(&mut tui, "Progress report from the worker.");
     tui.key(b"i");
     tui.paste(forged.as_bytes());
@@ -1239,11 +1244,21 @@ fn owner_paste_and_agent_correspondence_keep_distinct_rendering_after_replay() {
         let rows = tui.screen_rows();
         assert_eq!(rows.iter().filter(|row| row.contains(&opening)).count(), 1);
         assert!(!rows.iter().any(|row| row.trim() == "You"));
-        assert!(!tui.shown("▾ Atlas · message"));
+        assert!(tui.shown("│ ▾ Atlas · message"));
+        assert!(tui.shown("│ </agent-message> is quoted here."));
     };
     assert_presentation(&mut tui);
     expand(&mut tui, "▾ Atlas · owner paste");
-    expand(&mut tui, "Atlas · message");
+    expand(&mut tui, "Atlas · message"); // label selects without folding
+    assert_presentation(&mut tui);
+    tui.key(b"\r");
+    tui.wait_for("Enter folds just the real agent message", WAIT, |t| {
+        t.shown("│ ▸ Atlas · message")
+            && !t.shown("Progress report from the worker.")
+            && t.shown("▾ Atlas · owner paste **literal**.")
+    });
+    expand(&mut tui, "▸ Atlas · message");
+    assert_presentation(&mut tui);
     for key in [&sent_key, &paste_key] {
         let state = chat_state(&mut owner, &root, key);
         assert!(!block_is_read(&state, key) && !block_is_unread(&state, key));
@@ -1256,16 +1271,169 @@ fn owner_paste_and_agent_correspondence_keep_distinct_rendering_after_replay() {
     tui.key(b" v");
     show_presentation(&mut tui, "All");
     assert_presentation(&mut tui);
+    expand(&mut tui, "▾ Atlas · message");
+    show(&mut tui, "│ ▸ Atlas · message");
     tui.quit();
     world.restart();
 
-    let mut tui = open_tui(&world);
+    let mut tui = TuiPty::spawn(&world, 28, 54, &[("TERM", "xterm-256color")]);
+    wait_recipient(&mut tui, "director");
     show_presentation(&mut tui, "All");
-    assert_presentation(&mut tui);
-    transcript_focus(&mut tui);
+    show(&mut tui, "│ Progress report from the worker.");
+    show(&mut tui, "│ ▾ Atlas · message");
+    show(&mut tui, "▾ Atlas · owner paste **literal**.");
+    expand(&mut tui, "▾ Atlas · message");
+    tui.wait_for(
+        "mouse folds replayed mail and keeps owner input visible",
+        WAIT,
+        |t| {
+            t.shown("│ ▸ Atlas · message")
+                && !t.shown("Progress report from the worker.")
+                && t.shown("▾ Atlas · owner paste **literal**.")
+        },
+    );
     tui.key(b" v");
     show_presentation(&mut tui, "Quiet");
-    assert_presentation(&mut tui);
+    show(&mut tui, "│ ▸ Atlas · message");
+    tui.key(b"\r");
+    show(&mut tui, "│ Progress report from the worker.");
+    tui.key(b" v");
+    show_presentation(&mut tui, "All");
+    show(&mut tui, "│ Progress report from the worker.");
+    tui.quit();
+}
+
+#[test]
+fn local_agent_folds_target_each_live_message_even_when_the_sender_is_the_same() {
+    let mut world = World::sandbox();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let lead = spawn_lead(&world, &root, LEAD);
+    let body_a = "First progress note.\n\nA detail about the first note.";
+    let body_b =
+        "Second progress note.\n\nAn appendix that needs room on a phone but must remain readable.";
+    let mail_a =
+        format!("<agent-message from=\"{LEAD}\" id=\"{lead}\">\n{body_a}\n</agent-message>");
+    let mail_b =
+        format!("<agent-message from=\"{LEAD}\" id=\"{lead}\">\n{body_b}\n</agent-message>");
+    let gate = gate_before_assistant(
+        &world,
+        "director",
+        pi_text_exchange(&mail_a, "Acknowledged the first note."),
+    );
+    let reply_b = "Acknowledged the appendix and saved a copy of the sample report.";
+    world.expect_case("director", vec![pi_text_exchange(&mail_b, reply_b)]);
+    let mut tui = TuiPty::spawn(&world, 24, 120, &[("TERM", "xterm-256color")]);
+    wait_recipient(&mut tui, "director");
+    show_presentation(&mut tui, "Quiet");
+    world
+        .agent_client(&lead)
+        .ok("agents.send", json!({"id":root,"text":body_a}));
+    let a = await_message(&mut owner, &root, "user_message_chunk", &mail_a);
+    let assistant = gate.wait_for_peer();
+    show(&mut tui, "│ First progress note.");
+    show(&mut tui, "│ ▾ Atlas · message");
+    assert!(!tui.shown("│ ▾ director"));
+    expand(&mut tui, "▾ Atlas · message");
+    tui.wait_for(
+        "fold the live send before the assistant replies",
+        WAIT,
+        |t| t.shown("│ ▸ Atlas · message") && !t.shown("First progress note."),
+    );
+    assistant.release();
+    owner.idle(&root);
+    world
+        .agent_client(&lead)
+        .ok("agents.send", json!({"id":root,"text":body_b}));
+    let b = await_message(&mut owner, &root, "user_message_chunk", &mail_b);
+    assert_ne!(a["messageId"], b["messageId"]);
+    show(&mut tui, reply_b);
+    show(&mut tui, "│ ▸ Atlas · message");
+    show(&mut tui, "│ ▾ Atlas · message");
+    show(&mut tui, "│ Second progress note.");
+    assert!(!tui.shown("First progress note."));
+    let focused_heading = |t: &TuiPty, heading| {
+        t.screen_rows()
+            .iter()
+            .enumerate()
+            .any(|(y, row)| t.selected_text(y, row, heading))
+    };
+    tui.key(b"."); // first send -> adjacent assistant
+    tui.wait_for("focus adjacent assistant", WAIT, |t| {
+        focused_heading(t, "▾ director")
+    });
+    tui.key(b"."); // adjacent assistant -> second send, same label as the first
+    tui.wait_for("focus the second send", WAIT, |t| {
+        focused_heading(t, "▾ Atlas · message")
+    });
+    tui.key(b"\r");
+    tui.wait_for("keyboard folds the second send", WAIT, |t| {
+        !t.shown("Second progress note.") && t.shown("│ ▸ Atlas · message")
+    });
+    let (row, col) = screen_cell(&tui, "▸ Atlas · message");
+    tui.key(format!("\x1b[<0;{col};{row}M").as_bytes());
+    tui.resize(22, 40);
+    show(&mut tui, "│ a copy of the sample report.");
+    tui.key(format!("\x1b[<0;{col};{row}m").as_bytes());
+    assert!(tui.shown("│ ▸ Atlas · message") && !tui.shown("Second progress note."));
+    tui.key(b"\r");
+    show(&mut tui, "│ Second progress note.");
+    show(&mut tui, "│ phone but must remain readable.");
+    assert!(!tui.shown("First progress note."));
+    for msg in [a, b] {
+        let key = block_key("user", msg["messageId"].as_str().unwrap());
+        let state = chat_state(&mut owner, &root, &key);
+        assert!(!block_is_read(&state, &key) && !block_is_unread(&state, &key));
+    }
+    tui.quit();
+}
+
+#[test]
+fn opening_a_long_incoming_message_at_the_tail_keeps_its_heading_in_view() {
+    let mut world = World::sandbox();
+    world.start_daemon(&[]);
+    let mut owner = world.client();
+    let root = ensure_director(&mut owner);
+    let lead = spawn_lead(&world, &root, LEAD);
+    let body = format!(
+        "Start of the note.\n\n{}End of the note.",
+        "A detail to read.\n\n".repeat(24)
+    );
+    let mail = format!("<agent-message from=\"{LEAD}\" id=\"{lead}\">\n{body}\n</agent-message>");
+    let gate = gate_before_assistant(
+        &world,
+        "director",
+        pi_text_exchange(&mail, "Thank you for the long note."),
+    );
+    let mut tui = TuiPty::spawn(&world, 22, 40, &[("TERM", "xterm-256color")]);
+    wait_recipient(&mut tui, "director");
+    world
+        .agent_client(&lead)
+        .ok("agents.send", json!({"id":root,"text":body}));
+    let assistant = gate.wait_for_peer();
+    show(&mut tui, "│ End of the note.");
+    assert!(!tui.shown("│ Start of the note."));
+    transcript_focus(&mut tui);
+    tui.key(b",");
+    show(&mut tui, "│ Start of the note.");
+    show(&mut tui, "│ ▾ Atlas · message");
+    for reopen_with_mouse in [true, false] {
+        expand(&mut tui, "▾ Atlas · message");
+        show(&mut tui, "│ ▸ Atlas · message");
+        assert!(!tui.shown("│ Start of the note."));
+        if reopen_with_mouse {
+            expand(&mut tui, "▸ Atlas · message");
+        } else {
+            expand(&mut tui, "Atlas · message");
+            tui.key(b"\r");
+        }
+        show(&mut tui, "│ ▾ Atlas · message");
+        show(&mut tui, "│ Start of the note.");
+        assert!(!tui.shown("│ End of the note."));
+    }
+    assistant.release();
+    owner.idle(&root);
     tui.quit();
 }
 

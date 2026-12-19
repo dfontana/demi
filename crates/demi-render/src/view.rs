@@ -43,7 +43,11 @@ impl Placed {
     }
 
     fn focusable(&self) -> bool {
-        self.tool || self.excerpt || self.chat_selectable || self.general_link().is_some()
+        self.tool
+            || self.excerpt
+            || self.chat_selectable
+            || self.rendered.key.local_collapsed.is_some()
+            || self.general_link().is_some()
     }
 
     fn general_link(&self) -> Option<&GeneralLink> {
@@ -87,6 +91,8 @@ struct Key {
     rev: u64,
     width: usize,
     expanded: bool,
+    local_collapsed: Option<bool>,
+    show_local_marker: bool,
     chat_seen: Option<Option<bool>>,
     graphics: Option<Kitty>,
     projection: Projection,
@@ -127,6 +133,8 @@ impl VisibleBody<'_> {
 #[derive(Default)]
 pub struct TranscriptView {
     pub items: Vec<Item>,
+    /// Local folds flipped from their initial state: expanded for tools,
+    /// thinking and legacy result mail; collapsed for incoming agent mail.
     pub expanded: HashSet<ItemId>,
     pub focused: Option<ItemId>,
     /// Keyboard navigation pins the heading until the owner scrolls or selects by mouse.
@@ -147,6 +155,7 @@ pub struct TranscriptView {
     /// `Some(true)` means collapsed and `Some(false)` means explicitly expanded.
     /// `None` is mapped but untouched, preserving native/local expansion state.
     chat_blocks: HashMap<ItemId, Option<bool>>,
+    defer_local_markers: bool,
     /// Presentation-only indexed excerpts appended after normalized items in Quiet.
     indexed_chat_blocks: Vec<Item>,
     // Keep references to the last layout even if a model update invalidates
@@ -231,9 +240,9 @@ fn native_chat_speaker(item: &Item) -> &str {
 /// clipped marker (or any part of a speaker label, gutter or body) actionable.
 fn indicator_columns(
     rendered: &project::RenderedRows,
-    seen: Option<Option<bool>>,
+    collapsed: Option<bool>,
 ) -> Option<std::ops::Range<usize>> {
-    let marker = fold_marker(seen?.unwrap_or(false));
+    let marker = fold_marker(collapsed?);
     let start = rendered.gutter.as_ref().map_or(0, |gutter| gutter.end);
     // Projected headings prepend one gutter span. Never inspect the tool
     // chrome or any transcript body text for a badge.
@@ -314,22 +323,7 @@ fn render_item(
             ));
             (lines, start)
         }
-        ItemBody::AgentMail { name, markdown } => {
-            let display = project::display_name(name, "Agent");
-            let mut lines = wrap_rows(
-                Line::styled(
-                    format!("{display} · message"),
-                    theme::STRONG.patch(theme::MUTED),
-                ),
-                width,
-            );
-            for row in &mut lines {
-                row.copy = CopyRow::default();
-            }
-            let start = lines.len();
-            lines.extend(project::correspondence_rows(markdown, width, gfx));
-            (lines, start)
-        }
+        ItemBody::AgentMail { .. } => unreachable!("agent mail has local message chrome"),
         ItemBody::Assistant(md) => (crate::markdown::markdown_rows(md, width, gfx), 0),
         ItemBody::IndexedExcerpt { reason, text, .. } => {
             let mut rows = wrap_rows(Line::styled(reason.clone(), theme::ATTENTION), width);
@@ -563,7 +557,7 @@ impl TranscriptView {
     /// Marker hit geometry from the most recent layout: absolute transcript
     /// row and transcript-local columns. The caller owns paint/viewport and
     /// overlay validation before acting on a hit.
-    pub fn chat_indicators(
+    pub fn fold_indicators(
         &self,
     ) -> impl Iterator<Item = (ItemId, usize, std::ops::Range<usize>)> + '_ {
         self.placed.iter().filter_map(|p| {
@@ -573,6 +567,28 @@ impl TranscriptView {
                 p.rendered.indicator.clone()?,
             ))
         })
+    }
+
+    /// Don't advertise a local fold while a chat's first presentation is still
+    /// loading. The message body and its plain speaker label remain readable.
+    pub fn defer_local_markers(&mut self, defer: bool) {
+        if self.defer_local_markers != defer {
+            self.defer_local_markers = defer;
+            self.stamp = None;
+        }
+    }
+
+    /// The current local fold state of an incoming message in this layout.
+    /// Tool chrome, project receipts, and plain prompts are not local messages.
+    pub fn local_message_fold(&self, id: ItemId) -> Option<bool> {
+        self.stamp.as_ref()?;
+        self.placed
+            .iter()
+            .find(|p| p.id == id)?
+            .rendered
+            .key
+            .local_collapsed?;
+        Some(self.expanded.contains(&id))
     }
 
     /// Append indexed excerpts after normalized items in Quiet. They remain
@@ -649,11 +665,15 @@ impl TranscriptView {
             if projection == Projection::LinkedReply {
                 continue;
             }
-            let chat_state = if matches!(projection, Projection::Link { .. }) {
-                None
-            } else {
-                self.chat_state(item.id, activity)
-            };
+            let local_collapsed = (projection == Projection::Native
+                && matches!(item.body, ItemBody::AgentMail { .. }))
+            .then(|| self.expanded.contains(&item.id));
+            let chat_state =
+                if local_collapsed.is_some() || matches!(projection, Projection::Link { .. }) {
+                    None
+                } else {
+                    self.chat_state(item.id, activity)
+                };
             let chat_selectable = chat_state.is_some();
             let excerpt = matches!(item.body, ItemBody::IndexedExcerpt { .. });
             let raw_wait = matches!(projection, Projection::Source { raw: true, .. })
@@ -683,6 +703,8 @@ impl TranscriptView {
                 rev: item.rev,
                 width,
                 expanded: here == Class::Block && expanded,
+                local_collapsed,
+                show_local_marker: local_collapsed.is_some() && !self.defer_local_markers,
                 chat_seen: chat_state,
                 graphics: self.graphics,
                 projection,
@@ -700,8 +722,19 @@ impl TranscriptView {
                         kitty,
                         placed: &mut images,
                     });
-                    let rendered = match &key.projection {
-                        Projection::Native => {
+                    let rendered = match (&key.projection, &item.body) {
+                        (Projection::Native, ItemBody::AgentMail { name, markdown }) => {
+                            project::agent_mail_rows(
+                                name,
+                                markdown,
+                                width,
+                                key.local_collapsed
+                                    .expect("native agent mail has local state"),
+                                key.show_local_marker,
+                                gfx.as_mut(),
+                            )
+                        }
+                        (Projection::Native, _) => {
                             // Indexed excerpts are the selected agent's own
                             // settlement, but never proof of live body paint.
                             let indent = if key.direct_excerpt {
@@ -727,9 +760,9 @@ impl TranscriptView {
                                 rendered
                             }
                         }
-                        projection => project::rows(
+                        (projection, body) => project::rows(
                             projection,
-                            &item.body,
+                            body,
                             width,
                             key.expanded,
                             key.chat_seen,
@@ -737,6 +770,7 @@ impl TranscriptView {
                         ),
                     };
                     let proof = key.chat_seen != Some(Some(true))
+                        && key.local_collapsed.is_none()
                         && !excerpt
                         && !matches!(
                             &key.projection,
@@ -745,7 +779,14 @@ impl TranscriptView {
                         && rendered.body.start < rendered.body.end;
                     entry
                         .insert_entry(Arc::new(Rendered {
-                            indicator: indicator_columns(&rendered, key.chat_seen),
+                            indicator: indicator_columns(
+                                &rendered,
+                                if key.show_local_marker {
+                                    key.local_collapsed
+                                } else {
+                                    key.chat_seen.map(|seen| seen.unwrap_or(false))
+                                },
+                            ),
                             heading: rendered.heading,
                             key,
                             lines: rendered.rows,
