@@ -297,7 +297,19 @@ pub(super) fn page(
 mod clipboard {
     use super::*;
     use demi_render::model::{Item, ItemBody};
-    use std::sync::mpsc;
+    use std::sync::{OnceLock, mpsc};
+
+    static CLIPBOARD_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+    pub fn use_file_clipboard(path: PathBuf) {
+        CLIPBOARD_FILE.set(path).expect("set test clipboard once");
+    }
+
+    pub(in crate::app) fn file_clipboard() -> Option<Box<dyn TextClipboard>> {
+        CLIPBOARD_FILE
+            .get()
+            .map(|path| Box::new(FileClipboard(path.clone())) as Box<dyn TextClipboard>)
+    }
 
     struct FileClipboard(PathBuf);
     impl TextClipboard for FileClipboard {
@@ -336,4 +348,6 @@ mod clipboard {
     }
 }
 #[cfg(feature = "integration-test-support")]
-pub use clipboard::run_pty_child;
+pub(super) use clipboard::file_clipboard;
+#[cfg(feature = "integration-test-support")]
+pub use clipboard::{run_pty_child, use_file_clipboard};

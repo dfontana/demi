@@ -81,8 +81,13 @@ fn main() {
         }
         return;
     }
-    if args.len() == 1 && std::env::var_os("DEMI_IT_LAZY_SYNTAX").is_some() {
-        demi_tui::use_lazy_syntax();
+    if args.len() == 1 {
+        if std::env::var_os("DEMI_IT_LAZY_SYNTAX").is_some() {
+            demi_tui::use_lazy_syntax();
+        }
+        if let Some(path) = std::env::var_os("DEMI_IT_CLIPBOARD_FILE") {
+            demi_tui::use_file_clipboard(path.into());
+        }
     }
     std::process::exit(demi::main(args));
 }

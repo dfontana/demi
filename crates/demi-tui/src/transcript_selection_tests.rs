@@ -96,6 +96,91 @@ fn drag_copies_on_release_in_both_directions_and_toast_expires_at_two_seconds() 
 }
 
 #[test]
+fn insert_text_selection_leaves_the_same_draft_cursor_and_recipient_in_place() {
+    let (mut app, clipboard) = text_fixture("alpha beta\nsecond");
+    app.key(key('i'));
+    app.paste("draft tail");
+    for _ in 0..4 {
+        app.key(code(CrosstermKeyCode::Left));
+    }
+    screen(&mut app, 54, 28);
+    let selected = app.selected.clone();
+    let revision = app.editor_revision;
+    let origin = position(&app, 0, 0);
+    let input = app.hit_rects.input_rect;
+    for (kind, (x, y)) in [
+        (MouseEventKind::Down(Left), origin),
+        (MouseEventKind::Drag(Left), position(&app, 0, 5)),
+        (MouseEventKind::Drag(Left), (input.x, input.y)),
+        (MouseEventKind::Up(Left), (input.x, input.y)),
+    ] {
+        app.mouse(kind, x, y);
+        screen(&mut app, 54, 28);
+        assert_eq!(app.focus, Focus::Input, "{kind:?}");
+        assert!(app.editor.is_inserting());
+        assert_eq!(app.editor.cursor_offset(), 6);
+        assert_eq!(app.editor.text(), "draft tail");
+        assert_eq!(app.editor_revision, revision);
+        assert_eq!(app.editor_agent, selected);
+        assert_eq!(app.selected, selected);
+    }
+    assert_eq!(&*clipboard.copied.borrow(), &["alpha beta\nsecond"]);
+    app.key(key('!'));
+    app.paste("pasted ");
+    assert_eq!(app.editor.text(), "draft !pasted tail");
+}
+
+#[test]
+fn insert_text_click_transfers_focus_only_without_cell_movement() {
+    for moved_into_gutter in [false, true] {
+        let (mut app, clipboard) = text_fixture("alpha beta");
+        app.key(key('i'));
+        screen(&mut app, 54, 28);
+        let (x, y) = position(&app, 0, 0);
+        app.mouse(MouseEventKind::Down(Left), x, y);
+        assert_eq!(app.focus, Focus::Input);
+        if moved_into_gutter {
+            // This motion clamps to exactly the starting text cell. Returning
+            // to the original position must not turn the drag into a click.
+            app.mouse(MouseEventKind::Drag(Left), x - 1, y);
+        }
+        app.mouse(MouseEventKind::Up(Left), x, y);
+        if moved_into_gutter {
+            assert_eq!(app.focus, Focus::Input);
+            assert_eq!(&*clipboard.copied.borrow(), &["a"]);
+        } else {
+            assert_eq!(app.focus, Focus::Transcript);
+            assert!(clipboard.copied.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+fn only_selectable_text_from_a_focused_insert_composer_defers_focus() {
+    for (focus, escape, column, copies) in [
+        (Focus::Input, true, 0, true),
+        (Focus::Transcript, false, 0, true),
+        (Focus::Input, false, 40, false),
+    ] {
+        let (mut app, clipboard) = text_fixture("alpha beta");
+        app.key(key('i'));
+        if escape {
+            app.key(code(CrosstermKeyCode::Esc));
+        }
+        app.focus = focus;
+        screen(&mut app, 54, 28);
+        let (x, y) = position(&app, 0, column);
+        app.mouse(MouseEventKind::Down(Left), x, y);
+        assert_eq!(app.focus, Focus::Transcript);
+        app.mouse(MouseEventKind::Drag(Left), x + 4, y);
+        app.mouse(MouseEventKind::Up(Left), x + 4, y);
+        assert_eq!(app.focus, Focus::Transcript);
+        assert_eq!(app.editor.is_inserting(), !escape);
+        assert_eq!(clipboard.copied.borrow().len(), usize::from(copies));
+    }
+}
+
+#[test]
 fn unicode_endpoint_cells_copy_whole_graphemes_without_ctrl_c() {
     let (mut app, clipboard) = text_fixture("A界e\u{301}👩‍💻Z");
     screen(&mut app, 60, 15);
@@ -254,6 +339,30 @@ fn clipboard_failure_is_nonfatal_and_never_shows_success() {
     app.key(key('i'));
     app.paste("draft still works");
     assert_eq!(app.editor.text(), "draft still works");
+}
+
+#[test]
+fn overlay_opening_mid_drag_owns_input_until_it_closes() {
+    let (mut app, clipboard) = text_fixture("hello world");
+    app.key(key('i'));
+    app.paste("draft");
+    screen(&mut app, 54, 28);
+    press(&mut app, 0, 0);
+    let (x, y) = position(&app, 0, 4);
+    app.mouse(MouseEventKind::Drag(Left), x, y);
+    app.help = true;
+    screen(&mut app, 54, 28);
+    app.mouse(MouseEventKind::Up(Left), x, y);
+    app.key(key('x'));
+    app.paste("not for the composer");
+    assert!(clipboard.copied.borrow().is_empty());
+    assert!(app.transcript_drag.is_none());
+    assert_eq!(app.editor.text(), "draft");
+    app.key(code(CrosstermKeyCode::Esc));
+    assert_eq!(app.focus, Focus::Input);
+    assert!(app.editor.is_inserting());
+    app.paste(" continues");
+    assert_eq!(app.editor.text(), "draft continues");
 }
 
 #[test]

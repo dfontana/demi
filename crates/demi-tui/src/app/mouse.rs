@@ -304,8 +304,15 @@ impl App {
                     let column = usize::from(x - self.hit_rects.transcript_inner.x);
                     let selectable = rows.get(row).is_some_and(|r| r.contains(column));
                     let indicator = self.press_chat_indicator(at);
+                    // A text press while typing might become a selection. Only
+                    // a confirmed click should take focus from that composer.
+                    let focus_on_click = (indicator.is_none()
+                        && selectable
+                        && self.composer_owns_input()
+                        && self.editor.is_inserting())
+                    .then_some(at);
                     // A fold marker keeps focus and layout until a matching release.
-                    if indicator.is_none() {
+                    if indicator.is_none() && focus_on_click.is_none() {
                         self.project_layout_only();
                         self.focus = Focus::Transcript;
                     }
@@ -318,6 +325,7 @@ impl App {
                         end: (row, column),
                         selectable,
                         moved: false,
+                        focus_on_click,
                         indicator,
                     });
                 } else if self.hit_rects.input_rect.contains(at) {
@@ -391,8 +399,10 @@ impl App {
         if !self.drag_matches(&drag) {
             return true;
         }
+        let at = Position::new(x, y);
         drag.end = drag.endpoint(x, y);
-        drag.moved |= drag.end != drag.anchor;
+        // Moving into a clamped gutter and back is still a drag, not a click.
+        drag.moved |= drag.end != drag.anchor || drag.focus_on_click.is_some_and(|from| from != at);
         if (drag.moved || kind == MouseEventKind::Drag(Left)) && drag.indicator.take().is_some() {
             // Once this is a drag, never promote it back into a marker click.
             drag.moved = true;
@@ -405,8 +415,11 @@ impl App {
                 self.copy_selection(text, now);
             } else if !drag.moved && self.transcript_visible(x, y) {
                 if let Some(press) = drag.indicator {
-                    self.release_chat_indicator(press, Position::new(x, y));
+                    self.release_chat_indicator(press, at);
                 } else {
+                    if drag.focus_on_click.is_some() {
+                        self.focus = Focus::Transcript;
+                    }
                     // Defer a click until release: expanding on press would reflow a selection.
                     self.transcript.view.click(drag.anchor.0);
                     self.cancel_chat_intent();

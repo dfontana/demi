@@ -999,6 +999,8 @@ struct TranscriptDrag {
     end: (usize, usize),
     selectable: bool,
     moved: bool,
+    /// Press cell when a click, but not a selection, may take the Insert composer's focus.
+    focus_on_click: Option<ratatui::layout::Position>,
     indicator: Option<general::ChatIndicatorPress>,
 }
 
@@ -1257,6 +1259,10 @@ pub fn run(host: impl Host + Send + 'static) -> Result<(), String> {
             .map_err(|e| format!("terminal backend: {e}"))?;
         let worker = Worker::start(host)?;
         let mut app = App::default();
+        #[cfg(feature = "integration-test-support")]
+        if let Some(clipboard) = test_support::file_clipboard() {
+            app.clipboard = clipboard;
+        }
         app.transcript.kitty = kitty;
         app.event_loop(&mut terminal, &worker, late_reply)?;
         app.exit_notice()
