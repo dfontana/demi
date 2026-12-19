@@ -6,7 +6,7 @@
 
 Put Pi on `PATH`, along with [jj](https://jj-vcs.github.io/jj/) for linked workspaces and [zmx](https://github.com/neurosnap/zmx) for interactive attach.
 
-The [private GitHub releases](https://github.com/dfontana/demi/releases) provide `demi` for Linux x64 and ARM64 (glibc 2.39 or newer, the Ubuntu 24.04 baseline; not Alpine/musl), and for Apple Silicon on macOS (built and CLI-smoke-tested on macOS 15 runners). Extract the matching archive and put its `demi` binary on `PATH`, or use [mise](https://mise.jdx.dev/):
+The [GitHub releases](https://github.com/dfontana/demi/releases) provide `demi` for Linux x64 and ARM64 (glibc 2.39 or newer, the Ubuntu 24.04 baseline; not Alpine/musl), and for Apple Silicon on macOS (built and CLI-smoke-tested on macOS 15 runners). Extract the matching archive and put its `demi` binary on `PATH`, or use [mise](https://mise.jdx.dev/):
 
 ```sh
 mise use --global github:dfontana/demi@latest
@@ -16,7 +16,7 @@ mise exec -- demi
 
 **macOS known issue in v0.0.1:** Stopping or attaching to an agent may leave its writer cleanup unproven, blocking later work on that session. Do not bypass the writer fence. Use Linux if you need reliable stop or attach behavior.
 
-The mise GitHub backend needs a [GitHub credential](https://mise.jdx.dev/dev-tools/github-tokens.html) with read access to this private repository's contents (for example, an existing credential supplied via `MISE_GITHUB_TOKEN`). Anonymous access won't work. If mise isn't authenticated, download the archive from GitHub while signed in.
+Downloads are public. If mise hits GitHub’s API rate limit, download the archive directly from the [releases page](https://github.com/dfontana/demi/releases) or [configure a GitHub token for mise](https://mise.jdx.dev/dev-tools/github-tokens.html).
 
 For older Linux distributions, Intel Macs, or development, build from a checkout with the Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml) and a C build toolchain (Xcode Command Line Tools on macOS):
 

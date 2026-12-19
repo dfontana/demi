@@ -585,9 +585,9 @@ Protocol 8 removed the former feature-review CLI, TUI view, bridge tool and RPCs
    - `demi-aarch64-unknown-linux-gnu.tar.gz`
    - `demi-aarch64-apple-darwin.tar.gz`
 
-   If mise is authenticated, smoke-test the exact published version: `mise exec github:dfontana/demi@0.0.1 -- demi --version` should print `demi 0.0.1`.
+   Smoke-test the exact published version with mise. For example, `mise exec github:dfontana/demi@0.0.1 -- demi --version` should print `demi 0.0.1`.
 
-This workflow publishes only on canonical owner tag pushes; PRs and manual runs just build and upload workflow artifacts. Publishing uses the same repository's workflow token, with write access only in the publish job. No custom secret is required. The repository and release downloads remain private.
+This workflow publishes only on canonical owner tag pushes; PRs and manual runs just build and upload workflow artifacts. Publishing uses the same repository's workflow token, with write access only in the publish job. No custom secret is required. The repository and published release archives are public. Downloading an archive does not require a GitHub account.
 
 Don't pre-create a release, move a release tag, or edit assets during a run. The workflow will not overwrite an existing draft or release. If a failed run left a draft, verify it belongs to that run, delete **only the draft** (keep the tag), then rerun the failed job. Fix a bad published release with a new version and tag.
 
