@@ -1,7 +1,7 @@
 {
   "title": "Feedback staged",
-  "caption": "The saved review is still an unsent local draft for Mira. Space p h Hand back changes only project authority; it does not send that draft.",
-  "note": "A project toggle is separate from Inbox Answer Once and from an explicit chat send.",
+  "caption": "Design example of locally staged external review notes.",
+  "note": "The real return stages exact saved notes only when the original recipient and workspace match and the draft is empty; no automatic send.",
   "pair": "",
   "actions": [
     [
@@ -15,8 +15,8 @@
       "workspace"
     ],
     [
-      "Space p h",
-      "Hand back",
+      "Example",
+      "Compare the lightweight Atlas handback",
       "handbackproject"
     ]
   ],
@@ -169,5 +169,6 @@
       "src/csv.rs:42 — Keep both headers in the migration example.                                                             ",
       "{muted}NORMAL  i edit · Enter send{}                                                                                     {pine-bold:xmcp}MCP 2 on"
     ]
-  }
+  },
+  "design_only": true
 }

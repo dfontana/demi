@@ -1,23 +1,18 @@
 {
   "title": "Take over this project?",
   "caption": "The Project command found Q17 open. Review the exact request before taking this branch; a clean Take over has no extra confirmation.",
-  "note": "Enter Take over changes the handler only. Q17 stays open for Inbox; this review sends no answer or prompt.",
+  "note": "Enter take over changes the handler only. Q17 remains open in Inbox; the review sends no answer or prompt. A request or authority change invalidates an old review.",
   "pair": "",
   "actions": [
     [
       "Enter",
-      "Take over",
-      "owned"
+      "Take over · close review, leave Q17 open",
+      "pending"
     ],
     [
       "Esc",
-      "Keep delegated",
+      "Cancel this review",
       "watch"
-    ],
-    [
-      "Race",
-      "Already answered",
-      "race"
     ]
   ],
   "screens": {
@@ -47,7 +42,7 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:owned} Enter  Take over {}                       {pine-bold:watch}Esc cancel",
+      " {pine-on-f2e9e1-bold:pending} Enter  Take over {}                       {pine-bold:watch}Esc cancel",
       "",
       "{muted}Reviewed request · no answer or prompt"
     ],
@@ -89,7 +84,7 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:owned} Enter  Take over {}         {pine-bold:watch}Esc cancel",
+      " {pine-on-f2e9e1-bold:pending} Enter  Take over {}         {pine-bold:watch}Esc cancel",
       "",
       "{muted}Reviewed request · no answer or prompt"
     ],
@@ -114,7 +109,7 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:owned} Enter  Take over {}         {pine-bold:watch}Esc cancel",
+      " {pine-on-f2e9e1-bold:pending} Enter  Take over {}         {pine-bold:watch}Esc cancel",
       "{muted}Reviewed request · no answer or prompt"
     ],
     "80": [
@@ -134,7 +129,7 @@
       "  {rose}│{}  {error-bold}Hand back later with the same Space p h action.{}              {rose}│",
       "  {rose}│{}                                                                          {rose}│",
       "  {rose}│{}                                                                          {rose}│",
-      "  {rose}│{}  {pine-on-f2e9e1-bold:owned} Enter {:owned} Take over{}        {pine-on-f2e9e1-bold:watch} Esc {:watch} Cancel{}                                  {rose}│",
+      "  {rose}│{}  {pine-on-f2e9e1-bold:pending} Enter {:pending} Take over{}        {pine-on-f2e9e1-bold:watch} Esc {:watch} Cancel{}                                  {rose}│",
       "  {rose}│{}                                                                          {rose}│",
       "  {rose}└──────────────────────────────────────────────────────────────────────────┘",
       "",
@@ -160,7 +155,7 @@
       "  {rose}│{}  {error-bold}Hand back later with the same Space p h action.{}                                                      {rose}│",
       "  {rose}│{}                                                                                                                  {rose}│",
       "  {rose}│{}                                                                                                                  {rose}│",
-      "  {rose}│{}  {pine-on-f2e9e1-bold:owned} Enter {:owned} Take over{}        {pine-on-f2e9e1-bold:watch} Esc {:watch} Cancel{}                                                                          {rose}│",
+      "  {rose}│{}  {pine-on-f2e9e1-bold:pending} Enter {:pending} Take over{}        {pine-on-f2e9e1-bold:watch} Esc {:watch} Cancel{}                                                                          {rose}│",
       "  {rose}│{}                                                                                                                  {rose}│",
       "  {rose}└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
       "",

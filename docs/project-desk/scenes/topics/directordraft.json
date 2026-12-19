@@ -1,7 +1,7 @@
 {
   "title": "First draft",
-  "caption": "There is still no saved topic. Enter submits the first message to Demi and leaves the composer in Insert.",
-  "note": "Esc returns to Normal without discarding the draft. If you haven’t sent, the draft can be reused; if a send is uncertain, check history instead of resending.",
+  "caption": "Historical design illustration of an earlier director-discussion flow. Not a v0.1.1 control reference.",
+  "note": "This older blank composer did not itself create a record; it is not an available draft today. Existing director-origin records can be read through their original Desk rows or saved links. Earlier create, send, rename and link controls are retired. The original address and any old display-only link do not confer project authority.",
   "pair": "",
   "actions": [
     [

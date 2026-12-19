@@ -1,11 +1,6 @@
 # Project Desk design reference
 
-The editable source of the unified interactive Project Desk reference, including
-TUI captures, proposed layouts, controls, and build plan. These are discussion
-fixtures, **not** a report that every illustrated behavior has shipped. The
-**Keys** chapter reflects current owner shortcuts; date-stamped `scenes/today`
-captures are historical and may show retired repeat-key prompts. For operation
-of the installed app, use the [owner guide](../../README.md).
+An offline, interactive reference for Demi v0.1.1. **v0.1.1 illustration** means a source-backed workflow with hand-edited terminal cells, sample data and abbreviated chrome, not a release capture or a promise about every layout. **Historical** identifies preserved PTY comparisons and retired director-discussion controls. **Design only** identifies proposals; their links compare ideas, not working keys. Use the [owner guide](../guide.md) for the installed app.
 
 ## View it locally
 
@@ -17,101 +12,20 @@ preview=$(mktemp -d)
 python3 docs/project-desk/build.py --out "$preview"
 ```
 
-Open the printed `index.html` path directly in a browser. No daemon, server, live
-provider, external font download, or JavaScript is needed. Tap the action links
-to simulate keys. **Map** indexes the flows; **Space**, **Issues**, **Keys**,
-and **Design** are good starting points. In **Map → Daily use**, try **New
-project → owner-held discussion → implementation worker chat**. The opening
-screen is a local unsent draft; subsequent fixtures distinguish the exact
-creation-status check and receipt from prompt delivery, then open the actual
-implementation worker chat before using its workspace/review commands. The
-**Historical director discussions** area preserves old create/link screens as
-dated read-only reference, not as current controls. Switch widths without
-leaving the example.
+Open the printed `index.html` in a browser. No daemon, server, provider, external font download or JavaScript is needed. Click links to step through examples; the browser does not bind the terminal keys. Change grid size without changing scenes. The 54×28 phone example represents a keyboard-open terminal; 40×22 is the tight stress case, not a breakpoint in Demi.
 
-**Scope:** this reference follows the verified runtime/TUI behavior for
-project creation, status-only checks, regular-project discussions, the single
-`Space p h` handler toggle, read-only transfer checks and isolated
-implementation placement. The only extra Take over review is for an actual
-open request; the reference includes no return-note editor or preview route.
-Retired synthetic return-note and handback-blocker scenes remain marked as
-historical source only and are excluded from `gallery.json`. Desk work-status
-scenes distinguish current lifecycle and branch cues from the latest settled
-turn and sampled workspace diff. The `projects/newproject`
-scene is a lifecycle illustration, not a complete capture of the live Model
-and Thinking fields or their local pickers; use the [owner guide](../../README.md#owner-led-projects)
-for the current composer contract. The compact picker labels
-configured/default values and recorded observations as hints, not live Pi
-availability; an exact custom model remains an unverified request. The first request is enabled only while the composer shows the exact
-`Enter send` action. The exact start Operation ID is opaque and can be checked
-only by the originating TUI while it holds the attempt; a status read never
-resubmits. A creation receipt proves project creation, not delivery of the
-original prompt.
-For held-input recovery and its read-back, follow the
-[operator instructions](../OPERATIONS.md#check-before-retrying).
-The phone reference is 54 columns by 28 rows with a keyboard open. Start at
-**Keys** for current direct action chords and the few retained consequence reviews;
-open **Updates → Cedar → Update detail** to see Markdown styling on phone and
-desktop.
+- **Map → Daily use:** Open an empty New project draft, set an optional repository source, and submit only once. The status-only example checks one opaque operation in the originating TUI; creation is not evidence of prompt delivery. From the Overview, open the exact implementation worker's chat before choosing Workspace or External review. See [owner-led projects](../guide.md#owner-led-projects) and [check before retrying](../guide.md#check-before-retrying).
+- **General → Fresh conversation:** Review `/new` before replacing only the addressed director's conversation. It is neither New project nor Pi's native `/new`. See [starting fresh in General](../guide.md#starting-fresh-in-general).
+- **Desk → Project Overview:** Enter opens a row; Space exposes scoped commands. On a regular project, New discussion and Rename discussion are Project commands. The lightweight lead chat is already its own discussion. Old director discussions are browsable history, not a second active conversation. See [project discussions](../guide.md#project-discussions) and [discussion identity and cutoffs](../architecture.md#project-discussions-and-cutoffs).
+- **Keys, Issues and Updates:** Compare local help with the Space leader, read a notice without treating it as a receipt, and acknowledge progress without answering requests. See [find an action](../guide.md#find-an-action) and [diagnose infrastructure](../guide.md#diagnose-infrastructure).
 
-The local build also produces the complete static review bundle. Rebuild into a
-new empty directory when sharing a revision. Publish only the resulting files
-with entry `index.html` using the [artifact workflow](../OPERATIONS.md#review-artifacts).
-Do not publish a checkout or scratch directory. The reference does not depend
-on the lifetime of any hosted link.
+If sharing a revision, rebuild into a new empty directory outside the checkout. Publish only the generated bundle with entry `index.html`, using the [artifact workflow](../guide.md#review-artifacts). Never publish the checkout or scratch directory.
 
-## Update a discussion
+## Maintain the reference
 
-* `scenes/<area>/<id>.json` is one reference state. Edit its title, caption,
-  behavior note, optional comparison (`pair`), actions, and terminal rows. Keep
-  historical `scenes/today` captures and legacy director-topic screens intact;
-  label obsolete interactions as historical/read-only rather than current
-  commands, and never make retired controls clickable in the generated guide.
-  Keep dated pre-change key prompts visibly historical; the current Keys chapter
-  must not link through retired routine confirmations.
-  Each action is `[key hint, label, destination ID]`. Keep IDs stable. For a new
-  scene, add its path in `gallery.json` in the desired reading order. A
-  routine action chord executes directly, with no confirmation modal (for
-  example, `Space a p` parks, `Space p s` sets the exact project aside, and a
-  clean `Space p h` toggles the handler). Keep the displayed key, scene action
-  and destination in sync. Keep reviews only for real consequences: a Quit
-  warning for at-risk local work/operation IDs, `r resume` when held input may
-  be released, **Take over** for an actual open request, and explicit Delete,
-  Kill/Interrupt or send/retry actions. Don't imply Enter is the accept key
-  unless that interaction explicitly uses Enter.
-* Each screen is an array of rows, one string per terminal line. `{style}`
-  changes style, `{style:destination}` adds a local link, `{:destination}`
-  uses default ink, and `{}` resets both. For example,
-  `{pine-bold:issues}Issues{}  3 open`. The right edge is padded automatically.
-  `moving` marks the spare horizontal rule cells starting beside the activity label.
-  Use single-cell characters, not literal braces or terminal escapes. The
-  grids are design fixtures in terminal cells, not a second implementation of
-  the app or a terminal emulator.
-* `gallery.json` defines the five viewport keys, style triples and chapter
-  membership. `leader.json` gives the visible menu vocabulary; destinations
-  come from the corresponding menu scene actions. When changing a chord,
-  update the terminal hints, actions, menu rows and key guide together.
-* `build.py` contains the shared navigation, design and behavior guides,
-  interaction templates and static renderer. The Update detail fixture
-  (`scenes/desk/source.json`) demonstrates Markdown hierarchy, emphasis, lists
-  and inline code in terminal-cell styles; document width-aware wrapping,
-  sanitized text, full-detail scrolling and resize behavior. Never offer
-  acknowledgment for a missing or empty excerpt. Offline issue scenes are derived
-  at build time from their editable source grids, so local triage transitions
-  retain truthful connection status without duplicate scene JSON. `desk.css`,
-  `layout.css` and `system.css` layer the terminal theme, responsive grid, and
-  site chrome. `build.py` generates small `motion-<cells>.png` (APNG) assets
-  for Echo’s three-, five-, and seven-cell windows. Sixteen 50 ms frames loop
-  in place, including intentional repeats. Four spare cells show the center
-  three, five or six show the center five, and fewer than four show no dots.
-  The rest of the rule stays static. Reduced motion restores the thin rule
-  across the entire line. Today captures stay static.
-* Run `--check` after edits. It checks dimensions, style tokens, bundle limits,
-  every declared action destination (including actions not displayed by a
-  specialized renderer), and local link targets. Review the affected path on
-  phone and desktop too, including the tight 40×22 view. Verify each
-  remaining consequence review's painted target, accept key and repeat/release behavior,
-  while preserving Enter for navigation and forms that advertise it. Keep
-  rendered bundles outside the repo. Preserve baseline PTY references under `scenes/today`
-  unless intentionally recording a new comparison with an offline fixture;
-  normalize temporary sample paths so captures remain stable.
+- `scenes/<area>/<id>.json` contains one scenario: title, caption, note, optional comparison (`pair`), actions and five grids. Keep IDs stable and register new scenes in `gallery.json`. Each action is `[key hint, label, destination ID]`; use `Example` for a transition that is not a key in that view. Match active controls, labels, target and effect. An illustration may abbreviate chrome but must not imply a retired or nonexistent action works.
+- Preserve `scenes/today` PTY cells and `scenes/topics` legacy cells. Historical controls are not clickable. The six files for retired synthetic return-note and handback-blocker scenes are archival source, excluded from `gallery.json`. Mark other unshipped interaction scenes with `design_only`; the static renderer omits their simulated keys and inline grid links.
+- Each grid row is a string. `{style}` changes style, `{style:destination}` adds a local link, `{:destination}` uses default ink, and `{}` resets both. Use single-cell characters. The right edge is padded automatically. `moving` marks spare thin-rule cells for Echo; the renderer crops the animated PNG and restores the thin rule under reduced motion. Today captures stay static.
+- `leader.json` gives the menu vocabulary; corresponding scene actions give destinations. The generated key reference includes context-specific examples, not a list of keys available in every view. Update terminal hints, actions, menu entries and guide together. Keep archived proposals and live keys separate.
+- `build.py` defines shared navigation, design notes and the renderer; `desk.css`, `layout.css` and `system.css` define the presentation. Offline Issues derive from source grids. Update detail illustrates sanitized Markdown, width-aware wrapping and full-detail scrolling; do not offer acknowledgment for a missing or empty excerpt.
+- Run `--check` after edits: it checks dimensions, styles, bundle limits, action destinations and rendered local links. Follow affected reader journeys at phone, tight and desktop sizes. Static checks are not runtime, provider or interactive device evidence.

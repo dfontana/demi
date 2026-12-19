@@ -1,18 +1,13 @@
 {
   "title": "Answer once",
   "caption": "Answer Once submits only the exact Inbox request. Space p h is a separate Take over action and does not answer Q17.",
-  "note": "A Take over review leaves the request open. Do not use a chat draft as an Inbox answer.",
+  "note": "Answer Once leaves handling with Demi. A Take over review does not answer Q17; leave Inbox and use Space p h on the exact project instead. The chat draft is never an Inbox answer.",
   "pair": "nowanswer",
   "actions": [
     [
       "Enter",
       "Keep both",
       "once"
-    ],
-    [
-      "Space p h",
-      "Take over instead",
-      "take"
     ],
     [
       "Race",
@@ -23,6 +18,11 @@
       "Esc",
       "Inbox",
       "inbox"
+    ],
+    [
+      "Example",
+      "Compare Take over from the exact project chat",
+      "watch"
     ]
   ],
   "screens": {
@@ -52,7 +52,7 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:once} Enter  Answer {}                         {pine-bold:take}›  Go direct",
+      " {pine-on-f2e9e1-bold:once} Enter  Answer {}",
       "",
       "{muted}↑↓ choose · Ctrl+x decline · Esc back"
     ],
@@ -94,7 +94,7 @@
       "  {muted}Updates won’t change this choice.",
       "",
       "",
-      " {pine-on-f2e9e1-bold:once} Enter  Answer {}           {pine-bold:take}›  Go direct",
+      " {pine-on-f2e9e1-bold:once} Enter  Answer {}",
       "",
       "{muted}↑↓ choose · Ctrl+x decline · Esc back"
     ],
@@ -119,7 +119,7 @@
       "",
       "",
       "",
-      " {pine-on-f2e9e1-bold:once} Enter  Answer {}           {pine-bold:take}›  Go direct",
+      " {pine-on-f2e9e1-bold:once} Enter  Answer {}",
       "{muted}↑↓ choose · Ctrl+x decline · Esc back"
     ],
     "80": [
@@ -139,7 +139,7 @@
       "{rose}│{} Mira gets your choice. Demi gets the outcome and keeps handling Atlas.       {rose}│",
       "{rose}│{}                                                                              {rose}│",
       "{rose}│{}                                                                              {rose}│",
-      "{rose}│{} {pine-on-f2e9e1-bold:take} › {:take} Take over instead{}                                                    {rose}│",
+      "",
       "{rose}│{}                                                                              {rose}│",
       "{rose}│{}                                                                              {rose}│",
       "{rose}└──────────────────────────────────────────────────────────────────────────────┘",
@@ -165,7 +165,7 @@
       "{rose}│{} Mira gets your choice. Demi gets the outcome and keeps handling Atlas.                                               {rose}│",
       "{rose}│{}                                                                                                                      {rose}│",
       "{rose}│{}                                                                                                                      {rose}│",
-      "{rose}│{} {pine-on-f2e9e1-bold:take} › {:take} Take over instead{}                                                                                            {rose}│",
+      "",
       "{rose}│{}                                                                                                                      {rose}│",
       "{rose}│{}                                                                                                                      {rose}│",
       "{rose}└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",

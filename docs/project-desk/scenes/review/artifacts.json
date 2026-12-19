@@ -1,13 +1,18 @@
 {
   "title": "Artifacts",
-  "caption": "Artifacts are scoped to the selected agent and descendants. Show the creator and revision. Copy the URL instead of silently opening a browser.",
-  "note": "If the selected subtree changes, invalidate the selection and reopen deliberately. A stale receipt is not a safe clipboard target.",
+  "caption": "Artifacts are listed for the selected project or addressed subtree; each publication still belongs to the agent that actually published it.",
+  "note": "General’s director can publish, even when a worker prepared the files. That publication belongs to the director, not the worker; it may be absent from the project list. Deleting a worker does not remove the director’s copy, and /new keeps the director ID. Artifact feedback goes to the actual publisher. See the owner guide’s Review artifacts section for exact-creator lookup and removal.",
   "pair": "",
   "actions": [
     [
       "y",
-      "Copy URL",
+      "Copy selected URL",
       "copiedurl"
+    ],
+    [
+      "Example",
+      "Compare a project-scoped artifact list",
+      "artifactsproject"
     ],
     [
       "Example",
@@ -16,16 +21,16 @@
     ],
     [
       "Esc",
-      "Project menu",
-      "pmenu"
+      "Return to Mira’s chat",
+      "implementationchat"
     ]
   ],
   "screens": {
     "54": [
-      "{pine-on-faf4ed-bold-rev} Artifacts · Mira {}                       {muted}Atlas subtree",
+      "{pine-on-faf4ed-bold-rev} Artifacts · Mira {}                       {muted}Mira subtree",
       "{line}──────────────────────────────────────────────────────",
       "{pine-on-faf4ed-bold-rev:copiedurl} › CSV preview                                   Mira ",
-      "   Schema notes                                  Vale ",
+      "",
       "",
       "Selected · CSV preview                                ",
       "{muted}Published 09:24 · revised 09:31",
@@ -52,10 +57,10 @@
       "{muted}Esc back"
     ],
     "p": [
-      "{pine-on-faf4ed-bold-rev} Artifacts · Mira {}         {muted}Atlas subtree",
+      "{pine-on-faf4ed-bold-rev} Artifacts · Mira {}         {muted}Mira subtree",
       "{line}────────────────────────────────────────",
       "{pine-on-faf4ed-bold-rev:copiedurl} › CSV preview                     Mira ",
-      "   Schema notes                    Vale ",
+      "",
       "",
       "Selected · CSV preview                  ",
       "{muted}Published 09:24 · revised 09:31",
@@ -94,10 +99,10 @@
       "{muted}Esc back"
     ],
     "k": [
-      "{pine-on-faf4ed-bold-rev} Artifacts · Mira {}         {muted}Atlas subtree",
+      "{pine-on-faf4ed-bold-rev} Artifacts · Mira {}         {muted}Mira subtree",
       "{line}────────────────────────────────────────",
       "{pine-on-faf4ed-bold-rev:copiedurl} › CSV preview                     Mira ",
-      "   Schema notes                    Vale ",
+      "",
       "",
       "Selected · CSV preview                  ",
       "{muted}Published 09:24 · revised 09:31",
@@ -118,10 +123,10 @@
       "{muted}Esc back"
     ],
     "80": [
-      "{pine-on-faf4ed-bold-rev} Artifacts · Mira {}                                                 {muted}Atlas subtree",
+      "{pine-on-faf4ed-bold-rev} Artifacts · Mira {}                                                 {muted}Mira subtree",
       "{line}────────────────────────────────────────────────────────────────────────────────",
       "{pine-on-faf4ed-bold-rev:copiedurl} › CSV preview                                                             Mira ",
-      "   Schema notes                                                            Vale ",
+      "",
       "",
       "Selected · CSV preview                                                          ",
       "{muted}Published 09:24 · revised 09:31",
@@ -144,10 +149,10 @@
       "{muted}Esc back"
     ],
     "120": [
-      "{pine-on-faf4ed-bold-rev} Artifacts · Mira {}                                                                                         {muted}Atlas subtree",
+      "{pine-on-faf4ed-bold-rev} Artifacts · Mira {}                                                                                         {muted}Mira subtree",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "{pine-on-faf4ed-bold-rev:copiedurl} › CSV preview                                                                                                     Mira ",
-      "   Schema notes                                                                                                    Vale ",
+      "",
       "",
       "Selected · CSV preview                                                                                                  ",
       "{muted}Published 09:24 · revised 09:31",

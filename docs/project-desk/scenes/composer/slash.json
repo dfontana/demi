@@ -1,7 +1,7 @@
 {
   "title": "Slash commands",
   "caption": "The picker names the kind of command before it runs. A native panel, a model change and a prompt are not interchangeable.",
-  "note": "If the advertised route goes stale, do not reinterpret its spelling as a message. Esc leaves the typed draft alone. A failed lookup belongs in Issues.",
+  "note": "The pictured picker is scoped to /m. General also reserves /new for the local consequence review. New project has its own /model, /thinking, /repo and /help. Neither route falls through to a prompt if its command is unavailable.",
   "pair": "",
   "actions": [
     [
@@ -18,6 +18,16 @@
       "Example",
       "No panel",
       "xattach"
+    ],
+    [
+      "Example",
+      "General /new",
+      "freshdraft"
+    ],
+    [
+      "Example",
+      "New project /repo",
+      "repofield"
     ]
   ],
   "screens": {

@@ -10,8 +10,8 @@
       "lead"
     ],
     [
-      "Space p h",
-      "Hand back",
+      "Example",
+      "Compare the lightweight Atlas handback",
       "handbackproject"
     ],
     [
@@ -25,7 +25,7 @@
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}                          {pine-bold:usage}to Demi",
       " {:models}openai/gpt-6.3-astra:high{}                       {muted}idle",
       " {muted:usage}ctx {:usage}42k/200k  ·  21%{}                         {ink-bold:usage}$3.4217",
-      " {pine-bold:handbackproject}You handling Atlas{}                             {iris-bold:all}Quiet",
+      " {pine-bold}You handling Atlas{}                             {iris-bold:all}Quiet",
       " {thin}────────────────────────────────────────────────────",
       "",
       "  {pine-bold}Project desk{}                            {muted}1 with you",
@@ -47,7 +47,7 @@
       "",
       "",
       "",
-      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold:handbackproject}Space p h Hand back{}",
+      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold}Space p h Hand back{}",
       "",
       "{muted}Enter view lead · Space p h"
     ],
@@ -55,7 +55,7 @@
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}            {pine-bold:usage}to Demi",
       " {:models}openai/gpt-6.3-astra:high{}         {muted}idle",
       " {muted:usage}ctx {:usage}42k/200k  ·  21%{}           {ink-bold:usage}$3.4217",
-      " {pine-bold:handbackproject}You handling Atlas{}               {iris-bold:all}Quiet",
+      " {pine-bold}You handling Atlas{}               {iris-bold:all}Quiet",
       " {thin}──────────────────────────────────────",
       "",
       "  {pine-bold}Project desk{}              {muted}1 with you",
@@ -89,7 +89,7 @@
       "",
       "",
       "",
-      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold:handbackproject}Space p h Hand back{}",
+      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold}Space p h Hand back{}",
       "",
       "{muted}Enter view lead · Space p h"
     ],
@@ -97,7 +97,7 @@
       "{rose-bold-rev:roots} Demi ▾ {} {pine-on-faf4ed-bold-rev:desk} General ▾ {}            {pine-bold:usage}to Demi",
       " {:models}openai/gpt-6.3-astra:high{}         {muted}idle",
       " {muted:usage}ctx {:usage}42k/200k  ·  21%{}           {ink-bold:usage}$3.4217",
-      " {pine-bold:handbackproject}You handling Atlas{}               {iris-bold:all}Quiet",
+      " {pine-bold}You handling Atlas{}               {iris-bold:all}Quiet",
       " {thin}──────────────────────────────────────",
       "  {pine-bold}Project desk{}              {muted}1 with you",
       " {pine-on-faf4ed-bold-rev:lead} ›  Atlas · You handling              ",
@@ -114,7 +114,7 @@
       "",
       "",
       "",
-      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold:handbackproject}Space p h Hand back{}",
+      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold}Space p h Hand back{}",
       "{muted}Enter view lead · Space p h"
     ],
     "80": [
@@ -134,7 +134,7 @@
       "  Space p h returns Atlas to Demi immediately.",
       "",
       "",
-      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold:handbackproject}Space p h Hand back{}",
+      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold}Space p h Hand back{}",
       "",
       "",
       "",
@@ -160,7 +160,7 @@
       "  Space p h returns Atlas to Demi immediately.",
       "",
       "",
-      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold:handbackproject}Space p h Hand back{}",
+      "{pine-on-f2e9e1-bold:lead}Enter Lead{} · {pine-bold}Space p h Hand back{}",
       "",
       "",
       "",

@@ -173,7 +173,7 @@ pub(super) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Interrupted and rate-limit-stopped agents in Resume-all order (DESIGN §4):
+/// Interrupted and rate-limit-stopped agents in Resume-all order:
 /// directors first, then workers by most recent activity.
 pub fn resume_all_order(rows: &[AgentRow]) -> Vec<AgentId> {
     resume_order(rows).map(|row| row.id.clone()).collect()

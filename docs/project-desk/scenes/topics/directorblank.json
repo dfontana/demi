@@ -1,7 +1,7 @@
 {
   "title": "Untitled discussion",
-  "caption": "The blank composer opens in Insert. Type immediately; there’s no subject form, project picker or extra prompt.",
-  "note": "Opening doesn’t save a topic, send a message or call a model. Esc leaves Insert without discarding the draft. From Normal, Space w opens Desk.",
+  "caption": "Historical design illustration of an earlier director-discussion flow. Not a v0.1.1 control reference.",
+  "note": "Existing director-origin records can be read through their original Desk rows or saved links. Earlier create, send, rename and link controls are retired. The original address and any old display-only link do not confer project authority.",
   "pair": "",
   "actions": [
     [

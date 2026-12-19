@@ -1,7 +1,7 @@
 {
   "title": "Today · General",
-  "caption": "Captured from the current Demi binary in a private terminal. The harness is scripted, including the names, messages and usage.",
-  "note": "This is the existing screen, including focus and unused space. The proposal keeps the same terminal size, palette and basic controls.",
+  "caption": "Older Demi PTY capture with offline scripted Pi. Names, messages, and telemetry are sample data.",
+  "note": "Keep this baseline as captured. Retired prompts and old presentation are not current key guidance. Temporary sample paths were normalized where applicable.",
   "pair": "general",
   "actions": [
     [

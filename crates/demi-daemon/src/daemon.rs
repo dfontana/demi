@@ -1,4 +1,4 @@
-//! demid's shared state, startup and reconcile (DESIGN §4, §5).
+//! demid's shared state, startup and reconcile.
 
 mod project_create;
 mod project_recovery;
@@ -50,7 +50,7 @@ const EVENT_BROADCAST_CAPACITY: usize = 4096;
 /// Delay between metadata-driven retention sweeps.
 const RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// DESIGN §4 Resume; `{reason}` and `{time}` are filled in.
+/// `{reason}` and `{time}` are filled in.
 pub(crate) const RESUME_MESSAGE: &str = "Demi: your previous turn was interrupted ({reason}, {time}); \
 this was not a rejection of your last action. Re-check the current state (files, workspace, \
 running processes) before repeating any side effect, then continue the task.";
@@ -84,10 +84,10 @@ pub struct Config {
     pub desktop_notify_command: Vec<String>,
     pub pi_agent_dir: PathBuf,
     pub defaults: crate::config::Defaults,
-    /// `[launch] env` and `[repos."<path>"] env` (DESIGN §10). Read at
+    /// `[launch] env` and `[repos."<path>"] env`. Read at
     /// start; not reloaded like `limits`.
     pub launch_env: crate::config::LaunchEnv,
-    /// `[director]` (DESIGN §10). Read at start, like `launch_env`.
+    /// `[director]`. Read at start, like `launch_env`.
     pub director: crate::config::Director,
     pub idle_park_minutes: u32,
     #[cfg(feature = "integration-test-support")]
@@ -1804,7 +1804,7 @@ pub(crate) fn validate_implementation_spec(spec: &SpawnSpec) -> Result<()> {
 }
 
 /// Fill unset launch fields: explicit dispatch → the caller's persisted
-/// selection → `[defaults]` config → harness default (owner, DESIGN §10).
+/// selection → `[defaults]` config → harness default (owner).
 fn resolve_launch_fields(
     spec: &mut SpawnSpec,
     parent: Option<&AgentRecord>,

@@ -1,4 +1,4 @@
-//! Inline images through kitty's Unicode placeholders (DESIGN §12): an image
+//! Inline images through kitty's Unicode placeholders: an image
 //! is drawn by ordinary text cells (U+10EEEE plus row/column diacritics, its
 //! id in a 256-colour foreground), so it scrolls, clips and is overwritten
 //! like any other row. This module is pure: it builds the placeholder rows

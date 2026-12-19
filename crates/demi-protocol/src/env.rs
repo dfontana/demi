@@ -1,5 +1,5 @@
 //! Environment variables Demi sets for, or reads from, the processes it
-//! launches (DESIGN §5). demid writes them into every agent's environment; the
+//! launches. demid writes them into every agent's environment; the
 //! CLI and the bridge read them back.
 
 use std::{collections::BTreeMap, path::PathBuf};
@@ -26,7 +26,7 @@ pub const LIGHTWEIGHT_LEAD: &str = "DEMI_LIGHTWEIGHT_LEAD";
 pub const PROJECT_REPOSITORY: &str = "DEMI_PROJECT_REPOSITORY";
 /// Writer generation for live headless panel registration; empty when attached.
 pub const PANEL_LAUNCH: &str = "DEMI_PANEL_LAUNCH";
-/// The agent's cache directory (DESIGN §4). A launch without one removes any
+/// The agent's cache directory. A launch without one removes any
 /// value inherited from demid's own environment.
 pub const CACHE_DIR: &str = "DEMI_CACHE_DIR";
 /// Disposable scratch below [`CACHE_DIR`], separate from durable state.

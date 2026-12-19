@@ -1,4 +1,4 @@
-//! The harness-neutral seam demid drives (DESIGN §6). A [`Harness`] knows
+//! The harness-neutral seam demid drives. A [`Harness`] knows
 //! how to launch one harness; a [`Driver`] is the codec state of one launch. demid writes what `encode`
 //! returns to the shim and feeds every log record back through `decode`.
 

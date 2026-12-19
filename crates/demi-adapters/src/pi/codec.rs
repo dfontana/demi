@@ -5,7 +5,7 @@
 //! `decode` for stdout and `decode_input` for the stdin lines the shim wrote.
 //! `encode` validates and allocates ids but changes nothing else, so
 //! replaying a launch's log through a fresh codec rebuilds exactly the state
-//! and events the live run had (DESIGN §4 Daemon restart).
+//! and events the live run had.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -450,8 +450,7 @@ impl PiCodec {
         events_only(out)
     }
 
-    /// Marks unfinished tool calls failed (interrupt, crash): DESIGN §6
-    /// "always close tool items".
+    /// Marks unfinished tool calls failed (interrupt, crash).
     fn close_tools(&mut self, out: &mut Vec<Decoded>) {
         self.question_continuation = None;
         let mut ids: Vec<String> = self.tools.drain().map(|(id, _)| id).collect();

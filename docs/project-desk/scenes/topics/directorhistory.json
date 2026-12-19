@@ -1,7 +1,7 @@
 {
   "title": "Same discussion",
-  "caption": "The original message and reply are still here, under the edited title. Opening from Desk or from Atlas lands in the same transcript, not the editor.",
-  "note": "Press i to write to Demi. Linking sends nothing to Mira and changes no routing or authority. Topic exchanges do not have fold controls.",
+  "caption": "Historical design illustration of an earlier director-discussion flow. Not a v0.1.1 control reference.",
+  "note": "Original IDs and old history remain the diagnostic evidence; a replacement director does not inherit them. Existing director-origin records can be read through their original Desk rows or saved links. Earlier create, send, rename and link controls are retired. The original address and any old display-only link do not confer project authority.",
   "pair": "",
   "actions": [
     [

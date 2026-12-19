@@ -1,7 +1,7 @@
 {
   "title": "No native panel",
   "caption": "This agent does not offer a native MCP controller. The slash command is not sent as chat. Demi can explain the explicit Pi attach path instead.",
-  "note": "Attaching hands the selected writer to Pi. Detaching from the terminal leaves Pi in control. The linked handoff illustrates this with another agent, Mira.",
+  "note": "If advertised, use the explicit Attach to Pi route for the original session. Detaching leaves Pi in control; quitting Pi returns the writer after reconciliation. This link illustrates a different target, Mira.",
   "pair": "",
   "actions": [
     [

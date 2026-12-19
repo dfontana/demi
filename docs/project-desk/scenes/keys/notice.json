@@ -1,28 +1,23 @@
 {
   "title": "Read a notice",
-  "caption": "A routine banner lasts ten seconds. Space c n opens a stable snapshot of that notice, not the list of unresolved failures.",
-  "note": "Freeze a fresh notice when the leader opens so it cannot expire or switch while you find the command. With no fresh notice, show that the command is unavailable. Do not put every notice into Issues.",
+  "caption": "Last notice freezes the full recent notice when Space opens, then c n opens that snapshot. It remains readable after expiry or a replacement banner. Esc closes the reader and returns to the same chat or draft, even when the notice mentions another agent.",
+  "note": "A notice is fresh for ten seconds. If none was fresh at Space, the chord cannot pick up a later notice. A click on a visible banner also opens it. Clipped banner text can become an Issue; an ordinary unclipped notice is not an enduring receipt.",
   "pair": "",
   "actions": [
     [
-      "Esc",
-      "Back to chat",
-      "lead"
-    ],
-    [
-      "Space l",
-      "Issues",
+      "Example",
+      "Separately open Issues",
       "issues"
     ],
     [
-      "Compare",
-      "Saved notes",
+      "Example",
+      "Occupied review draft design",
       "notesheld"
     ]
   ],
   "screens": {
     "54": [
-      "{pine-on-faf4ed-bold-rev} Latest notice {}                         {muted}09:21 · 6s ago",
+      "{pine-on-faf4ed-bold-rev} Message · drag to copy · esc close {}",
       "{line}──────────────────────────────────────────────────────",
       "{pine-bold}Mira · review notes saved",
       "",
@@ -48,11 +43,11 @@
       "",
       "",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Esc close · body stays selectable",
-      "{muted}Esc back"
+      "",
+      ""
     ],
     "p": [
-      "{pine-on-faf4ed-bold-rev} Latest notice {}           {muted}09:21 · 6s ago",
+      "{pine-on-faf4ed-bold-rev} Message · esc close {}",
       "{line}────────────────────────────────────────",
       "{pine-bold}Mira · review notes saved",
       "",
@@ -90,11 +85,11 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Esc close · body stays selectable",
-      "{muted}Esc back"
+      "",
+      ""
     ],
     "k": [
-      "{pine-on-faf4ed-bold-rev} Latest notice {}           {muted}09:21 · 6s ago",
+      "{pine-on-faf4ed-bold-rev} Message · esc close {}",
       "{line}────────────────────────────────────────",
       "{pine-bold}Mira · review notes saved",
       "",
@@ -114,11 +109,11 @@
       "",
       "",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Esc close · body stays selectable",
-      "{muted}Esc back"
+      "",
+      ""
     ],
     "80": [
-      "{pine-on-faf4ed-bold-rev} Latest notice {}                                                   {muted}09:21 · 6s ago",
+      "{pine-on-faf4ed-bold-rev} Message · drag to copy · esc close {}",
       "{line}────────────────────────────────────────────────────────────────────────────────",
       "{pine-bold}Mira · review notes saved",
       "",
@@ -140,11 +135,11 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Esc close · body stays selectable",
-      "{muted}Esc back"
+      "",
+      ""
     ],
     "120": [
-      "{pine-on-faf4ed-bold-rev} Latest notice {}                                                                                           {muted}09:21 · 6s ago",
+      "{pine-on-faf4ed-bold-rev} Message · drag to copy · esc close {}",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
       "{pine-bold}Mira · review notes saved",
       "",
@@ -166,8 +161,8 @@
       "",
       "",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Esc close · body stays selectable",
-      "{muted}Esc back"
+      "",
+      ""
     ]
   }
 }

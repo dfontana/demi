@@ -1,7 +1,7 @@
 {
   "title": "Permission request",
   "caption": "Name the agent, resource and effect before the choice. A permission is not a casual steer. No chat text is submitted.",
-  "note": "Proposal: for consequential permission prompts, require a deliberate visible choice. Reserve immediate y/n for ordinary boolean questions, not permission grants. Decline stays separate.",
+  "note": "The provider defines the permission and choices. Enter answers the exact visible selection. Ordinary boolean questions may use y/n, not permission grants. Ctrl+x declines if allowed.",
   "pair": "",
   "actions": [
     [

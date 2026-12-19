@@ -1,7 +1,7 @@
 {
   "title": "Placement not confirmed",
   "caption": "No reply is not the same as refusal. The lead checks whether the worker exists.",
-  "note": "Demi never substitutes the source checkout if placement fails. When the request outcome is unknown, reconcile it before requesting another worker.",
+  "note": "Demi does not run a worker before isolated placement is verified. An ambiguous outcome still permits that placement succeeded; reconcile the exact worker before any new request. No fallback checkout.",
   "pair": "",
   "actions": [
     [

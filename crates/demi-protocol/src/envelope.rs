@@ -1,4 +1,4 @@
-//! Demi's textual envelopes (DESIGN §5): how a worker's settled turn
+//! Demi's textual envelopes: how a worker's settled turn
 //! (`<agent-result>`), a descendant's question (`<agent-request>`) and another
 //! agent's message (`<agent-message>`) read to the model that receives them.
 //!

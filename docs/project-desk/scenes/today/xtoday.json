@@ -1,7 +1,7 @@
 {
   "title": "Today · Working chat",
-  "caption": "Actual terminal capture. The spinning square and zero at bottom left mean the director alone is working. The stash marker is on the top border of the editor.",
-  "note": "Captured at this exact grid size in the existing Demi TUI with offline scripted Pi. The proposals use a busier fictional scenario and sample telemetry. The current capture is static; the proposal uses a sweeping rule.",
+  "caption": "Older Demi PTY capture with offline scripted Pi. Names, messages, and telemetry are sample data.",
+  "note": "This baseline predates the current Echo and leader presentation. It is preserved as captured; use Keys for current controls.",
   "pair": "xbusy",
   "actions": [
     [

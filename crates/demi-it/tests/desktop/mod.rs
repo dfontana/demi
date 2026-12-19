@@ -1,4 +1,4 @@
-//! Desktop notifications (DESIGN §12) through demid's real helper process:
+//! Desktop notifications through demid's real helper process:
 //! demi-it's `__notify` records to the first TUI's XDG_RUNTIME_DIR instead of
 //! reaching a desktop service.
 use super::*;

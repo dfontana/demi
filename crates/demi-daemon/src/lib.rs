@@ -1,4 +1,4 @@
-//! `demid`: the per-user daemon (DESIGN §4, §5). It supervises harness
+//! `demid`: the per-user daemon. It supervises harness
 //! children with direct stdio and private writer guards, keeps the registry, and serves the
 //! JSON-RPC API on `<runtime>/demid.sock`.
 

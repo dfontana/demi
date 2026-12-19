@@ -1,4 +1,4 @@
-//! Worker results (DESIGN §5 Result delivery, §11): `agents.wait`,
+//! Worker results: `agents.wait`,
 //! `agents.result`, and the bridge claim notification.
 
 use crate::agent::{SessionRef, UsageSnapshot};
@@ -143,7 +143,7 @@ pub struct AgentResult {
 /// One settled turn projected with its current route. Rendered to the parent as
 /// `<agent-result id="<workerId>" name="<workerName>" turn="<turn>" status="<status>">`,
 /// plus `prompted_by="owner" prompt="<excerpt>"` for an owner-prompted turn,
-/// then the text on its own lines and `</agent-result>` (DESIGN §5 Push).
+/// then the text on its own lines and `</agent-result>`.
 /// Delivery is at least once: a parent can see the same `id` and `turn` twice.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

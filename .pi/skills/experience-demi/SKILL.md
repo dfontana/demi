@@ -12,7 +12,7 @@ competing target or long content if it could expose a mistake.
 
 ## Run the journey
 
-Use the checkout's pinned toolchain and [per-workspace target](../../../docs/STORAGE.md).
+Use the checkout's pinned toolchain and [per-workspace target](../../../docs/guide.md#build-output-and-cache).
 Find the nearest [offline system test](../../../crates/demi-it/README.md).
 For example, from the root with dependencies provisioned:
 

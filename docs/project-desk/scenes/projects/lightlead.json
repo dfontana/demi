@@ -1,22 +1,22 @@
 {
   "title": "Atlas · discussion",
   "caption": "Atlas has its own session. The director has not received this exchange.",
-  "note": "Ask in this chat. Atlas uses request_workspace with the exact JJ checkout and a task brief. It cannot edit or run a shell itself. The next example shows the worker in the Desk.",
+  "note": "Atlas remains a discussion lead. The bound source in this example is /work/atlas, not the lead’s working directory. An explicit implementation request uses request_workspace for the exact checkout and task brief; Demi does not start an edit worker before verified isolated placement.",
   "pair": "",
   "actions": [
     [
-      "Enter",
-      "Ask Atlas to implement",
+      "Example",
+      "Open Atlas Overview, then select Mira",
       "implementation"
     ],
     [
       "Example",
-      "Request uncertain",
+      "Unconfirmed placement",
       "placementfailed"
     ],
     [
-      "Desk → r",
-      "Rename Atlas",
+      "Example",
+      "Rename the project label",
       "renameproject"
     ]
   ],

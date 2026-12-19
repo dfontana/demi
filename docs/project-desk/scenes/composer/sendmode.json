@@ -1,7 +1,7 @@
 {
   "title": "Sending while busy",
-  "caption": "This is the contextual help view, not a new confirmation on every message. Common editing actions remain direct even on the phone.",
-  "note": "The actual receipt decides what was accepted. An in-flight submit, known queue, held text and unknown result need different UI. No automatic resend.",
+  "caption": "Design-only teaching diagram for send modes.",
+  "note": "The live TUI has contextual Composer help, not this standalone Send to Demi sheet. Enter uses Auto; Alt+Enter requests a follow-up in an eligible chat.",
   "pair": "",
   "actions": [
     [
@@ -174,5 +174,6 @@
       "Which readers still use total?{ink-on-pine} ",
       "{muted}INSERT  Enter send{}                                                                                              {pine-bold:xmcp}MCP 2 on"
     ]
-  }
+  },
+  "design_only": true
 }

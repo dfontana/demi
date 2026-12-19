@@ -1,4 +1,4 @@
-//! Live events and transcript entries (DESIGN §7).
+//! Live events and transcript entries.
 
 use crate::acp::SessionUpdate;
 use crate::agent::{RunStatus, UsageSnapshot};

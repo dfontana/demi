@@ -378,6 +378,17 @@ def echo_png(cells):
     return b"".join(chunks)
 
 
+def scene_kind(k):
+    scene = meta[k]
+    if scene["g"] == "Today":
+        return "Historical PTY capture"
+    if scene["g"] == "Topics":
+        return "Historical illustration · read only"
+    if scene.get("design_only"):
+        return "Design only"
+    return "v0.1.1 illustration"
+
+
 def screenbuf(k):
     body = []
     grid = frames[k + widthKey]
@@ -387,6 +398,8 @@ def screenbuf(k):
         cells = []
         assert sum(len(t[3]) for t in r) == width
         for fg, bg, mod, t, dest in r:
+            if dest and dest != "moving" and dest not in catalog:
+                raise ValueError(f"{k}: unknown grid destination {dest!r}")
             if dest == "moving":
                 if set(t) != {"─"}:
                     raise ValueError(f"{k}: Echo requires thin rule cells")
@@ -406,7 +419,7 @@ def screenbuf(k):
             val = e(t)
             cells.append(
                 a(dest, val, cl, title(dest))
-                if dest and meta[k]["g"] != "Topics"
+                if dest and scene_kind(k) == "v0.1.1 illustration"
                 else f'<span class="{cl}">' + val + "</span>"
             )
         body.append('<div class="row">' + "".join(cells) + "</div>")
@@ -531,9 +544,7 @@ def begin(k):
         ]
     )
     note = (
-        "Today · captured"
-        if g == "Today"
-        else "Project desk / " + (gt(g) if g else "Reference")
+        f"{gt(g)} / {scene_kind(k)}" if g else "Project Desk reference"
     )
     return f"""<section id="{k}{widthKey}" class="{"guide" if guide else "screen"} {sz}">
     <header class="top"><div class="mast">{top}</div><div class="right">{utilities}</div><div class="sw">{size}</div></header>
@@ -554,6 +565,7 @@ def render(k):
     m = meta[k]
     g = m["g"]
     source = offline_sources.get(k, k)
+    kind = scene_kind(k)
     pair = None if g == "Topics" else m.get("pair")
     items = m["actions"]
     tr = g == "Issues" and (
@@ -603,8 +615,14 @@ def render(k):
         )
         actclass = "triage"
     elif g == "Topics":
-        buttons = '<span class="retired">Historical capture · captured controls are read-only and not simulated.</span>'
+        buttons = '<span class="retired">Historical illustration · retired controls are not simulated.</span>'
         actclass = "historical"
+    elif kind == "Design only" or g == "Today":
+        buttons = "".join(
+            btn("Example", "Compare illustration" if g == "Today" and j == "See proposal" else j, v)
+            for _, j, v in items
+        )
+        actclass = "odd" if len(items) % 2 else "even"
     elif k in book:
         buttons = "".join(btn(i, j, v, "") for i, j, v in items)
         actclass = "menuactions"
@@ -620,21 +638,25 @@ def render(k):
     elif g == "Keys":
         link1 = a("keymap", "Full keymap →")
     if pair:
-        link1 = a(pair, "Proposed view →" if g == "Today" else "Compare with today →")
-    note = "Recorded TUI" if g == "Today" else "Historical capture · read only" if g == "Topics" else "Proposal"
-    simulation = (
-        "Offline fixture · terminal capture."
-        if g == "Today"
-        else "Historical capture · no retired controls are simulated."
-        if g == "Topics"
-        else "Tap the links to simulate keys. No live effects."
-    )
+        comparison = {
+            "Historical PTY capture": "Compare historical capture →",
+            "Historical illustration · read only": "Compare historical illustration →",
+            "Design only": "Compare design proposal →",
+            "v0.1.1 illustration": "Compare v0.1.1 illustration →",
+        }[scene_kind(pair)]
+        link1 = a(pair, comparison)
+    simulation = {
+        "Historical PTY capture": "Offline Pi fixture · older terminal capture.",
+        "Historical illustration · read only": "Retired controls are not simulated.",
+        "Design only": "Proposal, not a current key or feature reference.",
+        "v0.1.1 illustration": "Sample terminal cells · links illustrate effects, not a running app.",
+    }[kind]
     return (
         begin(k)
         + screenbuf(k)
         + f"""
     <div class="review"><div class="actions {actclass}">{buttons}</div>{aside}
-    <div class="shortnote"><div class="cap">{e(gt(g))} / {note}</div><p>{e(m["caption"])}</p><p>{e(m["note"])}</p></div>
+    <div class="shortnote"><div class="cap">{e(kind)}</div><p>{e(m["caption"])}</p><p>{e(m["note"])}</p></div>
     <div class="links">{link1} {a("plan", "Build plan")} {a("general", "Home")}</div>
     <div class="miniprint">{width}×{height} cells · {simulation}</div></div></section>"""
     )
@@ -690,9 +712,9 @@ def keysbox(name, entries):
 
 def listing():
     intro = banner(
-        "One design · linked terminal states",
-        "Project desk",
-        "Use this page as the index. Choose a workflow, then tap the actions under each grid. Change the size without leaving the scene. These are linked examples, not a running app.",
+        "Demi v0.1.1 · offline examples",
+        "Project Desk",
+        "Choose a workflow, then follow links under each grid. Change size without leaving the scene. Illustrations simplify the terminal; historical captures and design-only proposals are labeled separately.",
         [
             ("leader", "Space menu"),
             ("issues", "Triage 3 issues"),
@@ -705,10 +727,13 @@ def listing():
         (
             "01 / Daily use",
             [
-                ("newproject", "New project → explicit submission"),
+                ("blankproject", "New project → local draft, no session"),
+                ("repofield", "Choose or clear an implementation source"),
                 ("startunconfirmed", "Unconfirmed start → exact status check"),
-                ("implementation", "Open an implementation worker chat"),
-                ("general", "General → Desk → project handler"),
+                ("implementation", "Project Overview → exact implementation worker"),
+                ("freshdraft", "General /new → review → fresh conversation"),
+                ("project", "Regular Overview → discussion and Project commands"),
+                ("workers", "Desk → reveal and open a descendant chat"),
                 ("updates", "Triage project progress"),
                 ("xbusy", "Who is working?"),
                 ("files", "Files, paste & external editing"),
@@ -722,6 +747,9 @@ def listing():
             [
                 ("leader", "The root leader and five groups"),
                 ("keyhelp", "Context help"),
+                ("overviewhelp", "Project Overview help"),
+                ("emptymessage", "Blank chat send: nothing submitted"),
+                ("notice", "Last notice vs. Issues"),
                 ("issues", "Tab, yank and dismiss"),
                 ("triageguide", "Long errors, offline & undo"),
                 ("xlost", "Did my message send?"),
@@ -734,13 +762,13 @@ def listing():
                 ("forms", "Permission, choice & text forms"),
                 ("attachpi", "Pi attach → detach → return"),
                 ("treecheck", "Interrupt a branch"),
-                ("workspace", "Workspace → review → feedback"),
+                ("implementationchat", "Exact worker → workspace and external review"),
                 ("agentboard", "Agent and repository boards"),
                 ("artifacts", "Find a published review"),
             ],
         ),
         (
-            "04 / Historical captures · read only",
+            "04 / Historical illustrations · read only",
             [
                 ("directorzero", "Old director-topic creation, rename & link"),
                 ("directorhistory", "Historical director-topic evidence"),
@@ -789,9 +817,11 @@ def listing():
                         e(
                             named.get(
                                 k,
-                                "Historical · " + title(k)
-                                if g == "Topics"
-                                else title(k),
+                                (
+                                    "Historical · " if g in ("Topics", "Today")
+                                    else "Design only · " if meta[k].get("design_only")
+                                    else ""
+                                ) + title(k),
                             )
                         ),
                     )
@@ -807,9 +837,9 @@ def listing():
 
 def keyref():
     out = banner(
-        "Input contract / proposed",
-        "Quick actions stay close.",
-        "Keep typing, editing, movement and interruption immediate. Move navigation and management under Space. Press one key at a time. The links below simulate the destination; they do not bind your browser’s keyboard.",
+        "Demi v0.1.1 / contextual commands",
+        "Find a key in context",
+        "Leave Insert first. Press Space, then one key at a time. The menu shows commands for the current view and target; muted entries are unavailable. Use ? for local controls. Browser links are examples, not key bindings.",
         [
             ("leader", "Open Space"),
             ("issues", "Space l · Issues"),
@@ -821,16 +851,16 @@ def keyref():
         "The big changes",
         "<b>v → Space v</b> toggles Quiet / All from the transcript or a focused Normal composer, not Insert. <b>m → Space c n</b> reads a fresh notice. <b>Space q</b> quits a clean TUI immediately; only a nonempty unsent local draft or the exact TUI-local ID needed to inspect an unsettled handoff/operation opens <b>Quit Demi?</b>. An empty New project composer, other active agents, or an attached Pi alone do not; <b>q quit TUI</b> accepts the warning. <b>Shift+Tab → Space c t</b> moves thinking changes out of focus travel. Tab and Shift+Tab now go forward and back where the current control allows.",
         "Artifacts move from <b>Space a</b> to <b>Space p a</b>. <b>Space a</b> opens Agent: <b>a</b> attaches/rejoins, <b>r</b> resumes, <b>p</b> parks, <b>w</b> wakes and <b>c</b> compacts immediately when eligible. Resume shows <b>r resume</b> only when it may release held input. External review moves from <b>Space e</b> to <b>Space p e</b>. <b>Space g, then n</b> creates a director from the switcher. Tree <b>r/p/w/c</b> likewise acts immediately on eligible members of the addressed registered branch; only a Resume that may release held input needs an explicit review. <b>Space p s</b> immediately sets aside the exact project. No shifted twins.",
-        "These are proposed replacements, not hidden aliases. Keep Ctrl and Alt where they save time, including on Termius. Direct means immediate <em>in the owning context</em>, not a key that overrides every modal.",
+        "These are current bindings, not aliases for the retired keys. Direct means immediate <em>in the owning context</em>, not a key that overrides every dialog.",
     )
     out += rule(
         "Stash and restore without a panel",
-        "In Normal, <b>Space c s</b> works on the current chat or topic immediately, just like <b>Alt+Shift+S</b> or <b>Alt+Ctrl+S</b>. No Enter is needed. A draft goes into an empty stash; a stashed draft returns to an empty editor. If both hold text, both are kept. Pending or uncertain sends are left alone.",
+        "In Normal, <b>Space c s</b> works on the exact chat or writable discussion immediately, like <b>Alt+Shift+S</b> or <b>Alt+Ctrl+S</b> in the composer. Restore only into an empty editor; if both hold text, both stay. Pending and uncertain sends are left alone. New project stashes its launch and repository choices with its own draft. Drafts and stashes are TUI-local; opening another chat never redirects them.",
     )
     out += rule(
         "Routine chords act immediately; keep only real consequence reviews",
         "A complete action chord runs the named command on its exact current target without another menu or acceptance key. A clean <b>Space q</b>, <b>Space p s</b>, and eligible Agent/Tree Resume, Park, Wake and Compact do not open confirmation screens. Attach/rejoin goes straight to the existing host handoff progress. If Quit would lose a local draft or check ID, show the named loss and require <b>q quit TUI</b>. If Resume may release held input, show only the exact selected/eligible target(s) whose input may be released and require <b>r resume</b>; never include skipped members or submit text to them.",
-        "Keep each command bound to the exact focused target and registered Tree branch. Demi rechecks exact branch membership and displayed eligibility when the menu action is chosen and again before dispatch; a stale scope cannot apply. The daemon keeps its own command-specific guards. Park, Wake, Compact, and Attach are not reviews. Preserve progress/receipt reporting and any actual wait, but never insert a paint pause between chord letters.",
+        "Commands use the exact focused target or registered Tree branch, not a name match. Demi rechecks branch membership and displayed eligibility before dispatch. Park, Wake, Compact and Attach are not reviews. For a handler toggle, the scoped action must be visible before pressing h; there is no timed delay or repeat-letter acceptance for a clean toggle.",
         "Retain explicit acceptance for Kill, each Delete choice, Tree Interrupt, a Take over that reviews an actual open request, Inbox answers, explicit send/retry, and other extension-owned effects. A clean Space p h handler toggle executes directly. A painted consequence review still requires its displayed fresh accept key, rejects enhanced Repeat events, and is invalidated by target/selection/eligibility drift. Legacy byte-only terminals cannot always distinguish held-key raw bytes from fast taps; document that limit without imposing a timed pause. Enter stays navigation or selection where advertised; do not alias controls.",
     )
     out += '<h3 class="sub">Direct and local</h3><div class="list">'
@@ -880,17 +910,39 @@ def keyref():
         (
             "New lightweight project",
             [
-                ("Space n", "Open a local draft from General", "newproject"),
-                ("n", "Open a local draft at top of Desk", "newproject"),
-                ("Enter", "Explicitly submit the first prompt", "startreceipt"),
-                ("Enter", "Check the same unconfirmed operation", "startunconfirmed"),
+                ("Space n", "Open a local draft from General", "blankproject"),
+                ("n", "Open a local draft at top of Desk", "blankproject"),
+                ("/repo · Space c r", "Choose an implementation source in this draft", "repofield"),
+                ("Enter", "Send the first nonblank prompt when offered", "newproject"),
+                ("Enter check status", "Read the same unconfirmed start", "startunconfirmed"),
             ],
         ),
         (
-            "Regular project discussion",
+            "General · new conversation, same director",
             [
-                ("Space p n", "Start from a regular project Overview or its exact project chat", "newtopic"),
-                ("Space p r", "Rename a project-origin discussion", "topic2"),
+                ("/new · Enter", "Open the named consequence review in General", "freshreview"),
+                ("Enter", "Start fresh after the review is visible", "freshdone"),
+                ("Esc", "Cancel and keep the /new draft", "freshdraft"),
+            ],
+        ),
+        (
+            "Project Overview & discussions",
+            [
+                ("Enter", "From Desk project row: open Overview", "project"),
+                ("Enter", "Open the selected row in Overview", "implementation"),
+                ("Space p n", "New discussion · regular project only", "newtopic"),
+                ("Space p r", "Rename the selected writable discussion", "renamediscussion"),
+                ("Space p r", "Rename the lightweight project", "renameproject"),
+                ("Space p c", "Check handler or exact transfer receipt", "check"),
+                ("Space p s", "Set aside the scoped project if eligible", "xhidden"),
+            ],
+        ),
+        (
+            "From the exact implementation worker chat",
+            [
+                ("Space p w", "Read Workspace details", "workspace"),
+                ("Space p e", "Open external review when eligible", "review"),
+                ("Space p a", "List this chat’s artifact subtree", "artifacts"),
             ],
         ),
         (
@@ -941,8 +993,10 @@ def keyref():
         "What owns a key?",
         "The frontmost dialog or panel goes first. In Insert, Select, an unfinished editor command or a text answer, Space is local. In a picker, Tab completes. In the issue reader, Tab traverses reminders. In a panel, Space applies only the offered toggle on the visible row; Enter in its filter just enters the list. A cancellable job can offer c. No leader competes for these keystrokes.",
         "Space starts at a fresh Normal boundary: on the transcript, in a focused Normal composer for supported commands such as Space v, or from a non-editing list with no local Space action. While open, show the prefix, scope and available next keys. No timeout during reading. Backspace goes up one level, Esc cancels the whole prefix, and an unknown key stays in the menu. Abort on target drift.",
-        "Local accelerators stay local: n creates a peer director in Directors and opens New project at the top of Desk; Space n opens the same local draft from General. Only explicit Enter submits the first prompt. Space p n from a regular project's Overview or exact chat starts its project-origin discussion. A lightweight lead already has its owner-held discussion chat and must not create or send a second director topic. Existing director-origin records are read-only history. In a lightweight Overview, Enter opens the exact implementation worker chat; only then use Space p w/e for that worker. A highlighted row alone does not retarget a command. The only keyboard route to change project handling is Space p h; its action is Take over or Hand back according to current authority. A clean toggle executes directly; only Take over with an actual open request shows a review. Read-only lists keep their refresh and back keys; offer only valid leader actions there.",
-        "In Inbox, ↑↓ selects, PgUp/PgDn scroll the question, [ and ] change non-text requests, and Alt+←/→ works across forms. Ordinary booleans may keep y/n; permissions require a visible deliberate choice. Ctrl+x declines. Esc backs out one layer; a provider-defined custom answer that declines on Esc must say so.",
+        "Local n opens director creation from Directors and a New project draft from the top-level Desk. In the Desk, ←/→ folds or expands the registered branch; Enter opens the selected row, and a project row opens Overview. Overview shows the project and handler without a second toolbar: ? lists row navigation; Space p lists scoped commands. Open the exact implementation chat before using Space p w/e for that worker. Highlighting does not address the worker. A read-only list does not give commands access to a hidden chat.",
+        "Space p n opens a local draft on a regular project, not on a lightweight lead. Existing director-origin discussions are read only. Space p h toggles handling; only Take over with an actual open request shows a review. Space p c reads current handling and evidence for a retained transfer; it never repeats an operation.",
+        "In Inbox, ↑↓ selects, PgUp/PgDn scroll the question, [ and ] change non-text requests, and Alt+←/→ works across forms. Ordinary booleans may keep y/n; permissions require a visible deliberate choice. Ctrl+x declines. Esc backs out one layer; a provider-defined custom answer that declines on Esc must say so. Leave Inbox before using Project commands.",
+        "A blank chat send reports <b>Message is empty</b>; a blank New project prompt does nothing. Separately, assistant Markdown that renders no content adds no heading, spacer, selectable text or hit target to chat in Quiet or All. A streaming reply becomes visible once it has renderable content.",
     )
     return out
 
@@ -994,9 +1048,8 @@ def issueGuide():
         + "</div>"
     )
     out += rule(
-        "Why it felt jarring",
-        "The current reader changes the selected index on d but requires explicit navigation to dismiss again. It mixes movement, scrolling, issue text and connection failure in one body. There is no whole-body yank shortcut.",
-        "Keep the header, three-row list window, body origin, status and controls fixed. Highlight by stable attempt ID, not by title or visual row. When there are more than three entries, scroll the window with the selection. A short body does not shift the action targets.",
+        "One selected reminder",
+        "The selected diagnostic is already open. A new issue does not steal selection; the list tracks the exact attempt. Dismiss advances directly, and y yanks the full body. The connection status is separate from the reminder list.",
     )
     out += rule(
         "Tab through",
@@ -1006,7 +1059,7 @@ def issueGuide():
     out += rule(
         "d · dismiss",
         "Remove this local reminder only. Prefer its successor; wrap to the first remaining item if the last one was selected. Immediately show the next body at the top. Do not auto-retry, mark the work resolved, clear unrelated issues or fold the transcript. Offer u to undo the last dismissal in the reader.",
-        "Ignore reported repeats. Require the new ID to be painted before accepting another d. Where releases exist, require release. For legacy key streams, suppress rapid repeat bursts and keep undo available; identical byte streams cannot perfectly distinguish a hold from fast taps. Test on Termius before settling timing. No navigation key should be needed to re-arm dismissal.",
+        "Another d requires a freshly painted target. Key-repeat events are ignored. Let go before tapping again; on terminals without releases, wait a second after the last key event. Navigation is not needed to re-arm dismissal.",
     )
     out += rule(
         "y · full error body",
@@ -1015,16 +1068,16 @@ def issueGuide():
     )
     out += rule(
         "What counts?",
-        "Check means the outcome is unknown: verify first. Issue means a definite failure or refusal. Keep both after a transient banner expires, but make their lifetime explicit: this TUI, not a cross-device incident database. A fresh notice remains reachable separately at Space c n.",
+        "Check means an outcome is unknown: verify first. Issues also keep actionable refusals, failures and notices whose banner was clipped; not every transient notice becomes an issue. These reminders are local to this TUI, not a cross-device log. Space c n reads the fresh notice snapshot frozen when Space opens. It cannot pick up a replacement notice halfway through the chord.",
     )
     return out
 
 
 def design():
     out = banner(
-        "Demi / interaction contract",
-        "One director. A visible handoff.",
-        "This is the consolidated Project Desk proposal. Working chat, key menus, recovery, extension controls and current TUI comparisons all live here. The earlier alternatives are not competing designs.",
+        "Demi / design rationale",
+        "Keep the recipient and the next action visible",
+        "Design principles behind the examples, not a complete runtime specification. The build plan is design-only; the annotated illustrations and key reference explain shipped behavior.",
         [
             ("general", "Start in General"),
             ("xbusy", "Active chat"),
@@ -1051,7 +1104,7 @@ def design():
         "01 · The terminal",
         "<b>Rosé Pine Dawn.</b> Warm paper, ink, pine for active actions, violet for secondary state, rose for the owner, red for problems. Keep monochrome cues: labels, checks, carets and reverse video. A gray gutter identifies the addressed agent’s own output. Verified child messages keep attribution and a distinct gutter.",
         '<span class="legend">' + legend + "</span>",
-        "Request IosevkaCustom Nerd Font Mono Extended and fall back to the local mono family. No decorative mobile gutters. Measure terminal cells, not device pixels. These previews use Ratatui buffers; browser font metrics still vary.",
+        "Request IosevkaCustom Nerd Font Mono Extended and fall back to the local mono family. No decorative mobile gutters. Measure terminal cells, not device pixels. Some illustrations draw on Ratatui buffers; browser font metrics still vary.",
     )
     out += rule(
         "02 · Address first",
@@ -1094,13 +1147,18 @@ def design():
     out += rule(
         "06 · New projects, project discussions & history",
         "From General, <b>Space n</b> opens a local unsent New project composer; <b>n</b> at the top of <b>Space w</b> opens the same draft. Opening saves nothing. Only the first explicit Enter submits the original prompt and creates an owner-held lead under the exact director, without a director turn or repository workspace. A creation receipt proves the lead exists, not that the initial prompt was delivered. An uncertain start can be checked only with the same exact opaque operation ID while its originating TUI still holds it; that read never resubmits. The local First prompt copy is read-only. No automatic rerun or conversion occurs. For held-input recovery, use Alt+Up when the exact project chat offers `Alt+↑ recover`; it returns text to that lead's draft without starting a writer or sending. After a lost response, **Check held recovery** reads only the original receipt: present returns text to the same draft; missing remains unknown. It never re-arms. **Recovered input** is latest committed returned text, read-only after TUI restart and not proof about a specific unresolved operation. No typed-ID flow exists.",
-        "Regular existing projects retain project-origin discussions via <b>Space p n</b> in Overview or the exact project chat. A lightweight lead's owner-held chat is its project discussion; it must not create or send a second director topic. Historical director-origin rows remain read-only; the retired create, rename and link captures below are preserved for reference, with their old controls disabled in this guide. For implementation, open the exact worker chat from the lightweight Overview using <b>Enter</b>, then use <b>Space p w</b> or <b>Space p e</b>. Highlighting alone does not retarget a command. "
+        "Regular existing projects retain project-origin discussions via <b>Space p n</b> in Overview or the exact project chat. A lightweight lead's owner-held chat is its project discussion. Historical director-origin rows stay read only; the retired create, rename and link illustrations are preserved without active controls. For implementation, open the exact worker chat from the lightweight Overview using <b>Enter</b>, then use <b>Space p w</b> or <b>Space p e</b>. Highlighting alone does not retarget a command. "
         + a("newproject", "Open New project →")
         + " · "
-        + a("directorzero", "Historical director-topic capture →"),
+        + a("directorzero", "Historical director-topic illustrations →"),
+        "Repository binding belongs to the unsent draft. <b>/repo</b>, the Repository row or <b>Space c r</b> in Normal opens its local source choice, not a message to Pi. The exact external checkout and owning JJ store are verified on creation and fenced during placement. A source is not a trust grant, authorization to implement, or a workspace. A direct worker uses that checkout, and nested placement stays within the verified store. A failed check does not substitute a checkout or start unbound. " + a("repofield", "Try the draft-local source field →"),
     )
     out += rule(
-        "07 · Five reference grids",
+        "07 · Publications follow their creator",
+        "The selected project or chat limits the list. The agent that actually published an artifact owns it and receives its feedback. A director can publish from General even when a worker prepared the staging files; a project list may not show that publication. Deleting the worker does not remove a director-owned artifact; /new preserves the director identity. Use <b>Review artifacts</b> in the owner guide for exact-creator lookup and removal. " + a("artifacts", "Read the artifact example →"),
+    )
+    out += rule(
+        "08 · Five reference grids",
         "Phone 54×28 matches the reported iPhone 15 Pro Termius session with the keyboard open. Tall 40×40 and Tight 40×22 are narrower stress tests; Compact 80×24 and Wide 120×24 cover desktop. These are fixtures, not hardcoded device breakpoints.",
         "Preserve the focused target, caret, draft, form answer, visibility and scroll anchor on resize. Recompute hit regions. Keep Ctrl and Alt shortcuts. The browser navigation, size buttons and action strips are only for this design review. They are not permanent terminal chrome.",
     )
@@ -1111,12 +1169,12 @@ def plan():
     out = banner(
         "Design only / implementation notes",
         "Build from the same interaction rules.",
-        "The approved direction is Project Desk with Answer Once. The following sequence is a plan, not a claim that these changes exist in the repository.",
+        "These design notes describe intended boundaries and useful test cases, not a release checklist or evidence that any particular proposal shipped.",
         [
             ("design", "Design language"),
             ("keymap", "Key reference"),
             ("triageguide", "Issue contract"),
-            ("nowdraft", "Current TUI"),
+            ("nowdraft", "Historical PTY comparison"),
         ],
     )
     out += rule(
@@ -1138,7 +1196,7 @@ def plan():
     out += rule(
         "4 · Coordination authority",
         "A prompt or display filter is not sufficient. Enforce versioned ownership in the daemon across push, wait, new messages, request answers and consequential branch operations. Owner provenance is not a lock. Admission must recheck identity, handler and revision.",
-        "Drain or reconcile already-admitted operations by ID. Keep current handler separate from a historical exact transfer receipt and relay status. If a relay blocks a handler change, honor the refusal and do not resend; Space p c is not a live Answer Once delivery monitor. An explicit director replacement terminalizes only its queued Answer Once as unconfirmed, retains the settled decision/record and never reroutes it; an attempting relay blocks replacement. Never replay a missing transfer, provider action or request answer. Continue unrelated branches.",
+        "Drain or reconcile already-admitted operations by ID. Keep current handler separate from a historical exact transfer receipt and relay status. If a relay blocks a handler change, honor the refusal and do not resend; do not treat handler status as an Answer Once delivery monitor. An explicit director replacement terminalizes only its queued Answer Once as unconfirmed, retains the settled decision/record and never reroutes it; an attempting relay blocks replacement. Never replay a missing transfer, provider action or request answer. Continue unrelated branches.",
     )
     out += rule(
         "5 · Operator workflows",
@@ -1147,8 +1205,9 @@ def plan():
     )
     out += rule(
         "Evidence & limits",
-        "Proposed terminal states are terminal-cell fixtures, including edited Ratatui TestBackend renders. Today compares real Demi PTY captures with offline scripted Pi; names, usage and sample projects are illustrative. The proposed Echo uses a locally generated animated PNG in the first few rule cells beside the activity label. Today captures remain static. Links model transitions, not a live dispatcher. No credential, network, clipboard or destructive operation is triggered by a mock.",
-        "Source anchors: README.md, docs/DESIGN.md §§3, 5, 8, 10, 12; docs/PANELS.md; docs/OPERATIONS.md; crates/demi-tui/src/app/{keys,help,message,issue_export,tree}.rs; crates/demi-tui/src/editor/DIVERGENCES.md. Implementation still needs contract, snapshot, PTY and real-device testing.",
+        "Current examples are terminal-cell illustrations, not new release captures. Today preserves older Demi PTY captures with offline scripted Pi. The animated PNG is a local illustration of Echo; older captures remain static. No provider, credential, clipboard or destructive action is exercised here.",
+        "Repository references: docs/guide.md (#find-an-action, #starting-fresh-in-general, #owner-led-projects, #project-discussions, #check-before-retrying, #native-extension-panels); docs/architecture.md (#architecture-boundary, #writer-and-session-lifecycle, #settlement-and-delivery, #project-discussions-and-cutoffs, #panel-producer-contract). Read these in the checkout; the static bundle is self-contained.",
+        "Code and test anchors: crates/demi-tui/src/app/{keys,help,message,fresh,desk}.rs, app/desk/{project_start,project_tests,compact_tests,topics}.rs, crates/demi-daemon/src/daemon/project_create.rs and crates/demi-it/tests/system/{fresh,project_conversations}.rs. These illustrations do not replace PTY and real-device testing.",
     )
     return out
 

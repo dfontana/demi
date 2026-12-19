@@ -49,7 +49,7 @@ mod emission_tests;
 mod push_tests;
 
 /// The excerpt of an owner's message that reached the session (a human
-/// client's send or steer, DESIGN §5 Push), which marks the run's result
+/// client's send or steer), which marks the run's result
 /// owner-prompted. Messages typed inside an attached Pi carry no origin.
 fn owner_prompt(event: &AgentEvent) -> Option<String> {
     let AgentEvent::Update(SessionUpdate::UserMessageChunk(chunk)) = event else {

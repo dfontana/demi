@@ -1,4 +1,4 @@
-//! Agent records and spawn requests (DESIGN §5, §6).
+//! Agent records and spawn requests.
 
 use crate::delivery::TurnStatus;
 use crate::event::{QueuedMessage, WidgetPlacement};
@@ -263,7 +263,7 @@ pub enum WorkspaceReq {
     },
 }
 
-/// MCP server selection (DESIGN §10). Resolution: dispatch, then the
+/// MCP server selection. Resolution: dispatch, then the
 /// caller's selection, then config, then `Inherit` (owner, default J).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "names", rename_all = "snake_case")]

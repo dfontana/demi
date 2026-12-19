@@ -525,7 +525,7 @@ function exactAgentId(value: string): string {
   return value.toUpperCase();
 }
 
-/** The daemon's name-or-id-prefix resolution (DESIGN §5). */
+/** The daemon's name-or-id-prefix resolution. */
 function resolveAgent(client: BridgeClient, value: string, signal?: AbortSignal, deadline?: number): Promise<AgentRow> {
   return client.callWith(method.AGENTS_RESOLVE, { agent: value }, { signal, deadline });
 }

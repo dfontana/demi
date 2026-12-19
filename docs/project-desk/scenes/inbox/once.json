@@ -1,7 +1,7 @@
 {
   "title": "Answer accepted",
   "caption": "The same Q17 closes everywhere. Demi can now update Beacon. No duplicate message or handback is needed.",
-  "note": "Demi receives the confirmed decision once, not a replay of the discussion or a new request to repeat it. This grants no release authority.",
+  "note": "The exact request is closed. The queued director relay is separate from the decision receipt: accepted is not proof the relay was delivered. Answer Once changes no handler or release authority.",
   "pair": "",
   "actions": [
     [

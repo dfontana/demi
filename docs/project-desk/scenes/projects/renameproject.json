@@ -1,14 +1,9 @@
 {
   "title": "Rename project",
   "caption": "Rename the label without changing Atlas’s identity, session or handler.",
-  "note": "Use r on the top-level Desk project row or Space p r in its Overview. If another client has renamed it, reopen the form and review the current name.",
+  "note": "Use r on the top-level Desk project row or Space p r in its Overview. After a matching rename receipt, Demi returns to the originating view with the new label. If another client renamed it, reopen the form and review the current name. This illustration ends before submission.",
   "pair": "",
   "actions": [
-    [
-      "Enter",
-      "Save and return to Desk",
-      "desk"
-    ],
     [
       "Esc Esc",
       "Cancel",

@@ -1,4 +1,4 @@
-//! Owned cache scopes (`DEMI_CACHE_DIR`, DESIGN §4).
+//! Owned cache scopes (`DEMI_CACHE_DIR`).
 //!
 //! Managed generated data lives under the versioned `cache/scopes/v1` namespace.
 

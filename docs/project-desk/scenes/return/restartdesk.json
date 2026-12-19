@@ -1,7 +1,7 @@
 {
   "title": "Fresh TUI",
   "caption": "Do not promise restoration of local-only data after a process exits. A new TUI is not evidence that an uncertain action failed.",
-  "note": "Restore durable preferences, transcript folds and ownership separately from local drafts and notices. No automatic replay or resumption.",
+  "note": "A new TUI does not restore local drafts, stashes, notices or ephemeral operation checks. Saved history, folds and authority are separate. No automatic replay or resumption.",
   "pair": "",
   "actions": [
     [

@@ -1,4 +1,4 @@
-//! Harness adapters (DESIGN §6). Only this crate knows harness wire formats;
+//! Harness adapters. Only this crate knows harness wire formats;
 //! everything it emits is `demi-protocol` vocabulary. demid drives every
 //! harness through `driver::{Harness, Driver}`.
 

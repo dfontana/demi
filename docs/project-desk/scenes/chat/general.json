@@ -1,7 +1,7 @@
 {
   "title": "General",
   "caption": "Your question and the director’s reply stay together. Two projects changed. One decision needs you. Neither steals the line above your draft.",
-  "note": "General is your conversation with the director. Open a project discussion or check the active workers without taking control. Esc leaves the editor before Space opens the menu.",
+  "note": "General is the addressed director’s conversation. Esc leaves Insert before Space opens the leader; other chats never inherit this local draft. /new starts a fresh conversation only after review; Space n is New project instead.",
   "pair": "nowdraft",
   "actions": [
     [
@@ -16,8 +16,8 @@
     ],
     [
       "Esc · Space n",
-      "New project",
-      "newproject"
+      "Blank New project draft",
+      "blankproject"
     ],
     [
       "Esc · Space u",
@@ -48,6 +48,16 @@
       "Example",
       "Long names",
       "names"
+    ],
+    [
+      "Example",
+      "Type /new in General",
+      "freshdraft"
+    ],
+    [
+      "Example",
+      "What happens on an empty send",
+      "emptymessage"
     ]
   ],
   "screens": {

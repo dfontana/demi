@@ -1,4 +1,4 @@
-//! Coalesces live updates into transcript entries (DESIGN §7): streamed
+//! Coalesces live updates into transcript entries: streamed
 //! chunks merge by message id, tool calls absorb their updates, compactions
 //! keep their latest state. The renderer draws only the entries.
 

@@ -40,7 +40,7 @@ fn incompatible_daemon_is_not_reported_offline_or_a_reason_to_restart() {
     assert!(!out.status.success() && out.stdout.is_empty());
     let error = String::from_utf8(out.stderr).unwrap();
     assert!(
-        error.contains("matching client") && error.contains("docs/OPERATIONS.md"),
+        error.contains("matching client") && error.contains("docs/guide.md"),
         "{error}"
     );
     assert!(!error.contains("not running") && !error.contains("daemon restart"));

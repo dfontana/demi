@@ -1,7 +1,7 @@
 {
   "title": "Compact tree",
-  "caption": "Space t c applies Compact immediately to eligible members of the exact registered branch. This receipt example shows applied and skipped targets; Demi rechecks exact branch membership and displayed eligibility at menu admission and before dispatch.",
-  "note": "The displayed result is bounded to the addressed anchor and registered descendants. It does not include workspace neighbors or send held input. Preserve partial outcome and skip reporting.",
+  "caption": "Design diagram of a Compact result, not another review screen.",
+  "note": "Space t c immediately compacts eligible idle members. There is no second c accept key.",
   "pair": "",
   "actions": [
     [
@@ -169,5 +169,6 @@
       "{pine-bold}Compact result · Esc tree",
       "{muted}Esc back"
     ]
-  }
+  },
+  "design_only": true
 }

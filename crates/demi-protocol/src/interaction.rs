@@ -1,4 +1,4 @@
-//! Inbox requests (DESIGN §7, §11).
+//! Inbox requests.
 //!
 //! Permission prompts are ACP `session/request_permission`; every other
 //! question (Pi select/confirm/input/editor dialogs, Claude AskUserQuestion,

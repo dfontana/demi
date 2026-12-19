@@ -1,30 +1,26 @@
 {
   "title": "Project created",
-  "caption": "A matching receipt identifies Atlas. It does not prove the lead has answered.",
-  "note": "Normally Demi opens the verified owner-held lead. This is the saved receipt view if you left the composer. Done dismisses the receipt, not the project.",
-  "pair": "",
+  "caption": "A matching receipt identifies Atlas, not whether the first prompt reached its writer. Check the actual lead chat and held input before sending again.",
+  "note": "Normally Demi opens the verified owner-held lead. This is the saved receipt view; the editor no longer holds the submitted text. Done closes the receipt and returns to the local draft, keeping any stash. First prompt is a separate read-only copy, not a delivery receipt.",
   "actions": [
     [
       "Enter",
-      "Open Atlas",
+      "Open verified lead chat",
       "lightlead"
     ],
     [
       "d",
-      "Done",
-      "desk"
+      "Dismiss receipt · keep any stash",
+      "blankproject"
     ]
   ],
   "screens": {
     "54": [
       "{pine-bold}New project{}                                   {muted}Esc back{}",
-      "{line}──────────────────────────────────────────────────────{}",
-      "Under Demi",
-      "{muted}Created · check chat for first prompt{}",
-      "{line}──────────────────────────────────────────────────────{}",
-      "",
-      "Atlas",
-      "How do we change a CSV header safely?",
+      "{muted}Project details",
+      "{muted}Under Demi",
+      "{muted}Created · check chat for first prompt",
+      "{pine-bold}Repository · {}/work/atlas",
       "",
       "",
       "",
@@ -43,18 +39,18 @@
       "",
       "",
       "",
-      "{muted}Read only{}",
-      "{pine-bold}Enter open project  d done{}"
+      "",
+      "{line}──────────────────────────────────────────────────────",
+      "",
+      "",
+      "{pine-bold:lightlead}Enter{} open project  {pine-bold:blankproject}d{} done"
     ],
     "p": [
       "{pine-bold}New project{}                     {muted}Esc back{}",
-      "{line}────────────────────────────────────────{}",
-      "Under Demi",
-      "{muted}Created · check chat for first prompt{}",
-      "{line}────────────────────────────────────────{}",
-      "",
-      "Atlas",
-      "How do we change a CSV header safely?",
+      "{muted}Project details",
+      "{muted}Under Demi",
+      "{muted}Created · check chat for first prompt",
+      "{pine-bold}Repository · {}/work/atlas",
       "",
       "",
       "",
@@ -85,18 +81,18 @@
       "",
       "",
       "",
-      "{muted}Read only{}",
-      "{pine-bold}Enter open project  d done{}"
+      "",
+      "{line}────────────────────────────────────────",
+      "",
+      "",
+      "{pine-bold:lightlead}Enter{} open project  {pine-bold:blankproject}d{} done"
     ],
     "k": [
       "{pine-bold}New project{}                     {muted}Esc back{}",
-      "{line}────────────────────────────────────────{}",
-      "Under Demi",
-      "{muted}Created · check chat for first prompt{}",
-      "{line}────────────────────────────────────────{}",
-      "",
-      "Atlas",
-      "How do we change a CSV header safely?",
+      "{muted}Project details",
+      "{muted}Under Demi",
+      "{muted}Created · check chat for first prompt",
+      "{pine-bold}Repository · {}/work/atlas",
       "",
       "",
       "",
@@ -109,18 +105,18 @@
       "",
       "",
       "",
-      "{muted}Read only{}",
-      "{pine-bold}Enter open project  d done{}"
+      "",
+      "{line}────────────────────────────────────────",
+      "",
+      "",
+      "{pine-bold:lightlead}Enter{} open project  {pine-bold:blankproject}d{} done"
     ],
     "80": [
       "{pine-bold}New project{}                                                             {muted}Esc back{}",
-      "{line}────────────────────────────────────────────────────────────────────────────────{}",
-      "Under Demi",
-      "{muted}Created · check chat for first prompt{}",
-      "{line}────────────────────────────────────────────────────────────────────────────────{}",
-      "",
-      "Atlas",
-      "How do we change a CSV header safely?",
+      "{muted}Project details",
+      "{muted}Under Demi",
+      "{muted}Created · check chat for first prompt",
+      "{pine-bold}Repository · {}/work/atlas",
       "",
       "",
       "",
@@ -135,18 +131,18 @@
       "",
       "",
       "",
-      "{muted}Read only{}",
-      "{pine-bold}Enter open project  d done{}"
+      "",
+      "{line}────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "",
+      "{pine-bold:lightlead}Enter{} open project  {pine-bold:blankproject}d{} done"
     ],
     "120": [
       "{pine-bold}New project{}                                                                                                     {muted}Esc back{}",
-      "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────{}",
-      "Under Demi",
-      "{muted}Created · check chat for first prompt{}",
-      "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────{}",
-      "",
-      "Atlas",
-      "How do we change a CSV header safely?",
+      "{muted}Project details",
+      "{muted}Under Demi",
+      "{muted}Created · check chat for first prompt",
+      "{pine-bold}Repository · {}/work/atlas",
       "",
       "",
       "",
@@ -161,8 +157,12 @@
       "",
       "",
       "",
-      "{muted}Read only{}",
-      "{pine-bold}Enter open project  d done{}"
+      "",
+      "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "",
+      "",
+      "{pine-bold:lightlead}Enter{} open project  {pine-bold:blankproject}d{} done"
     ]
-  }
+  },
+  "pair": ""
 }

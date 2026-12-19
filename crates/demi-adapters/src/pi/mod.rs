@@ -1,4 +1,4 @@
-//! Pi RPC adapter (`pi --mode rpc`). Facts: REFERENCE › Pi RPC; S3.
+//! Pi RPC adapter (`pi --mode rpc`). See `docs/architecture.md#pi-and-normalized-transcripts`.
 
 mod bridge;
 mod codec;
@@ -8,7 +8,7 @@ mod hydrate;
 mod text;
 mod wire;
 
-/// How diagnostics name demid's 8 MiB framing cap (DESIGN §4).
+/// How diagnostics name demid's 8 MiB framing cap.
 const RECORD_CAP_LABEL: &str = "8 MiB";
 
 pub use hydrate::{entry_tail, hydrate_entries};

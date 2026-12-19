@@ -3740,7 +3740,7 @@
       ]
     },
     "ResolveParams": {
-      "description": "`agents.resolve`: an agent by exact name, else by a unique id prefix\n(case-insensitive). Names are unique; a prefix matching several agents is\nrefused (DESIGN §5).",
+      "description": "`agents.resolve`: an agent by exact name, else by a unique id prefix\n(case-insensitive). Names are unique; a prefix matching several agents is\nrefused.",
       "type": "object",
       "properties": {
         "agent": {
@@ -3924,7 +3924,7 @@
       ]
     },
     "McpSel": {
-      "description": "MCP server selection (DESIGN §10). Resolution: dispatch, then the\ncaller's selection, then config, then `Inherit` (owner, default J).",
+      "description": "MCP server selection. Resolution: dispatch, then the\ncaller's selection, then config, then `Inherit` (owner, default J).",
       "oneOf": [
         {
           "type": "object",
@@ -4134,7 +4134,7 @@
       ]
     },
     "Delivery": {
-      "description": "One settled turn projected with its current route. Rendered to the parent as\n`<agent-result id=\"<workerId>\" name=\"<workerName>\" turn=\"<turn>\" status=\"<status>\">`,\nplus `prompted_by=\"owner\" prompt=\"<excerpt>\"` for an owner-prompted turn,\nthen the text on its own lines and `</agent-result>` (DESIGN §5 Push).\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
+      "description": "One settled turn projected with its current route. Rendered to the parent as\n`<agent-result id=\"<workerId>\" name=\"<workerName>\" turn=\"<turn>\" status=\"<status>\">`,\nplus `prompted_by=\"owner\" prompt=\"<excerpt>\"` for an owner-prompted turn,\nthen the text on its own lines and `</agent-result>`.\nDelivery is at least once: a parent can see the same `id` and `turn` twice.",
       "type": "object",
       "properties": {
         "id": {

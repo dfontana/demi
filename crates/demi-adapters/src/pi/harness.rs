@@ -1,4 +1,4 @@
-//! Launching and driving `pi --mode rpc` (REFERENCE › Pi RPC).
+//! Launching and driving `pi --mode rpc`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -303,7 +303,7 @@ impl Harness for PiHarness {
                 argv.extend(["--tools".into(), tools_with_bridge(tools, l.role)]);
             }
             // `--tools -name` only removes Pi's built-in tools; `--exclude-tools`
-            // also removes extension tools (Pi 1.4.0, REFERENCE).
+            // also removes extension tools (Pi 1.4.0).
             if !l.exclude_tools.is_empty() {
                 argv.extend(["--exclude-tools".into(), l.exclude_tools.join(",")]);
             }

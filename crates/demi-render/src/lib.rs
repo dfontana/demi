@@ -1,5 +1,5 @@
-//! `demi-render`: normalized transcript entries to ratatui lines (DESIGN
-//! §12), from pinned crates only (S5b; no vendored code). Markdown:
+//! `demi-render`: normalized transcript entries to ratatui lines,
+//! from pinned crates only (S5b; no vendored code). Markdown:
 //! tui-markdown; highlighting: syntect's pure-Rust `fancy` engine +
 //! two-face (owner); diffs: similar; Mermaid: merman (ASCII, or PNG
 //! for kitty graphics); images: kitty Unicode placeholders. Everything else

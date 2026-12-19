@@ -501,7 +501,7 @@ impl Registry {
             ) {
                 return Err(format!(
                     "incompatible registry schema {} at {} (supported {SCHEMA_VERSION}, {}, {}, {}, {}, {}, {}); \
-                     no automatic migration or reset. See docs/OPERATIONS.md before switching versions",
+                     no automatic migration or reset. See docs/guide.md before switching versions",
                     version.as_deref().unwrap_or("unknown"),
                     path.display(),
                     authority::SCHEMA_VERSION,
@@ -580,7 +580,7 @@ impl Registry {
             // fresh one. Refuse before creating any dependent views or indexes.
             conn.prepare("SELECT source_root_id, source_parent_id FROM turn_results LIMIT 0")
                 .map_err(ctx(
-                    "incompatible registry schema: missing turn identity; see docs/OPERATIONS.md",
+                    "incompatible registry schema: missing turn identity; see docs/guide.md",
                 ))?;
             rotation_schema = matches!(
                 version.as_deref(),

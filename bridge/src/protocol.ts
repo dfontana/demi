@@ -1622,7 +1622,7 @@ export interface AgentDetail {
 /**
  * `agents.resolve`: an agent by exact name, else by a unique id prefix
  * (case-insensitive). Names are unique; a prefix matching several agents is
- * refused (DESIGN §5).
+ * refused.
  */
 export interface ResolveParams {
   agent: string;
@@ -1668,7 +1668,7 @@ export type WorkspaceReq =
   };
 
 /**
- * MCP server selection (DESIGN §10). Resolution: dispatch, then the
+ * MCP server selection. Resolution: dispatch, then the
  * caller's selection, then config, then `Inherit` (owner, default J).
  */
 export type McpSel =
@@ -1755,7 +1755,7 @@ export interface WaitResult {
  * One settled turn projected with its current route. Rendered to the parent as
  * `<agent-result id="<workerId>" name="<workerName>" turn="<turn>" status="<status>">`,
  * plus `prompted_by="owner" prompt="<excerpt>"` for an owner-prompted turn,
- * then the text on its own lines and `</agent-result>` (DESIGN §5 Push).
+ * then the text on its own lines and `</agent-result>`.
  * Delivery is at least once: a parent can see the same `id` and `turn` twice.
  */
 export interface Delivery {

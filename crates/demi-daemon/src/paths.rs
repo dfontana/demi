@@ -1,4 +1,4 @@
-//! Where demid keeps things (DESIGN §4 Filesystem). XDG paths on both OSes,
+//! Where demid keeps things. XDG paths on both OSes,
 //! never `~/Library`; one short runtime directory for sockets.
 
 use std::fs::{self, DirBuilder};

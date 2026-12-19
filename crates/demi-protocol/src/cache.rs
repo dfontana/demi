@@ -1,4 +1,4 @@
-//! Owner-facing cache inventory and pruning API (DESIGN §4).
+//! Owner-facing cache inventory and pruning API.
 
 use std::path::PathBuf;
 

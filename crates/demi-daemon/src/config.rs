@@ -152,7 +152,7 @@ pub enum DefaultWorkspace {
 }
 
 /// `[defaults]`: launch fields used when neither the dispatch nor the
-/// caller's persisted spec selects them (DESIGN §10).
+/// caller's persisted spec selects them.
 #[derive(Debug, Clone, Default)]
 pub struct Defaults {
     pub model: Option<String>,
@@ -177,8 +177,7 @@ pub(crate) struct Settings {
     pub artifacts: Option<ArtifactsConfig>,
 }
 
-/// `[director]`: settings specific to director roots, not worker agents
-/// (DESIGN §10).
+/// `[director]`: settings specific to director roots, not worker agents.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 // Preserve the config diagnostic for a non-table director value.
 #[serde(default, deny_unknown_fields, expecting = "struct RawDirector")]
@@ -517,7 +516,7 @@ fn parse_harness(value: &str) -> Result<HarnessId> {
 }
 
 /// `[launch] env` and `[repos."<abs path>"] env`: extra environment for
-/// every agent launch, as templates over the launch's places (DESIGN §10).
+/// every agent launch, as templates over the launch's places.
 /// Read once at demid start; unlike `[limits]` it is not hot-reloaded, so an
 /// edit applies after a demid restart.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

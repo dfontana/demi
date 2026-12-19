@@ -1,17 +1,17 @@
 {
   "title": "Hand back applied",
   "caption": "The exact Space p h toggle returns Atlas to Demi immediately when no request or transfer blocker is present. Check current authority separately from its receipt.",
-  "note": "No note, decision disclosure, transcript replay or director prompt is sent. The current conversation and workspace stay in place.",
+  "note": "No note, decision disclosure, transcript replay or director prompt is sent. The agreement changes project coordination only; it does not switch chats or grant/revoke a writer lease.",
   "pair": "",
   "actions": [
     [
       "Space p c",
-      "Check transfer",
-      "check"
+      "Read current authority and exact evidence",
+      "handlerstatus"
     ],
     [
-      "Esc",
-      "Back to overview",
+      "Example",
+      "Return to the Overview example",
       "implementation"
     ]
   ],
@@ -24,7 +24,7 @@
       "{line}───────────────────────────────────────{}  {pine-bold}Demi handling{}",
       "{pine-bold}Hand back applied{}",
       "Project: Atlas",
-      "Transfer receipt",
+      "{muted}This is a result illustration.",
       "Current handler: Demi",
       "",
       "{muted}No note or prompt{}",
@@ -44,7 +44,7 @@
       "",
       "",
       "",
-      "{pine-bold:check}Space p c Check transfer{} · {muted}Esc overview{}"
+      "{pine-bold:handlerstatus}Space p c Handler status"
     ],
     "p": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                  {iris-bold:all}Quiet{}",
@@ -54,7 +54,7 @@
       "{line}─────────────────────────{}  {pine-bold}Demi handling{}",
       "{pine-bold}Hand back applied{}",
       "Project: Atlas",
-      "Transfer receipt",
+      "{muted}This is a result illustration.",
       "Current handler: Demi",
       "",
       "{muted}No note or prompt{}",
@@ -86,7 +86,7 @@
       "",
       "",
       "",
-      "{pine-bold:check}Space p c Check transfer{} · {muted}Esc overview{}"
+      "{pine-bold:handlerstatus}Space p c Handler status"
     ],
     "k": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                  {iris-bold:all}Quiet{}",
@@ -96,7 +96,7 @@
       "{line}─────────────────────────{}  {pine-bold}Demi handling{}",
       "{pine-bold}Hand back applied{}",
       "Project: Atlas",
-      "Transfer receipt",
+      "{muted}This is a result illustration.",
       "Current handler: Demi",
       "",
       "{muted}No note or prompt{}",
@@ -110,7 +110,7 @@
       "",
       "",
       "",
-      "{pine-bold:check}Space p c Check transfer{} · {muted}Esc overview{}"
+      "{pine-bold:handlerstatus}Space p c Handler status"
     ],
     "80": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                                                          {iris-bold:all}Quiet{}",
@@ -120,7 +120,7 @@
       "{line}─────────────────────────────────────────────────────────────────{}  {pine-bold}Demi handling{}",
       "{pine-bold}Hand back applied{}",
       "Project: Atlas",
-      "Transfer receipt",
+      "{muted}This is a result illustration.",
       "Current handler: Demi",
       "",
       "{muted}No note or prompt{}",
@@ -136,7 +136,7 @@
       "",
       "",
       "",
-      "{pine-bold:check}Space p c Check transfer{} · {muted}Esc overview{}"
+      "{pine-bold:handlerstatus}Space p c Handler status"
     ],
     "120": [
       "{rose-bold-rev:roots} Demi ▾ {}  {pine-bold:desk}Atlas ▾{}                                                                                                  {iris-bold:all}Quiet{}",
@@ -146,7 +146,7 @@
       "{line}─────────────────────────────────────────────────────────────────────────────────────────────────────────{}  {pine-bold}Demi handling{}",
       "{pine-bold}Hand back applied{}",
       "Project: Atlas",
-      "Transfer receipt",
+      "{muted}This is a result illustration.",
       "Current handler: Demi",
       "",
       "{muted}No note or prompt{}",
@@ -162,7 +162,7 @@
       "",
       "",
       "",
-      "{pine-bold:check}Space p c Check transfer{} · {muted}Esc overview{}"
+      "{pine-bold:handlerstatus}Space p c Handler status"
     ]
   }
 }

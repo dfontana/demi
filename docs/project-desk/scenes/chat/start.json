@@ -1,7 +1,7 @@
 {
   "title": "Give Demi a brief",
-  "caption": "Start in General, not a setup wizard. State the outcome once. Demi dispatches the leads and reports the plan.",
-  "note": "The brief sets the scope of work. A project is a named lead branch, not the directory name. This does not grant permission to publish.",
+  "caption": "Design-only conversation brief.",
+  "note": "Normal General does not show a task wizard or this introductory checklist. Type an ordinary prompt in the live composer.",
   "pair": "",
   "actions": [
     [
@@ -179,5 +179,6 @@
       "Tell me when the preview is ready.{ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}                                                                                 {pine-bold:xmcp}MCP 2 on"
     ]
-  }
+  },
+  "design_only": true
 }

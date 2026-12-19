@@ -1,32 +1,27 @@
 {
   "title": "Choose a project",
   "caption": "General has no implicit lead. If an action needs a project, choose one by stable ID. When viewing a project, Space p opens its commands directly.",
-  "note": "Choosing a scope does not open a chat or move authority. In a live menu only actions valid for that scope are enabled.",
+  "note": "General has no addressed lead. Select a project before acting. Choosing a Project scope does not send the General draft, open the lead chat or change authority.",
   "pair": "",
   "actions": [
     [
       "Enter",
-      "Atlas actions",
-      "pmenu"
-    ],
-    [
-      "Example",
-      "Already direct",
-      "pmine"
+      "Open Atlas Project commands",
+      "pdesk"
     ],
     [
       "Esc",
-      "Back",
+      "Back to General",
       "general"
     ]
   ],
   "screens": {
     "54": [
-      "{pine-on-faf4ed-bold-rev} Space p {}                         {muted}General · no project",
+      "{pine-bold}Choose project for commands{}",
       "{line}──────────────────────────────────────────────────────",
-      "{pine-bold}Choose the project first.",
+      "{pine-bold}Only this director’s projects",
       "",
-      "{pine-on-faf4ed-bold-rev:pmenu} › Atlas / CSV                                   Demi ",
+      "{pine-on-faf4ed-bold-rev:pdesk} › Atlas / CSV                                   Demi ",
       "   Beacon / Docs                                 Demi ",
       "   Cedar / CI                                    Demi ",
       "",
@@ -52,11 +47,11 @@
       "{muted}Esc back"
     ],
     "p": [
-      "{pine-on-faf4ed-bold-rev} Space p {}           {muted}General · no project",
+      "{pine-bold}Choose project for commands{}",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Choose the project first.",
+      "{pine-bold}Only this director’s projects",
       "",
-      "{pine-on-faf4ed-bold-rev:pmenu} › Atlas / CSV                     Demi ",
+      "{pine-on-faf4ed-bold-rev:pdesk} › Atlas / CSV                     Demi ",
       "   Beacon / Docs                   Demi ",
       "   Cedar / CI                      Demi ",
       "",
@@ -94,11 +89,11 @@
       "{muted}Esc back"
     ],
     "k": [
-      "{pine-on-faf4ed-bold-rev} Space p {}           {muted}General · no project",
+      "{pine-bold}Choose project for commands{}",
       "{line}────────────────────────────────────────",
-      "{pine-bold}Choose the project first.",
+      "{pine-bold}Only this director’s projects",
       "",
-      "{pine-on-faf4ed-bold-rev:pmenu} › Atlas / CSV                     Demi ",
+      "{pine-on-faf4ed-bold-rev:pdesk} › Atlas / CSV                     Demi ",
       "   Beacon / Docs                   Demi ",
       "   Cedar / CI                      Demi ",
       "",
@@ -118,11 +113,11 @@
       "{muted}Esc back"
     ],
     "80": [
-      "{pine-on-faf4ed-bold-rev} Space p {}                                                   {muted}General · no project",
+      "{pine-bold}Choose project for commands{}",
       "{line}────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Choose the project first.",
+      "{pine-bold}Only this director’s projects",
       "",
-      "{pine-on-faf4ed-bold-rev:pmenu} › Atlas / CSV                                                             Demi ",
+      "{pine-on-faf4ed-bold-rev:pdesk} › Atlas / CSV                                                             Demi ",
       "   Beacon / Docs                                                           Demi ",
       "   Cedar / CI                                                              Demi ",
       "",
@@ -144,11 +139,11 @@
       "{muted}Esc back"
     ],
     "120": [
-      "{pine-on-faf4ed-bold-rev} Space p {}                                                                                           {muted}General · no project",
+      "{pine-bold}Choose project for commands{}",
       "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
-      "{pine-bold}Choose the project first.",
+      "{pine-bold}Only this director’s projects",
       "",
-      "{pine-on-faf4ed-bold-rev:pmenu} › Atlas / CSV                                                                                                     Demi ",
+      "{pine-on-faf4ed-bold-rev:pdesk} › Atlas / CSV                                                                                                     Demi ",
       "   Beacon / Docs                                                                                                   Demi ",
       "   Cedar / CI                                                                                                      Demi ",
       "",

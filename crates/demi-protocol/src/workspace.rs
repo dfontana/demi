@@ -1,4 +1,4 @@
-//! Workspace operation parameters (DESIGN §5, §9).
+//! Workspace operation parameters.
 
 use crate::ids::{AgentId, WorkspaceId};
 use schemars::JsonSchema;

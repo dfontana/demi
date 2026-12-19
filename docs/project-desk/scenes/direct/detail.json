@@ -1,13 +1,13 @@
 {
   "title": "Transfer evidence",
-  "caption": "A recovery surface for exactly one pending transfer. Inspect the known facts, then query status. Dismissing a notice is not proof.",
-  "note": "The proposed recovery record survives a disconnected client. This is stronger than a transient local banner.",
+  "caption": "Design exploration of persistent transfer presentation.",
+  "note": "The current TUI does not restore an unsettled operation ID from this screen after quit. Use Space p c on the exact project and distinguish current handler from a matching receipt.",
   "pair": "",
   "actions": [
     [
-      "Refresh",
-      "Check status",
-      "owned"
+      "Example",
+      "Compare the current read-only handler check",
+      "handlerstatus"
     ],
     [
       "Esc",
@@ -169,5 +169,6 @@
       "",
       "{muted}Enter check status · Esc close"
     ]
-  }
+  },
+  "design_only": true
 }

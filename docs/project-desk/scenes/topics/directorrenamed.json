@@ -1,7 +1,7 @@
 {
   "title": "Topic renamed",
-  "caption": "The topic is now CSV compatibility. There are still no projects. The next example jumps ahead to when Atlas already exists.",
-  "note": "Neither opening nor renaming a topic launches a project. Association is a separate action.",
+  "caption": "Historical design illustration of an earlier director-discussion flow. Not a v0.1.1 control reference.",
+  "note": "Existing director-origin records can be read through their original Desk rows or saved links. Earlier create, send, rename and link controls are retired. The original address and any old display-only link do not confer project authority.",
   "pair": "",
   "actions": [
     [

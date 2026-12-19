@@ -1,7 +1,7 @@
 {
   "title": "Link sent",
   "caption": "The terminal may not confirm clipboard delivery over SSH. Report “sent” rather than promising “copied” when that is all we know.",
-  "note": "Use y on an artifact to copy its URL, y in Issues for one diagnostic, and native shortcuts in the editor. The focused surface determines the payload.",
+  "note": "A copied URL gives access to the published bundle, not approval to act. Feedback goes to the actual publishing agent, not necessarily to the lead responsible for the staged files.",
   "pair": "",
   "actions": [
     [

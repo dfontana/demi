@@ -595,7 +595,7 @@ fn error_case(w: &World, role: &str, input: &str, error: &str) -> String {
     input.to_owned()
 }
 
-/// What a recipient sees of another agent's send (DESIGN §5).
+/// What a recipient sees of another agent's send.
 fn agent_msg(name: &str, id: &str, text: &str) -> String {
     format!("<agent-message from=\"{name}\" id=\"{id}\">\n{text}\n</agent-message>")
 }
@@ -2892,7 +2892,7 @@ fn one_daemon_per_user_and_hello_comes_first() {
     assert_eq!(old["code"], 2);
     let advice = old["message"].as_str().unwrap();
     assert!(advice.contains(&format!("protocol {previous} != daemon {PROTOCOL_VERSION}")));
-    assert!(advice.contains("matching client or bridge") && advice.contains("docs/OPERATIONS.md"));
+    assert!(advice.contains("matching client or bridge") && advice.contains("docs/guide.md"));
     assert!(!advice.contains("daemon restart"));
     assert_eq!(
         c.request(

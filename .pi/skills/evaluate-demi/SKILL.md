@@ -37,7 +37,7 @@ decision or state, so the owner can annotate it directly. Include:
 - What was fixed and rerun, remaining gaps, and only decisions needing the
   owner's judgment. Give a recommendation for each open choice.
 
-Follow [Review artifacts](../../../docs/OPERATIONS.md#review-artifacts).
+Follow [Review artifacts](../../../docs/guide.md#review-artifacts).
 When available, stage only reviewed, sanitized files under
 `$DEMI_ARTIFACT_STAGE/<key>/`. For a single Markdown page call
 `artifact_publish({key, title, entry: "index.md", files: ["index.md"]})`.

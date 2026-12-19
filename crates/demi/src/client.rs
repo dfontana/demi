@@ -1,5 +1,4 @@
-//! A blocking JSON-RPC client for `demid.sock`, with daemon auto-start
-//! (DESIGN §5 Start race and version skew).
+//! A blocking JSON-RPC client for `demid.sock`, with daemon auto-start.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -345,8 +344,10 @@ impl Client {
                 if error.code() == Some(RpcError::VERSION) {
                     // An older daemon may suggest a restart that is unsafe
                     // across a storage boundary. Don't relay its instructions.
-                    format!("running daemon is incompatible with client protocol {PROTOCOL_VERSION}; \
-                             use a matching client. See docs/OPERATIONS.md before switching versions.")
+                    format!(
+                        "running daemon is incompatible with client protocol {PROTOCOL_VERSION}; \
+                             use a matching client. See docs/guide.md before switching versions."
+                    )
                 } else {
                     error.to_string()
                 }
@@ -1043,7 +1044,7 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("running daemon is incompatible"));
-        assert!(error.contains("docs/OPERATIONS.md"));
+        assert!(error.contains("docs/guide.md"));
         daemon.join().unwrap();
     }
 

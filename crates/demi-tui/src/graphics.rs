@@ -1,4 +1,4 @@
-//! Kitty graphics (DESIGN §12): detect support once at startup, then keep the
+//! Kitty graphics: detect support once at startup, then keep the
 //! terminal's images in step with the transcript's placeholder rows. Fails
 //! closed: unless the terminal answers the graphics query before its primary
 //! device attributes, nothing graphical is ever written.
@@ -156,7 +156,7 @@ const MAX_PENDING: usize = 4096;
 /// A DA1 mismatch abandons its prefix: preserve owner input rather than
 /// intercept later digits. Interleaved/expired tails can consequently leak;
 /// real keys exactly completing a consumed prefix are indistinguishable
-/// from a reply. Never flush terminal input (DESIGN §12).
+/// from a reply. Never flush terminal input.
 #[derive(Default)]
 pub(crate) struct LateReply {
     enabled: bool,

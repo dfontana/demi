@@ -1,7 +1,7 @@
 {
   "title": "New director",
   "caption": "Space g opens Directors. Press n there for a new, independent conversation. Board access is optional, explicit and separate from chat context.",
-  "note": "Space here toggles only the focused grant; it is text in the name field. A lost creation receipt is not an invitation to create a duplicate.",
+  "note": "Space toggles only the focused grant and is text in the name field. A repository board grant in this dialog is not the New project /repo binding, workspace placement, or shell access.",
   "pair": "",
   "actions": [
     [

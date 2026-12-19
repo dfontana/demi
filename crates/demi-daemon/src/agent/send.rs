@@ -798,7 +798,7 @@ impl Actor {
         }
     }
 
-    /// The resume message for an agent interrupted mid-turn (DESIGN §4).
+    /// The resume message for an agent interrupted mid-turn.
     fn resume_text(&self, rec: &AgentRecord) -> Option<String> {
         let rate_limited = matches!(
             rec.lifecycle,
@@ -836,7 +836,7 @@ impl Actor {
     }
 
     /// Relaunches a stopped agent. An agent cut off mid-turn gets the resume
-    /// message (DESIGN §4 Resume); nothing is replayed.
+    /// message; nothing is replayed.
     pub(super) async fn resume_admitted(&mut self, rec: &AgentRecord, repair: bool) -> Result<()> {
         if repair && matches!(rec.lifecycle, Lifecycle::Interrupted { .. }) {
             crate::recovery::targeted(&self.d, rec, self.launch)?;

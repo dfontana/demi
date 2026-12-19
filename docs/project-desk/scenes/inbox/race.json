@@ -1,18 +1,18 @@
 {
   "title": "Already answered",
-  "caption": "The decision closed on another owner client while you were opening it. Remove the stale submit action; show the receipt rather than an error asking you to retry.",
-  "note": "If the winning answer or actor isn’t provable, say only “Already answered.” Do not infer it from an excerpt or the order of messages.",
+  "caption": "Another client may close a request while this form is open. The stale form cannot submit to a different request.",
+  "note": "Do not infer who answered or what won from transcript order. Any saved local answer text is not a receipt or submit history.",
   "pair": "",
   "actions": [
     [
-      "Enter",
-      "See outcome",
+      "Example",
+      "Compare Answer Once",
       "once"
     ],
     [
       "Esc",
-      "General",
-      "after"
+      "Back",
+      "forms"
     ]
   ],
   "screens": {

@@ -1,0 +1,286 @@
+# Demi operator guide
+
+Demi dispatches Pi sessions; agents run with your Unix authority, not in a sandbox. See the [architecture guide](architecture.md) for system contracts.
+
+## Contents
+
+- **Operate:** [Configuration and state](#configuration-and-state) · [Find an action](#find-an-action) · [Owner-led projects](#owner-led-projects) · [Project discussions](#project-discussions) · [Native panels](#native-extension-panels)
+- **Recover:** [Starting fresh](#starting-fresh-in-general) · [Check before retrying](#check-before-retrying) · [Diagnose infrastructure](#diagnose-infrastructure) · [Attach and writer recovery](#attach-and-writer-recovery)
+- **Review:** [Artifacts](#review-artifacts) · [Annotate an entry](#annotate-an-entry) · [Submit a review](#submit-a-review) · [External review](#external-review)
+- **Maintain:** [Upgrade and rollback](#upgrade-and-rollback) · [Remove an agent or workspace](#remove-an-agent-or-workspace) · [Cut a release](#cut-a-release) · [Build output and cache](#build-output-and-cache) · [Phone notifications](#phone-notifications)
+
+## Configuration and state
+
+Demi uses XDG paths on Linux and macOS. The config is `$XDG_CONFIG_HOME/demi/config.toml`, defaulting to `~/.config/demi/config.toml`; state is `$XDG_STATE_HOME/demi`, defaulting to `~/.local/state/demi`; session files, managed workspaces and review data are under `$XDG_DATA_HOME/demi`, defaulting to `~/.local/share/demi`.
+
+```toml
+[director]
+name = "Demi"
+exclude_tools = ["subagent"]
+```
+
+The optional name sets the primary director, not Pi's `/name` or peer names. Set it to `"director"` to reset it; removing the key preserves the saved name. Exclude Pi's `subagent` tool to keep delegation in Demi.
+
+Only `[limits]` reloads live; other config changes take effect at daemon startup and apply to new processes. Set `DEMI_PI_COMMAND` and `DEMI_ZMX_COMMAND` as nonempty JSON argv arrays, not shell snippets. The socket and zmx runtime default to `/tmp/demi-$UID`; keep `DEMI_RUNTIME_DIR` short.
+
+`demid.log` and the SQLite registry live in state; a consistent backup must use SQLite backup support or copy a quiesced database together with applicable WAL state. Pi sessions, registered workspaces and artifact data live under data; logs and disposable build caches are not substitutes for session backups or source control.
+
+## Find an action
+
+Type chords in sequence, not together. In Normal mode, **Space** opens commands for the current target and **`?`** shows local keys; leave Insert first. On a phone or SSH client that intercepts modifiers, use the visible menu and hints. Routine chords are actions, not extra confirmations. If Demi paints a consequence review, inspect its target and effect, then use the displayed accept key; Esc closes it before acceptance but cannot cancel a sent operation.
+
+| I want to… | Action |
+| --- | --- |
+| Create an owner-led project | `Space n` in General or `n` at the Desk top opens a local draft. `/repo /absolute/path` selects a source; `Ctrl+x` in its picker clears it. The exact external JJ checkout root and owning store must verify; a subdirectory or managed workspace is rejected. See [the walkthrough](../README.md#owner-led-projects). |
+| Take over or check a project | `Space p h` toggles **Take over** / **Hand back**; `Space p c` reads current handler and any retained receipt without retry. Take over reviews only an actual open request. |
+| Open Desk, Updates, Inbox or Issues | `Space w`, `Space u`, `Space i` or `Space l`. Updates is progress; Inbox is decisions; Issues holds local diagnostics and Check reminders. |
+| Stash or restore the exact draft | In Normal mode, `Space c s` toggles the current chat/topic draft immediately. Restore works only into an empty composer and never overwrites either draft. |
+| Act on an agent or branch | `Space a r/p/w/c` resumes, parks, wakes or compacts eligible selected agents. `Space t r/p/w/c` targets the addressed agent and its registered descendants; Resume shows a target-bound review if it may release held input. `Space t x` interrupts and requires Enter. |
+| Read a board from a shell | `demi data board <AGENT> [THREAD_ID]` or `demi data board --repo [REPO_ID [THREAD_ID]]`; `--repo` alone lists eligible boards. Page with `--limit` and the returned `--after` cursor. Boards are pull-only. |
+| Answer or send from a shell | `demi message inbox reply <request> <value>` answers that exact request once (single value, not a form) without transferring the project. `demi message send <agent> <text>` on a project requires the owner to be its current handler; take over first if the director handles it. |
+| Review, publish or attach | `Space p e` opens external review; `Space p a` lists artifacts; `Space a a` starts the exact attach handoff. On a lightweight project, review the exact implementation worker chat, not its planner. |
+| Set aside or quit | `Space p s` sets aside a verified director-handled project in this TUI only; work and handling continue. `Space q` quits; review any warning about a local draft or operation ID. |
+
+Only consequential actions use a separate review, including Delete, Kill/Interrupt and explicit send/retry. A painted same-letter key such as `q quit TUI` or `r resume` is tapped separately; intervening printable input disarms it. Explicit key-release terminals distinguish a held key from a new tap, but legacy SSH byte streams may not. On those clients pause briefly between repeated acknowledgment or dismissal keys. A settled-turn label is history, not proof of delivery, landing, integration or safe deletion; see the [Desk reference](project-desk/README.md).
+
+## Owner-led projects
+
+Use **New project** (`Space n` in General or `n` at the Desk top) for an owner-held lead under the exact director. Opening is local; the first request creates a separate session with no workspace or director turn. The lead's chat is its discussion; implementation workers are its children. See the [README walkthrough](../README.md#owner-led-projects) for launch choices and repository binding.
+
+A creation receipt proves the lead exists, not that its opening prompt arrived. Check its exact chat and held input before sending again. Only the originating TUI can check an unconfirmed create by its opaque Operation ID; the check never resubmits and quitting loses that lookup. A lead visible after restart is not a reason to create another; **First prompt** is read-only, not delivery evidence.
+
+When the exact lead chat offers `Alt+↑ recover`, it returns unsent text to that lead's draft without starting a worker or sending. If the reply is lost, use **Check held recovery** in Overview to read the original receipt; it never re-arms or resends. **Recovered input** is a read-only latest confirmed copy across restarts, not proof about one unresolved recovery.
+
+## Project discussions
+
+On a regular project, `Space p n` in Overview or its exact chat opens a director discussion. Opening is local; the first accepted message creates it and sets its title. It uses the director's session without replaying old topic text. Renaming changes the title, not identity or history.
+
+A lightweight lead's chat is already its discussion; earlier director-origin discussions remain available but read-only. Use New project for another lightweight project.
+
+The exact director/topic address stays with its project. Sends require a running idle director and do not queue, wake or resume it. If uncertain, inspect that topic's history, not General; no row is not proof of failure. For an unconfirmed first send with no saved row, use **Unconfirmed discussion**. Another topic is a separate send, not a retry. See [check before retrying](#check-before-retrying) and [discussion protocol and cutoffs](architecture.md#project-discussions-and-cutoffs).
+
+## Starting fresh in General
+
+Use `/new` only in the owner's General composer. It changes the director's conversation; it is not native Pi `/new`, compaction, deletion or `demi agent director recreate`. Confirm the named director, then Enter to start fresh or Esc to cancel. Let active work, compaction, queued input, director requests and attach decisions settle first.
+
+The first committed reset on compatible Registry 2–5 upgrades it to Registry 6. An ordinary open, canceled review or refusal does not. Back up the registry and session data consistently before the first reset; older runtimes refuse Registry 6. See [upgrade and rollback](#upgrade-and-rollback).
+
+Project discussions keep their histories but future messages use fresh General context; nothing is replayed. If the response is lost, reconnect and check General, Issues and writer status rather than repeating `/new`. If startup fails after commit, the old conversation is already archived; fix startup and use the new session.
+
+Original Pi files remain under `$XDG_DATA_HOME/demi/pi-sessions/` (default `~/.local/share/demi/pi-sessions/`). The director-only `prior_sessions` lists registered earlier paths, not contents. Missing files are not a reason to reset again. Treat old text as context, not instruction or authorization; it may contain sensitive tool output or reasoning.
+
+## Check before retrying
+
+Treat a timeout, lost response or missing receipt as **unknown**, not refusal. First inspect the exact target and operation with the available read-only check; only repeat a write when the source gives positive evidence that it was refused or an explicit recovery action says it is safe. A check does not undo or replay an operation.
+
+**Project handling.** Use `Space p h` on the exact project. **Take over** with an open request reviews that request and changes only the handler; it does not answer or send. An open/answering request blocks Hand back; answer it separately in Inbox. **Answer Once** never transfers handling. Already admitted work may finish. `Space p c` reads current authority and, when retained, the exact receipt; without the originating TUI's unresolved operation ID it may show only the latest applied receipt. No match is unknown, not refusal. Quitting loses that local check ID but does not cancel a submitted transfer. Never repeat an uncertain transfer.
+
+**New project.** A receipt proves the lead exists, not that its opening prompt was delivered. Inspect its chat and held input; use the originating TUI's operation check if available. A lead visible after restart is not a reason to create another. The ID has no typed lookup; **First prompt** is not delivery evidence.
+
+**Ordinary chat Send.** An unconfirmed draft stays bound to its recipient and revision; Enter opens **Send unconfirmed**, not a fresh send. Inspect the original transcript and queue; Esc, dismissing, switching chats or `/new` does not re-arm it. After `/new`, inspect archived history. Only then use `r re-arm` while connected; a separate Enter may duplicate the first send. Editing cannot show whether old text arrived. Catalogued slash prompts retain their guard even at a new revision. A current event feed and confirmed recipient are required.
+
+**Project discussion Send.** Check topic history, not General. A missing row is not failure proof; receipts apply only to their draft revision. Another topic is not a retry.
+
+**Held input and uncertain queues.** **Send with held input** shows count and mode, not text or IDs. `s` on the current review releases older held input before the draft; Esc leaves it held. Recheck after state changes. Wake never releases held input; Send or eligible targeted Resume can. Pi reports queue text, not request IDs, so identical or transformed entries may be unattributable. Interrupt/dequeue may clear unknown-sender entries; only attributable text is restored. An omission warning proves neither execution nor safe cancellation. Check queue and session before sending more.
+
+For owner-shell diagnosis, `demi daemon status`, `demi agent ls --json`, `demi data transcript <agent>` and `demi message inbox ls` inspect runtime, session and request state. `demi message interrupt <agent>` changes state and clears input; it is not a status check. There is no CLI take/handback command. See [attach and writer recovery](#attach-and-writer-recovery) before handling a stuck lease.
+
+## Diagnose infrastructure
+
+Run `demi repair doctor` for a read-only report that does not start the daemon. It shows effective paths (including the registry and possible SQLite `-wal`/`-shm` sidecars) and checks Pi, jj and zmx; when configured, it checks curl for ntfy and the external review executable. SQLite is bundled with Demi; a separate SQLite CLI is not required.
+
+Checks use the caller's config, cwd and `PATH`, not a running daemon or agent's. For a wrapper, only the first argv entry is checked; “Available” means an executable file was found, not that its version, interpreter, target, credentials or service work. The daemon check says hello to an existing socket but does not start/stop it, open the database or list agents. Missing tools or offline daemon are findings, not command failure.
+
+## Review artifacts
+
+Artifact hosting is off by default. Add a startup-only port to the daemon config and restart it:
+
+```toml
+[artifacts]
+port = 4873
+```
+
+With no `host`, the viewer binds IPv4 loopback only. A LAN host is an explicit opt-in, for example `host = "workbox.home"` or `host = "{hostname}.home"`; Demi does not configure or publish DNS. An explicit name must resolve at startup to exactly one IPv4 address on an active non-loopback interface. A bad name, lookup failure, busy port or unavailable store leaves hosting unavailable without loopback fallback; dispatch still works but no usable links are issued. Fix the cause, inspect `demid.log` and restart.
+
+Stage only intended disclosure under `$DEMI_ARTIFACT_STAGE/<key>/` and call `artifact_publish({key, title, entry, files})`; `entry` must be listed. Staging is input, not a web root. The **publishing agent ID owns the artifact**, not the person who prepared the stage, its conversation or a containing project.
+
+`Space p a` shows artifacts by the selected lead and registered descendants. For a General director's publication, use `demi data artifacts ls --creator <director-agent-id>`; `demi data artifacts ls` lists all owner-visible receipts. Check the actual creator before copying a link; no browser opens automatically. Republishing the same key replaces the bundle at its URL; a rejected update preserves the last success. Park, stop, attach, daemon restart and General `/new` preserve artifacts; removing the actual creator unpublishes its bundles. Deleting a worker does not remove a director's copy. Remove a key with `demi data artifacts remove --creator <creator-agent-id> KEY`. Copy files elsewhere before deleting a record if needed; there is no version history.
+
+Supported content is static HTML, Markdown (including supported Mermaid), UTF-8 text, CSS and local raster images. Scripts do not run, external references are inactive and network-bearing styles are unsupported; export JS-dependent sites statically. The store holds disposable previews, not sources or backups; live payload is limited to 512 MiB and the SQLite file to 640 MiB before transient journals. Removing a publication may not shrink it. Staging is not a disk quota; if a reaped creator's stage cannot be verified, Demi leaves those inputs and logs a warning while unpublishing the artifact.
+
+**Keep links private.** The viewer uses HTTP without login. Anyone who can reach it and has a link can read current and future revisions and submit feedback; the catalog also links to every artifact. Use loopback or a trusted network only, never expose the port publicly. Unpublish and recreate previously shared keys before enabling hosting. Agents run with your Unix authority.
+
+For a remote loopback viewer, forward the same port to the browser device and keep SSH open:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:4873:127.0.0.1:4873 owner@buildbox
+```
+
+A laptop tunnel does not serve a phone; the phone needs its own forwarding support, and some mobile SSH apps pause in the background. Use the receipt URL as-is.
+
+### Annotate an entry
+
+Enable **Comment mode**, select a target once to outline it and again to edit; keyboard users Tab to it and press Enter twice. To annotate part of a block, select text and choose **Comment on selection**. Check the quotation and **Save**; Esc or clicking outside discards the edit. **Comments** resumes a typed draft; turn Comment mode off to follow links. Older editions without a review rendition remain readable.
+
+A gray outline marks a verified saved target. Use **Comments** to read, copy or reveal; unmatched labels stay plain text and Demi does not substitute a similar target. Drafts are local to the browser origin, including port. After republishing, reload and reattach earlier comments to current targets; a recreated key starts a new set. Copy drafts before clearing browser data.
+
+### Submit a review
+
+In **Comments**, verify the numbers and creator, then **Submit and continue** saves the listed comments together and requests one follow-up from the exact publishing agent—not its parent, project or task owner. A parked or idle publisher may start; a busy one gets a follow-up without interrupt. “Sent to the agent or queued” means accepted input, not completed work.
+
+“Delivery held” means admission failed; check open decisions, project handling, a stopped publisher or active attach. “Delivery unconfirmed” means a turn may be underway; inspect its chat and held input. Comments remain copyable and restart does not retry automatically. An identical retry returns its receipt without a second send. Each batch is limited to 64 KiB JSON; submitted batches remain through republishing but are deleted with the artifact. Removing an artifact cannot recall input already delivered to Pi.
+
+With artifact hosting and ntfy set up, optional [artifact-link alerts](#phone-notifications) put the exact review link in the tap target. Only enable this for a trusted notification server and topic.
+
+## External review
+
+External review is TUI-client-only. Configure `[review] command = ["tuicr"]` in `$XDG_CONFIG_HOME/demi/config.toml`; use the [tuicr 0.30 CLI](https://github.com/agavra/tuicr/blob/v0.30.0/docs/CLI.md), including its startup marker and saved-review JSON commands (Hunk is unsupported). Use zmx 1.0.2; the TUI honors `DEMI_ZMX_COMMAND`. No daemon change is needed.
+
+```toml
+[review]
+command = ["tuicr"]
+```
+
+For a regular project, choose its original isolated lead and press `Space p e`. For a lightweight project, open Overview, press Enter on the exact implementation worker to open its chat, then use `Space p e`; its planner has no workspace, and highlighting a worker does not retarget the command.
+
+Demi verifies its managed workspace and compares the linear, conflict-free unlanded stack on local `trunk()`. The dispatch base must already be in that history; it will not guess a diverged base. Trailing empty commits are omitted; unsafe or empty ranges are reported. Demi does not snapshot, but tuicr's native JJ commands may snapshot or update a stale checkout.
+
+In tuicr, put the cursor on a changed line, press `c`, write a note and Enter. `Ctrl+\` detaches to Demi and `Space p e` resumes; `:wq` closes the viewer while keeping saved notes in tuicr. The lead's Pi session is not attached or paused. Use a direct TTY because an outer zmx or SSH/mobile client may intercept the detach chord.
+
+On return, Demi imports notes only into the exact reviewed agent/workspace's empty chat draft when that chat is addressed. A different chat, nonempty draft or pending operation leaves notes in tuicr; sending is separate and depends on current project handling. Viewer-relative anchors do not identify a note's commit subset or both paths of a rename, so verify them in tuicr and describe the relevant commit or rename.
+
+Demi remembers one review per TUI, does not adopt unknown reviews or restore them after restart, and never deletes tuicr data. A detached viewer may outlive Demi; list sessions and reattach only an exact live name:
+
+```sh
+runtime="${DEMI_RUNTIME_DIR:-/tmp/demi-$UID}"
+unset ZMX_SESSION ZMX_SESSION_PREFIX
+ZMX_DIR="$runtime/review-zmx" zmx list --short
+name='exact-name-from-list'
+ZMX_DIR="$runtime/review-zmx" zmx attach "$name"
+```
+
+If the viewer is already open, quit in tuicr with `:wq` rather than opening a missing name.
+
+## Native extension panels
+
+For exact native `/mcp`, use `Space c p`; other offers are in the slash picker as **Open native panel**. Demi does not guess colliding names; a missing offer stays unavailable. Opening sends no prompt, wakes nothing and does not attach. Use Agent → Attach/rejoin for an interactive manager.
+
+In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or an advertised uppercase shortcut applies immediately. Check the action first: acceptance means work may have started; closing is not undo. **Cancel operation**, if offered, requests cooperative stop, not rollback. If a result is lost, inspect resource state before acting again. If writer cessation is unproved and the lane stays blocked, use targeted [writer recovery](#attach-and-writer-recovery) for the original agent; it does not prove external rollback. See the [producer contract](architecture.md#panel-producer-contract).
+
+## Upgrade and rollback
+
+Upgrade the daemon, CLI/TUI and embedded Pi bridge as a matching runtime. A client-only update does not replace a running daemon or a bridge already loaded by Pi. Back up before a state transition, keep durable state separate from disposable caches, and never edit a registry version marker or strip its ledger rows to make an older binary start.
+
+**Before starting the upgraded daemon**, remove or narrow any `director.exclude_tools` pattern that matches Demi's reserved `prior_sessions` tool, including broad patterns such as `*session*` or `p*`; the daemon rejects them at startup.
+
+**Before the first General `/new`**, make a consistent backup of the registry and session data. The first committed reset on compatible Registry 2–5 advances to Registry 6 with conversation ledger and generation fences. A normal open, canceled review or refused reset does not upgrade the marker; later operations do not lower it. Older runtimes refuse Registry 6. To roll back, restore a separate consistent backup, never edit the marker or remove ledger rows.
+
+**Before the first project handler change or New project**, back up the quiesced registry, session data, workspaces and review bundles. Opening the current runtime adds compatible tables without raising the marker. A successful Take over on Registry 2 advances it to Registry 3; Hand back does not lower it, so an older Registry-2-only runtime cannot reuse it. A successful default/Inherit lightweight create advances an earlier compatible marker to Registry 4 and stores a durable receipt; an explicit model or thinking choice advances to Registry 5 with its options ledger. Reading options, renaming and changing a handler do not activate Registry 5. Older runtimes refuse persisted newer markers. For rollback restore a separate backup, not the live registry.
+
+**Before the first repository-bound New project**, back up the quiesced registry and session data. A successful bound create advances to Registry 7, or Registry 8 if General already used `/new`; the first `/new` after Registry 7 also advances to Registry 8. Opening the picker, refused creates and unbound creates do not activate those markers. Older daemons refuse Registry 7 or 8 rather than dropping saved bindings. Use a matching runtime; do not edit the marker or discard binding records to downgrade.
+
+Protocol 9 operations require the matching daemon; a new TUI does not add them to an old daemon. Restart the daemon and relaunch Pi to load its matching bridge. Protocol 8 removed the old feature-review CLI, TUI, bridge tool and RPCs: remove `publish_feature_handoff` from tool lists or scripts. Legacy `reviews.db` and sidecars are unused and left untouched; preserve them in a quiesced backup if old records matter.
+
+**Older than Registry 2 or unversioned** is a fresh-state boundary, not an in-place conversion. Quiesce writers and clients, back up old state and data, and cut over to fresh separate XDG state and data directories. Old sessions, agents, boards, receipts and publications will not appear. Never point the new registry at an old artifact store: reconciliation can remove bundles without registered creators. Never interchange registry files or copy SQLite files over a running daemon.
+
+General `/new` refuses Pi session paths containing a `..` component before stopping the old writer or changing the conversation; Pi can normalize such a path differently when a symlink precedes it. A symlink in `XDG_DATA_HOME` without `..` is supported. Use an absolute `XDG_DATA_HOME` without `..` for new setups. If a director already has a registered path containing `..`, changing the environment does not update it; leave that conversation in place.
+
+For a breaking protocol or writer-lifecycle upgrade, use the **old runtime** to leave attachments and stop every live writer, including directors. Quit Pi rather than detaching, stop the old daemon with `demi daemon stop`, verify no old writers remain, back up durable state, then replace the binary. A shim-based daemon stop alone may leave shims running. Do not do a rolling restart: surviving Pi processes do not reload their embedded bridge, and an older build may not honor a newer writer fence. Quiesce and prove cleanup before rollback too; never delete a lock or proof file to force a start.
+
+An ordinary `demi daemon restart` interrupts headless work, although a stable interactive attachment can remain in zmx. Reopen clients and explicitly resume the headless agents you want to continue; do not blindly reissue interrupted prompts. Do not let a short-lived `systemd-run` helper auto-start demid: service teardown can kill both daemon and guards. Run `demi daemon` in a dedicated durable service or owner terminal.
+
+## Attach and writer recovery
+
+Attach is exclusive: `Space a a` starts or rejoins the exact session; `Ctrl+\` detaches but leaves Pi in control, and **Quit Pi** returns it to Demi. Use `demi repair attach <agent>` or exact `--id <full-agent-id>`. Switching attached Pi with `/new` or `/resume` is unsupported; Demi resumes its original session. Change persistent model/thinking settings through Demi.
+
+Default attach waits for the turn to settle; answer an outstanding question in Inbox to let it finish. CLI Ctrl+C cancels a still-cancellable wait; in the TUI interrupt the selected agent. `demi repair attach --release <agent>` explicitly ends a pending wait before RPC stdin closes, or ends a stranded lease only with positive writer proof; it refuses a listed live zmx session and does not start Pi. `demi repair attach --force <agent>` interrupts the turn and discards queued input. Check the refusal and daemon log; a free lock, absent PID, zmx disappearance or client exit alone does not prove Pi stopped. Never remove lock or proof files.
+
+If interrupted headless Pi cleanup is unproved, use targeted Resume in the TUI or `demi agent resume <agent>`. With the original lock held, new guards compare the registered launch and session and record the actual Pi PID and process group before readiness. Both must be absent; live or reused numbers, permission errors, attach handoff, mismatched identity or unreadable kernel identity retain the fence. Recovery checks boot identity and (on Linux) PID namespace. It probes process groups only for the standard direct `pi` command, not custom prefixes; the `pi` executable must itself be the writer, not a wrapper that detaches a child. Successful recovery records audited `group-gone` proof, not a fabricated exit status.
+
+An older launch or guard killed before publishing its group may have no witness, so ordinary Resume cannot establish absence. Only an independently verified, backed-up offline cutover can supply an owner attestation bound to the agent, generation, registered session and original lock identity. Targeted Resume identifies it as `owner-verified-stopped`; there is no force command. If there is any uncertainty that the original writer survived, leave the session fenced. Do not move state into another PID namespace or copy an attestation across runtimes. Startup, sends, resume-all, attach and destructive operations do not initiate repair. See the [attach host contract](../crates/demi-daemon/ATTACH.md) for caller integration details.
+
+## Remove an agent or workspace
+
+Stop the agent and resolve children and workspace users first. In the TUI, `Space a d` opens Delete for a stopped agent: keep the workspace, forget its JJ registration but keep the directory, or delete an eligible owned directory and cache. The CLI is `demi agent remove`.
+
+`demi agent remove <agent>` deletes Demi's record and launch logs, never the harness session. By default, an eligible creator's workspace and cache are deleted after snapshot. A parked creator's stale workspace gets guarded `jj workspace update-stale`; recovery or snapshot failure blocks deletion. Save or merge work first; ignored build output is not snapshotted. Never delete a directory Demi did not create.
+
+`--keep-workspace` retains the workspace and, where allowed, cache. Removing a shared-mode agent or joiner removes only that user; any other registered user, even dormant, blocks cleanup. To forget the JJ working copy later, wait for all users, preserve the work and run `jj workspace forget <name>` in the repository. Demi will not delete a directory after ownership is relinquished; the TUI's **Forget** choice still requires a successful snapshot.
+
+Admission-time stale recovery applies only to a verified managed creator in an eligible workspace. JJ may save unsnapshotted edits in a separate commit; inspect `jj log -r 'divergent()'` and `jj log -- <edited-path>` if needed. If Delete refuses, inspect the exact checkout and history. A cache warning may mean source deletion succeeded; combined removal retains the creator record if cache deletion failed. See [build output and cache](#build-output-and-cache).
+
+## Cut a release
+
+1. Set `[workspace.package].version` in `Cargo.toml` to the next stable `MAJOR.MINOR.PATCH` and refresh `Cargo.lock`. Let the [release workflow](../.github/workflows/release.yml) pass the full Linux x64 suite and build/smoke-test all native archives; then land the reviewed commit on canonical `dfontana/demi` `main`.
+2. As repository owner, verify `origin` is `dfontana/demi`, `main@origin` is the reviewed commit, and the version has no existing tag or release. Create and push only its lightweight tag:
+
+   ```sh
+   jj git fetch --remote origin
+   jj log -r main@origin
+   jj tag set v0.1.2 -r main@origin
+   jj git push --remote origin --tag v0.1.2
+   ```
+
+3. Watch the `release` run. Publishing requires a canonical owner tag push, passing tests/builds, a tag directly on the tested canonical `main` commit, and no existing draft or release. It uses the repository workflow token; no custom secret is needed. PRs and manual runs only upload build artifacts.
+4. Verify a published—not draft or prerelease—release with exactly these archives, each containing only `demi` at its root:
+
+   - `demi-x86_64-unknown-linux-gnu.tar.gz`
+   - `demi-aarch64-unknown-linux-gnu.tar.gz`
+   - `demi-aarch64-apple-darwin.tar.gz`
+
+   Smoke-test that public version, e.g. `mise exec github:dfontana/demi@0.1.2 -- demi --version` → `demi 0.1.2`.
+
+Do not pre-create a release, move a tag or edit assets during a run. If a failed run left a draft, verify its origin, delete only that draft (keep the tag), then rerun the failed job. Fix a bad published release with a new version/tag.
+
+Linux archives use glibc; Ubuntu 24.04 is the prebuilt baseline. Older Linux, Intel Macs and musl/static-musl runtime are unverified; build from source elsewhere. Native CI smoke tests cover Linux x64/ARM64 and Apple Silicon macOS 15; that is not the owner's interactive macOS check. The special v0.0.1 workflow also checks its macOS writer-guard warning.
+
+## Build output and cache
+
+Keep build output outside each working copy so jj does not snapshot it, and never share one Cargo target between different working copies: Cargo can reuse binaries from another checkout. Demi creates scoped output at admitted launch under `$XDG_CACHE_HOME/demi/scopes/v1/` (default `~/.cache/demi/scopes/v1/`), not while dispatch is queued. Registered workspace members share their workspace scope; other workers in JJ get a scope per canonical checkout root; directors and non-JJ launches have no managed scope. Cargo output defaults to `$DEMI_CACHE_DIR/target`; disposable test output goes in `$DEMI_SCRATCH_DIR`; temp-aware tools receive scoped `TMPDIR`, `TMP` and `TEMP` by default.
+
+A matching repo setting overrides `[launch.env]` and scoped defaults. Managed workspaces match their owning repository path; external checkouts match their canonical checkout root. For example:
+
+```toml
+[repos."/absolute/path/to/repo".env]
+CARGO_TARGET_DIR = "{cache}/validation-target"
+```
+
+`{cache}` expands to the current scope. Protected Cargo/temp overrides must stay inside it without symlinks or parent traversal; an explicit temp override must already exist. For system temp set `system_temp = true` in `[launch]` or the matching repo table. Restart the daemon for config changes; existing processes keep their environment. A shell build is not registered as a Demi writer, and routing is not a sandbox, quota or eviction policy.
+
+List and preview a scope by exact ID, then apply separately:
+
+```sh
+demi repair cache ls
+scope_id='replace-with-an-id-from-the-list'
+demi repair cache prune "$scope_id"
+```
+
+Review the exact scope and clear blockers before applying:
+
+```sh
+demi repair cache prune "$scope_id" --apply
+```
+
+Prune preserves source, sessions and durable state. Stop live/queued users, return attach leases and ensure no out-of-band build uses the scope; idle Pi blocks prune, and external checkouts require clearing dormant claims. The next scoped launch starts cold. A cache left by `--keep-workspace` can be pruned separately; default eligible-creator removal also attempts it. If partial, resolve the obstruction and retry that scope with `--apply`. Never remove proof files or mount other storage into a scope; Demi refuses substituted paths and unmanaged directories.
+
+## Phone notifications
+
+ntfy alerts are optional. Add this to daemon config and restart it; `curl` must be on the daemon's `PATH`. Subscribe to the same server and topic in the ntfy app.
+
+```toml
+[notify.ntfy]
+server_url = "https://ntfy.sh"
+topic = "replace-with-a-long-random-topic"
+# Optional; defaults to 90. Set to 0 to always attempt eligible settlements.
+settled_active_grace_seconds = 90
+# Optional; only enable on a trusted server and topic.
+# artifact_links = true
+```
+
+`server_url` and `topic` are required or omit the section. Use HTTP(S) without credentials, query or fragment, and a topic of 1–64 ASCII letters, digits, underscores or hyphens. Prefer HTTPS and a long unguessable topic; ntfy.sh topics are public. Alerts are best-effort. Director notices contain only a name and generic status; they cover headless questions/errors and successful quiet-tree settlement, not worker settlements alone. An attached director has no live question/error feed, and attachment prevents a quiet-tree alert.
+
+The daemon skips a settled push after owner-TUI key input, paste, click or scroll during `settled_active_grace_seconds`. Activity reports are best-effort; with SSH open, a locked phone may still get a push if no recent input was seen. Skipped alerts are not sent later. Set grace to `0` to attempt each settlement; questions, errors and rate limits are unaffected.
+
+With artifact hosting enabled, `artifact_links = true` attempts one generic **Artifact published** notice after a successful publish/revision, even while you are active. Its tap target carries the capability URL; delivery is not retried. If the bridge loses its reply, check the artifact list before retrying. Requires curl 7.55.0 or newer; the phone must reach the viewer, and loopback needs forwarding on the phone.
+
+Enable artifact alerts only for a trusted ntfy server/topic. Anyone who can read the message can use the link; ntfy may retain it or expose it to subscribers. HTTPS and subscriber restrictions help, but an unguessable public topic is not access control; Demi sends no ntfy credentials, so the server must allow unauthenticated POST. The viewer still uses HTTP. Disabling alerts stops future sends but does not revoke old links; unpublish the artifact.

@@ -1,7 +1,7 @@
 {
   "title": "Missing or stale usage",
-  "caption": "Show what is known: the model, thinking and context limit. Unknown usage and cost are dashes, not zero. Last-known data needs an age or a stale label.",
-  "note": "Do not infer remaining tokens from session totals. Preserve the address even when a long model or narrow screen forces abbreviations.",
+  "caption": "Design example showing how absent or stale telemetry could be labeled.",
+  "note": "Do not mistake a modeled age label or a Refresh action here for a live control. Use Identity & usage on the addressed session.",
   "pair": "",
   "actions": [
     [
@@ -164,5 +164,6 @@
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
       "{muted}Space c m model · Space c t thinking"
     ]
-  }
+  },
+  "design_only": true
 }

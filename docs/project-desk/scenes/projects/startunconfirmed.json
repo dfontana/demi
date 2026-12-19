@@ -1,30 +1,26 @@
 {
   "title": "Start not confirmed",
-  "caption": "Demi lost the reply. The project may already exist.",
-  "note": "Enter looks up the original operation; it never resends the first prompt. A missing receipt is still unknown. After quitting, inspect the original Desk rather than starting over.",
-  "pair": "",
+  "caption": "Demi did not receive the creation reply. The exact lead may already exist.",
+  "note": "Enter checks the same opaque operation ID, never resubmits. A missing receipt leaves the outcome unknown. The check exists only in this TUI; after restart inspect the Desk for the exact director and lead. There is no typed-ID lookup or automatic rerun.",
   "actions": [
     [
       "Enter",
-      "Check status",
+      "Read matching receipt, if present",
       "startreceipt"
     ],
     [
       "Esc",
-      "Keep check",
+      "Back · keep the check in this TUI",
       "desk"
     ]
   ],
   "screens": {
     "54": [
       "{pine-bold}New project{}                                   {muted}Esc back{}",
-      "{line}──────────────────────────────────────────────────────{}",
-      "Under Demi",
-      "{gold-bold}Start not confirmed · no resend{}",
-      "{line}──────────────────────────────────────────────────────{}",
-      "",
-      "Atlas",
-      "How do we change a CSV header safely?",
+      "{muted}Project details",
+      "{muted}Under Demi",
+      "{gold-bold}Start not confirmed · no resend",
+      "{pine-bold}Repository · {}/work/atlas",
       "",
       "",
       "",
@@ -43,18 +39,18 @@
       "",
       "",
       "",
-      "{muted}Read only{}",
-      "{pine-bold}Enter check status{}"
+      "",
+      "{line}──────────────────────────────────────────────────────",
+      "{muted}Atlas",
+      "{muted}How do we change a CSV header safely?",
+      "{pine-bold:startreceipt}Enter{} check status"
     ],
     "p": [
       "{pine-bold}New project{}                     {muted}Esc back{}",
-      "{line}────────────────────────────────────────{}",
-      "Under Demi",
-      "{gold-bold}Start not confirmed · no resend{}",
-      "{line}────────────────────────────────────────{}",
-      "",
-      "Atlas",
-      "How do we change a CSV header safely?",
+      "{muted}Project details",
+      "{muted}Under Demi",
+      "{gold-bold}Start not confirmed · no resend",
+      "{pine-bold}Repository · {}/work/atlas",
       "",
       "",
       "",
@@ -85,18 +81,18 @@
       "",
       "",
       "",
-      "{muted}Read only{}",
-      "{pine-bold}Enter check status{}"
+      "",
+      "{line}────────────────────────────────────────",
+      "{muted}Atlas",
+      "{muted}How do we change a CSV header safely?",
+      "{pine-bold:startreceipt}Enter{} check status"
     ],
     "k": [
       "{pine-bold}New project{}                     {muted}Esc back{}",
-      "{line}────────────────────────────────────────{}",
-      "Under Demi",
-      "{gold-bold}Start not confirmed · no resend{}",
-      "{line}────────────────────────────────────────{}",
-      "",
-      "Atlas",
-      "How do we change a CSV header safely?",
+      "{muted}Project details",
+      "{muted}Under Demi",
+      "{gold-bold}Start not confirmed · no resend",
+      "{pine-bold}Repository · {}/work/atlas",
       "",
       "",
       "",
@@ -109,18 +105,18 @@
       "",
       "",
       "",
-      "{muted}Read only{}",
-      "{pine-bold}Enter check status{}"
+      "",
+      "{line}────────────────────────────────────────",
+      "{muted}Atlas",
+      "{muted}How do we change a CSV header safely?",
+      "{pine-bold:startreceipt}Enter{} check status"
     ],
     "80": [
       "{pine-bold}New project{}                                                             {muted}Esc back{}",
-      "{line}────────────────────────────────────────────────────────────────────────────────{}",
-      "Under Demi",
-      "{gold-bold}Start not confirmed · no resend{}",
-      "{line}────────────────────────────────────────────────────────────────────────────────{}",
-      "",
-      "Atlas",
-      "How do we change a CSV header safely?",
+      "{muted}Project details",
+      "{muted}Under Demi",
+      "{gold-bold}Start not confirmed · no resend",
+      "{pine-bold}Repository · {}/work/atlas",
       "",
       "",
       "",
@@ -135,18 +131,18 @@
       "",
       "",
       "",
-      "{muted}Read only{}",
-      "{pine-bold}Enter check status{}"
+      "",
+      "{line}────────────────────────────────────────────────────────────────────────────────",
+      "{muted}Atlas",
+      "{muted}How do we change a CSV header safely?",
+      "{pine-bold:startreceipt}Enter{} check status"
     ],
     "120": [
       "{pine-bold}New project{}                                                                                                     {muted}Esc back{}",
-      "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────{}",
-      "Under Demi",
-      "{gold-bold}Start not confirmed · no resend{}",
-      "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────{}",
-      "",
-      "Atlas",
-      "How do we change a CSV header safely?",
+      "{muted}Project details",
+      "{muted}Under Demi",
+      "{gold-bold}Start not confirmed · no resend",
+      "{pine-bold}Repository · {}/work/atlas",
       "",
       "",
       "",
@@ -161,8 +157,12 @@
       "",
       "",
       "",
-      "{muted}Read only{}",
-      "{pine-bold}Enter check status{}"
+      "",
+      "{line}────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+      "{muted}Atlas",
+      "{muted}How do we change a CSV header safely?",
+      "{pine-bold:startreceipt}Enter{} check status"
     ]
-  }
+  },
+  "pair": ""
 }

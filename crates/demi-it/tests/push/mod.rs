@@ -1,4 +1,4 @@
-//! Opt-in ntfy phone push (DESIGN §12) end to end: most tests put a fake
+//! Opt-in ntfy phone push end to end: most tests put a fake
 //! `curl` first on PATH. The multi-root case uses real curl against loopback
 //! only; it has no route to an external server.
 use super::desktop_cases::{answer, failed, question};

@@ -67,7 +67,7 @@ main{width:calc(100% - 24px)}
 .bar{padding:0;margin:0;min-height:42px}
 .nav{display:flex;justify-content:space-between;gap:0;width:100%}
 .nav a{font-size:13px;min-height:40px;padding:10px 0 7px}
-.phone .deck{border-radius:0;box-shadow:none;margin-left:-12px;width:100vw;max-width:none}
+.phone .deck{border-radius:0;box-shadow:none;margin-inline:-12px;width:calc(100% + 24px);max-width:none}
 .phone .paper{padding:0}
 .phone .review{max-width:560px;margin:auto}
 .review .actions{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:11px 0 14px}

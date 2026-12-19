@@ -1,4 +1,4 @@
-//! jj workspaces for isolated agents (DESIGN §9).
+//! jj workspaces for isolated agents.
 //!
 //! Demi disables automatic stale recovery except for the snapshot before
 //! starting work in a verified, solely used managed workspace. Queries use

@@ -789,7 +789,7 @@ fn push_target(d: &Daemon, s: &State, parent: &AgentId) -> Result<Option<PushTar
         .filter(|bridge| !bridge.pushes.is_closed());
     Ok(match recipient(d, parent, bridge.is_some())? {
         // A busy parent gets everything that settled meanwhile at once,
-        // as one new turn, once it is idle (DESIGN §5 Push).
+        // as one new turn, once it is idle.
         Some(Recipient::Headless)
             if d.existing_handle(parent)
                 .is_some_and(|h| h.holds_deliveries()) =>

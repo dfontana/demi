@@ -1,4 +1,4 @@
-//! Pi's agent directory (`PI_CODING_AGENT_DIR`, DESIGN §10): the root of the
+//! Pi's agent directory (`PI_CODING_AGENT_DIR`): the root of the
 //! global MCP catalog and the directory passed to every Pi launch.
 
 use std::path::PathBuf;

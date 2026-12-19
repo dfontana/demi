@@ -1,7 +1,7 @@
 {
   "title": "Occupied draft",
-  "caption": "No overwrite and no automatic append. Keep both sources discoverable. A stash is temporary; notes stay owned by the external viewer.",
-  "note": "Only import the exact saved review for the original target and only when its draft is empty. The same review can be revisited.",
+  "caption": "Design example of preserving notes when the destination draft is occupied.",
+  "note": "In the live flow, saved notes stay in tuicr. Reopen the review for the exact recipient/workspace and return when its draft is empty.",
   "pair": "",
   "actions": [
     [
@@ -169,5 +169,6 @@
       "Add a migration note…                                                                                                   ",
       "{muted}NORMAL  Space p e review{}                                                                                        {pine-bold:xmcp}MCP 2 on"
     ]
-  }
+  },
+  "design_only": true
 }

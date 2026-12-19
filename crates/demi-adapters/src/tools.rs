@@ -1,4 +1,4 @@
-//! Tool classification (DESIGN §6): the table is data; unknown tools fall
+//! Tool classification: the table is data; unknown tools fall
 //! back to `Other` with the tool name as the title.
 
 use std::path::{Path, PathBuf};

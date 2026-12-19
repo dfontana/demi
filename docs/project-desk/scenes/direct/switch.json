@@ -1,13 +1,13 @@
 {
   "title": "Switching · action in flight",
-  "caption": "A director send was already in progress. Leave both controls disabled until its receipt is known. This is not a promise to recall input already sent.",
-  "note": "An old director turn may still mention Atlas. Fence new actions against the current handler and revision. Do not cancel the other projects.",
+  "caption": "Design exploration of a transfer with an earlier send in flight.",
+  "note": "The older diagram is not a guarantee that every in-flight action is recalled or canceled. Earlier admitted work can still settle.",
   "pair": "",
   "actions": [
     [
-      "Receipt",
-      "Takeover confirmed",
-      "owned"
+      "Example",
+      "Compare Q17 still pending after a transfer",
+      "pending"
     ],
     [
       "Disconnect",
@@ -169,5 +169,6 @@
       "╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────{ink-dim} HELD {}╯",
       "{muted} · Space l  Issue details"
     ]
-  }
+  },
+  "design_only": true
 }

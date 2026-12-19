@@ -1,7 +1,7 @@
 {
   "title": "General · checkpoint",
-  "caption": "One outcome closes the loop. The topic link now shows a resolved decision. The draft you left in General is untouched.",
-  "note": "This reply belongs in General because you requested the checkpoint. Routine updates stay in the project history. No further approval is implied.",
+  "caption": "Design scenario: a requested checkpoint could finish a discussion loop.",
+  "note": "The old compact reply layout is illustrative only. Current progress is acknowledged in Updates, not from the transcript.",
   "pair": "",
   "actions": [
     [
@@ -169,5 +169,6 @@
       "If that slips, move the preview to {ink-on-pine} ",
       "{muted}INSERT  Esc normal · Enter send{}                                                                                 {pine-bold:xmcp}MCP 2 on"
     ]
-  }
+  },
+  "design_only": true
 }

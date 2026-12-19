@@ -270,7 +270,7 @@ pub struct Handle {
 
 impl Handle {
     /// The live harness is mid-run or about to start one, so result and
-    /// request pushes wait and reach it later as one new turn (DESIGN §5 Push).
+    /// request pushes wait and reach it later as one new turn.
     pub(crate) fn holds_deliveries(&self) -> bool {
         self.delivery_hold.load(Ordering::Relaxed)
     }

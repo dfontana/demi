@@ -1,6 +1,6 @@
 # Demi's Pi bridge
 
-Demi loads this extension only in its own Pi processes. There is no separate extension installation or runtime npm install; Pi supplies the extension API and TypeBox. For a breaking daemon/bridge upgrade, [quiesce the old runtime](../docs/OPERATIONS.md#upgrade-an-existing-runtime) first: a surviving Pi process does not replace its extension when demid restarts.
+Demi loads this extension only in its own Pi processes. There is no separate extension installation or runtime npm install; Pi supplies the extension API and TypeBox. For a breaking daemon/bridge upgrade, [quiesce the old runtime](../docs/guide.md#upgrade-and-rollback) first: a surviving Pi process does not replace its extension when demid restarts.
 
 Demi's `/model` picker asks the live, target agent's RPC bridge for its resolved Pi model scope. The additive `bridge.modelScope` query and `bridge.modelScopeReply` are scoped to that connection; they do not change the protocol version or affect other bridge operations. A missing, outdated or unresponsive bridge makes the picker unavailable; it never falls back to the provider catalogue. A Pi process surviving a daemon upgrade still has its old extension until reloaded or relaunched. The `demi data models` CLI and `/thinking` picker keep their existing behavior.
 
@@ -13,7 +13,7 @@ TUI action, not a bridge tool.
 
 These headless leads use Pi's trusted user extensions (including provider registrations) and user model/auth settings. Demi declines project-local trust, disables MCP, and selects only native `read`/`ls` and the bridge's workspace request and implementer coordination tools. The bridge drops shadowed native names from the active tools, blocks other and nested model tool calls, and rejects Pi's native shell RPC. The daemon remains responsible for admitting a verified isolated implementation worker and authorizing coordination. The discussion lead never takes on the worker's tools or attaches to interactive Pi.
 
-This is a model tool and launch policy, not an OS sandbox. Owner-installed extensions run trusted code. Custom launchers must honor Pi's flags. Demi preserves an explicit `--no-extensions` / `-ne` and refuses conflicting tool, session, or resource arguments in the configured command prefix. See [upstream integration notes](../docs/REFERENCE.md#mcp-extension).
+This is a model tool and launch policy, not an OS sandbox. Owner-installed extensions run trusted code. Custom launchers must honor Pi's flags. Demi preserves an explicit `--no-extensions` / `-ne` and refuses conflicting tool, session, or resource arguments in the configured command prefix. See [upstream integration notes](../docs/architecture.md#mcp-extension).
 
 ## Project handling
 

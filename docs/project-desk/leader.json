@@ -34,29 +34,25 @@
   },
   "pmenu": {
     "prefix": "p",
-    "label": "Project",
+    "label": "Project · regular project chat",
     "commands": {
       "l": "Look at lead",
-      "n": "New topic",
-      "s": "Set aside",
+      "n": "New discussion",
+      "h": "Take over",
+      "c": "Handler status",
       "f": "Set aside list",
-      "a": "Artifacts",
-      "e": "External review",
-      "w": "Workspace",
-      "h": "Take over"
+      "a": "Artifacts"
     }
   },
   "pmine": {
     "prefix": "p",
-    "label": "Project",
+    "label": "Project · lightweight Overview",
     "commands": {
       "l": "Look at lead",
-      "n": "New topic",
+      "r": "Rename project",
       "h": "Hand back",
-      "f": "Set aside list",
-      "a": "Artifacts",
-      "e": "External review",
-      "w": "Workspace"
+      "c": "Handler status",
+      "f": "Set aside list"
     }
   },
   "bmenu": {
@@ -75,7 +71,7 @@
       "r": "Resume",
       "c": "Compact",
       "p": "Park",
-      "w": "Wake",
+      "w": "Wake (no prompt)",
       "k": "Kill…",
       "d": "Delete…"
     }
@@ -89,6 +85,26 @@
       "c": "Compact idle",
       "p": "Park idle",
       "w": "Wake parked"
+    }
+  },
+  "cdraft": {
+    "prefix": "c",
+    "label": "Chat · New project",
+    "commands": {
+      "m": "Model",
+      "t": "Thinking",
+      "r": "New project repository",
+      "n": "Last notice"
+    }
+  },
+  "poverview": {
+    "prefix": "p",
+    "label": "Project · regular Overview",
+    "commands": {
+      "n": "New discussion",
+      "r": "Rename discussion",
+      "h": "Take over",
+      "c": "Handler status"
     }
   }
 }

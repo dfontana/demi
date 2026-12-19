@@ -1,6 +1,6 @@
 #![recursion_limit = "256"]
 
-//! Demi's wire vocabulary (DESIGN §5, §7).
+//! Demi's wire vocabulary.
 //!
 //! Transcript items, live updates, permission requests and question forms are
 //! ACP schema types ([`acp`]). Fields ACP lacks travel in ACP `_meta` under the

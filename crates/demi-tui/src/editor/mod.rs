@@ -1,4 +1,4 @@
-//! Demi's private Helix-behaviour editor for the TUI input boxes (DESIGN §12).
+//! Demi's private Helix-behaviour editor for the TUI input boxes.
 //!
 //! Helix 25.07.1 is the behavioural spec. Demi owns the command map, terminal
 //! key routing, soft-wrap layout and ratatui drawing; only Helix core editing

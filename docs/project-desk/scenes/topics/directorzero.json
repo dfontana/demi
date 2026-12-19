@@ -1,7 +1,7 @@
 {
   "title": "No projects yet",
-  "caption": "Start in General with zero projects. Press Space n in Normal, or Space w to see the empty Desk first.",
-  "note": "A topic is a separate discussion with the same director, not a new session or a project launch.",
+  "caption": "Historical design illustration of an earlier director-discussion flow. Not a v0.1.1 control reference.",
+  "note": "This scene predates the lightweight New project route. Existing director-origin records can be read through their original Desk rows or saved links. Earlier create, send, rename and link controls are retired. The original address and any old display-only link do not confer project authority.",
   "pair": "",
   "actions": [
     [

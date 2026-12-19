@@ -1,7 +1,7 @@
 {
   "title": "Chat menu",
   "caption": "Chat commands follow the addressed agent. Usage and the MCP panel belong to Demi here, not the last project you inspected. In this example, Stash / restore moves your draft into this chat’s empty stash.",
-  "note": "Keep /model and /mcp. Use Space c t when not typing to cycle thinking. Shift+Tab can now mean “previous” instead of changing the model’s behavior. The s key stashes or restores immediately, without a panel or Enter.",
+  "note": "This is a General chat example. Repository appears in the New project draft’s Chat menu only. A fresh Last notice is frozen at the opening Space, not at the final n.",
   "pair": "",
   "actions": [
     [
@@ -53,6 +53,11 @@
       "Esc",
       "Cancel",
       "general"
+    ],
+    [
+      "Example",
+      "Compare the New project Chat menu",
+      "cdraft"
     ]
   ],
   "screens": {

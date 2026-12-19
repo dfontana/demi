@@ -1,4 +1,4 @@
-//! The multicall `demi` binary (DESIGN §3): the CLI, `demi daemon`,
+//! The multicall `demi` binary: the CLI, `demi daemon`,
 //! and the default terminal UI. `demi mcp` arrives in M4.
 
 /// Command output: a closed pipe (`demi agent ls | head`) exits quietly.

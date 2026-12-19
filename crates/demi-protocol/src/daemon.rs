@@ -1,4 +1,4 @@
-//! Daemon API (DESIGN §5): JSON-RPC 2.0 over `<runtime>/demid.sock`,
+//! Daemon API: JSON-RPC 2.0 over `<runtime>/demid.sock`,
 //! LF-delimited. The first call on every connection is `hello`.
 
 use std::collections::BTreeMap;
@@ -312,7 +312,7 @@ pub struct EligibleParams<T> {
 
 /// `agents.resolve`: an agent by exact name, else by a unique id prefix
 /// (case-insensitive). Names are unique; a prefix matching several agents is
-/// refused (DESIGN §5).
+/// refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolveParams {

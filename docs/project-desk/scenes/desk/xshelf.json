@@ -1,22 +1,22 @@
 {
   "title": "Cedar is running",
   "caption": "A set-aside project can remain busy. This filter distinguishes activity and local drafts without adding a progress badge.",
-  "note": "Bring back only changes visibility. Inspecting the list does not affect Updates. This is not a change to the existing session-local prompt stash. The activity rule still refers to the underlying chat.",
+  "note": "Enter brings the exact project back to the Desk, without wake, resume, send or progress acknowledgment. Draft and stash remain in their own chat.",
   "pair": "",
   "actions": [
     [
-      "Demo",
-      "Bring Cedar back",
-      "xbusy"
+      "Enter",
+      "Bring back the exact project",
+      "desk"
     ],
     [
-      "Demo",
-      "Active projects",
-      "xhidden"
+      "Esc",
+      "Back from this list",
+      "desk"
     ],
     [
-      "Demo",
-      "Back to chat",
+      "Example",
+      "Active chat",
       "xbusy"
     ]
   ],
@@ -49,7 +49,7 @@
       "",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────────────────{} {iris-bold:xstash}● Stashed",
       "",
-      "{pine-bold:xbusy}Enter bring back{}                           {muted:xhidden}Esc to Desk"
+      "{pine-bold:desk}Enter bring back{}                           {muted:xhidden}Esc to Desk"
     ],
     "p": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} General ▾ {}   {ink-on-f2e9e1-bold} ◆ 1 {} {pine-on-f2e9e1-bold} Updates 2 ",
@@ -91,7 +91,7 @@
       "",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
       "",
-      "{pine-bold:xbusy}Enter bring back{}             {muted:xhidden}Esc to Desk"
+      "{pine-bold:desk}Enter bring back{}             {muted:xhidden}Esc to Desk"
     ],
     "k": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} General ▾ {}   {ink-on-f2e9e1-bold} ◆ 1 {} {pine-on-f2e9e1-bold} Updates 2 ",
@@ -115,7 +115,7 @@
       "",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}──────{} {iris-bold:xstash}● Stash",
       "",
-      "{pine-bold:xbusy}Enter bring back{}             {muted:xhidden}Esc to Desk"
+      "{pine-bold:desk}Enter bring back{}             {muted:xhidden}Esc to Desk"
     ],
     "80": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} General ▾ {}                                     {ink-on-f2e9e1-bold} ◆ Inbox 1 {} {pine-on-f2e9e1-bold} Updates 2 ",
@@ -141,7 +141,7 @@
       "",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
-      "{pine-bold:xbusy}Enter bring back{}                                                     {muted:xhidden}Esc to Desk"
+      "{pine-bold:desk}Enter bring back{}                                                     {muted:xhidden}Esc to Desk"
     ],
     "120": [
       "{rose-bold-rev} Demi ▾ {} {pine-on-faf4ed-bold-rev} General ▾ {}                                                                             {ink-on-f2e9e1-bold} ◆ Inbox 1 {} {pine-on-f2e9e1-bold} Updates 2 ",
@@ -167,7 +167,7 @@
       "",
       "{pine-bold:xteam}Demi thinking{muted:xteam} · 2 workers{} {line:moving}────────────────────────────────────────────────────────────────────────────────────{} {iris-bold:xstash}● Stashed",
       "",
-      "{pine-bold:xbusy}Enter bring back{}                                                                                             {muted:xhidden}Esc to Desk"
+      "{pine-bold:desk}Enter bring back{}                                                                                             {muted:xhidden}Esc to Desk"
     ]
   }
 }

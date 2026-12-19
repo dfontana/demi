@@ -1,4 +1,4 @@
-//! The MCP catalog (DESIGN §10): `mcp.catalog` (M2-09).
+//! The MCP catalog: `mcp.catalog` (M2-09).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

@@ -54,7 +54,7 @@ fn token_end(src: &str) -> usize {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
-    /// `<agent-result id name turn status>`: a worker's settled turn (DESIGN §5).
+    /// `<agent-result id name turn status>`: a worker's settled turn.
     Result,
     /// `<agent-message from id>`: text another agent sent.
     Message,

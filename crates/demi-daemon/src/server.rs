@@ -1,4 +1,4 @@
-//! The JSON-RPC server on `demid.sock` (DESIGN §5). Same user only: the
+//! The JSON-RPC server on `demid.sock`. Same user only: the
 //! peer uid must match. `hello` must come first and match the protocol
 //! version.
 
@@ -952,7 +952,7 @@ fn hello(d: &Arc<Daemon>, p: Value) -> std::result::Result<(Value, Hello), RpcEr
             RpcError::VERSION,
             format!(
                 "protocol {} != daemon {PROTOCOL_VERSION}; use a matching client or bridge. \
-                 See docs/OPERATIONS.md before switching versions.",
+                 See docs/guide.md before switching versions.",
                 h.protocol_version
             ),
         ));
