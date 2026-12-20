@@ -48,6 +48,20 @@ struct Draft {
     feedback: Option<(Severity, String)>,
 }
 
+impl Draft {
+    fn select_repository(&mut self, selection: Option<String>) {
+        // An inline refusal describes an earlier submission, not this new
+        // choice. Keep it when the path did not change (including a trailing
+        // `/` from completion); don't discard any receipts or Issues.
+        if self.repository.as_deref().map(Path::new) != selection.as_deref().map(Path::new) {
+            self.error = None;
+        }
+        self.repository = selection;
+        self.revision += 1;
+        self.feedback = None;
+    }
+}
+
 struct RepositoryField {
     editor: Editor,
     original: Option<String>,
@@ -560,10 +574,8 @@ impl App {
         if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root)
             && draft.attempt.is_none()
         {
-            draft.repository = None;
+            draft.select_repository(None);
             draft.repository_field = None;
-            draft.revision += 1;
-            draft.feedback = None;
         }
         self.reset_project_completion();
         self.dirty = true;
@@ -597,9 +609,7 @@ impl App {
         if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root)
             && draft.attempt.is_none()
         {
-            draft.repository = Some(path);
-            draft.revision += 1;
-            draft.feedback = None;
+            draft.select_repository(Some(path));
         }
         self.project_draft_edit(|editor| editor.replace(0, editor.text().chars().count(), "", 0));
         self.dirty = true;
@@ -666,9 +676,7 @@ impl App {
             return;
         }
         if let Some(draft) = self.desk.lightweight.drafts.get_mut(&root) {
-            draft.repository = selection;
-            draft.revision += 1;
-            draft.feedback = None;
+            draft.select_repository(selection);
         }
         self.reset_project_completion();
         self.dirty = true;

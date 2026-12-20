@@ -574,8 +574,8 @@ fn new_project_repository_journey() {
     const SPACES: &str = "SELECT COUNT(*) FROM workspaces";
 
     for (cols, rows, outside) in [
-        (120, 24, "outside"),
         (54, 28, "external storage with spaces"),
+        (120, 24, "outside"),
         (
             40,
             22,
@@ -695,6 +695,13 @@ fn new_project_repository_journey() {
         tui.wait_for("corrected draft with selected source", WAIT, |t| {
             t.shown("external checkout") && t.shown(NAME) && !t.shown("Repository path")
         });
+        assert!(
+            !tui.shown("Start refused · draft kept") && !tui.shown("exact root"),
+            "obsolete repository refusal after choosing a different source: {}",
+            tui.screen()
+        );
+        assert!(projects(&mut owner).is_empty());
+        assert!(prompt_inputs(&world, &root, 1).is_empty());
         tui.key(b"\r");
         wait_recipient(&mut tui, NAME);
         show(&mut tui, REPLY);

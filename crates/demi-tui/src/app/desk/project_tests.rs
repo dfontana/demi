@@ -696,6 +696,87 @@ fn repository_source_is_wired_to_create_and_retained_on_refusal() {
         page.contains("Repository ·") && page.contains("external repository"),
         "{page}"
     );
+
+    esc(&mut app);
+    keys(&mut app, " cr");
+    app.paste(&format!("@{source}/ "));
+    enter(&mut app);
+    assert!(paint(&mut app, 54, 28).contains("Start refused · draft kept"));
+    keys(&mut app, " cr");
+    app.paste("\"unfinished");
+    enter(&mut app);
+    assert!(app.project_repository_field_active());
+    assert!(
+        app.notice_text()
+            .contains("close the quoted repository path")
+    );
+    assert!(paint(&mut app, 54, 28).contains("Start refused · draft kept"));
+    esc(&mut app);
+    assert!(paint(&mut app, 54, 28).contains("Start refused · draft kept"));
+
+    app.operation_issue(
+        RecoveryOrigin::TruncatedNotice,
+        Severity::Warning,
+        "Other diagnostic",
+        "Keep the unrelated notice and Issue",
+    );
+    keys(&mut app, " cr");
+    app.paste("/tmp/new source");
+    enter(&mut app);
+    let page = paint(&mut app, 54, 28);
+    assert!(page.contains("Unsent · no workspace or session"), "{page}");
+    assert!(!page.contains("registered JJ checkout"), "{page}");
+    assert_eq!(app.project_draft_repository(), Some("/tmp/new source"));
+    assert_eq!(
+        app.project_draft_editor().unwrap().0.text(),
+        "Inspect this source"
+    );
+    assert!(app.pending.is_none());
+    assert!(app.notice_text().contains("Other diagnostic"));
+    assert_eq!(app.issue_origins().count(), 1);
+}
+
+#[test]
+fn repository_replace_and_clear_retire_the_attempt_without_sending() {
+    for (command, expected) in [
+        ("/repo /tmp/replacement", Some("/tmp/replacement")),
+        ("/repo clear", None),
+        ("", None), // Ctrl+x in the picker.
+    ] {
+        let mut app = app();
+        keys(&mut app, " n");
+        app.paste("/repo /tmp/old");
+        enter(&mut app);
+        let (_, status) = create(&mut app, "A draft to retain");
+        app.project_create_done(
+            status,
+            Err(OperationError::NotAttempted(
+                "Director context changed".into(),
+            )),
+        );
+        assert!(paint(&mut app, 54, 28).contains("Start not attempted · draft kept"));
+        if command.is_empty() {
+            esc(&mut app);
+            keys(&mut app, " cr");
+            app.key(KeyEvent::new(
+                KeyCode::Char('x'),
+                crossterm::event::KeyModifiers::CONTROL,
+            ));
+            assert_eq!(
+                app.project_draft_editor().unwrap().0.text(),
+                "A draft to retain"
+            );
+        } else {
+            app.project_draft_edit(|editor| editor.set_text(command));
+            enter(&mut app);
+            assert!(app.project_draft_editor().unwrap().0.text().is_empty());
+        }
+        let page = paint(&mut app, 54, 28);
+        assert!(page.contains("Unsent · no workspace or session"), "{page}");
+        assert!(!page.contains("Director context changed"), "{page}");
+        assert_eq!(app.project_draft_repository(), expected);
+        assert!(app.pending.is_none());
+    }
 }
 
 #[test]
