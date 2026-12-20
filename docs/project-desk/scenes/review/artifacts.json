@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Artifacts",
   "caption": "Static hand-edited example, not a capture or live publication. The exact list scope and publisher are separate; every value is illustrative and no link or token is included.",
   "note": "General’s director can publish, even when a worker prepared the files. That publication belongs to the director, not the worker; it may be absent from the project list. Deleting a worker does not remove the director’s copy, and /new keeps the director ID. Artifact feedback goes to the actual publisher. Enter or y copies the selected receipt's reusable link, which opens its latest edition; Ctrl+r refreshes this exact scope; u opens edition-pinned Unpublish artifact?. See the owner guide’s Review artifacts section for exact-creator lookup and removal.",

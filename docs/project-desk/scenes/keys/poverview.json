@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Project",
   "caption": "Overview uses this Project menu instead of inline action hints. This excerpt highlights Discuss with Demi, Rename discussion, Take over and Handler status; other applicable Project commands are not illustrated here.",
   "note": "Rename discussion appears only on a writable selected discussion. Selecting a different row does not retarget an implementation workspace command. Esc cancels the prefix without opening the row.",

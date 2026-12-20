@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Unpublish artifact?",
   "caption": "Static hand-edited confirmation illustration only. Field values are omitted; this is not a capture, live publication, owner state, link or token.",
   "note": "The sheet identifies Artifact, Creator, Creator ID, Key and Edition. Enter or a deliberate click on the painted Enter unpublish action accepts; Esc cancels. Confirmed Unpublish revokes the link and deletes saved feedback, but input already sent to Pi stays sent. A changed or missing selection reports “No unpublish: changed or gone” rather than removing a different artifact. This scene performs no action.",

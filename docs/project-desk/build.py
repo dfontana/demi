@@ -384,6 +384,10 @@ def echo_png(cells):
     return b"".join(chunks)
 
 
+CURRENT_VERSION = "v0.1.2"
+CURRENT_ILLUSTRATION = f"{CURRENT_VERSION} illustration"
+
+
 def scene_kind(k):
     scene = meta[k]
     if scene.get("historical"):
@@ -396,7 +400,7 @@ def scene_kind(k):
         return "Historical illustration · read only"
     if scene.get("design_only"):
         return "Design only"
-    return "v0.1.1 illustration"
+    return CURRENT_ILLUSTRATION
 
 
 def screenbuf(k):
@@ -429,7 +433,7 @@ def screenbuf(k):
             val = e(t)
             cells.append(
                 a(dest, val, cl, title(dest))
-                if dest and scene_kind(k) == "v0.1.1 illustration"
+                if dest and scene_kind(k) == CURRENT_ILLUSTRATION
                 else f'<span class="{cl}">' + val + "</span>"
             )
         body.append('<div class="row">' + "".join(cells) + "</div>")
@@ -657,7 +661,7 @@ def render(k):
             "Historical v0.1.1 illustration · read only": "Compare v0.1.1 historical illustration →",
             "Current working-tree illustration · unreleased": "Compare current working-tree illustration →",
             "Design only": "Compare design proposal →",
-            "v0.1.1 illustration": "Compare v0.1.1 illustration →",
+            CURRENT_ILLUSTRATION: f"Compare {CURRENT_VERSION} illustration →",
         }[scene_kind(pair)]
         link1 = a(pair, comparison)
     simulation = {
@@ -666,7 +670,7 @@ def render(k):
         "Historical v0.1.1 illustration · read only": "Retired v0.1.1 controls are not simulated.",
         "Current working-tree illustration · unreleased": "Hand-edited illustration of approved unreleased behavior, not a release capture.",
         "Design only": "Proposal, not a current key or feature reference.",
-        "v0.1.1 illustration": "Sample terminal cells · links illustrate effects, not a running app.",
+        CURRENT_ILLUSTRATION: "Sample terminal cells · links illustrate effects, not a running app.",
     }[kind]
     return (
         begin(k)
@@ -729,7 +733,7 @@ def keysbox(name, entries):
 
 def listing():
     intro = banner(
-        "Demi v0.1.1 · offline examples",
+        f"Demi {CURRENT_VERSION} · offline examples",
         "Project Desk",
         "Choose a workflow, then follow links under each grid. Change size without leaving the scene. Illustrations simplify the terminal; historical captures and design-only proposals are labeled separately.",
         [
@@ -862,7 +866,7 @@ def listing():
 
 def keyref():
     out = banner(
-        "Demi v0.1.1 / contextual commands",
+        f"Demi {CURRENT_VERSION} / contextual commands",
         "Find a key in context",
         "Leave Insert first. Press Space, then one key at a time. The menu shows commands for the current view and target; muted entries are unavailable. Use ? for local controls. Browser links are examples, not key bindings.",
         [
@@ -968,7 +972,7 @@ def keyref():
                 ("Space p w", "Read Workspace details", "workspace"),
                 ("Space p e", "Open external review when eligible", "review"),
                 ("Space p a", "List this exact worker subtree’s artifacts", "artifacts"),
-                ("Enter / y", "Copy the selected edition link to open", "copiedurl"),
+                ("Enter / y", "Copy the link to the latest edition", "copiedurl"),
                 ("u", "Open Unpublish artifact? for the selected edition", "unpublish"),
                 ("Ctrl+r", "Refresh this exact artifact scope", "artifacts"),
             ],

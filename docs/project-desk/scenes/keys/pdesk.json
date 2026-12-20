@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Project commands · scoped from General",
   "caption": "From General, Space p opens a chooser. Enter on Atlas scopes the Project menu to Atlas without opening its chat or changing General’s draft. This is a menu excerpt.",
   "note": "Only the exact selected project is acted on; its artifact list uses that project scope and does not infer ownership from staging files. The chosen scope is temporary. Esc cancels it and returns to General.",

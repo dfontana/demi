@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Link sent",
   "caption": "Static hand-edited illustration only; it does not copy a real link or depict a live publication. The copied receipt link opens its latest edition and is scoped to this exact list.",
   "note": "The terminal may not confirm clipboard delivery over SSH. Report “sent” rather than promising “copied” when that is all we know. A copied link gives access to the latest edition for that receipt, not approval to act. Feedback goes to the actual publishing agent, not necessarily to the lead responsible for the staged files.",

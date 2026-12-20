@@ -1,5 +1,4 @@
 {
-  "working_tree": true,
   "title": "Atlas / Overview",
   "caption": "Source-backed, hand-edited illustration of current Overview rows; not a capture or live owner state. The selected Repository is the saved source, not a workspace. The owner-held lead chat is this project’s discussion; Mira is its exact direct worker.",
   "note": "Enter on Mira opens her exact worker chat; only then use Workspace or External review for Mira. A highlighted worker does not retarget actions. Space p r renames the project label. Space p h changes coordination, not chat or context.",
