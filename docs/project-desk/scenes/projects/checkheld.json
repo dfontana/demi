@@ -1,11 +1,11 @@
 {
   "title": "For this lead · held input recovery",
-  "caption": "When the exact lightweight lead chat offers Alt+↑ recover, it returns unsent held text to Atlas’s local draft. No writer starts and nothing is sent.",
+  "caption": "When the exact owner-led lead chat offers Alt+↑ recover, it returns unsent held text to Atlas’s local draft. No writer starts and nothing is sent.",
   "note": "After a lost response, Check held recovery in Atlas’s Overview reads the original recovery receipt without re-arming. A missing receipt stays unknown. The durable Recovered input view is the latest confirmed text, not proof of the outcome of a particular outstanding attempt.",
   "actions": [
     [
       "Example",
-      "See the lightweight Overview",
+      "See the owner-led Overview",
       "implementation"
     ],
     [

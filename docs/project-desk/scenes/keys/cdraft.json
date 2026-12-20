@@ -1,7 +1,7 @@
 {
   "title": "Chat",
   "caption": "In the New project editor’s Normal mode, Space c shows its local command subset. Space c r opens the Repository field without replacing the text already in the prompt.",
-  "note": "Model, Thinking and Repository belong to this draft. Stash / restore also carries the launch and repository choices; it does not clear or send them. A fresh notice may be available. Live session and MCP controls are not offered here.",
+  "note": "Model, Thinking, Repository, and Stash / restore belong to this draft. Stashing carries the launch and repository choices; it does not clear or send them. A fresh notice may be available. Live session and MCP controls are not offered here.",
   "actions": [
     [
       "m",
@@ -37,6 +37,11 @@
       "Example",
       "Read about draft stash behavior",
       "keymap"
+    ],
+    [
+      "Example",
+      "Compare local draft stash behavior",
+      "xstash"
     ]
   ],
   "screens": {

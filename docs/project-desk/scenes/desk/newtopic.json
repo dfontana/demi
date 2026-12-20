@@ -1,6 +1,6 @@
 {
-  "title": "New discussion · regular project",
-  "caption": "Space p n on a regular project’s Overview or exact project chat opens a blank draft. There is no title field and nothing is created just by opening it.",
+  "title": "New discussion",
+  "caption": "Space p n in a project Overview or exact project chat opens a blank draft. There is no title field and nothing is created just by opening it.",
   "note": "The draft belongs to the exact project and director. The first accepted nonblank message supplies its display title and is sent verbatim to the same Pi session as General. The director must be running and idle; this route does not queue, wake or resume it.",
   "actions": [
     [

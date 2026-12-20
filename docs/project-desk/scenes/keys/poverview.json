@@ -1,8 +1,13 @@
 {
   "title": "Project",
-  "caption": "Overview uses this Project menu instead of inline action hints. This excerpt highlights Discuss with Demi, Rename discussion, Take over and Handler status; other applicable Project commands are not illustrated here.",
-  "note": "Rename discussion appears only on a writable selected discussion. Selecting a different row does not retarget an implementation workspace command. Esc cancels the prefix without opening the row.",
+  "caption": "Overview opens this shared Project menu. It shows the selected writable discussion’s Rename command, the lead-targeted Workspace command, and other exact project actions.",
+  "note": "Rename applies to the selected writable discussion; otherwise it can rename an eligible owner-led project. Workspace from Overview reads the exact lead, not the highlighted worker. In this example, Mira is the eligible direct isolated creator; open her exact chat before Workspace or External review for her. Nested or shared workers may leave Workspace targeted at the project lead, and External review remains gated by the exact original workspace creator.",
   "actions": [
+    [
+      "l",
+      "Look at lead",
+      "lightlead"
+    ],
     [
       "n",
       "Discuss with Demi",
@@ -10,7 +15,7 @@
     ],
     [
       "r",
-      "Rename discussion",
+      "Rename selected writable discussion",
       "renamediscussion"
     ],
     [
@@ -24,27 +29,37 @@
       "handlerstatus"
     ],
     [
+      "a",
+      "Artifacts for the exact project",
+      "artifactsproject"
+    ],
+    [
+      "w",
+      "Read this lead’s private cwd",
+      "leadworkspace"
+    ],
+    [
       "Esc",
-      "Back",
+      "Back to the Overview",
       "project"
     ],
     [
       "Example",
-      "Lightweight Overview commands",
-      "pmine"
+      "Open the exact worker before review",
+      "implementationchat"
     ]
   ],
   "screens": {
     "54": [
-      "{pine-bold}Project{}                          {muted}Atlas · Demi handling{}",
-      "{pine-bold:take}h{} Take over",
+      "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
+      "{pine-bold:lightlead}l{} Look at lead",
       "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:renamediscussion}r{} Rename discussion",
+      "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
-      "",
-      "",
-      "",
-      "",
+      "{pine-bold:artifactsproject}a{} Artifacts",
+      "{muted}e External review",
+      "{pine-bold:leadworkspace}w{} Workspace",
       "",
       "",
       "",
@@ -66,15 +81,15 @@
       "{muted}⌫ back · Esc cancel · ? Keys"
     ],
     "p": [
-      "{pine-bold}Project{}            {muted}Atlas · Demi handling{}",
-      "{pine-bold:take}h{} Take over",
+      "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
+      "{pine-bold:lightlead}l{} Look at lead",
       "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:renamediscussion}r{} Rename discussion",
+      "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
-      "",
-      "",
-      "",
-      "",
+      "{pine-bold:artifactsproject}a{} Artifacts",
+      "{muted}e External review",
+      "{pine-bold:leadworkspace}w{} Workspace",
       "",
       "",
       "",
@@ -108,15 +123,15 @@
       "{muted}⌫ back · Esc cancel · ? Keys"
     ],
     "k": [
-      "{pine-bold}Project{}            {muted}Atlas · Demi handling{}",
-      "{pine-bold:take}h{} Take over",
+      "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
+      "{pine-bold:lightlead}l{} Look at lead",
       "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:renamediscussion}r{} Rename discussion",
+      "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
-      "",
-      "",
-      "",
-      "",
+      "{pine-bold:artifactsproject}a{} Artifacts",
+      "{muted}e External review",
+      "{pine-bold:leadworkspace}w{} Workspace",
       "",
       "",
       "",
@@ -132,15 +147,15 @@
       "{muted}⌫ back · Esc cancel · ? Keys"
     ],
     "80": [
-      "{pine-bold}Project{}                                                    {muted}Atlas · Demi handling{}",
-      "{pine-bold:take}h{} Take over",
+      "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
+      "{pine-bold:lightlead}l{} Look at lead",
       "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:renamediscussion}r{} Rename discussion",
+      "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
-      "",
-      "",
-      "",
-      "",
+      "{pine-bold:artifactsproject}a{} Artifacts",
+      "{muted}e External review",
+      "{pine-bold:leadworkspace}w{} Workspace",
       "",
       "",
       "",
@@ -158,15 +173,15 @@
       "{muted}⌫ back · Esc cancel · ? Keys"
     ],
     "120": [
-      "{pine-bold}Project{}                                                                                            {muted}Atlas · Demi handling{}",
-      "{pine-bold:take}h{} Take over",
+      "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
+      "{pine-bold:lightlead}l{} Look at lead",
       "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:renamediscussion}r{} Rename discussion",
+      "{pine-bold:take}h{} Take over",
       "{pine-bold:handlerstatus}c{} Handler status",
-      "",
-      "",
-      "",
-      "",
+      "{pine-bold:artifactsproject}a{} Artifacts",
+      "{muted}e External review",
+      "{pine-bold:leadworkspace}w{} Workspace",
       "",
       "",
       "",

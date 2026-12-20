@@ -453,6 +453,7 @@
     "scenes/tree/treewake.json",
     "scenes/tree/treecompact.json",
     "scenes/review/workspace.json",
+    "scenes/review/leadworkspace.json",
     "scenes/review/review.json",
     "scenes/review/drift.json",
     "scenes/review/notesready.json",

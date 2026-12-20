@@ -1,12 +1,12 @@
 {
   "title": "Project",
-  "caption": "These are current Project commands in a regular project chat. Space p a lists artifacts for this exact selected project; use the exact implementation worker chat for its own subtree.",
-  "note": "A clean Take over is immediate. A real request opens a separate review; accepting changes only the handler. Workspace and review are depicted separately from the implementation worker’s chat; this regular-project menu does not select that worker. All displayed names and publication rows are illustrative, not live owner state.",
+  "caption": "This Project menu is in an owner-led lead chat. Project discussion and handler commands remain available without a workspace. The lead has no managed workspace, so External review is unavailable; Workspace reads the exact lead cwd.",
+  "note": "The Project menu targets the exact lead, not a highlighted child. A clean handler toggle acts immediately; Take over with an actual open request shows a separate review. Workspace details may say No managed workspace and show the lead directory. External review needs an eligible original lead with its own managed workspace; compare the exact worker chat for Mira’s isolated workspace.",
   "actions": [
     [
       "l",
-      "Look at lead",
-      "watch"
+      "Look at this exact lead",
+      "lightlead"
     ],
     [
       "n",
@@ -25,40 +25,35 @@
     ],
     [
       "a",
-      "Artifacts for the scoped project",
+      "Artifacts for this project",
       "artifactsproject"
     ],
     [
-      "Example",
-      "External review from the implementation chat",
-      "implementationchat"
-    ],
-    [
-      "Example",
-      "Workspace from the implementation chat",
-      "implementationchat"
+      "w",
+      "Read this lead’s private cwd",
+      "leadworkspace"
     ],
     [
       "Esc",
-      "Back",
-      "watch"
+      "Back to the lead chat",
+      "lightlead"
     ],
     [
       "Example",
-      "Compare regular Overview commands",
-      "poverview"
+      "Compare Project Overview commands",
+      "pmine"
     ]
   ],
   "screens": {
     "54": [
-      "{pine-bold}Project{}                                   {muted}Atlas · Mira{}",
+      "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
+      "{pine-bold:lightlead}l{} Look at lead",
+      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:take}h{} Take over",
-      "{pine-bold:watch}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi           {pine-bold:artifactsproject}a{} Artifacts",
-      "{pine-bold:handlerstatus}c{} Handler status           {pine-bold}e{} External review",
-      "{pine-bold}w{} Workspace",
-      "",
-      "",
+      "{pine-bold:handlerstatus}c{} Handler status",
+      "{pine-bold:artifactsproject}a{} Artifacts",
+      "{muted}e External review",
+      "{pine-bold:leadworkspace}w{} Workspace",
       "",
       "",
       "",
@@ -81,14 +76,14 @@
       "{muted}⌫ back · Esc cancel · ? Keys"
     ],
     "p": [
-      "{pine-bold}Project{}                     {muted}Atlas · Mira{}",
+      "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
+      "{pine-bold:lightlead}l{} Look at lead",
+      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:take}h{} Take over",
-      "{pine-bold:watch}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi    {pine-bold:artifactsproject}a{} Artifacts",
-      "{pine-bold:handlerstatus}c{} Handler status    {pine-bold}e{} External review",
-      "{pine-bold}w{} Workspace",
-      "",
-      "",
+      "{pine-bold:handlerstatus}c{} Handler status",
+      "{pine-bold:artifactsproject}a{} Artifacts",
+      "{muted}e External review",
+      "{pine-bold:leadworkspace}w{} Workspace",
       "",
       "",
       "",
@@ -123,14 +118,14 @@
       "{muted}⌫ back · Esc cancel · ? Keys"
     ],
     "k": [
-      "{pine-bold}Project{}                     {muted}Atlas · Mira{}",
+      "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
+      "{pine-bold:lightlead}l{} Look at lead",
+      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:take}h{} Take over",
-      "{pine-bold:watch}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi    {pine-bold:artifactsproject}a{} Artifacts",
-      "{pine-bold:handlerstatus}c{} Handler status    {pine-bold}e{} External review",
-      "{pine-bold}w{} Workspace",
-      "",
-      "",
+      "{pine-bold:handlerstatus}c{} Handler status",
+      "{pine-bold:artifactsproject}a{} Artifacts",
+      "{muted}e External review",
+      "{pine-bold:leadworkspace}w{} Workspace",
       "",
       "",
       "",
@@ -147,14 +142,14 @@
       "{muted}⌫ back · Esc cancel · ? Keys"
     ],
     "80": [
-      "{pine-bold}Project{}                                                             {muted}Atlas · Mira{}",
+      "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
+      "{pine-bold:lightlead}l{} Look at lead",
+      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:take}h{} Take over",
-      "{pine-bold:watch}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi                        {pine-bold:artifactsproject}a{} Artifacts",
-      "{pine-bold:handlerstatus}c{} Handler status                        {pine-bold}e{} External review",
-      "{pine-bold}w{} Workspace",
-      "",
-      "",
+      "{pine-bold:handlerstatus}c{} Handler status",
+      "{pine-bold:artifactsproject}a{} Artifacts",
+      "{muted}e External review",
+      "{pine-bold:leadworkspace}w{} Workspace",
       "",
       "",
       "",
@@ -173,14 +168,14 @@
       "{muted}⌫ back · Esc cancel · ? Keys"
     ],
     "120": [
-      "{pine-bold}Project{}                                                                                                     {muted}Atlas · Mira{}",
+      "{pine-bold}Project{} {muted}Atlas · Demi handling{}",
+      "{pine-bold:lightlead}l{} Look at lead",
+      "{pine-bold:newtopic}n{} Discuss with Demi",
       "{pine-bold:take}h{} Take over",
-      "{pine-bold:watch}l{} Look at lead",
-      "{pine-bold:newtopic}n{} Discuss with Demi                                            {pine-bold:artifactsproject}a{} Artifacts",
-      "{pine-bold:handlerstatus}c{} Handler status                                            {pine-bold}e{} External review",
-      "{pine-bold}w{} Workspace",
-      "",
-      "",
+      "{pine-bold:handlerstatus}c{} Handler status",
+      "{pine-bold:artifactsproject}a{} Artifacts",
+      "{muted}e External review",
+      "{pine-bold:leadworkspace}w{} Workspace",
       "",
       "",
       "",

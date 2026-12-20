@@ -6,7 +6,7 @@
   "actions": [
     [
       "Example",
-      "Compare the lightweight Atlas handback",
+      "Compare the owner-led Atlas handback",
       "handbackproject"
     ],
     [
@@ -36,7 +36,7 @@
     ],
     [
       "Space p",
-      "Project commands for this regular-project example",
+      "Project commands for this project context",
       "pmenu"
     ]
   ],

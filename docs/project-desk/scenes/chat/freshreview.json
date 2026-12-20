@@ -1,7 +1,7 @@
 {
   "title": "Fresh conversation · review",
   "caption": "Check the exact director and effect. Esc cancels and leaves /new in the draft. A separate Enter starts fresh after the review is visible. On terminals without releases, pause a second before pressing again.",
-  "note": "This keeps the same director ID, projects, workers and access. Its Pi session changes without compaction, summary, opening prompt or replay. Regular project discussions keep their saved history but share the new director context. Other directors and lead chats do not reset.",
+  "note": "This keeps the same director ID, projects, workers and access. Its Pi session changes without compaction, summary, opening prompt or replay. Project discussions keep their saved history but share the new director context. Other directors and lead chats do not reset.",
   "actions": [
     [
       "Enter",

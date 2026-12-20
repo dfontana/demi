@@ -1,6 +1,6 @@
 {
   "title": "Rename discussion",
-  "caption": "In regular Project Overview, select the writable discussion, then Space p r. Enter saves the display title; Ctrl+u clears the field. It does not change routing, identity, authority or history.",
+  "caption": "In Project Overview, select the writable discussion, then Space p r. Enter saves the display title; Ctrl+u clears the field. It does not change routing, identity, authority or history.",
   "note": "If the exact selection or expected title changed, reopen and review it. Old director-origin discussion records have no rename or link action.",
   "actions": [
     [

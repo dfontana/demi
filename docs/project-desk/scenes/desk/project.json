@@ -1,6 +1,6 @@
 {
   "title": "Atlas / Overview",
-  "caption": "This regular-project Overview identifies the project, handler and director. It lists discussion, request and lead chat rows. Enter opens the selected row. Esc goes back to the Desk.",
+  "caption": "This Project Overview identifies the project, handler and director. It lists discussion, request and lead chat rows. Enter opens the selected row. Esc goes back to the Desk.",
   "note": "The page has no action toolbar. Press ? for local row navigation and Space p for applicable commands. Space p n opens a distinct project-origin discussion with Demi; Space p r on the selected writable discussion opens its rename form.",
   "actions": [
     [
@@ -15,7 +15,7 @@
     ],
     [
       "Space p n",
-      "New regular-project discussion",
+      "New project-origin discussion",
       "newtopic"
     ],
     [

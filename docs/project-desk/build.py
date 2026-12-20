@@ -59,7 +59,7 @@ def menu_rows():
             item["prefix"],
             item["label"],
             [
-                (chord, label, actions[chord])
+                (chord, label, actions.get(chord))
                 for chord, label in item["commands"].items()
             ],
         )
@@ -246,7 +246,7 @@ grouptitles = {
     "Keys": "Leader & keys",
     "Issues": "Issue triage",
     "Desk": "Project desk",
-    "Projects": "Lightweight projects",
+    "Projects": "Owner-led project leads",
     "Topics": "Historical director discussion · read-only",
     "Historical": "Historical Project Desk · v0.1.1 · read only",
     "Chat": "General & usage",
@@ -384,7 +384,7 @@ def echo_png(cells):
     return b"".join(chunks)
 
 
-CURRENT_VERSION = "v0.1.2"
+CURRENT_VERSION = "v0.1.3"
 CURRENT_ILLUSTRATION = f"{CURRENT_VERSION} illustration"
 
 
@@ -726,7 +726,12 @@ def keysbox(name, entries):
         '<div class="group bindings"><div class="cap">'
         + e(name)
         + "</div>"
-        + "".join(btn(k, n, d) for k, n, d in entries)
+        + "".join(
+            btn(k, n, d)
+            if d
+            else '<span class="unused"><kbd>' + e(k) + "</kbd>" + e(n) + "</span>"
+            for k, n, d in entries
+        )
         + "</div>"
     )
 
@@ -753,7 +758,7 @@ def listing():
                 ("startunconfirmed", "Unconfirmed start → exact status check"),
                 ("implementation", "Project Overview → exact implementation worker"),
                 ("freshdraft", "General /new → review → fresh conversation"),
-                ("project", "Regular Overview → discussion and Project commands"),
+                ("project", "Project Overview → discussion and commands"),
                 ("workers", "Desk → reveal and open a descendant chat"),
                 ("updates", "Triage project progress"),
                 ("xbusy", "Who is working?"),
@@ -937,7 +942,7 @@ def keyref():
             ],
         ),
         (
-            "New lightweight project",
+            "New project",
             [
                 ("Space n", "Open a local draft from General", "blankproject"),
                 ("n", "Open a local draft at top of Desk", "blankproject"),
@@ -959,11 +964,13 @@ def keyref():
             [
                 ("Enter", "From Desk project row: open Overview", "project"),
                 ("Enter", "Open the selected row in Overview", "implementation"),
-                ("Space p n", "Discuss with Demi · regular project only", "newtopic"),
+                ("Space p n", "Discuss with this project's director", "newtopic"),
                 ("Space p r", "Rename the selected writable discussion", "renamediscussion"),
-                ("Space p r", "Rename the lightweight project", "renameproject"),
+                ("Space p r", "Rename an eligible owner-led project", "renameproject"),
                 ("Space p c", "Check handler or exact transfer receipt", "check"),
+                ("Space p w", "Read the exact lead's cwd", "leadworkspace"),
                 ("Space p a", "List artifacts for this exact project", "artifactsproject"),
+                ("Space p e", "Review only from an eligible exact managed workspace", "implementationchat"),
             ],
         ),
         (
@@ -1025,8 +1032,9 @@ def keyref():
         "What owns a key?",
         "The frontmost dialog or panel goes first. In Insert, Select, an unfinished editor command or a text answer, Space is local. In a picker, Tab completes. In the issue reader, Tab traverses reminders. In a panel, Space applies only the offered toggle on the visible row; Enter in its filter just enters the list. A cancellable job can offer c. No leader competes for these keystrokes.",
         "Space starts at a fresh Normal boundary: on the transcript, in a focused Normal composer for supported commands such as Space v, or from a non-editing list with no local Space action. While open, show the prefix, scope and available next keys. No timeout during reading. Backspace goes up one level, Esc cancels the whole prefix, and an unknown key stays in the menu. Abort on target drift.",
-        "Local n opens director creation from Directors and a New project draft from the top-level Desk. In the Desk, ←/→ folds or expands the registered branch; Enter opens the selected row, and a project row opens Overview. Overview shows the project and handler without a second toolbar: ? lists row navigation; Space p lists scoped commands. Open the exact implementation chat before using Space p w/e for that worker. Highlighting does not address the worker. A read-only list does not give commands access to a hidden chat.",
-        "Space p n opens a local draft on a regular project, not on a lightweight lead. Existing director-origin discussions are read only. Space p h toggles handling; only Take over with an actual open request shows a review. Space p c reads current handling and evidence for a retained transfer; it never repeats an operation.",
+        "Local n opens director creation from Directors and a New project draft from the top-level Desk. In the Desk, ←/→ folds or expands the registered branch; Enter opens the selected row, and a project row opens Overview. Overview shows the project and handler without a second toolbar: ? lists row navigation; Space p lists scoped commands. Enter on the exact worker row opens that worker's chat. In this example, Mira is an eligible direct isolated creator, so Space p w/e in her exact chat targets her. A nested or shared worker may leave Workspace targeted at the project lead; External review is gated by the exact original creator's managed workspace. Highlighting alone does not retarget a command.",
+        "The Project menu is shared across project contexts. Space p n opens a project-origin discussion for an owner-led project regardless of workspace placement. In Overview, Space p r renames the selected writable discussion or, when no discussion is selected and the lead is eligible, the project name. Existing director-origin discussions remain read-only. Space p h toggles handling; only Take over with an actual open request shows a review. Space p c reads current handling and evidence for a retained transfer; it never repeats an operation.",
+        "Space p w on the exact owner-led lead or its Overview reads that lead's private cwd, which may say No managed workspace; a bound repository source is separate. In this example, Mira is an eligible direct isolated creator, so Workspace/External review from her exact chat targets Mira. A nested or shared worker can fall back to the project lead for Workspace; External review remains gated by the exact original creator and its own managed workspace. This is not a blanket requirement that all workers use isolated placement.",
         "In Inbox, ↑↓ selects, PgUp/PgDn scroll the question, [ and ] change non-text requests, and Alt+←/→ works across forms. Ordinary booleans may keep y/n; permissions require a visible deliberate choice. Ctrl+x declines. Esc backs out one layer; a provider-defined custom answer that declines on Esc must say so. Leave Inbox before using Project commands.",
         "A blank chat send reports <b>Message is empty</b>; a blank New project prompt does nothing. Separately, assistant Markdown that renders no content adds no heading, spacer, selectable text or hit target to chat in Quiet or All. A streaming reply becomes visible once it has renderable content.",
     )
@@ -1178,12 +1186,12 @@ def design():
     )
     out += rule(
         "06 · New projects, project discussions & history",
-        "From General, <b>Space n</b> opens a local unsent New project composer; <b>n</b> at the top of <b>Space w</b> opens the same draft. Opening saves nothing. Only the first explicit Enter submits the original prompt and creates an owner-held lead under the exact director, without a director turn or repository workspace. A creation receipt proves the lead exists, not that the initial prompt was delivered. An uncertain start can be checked only with the same exact opaque operation ID while its originating TUI still holds it; that read never resubmits. The local First prompt copy is read-only. No automatic rerun or conversion occurs. For held-input recovery, use Alt+Up when the exact project chat offers `Alt+↑ recover`; it returns text to that lead's draft without starting a writer or sending. After a lost response, **Check held recovery** reads only the original receipt: present returns text to the same draft; missing remains unknown. It never re-arms. **Recovered input** is latest committed returned text, read-only after TUI restart and not proof about a specific unresolved operation. No typed-ID flow exists.",
-        "Regular existing projects retain project-origin discussions via <b>Space p n</b> in Overview or the exact project chat. A lightweight lead's owner-held chat is its project discussion. Historical director-origin rows stay read only; the retired create, rename and link illustrations are preserved without active controls. For implementation, open the exact worker chat from the lightweight Overview using <b>Enter</b>, then use <b>Space p w</b> or <b>Space p e</b>. Highlighting alone does not retarget a command. "
+        "From General, <b>Space n</b> opens a local unsent New project composer; <b>n</b> at the top of <b>Space w</b> opens the same draft. Opening saves nothing. Only the first explicit Enter submits the original prompt and creates an owner-held project lead under the exact director, without a director turn or JJ workspace. The lead is an ordinary worker-role project coordinator with its own private cwd and ordinary project lead tools. A creation receipt proves the lead exists, not that the initial prompt was delivered. An uncertain start can be checked only with the same exact opaque operation ID while its originating TUI still holds it; that read never resubmits. The local First prompt copy is read-only. No automatic rerun or conversion occurs. For held-input recovery, use Alt+Up when the exact project chat offers `Alt+↑ recover`; it returns text to that lead's draft without starting a writer or sending. After a lost response, **Check held recovery** reads only the original receipt: present returns text to the same draft; missing remains unknown. It never re-arms. **Recovered input** is latest committed returned text, read-only after TUI restart and not proof about a specific unresolved operation. No typed-ID flow exists.",
+        "Every project, including an owner-led workspace-free lead, can retain project-origin discussions through <b>Space p n</b> in Overview or the exact project chat. Historical director-origin rows stay read only; the retired create, rename and link illustrations are preserved without active controls. The Project menu's <b>r</b> action follows the selected writable discussion, otherwise it can rename an eligible owner-led project. <b>Space p w</b> from the exact lead chat or Overview shows that lead's own cwd. In this example, open exact direct isolated creator Mira's chat before using Workspace or External review for her workspace; nested or shared workers may leave Workspace targeted at the project lead, and review remains limited to the exact original workspace creator. A highlighted row alone never retargets a command. New writers use ordinary <b>dispatch</b> for isolated work; an already-running legacy bridge may retain <code>request_workspace</code> until relaunched. "
         + a("newproject", "Open New project →")
         + " · "
         + a("directorzero", "Historical director-topic illustrations →"),
-        "Repository binding belongs to the unsent draft. <b>/repo</b>, the Repository row or <b>Space c r</b> in Normal opens its local source choice, not a message to Pi. The exact external checkout and owning JJ store are verified on creation and fenced during placement. A source is not a trust grant, authorization to implement, or a workspace. A direct worker uses that checkout, and nested placement stays within the verified store. A failed check does not substitute a checkout or start unbound. " + a("repofield", "Try the draft-local source field →"),
+        "Repository binding belongs to the unsent draft. <b>/repo</b>, the Repository row or <b>Space c r</b> in Normal opens its local source choice, not a message to Pi. The exact external checkout and owning JJ store are verified on creation and fenced during placement. A bound source is neither the lead's cwd nor a managed workspace, trust grant, or authorization to implement. For an isolated dispatch, use that exact source (or an eligible verified managed source) and a scoped brief; shared placement is not a substitute and a failed check never falls back to another checkout. " + a("repofield", "Try the draft-local source field →"),
     )
     out += rule(
         "07 · Publications follow their creator",

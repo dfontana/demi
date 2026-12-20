@@ -34,24 +34,29 @@
   },
   "pmenu": {
     "prefix": "p",
-    "label": "Project · regular project chat",
+    "label": "Project · lead chat",
     "commands": {
       "l": "Look at lead",
       "n": "Discuss with Demi",
-      "h": "Take over",
+      "h": "Project handler",
       "c": "Handler status",
-      "a": "Artifacts"
+      "a": "Artifacts",
+      "e": "External review · eligible target",
+      "w": "Workspace · exact target"
     }
   },
   "pmine": {
     "prefix": "p",
-    "label": "Project · lightweight Overview",
+    "label": "Project · owner-led Overview",
     "commands": {
       "l": "Look at lead",
-      "r": "Rename project",
-      "h": "Hand back",
+      "n": "Discuss with Demi",
+      "r": "Rename",
+      "h": "Project handler",
       "c": "Handler status",
-      "a": "Artifacts"
+      "a": "Artifacts",
+      "e": "External review · eligible target",
+      "w": "Workspace · exact target"
     }
   },
   "bmenu": {
@@ -93,17 +98,22 @@
       "m": "Model",
       "t": "Thinking",
       "r": "New project repository",
+      "s": "Stash / restore",
       "n": "Last notice"
     }
   },
   "poverview": {
     "prefix": "p",
-    "label": "Project · regular Overview",
+    "label": "Project · Overview",
     "commands": {
+      "l": "Look at lead",
       "n": "Discuss with Demi",
-      "r": "Rename discussion",
-      "h": "Take over",
-      "c": "Handler status"
+      "r": "Rename",
+      "h": "Project handler",
+      "c": "Handler status",
+      "a": "Artifacts",
+      "e": "External review · eligible target",
+      "w": "Workspace · exact target"
     }
   }
 }

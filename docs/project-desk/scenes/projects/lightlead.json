@@ -1,7 +1,7 @@
 {
-  "title": "Atlas · discussion",
+  "title": "Atlas · lead chat",
   "caption": "Atlas has its own session. The director has not received this exchange.",
-  "note": "Atlas remains a discussion lead. The bound source in this example is /work/atlas, not the lead’s working directory. An explicit implementation request uses request_workspace for the exact checkout and task brief; Demi does not start an edit worker before verified isolated placement.",
+  "note": "Atlas is an ordinary owner-led project lead with a private cwd and no JJ workspace. “Discussion · no workspace” describes its location, not a role restriction. The bound /work/atlas checkout is a source, not this cwd. New writers use ordinary dispatch with that exact source and a scoped brief for isolated work; request_workspace is a legacy bridge tool. Space p w reads the exact lead cwd.",
   "pair": "",
   "actions": [
     [
@@ -11,7 +11,7 @@
     ],
     [
       "Example",
-      "Unconfirmed placement",
+      "Unconfirmed ordinary dispatch",
       "placementfailed"
     ],
     [
