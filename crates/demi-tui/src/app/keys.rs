@@ -2184,7 +2184,11 @@ impl App {
             {
                 return None;
             }
-            let token = files::at_token(&text, editor.cursor_offset())?;
+            let token = if self.project_repository_field_active() {
+                files::leading_at_token(&text, editor.cursor_offset())?
+            } else {
+                files::at_token(&text, editor.cursor_offset())?
+            };
             let mut query = files::parse_query(&token.query, cwd, self.popup.home.as_deref());
             if query
                 .prefix
@@ -2309,7 +2313,8 @@ impl App {
         let end = token.end
             + usize::from(text.ends_with(' ') && editor.text().chars().nth(token.end) == Some(' '));
         if self.project_repository_field_active() {
-            self.project_repository_field_edit(|editor| {
+            let quoted_directory = entry.is_dir() && text.ends_with('"');
+            self.project_repository_field_edit(quoted_directory, |editor| {
                 editor.replace(token.start, end, &text, cursor)
             });
         } else if self.project_prompt_root().is_some() {

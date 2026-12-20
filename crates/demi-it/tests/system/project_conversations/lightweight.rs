@@ -489,6 +489,83 @@ fn mobile_project_picker_and_path_completion_only_edit_until_the_opening_is_sent
 }
 
 #[test]
+fn mobile_repository_completion_space_then_enter_binds_the_exact_checkout() {
+    const OPENING: &str = "Plan the release";
+    const REPLY: &str = "No implementation started.";
+
+    for (name, parent) in [("target x", Some("release @group")), ("release-repo", None)] {
+        let mut world = World::sandbox();
+        let name_in_work = if let Some(parent) = parent {
+            std::fs::create_dir(world.path(&format!("work/{parent}"))).unwrap();
+            format!("{parent}/{name}")
+        } else {
+            name.to_owned()
+        };
+        let source = world.init_repo(&name_in_work, "notes", "base\n", true);
+        world.expect_prompt(OPENING, REPLY);
+        world.start_daemon(&[]);
+        let mut owner = world.client();
+        let root = ensure_director(&mut owner);
+        let mut tui = mobile(&world);
+        new_project(&mut tui, b" n");
+        tui.paste(OPENING.as_bytes());
+        tui.wait_for("the existing opening", WAIT, |t| {
+            project_inserting(t, OPENING)
+        });
+        tui.key(&[ESC, b" cr"].concat());
+        show(&mut tui, "Repository path");
+        let wait_for_directory = |tui: &mut TuiPty, directory: &str| {
+            let suffix = format!("{directory}/");
+            tui.wait_for("the completed directory in the path editor", WAIT, |t| {
+                t.shown("Repository path")
+                    && t.cursor_cell()
+                        .is_some_and(|(row, _)| t.screen_rows()[usize::from(row)].contains(&suffix))
+            });
+        };
+        tui.paste(format!("@{}", world.path("work/rel").display()).as_bytes());
+        let first = parent.unwrap_or(name);
+        show(&mut tui, &format!("{first}/"));
+        tui.key(b"\r"); // Accept the completion, not the repository or opening.
+        wait_for_directory(&mut tui, first);
+        if parent.is_some() {
+            // Still inside the closing quote: ordinary typing and Tab can
+            // descend to a child, without moving the caret by hand.
+            tui.key(b"tar");
+            show(&mut tui, &format!("{name}/"));
+            tui.key(b"\t");
+            wait_for_directory(&mut tui, name);
+        }
+        tui.key(b" \r"); // Leave completion and choose the directory.
+        tui.wait_for("the repository choice and unchanged opening", WAIT, |t| {
+            t.shown(name) && !t.shown("Repository path") && t.shown(OPENING)
+        });
+        assert!(projects(&mut owner).is_empty());
+        assert!(prompt_inputs(&world, &root, 1).is_empty());
+
+        tui.key(b"\r");
+        tui.wait_for(
+            "verified project starts (or refuses rather than retargeting)",
+            WAIT,
+            |t| t.shown(REPLY) || t.shown("Start refused · draft kept"),
+        );
+        assert!(
+            tui.shown(REPLY),
+            "completion for {name:?} was refused: {}",
+            tui.screen()
+        );
+        let lead = one_project(&mut owner, &root, OPENING);
+        assert_eq!(
+            owner.row(&lead)["projectRepository"],
+            json!(source.canonicalize().unwrap())
+        );
+        assert_eq!(prompt_inputs(&world, &lead, 1), vec![OPENING]);
+        assert!(prompt_inputs(&world, &root, 1).is_empty());
+        assert!(tui.quit().success());
+        world.check_script_exit(OPENING);
+    }
+}
+
+#[test]
 fn new_project_repository_journey() {
     const NAME: &str = "Plan exports";
     const REPLY: &str = "Options noted. No work started.";

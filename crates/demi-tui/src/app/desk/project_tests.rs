@@ -575,6 +575,69 @@ fn repository_field_preserves_prompt_cancel_blank_enter_and_explicit_clear() {
 }
 
 #[test]
+fn inline_repository_reference_is_local_and_clear_requires_a_single_line() {
+    let mut app = app();
+    app.popup.launch_dir = Some("/launch".into());
+    keys(&mut app, " n");
+    for (command, path) in [
+        (
+            "/repo   @/tmp/repo with spaces/  ",
+            "/tmp/repo with spaces/",
+        ),
+        ("/repo /tmp/literal repo ", "/tmp/literal repo "),
+        (
+            "/repo  @' leading and trailing '  ",
+            "/launch/ leading and trailing ",
+        ),
+        ("/repo  \"clear\" ", "/launch/clear"),
+    ] {
+        app.paste(command);
+        assert!(
+            app.at_query().is_none(),
+            "inline /repo does not complete as chat"
+        );
+        enter(&mut app);
+        assert!(app.pending.is_none());
+        assert_eq!(app.project_draft_repository(), Some(path));
+        assert!(app.project_draft_editor().unwrap().0.text().is_empty());
+    }
+    for command in ["/repo\nclear", "/repo /tmp/repo\n", "/repo\t/tmp/repo"] {
+        app.paste(command);
+        enter(&mut app);
+        assert_eq!(app.project_draft_repository(), Some("/launch/clear"));
+        assert_eq!(app.project_draft_editor().unwrap().0.text(), command);
+        assert!(app.pending.is_none());
+        app.project_draft_edit(|editor| editor.set_text(""));
+    }
+    app.paste("/repo  clear  ");
+    enter(&mut app);
+    assert_eq!(app.project_draft_repository(), None);
+    assert!(app.project_draft_editor().unwrap().0.text().is_empty());
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn picker_keeps_unmarked_whitespace_and_at_signs_literal() {
+    let mut app = app();
+    app.popup.launch_dir = Some("/launch".into());
+    keys(&mut app, " n");
+    esc(&mut app);
+    keys(&mut app, " cr");
+    app.paste(" @literal");
+    assert!(app.at_query().is_none());
+    enter(&mut app);
+    assert_eq!(app.project_draft_repository(), Some("/launch/ @literal"));
+
+    keys(&mut app, " cr");
+    app.paste("/tmp/repo @literal ");
+    app.key(key(KeyCode::Left));
+    assert!(app.at_query().is_none());
+    enter(&mut app);
+    assert_eq!(app.project_draft_repository(), Some("/tmp/repo @literal "));
+    assert!(app.pending.is_none());
+}
+
+#[test]
 fn repository_source_row_opens_picker_and_has_no_hits_when_field_owns_input() {
     let mut app = app();
     keys(&mut app, " n");
@@ -698,13 +761,34 @@ fn repository_path_parser_preserves_exact_spelling_and_quoted_spaces() {
         repository_path("/outside/repo/../repo ", Some(launch), Some(home)).unwrap(),
         "/outside/repo/../repo "
     );
-    assert_eq!(
-        repository_path("\"/outside/repo \"", Some(launch), Some(home)).unwrap(),
-        "/outside/repo "
-    );
-    assert!(repository_path("\"/outside/repo ", Some(launch), Some(home)).is_err());
-    assert!(repository_path("\"", Some(launch), Some(home)).is_err());
-    assert!(repository_path("/outside/repo\n", Some(launch), Some(home)).is_err());
+    for (raw, expected) in [
+        ("@/outside/repo/  ", "/outside/repo/"),
+        ("@/outside/repo with spaces  ", "/outside/repo with spaces"),
+        ("\"/outside/repo \"  ", "/outside/repo "),
+        ("@\"/outside/repo/ \" ", "/outside/repo/ "),
+        (
+            "' leading and trailing '\u{a0}",
+            "/launch/cwd/ leading and trailing ",
+        ),
+    ] {
+        assert_eq!(
+            repository_path(raw, Some(launch), Some(home)).unwrap(),
+            expected
+        );
+    }
+    for raw in [
+        "@  ",
+        "\"\" ",
+        "\"/outside/repo ",
+        "/outside/repo\n",
+        "@/outside/repo\t",
+        "@/outside/repo\u{2028}",
+    ] {
+        assert!(
+            repository_path(raw, Some(launch), Some(home)).is_err(),
+            "{raw:?}"
+        );
+    }
 }
 
 #[test]

@@ -93,9 +93,19 @@ impl Entry {
 /// whitespace (so `a@b` is not one), followed by non-whitespace, or by an
 /// opening quote and anything but a closing quote.
 pub(crate) fn at_token(text: &str, cursor: usize) -> Option<AtToken> {
+    find_at_token(text, cursor, false)
+}
+
+/// The repository field is one path, not prose with multiple references.
+pub(crate) fn leading_at_token(text: &str, cursor: usize) -> Option<AtToken> {
+    find_at_token(text, cursor, true)
+}
+
+fn find_at_token(text: &str, cursor: usize, leading_only: bool) -> Option<AtToken> {
     let chars: Vec<char> = text.chars().collect();
     let cursor = cursor.min(chars.len());
-    for start in (0..cursor).rev() {
+    let starts = 0..if leading_only { cursor.min(1) } else { cursor };
+    for start in starts.rev() {
         if chars[start] != '@' || (start > 0 && !chars[start - 1].is_whitespace()) {
             continue;
         }

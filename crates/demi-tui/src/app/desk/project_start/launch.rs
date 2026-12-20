@@ -203,6 +203,17 @@ impl App {
             }
             "model" => self.open_project_launch_picker(PickerKind::Model, true, arguments),
             "thinking" => self.open_project_launch_picker(PickerKind::Thinking, true, arguments),
+            // The slash classifier removes leading separators from arguments.
+            // Check the original text before any repository action, including
+            // a multiline command that would otherwise become `/repo clear`.
+            "repo" if text.chars().any(crate::literal::inline_control) => {
+                self.project_draft_feedback(
+                    Severity::Warning,
+                    format!(
+                        "Repository path unavailable · {REPOSITORY_PATH_LINE_ERROR} · draft kept"
+                    ),
+                );
+            }
             "repo" if arguments.trim() == "clear" => {
                 self.clear_project_repository();
                 self.project_draft_edit(|editor| {

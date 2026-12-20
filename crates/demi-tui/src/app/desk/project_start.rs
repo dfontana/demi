@@ -20,6 +20,7 @@ pub(in crate::app) use launch::project_draft_slash;
 
 // Local recovery only: never persist this private text or grow a second log.
 const FIRST_PROMPT_COPIES: usize = 32;
+const REPOSITORY_PATH_LINE_ERROR: &str = "path must be a single line without control characters";
 
 #[derive(Default)]
 pub(super) struct Projects {
@@ -51,6 +52,7 @@ struct RepositoryField {
     editor: Editor,
     original: Option<String>,
     revision: u64,
+    quoted_directory_completed: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -212,7 +214,11 @@ impl App {
         self.project_repository_field_editor().is_some()
     }
 
-    pub(in crate::app) fn project_repository_field_edit(&mut self, edit: impl FnOnce(&mut Editor)) {
+    pub(in crate::app) fn project_repository_field_edit(
+        &mut self,
+        quoted_directory_completed: bool,
+        edit: impl FnOnce(&mut Editor),
+    ) {
         let Some(root) = self.project_prompt_root().cloned() else {
             return;
         };
@@ -226,6 +232,7 @@ impl App {
         {
             edit(&mut field.editor);
             field.revision += 1;
+            field.quoted_directory_completed = quoted_directory_completed;
             self.reset_popup_choice();
             self.dirty = true;
         }
@@ -409,7 +416,7 @@ impl App {
     pub(in crate::app) fn project_prompt_paste(&mut self, text: &str) -> bool {
         self.cancel_project_prompt_pointer();
         if self.project_repository_field_active() {
-            self.project_repository_field_edit(|editor| editor.paste(text));
+            self.project_repository_field_edit(false, |editor| editor.paste(text));
         } else if self.project_prompt_root().is_some() {
             self.project_draft_edit(|editor| editor.paste(text));
         } else if self.project_prompt_page() {
@@ -529,6 +536,7 @@ impl App {
             editor,
             original,
             revision: 0,
+            quoted_directory_completed: false,
         });
         self.reset_project_completion();
         self.dirty = true;
@@ -601,22 +609,12 @@ impl App {
         let Some((editor, _)) = self.project_repository_field_editor() else {
             return false;
         };
-        let text = editor.text();
-        let mut reference = text.as_str();
-        if let Some(path) = reference.strip_prefix('@') {
-            reference = path;
-        }
-        if reference.starts_with(['"', '\'']) {
-            reference =
-                crate::app::text::unquote_path(reference.trim_end_matches(char::is_whitespace));
-        }
-        reference.ends_with('/')
-            && repository_path(
-                &text,
-                self.popup.launch_dir.as_deref(),
-                self.popup.home.as_deref(),
-            )
-            .is_ok_and(|path| Path::new(&path).is_dir())
+        repository_path(
+            &editor.text(),
+            self.popup.launch_dir.as_deref(),
+            self.popup.home.as_deref(),
+        )
+        .is_ok_and(|path| path.ends_with('/') && Path::new(&path).is_dir())
     }
 
     fn commit_project_repository_field(&mut self) {
@@ -936,6 +934,17 @@ impl App {
                 field.editor.cursor_offset(),
                 field.editor.is_inserting(),
             );
+            if field.quoted_directory_completed
+                && key.code == KeyCode::Char(' ')
+                && key.modifiers.is_empty()
+            {
+                // The completion leaves the caret inside the quote so typing
+                // can descend. Space immediately after it exits completion;
+                // do not turn it into a literal child named ` `.
+                field
+                    .editor
+                    .handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+            }
             let result = field.editor.handle_key(key);
             if (
                 field.editor.text(),
@@ -944,6 +953,7 @@ impl App {
             ) != before
             {
                 field.revision += 1;
+                field.quoted_directory_completed = false;
                 self.reset_popup_choice();
             }
             result
@@ -1924,13 +1934,15 @@ pub(super) fn repository_path(
     launch_dir: Option<&Path>,
     home: Option<&Path>,
 ) -> Result<String, String> {
-    let mut value = raw;
-    if value.chars().any(char::is_control) {
-        return Err("path must be a single line without control characters".into());
+    if raw.chars().any(crate::literal::inline_control) {
+        return Err(REPOSITORY_PATH_LINE_ERROR.into());
     }
-    if let Some(reference) = value.strip_prefix('@') {
-        value = reference;
-    }
+    // A leading @ or quote marks a reference, so whitespace after the
+    // reference is syntax. An unmarked path is literal: trimming can select
+    // a different checkout, not just make its spelling prettier.
+    let mut value = raw.strip_prefix('@').map_or(raw, |reference| {
+        reference.trim_end_matches(char::is_whitespace)
+    });
     if value.starts_with(['"', '\'']) {
         let quoted = value.trim_end_matches(char::is_whitespace);
         let opening = value.chars().next().expect("opening quote");
