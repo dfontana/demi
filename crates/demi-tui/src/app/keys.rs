@@ -197,7 +197,8 @@ impl App {
         if self.try_open_context_help(key) {
             return;
         }
-        if self.focus != Focus::Artifacts && (self.active_topic_key(key) || self.topic_read_only())
+        if !matches!(self.focus, Focus::Artifacts | Focus::Board | Focus::Inbox)
+            && (self.active_topic_key(key) || self.topic_read_only())
         {
             return;
         }
@@ -537,6 +538,7 @@ impl App {
         match self.focus {
             Focus::Board => None,
             Focus::Inbox => self.key_inbox_request().map(|r| &r.agent_id),
+            _ if self.topic_read_only() => None,
             _ => self.selected.as_ref(),
         }
     }
@@ -929,6 +931,7 @@ impl App {
             .is_some_and(|id| self.agents.iter().any(|row| &row.id == id))
             && !self.panels.active()
             && !self.key_desk_is_open()
+            && !self.topic_read_only()
     }
 
     pub(super) fn leader_action_visible(&self, action: LeaderAction) -> bool {
@@ -1003,13 +1006,6 @@ impl App {
         match action {
             A::ToggleActivity => self.topic_id().is_none() && !self.key_desk_is_open(),
             A::StartProject => self.can_start_project_from_general(),
-            A::NewTopic
-                if self
-                    .key_project_target()
-                    .is_some_and(|id| !self.project_accepts_director_discussion(&id)) =>
-            {
-                false
-            }
             A::ToggleHandler => self.project_direct_scope().is_some(),
             A::CheckHandler => self.key_project_status_label().is_some(),
             A::RenameOverview => self.overview_rename_target().is_some(),

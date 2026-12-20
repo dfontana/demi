@@ -708,18 +708,40 @@ fn repository_path_parser_preserves_exact_spelling_and_quoted_spaces() {
 }
 
 #[test]
-fn repository_source_is_visible_separately_from_workspace_in_overview() {
-    let mut app = app();
-    let lead: AgentId = "new-lead".into();
-    add_lead(&mut app, &"director".into(), ProjectHandler::Owner);
-    let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
-    row.project_repository = Some("/outside/a/very/long/tree/checkout source".into());
-    row.jj_workspace = Some("allocated-workspace".into());
-    app.open_project_overview(lead);
-    let view = paint(&mut app, 40, 22);
-    assert!(view.contains("Repository ·"), "{view}");
-    assert!(view.contains("checkout source"), "{view}");
-    assert!(!view.contains("Repository · ws:"), "{view}");
+fn repository_source_and_cwd_do_not_imply_a_managed_workspace() {
+    for name_revision in [Some(1), None] {
+        let mut app = app();
+        let root = AgentId::from("director");
+        let lead = AgentId::from("new-lead");
+        add_lead(&mut app, &root, ProjectHandler::Owner);
+        let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
+        row.lightweight_name_revision = name_revision;
+        row.project_repository =
+            name_revision.map(|_| "/outside/a/very/long/tree/checkout source".into());
+        row.cwd = "/private/scratch/demi/lead".into();
+        app.editor.set_text("Keep General draft");
+        app.open_project_overview(lead.clone());
+        let view = paint(&mut app, 40, 22);
+        if name_revision.is_some() {
+            assert!(
+                view.contains("Repository ·") && view.contains("checkout source"),
+                "{view}"
+            );
+            assert!(
+                view.contains("No workspace") && !view.contains("ws:"),
+                "{view}"
+            );
+        }
+        assert!(app.review_workspace(&lead).is_none());
+        keys(&mut app, " pw");
+        let view = paint(&mut app, 54, 28);
+        assert!(view.contains("Workspace · view only"), "{view}");
+        assert!(view.contains("No managed workspace"), "{view}");
+        assert!(view.contains("/private/scratch/demi/lead"), "{view}");
+        assert_eq!(app.selected, Some(root));
+        assert_eq!(app.editor.text(), "Keep General draft");
+        assert!(app.pending.is_none());
+    }
 }
 
 #[test]
@@ -814,6 +836,10 @@ fn exact_creation_and_current_owner_row_open_the_real_chat() {
     let (params, key) = create(&mut app, text);
     assert_eq!(params.text, text);
     assert_eq!(params.director_id.0, "director");
+    assert!(
+        params.repository.is_none(),
+        "no repository is bound by default"
+    );
     app.complete_receipt(Receipt::ProjectCreated {
         key: key.clone(),
         result: Ok(receipt(&key)),
@@ -1078,13 +1104,17 @@ fn implementation_workspace_requires_explicit_child_navigation() {
     let mut worker = row("implementer");
     worker.parent_id = Some(lead.clone());
     worker.workspace_id = Some("isolated".into());
+    worker.jj_workspace = Some("isolated".into());
     worker.workspace_creator = Some(worker.id.clone());
     worker.workspace_project_lead = Some(worker.id.clone());
     app.agents.push(worker);
     app.desk_open_chat(lead.clone());
     assert_eq!(app.key_workspace_target(), Some(lead.clone()));
     assert!(app.review_workspace(&lead).is_none());
-    assert!(!app.key_integrated_action_available(crate::app::help::LeaderAction::Workspace));
+    assert!(
+        app.key_integrated_action_available(crate::app::help::LeaderAction::Workspace),
+        "can inspect the exact lead's cwd without reviewing a child's checkout"
+    );
     assert!(paint(&mut app, 40, 22).contains("Implementation"));
     app.open_project_desk();
     app.open_project_overview(lead.clone());
@@ -1103,42 +1133,134 @@ fn implementation_workspace_requires_explicit_child_navigation() {
     assert!(!paint(&mut app, 40, 22).contains("Enter worker"));
     enter(&mut app);
     assert_eq!(app.selected.as_ref(), Some(&worker_id));
+    assert_eq!(app.key_workspace_target(), Some(worker_id.clone()));
+    assert_eq!(app.key_project_target(), Some(lead.clone()));
+    assert!(app.key_integrated_action_available(crate::app::help::LeaderAction::Workspace));
+    assert_eq!(app.review_workspace(&worker_id), Some("isolated".into()));
+
+    // The same exact isolated child is the workspace target for any lead.
+    let lead_row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
+    lead_row.lightweight_name_revision = None;
     assert_eq!(app.key_workspace_target(), Some(worker_id));
     assert_eq!(app.key_project_target(), Some(lead));
 }
 
 #[test]
-fn lightweight_overview_and_leader_offer_its_own_chat_not_director_topics() {
-    let mut app = app();
-    app.set_director_topics_available(true);
-    let root = AgentId::from("director");
-    let lead = AgentId::from("new-lead");
-    add_lead(&mut app, &root, ProjectHandler::Owner);
-    app.open_project_desk();
-    app.open_project_overview(lead.clone());
-    let overview = paint(&mut app, 54, 28);
-    assert!(
-        overview.contains("Demo repo · lead chat") && overview.contains("No workspace"),
-        "{overview}"
-    );
-    assert!(
-        !overview.contains("Discuss with director")
-            && !overview.contains("Discussion is in the lead chat")
-            && !overview.contains("No discussions yet")
-            && !overview.contains("n topic"),
-        "{overview}"
-    );
-    keys(&mut app, "n");
-    assert!(app.topic_id().is_none());
-    assert_eq!(app.desk.page(), Some(&Page::Overview(lead.clone())));
-    keys(&mut app, " pn");
-    assert!(app.topic_id().is_none());
-    esc(&mut app);
-    keys(&mut app, "lcr");
-    assert_eq!(app.desk.page(), Some(&Page::Overview(lead.clone())));
-    keys(&mut app, " pl");
-    assert!(!app.desk_is_open());
-    assert_eq!(app.selected.as_ref(), Some(&lead));
+fn workspace_free_lead_can_start_a_project_topic_on_either_transport() {
+    use crate::app::TopicSendRoute;
+    use demi_protocol::topics::{
+        DirectorTopicsPage, DirectorTopicsParams, ProjectTopic, TopicOrigin,
+    };
+
+    for v2 in [false, true] {
+        let mut app = app();
+        let root = AgentId::from("director");
+        let lead = AgentId::from("new-lead");
+        add_lead(&mut app, &root, ProjectHandler::Owner);
+        app.editor.set_text("General draft stays with General");
+        app.set_director_topics_available(v2);
+        app.open_project_desk();
+        app.open_project_overview(lead.clone());
+        let overview = paint(&mut app, 54, 28);
+        assert!(
+            overview.contains("Demo repo · lead chat") && overview.contains("No workspace"),
+            "{overview}"
+        );
+        keys(&mut app, " p");
+        let menu = paint(&mut app, 54, 28);
+        assert!(menu.contains("Discuss with director"), "{menu}");
+        keys(&mut app, "n");
+        if v2 {
+            assert!(app.topic_id().is_some());
+        } else {
+            assert_eq!(app.desk.page(), Some(&Page::NewTopic(lead.clone())));
+            app.paste("Project subject");
+            enter(&mut app);
+            let Some(Work::DeskWrite(DeskWrite::Create(params))) = app.pending.take() else {
+                panic!("expected exact v1 topic create");
+            };
+            assert_eq!(params.scope.lead_id, lead);
+            assert_eq!(params.scope.director_id, root);
+            app.desk_topic_created(
+                params.clone(),
+                Ok(ProjectTopic {
+                    id: "project-discussion".into(),
+                    title: params.title,
+                    scope: params.scope,
+                }),
+            );
+            keys(&mut app, "i");
+        }
+        let topic = app.topic_id().unwrap().clone();
+        assert!(!app.topic_read_only());
+        app.paste("Project question");
+        if v2 {
+            enter(&mut app);
+            assert!(
+                app.pending.is_none(),
+                "v2 first send still requires a session guard"
+            );
+            app.director_topics_loaded(
+                DirectorTopicsParams {
+                    director_id: root.clone(),
+                },
+                Ok(DirectorTopicsPage {
+                    topics: vec![],
+                    session_guard: "exact writer".into(),
+                }),
+            );
+        }
+        enter(&mut app);
+        let Some(Work::Send(send)) = app.pending.take() else {
+            panic!("expected topic send");
+        };
+        assert_eq!(send.id, root);
+        assert_eq!(send.text, "Project question");
+        let (route, id, _) = send.topic.unwrap();
+        assert_eq!(id, topic);
+        match route {
+            TopicSendRoute::Legacy(scope) if !v2 => {
+                assert_eq!(scope.director_id, root);
+                assert_eq!(scope.lead_id, lead);
+            }
+            TopicSendRoute::Director {
+                scope,
+                create: Some(start),
+            } if v2 => {
+                assert_eq!(scope.director_id, root);
+                assert_eq!(scope.lead_id, lead);
+                assert_eq!(start.origin, TopicOrigin::Project { lead_id: lead });
+                assert_eq!(start.session_guard, "exact writer");
+            }
+            _ => panic!("wrong topic transport"),
+        }
+        assert_eq!(
+            app.drafts[&root].editor.text(),
+            "General draft stays with General"
+        );
+    }
+}
+
+#[test]
+fn attach_targets_the_exact_workspace_free_pi_lead_under_either_handler() {
+    use crate::app::HostAction;
+
+    for handler in [ProjectHandler::Director, ProjectHandler::Owner] {
+        let mut app = app();
+        let lead = AgentId::from("new-lead");
+        add_lead(&mut app, &"director".into(), handler);
+        app.desk_open_chat(lead.clone());
+        app.editor.set_text("Keep the lead draft");
+        keys(&mut app, " a");
+        let menu = paint(&mut app, 54, 28);
+        assert!(menu.contains("Attach"), "{menu}");
+        keys(&mut app, "a");
+        assert!(matches!(
+            app.action.as_ref().and_then(|action| action.request.as_ref()),
+            Some(HostAction::Attach(id)) if id == &lead
+        ));
+        assert_eq!(app.editor.text(), "Keep the lead draft");
+    }
 }
 
 #[test]
@@ -1315,7 +1437,13 @@ fn recovery_and_native_dequeue_never_cross_when_lifecycle_or_batch_drifts() {
     row.lifecycle = Lifecycle::Failed {
         message: "Writer ended".into(),
     };
+    assert!(
+        !app.native_dequeue_dispatchable(&lead),
+        "stopped writer, before recovery marker"
+    );
+    let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
     row.held_recovery = Some("new batch".into());
+    row.lightweight_name_revision = None;
     assert!(!app.native_dequeue_dispatchable(&lead));
     alt_up(&mut app); // no dormant intent painted yet
     assert!(app.pending.is_none());
@@ -1330,6 +1458,51 @@ fn recovery_and_native_dequeue_never_cross_when_lifecycle_or_batch_drifts() {
         .unwrap()
         .held_recovery = Some("changed batch".into());
     assert!(!app.recover_held_dispatchable(&params));
+}
+
+#[test]
+fn held_and_native_recovery_refuse_stale_or_disconnected_feed() {
+    use crate::worker::Feed;
+    use demi_protocol::daemon::Notification;
+
+    for lagged in [false, true] {
+        for dormant in [false, true] {
+            let mut app = app();
+            let lead = dormant_lead(&mut app, "batch");
+            let check = if dormant {
+                paint(&mut app, 40, 22);
+                alt_up(&mut app);
+                let Some(Work::RecoverHeld(params)) = app.pending.take() else {
+                    panic!("expected exact held recovery");
+                };
+                Some(params)
+            } else {
+                let row = app.agents.iter_mut().find(|row| row.id == lead).unwrap();
+                row.lifecycle = Lifecycle::Running;
+                row.held_recovery = None;
+                None
+            };
+            let dispatchable = |app: &mut App| match &check {
+                Some(params) => app.recover_held_dispatchable(params),
+                None => app.native_dequeue_dispatchable(&lead),
+            };
+            assert!(dispatchable(&mut app));
+            app.link.snapshot_inflight = true;
+            assert!(!dispatchable(&mut app));
+            app.link.snapshot_inflight = false;
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.link.feed = Some(rx);
+            tx.send(if lagged {
+                Feed::Note(Notification::Lagged)
+            } else {
+                Feed::Closed("test disconnect".into())
+            })
+            .unwrap();
+            assert!(!dispatchable(&mut app));
+            assert!(app.pending.is_none());
+        }
+    }
 }
 
 #[test]
@@ -1632,6 +1805,13 @@ fn historical_director_scope_opens_read_only_even_if_display_linked() {
     let root = AgentId::from("director");
     app.set_director_topics_available(true);
     let id = TopicId::from("old-discussion");
+    let general = "Keep this General draft";
+    app.editor.set_text(general);
+    app.agents
+        .iter_mut()
+        .find(|row| row.id.0 == "lead-a")
+        .unwrap()
+        .lightweight_name_revision = Some(1);
     app.director_topics_loaded(
         DirectorTopicsParams {
             director_id: root.clone(),
@@ -1659,12 +1839,24 @@ fn historical_director_scope_opens_read_only_even_if_display_linked() {
         page.contains("Old notes") && page.contains("Read only"),
         "{page}"
     );
+    assert!(app.live_composer_address().is_none());
+    assert!(app.current_prompt_scope().is_none());
+    assert!(app.interrupt_target().is_none());
+    assert!(!app.request_catalog());
     keys(&mut app, "i");
     app.paste("Cannot send this");
+    app.key(KeyEvent::new(
+        KeyCode::Char('c'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
     enter(&mut app);
     assert_eq!(app.focus, Focus::Transcript);
     assert!(app.pending.is_none());
     assert!(app.editor.text().is_empty());
+    assert_eq!(
+        app.drafts[&AgentId::from("director")].editor.text(),
+        general
+    );
 
     keys(&mut app, " wj");
     paint(&mut app, 54, 28);

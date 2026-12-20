@@ -14,7 +14,7 @@ import type {
   RemoveWorkspace,
 } from "./protocol.ts";
 import { MAX_WAIT_MS, RESULT_TEXT_CAP, method } from "./protocol.ts";
-import { BridgeUncertainError, type BridgeClient } from "./client.ts";
+import type { BridgeClient } from "./client.ts";
 import { collectSubagentEnvironment } from "./environment.ts";
 import { answerHint, answerResponse } from "./requests.ts";
 import { describe } from "./util.ts";
@@ -107,94 +107,12 @@ function registerOrdinaryLaunchTools(pi: ExtensionAPI, client: BridgeClient, dir
   });
 }
 
-// Also enforce calls at the Pi invocation boundary. Changing the declared
-// tools alone is not sufficient for nested, deferred, or future tool routes.
-const LEAD_NATIVE_TOOLS = new Set(["read", "ls"]);
-const LEAD_TOOLS = new Set(["request_workspace", "agents", "send", "wait", "result"]);
-const MCP_RESOURCE_TOOLS = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
-const MCP_SNAPSHOT_ENV = "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT";
-const LEAD_BLOCK = "Lightweight project leads can inspect and coordinate only. Use request_workspace for implementation.";
 const EXACT_AGENT_ID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i;
 
-export function registerLightweightGate(pi: ExtensionAPI): void {
-  // Pi's allowlist matches names, not sources. Keep the native read/ls
-  // implementations and Pi's own MCP tools, not tools that shadow either.
-  // The legacy MCP proxy and its command come from the same extension.
-  const toolSource = (name: string) => pi.getAllTools().find((tool) => tool.name === name)?.sourceInfo.path;
-  const allowed = (name: string): boolean => {
-    if (LEAD_TOOLS.has(name)) return true;
-    if (LEAD_NATIVE_TOOLS.has(name)) return toolSource(name) === `builtin:${name}`;
-    if (name.startsWith("mcp__") || MCP_RESOURCE_TOOLS.has(name)) return toolSource(name) === "builtin:mcp";
-    if (name !== "mcp") return false;
-    const source = toolSource(name);
-    return !!source && pi.getCommands().some((command) =>
-      command.source === "extension" && /^mcp(?::[1-9][0-9]*)?$/.test(command.name)
-      && command.sourceInfo.path === source);
-  };
-  const dropDisallowed = () => {
-    const active = pi.getActiveTools();
-    const kept = active.filter(allowed);
-    if (kept.length !== active.length) pi.setActiveTools(kept);
-  };
-  pi.on("session_start", dropDisallowed);
-  pi.on("before_agent_start", dropDisallowed);
-  pi.on("tool_call", (event) => {
-    if (event.parentToolCallId !== undefined || !allowed(event.toolName)) {
-      return { block: true, reason: LEAD_BLOCK };
-    }
-  });
-  // Pi's native RPC/interactive bash is separate from the model's bash tool.
-  // Demi does not send that RPC or permit native attach for this profile.
-  pi.on("user_bash", () => ({
-    result: { output: LEAD_BLOCK, exitCode: 1, cancelled: false, truncated: false },
-  }));
-}
+export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, director: boolean, artifactStage?: string): void {
+  registerOrdinaryLaunchTools(pi, client, director, artifactStage);
 
-function registerWorkspaceRequest(pi: ExtensionAPI, client: BridgeClient): void {
-  pi.registerTool({
-    name: "request_workspace",
-    label: "Request implementation workspace",
-    description: "Start a dedicated implementation worker in an isolated, Demi-managed jj workspace for this project. Use this when the owner asks to implement and the source repo is clear. If an existing implementer can do the follow-up, use agents and send instead. You stay in this discussion.",
-    parameters: TypeBox.Object({
-      repo: TypeBox.String({ description: "Absolute path to the explicit source jj checkout" }),
-      task: TypeBox.String({ description: "Implementation brief: authorized scope, decisions and validation" }),
-      base: TypeBox.Optional(TypeBox.String({ description: "Optional jj revset identifying one base commit; omit for default trunk()" })),
-    }, { additionalProperties: false }),
-    async execute(_toolCallId, { repo, task, base }, signal) {
-      if (!isAbsolute(repo) || repo.includes("\0")) throw new Error("repo must be an explicit absolute path to a jj checkout");
-      if (!task.trim()) throw new Error("task must be a nonblank implementation brief");
-      if (base !== undefined && !base.trim()) throw new Error("base must be a nonblank jj revset when supplied");
-      // Use the same live provider as ordinary dispatch, but a planning
-      // request can carry only MCP's bounded names/identity handoff.
-      const snapshot = collectSubagentEnvironment()[MCP_SNAPSHOT_ENV];
-      const env = typeof snapshot === "string" && snapshot && Buffer.byteLength(snapshot) <= 16 * 1024
-        ? { [MCP_SNAPSHOT_ENV]: snapshot } : undefined;
-      try {
-        const worker = await client.callWith(method.AGENTS_SPAWN, {
-          role: "worker", cwd: repo, task,
-          workspace: { kind: "isolated", ...(base === undefined ? {} : { base }) },
-          ...(env === undefined ? {} : { env }),
-        }, { signal });
-        return {
-          content: [{ type: "text", text: `Implementation worker ${worker.name} (${worker.id}) admitted. Use agents to check placement and status; use this worker's exact ID for follow-ups.` }],
-          details: worker,
-        };
-      } catch (error) {
-        if (error instanceof BridgeUncertainError) {
-          throw new Error(`${error.message} Check agents for the existing implementation worker; do not repeat the request if the outcome is unresolved.`, { cause: error });
-        }
-        throw error;
-      }
-    },
-  });
-}
-
-/** Register either ordinary Demi tools or the coordinator's limited set. */
-export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, director: boolean, artifactStage?: string, lightweightLead = false): void {
-  if (lightweightLead) registerWorkspaceRequest(pi, client);
-  else registerOrdinaryLaunchTools(pi, client, director, artifactStage);
-
-  if (director && !lightweightLead) {
+  if (director) {
     pi.registerTool({
       name: "prior_sessions",
       label: "Prior sessions",
@@ -209,23 +127,13 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
     });
   }
 
-  const resolvePeer = async (value: string, signal?: AbortSignal) => {
-    if (!lightweightLead) return resolveAgent(client, value, signal);
-    // The daemon authorizes the exact direct-child target on the action.
-    // No separate name resolution or preflight read can choose it for us.
-    const id = exactAgentId(value);
-    return { id, name: id };
-  };
-
   pi.registerTool({
     name: "send",
     label: "Send",
-    description: lightweightLead
-      ? "Send a follow-up to a direct managed implementer of this project. Use the worker's exact ID from agents."
-      : "Send a message to a Demi agent: your parent or one of your descendants in your own tree; never yourself. The recipient sees it as <agent-message from=\"<your name>\" id=\"<your id>\">…</agent-message>, for ordinary chat; unwrapped text alone does not establish owner origin. It steers a busy agent or starts a turn when idle; follow_up waits until its current turn ends.",
+    description: "Send a message to a Demi agent: your parent or one of your descendants in your own tree; never yourself. The recipient sees it as <agent-message from=\"<your name>\" id=\"<your id>\">…</agent-message>, for ordinary chat; unwrapped text alone does not establish owner origin. It steers a busy agent or starts a turn when idle; follow_up waits until its current turn ends.",
     promptSnippet: "Send or steer a Demi agent.",
     parameters: TypeBox.Object({
-      agent_id: TypeBox.String({ description: lightweightLead ? "Exact implementation worker ID" : "Agent name or id" }),
+      agent_id: TypeBox.String({ description: "Agent name or id" }),
       message: TypeBox.String({ description: "Message to send" }),
       mode: TypeBox.Optional(
         TypeBox.Union([
@@ -236,7 +144,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
       ),
     }),
     async execute(_toolCallId, params, signal) {
-      const agent = await resolvePeer(params.agent_id, signal);
+      const agent = await resolveAgent(client, params.agent_id, signal);
       const mode: SendMode = params.mode ?? "auto";
       const disposition = await client.callWith(method.AGENTS_SEND, {
         id: agent.id,
@@ -253,9 +161,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
   pi.registerTool({
     name: "agents",
     label: "Agents",
-    description: lightweightLead
-      ? "List this project lead and its direct managed implementers, with exact IDs and workspace/admission status."
-      : "List Demi agents in your own tree as compact rows with explicit parent ids, state, usage, workspace, diffstat, activity, and open requests.",
+    description: "List Demi agents in your own tree as compact rows with explicit parent ids, state, usage, workspace, diffstat, activity, and open requests.",
     promptSnippet: "List agents in the Demi tree.",
     parameters: TypeBox.Object({
       filter: TypeBox.Optional(TypeBox.String({ description: "Substring to match name or state" })),
@@ -269,8 +175,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
           )
         : rows;
       return {
-        content: [{ type: "text", text: selected.length ? selected.map((row) =>
-          lightweightLead ? `${row.id} · ${formatAgentRow(row)}` : formatAgentRow(row)).join("\n") : "No agents." }],
+        content: [{ type: "text", text: selected.length ? selected.map(formatAgentRow).join("\n") : "No agents." }],
         details: { rows: selected },
       };
     },
@@ -280,9 +185,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
   pi.registerTool({
     name: "wait",
     label: "Wait",
-    description: lightweightLead
-      ? `Wait for settled results of this project's direct implementers. Use exact IDs from agents to select some; omitting IDs waits for all direct implementers. Returns early on owner input. At most ${MAX_WAIT_MS / 1000} seconds.`
-      : `Wait for settled results of your descendants (all of them by default; agent_ids selects some), claiming them instead of having them pushed. You cannot wait on yourself or on other trees. Returns early when the owner sends you a message: respond to it, then wait again if you still need to. At most ${MAX_WAIT_MS / 1000} seconds; a daemon restart during the wait is retried within that time.`,
+    description: `Wait for settled results of your descendants (all of them by default; agent_ids selects some), claiming them instead of having them pushed. You cannot wait on yourself or on other trees. Returns early when the owner sends you a message: respond to it, then wait again if you still need to. At most ${MAX_WAIT_MS / 1000} seconds; a daemon restart during the wait is retried within that time.`,
     parameters: TypeBox.Object({
       agent_ids: TypeBox.Optional(TypeBox.Array(TypeBox.String())),
       timeout_ms: TypeBox.Optional(TypeBox.Integer({ minimum: 0, maximum: MAX_WAIT_MS })),
@@ -293,7 +196,7 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
       // a transfer. Let the daemon check the full selection and skip held
       // branches without resolving them through the visible-agent listing.
       const ids = params.agent_ids === undefined ? undefined : await Promise.all(params.agent_ids.map(async (id) =>
-        lightweightLead || EXACT_AGENT_ID.test(id) ? exactAgentId(id) : (await resolveAgent(client, id, signal)).id));
+        EXACT_AGENT_ID.test(id) ? id.toUpperCase() : (await resolveAgent(client, id, signal)).id));
       // The wait runs on its own connection: aborting the tool closes it, so
       // demid drops the wait's coverage and any unwritten claim, and a result
       // that settles later goes to push or another wait.
@@ -308,21 +211,17 @@ export function registerDemiTools(pi: ExtensionAPI, client: BridgeClient, direct
   pi.registerTool({
     name: "result",
     label: "Result",
-    description: lightweightLead
-      ? "Read the last settled result from a direct managed implementer. Use the worker's exact ID from agents."
-      : `Read an agent's last settled text in your own tree, status and usage. Set full for text beyond the ${RESULT_TEXT_CAP / 1024} KiB display cap.`,
+    description: `Read an agent's last settled text in your own tree, status and usage. Set full for text beyond the ${RESULT_TEXT_CAP / 1024} KiB display cap.`,
     parameters: TypeBox.Object({
       agent_id: TypeBox.String(),
       full: TypeBox.Optional(TypeBox.Boolean()),
     }),
     async execute(_toolCallId, params, signal) {
-      const agent = await resolvePeer(params.agent_id, signal);
+      const agent = await resolveAgent(client, params.agent_id, signal);
       const result = await client.callWith(method.AGENTS_RESULT, { id: agent.id, full: params.full ?? false }, { signal });
       return { content: [{ type: "text", text: formatResult(result) }], details: result };
     },
   });
-
-  if (lightweightLead) return;
 
   pi.registerTool({
     name: "inbox",
@@ -534,11 +433,6 @@ function formatRequestsForTool(requests: InteractionRequest[]): string {
   return requests.map((request) =>
     `${request.id} · agent ${request.agentId}\n${JSON.stringify(request.body, null, 2)}\n${answerHint(request)}`,
   ).join("\n\n");
-}
-
-function exactAgentId(value: string): string {
-  if (!EXACT_AGENT_ID.test(value)) throw new Error("Use the exact implementation worker ID shown by agents");
-  return value.toUpperCase();
 }
 
 /** The daemon's name-or-id-prefix resolution. */

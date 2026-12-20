@@ -4,7 +4,6 @@ export interface BridgeEnvironment {
   DEMI_ROLE?: string;
   DEMI_PARENT_ID?: string;
   DEMI_SOCKET?: string;
-  DEMI_LIGHTWEIGHT_LEAD?: string;
   DEMI_PROJECT_REPOSITORY?: string;
 }
 

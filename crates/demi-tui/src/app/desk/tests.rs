@@ -2311,4 +2311,29 @@ fn overview_discussion_rename_fences_painted_id_and_title() {
     load(&mut app, "Changed again");
     app.key(key(KeyCode::Enter));
     assert!(app.pending.is_none());
+
+    // The project-origin topic keeps its actual rename route even when its
+    // lead also has a creation receipt and a separate project name fence.
+    app.key(key(KeyCode::Esc));
+    app.agents
+        .iter_mut()
+        .find(|row| row.id == lead)
+        .unwrap()
+        .lightweight_name_revision = Some(2);
+    app.desk.select(Some(RowId::Topic(id.clone())));
+    paint(&mut app, 54, 28);
+    keys(&mut app, " pr");
+    assert_eq!(
+        app.desk.page(),
+        Some(&Page::RenameTopic(id.clone(), "Changed again".into()))
+    );
+    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    app.paste("Renamed discussion");
+    app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        app.pending.as_ref(),
+        Some(Work::DeskWrite(DeskWrite::RenameTopic(params)))
+            if params.director_id == root && params.topic_id == id
+                && params.expected_title == "Changed again" && params.title == "Renamed discussion"
+    ));
 }

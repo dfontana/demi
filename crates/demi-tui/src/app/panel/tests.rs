@@ -132,35 +132,37 @@ fn missing_or_stale_mcp_route_has_only_a_read_only_attach_explanation() {
 }
 
 #[test]
-fn missing_mcp_never_offers_attach_when_placement_or_lifecycle_refuses_it() {
-    for planning in [false, true] {
-        let mut a = app();
-        a.editor.set_text("/mcp");
-        if planning {
-            a.agents[0].lightweight_name_revision = Some(1);
+fn missing_mcp_offers_attach_by_lifecycle_not_creation_origin() {
+    for name_revision in [None, Some(1)] {
+        for starting in [false, true] {
+            let mut a = app();
+            a.editor.set_text("/mcp");
+            a.agents[0].lightweight_name_revision = name_revision;
+            a.open_mcp_manager();
+            let Some(Work::Panel { generation, .. }) = a.panel_work() else {
+                panic!("expected exact MCP catalog read");
+            };
+            a.panel_reply(generation, None, Ok(PanelReply::Catalog { routes: vec![] }));
+            if starting {
+                a.agents[0].lifecycle = Lifecycle::Starting;
+            }
+            for height in [3, 8] {
+                let text: String = draw_panel(&mut a, 40, height)
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                let status = if height == 3 && !starting {
+                    "Unavailable · Esc, Space a a"
+                } else {
+                    "No native /mcp route"
+                };
+                assert!(text.contains(status), "{text}");
+                assert_eq!(text.contains("Space a a"), !starting, "{text}");
+            }
+            assert!(a.panel_work().is_none() && a.pending.is_none());
+            assert_eq!(a.editor.text(), "/mcp");
         }
-        a.open_mcp_manager();
-        let Some(Work::Panel { generation, .. }) = a.panel_work() else {
-            panic!("expected exact MCP catalog read");
-        };
-        a.panel_reply(generation, None, Ok(PanelReply::Catalog { routes: vec![] }));
-        if !planning {
-            a.agents[0].lifecycle = Lifecycle::Starting;
-        }
-        for height in [3, 8] {
-            let text: String = draw_panel(&mut a, 40, height)
-                .content
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            assert!(text.contains("No native /mcp route"), "{text}");
-            assert!(
-                !text.contains("Space a a") && !text.contains("Attaching lets"),
-                "{text}"
-            );
-        }
-        assert!(a.panel_work().is_none() && a.pending.is_none());
-        assert_eq!(a.editor.text(), "/mcp");
     }
 }
 

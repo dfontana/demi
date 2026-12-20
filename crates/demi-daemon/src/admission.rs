@@ -59,9 +59,9 @@ impl LaunchIntent {
 }
 
 impl Daemon {
-    /// Shared work is assumed read-only (not enforced). Isolated and join
-    /// agents are writers. Store their canonical owning root before creation,
-    /// so starting writers count even before their workspace exists.
+    /// Isolated and join placements count against the per-repository writer
+    /// limit; shared placement is not a read-only mode. Persist the owning
+    /// root before creation so a starting writer counts before its workspace exists.
     pub(crate) async fn writer_repo(&self, rec: &AgentRecord) -> Result<Option<PathBuf>> {
         if !matches!(
             rec.spec.workspace,

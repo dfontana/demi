@@ -407,9 +407,6 @@ impl App {
             .map_or(state.as_str(), |(status, _)| status);
         let mut text = match operation {
             AgentOperation::Attach => {
-                if row.lightweight_name_revision.is_some() {
-                    return Err("Attach is unavailable on the discussion lead. Select the implementation worker.".into());
-                }
                 if row.harness != HarnessId::Pi {
                     return Err(format!(
                         "Attach to {name} unavailable: this is not a Pi agent"

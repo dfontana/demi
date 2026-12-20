@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 
 use demi_adapters::driver::Harness;
 use demi_protocol::agent::StopReason;
-use demi_protocol::agent::{
-    HarnessId, Lifecycle, McpSel, Role, RunStatus, SpawnSpec, WorkspaceReq,
-};
+use demi_protocol::agent::{HarnessId, Lifecycle, Role, RunStatus, SpawnSpec, WorkspaceReq};
 use demi_protocol::attach::{ATTACH_EXEC_COMMAND, ExitReceipt, LeaseState};
 use demi_protocol::daemon::{Notification, SpawnResult};
 use demi_protocol::history::{RemoveResult, RemoveWorkspace};
@@ -534,13 +532,11 @@ impl Daemon {
         rec: &AgentRecord,
     ) -> Result<Option<(WorkspaceRecord, tokio::sync::OwnedMutexGuard<()>)>> {
         let Some(workspace) = crate::cache::launch_workspace(self, rec)? else {
-            if !self.reg.is_lightweight_lead(&rec.id)? && self.in_lightweight_project(&rec.id)? {
-                return Err(
-                    "lightweight project implementation requires a managed JJ workspace".into(),
-                );
-            }
             match std::fs::canonicalize(&rec.cwd) {
-                Ok(cwd) => self.reject_cwd_only_membership(&cwd)?,
+                Ok(cwd) => {
+                    self.reject_cwd_only_membership(&cwd)?;
+                    self.check_shared_state_cwd(&cwd)?;
+                }
                 // A missing unmanaged cwd still has a failed launch attempt
                 // recorded by the guard. It is never substituted with another cwd.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1062,8 +1058,12 @@ impl Daemon {
     pub(crate) async fn admit_creation_source(
         &self,
         source: &Path,
+        store: &Path,
         caller: Option<&AgentId>,
     ) -> Result<Vec<crate::authority::Permit>> {
+        if self.is_agent_state_cwd(&crate::util::canonicalize_or_keep(store)) {
+            return Err("private agent state cannot own a workspace source store".into());
+        }
         // A jj location is canonical, while a workspace record retains the
         // configured path spelling. Match either, but validate ownership and
         // jj identity using the original recorded path.
@@ -1123,6 +1123,9 @@ impl Daemon {
         }
         let actual = std::fs::canonicalize(source).map_err(ctx("source workspace path"))?;
         let managed_root = crate::util::canonicalize_or_keep(&self.cfg.paths.workspaces());
+        if self.is_agent_state_cwd(&actual) {
+            return Err("private agent state cannot be used as a workspace source".into());
+        }
         if actual != source || actual.starts_with(managed_root) {
             return Err(format!(
                 "source workspace {} no longer matches its dispatch path",
@@ -1145,20 +1148,6 @@ impl Daemon {
             .await
             .map_err(ctx("jj location task"))?
             .map_err(ctx("jj location"))?;
-        if rec
-            .parent_id
-            .as_ref()
-            .map(|id| self.reg.is_lightweight_lead(id))
-            .transpose()?
-            .unwrap_or(false)
-            && rec.spec.cwd != cwd_root
-        {
-            return Err(format!(
-                "request_workspace requires the exact JJ checkout root; {} is inside {}. Use the root only if it is the intended target",
-                rec.spec.cwd.display(),
-                cwd_root.display()
-            ));
-        }
         let project_lead_id = match parent_workspace {
             Some(parent) => parent.project_lead_id.clone().ok_or_else(|| {
                 format!(
@@ -1172,17 +1161,18 @@ impl Daemon {
         if parent_in_store.is_none() && rec.spec.origin == Some(Origin::Agent) {
             self.reject_cwd_only_membership(&rec.spec.cwd)?;
         }
+        if bound.is_some() && parent_in_store.is_none() && rec.spec.cwd != cwd_root {
+            return Err(
+                "dispatch must use the project's exact bound repository checkout root".into(),
+            );
+        }
         let source_root = parent_in_store.map_or(cwd_root, |parent| parent.path.clone());
         let repo_lock = self.repo_lock(&cwd_store).await;
         *source_permits = self
-            .admit_creation_source(&source_root, rec.parent_id.as_ref())
+            .admit_creation_source(&source_root, &cwd_store, rec.parent_id.as_ref())
             .await?;
-        if let Some((lead, repository)) = bound {
-            if rec.parent_id.as_ref() != Some(lead) && parent_in_store.is_none() {
-                return Err("bound project descendants must dispatch from a managed workspace in the project's repository".into());
-            }
+        if let Some((_, repository)) = bound {
             self.require_bound_creation_source(
-                lead,
                 repository,
                 rec.parent_id.as_ref(),
                 &source_root,
@@ -1293,6 +1283,7 @@ impl Daemon {
                     rec.workspace_id = Some(workspace.id.clone());
                 } else {
                     self.reject_cwd_only_membership(&rec.cwd)?;
+                    self.check_shared_state_cwd(&rec.cwd)?;
                 }
                 Ok((None, None))
             }
@@ -1316,6 +1307,7 @@ impl Daemon {
             }
             None => {
                 self.reject_cwd_only_membership(&rec.cwd)?;
+                self.check_shared_state_cwd(&rec.cwd)?;
                 Ok((None, None))
             }
         }
@@ -1388,13 +1380,6 @@ impl Daemon {
         .map_err(ctx("verify director repository choices"))
     }
 
-    fn in_lightweight_project(&self, member: &AgentId) -> Result<bool> {
-        match self.reg.authority(member)? {
-            Some(authority) => self.reg.is_lightweight_lead(&authority.lead_id),
-            None => Ok(false),
-        }
-    }
-
     /// Writes the agent row, then hands off to its actor, which prepares the
     /// workspace and launches. Returns at once (lifecycle `starting`).
     pub async fn spawn(
@@ -1430,24 +1415,6 @@ impl Daemon {
                     .ok_or_else(|| format!("unknown caller agent {id}"))
             })
             .transpose()?;
-        let from_planning_lead = match &parent {
-            Some(parent) => self.reg.is_lightweight_lead(&parent.id)?,
-            None => false,
-        };
-        if let Some(lead) = parent.as_ref().filter(|_| from_planning_lead) {
-            validate_implementation_spec(&spec)?;
-            if lead.role != Role::Worker
-                || !self
-                    .reg
-                    .authority(&lead.id)?
-                    .is_some_and(|a| a.lead_id == lead.id)
-                || !crate::attach::lightweight_profile(self, lead)?
-            {
-                return Err(
-                    "workspace requests require the registered lightweight project lead".into(),
-                );
-            }
-        }
         if spec.role == Role::Director && director.is_none() {
             return Err(
                 "directors are managed by `demi agent director add` and `demi agent director recreate`".into(),
@@ -1475,8 +1442,8 @@ impl Daemon {
         let requested_cwd = crate::util::lexical_normalize(&spec.cwd);
         // The bound request must resolve as written, not as if `..` had
         // been interpreted lexically before following symlinks.
-        let canonical_input = if let Some(lead) = parent.as_ref().filter(|_| from_planning_lead)
-            && self.reg.project_repository(&lead.id)?.is_some()
+        let canonical_input = if let Some(parent) = &parent
+            && self.bound_project(&parent.id)?.is_some()
         {
             &spec.cwd
         } else {
@@ -1491,16 +1458,7 @@ impl Daemon {
         spec.cwd = std::fs::canonicalize(canonical_input).map_err(ctx("canonical cwd"))?;
         self.reject_workspace_symlink_escape(&requested_cwd, &spec.cwd)?;
         let explicit_shared = matches!(spec.workspace, Some(WorkspaceReq::Shared));
-        // Use the same MCP selection precedence as ordinary dispatch, without
-        // inheriting the planning cwd or model/tool choices for implementation.
-        if let Some(lead) = parent.as_ref().filter(|_| from_planning_lead) {
-            spec.mcp = crate::attach::mcp_selection(&self.cfg, lead, true).cloned();
-            if spec.mcp != Some(McpSel::Inherit) {
-                spec.env.remove(crate::attach::MCP_SNAPSHOT_ENV);
-            }
-        }
-        let loadout_parent = parent.as_ref().filter(|_| !from_planning_lead);
-        resolve_launch_fields(&mut spec, loadout_parent, &self.cfg.defaults);
+        resolve_launch_fields(&mut spec, parent.as_ref(), &self.cfg.defaults);
         if let Some(thinking) = spec.thinking.as_deref() {
             self.cfg.harness.validate_thinking(thinking)?;
         }
@@ -1563,14 +1521,6 @@ impl Daemon {
         let (planned_workspace, _placement_repo_lock) = self
             .resolve_placement(&mut rec, parent.as_ref(), &mut source_permits)
             .await?;
-        if rec.workspace_id.is_none()
-            && let Some(parent) = &parent
-            && (from_planning_lead || self.in_lightweight_project(&parent.id)?)
-        {
-            return Err(
-                "lightweight project implementation requires a managed JJ workspace".into(),
-            );
-        }
         // Isolated placement pins its canonical writer store at dispatch time,
         // before any queue decision. Other modes use their selected workspace
         // (if any); shared unmanaged work does not consume a writer slot.
@@ -1786,68 +1736,6 @@ impl Daemon {
         }
         Ok(())
     }
-}
-
-pub(crate) fn validate_implementation_spec(spec: &SpawnSpec) -> Result<()> {
-    if spec.role != Role::Worker
-        || spec.task.as_ref().is_none_or(|task| task.trim().is_empty())
-        || !spec.cwd.is_absolute()
-        || !matches!(&spec.workspace, Some(WorkspaceReq::Isolated { base })
-            if base.as_ref().is_none_or(|base| !base.trim().is_empty()))
-        || spec.name.is_some()
-        || spec.parent_id.is_some()
-        || spec.origin.is_some()
-        || spec.harness.is_some()
-        || spec.model.is_some()
-        || spec.thinking.is_some()
-        || spec.tools.is_some()
-        || spec.mcp.is_some()
-        || spec.limits.is_some()
-        || spec.no_queue
-    {
-        return Err("request_workspace requires a worker task, absolute JJ source, and isolated workspace with optional base; launch overrides are not allowed".into());
-    }
-    if !spec.env.is_empty()
-        && (spec.env.len() != 1
-            || !spec
-                .env
-                .get(crate::attach::MCP_SNAPSHOT_ENV)
-                .is_some_and(|value| valid_mcp_snapshot(value)))
-    {
-        return Err("request_workspace accepts only a bounded MCP enabled-server snapshot".into());
-    }
-    Ok(())
-}
-
-/// Allow only the supported extension's v1 names and identities onto the
-/// otherwise fixed planning request; never accept server definitions or creds.
-fn valid_mcp_snapshot(value: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Snapshot {
-        version: u8,
-        servers: Vec<Server>,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Server {
-        name: String,
-        identity: String,
-    }
-    value.len() <= 16 * 1024
-        && serde_json::from_str::<Snapshot>(value).is_ok_and(|snapshot| {
-            snapshot.version == 1
-                && snapshot.servers.len() <= 256
-                && snapshot.servers.into_iter().all(|server| {
-                    !server.name.trim().is_empty()
-                        && !server.name.chars().any(char::is_control)
-                        && server.identity.len() == 16
-                        && server
-                            .identity
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                })
-        })
 }
 
 /// Fill unset launch fields: explicit dispatch → the caller's persisted
@@ -2323,7 +2211,7 @@ mod tests {
             cache: Some(cache.clone()),
             ..Default::default()
         };
-        let env = crate::attach::env(&cfg, &rec, true, &places, false).unwrap();
+        let env = crate::attach::env(&cfg, &rec, true, &places).unwrap();
         assert_eq!(env["DEMI_CACHE_DIR"], cache.display().to_string());
         assert_eq!(
             env["CARGO_TARGET_DIR"],
@@ -2335,13 +2223,13 @@ mod tests {
         assert_eq!(env["DEMI_PARENT_ID"], "");
         // No cache: no DEMI_CACHE_DIR (the shim removes an inherited one) and
         // no variable that needs it.
-        let env = crate::attach::env(&cfg, &rec, true, &Default::default(), false).unwrap();
+        let env = crate::attach::env(&cfg, &rec, true, &Default::default()).unwrap();
         assert!(!env.contains_key("DEMI_CACHE_DIR"));
         assert!(!env.contains_key("CARGO_TARGET_DIR"));
         assert_eq!(env["PLAIN"], "x");
 
         rec.parent_id = Some(AgentId("actual-parent".into()));
-        let env = crate::attach::env(&cfg, &rec, false, &Default::default(), false).unwrap();
+        let env = crate::attach::env(&cfg, &rec, false, &Default::default()).unwrap();
         assert_eq!(env["DEMI_HEADLESS"], "");
         assert_eq!(env["DEMI_PARENT_ID"], "actual-parent");
     }

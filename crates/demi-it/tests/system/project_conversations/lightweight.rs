@@ -1,4 +1,4 @@
-//! Lightweight project creation uses a separate session, not a director topic.
+//! New project starts the lead's own session, not a director topic.
 use super::*;
 
 const PEER: &str = "Studio";
@@ -154,28 +154,16 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
     tui.key(OPEN_PROJECTS);
     select_project_desk_row(&mut tui, TITLE);
     tui.key(b"\r");
-    tui.wait_for(
-        "planning Overview without a director discussion action",
-        WAIT,
-        |t| {
-            desk_page(t, "Sketch the release plan / Overview")
-                && t.shown("No workspace")
-                && !t.shown("Discuss with director")
-        },
-    );
-    // A lightweight lead owns the discussion. Its Overview uses the
-    // Project menu, with no bare rename or discussion actions.
+    tui.wait_for("workspace-free Overview", WAIT, |t| {
+        desk_page(t, "Sketch the release plan / Overview") && t.shown("No workspace")
+    });
+    // Its Overview uses the Project menu, with no bare rename action.
     for hint in ["r rename", "l lead", "Enter view chat", "Space p h"] {
         assert!(!tui.shown(hint), "{}", tui.screen());
     }
     tui.key(b"lncr");
     tui.key(b" p");
     show(&mut tui, "r  Rename project");
-    assert!(
-        !tui.shown("n  Discuss with") && !tui.shown("n  New discussion"),
-        "{}",
-        tui.screen()
-    );
     tui.key(b"r");
     show(&mut tui, "Rename project");
     tui.key(&[ESC, b"%c"].concat());
@@ -278,6 +266,86 @@ fn new_project_first_prompt_is_literal_then_rename_followup_and_toggle_keep_the_
     assert!(prompt_inputs(&world, &primary, 1).is_empty());
     assert!(!world.agent_dir(&lead).join("events.2.log").exists());
     world.check_script_exit(RENAMED);
+}
+
+#[test]
+fn director_general_shows_real_workspace_free_lead_message_after_handback() {
+    use demi_protocol::{envelope::format_agent_message, ids::AgentId};
+
+    const LEAD: &str = "Export plan";
+    const BODY: &str = "Choose an export format.";
+    const REPLY: &str = "Use CSV for this release.";
+    for (rows, cols) in [(24, 120), (28, 54)] {
+        let mut world = World::sandbox();
+        // Even launching inside a repository doesn't select it for a new
+        // project. This is deliberately the same directory as the TUI's cwd.
+        world.jj(&world.path("work"), &["git", "init", "--colocate"]);
+        world.expect_prompt(LEAD, "The export plan is ready to discuss.");
+        world.start_daemon(&[]);
+        let mut owner = world.client();
+        let director = ensure_director(&mut owner);
+        let mut tui = TuiPty::spawn(&world, rows, cols, &[("TERM", "xterm-256color")]);
+        wait_recipient(&mut tui, "director");
+        new_project(&mut tui, b" n");
+        show(&mut tui, "Repository · none");
+        tui.paste(LEAD.as_bytes());
+        tui.key(b"\r");
+        wait_recipient(&mut tui, LEAD);
+        show(&mut tui, "The export plan is ready to discuss.");
+        let lead = one_project(&mut owner, &director, LEAD);
+        let row = owner.idle(&lead);
+        assert!(row["projectRepository"].is_null());
+        let cwd = std::path::Path::new(row["cwd"].as_str().unwrap());
+        assert!(cwd.is_dir() && !cwd.ancestors().any(|dir| dir.join(".jj").exists()));
+        assert_eq!(
+            common::sql(&world, "SELECT COUNT(*) FROM workspaces"),
+            json!([[0]])
+        );
+
+        let send = json!({"id":director,"text":BODY});
+        let mut bridge = world.agent_client(&lead);
+        let blocked = bridge.request("agents.send", send.clone()).unwrap_err();
+        assert_eq!(blocked["noEffect"], "refused");
+        assert!(prompt_inputs(&world, &director, 1).is_empty());
+
+        transcript_focus(&mut tui);
+        tui.key(b" p");
+        show(&mut tui, "h  Hand back");
+        tui.key(b"h");
+        show(&mut tui, "Handed back Export plan.");
+        tui.wait_for("confirmed director handling on the same lead", WAIT, |t| {
+            addressed_to(t, LEAD)
+                && t.shown("Director handling")
+                && !t.shown("Refreshing connection…")
+                && !t.shown("Unconfirmed")
+        });
+        assert!(prompt_inputs(&world, &director, 1).is_empty());
+
+        // The real daemon, not the test/owner composer, attributes the input.
+        // The fake Pi consumes the expected wire frame and the TUI reads the
+        // actual General transcript, not a worker completion or Desk excerpt.
+        let envelope = format_agent_message(LEAD, &AgentId(lead.clone()), BODY);
+        world.expect_case("director", vec![pi_text_exchange(&envelope, REPLY)]);
+        transcript_focus(&mut tui);
+        tui.key(OPEN_PROJECTS);
+        tui.wait_for(DESK, WAIT, |t| desk_page(t, DESK));
+        select_project_desk_row(&mut tui, "General");
+        tui.key(b"\r");
+        wait_recipient(&mut tui, "director");
+        assert_eq!(bridge.ok("agents.send", send), "sent");
+        owner.idle(&director);
+        let incoming = await_message(&mut owner, &director, "user_message_chunk", &envelope);
+        assert_eq!(incoming["_meta"]["demi"]["origin"], "agent");
+        assert_eq!(prompt_inputs(&world, &director, 1), vec![envelope]);
+        no_director_topic(&mut owner, &director);
+
+        show(&mut tui, BODY);
+        show(&mut tui, REPLY);
+        show(&mut tui, "Export plan · message");
+        assert!(!tui.shown("<agent-message"), "{}", tui.screen());
+        assert!(tui.quit().success());
+        world.stop_daemon();
+    }
 }
 
 #[test]

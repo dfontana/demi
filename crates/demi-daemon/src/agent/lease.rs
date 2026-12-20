@@ -41,9 +41,8 @@ impl Actor {
             }
         };
         // Intent is committed before interrupt, stdin close, or zmx spawn.
-        let dir = self.d.cfg.paths.agent_dir(&self.id);
-        let committed = crate::util::private_dirs(&dir)
-            .and_then(|()| attach::argv(&self.d.cfg, &rec, false, false).map(|_| ()))
+        let committed = attach::prepare_writer_cwd(&self.d, &rec)
+            .and_then(|()| attach::argv(&self.d, &rec, false).map(|_| ()))
             .and_then(|()| {
                 self.attach.lease = Some(Lease::new(&self.d.cfg, &rec, force));
                 self.save_attach().inspect_err(|_| self.attach.lease = None)
@@ -75,9 +74,7 @@ impl Actor {
         use AttachBeginError::NotAdmitted;
         let rec = self.record().map_err(NotAdmitted)?;
         self.check_conversation_writer(&rec).map_err(NotAdmitted)?;
-        if attach::lightweight_profile(&self.d, &rec).map_err(NotAdmitted)? {
-            return Err(NotAdmitted(attach::LIGHTWEIGHT_ATTACH_REFUSAL.into()));
-        }
+        attach::explicit_project_model(&self.d, &rec).map_err(NotAdmitted)?;
         let agent_id = self.id.0.clone();
         if let Some(l) = &self.attach.lease {
             if l.status.state == LeaseState::Attached {
@@ -230,6 +227,10 @@ impl Actor {
                         return;
                     }
                 };
+                if let Err(e) = attach::prepare_writer_cwd(&self.d, &rec) {
+                    self.attach_failed(e);
+                    return;
+                }
                 let places = match crate::cache::places(&self.d, &rec).await {
                     Ok(places) => places,
                     Err(e) => {

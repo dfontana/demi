@@ -84,9 +84,9 @@ fn current_desk_preserves_legacy_director_evidence_but_refuses_mutation() {
 }
 
 #[test]
-fn lightweight_project_topic_reads_preserve_history_but_neither_send_api_can_write() {
+fn project_topics_use_the_exact_director_for_workspace_free_leads() {
     let (_tmp, reg) = temp_registry();
-    let (director, ordinary) = project(&reg);
+    let (director, _) = project(&reg);
     let mut lead = record("lightweight".into());
     lead.parent_id = Some(director.id.clone());
     reg.insert_lightweight_project(
@@ -108,82 +108,53 @@ fn lightweight_project_topic_reads_preserve_history_but_neither_send_api_can_wri
         director_id: director.id.clone(),
         lead_id: lead.id.clone(),
     };
-    assert!(
-        reg.create_topic(TopicCreateParams {
-            scope: scope.clone(),
-            title: "Route out".into()
-        })
-        .is_err()
-    );
-    assert_eq!(create(&reg, &ordinary).scope, ordinary);
+    let v1_topic = create(&reg, &scope);
+    let v1 = TopicSendParams {
+        conversation_generation: None,
+        scope: scope.clone(),
+        topic_id: v1_topic.id,
+        operation_id: crate::util::ulid(),
+        text: "Keep the exact v1 address".into(),
+    };
+    assert!(reg.check_topic_send(&v1).is_ok());
+    let (link, wire) = reg.begin_topic_send(v1, 1, &director.session_ref).unwrap();
+    assert_eq!(link.scope.director_id, scope.director_id);
+    assert_eq!(link.scope.lead_id.as_ref(), Some(&scope.lead_id));
+    assert!(wire.ends_with("\n\nKeep the exact v1 address"));
 
-    let old = first(
+    let v2 = first(
         &reg,
         &director,
         TopicOrigin::Project {
             lead_id: lead.id.clone(),
         },
-        "Already submitted",
+        "Keep the exact v2 address",
+    );
+    let stranger = director_record("another-director".into());
+    reg.insert_agent(&stranger).unwrap();
+    // Even a valid session guard from another director cannot change the
+    // project edge, create a discussion there, or reserve the operation.
+    let wrong = first(
+        &reg,
+        &stranger,
+        TopicOrigin::Project {
+            lead_id: lead.id.clone(),
+        },
+        &v2.text,
     );
     assert!(
-        reg.begin_director_topic_send(old.clone(), 1, &director.session_ref)
+        reg.begin_director_topic_send(wrong, 1, &stranger.session_ref)
             .is_err()
     );
-    reg.with_tx(|tx| {
-        tx.execute(
-            "INSERT INTO project_topics(id,director_id,lead_id,title) VALUES(?1,?2,?3,?4)",
-            params![
-                old.topic_id.0,
-                director.id.0,
-                lead.id.0,
-                "Existing discussion"
-            ],
-        )?;
-        let link = TopicLinkV2 {
-            scope: TopicScopeV2 {
-                director_id: director.id.clone(),
-                lead_id: Some(lead.id.clone()),
-            },
-            topic_id: old.topic_id.clone(),
-            operation_id: old.operation_id.clone(),
-        };
-        reserve(
-            tx,
-            &link,
-            1,
-            &to_json(&director.session_ref),
-            "Existing discussion",
-            &old.text,
-        )?;
-        Ok(())
-    })
-    .unwrap();
-    let previously = history_for(&reg, &old);
-    assert_eq!(reg.project_topics(scope.clone()).unwrap().len(), 1);
-    assert!(
-        matches!(reg.check_writable_desk_send(&old), Err(crate::registry::TxError::Refused(ref error)) if error.contains("history"))
-    );
-    let op = crate::util::ulid();
-    let v1 = TopicSendParams {
-        conversation_generation: None,
-        scope,
-        topic_id: old.topic_id.clone(),
-        operation_id: op.clone(),
-        text: "Do not route out".into(),
-    };
-    assert!(reg.check_topic_send(&v1).is_err());
-    assert!(reg.begin_topic_send(v1, 1, &director.session_ref).is_err());
-    let v2 = DirectorTopicSendParams {
-        create: None,
-        operation_id: op,
-        ..old.clone()
-    };
-    assert!(reg.check_writable_desk_send(&v2).is_err());
-    assert!(
-        reg.begin_director_topic_send(v2, 1, &director.session_ref)
-            .is_err()
-    );
-    assert_eq!(history_for(&reg, &old), previously);
+    assert!(reg.check_writable_desk_send(&v2).is_ok());
+    let (link, wire) = reg
+        .begin_director_topic_send(v2.clone(), 1, &director.session_ref)
+        .unwrap();
+    assert_eq!(link.scope.director_id, director.id);
+    assert_eq!(link.scope.lead_id.as_ref(), Some(&lead.id));
+    assert_eq!(link.topic_id, v2.topic_id);
+    assert!(wire.ends_with("\n\nKeep the exact v2 address"));
+    assert!(reg.check_writable_desk_send(&v2).is_err(), "duplicate");
 }
 
 #[test]

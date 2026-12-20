@@ -461,7 +461,13 @@ impl App {
         rows.push(Line::default());
         rows.push(field(
             "Workspace",
-            workspace_header_label(agent).unwrap_or_else(unknown),
+            workspace_header_label(agent).unwrap_or_else(|| {
+                if workspace && current {
+                    "No managed workspace".into()
+                } else {
+                    unknown()
+                }
+            }),
         ));
         if agent.workspace_stale {
             rows.push(Line::styled("Workspace is stale", theme::ATTENTION));

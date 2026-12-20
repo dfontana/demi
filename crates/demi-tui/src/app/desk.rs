@@ -367,11 +367,6 @@ impl App {
         None
     }
 
-    pub(super) fn project_accepts_director_discussion(&self, lead: &AgentId) -> bool {
-        self.desk_row_agent(lead)
-            .is_some_and(|row| row.lightweight_name_revision.is_none())
-    }
-
     pub(super) fn project_overview(&self) -> bool {
         self.desk_is_open() && matches!(self.desk.page(), Some(Page::Overview(_)))
     }
@@ -1881,7 +1876,7 @@ impl App {
         }
     }
 
-    pub(super) fn lightweight_workers<'a>(
+    fn isolated_project_workers<'a>(
         &'a self,
         root: &AgentId,
         lead: &AgentId,
@@ -1891,8 +1886,9 @@ impl App {
         let root = root.clone();
         self.agents.iter().filter(move |worker| {
             verified
+                && worker.role == Role::Worker
                 && worker.parent_id.as_ref() == Some(&lead)
-                && self.project_lead_for(&root, &worker.id).as_ref() == Some(&lead)
+                && self.director_root_for(&worker.id).as_ref() == Some(&root)
                 && worker.workspace_id.is_some()
                 && worker.workspace_creator.as_ref() == Some(&worker.id)
                 && worker.workspace_project_lead.as_ref() == Some(&worker.id)
@@ -1900,13 +1896,19 @@ impl App {
     }
 
     pub(super) fn lightweight_stage_label(&self, id: &AgentId) -> Option<&'static str> {
-        self.desk_row_agent(id)?.lightweight_name_revision?;
+        let row = self.desk_row_agent(id)?;
+        row.lightweight_name_revision?;
+        if super::workspace_header_label(row).is_some() {
+            return None;
+        }
         let root = self.director_root_for(id)?;
-        Some(if self.lightweight_workers(&root, id).next().is_some() {
-            "Implementation · see Desk"
-        } else {
-            "Discussion · no workspace"
-        })
+        Some(
+            if self.isolated_project_workers(&root, id).next().is_some() {
+                "Implementation · see Desk"
+            } else {
+                "Discussion · no workspace"
+            },
+        )
     }
 
     pub(super) fn desk_implementation_target(&self) -> Option<AgentId> {
@@ -1920,8 +1922,7 @@ impl App {
         let selected = self.selected.as_ref()?;
         let root = self.desk_root()?;
         let lead = self.desk_row_agent(selected)?.parent_id.as_ref()?;
-        self.desk_row_agent(lead)?.lightweight_name_revision?;
-        self.lightweight_workers(&root, lead)
+        self.isolated_project_workers(&root, lead)
             .find(|worker| &worker.id == selected)
             .map(|worker| worker.id.clone())
     }

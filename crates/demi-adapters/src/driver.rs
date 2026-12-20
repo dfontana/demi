@@ -68,11 +68,11 @@ pub trait Harness: Debug + Send + Sync {
     fn direct_pi(&self) -> bool {
         false
     }
-    /// This adapter supports a fail-closed, tool-restricted planning launch.
+    /// This adapter can start a new workspace-free project session.
     fn supports_lightweight(&self) -> bool {
         false
     }
-    /// A restricted launch can honor owner model/thinking overrides without
+    /// The launcher can honor owner model/thinking overrides without
     /// conflicting launcher options. No process or credential inspection.
     fn validate_project_launch_options(&self) -> Result<(), String> {
         Err("this harness has no project launch options".into())
@@ -128,8 +128,8 @@ pub struct Launch<'a> {
     pub exclude_tools: &'a [String],
     /// MCP selection resolved at dispatch (M2-09).
     pub mcp: Option<&'a McpSel>,
-    /// A workspace-free project coordinator, deliberately restricted for every launch.
-    pub lightweight_lead: bool,
+    /// The verified cwd is inside Demi's private agent state, not a checkout.
+    pub private_cwd: bool,
     /// Driven over stdio (true) or the interactive TUI.
     pub headless: bool,
 }

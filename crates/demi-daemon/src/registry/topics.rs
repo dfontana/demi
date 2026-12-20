@@ -183,20 +183,6 @@ pub(crate) fn require_lane(c: &Connection, scope: &TopicScope) -> std::result::R
     Ok(())
 }
 
-/// Lightweight work belongs in the private lead session, not in the
-/// unrestricted director. Historical topic/operation reads still work.
-fn require_discussion_lead(c: &Connection, lead: &AgentId) -> std::result::Result<(), TxError> {
-    if c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lightweight_leads WHERE lead_id=?1
-                       UNION ALL SELECT 1 FROM lightweight_creates WHERE lead_id=?1)",
-        [&lead.0],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Err("use the lightweight project’s lead chat for discussion".into());
-    }
-    Ok(())
-}
-
 fn topic_title(
     c: &Connection,
     scope: &TopicScope,
@@ -317,7 +303,6 @@ impl Registry {
         }
         self.with_tx(|tx| {
             require_lane(tx, &p.scope)?;
-            require_discussion_lead(tx, &p.scope.lead_id)?;
             let count: u32 = tx.query_row(
                 "SELECT COUNT(*) FROM project_topics WHERE director_id=?1 AND lead_id=?2",
                 params![p.scope.director_id.0, p.scope.lead_id.0],
@@ -342,8 +327,7 @@ impl Registry {
     pub(crate) fn check_topic_send(&self, p: &TopicSendParams) -> Result<()> {
         self.with_tx(|tx| {
             topic_title(tx, &p.scope, &p.topic_id)?;
-            require_fresh_operation(tx, &p.operation_id)?;
-            require_discussion_lead(tx, &p.scope.lead_id)
+            require_fresh_operation(tx, &p.operation_id)
         })
     }
 
@@ -358,7 +342,6 @@ impl Registry {
         self.with_tx(|tx| {
             let title = topic_title(tx, &p.scope, &p.topic_id)?;
             require_fresh_operation(tx, &p.operation_id)?;
-            require_discussion_lead(tx, &p.scope.lead_id)?;
             let session = to_json(session);
             if director_session(tx, &p.scope.director_id)?.as_ref() != Some(&session) {
                 return Err("director session changed".into());

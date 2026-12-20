@@ -211,15 +211,14 @@ impl App {
     fn recover_held_evidence(&self, id: &AgentId) -> Option<ProjectRecoverHeldParams> {
         if !matches!(self.focus, Focus::Input | Focus::Transcript)
             || self.selected.as_ref() != Some(id)
-            || self.link.state != super::Link::Up
+            || !self.telemetry_current()
             || self.topic_id().is_some()
             || self.input_owner() != InputOwner::Pane
         {
             return None;
         }
-        self.session_snapshot_ready().ok()?;
-        let row = self.agents.iter().find(|row| &row.id == id)?;
-        if !has_dormant_lifecycle(row) || row.lightweight_name_revision.is_none() || row.held == 0 {
+        let row = self.agent_telemetry(id)?;
+        if !has_dormant_lifecycle(row) || row.held == 0 {
             return None;
         }
         let marker = row.held_recovery.as_ref()?;
@@ -266,8 +265,7 @@ impl App {
         let dormant = self
             .agents
             .iter()
-            .find(|row| &row.id == id)
-            .is_some_and(|row| row.held_recovery.is_some() || is_dormant_lightweight(row));
+            .any(|row| &row.id == id && row.held_recovery.is_some());
         if painted.is_none() && !dormant {
             return false;
         }
@@ -288,22 +286,10 @@ impl App {
     // Conversely, a live queue intent may not turn into an attempt to
     // dequeue dormant held input if the writer stops before dispatch.
     pub(super) fn native_dequeue_dispatchable(&mut self, id: &AgentId) -> bool {
-        if self
-            .agents
-            .iter()
-            .any(|row| &row.id == id && row.lightweight_name_revision.is_none())
-        {
-            return true;
-        }
-        let caught_up = self.drain_feed();
-        self.agents
-            .iter()
-            .find(|row| &row.id == id)
-            .is_some_and(|row| {
-                row.lightweight_name_revision.is_none()
-                    || (caught_up
-                        && row.held_recovery.is_none()
-                        && row.lifecycle == Lifecycle::Running)
+        self.drain_feed()
+            && self.telemetry_current()
+            && self.agent_telemetry(id).is_some_and(|row| {
+                row.held_recovery.is_none() && row.lifecycle == Lifecycle::Running
             })
     }
 
@@ -359,9 +345,4 @@ fn has_dormant_lifecycle(row: &AgentRow) -> bool {
             | Lifecycle::Parked { .. }
             | Lifecycle::Interrupted { .. }
     )
-}
-
-fn is_dormant_lightweight(row: &AgentRow) -> bool {
-    row.lightweight_name_revision.is_some()
-        && !matches!(row.lifecycle, Lifecycle::Running | Lifecycle::Attached)
 }

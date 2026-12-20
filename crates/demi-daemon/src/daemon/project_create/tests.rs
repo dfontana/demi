@@ -12,7 +12,10 @@ fn setup() -> (tempfile::TempDir, Arc<Daemon>, AgentId) {
         data,
     });
     std::fs::create_dir_all(d.cfg.paths.state.join("agents")).unwrap();
-    let director = director_record("director".into());
+    let mut director = director_record("director".into());
+    director.cwd = dir.path().join("general-fixture");
+    std::fs::create_dir(&director.cwd).unwrap();
+    director.spec.cwd = director.cwd.clone();
     d.reg.insert_agent(&director).unwrap();
     (dir, d, director.id)
 }
@@ -202,19 +205,21 @@ async fn state_inside_repository_refuses_before_birth_but_not_an_exact_historica
 }
 
 #[tokio::test]
-async fn only_a_native_command_not_an_absolute_path_is_refused_as_an_opening() {
+async fn new_project_requires_a_prompt_not_another_sessions_command() {
     let (_dir, d, director_id) = setup();
-    let opening = ProjectCreateParams {
-        director_id,
-        operation_id: ulid(),
-        text: "  /model".into(),
-        model: None,
-        thinking: None,
-        repository: None,
-    };
-    assert!(
-        matches!(d.create_lightweight_project(opening).await, Err(TxError::Refused(reason)) if reason.contains("not a command"))
-    );
+    for text in ["  /model", "/review input", "/skill:fixture/nested"] {
+        let opening = ProjectCreateParams {
+            director_id: director_id.clone(),
+            operation_id: ulid(),
+            text: text.into(),
+            model: None,
+            thinking: None,
+            repository: None,
+        };
+        assert!(
+            matches!(d.create_lightweight_project(opening).await, Err(TxError::Refused(reason)) if reason.contains("not a command"))
+        );
+    }
     assert!(
         d.validate_lightweight_opening("/home/example/repo is the target")
             .is_ok()
@@ -256,6 +261,64 @@ fn init_repository(d: &Daemon, path: &Path) {
         "{}",
         String::from_utf8_lossy(&init.stderr)
     );
+}
+
+#[tokio::test]
+async fn shared_auxiliary_work_does_not_inherit_a_checkout_or_bypass_a_bound_source() {
+    let (tmp, d, director, _blocker) = setup_repository();
+    let repo = tmp.path().canonicalize().unwrap().join("bound");
+    init_repository(&d, &repo);
+    let project = d
+        .create_lightweight_project(bound_params(&director, &repo))
+        .await
+        .unwrap();
+    let lead = d.reg.require_agent(&project.lead_id).unwrap();
+    d.prepare_planning_cwd(&lead).unwrap();
+    let general = d.reg.require_agent(&director).unwrap();
+    assert!(general.workspace_id.is_none());
+    let spec = |cwd: &Path, workspace: Option<serde_json::Value>| {
+        serde_json::from_value(serde_json::json!({
+            "role":"worker", "cwd":cwd, "task":"Read and coordinate",
+            "workspace":workspace,
+        }))
+        .unwrap()
+    };
+    for cwd in [&lead.cwd, &general.cwd, &repo] {
+        let spawned = d.spawn(spec(cwd, None), Some(&lead.id)).await.unwrap();
+        let child = d.reg.require_agent(&spawned.id).unwrap();
+        assert_eq!(child.cwd, cwd.canonicalize().unwrap());
+        assert!(
+            child.workspace_id.is_none(),
+            "a cwd is not a workspace grant"
+        );
+    }
+    assert!(d.reg.workspaces().unwrap().is_empty());
+    // A repo later initialized inside the actual scratch location still
+    // cannot make that application directory a placement source.
+    init_repository(&d, &lead.cwd);
+    let alias = tmp.path().join("linked scratch checkout");
+    link_repository(&d, &lead.cwd.canonicalize().unwrap(), alias.clone());
+    assert!(
+        d.spawn(spec(&lead.cwd, None), Some(&lead.id))
+            .await
+            .unwrap_err()
+            .contains("inside a repository")
+    );
+    for cwd in [&lead.cwd, &alias] {
+        assert!(
+            d.spawn(
+                spec(
+                    cwd,
+                    Some(serde_json::json!({"kind":"isolated", "base":"@"}))
+                ),
+                Some(&lead.id)
+            )
+            .await
+            .unwrap_err()
+            .contains("private agent state")
+        );
+    }
+    assert!(d.reg.workspaces().unwrap().is_empty());
 }
 
 fn link_repository(d: &Daemon, repo: &Path, path: PathBuf) {
@@ -336,6 +399,12 @@ async fn queued_direct_workspace_rechecks_bound_store_even_at_the_same_path() {
     let through = root.join("alias through subdirectory");
     std::os::unix::fs::symlink(&nested, &through).unwrap();
     let alias = through.join("..");
+    let other_nested = linked.join("nested");
+    std::fs::create_dir(&other_nested).unwrap();
+    let substitute = repo.join("substitute");
+    std::os::unix::fs::symlink(&other_nested, &substitute).unwrap();
+    // Lexically this is the bound root; after following the symlink it is not.
+    let substitute = substitute.join("..");
     let before = d.cfg.jj.resolve(&repo, "@").unwrap();
     std::fs::write(nested.join("unsnapshotted"), "owner's change").unwrap();
     let p = bound_params(&director, &alias);
@@ -364,12 +433,15 @@ async fn queued_direct_workspace_rechecks_bound_store_even_at_the_same_path() {
         }))
         .unwrap()
     };
-    assert!(
-        d.spawn(implementation(&linked), Some(&lead.id))
-            .await
-            .unwrap_err()
-            .contains("exact bound repository")
-    );
+    for wrong in [&linked, &nested, &substitute] {
+        assert!(
+            d.spawn(implementation(wrong), Some(&lead.id))
+                .await
+                .unwrap_err()
+                .contains("exact bound repository"),
+            "{wrong:?}"
+        );
+    }
     assert_eq!(d.cfg.jj.resolve(&repo, "@").unwrap(), before);
     let queued = d
         .spawn(implementation(&alias), Some(&lead.id))
@@ -445,8 +517,13 @@ async fn queued_direct_workspace_rechecks_bound_store_even_at_the_same_path() {
 
 #[tokio::test]
 async fn nested_placement_keeps_the_implementation_lineage_in_the_bound_store() {
-    let (tmp, d, director, _blocker) = setup_repository();
+    let (tmp, mut d, director, _blocker) = setup_repository();
     let root = tmp.path().canonicalize().unwrap();
+    let data = root.join("real-data");
+    std::fs::create_dir_all(data.join("workspaces")).unwrap();
+    let alias = root.join("data-alias");
+    std::os::unix::fs::symlink(&data, &alias).unwrap();
+    Arc::get_mut(&mut d).unwrap().cfg.paths.data = alias;
     let repo = root.join("bound store");
     let other = root.join("different store");
     init_repository(&d, &repo);
@@ -485,7 +562,7 @@ async fn nested_placement_keeps_the_implementation_lineage_in_the_bound_store() 
         d.spawn(spec(&other), Some(&child.id))
             .await
             .unwrap_err()
-            .contains("managed workspace in the project's repository")
+            .contains("exact bound repository")
     );
     let grandchild = d.spawn(spec(&ws.path), Some(&child.id)).await.unwrap();
     let nested = d

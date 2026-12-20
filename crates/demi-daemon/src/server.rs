@@ -64,7 +64,8 @@ type RpcResult = std::result::Result<Value, RpcError>;
 mod authority_rpc;
 #[cfg(test)]
 mod authority_tests;
-mod lightweight;
+#[cfg(test)]
+mod project_create_tests;
 use authority_rpc::*;
 
 fn refused(e: impl Into<String>) -> RpcError {
@@ -363,10 +364,6 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
             }
             continue;
         }
-        if let Err(error) = lightweight::admit(&d, caller_id.as_ref(), &req.method, &req.params) {
-            reply(&out, id, Err(error)).await;
-            continue;
-        }
         match req.method.as_str() {
             rpc_method::HELLO => {
                 let r = if greeted {
@@ -587,9 +584,7 @@ async fn connection(d: Arc<Daemon>, s: UnixStream) {
                     };
                     let (d, out, caller) = (d.clone(), out.clone(), caller_id.clone());
                     tasks.push(tokio::spawn(async move {
-                        let scoped = params::<WaitParams>(req.params)
-                            .and_then(|p| lightweight::scope_wait(&d, caller.as_ref(), p));
-                        let result = match scoped {
+                        let result = match params::<WaitParams>(req.params) {
                             Ok(p) => match authorize_wait(&d, caller.as_ref(), &p) {
                                 Ok(()) => {
                                     crate::delivery::wait_admitted(d, caller.clone(), p, epochs)
@@ -1061,15 +1056,6 @@ fn visible_agents(
     let Some(caller) = caller_id else {
         return Ok(agents);
     };
-    if d.reg.is_lightweight_lead(caller).map_err(refused)? {
-        let mut visible = Vec::new();
-        for a in agents {
-            if lightweight::visible(d, caller, &a)? {
-                visible.push(a);
-            }
-        }
-        return Ok(visible);
-    }
     let root = d.reg.tree_root(caller).map_err(refused)?;
     // Traverse the single registry snapshot, not one DB query per row.
     let ids: HashSet<_> = AgentForest::new(agents.iter().map(|a| (&a.id, a.parent_id.as_ref())))
@@ -2079,12 +2065,6 @@ async fn call(
         rpc_method::ATTACH_BEGIN => {
             let p: AttachBeginParams = params(p)?;
             authorize_self_or_descendant(d, caller_id.as_ref(), &p.id, "attach to")?;
-            if d.reg.is_lightweight_lead(&p.id).map_err(refused)? {
-                return Err(no_effect(
-                    NoEffect::Refused,
-                    crate::attach::LIGHTWEIGHT_ATTACH_REFUSAL,
-                ));
-            }
             ok(ask(d, &p.id, |reply| Cmd::AttachBegin {
                 force: p.force,
                 reply,

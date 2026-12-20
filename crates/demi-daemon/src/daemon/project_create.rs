@@ -1,9 +1,9 @@
-//! Owner-only creation of a planning lead. It enters the ordinary admission
-//! FIFO, but never the director's harness or the dispatch placement resolver.
+//! Owner-only creation of a workspace-free project lead. It enters the
+//! ordinary admission FIFO with its own writer and no workspace placement.
 use super::*;
 use crate::registry::TxError;
 use crate::workspace::{BoardStore, ProjectRepository};
-use demi_protocol::agent::SpawnSpec;
+use demi_protocol::agent::{McpSel, SpawnSpec};
 use demi_protocol::daemon::SendMode;
 use demi_protocol::project::{
     ProjectCreateParams, ProjectCreated, ProjectLaunchOptions, valid_project_model,
@@ -130,7 +130,12 @@ impl Daemon {
                 harness: Some(harness.clone()),
                 model: model.clone(),
                 thinking,
-                tools: None,
+                tools: self
+                    .cfg
+                    .defaults
+                    .tools
+                    .as_ref()
+                    .map(|tools| tools.join(",")),
                 cwd: cwd.clone(),
                 workspace: None,
                 mcp: Some(self.cfg.defaults.mcp.clone().unwrap_or(McpSel::Inherit)),
@@ -211,6 +216,9 @@ impl Daemon {
         if source.starts_with(managed) {
             return Err("the project repository checkout and its JJ store owner must be outside Demi-managed workspaces".into());
         }
+        if self.is_agent_state_cwd(source) {
+            return Err("private agent state is not a project repository source".into());
+        }
         self.reject_cwd_only_membership(source)
     }
 
@@ -221,8 +229,8 @@ impl Daemon {
             .map_err(ctx("verify project repository task"))
     }
 
-    /// Use existing tree authority to find the lightweight lead; workspace
-    /// lineage still belongs to the implementation worker and its subtree.
+    /// Find the explicit source binding through the live project edge. It
+    /// does not change workspace lineage or authorize a join.
     pub(crate) fn bound_project(
         &self,
         member: &AgentId,
@@ -236,34 +244,44 @@ impl Daemon {
             .map(|repo| (authority.lead_id, repo)))
     }
 
-    /// Recheck under the same repo gate as the pin or workspace add. Direct
-    /// workers must use the exact bound external checkout; deeper workers
-    /// may use their own managed sources in that same verified store.
+    /// Recheck under the same repo gate as the pin or workspace add. Use
+    /// the exact external checkout unless the actual source is the caller's
+    /// active managed workspace. The caller separately admits that source.
     pub(crate) async fn require_bound_creation_source(
         &self,
-        lead: &AgentId,
         repository: &ProjectRepository,
         parent: Option<&AgentId>,
         source: &Path,
         owner: &Path,
     ) -> Result<()> {
-        let source = if parent == Some(lead) {
+        let parent_workspace = parent
+            .map(|id| self.reg.agent(id))
+            .transpose()?
+            .flatten()
+            .and_then(|parent| parent.workspace_id)
+            .map(|id| self.reg.workspace(&id))
+            .transpose()?
+            .flatten();
+        let canonical_source = if let Some(workspace) =
+            parent_workspace.filter(|w| w.path == source && w.state.is_active())
+        {
+            self.require_bound_store(repository, &workspace)?;
+            source
+                .canonicalize()
+                .map_err(ctx("project workspace source"))?
+        } else {
             if source != Path::new(&repository.source) {
                 return Err(
-                    "request_workspace must use this project's exact bound repository checkout"
-                        .into(),
+                    "dispatch must use the project's exact bound repository checkout".into(),
                 );
             }
             self.require_external_project_source(source)?;
             self.require_external_project_source(owner)?;
             source.to_owned()
-        } else {
-            source
-                .canonicalize()
-                .map_err(ctx("project workspace source"))?
         };
         if owner != Path::new(&repository.store.root)
-            || self.exact_project_store(&source).await?.as_ref() != Some(&repository.store)
+            || self.exact_project_store(&canonical_source).await?.as_ref()
+                != Some(&repository.store)
         {
             return Err("the bound project repository no longer matches the implementation source; no substitute checkout is allowed".into());
         }
@@ -285,24 +303,35 @@ impl Daemon {
 
     fn validate_lightweight_opening(&self, text: &str) -> Result<()> {
         if !self.cfg.harness.supports_lightweight() {
-            return Err("the configured harness has no restricted planning profile".into());
+            return Err("the configured harness cannot start a workspace-free project".into());
         }
         let trimmed = text.trim();
         if trimmed.is_empty() || text.len() > demi_protocol::topics::MAX_TOPIC_TEXT_BYTES {
             return Err("start a project with a nonblank prompt of at most 64 KiB".into());
         }
-        let built_in_command = trimmed
-            .strip_prefix('/')
-            .and_then(|rest| rest.split_ascii_whitespace().next())
-            .is_some_and(|name| {
-                self.cfg
-                    .harness
-                    .builtin_commands()
-                    .iter()
-                    .any(|command| command.name == name)
-            });
-        if trimmed.starts_with('!') || built_in_command {
+        // There is no addressed writer or verified command catalogue before
+        // creation. Match the local draft rule, keeping absolute paths such
+        // as /tmp/fixture available as ordinary input.
+        let slash_command = trimmed.strip_prefix('/').is_some_and(|body| {
+            let end = body.find(char::is_whitespace).unwrap_or(body.len());
+            let name = &body[..end];
+            !name.contains('/') || name.starts_with("skill:")
+        });
+        if trimmed.starts_with('!') || slash_command {
             return Err("start a project with a prompt, not a command".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_agent_state_cwd(&self, canonical: &Path) -> bool {
+        canonical.starts_with(crate::util::canonicalize_or_keep(
+            &self.cfg.paths.state.join("agents"),
+        ))
+    }
+
+    pub(super) fn check_shared_state_cwd(&self, canonical: &Path) -> Result<()> {
+        if self.is_agent_state_cwd(canonical) {
+            check_outside_repository(canonical)?;
         }
         Ok(())
     }
@@ -321,13 +350,9 @@ impl Daemon {
         check_outside_repository(&resolved)
     }
 
-    /// The planning cwd is an empty, private application directory (not a
-    /// code checkout). Never fall back to the director's cwd, the daemon's
-    /// cwd, HOME or an old managed checkout if it stops matching.
+    /// The workspace-free cwd is a private application directory, not a
+    /// checkout. Never fall back to the director's cwd, HOME, or a repository.
     pub(crate) fn prepare_planning_cwd(&self, rec: &AgentRecord) -> Result<()> {
-        if !self.cfg.harness.supports_lightweight() {
-            return Err("the configured harness has no restricted planning profile".into());
-        }
         let parent = self.cfg.paths.agent_dir(&rec.id);
         let expected = parent.join("planning");
         if rec.cwd != expected
@@ -353,7 +378,7 @@ fn check_outside_repository(cwd: &Path) -> Result<()> {
         for marker in [".jj", ".git"] {
             match ancestor.join(marker).symlink_metadata() {
                 Ok(_) => {
-                    return Err("lightweight lead planning directory is inside a repository".into());
+                    return Err("private agent state directory is inside a repository".into());
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("verify planning directory: {e}")),

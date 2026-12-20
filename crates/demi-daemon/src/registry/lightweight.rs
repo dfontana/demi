@@ -269,9 +269,8 @@ impl Registry {
         })
     }
 
-    /// Preserve the director's chosen native model by default, not a
-    /// different provider the restricted writer might choose when discovery
-    /// is turned off. This is recorded metadata: never query or wake it.
+    /// Default the owner's local launch draft to the director's recorded or
+    /// last reported model. This is metadata: never query or wake its writer.
     pub(crate) fn lightweight_default_model(&self, root: &AgentRecord) -> Option<String> {
         root.spec.model.clone().or_else(|| {
             (root.lifecycle == demi_protocol::agent::Lifecycle::Running)
@@ -337,6 +336,7 @@ impl Registry {
             lead.model.clone_from(&lead.spec.model);
             lead.spec.thinking = p.thinking.clone().or(root.spec.thinking)
                 .or_else(|| lead.spec.thinking.take());
+            lead.spec.mcp = root.spec.mcp.or_else(|| lead.spec.mcp.take());
             let name = automatic_name(tx, &p.text)?;
             lead.name = name.clone();
             lead.spec.name = Some(name.clone());
@@ -428,10 +428,7 @@ impl Registry {
         match registration {
             Some((name, Some(revision), true)) if revision > 0 => Ok(Some((name, revision as u64))),
             None | Some((_, None, false)) => Ok(None),
-            _ => Err(
-                "inconsistent lightweight lead registration; refusing to select a launch profile"
-                    .into(),
-            ),
+            _ => Err("inconsistent workspace-free project registration".into()),
         }
     }
 }

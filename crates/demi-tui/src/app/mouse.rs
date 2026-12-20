@@ -67,7 +67,7 @@ impl App {
             InputOwner::Pane => {
                 self.sync_editor_agent();
                 match self.focus {
-                    Focus::Input => {
+                    Focus::Input if !self.topic_read_only() => {
                         self.editor.paste(text);
                         self.editor_revision += 1;
                     }
@@ -328,7 +328,7 @@ impl App {
                         focus_on_click,
                         indicator,
                     });
-                } else if self.hit_rects.input_rect.contains(at) {
+                } else if self.hit_rects.input_rect.contains(at) && !self.topic_read_only() {
                     self.cancel_chat_intent();
                     self.focus = Focus::Input;
                 }

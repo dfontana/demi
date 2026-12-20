@@ -12,9 +12,7 @@ export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<voi
   if (!agentId || !socketPath) return;
 
   // Pi supplies TypeBox. Resolve schemas before binding any session hooks.
-  const { registerDemiTools, registerLightweightGate } = await import("./tools.ts");
-  const lightweightLead = process.env.DEMI_LIGHTWEIGHT_LEAD === "1";
-  if (lightweightLead) registerLightweightGate(pi);
+  const { registerDemiTools } = await import("./tools.ts");
   const rawLaunch = process.env.DEMI_PANEL_LAUNCH;
   const launch = rawLaunch && /^[1-9][0-9]{0,9}$/.test(rawLaunch) ? Number(rawLaunch) : undefined;
   let closed = false;
@@ -42,6 +40,6 @@ export default async function demiBridgeExtension(pi: ExtensionAPI): Promise<voi
   });
   registerRolePrompt(pi, process.env, agentId, (id, deadline) =>
     client.callWith(method.AGENTS_GET, { id }, { deadline }).then(({ row }) => row));
-  registerDemiTools(pi, client, role === "director", process.env.DEMI_ARTIFACT_STAGE, lightweightLead);
+  registerDemiTools(pi, client, role === "director", process.env.DEMI_ARTIFACT_STAGE);
   registerAckedPush(pi, client);
 }

@@ -408,9 +408,6 @@ impl App {
     }
 
     pub(super) fn start_director_discussion(&mut self, lead: AgentId) {
-        if !self.project_accepts_director_discussion(&lead) {
-            return;
-        }
         let project = Some(lead);
         if !self.director_topics_available() || self.link.state != Link::Up {
             self.notice(
@@ -488,9 +485,6 @@ impl App {
 
     pub(super) fn director_send_route(&mut self, topic: &ActiveTopic) -> Option<TopicSendRoute> {
         let scope = topic.project_scope()?;
-        if !self.project_accepts_director_discussion(&scope.lead_id) {
-            return None;
-        }
         if !self.director_topics_available() {
             self.notice(
                 Severity::Warning,
@@ -679,8 +673,7 @@ impl App {
     }
 
     fn director_topic_writable(&self, topic: &DirectorTopic) -> bool {
-        Self::origin_lead(&topic.origin)
-            .is_some_and(|lead| self.project_accepts_director_discussion(lead))
+        Self::origin_lead(&topic.origin).is_some() && self.topic_origin_live(topic)
     }
 
     fn selected_writable_topic(&self) -> Option<&DirectorTopic> {

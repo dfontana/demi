@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 
 use demi_protocol::daemon::method::*;
-use demi_protocol::env::{LIGHTWEIGHT_LEAD, PROJECT_REPOSITORY};
+use demi_protocol::env::PROJECT_REPOSITORY;
 use demi_protocol::envelope::format_agent_message;
 use demi_protocol::ids::AgentId;
 use serde_json::{Value, json};
@@ -65,8 +65,8 @@ fn world_with_mcp(mcp: &str, config: &str) -> World {
             "DEMI_PI_COMMAND".into(),
             json!(["python3", wrapper, BIN]).to_string(),
         ),
-        // Process launch, not inherited environment, grants planning mode.
-        (LIGHTWEIGHT_LEAD.into(), "inherited-value".into()),
+        // Stale role metadata must not restrict the regular worker launch.
+        ("DEMI_LIGHTWEIGHT_LEAD".into(), "1".into()),
         (PROJECT_REPOSITORY.into(), "inherited-value".into()),
         (MCP_SNAPSHOT.into(), "inherited-value".into()),
     ]);
@@ -101,30 +101,20 @@ fn tools(launch: &Value) -> BTreeSet<String> {
         .collect()
 }
 
-fn assert_discussion(launch: &Value, director: &str) {
-    assert_eq!(launch["marker"], "1");
+fn assert_workspace_free(launch: &Value, director: &str) {
+    assert!(
+        launch["marker"].is_null() || launch["marker"] == "",
+        "{launch}"
+    );
     assert_eq!(launch["parent"], director);
     assert!(launch["base"].is_null(), "not a repo launch: {launch}");
-    assert_eq!(
-        tools(launch),
-        [
-            "agents",
-            "ls",
-            "read",
-            "request_workspace",
-            "result",
-            "send",
-            "wait",
-            "mcp",
-            "mcp__*",
-            "list_mcp_resources",
-            "list_mcp_resource_templates",
-            "read_mcp_resource",
-        ]
-        .map(str::to_owned)
-        .into_iter()
-        .collect()
-    );
+    let enabled = tools(launch);
+    for tool in [
+        "agents", "read", "edit", "write", "bash", "dispatch", "result", "send", "wait",
+    ] {
+        assert!(enabled.contains(tool), "missing {tool}: {launch}");
+    }
+    assert!(!enabled.contains("request_workspace"));
     assert_eq!(arg(launch, "--mcp").as_deref(), Some("fixture-only"));
     assert_eq!(arg(launch, "--exclude-tools"), None);
     assert_eq!(launch["mcp_snapshot"], "");
@@ -133,16 +123,17 @@ fn assert_discussion(launch: &Value, director: &str) {
     for flag in ["--no-extensions", "-ne", "--no-mcp"] {
         assert!(!argv.iter().any(|arg| arg == flag), "{flag}: {launch}");
     }
+    // Normal managed Pi starts do not approve its cwd as a trusted project.
+    assert!(argv.iter().any(|arg| arg == "--no-approve"), "{launch}");
     for flag in [
-        "--no-approve",
         "--no-skills",
         "--no-prompt-templates",
         "--no-themes",
         "--no-context-files",
     ] {
         assert!(
-            argv.iter().any(|arg| arg == flag),
-            "missing {flag}: {launch}"
+            !argv.iter().any(|arg| arg == flag),
+            "unexpected {flag}: {launch}"
         );
     }
 }
@@ -390,8 +381,8 @@ fn owner_creation_is_atomic_exact_and_durable_without_replaying_discussion() {
     );
     let initial = launch(&world, &lead, 1);
     let independent = launch(&world, &other, 1);
-    assert_discussion(&initial, &director);
-    assert_discussion(&independent, &director);
+    assert_workspace_free(&initial, &director);
+    assert_workspace_free(&independent, &director);
     assert_ne!(arg(&initial, "--session"), arg(&independent, "--session"));
     first_release.release();
     second_release.release();
@@ -425,15 +416,6 @@ fn owner_creation_is_atomic_exact_and_durable_without_replaying_discussion() {
     assert_eq!(owner.row(&other)["lightweightNameRevision"], 1);
     assert_eq!(authority(&mut owner, &other)["revision"], revisions[1]);
 
-    let denied = reject(&mut owner, ATTACH_BEGIN, json!({"id":lead,"force":true}));
-    assert!(
-        denied["message"]
-            .as_str()
-            .unwrap()
-            .to_lowercase()
-            .contains("workspace"),
-        "{denied}"
-    );
     owner.ok(AGENTS_STOP, json!({"id":lead,"mode":"park"}));
     owner.ok(AGENTS_STOP, json!({"id":other,"mode":"park"}));
     world.assert_script_exit(&lead, 1);
@@ -444,7 +426,6 @@ fn owner_creation_is_atomic_exact_and_durable_without_replaying_discussion() {
     assert_eq!(owner.ok(PROJECT_CREATE, first), receipt);
     assert_eq!(owner.row(&lead)["lifecycle"]["state"], "parked");
     assert_eq!(owner.row(&lead)["name"], "Export research");
-    reject(&mut owner, ATTACH_BEGIN, json!({"id":lead}));
     assert!(!launch_receipt(&world, &lead, 2).exists());
     assert!(!launch_receipt(&world, &other, 2).exists());
 
@@ -457,7 +438,7 @@ fn owner_creation_is_atomic_exact_and_durable_without_replaying_discussion() {
         "Discussion continued without a workspace.",
     );
     let resumed = launch(&world, &lead, 2);
-    assert_discussion(&resumed, &director);
+    assert_workspace_free(&resumed, &director);
     assert_eq!(arg(&resumed, "--session"), arg(&initial, "--session"));
     assert_eq!(resumed["cwd"], initial["cwd"]);
     let inputs = model_inputs(&world, &lead, 2);
@@ -510,7 +491,7 @@ fn explicit_project_model_requires_the_exact_reported_provider_before_the_openin
         assert_eq!(sql(&world, VERSION), json!([["5"]]));
 
         let born = launch(&world, &lead, 1);
-        assert_discussion(&born, &root);
+        assert_workspace_free(&born, &root);
         assert_eq!(arg(&born, "--model").as_deref(), Some(MODEL));
         assert_eq!(arg(&born, "--thinking").as_deref(), Some("high"));
         assert_ne!(arg(&initial, "--model").as_deref(), Some(MODEL));
@@ -631,7 +612,7 @@ fn assert_implementation(
 }
 
 #[test]
-fn director_handled_planner_uses_mcp_panel_and_passes_the_snapshot_to_its_worker() {
+fn director_handled_workspace_free_lead_uses_mcp_panel_and_passes_the_snapshot_to_its_worker() {
     const PLAN: &str = "Plan a synthetic MCP integration.";
     const PLANNED: &str = "The MCP integration plan is ready.";
     const WORK: &str = "Use the fixture service in this disposable workspace.";
@@ -793,8 +774,8 @@ fn director_handled_planner_uses_mcp_panel_and_passes_the_snapshot_to_its_worker
     assert_eq!(inputs[0]["message"], PLAN);
     assert_eq!(launch(&world, &director, 1)["mcp_snapshot"], "");
 
-    // The bridge collects this from the session's provider when invoking
-    // request_workspace; the peer supplies the same v1 launch hint here.
+    // Ordinary dispatch collects this from the session's provider;
+    // the peer supplies the same v1 launch hint here.
     let mut planner = world.agent_client(&lead);
     let mut worker = isolated(&repo, WORK, &base);
     worker["env"] = json!({(MCP_SNAPSHOT): snapshot.to_string()});
@@ -816,7 +797,7 @@ fn director_handled_planner_uses_mcp_panel_and_passes_the_snapshot_to_its_worker
 }
 
 #[test]
-fn explicit_mcp_none_survives_planner_create_resume_and_workspace_request() {
+fn explicit_mcp_none_survives_create_resume_and_dispatch() {
     const DENIAL: &str = r#"{"version":1,"servers":[]}"#;
     let world = world_with_mcp("'none'", "");
     let repo = world.init_repo("denied repo", "seed.txt", "fixture only\n", true);
@@ -924,7 +905,7 @@ fn repository_binding_survives_restart_and_refuses_a_replaced_source() {
     assert_eq!(model_inputs(&world, &lead, 1)[0]["message"], TEXT);
     assert!(model_inputs(&world, &director, 1).is_empty());
     let initial = launch(&world, &lead, 1);
-    assert_discussion(&initial, &director);
+    assert_workspace_free(&initial, &director);
     assert_eq!(initial["repository"], json!(source));
     let director_env = launch(&world, &director, 1);
     assert!(director_env["repository"].is_null() || director_env["repository"] == "");
@@ -972,6 +953,28 @@ fn repository_binding_survives_restart_and_refuses_a_replaced_source() {
     release.release();
     settled(&mut owner, &lead, 1, REPLY);
 
+    // The old bridge's `request_workspace` used this exact agents.spawn
+    // payload. After restart, it remains subject to the persisted checkout
+    // proof and can still dispatch from the bound source, not an alias to
+    // another checkout of the same store.
+    world.restart();
+    let mut owner = world.client();
+    let mut legacy_bridge = world.agent_client(&lead);
+    reject(
+        &mut legacy_bridge,
+        AGENTS_SPAWN,
+        isolated(&repo, IMPLEMENT, "main"),
+    );
+    assert_eq!(sql(&world, WORKSPACES), json!([[1]]));
+    world.expect_prompt("Implement after restart", "Resumed placement verified.");
+    let after_restart = legacy_bridge.id(
+        AGENTS_SPAWN,
+        isolated(&source, "Implement after restart", "main"),
+    );
+    settled(&mut owner, &after_restart, 1, "Resumed placement verified.");
+    assert_implementation(&world, &owner.row(&after_restart), &source, &lead, &main);
+    assert!(!launch_receipt(&world, &lead, 2).exists());
+
     // A durable receipt describes the original creation even after the
     // chosen checkout disappears and another valid repository takes its path.
     world.stop_daemon();
@@ -993,13 +996,13 @@ fn repository_binding_survives_restart_and_refuses_a_replaced_source() {
         AGENTS_SPAWN,
         isolated(&source, IMPLEMENT, "main"),
     );
-    assert_eq!(sql(&world, WORKSPACES), json!([[1]]));
-    assert_eq!(world.rows().len(), 4);
+    assert_eq!(sql(&world, WORKSPACES), json!([[2]]));
+    assert_eq!(world.rows().len(), 5);
     assert!(!launch_receipt(&world, &lead, 2).exists());
 }
 
 #[test]
-fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch() {
+fn verified_workspace_dispatch_keeps_results_inside_the_owner_held_branch() {
     const DISCUSS: &str = "Inspect options and explain the implementation plan.";
     const IMPLEMENT: &str = "Update the export only in an isolated checkout.";
     const CHILD_RESULT: &str = "The isolated implementation is ready.";
@@ -1022,38 +1025,12 @@ fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch(
     let workspace_count = "SELECT COUNT(*) FROM workspaces";
 
     let valid = isolated(&repo, IMPLEMENT, "main");
-    let nested = repo.join("archive/app");
-    fs::create_dir_all(&nested).unwrap();
-    let mut nested_request = valid.clone();
-    nested_request["cwd"] = json!(nested);
-    let refusal = reject(&mut planner, AGENTS_SPAWN, nested_request);
-    assert!(
-        refusal["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("exact JJ checkout root")),
-        "{refusal}"
-    );
     for (field, value) in [
-        ("workspace", Value::Null),
-        ("workspace", json!({"kind":"shared"})),
         ("cwd", json!("relative")),
         ("cwd", json!(world.path("work"))),
         ("cwd", json!(world.path("missing"))),
-        ("task", json!(" \n ")),
-        ("task", Value::Null),
         ("role", json!("director")),
-        ("name", json!("not-the-native-tool")),
-        ("parentId", json!(director)),
-        ("origin", json!("human")),
-        ("harness", json!("pi")),
-        ("model", json!("fixture/alternate")),
-        ("thinking", json!("minimal")),
-        ("tools", json!("bash")),
-        ("mcp", json!({"kind":"inherit"})),
-        ("env", json!({"DEMI_LIGHTWEIGHT_LEAD":""})),
-        ("env", json!({"BASH_ENV":"/outside"})),
-        ("noQueue", json!(true)),
-        ("unexpected", json!("unknown launch field")),
+        ("env", json!({(PROJECT_REPOSITORY):"/outside"})),
     ] {
         let mut request = valid.clone();
         request[field] = value;
@@ -1062,7 +1039,7 @@ fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch(
     let mut missing_cwd = valid.clone();
     missing_cwd.as_object_mut().unwrap().remove("cwd");
     reject(&mut planner, AGENTS_SPAWN, missing_cwd);
-    for base in ["", "missing_bookmark", "root()", "main | @"] {
+    for base in ["missing_bookmark", "main | @"] {
         reject(&mut planner, AGENTS_SPAWN, isolated(&repo, IMPLEMENT, base));
     }
     reject(
@@ -1070,14 +1047,13 @@ fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch(
         AGENTS_SEND,
         send(&director, "Route around owner"),
     );
-    reject(&mut planner, AGENTS_RESULT, json!({"id":director}));
+    assert!(planner.ok(AGENTS_RESULT, json!({"id":director})).is_null());
     reject(
         &mut planner,
         AGENTS_WAIT,
         json!({"ids":[director],"timeoutMs":0}),
     );
-    reject(&mut planner, AGENTS_GET, json!({"id":director}));
-    reject(&mut owner, ATTACH_BEGIN, json!({"id":lead,"force":true}));
+    assert_eq!(planner.row(&director)["id"], director);
     assert_eq!(sql(&world, workspace_count), json!([[0]]));
     assert_eq!(
         owner.ok(AGENTS_LIST, json!({})).as_array().unwrap().len(),
@@ -1099,16 +1075,13 @@ fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch(
         json!([])
     );
     let visible = planner.ok(AGENTS_LIST, json!({}));
-    assert_eq!(visible.as_array().unwrap().len(), 2, "{visible}");
+    assert_eq!(visible.as_array().unwrap().len(), 3, "{visible}");
     assert_eq!(planner.row(&child)["id"], child);
     reject(
         &mut planner,
         AGENTS_SPAWN,
         isolated(&path, IMPLEMENT, "main"),
     );
-    let mut join = valid;
-    join["workspace"] = json!({"kind":"join","workspace_id":child_row["workspaceId"]});
-    reject(&mut planner, AGENTS_SPAWN, join);
 
     let mut implementer = world.agent_client(&child);
     let request = json!({"role":"worker", "cwd":other_repo, "workspace":{"kind":"shared"}});
@@ -1125,22 +1098,16 @@ fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch(
     );
 
     // A placed worker retains ordinary nested dispatch inside its managed
-    // workspace, but the planner cannot navigate this grandchild's lane.
+    // workspace. The lead can navigate the resulting grandchild's lane.
     let nested = implementer.id(AGENTS_SPAWN, json!({"role":"worker", "cwd":path}));
     let nested_row = owner.idle(&nested);
     assert_eq!(nested_row["parentId"], child);
     assert_eq!(nested_row["workspaceId"], child_row["workspaceId"]);
-    reject(
-        &mut planner,
-        AGENTS_SEND,
-        send(&nested, "Reach past implementer"),
-    );
-    reject(&mut planner, AGENTS_GET, json!({"id":nested}));
-    reject(&mut planner, AGENTS_RESULT, json!({"id":nested}));
-    reject(
-        &mut planner,
-        AGENTS_WAIT,
-        json!({"ids":[nested],"timeoutMs":0}),
+    assert_eq!(planner.row(&nested)["id"], nested);
+    assert!(planner.ok(AGENTS_RESULT, json!({"id":nested})).is_null());
+    assert_eq!(
+        planner.ok(AGENTS_WAIT, json!({"ids":[nested],"timeoutMs":0}))["deliveries"],
+        json!([])
     );
 
     let native = format_agent_message(&id(&creation, "name"), &AgentId(lead.clone()), NEXT);
@@ -1217,7 +1184,6 @@ fn planning_wire_only_admits_a_verified_implementer_and_keeps_results_in_branch(
         "no synthetic planning continuation"
     );
     assert!(!launch_receipt(&world, &lead, 2).exists());
-    reject(&mut owner, ATTACH_BEGIN, json!({"id":lead}));
 }
 
 #[test]

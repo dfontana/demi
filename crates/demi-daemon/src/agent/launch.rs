@@ -26,7 +26,7 @@ use tokio::time::{Duration, timeout};
 /// send retains its last prompt for the caller's correlated receipt.
 pub(super) enum LaunchPrompts {
     All,
-    /// Exact creation prompt, validated against the restricted Pi profile.
+    /// Exact creation prompt, validated as input rather than a command.
     Opening,
     /// Wake without taking held owner input. Used by external delivery
     /// and explicit Tree Unpark; neither is a Send or Resume.
@@ -101,12 +101,11 @@ impl Actor {
                 // effect until after a transfer, so re-admit the exact source.
                 let _source_permits = self
                     .d
-                    .admit_creation_source(&source, rec.parent_id.as_ref())
+                    .admit_creation_source(&source, &workspace.repo_root, rec.parent_id.as_ref())
                     .await?;
-                if let Some((lead, repository)) = self.d.bound_project(&rec.id)? {
+                if let Some((_, repository)) = self.d.bound_project(&rec.id)? {
                     self.d
                         .require_bound_creation_source(
-                            &lead,
                             &repository,
                             rec.parent_id.as_ref(),
                             &source,
@@ -275,25 +274,7 @@ impl Actor {
     /// Persist launch n+1, then start a guard with pipes owned by this actor.
     async fn launch_with_probe(&mut self, fresh: bool) -> Result<()> {
         let rec = self.record()?;
-        let lightweight_lead = attach::lightweight_profile(&self.d, &rec)?;
-        let mut required_model = None;
-        if lightweight_lead
-            && let Some(verify_model) = self.d.reg.explicit_project_model_check(&self.id)?
-        {
-            // A queued or restarted daemon might use a different configured
-            // launcher from the one which admitted the explicit selection.
-            self.d.cfg.harness.validate_project_launch_options()?;
-            if verify_model {
-                required_model = Some(
-                    rec.model
-                        .as_deref()
-                        .filter(|model| valid_project_model(model))
-                        .ok_or(
-                            "invalid explicit project model in the persisted launch selection",
-                        )?,
-                );
-            }
-        }
+        let required_model = attach::explicit_project_model(&self.d, &rec)?.map(str::to_owned);
         let workspace_guard = self.d.lock_launch_workspace(&rec).await?;
         let pending_board = self.d.reg.has_pending_board_grant(&self.id)?;
         let board_store = if pending_board {
@@ -304,11 +285,7 @@ impl Actor {
         self.fail_controls(PI_EXITED_BEFORE_REPLY);
         let cfg = &self.d.cfg;
         let agent_dir = cfg.paths.agent_dir(&self.id);
-        if self.d.reg.is_lightweight_lead(&self.id)? {
-            self.d.prepare_planning_cwd(&rec)?;
-        } else {
-            crate::util::private_dirs(&agent_dir)?;
-        }
+        attach::prepare_writer_cwd(&self.d, &rec)?;
 
         if self.d.writer_busy(&self.id)? {
             return Err(
@@ -317,22 +294,12 @@ impl Actor {
         }
         let n = self.launch + 1;
         let rotated = self.check_conversation_writer(&rec)?;
-        let argv = attach::argv(cfg, &rec, true, lightweight_lead)?;
+        let argv = attach::argv(&self.d, &rec, true)?;
         if fresh || rotated {
             super::fresh::require_session_argv(&rec, &argv)?;
         }
         let places = crate::cache::places(&self.d, &rec).await?;
-        let mut env = attach::env(cfg, &rec, true, &places, lightweight_lead)?;
-        if lightweight_lead {
-            if let Some(repository) = self.d.reg.project_repository(&self.id)? {
-                env.insert(
-                    demi_protocol::env::PROJECT_REPOSITORY.into(),
-                    repository.source,
-                );
-            }
-        } else {
-            self.d.artifacts.stage_env(&rec.id, &mut env).await;
-        }
+        let mut env = attach::writer_env(&self.d, &rec, true, &places).await?;
         env.insert(demi_protocol::env::PANEL_LAUNCH.into(), n.to_string());
         let unset = attach::unset(cfg, &places, &env);
         let env: Vec<_> = env.into_iter().collect();
@@ -433,7 +400,7 @@ impl Actor {
         self.codec = Some(self.launch_driver(n, rec.cwd));
         self.owner_prompt = None;
         self.d.reg.clear_live(&self.id);
-        if let Some(expected) = required_model {
+        if let Some(expected) = required_model.as_deref() {
             // No queued, held, opening or direct input can be staged until
             // this writer confirms its selection. On failure execute_launch
             // keeps provably unwritten input in the existing held batch.

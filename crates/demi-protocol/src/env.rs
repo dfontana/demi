@@ -18,10 +18,9 @@ pub const RUNTIME_DIR: &str = "DEMI_RUNTIME_DIR";
 pub const PARENT_ID: &str = "DEMI_PARENT_ID";
 /// `1` for a headless launch, empty when attached.
 pub const HEADLESS: &str = "DEMI_HEADLESS";
-/// `1` for a restricted lightweight lead; empty for an ordinary launch.
-/// Demi derives it from the durable agent identity, not dispatched env.
+/// Retired launch-profile marker; cleared from the inherited environment.
 pub const LIGHTWEIGHT_LEAD: &str = "DEMI_LIGHTWEIGHT_LEAD";
-/// Immutable canonical source of the bound lightweight lead, otherwise unset.
+/// Immutable canonical source bound to a workspace-free project, otherwise unset.
 /// This is launch context, not evidence of a current workspace or grant.
 pub const PROJECT_REPOSITORY: &str = "DEMI_PROJECT_REPOSITORY";
 /// Writer generation for live headless panel registration; empty when attached.

@@ -62,6 +62,14 @@ impl App {
             .or_else(|| self.key_project_target())
     }
 
+    fn key_workspace_details_target(&self) -> Option<AgentId> {
+        let target = self.key_workspace_target()?;
+        let row = self.agent_telemetry(&target)?;
+        // This reader can show an ordinary cwd without workspace ownership.
+        // External review checks actual workspace provenance separately.
+        (row.role == Role::Worker).then_some(target)
+    }
+
     pub(super) fn key_direct_scope(&self) -> Option<(String, String)> {
         self.direct_leader_scope()
     }
@@ -95,18 +103,11 @@ impl App {
         match action {
             A::Desk => self.has_projects_control(),
             A::Updates => self.desk_root().is_some(),
-            A::NewTopic => {
-                self.link.connected
-                    && self
-                        .desk_project_target()
-                        .is_some_and(|lead| self.project_accepts_director_discussion(&lead))
-            }
+            A::NewTopic => self.link.connected && self.desk_project_target().is_some(),
             A::CheckHandler => self.key_project_status_label().is_some(),
             A::LookAtLead => self.desk_project_target().is_some(),
             A::Identity | A::Active => self.chat_detail_available(),
-            A::Workspace => self
-                .key_workspace_target()
-                .is_some_and(|id| self.project_accepts_director_discussion(&id)),
+            A::Workspace => self.key_workspace_details_target().is_some(),
             _ => unreachable!("not an integrated leader action"),
         }
     }
@@ -272,10 +273,8 @@ impl App {
             A::Identity => self.open_identity_usage(),
             A::Active => self.open_active_tree(),
             A::Workspace => {
-                if let Some(lead) = self.key_workspace_target()
-                    && self.project_accepts_director_discussion(&lead)
-                {
-                    self.open_workspace_identity(&lead);
+                if let Some(target) = self.key_workspace_details_target() {
+                    self.open_workspace_identity(&target);
                 }
             }
             _ => unreachable!("not an integrated leader action"),

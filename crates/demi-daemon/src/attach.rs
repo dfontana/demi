@@ -163,63 +163,73 @@ pub(crate) fn revoke(cfg: &Config, id: &AgentId, lease: &Lease) -> Result<Return
     Ok(outcome)
 }
 
-pub(crate) const LIGHTWEIGHT_ATTACH_REFUSAL: &str = "a lightweight planning lead has no workspace; attach to a placed implementation worker instead";
-
-/// Resolve the durable loadout for every writer generation. The reserved
-/// planning cwd alone never grants authority or loads the ordinary profile.
-pub(crate) fn lightweight_profile(d: &Daemon, rec: &AgentRecord) -> Result<bool> {
-    let planning = d.cfg.paths.agent_dir(&rec.id).join("planning");
-    let marked = d.reg.is_lightweight_lead(&rec.id)?;
-    if marked {
-        if rec.cwd != planning || rec.workspace_id.is_some() || rec.spec.workspace.is_some() {
-            return Err("lightweight planning lead has inconsistent workspace placement".into());
-        }
-    } else if rec.cwd.starts_with(&planning)
-        || std::fs::canonicalize(&rec.cwd)
-            .is_ok_and(|p| p.starts_with(crate::util::canonicalize_or_keep(&planning)))
-    {
-        return Err("reserved planning directory has no lightweight lead marker".into());
+/// Verify the reserved scratch placement before starting either writer mode.
+/// A project repository hint is never a writer cwd.
+pub(crate) fn prepare_writer_cwd(d: &Daemon, rec: &AgentRecord) -> Result<()> {
+    if d.reg.is_lightweight_lead(&rec.id)? {
+        return d.prepare_planning_cwd(rec);
     }
-    Ok(marked)
+    let agent_dir = d.cfg.paths.agent_dir(&rec.id);
+    let scratch = agent_dir.join("planning");
+    if rec.cwd.starts_with(&scratch)
+        || std::fs::canonicalize(&rec.cwd)
+            .is_ok_and(|p| p.starts_with(crate::util::canonicalize_or_keep(&scratch)))
+    {
+        return Err("reserved project scratch directory has no matching registration".into());
+    }
+    crate::util::private_dirs(&agent_dir)
+}
+
+/// Preserve an explicit owner selection when a queued, resumed, or attached
+/// writer uses a launcher different from the one that admitted it.
+pub(crate) fn explicit_project_model<'a>(
+    d: &Daemon,
+    rec: &'a AgentRecord,
+) -> Result<Option<&'a str>> {
+    let Some(verify_model) = d.reg.explicit_project_model_check(&rec.id)? else {
+        return Ok(None);
+    };
+    d.cfg.harness.validate_project_launch_options()?;
+    if !verify_model {
+        return Ok(None);
+    }
+    rec.model
+        .as_deref()
+        .filter(|model| demi_protocol::project::valid_project_model(model))
+        .map(Some)
+        .ok_or_else(|| "invalid explicit project model in the persisted launch selection".into())
 }
 
 pub(crate) const MCP_SNAPSHOT_ENV: &str = "PI_EXTENSIONS_MCP_ENABLED_SNAPSHOT";
 
-/// Existing planning leads have no stored MCP selection. Apply the owner
-/// default without rewriting a session/spec or borrowing the director's state.
-pub(crate) fn mcp_selection<'a>(
-    cfg: &'a Config,
-    rec: &'a AgentRecord,
-    lightweight_lead: bool,
-) -> Option<&'a McpSel> {
+/// Older project scratch records did not persist an MCP selection. New
+/// launches on that verified placement keep the legacy default; explicit
+/// selections win, and ordinary dispatch records are not re-resolved.
+fn mcp_selection<'a>(cfg: &'a Config, rec: &'a AgentRecord) -> Option<&'a McpSel> {
     rec.spec.mcp.as_ref().or_else(|| {
-        if lightweight_lead {
-            Some(cfg.defaults.mcp.as_ref().unwrap_or(&McpSel::Inherit))
-        } else {
-            None
-        }
+        (rec.cwd == cfg.paths.agent_dir(&rec.id).join("planning"))
+            .then_some(cfg.defaults.mcp.as_ref().unwrap_or(&McpSel::Inherit))
     })
 }
 
 /// The harness argv for `rec`, headless or for the interactive TUI.
-pub(crate) fn argv(
+pub(crate) fn argv(d: &Daemon, rec: &AgentRecord, headless: bool) -> Result<Vec<String>> {
+    let private_cwd = match fs::canonicalize(&rec.cwd) {
+        Ok(canonical) => d.is_agent_state_cwd(&canonical),
+        // Keep the ordinary failed launch receipt for a missing unmanaged cwd.
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("canonical writer cwd: {error}")),
+    };
+    configured_argv(&d.cfg, rec, headless, private_cwd)
+}
+
+fn configured_argv(
     cfg: &Config,
     rec: &AgentRecord,
     headless: bool,
-    lightweight_lead: bool,
+    private_cwd: bool,
 ) -> Result<Vec<String>> {
-    if lightweight_lead {
-        if !headless {
-            return Err(LIGHTWEIGHT_ATTACH_REFUSAL.into());
-        }
-        if !cfg.harness.supports_lightweight() {
-            return Err(
-                "the configured harness launcher does not support lightweight planning".into(),
-            );
-        }
-    }
     cfg.harness.argv(&Launch {
-        lightweight_lead,
         agent: &rec.id,
         role: rec.role,
         session: &rec.session_ref,
@@ -233,7 +243,8 @@ pub(crate) fn argv(
         } else {
             &[]
         },
-        mcp: mcp_selection(cfg, rec, lightweight_lead),
+        mcp: mcp_selection(cfg, rec),
+        private_cwd,
         headless,
     })
 }
@@ -247,7 +258,6 @@ pub(crate) fn env(
     rec: &AgentRecord,
     headless: bool,
     places: &crate::config::Places,
-    lightweight_lead: bool,
 ) -> Result<BTreeMap<String, String>> {
     let mut env = rec.spec.env.clone();
     let ignored: Vec<_> = env
@@ -272,6 +282,7 @@ pub(crate) fn env(
     env.remove(env::SCRATCH_DIR);
     env.remove(env::ARTIFACT_STAGE);
     env.remove(env::PROJECT_REPOSITORY);
+    env.remove(env::LIGHTWEIGHT_LEAD);
     if let Some(cache) = &places.cache {
         env.insert(env::CACHE_DIR.into(), cache.to_string_lossy().into_owned());
         env.insert(
@@ -282,7 +293,7 @@ pub(crate) fn env(
     // A provider snapshot is captured by the bridge at dispatch and persisted
     // in this agent's spec. Never inherit a stale value from demid's startup
     // environment when dispatch had no Pi parent snapshot.
-    let snapshot = match mcp_selection(cfg, rec, lightweight_lead) {
+    let snapshot = match mcp_selection(cfg, rec) {
         Some(McpSel::Inherit) => env.remove(MCP_SNAPSHOT_ENV).unwrap_or_default(),
         // The legacy extension consumes this before falling back to its
         // branch; an absent/blank value would restore prior enabled servers.
@@ -318,11 +329,23 @@ pub(crate) fn env(
             .unwrap_or_default(),
     );
     env.insert(env::PANEL_LAUNCH.into(), String::new());
-    env.insert(
-        env::LIGHTWEIGHT_LEAD.into(),
-        if lightweight_lead { "1" } else { "" }.into(),
-    );
     env.insert(env::HEADLESS.into(), if headless { "1" } else { "" }.into());
+    Ok(env)
+}
+
+/// Add launch context from the durable registration, not from inherited
+/// environment or the caller's spec. This does not move the agent into a repo.
+pub(crate) async fn writer_env(
+    d: &Daemon,
+    rec: &AgentRecord,
+    headless: bool,
+    places: &crate::config::Places,
+) -> Result<BTreeMap<String, String>> {
+    let mut env = env(&d.cfg, rec, headless, places)?;
+    if let Some(repository) = d.reg.project_repository(&rec.id)? {
+        env.insert(env::PROJECT_REPOSITORY.into(), repository.source);
+    }
+    d.artifacts.stage_env(&rec.id, &mut env).await;
     Ok(env)
 }
 
@@ -339,6 +362,7 @@ pub(crate) fn unset(
         env::SCRATCH_DIR.to_owned(),
         env::ARTIFACT_STAGE.to_owned(),
         env::PROJECT_REPOSITORY.to_owned(),
+        env::LIGHTWEIGHT_LEAD.to_owned(),
         env::CARGO_TARGET_DIR.to_owned(),
         env::CARGO_BUILD_TARGET_DIR.to_owned(),
         env::CARGO_BUILD_BUILD_DIR.to_owned(),
@@ -513,11 +537,9 @@ pub(crate) async fn create(
     places: &crate::config::Places,
 ) -> Result<()> {
     let cfg = &d.cfg;
-    let profile = lightweight_profile(d, rec)?;
-    let child_argv = argv(cfg, rec, false, profile)?;
+    let child_argv = argv(d, rec, false)?;
     crate::paths::private_dir(&cfg.paths.zmx_dir())?;
-    let mut env = env(cfg, rec, false, places, profile)?;
-    d.artifacts.stage_env(&rec.id, &mut env).await;
+    let env = writer_env(d, rec, false, places).await?;
     let unset = unset(cfg, places, &env);
     // The helper takes the same lock as the RPC shim: one writer at a time.
     let helper = exec_argv(
@@ -604,33 +626,83 @@ mod tests {
 
     #[test]
     fn legacy_planning_mcp_fallback_respects_explicit_selection() {
-        let (_temp, mut d) = scratch_daemon();
-        let cfg = &mut std::sync::Arc::get_mut(&mut d).unwrap().cfg;
+        let (_temp, d) = scratch_daemon();
+        let mut cfg = d.cfg.clone();
+        cfg.harness = std::sync::Arc::new(demi_adapters::pi::PiHarness {
+            command: vec!["pi".into()],
+            data: cfg.paths.data.clone(),
+        });
         let mut lead = record("legacy".into());
-        assert_eq!(mcp_selection(cfg, &lead, true), Some(&McpSel::Inherit));
-        assert_eq!(mcp_selection(cfg, &lead, false), None);
+        lead.session_ref = cfg.harness.new_session(&lead.id);
+        assert_eq!(mcp_selection(&cfg, &lead), None);
+        lead.cwd = cfg.paths.agent_dir(&lead.id).join("planning");
+        lead.spec.cwd = lead.cwd.clone();
+        assert_eq!(mcp_selection(&cfg, &lead), Some(&McpSel::Inherit));
         cfg.defaults.mcp = Some(McpSel::None);
-        assert_eq!(mcp_selection(cfg, &lead, true), Some(&McpSel::None));
         let places = Default::default();
         let snapshot =
             r#"{"version":1,"servers":[{"name":"fixture","identity":"0123456789abcdef"}]}"#;
         lead.spec
             .env
             .insert(MCP_SNAPSHOT_ENV.into(), snapshot.into());
-        let launch_env = |rec: &AgentRecord| env(cfg, rec, true, &places, true).unwrap();
         let disabled = r#"{"version":1,"servers":[]}"#;
-        assert_eq!(launch_env(&lead)[MCP_SNAPSHOT_ENV], disabled);
-        lead.spec.mcp = Some(McpSel::None);
-        assert_eq!(
-            env(cfg, &lead, false, &places, false).unwrap()[MCP_SNAPSHOT_ENV],
-            disabled
-        );
-        lead.spec.mcp = Some(McpSel::Inherit);
-        assert_eq!(launch_env(&lead)[MCP_SNAPSHOT_ENV], snapshot);
-        let names = McpSel::Names(vec!["explicit".into()]);
-        lead.spec.mcp = Some(names.clone());
-        assert_eq!(mcp_selection(cfg, &lead, true), Some(&names));
-        assert_eq!(launch_env(&lead)[MCP_SNAPSHOT_ENV], "");
+        for headless in [true, false] {
+            for (selection, expected_snapshot, no_mcp) in [
+                (None, disabled, true),
+                (Some(McpSel::None), disabled, true),
+                (Some(McpSel::Inherit), snapshot, false),
+                (Some(McpSel::Names(vec!["explicit".into()])), "", false),
+            ] {
+                lead.spec.mcp = selection;
+                let launch_env = env(&cfg, &lead, headless, &places).unwrap();
+                let launch = configured_argv(&cfg, &lead, headless, true).unwrap();
+                assert_eq!(launch_env[MCP_SNAPSHOT_ENV], expected_snapshot);
+                assert_eq!(launch.iter().any(|arg| arg == "--no-mcp"), no_mcp);
+                assert_eq!(
+                    launch.windows(2).any(|args| args == ["--mcp", "explicit"]),
+                    matches!(lead.spec.mcp, Some(McpSel::Names(_)))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn writer_trust_follows_actual_private_cwd_not_creation_origin() {
+        let (temp, mut d) = scratch_daemon();
+        let d = std::sync::Arc::get_mut(&mut d).unwrap();
+        d.cfg.harness = std::sync::Arc::new(demi_adapters::pi::PiHarness {
+            command: vec!["pi".into()],
+            data: d.cfg.paths.data.clone(),
+        });
+        let mut worker = record("ordinary".into());
+        worker.session_ref = d.cfg.harness.new_session(&worker.id);
+        let private = d
+            .cfg
+            .paths
+            .state
+            .join("agents")
+            .join("other")
+            .join("planning");
+        let external = temp.path().join("workspace");
+        let alias = temp.path().join("alias");
+        fs::create_dir_all(&private).unwrap();
+        fs::create_dir(&external).unwrap();
+        std::os::unix::fs::symlink(&private, &alias).unwrap();
+        for (actual, decline_implicit_trust) in [(alias, true), (external, false)] {
+            worker.cwd = actual;
+            for headless in [true, false] {
+                let launch = argv(d, &worker, headless).unwrap();
+                assert_eq!(
+                    launch.iter().any(|arg| arg == "--no-approve"),
+                    decline_implicit_trust
+                );
+                assert!(
+                    !launch
+                        .iter()
+                        .any(|arg| arg == "--no-skills" || arg == "--tools")
+                );
+            }
+        }
     }
 
     fn attach_sandbox(d: &Daemon) -> (AgentRecord, Lease, PathBuf) {
@@ -729,6 +801,7 @@ mod tests {
             (env::SCRATCH_DIR, "/wrong/scratch"),
             (env::ARTIFACT_STAGE, "/wrong/stage"),
             (env::PROJECT_REPOSITORY, "/wrong/repo"),
+            (env::LIGHTWEIGHT_LEAD, "1"),
             (env::CARGO_TARGET_DIR, "/wrong/target"),
             (env::CARGO_BUILD_TARGET_DIR, "/wrong/build"),
             (env::CARGO_BUILD_BUILD_DIR, "/wrong/build-dir"),
@@ -742,7 +815,7 @@ mod tests {
             cache: Some(cache.clone()),
             ..Default::default()
         };
-        let resolved = env(&d.cfg, &rec, true, &places, false).unwrap();
+        let resolved = env(&d.cfg, &rec, true, &places).unwrap();
         assert_eq!(resolved[env::CACHE_DIR], cache.display().to_string());
         assert_eq!(
             resolved[env::SCRATCH_DIR],
@@ -768,9 +841,14 @@ mod tests {
         }
         assert!(!resolved.contains_key(env::ARTIFACT_STAGE));
         assert!(!resolved.contains_key(env::PROJECT_REPOSITORY));
+        assert!(!resolved.contains_key(env::LIGHTWEIGHT_LEAD));
         assert_eq!(
             unset(&d.cfg, &places, &resolved),
-            [env::ARTIFACT_STAGE, env::PROJECT_REPOSITORY]
+            [
+                env::ARTIFACT_STAGE,
+                env::LIGHTWEIGHT_LEAD,
+                env::PROJECT_REPOSITORY
+            ]
         );
     }
 
@@ -835,7 +913,7 @@ mod tests {
             // Demi's actual identity still wins over dispatch's environment.
             rec.spec.env.insert("DEMI_ROLE".into(), "spoof".into());
             for headless in [true, false] {
-                let env = env(&d.cfg, &rec, headless, &Default::default(), false).unwrap();
+                let env = env(&d.cfg, &rec, headless, &Default::default()).unwrap();
                 assert_eq!(env["DEMI_ROLE"], expected_role);
                 assert_eq!(env["DEMI_AGENT_ID"], rec.id.0);
                 assert_eq!(env["DEMI_HEADLESS"], if headless { "1" } else { "" });

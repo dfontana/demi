@@ -33,3 +33,4 @@ mod test_support;
 mod transcript_selection;
 mod tui;
 mod workspace_api;
+mod workspace_free;

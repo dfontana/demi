@@ -14,77 +14,6 @@ use super::{PiCodec, commands, entry_tail, wire};
 use crate::driver::{ControlResponse, Driver, Harness, Launch, Output};
 use crate::tools::{DEMI_BRIDGE_TOOL_NAMES, DIRECTOR_BRIDGE_TOOL_NAMES};
 
-// Keep in sync with the bridge's lightweight-lead tool gate. Use a plain
-// allowlist so neither the owner's ordinary tools nor unrelated extensions are
-// offered. Pi's MCP extension selection is the same as in General.
-const LIGHTWEIGHT_TOOLS: &str = concat!(
-    "read,ls,request_workspace,agents,send,wait,result,",
-    "mcp,mcp__*,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource",
-);
-// Leave Pi's user extension discovery alone: providers can be extensions too.
-const LIGHTWEIGHT_FLAGS: &[&str] = &[
-    "--no-approve", // decline loading project resources, not tool auto-approval
-    "--no-skills",
-    "--no-prompt-templates",
-    "--no-themes",
-    "--no-context-files",
-];
-
-fn validate_lightweight_command(command: &[String]) -> Result<(), String> {
-    if !demi_protocol::env::has_command_program(command) {
-        return Err("a lightweight project lead needs a configured Pi executable".into());
-    }
-    for (i, arg) in command.iter().enumerate().skip(1) {
-        let (option, inline) = arg
-            .split_once('=')
-            .map_or((arg.as_str(), None), |(opt, value)| (opt, Some(value)));
-        let missing_mcp_value = option == "--mcp"
-            && inline.is_none()
-            && command
-                .get(i + 1)
-                .is_none_or(|value| value.starts_with(['-', '@']));
-        // A custom command is trusted, but do not accept explicit Pi options
-        // that add resources, change the writer/session, or get overwritten by
-        // our fixed loadout (which could relax an owner's explicit denial).
-        if matches!(
-            option,
-            "--" | "-e"
-                | "--extension"
-                | "--skill"
-                | "--prompt-template"
-                | "--theme"
-                | "--mode"
-                | "-p"
-                | "--print"
-                | "--export"
-                | "--no-session"
-                | "--session"
-                | "--session-id"
-                | "--session-dir"
-                | "--fork"
-                | "-r"
-                | "--resume"
-                | "-c"
-                | "--continue"
-                | "-t"
-                | "--tools"
-                | "-xt"
-                | "--exclude-tools"
-                | "-nt"
-                | "--no-tools"
-                | "-nbt"
-                | "--no-builtin-tools"
-        ) || option.starts_with('@')
-            || missing_mcp_value
-        {
-            return Err(format!(
-                "the configured Pi launch option {option} conflicts with the lightweight project profile"
-            ));
-        }
-    }
-    Ok(())
-}
-
 const LAUNCH_THINKING_LEVELS: &[&str] =
     &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -193,6 +122,30 @@ impl PiHarness {
     pub(crate) fn session_dir(&self, agent: &AgentId) -> PathBuf {
         self.data.join("pi-sessions").join(&agent.0)
     }
+
+    fn validate_project_session_command(&self) -> Result<(), String> {
+        if !demi_protocol::env::has_command_program(&self.command) {
+            return Err("a new project needs a configured Pi executable".into());
+        }
+        self.validate_conversation_launch()?;
+        for (i, arg) in self.command.iter().enumerate().skip(1) {
+            let option = arg.split_once('=').map_or(arg.as_str(), |(opt, _)| opt);
+            let missing_mcp_value = arg == "--mcp"
+                && self
+                    .command
+                    .get(i + 1)
+                    .is_none_or(|value| value.starts_with(['-', '@']));
+            if matches!(option, "-p" | "--print" | "--export" | "-r" | "-c")
+                || option.starts_with('@')
+                || missing_mcp_value
+            {
+                return Err(format!(
+                    "the configured Pi launch option {option} conflicts with starting an independent project session"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Harness for PiHarness {
@@ -200,10 +153,10 @@ impl Harness for PiHarness {
         self.command == ["pi"]
     }
     fn supports_lightweight(&self) -> bool {
-        validate_lightweight_command(&self.command).is_ok()
+        self.validate_project_session_command().is_ok()
     }
     fn validate_project_launch_options(&self) -> Result<(), String> {
-        validate_lightweight_command(&self.command)?;
+        self.validate_project_session_command()?;
         // In particular, Pi binds --api-key to the resolved provider. Never
         // pair a new selection with an inline credential or a fixed override.
         if self.command.iter().skip(1).any(|arg| {
@@ -260,11 +213,8 @@ impl Harness for PiHarness {
 
     /// The same flags for every Pi launch Demi makes, headless or attached.
     fn argv(&self, l: &Launch) -> Result<Vec<String>, String> {
-        if l.lightweight_lead {
-            if !l.headless {
-                return Err("a lightweight project lead cannot attach to interactive Pi".into());
-            }
-            validate_lightweight_command(&self.command)?;
+        if l.private_cwd {
+            self.validate_project_session_command()?;
         }
         let SessionRef::Pi { session_file } = l.session else {
             return Err("not a Pi session".into());
@@ -284,16 +234,25 @@ impl Harness for PiHarness {
             "--extension".into(),
             extension.to_string_lossy().into_owned(),
         ]);
+        // Private daemon state is not a project resources root, even if Pi
+        // would trust an ancestor or has defaultProjectTrust set to always.
+        // Do not add a conflicting flag when the owner explicitly chose.
+        if l.private_cwd
+            && !self
+                .command
+                .iter()
+                .skip(1)
+                .any(|arg| matches!(arg.as_str(), "--approve" | "-a" | "--no-approve" | "-na"))
+        {
+            argv.push("--no-approve".into());
+        }
         if let Some(m) = l.model {
             argv.extend(["--model".into(), m.into()]);
         }
         if let Some(t) = l.thinking {
             argv.extend(["--thinking".into(), t.into()]);
         }
-        if l.lightweight_lead {
-            argv.extend(LIGHTWEIGHT_FLAGS.iter().map(|flag| (*flag).to_owned()));
-            argv.extend(["--tools".into(), LIGHTWEIGHT_TOOLS.into()]);
-        } else if let Some(tools) = l.tools {
+        if let Some(tools) = l.tools {
             argv.extend(["--tools".into(), tools_with_bridge(tools, l.role)]);
         }
         // `--tools -name` only removes Pi's built-in tools; `--exclude-tools`
@@ -689,7 +648,7 @@ mod tests {
             tools: None,
             exclude_tools,
             mcp: None,
-            lightweight_lead: false,
+            private_cwd: false,
             headless: true,
         };
         let argv = h.argv(&launch(&excluded)).unwrap();
@@ -702,68 +661,162 @@ mod tests {
     }
 
     #[test]
-    fn lightweight_lead_has_fixed_headless_profile_without_dispatch_overrides() {
+    fn regular_pi_worker_keeps_loadout_and_trust_flags_in_both_modes() {
         let dir = tempfile::tempdir().unwrap();
-        let h = harness(dir.path());
+        let mut h = harness(dir.path());
+        h.command
+            .extend(["--extension=/tmp/extra.ts".into(), "--no-approve".into()]);
         let agent = AgentId::from("lead");
         let session = h.new_session(&agent);
-        let mut launch = Launch {
-            agent: &agent,
-            role: Role::Worker,
-            session: &session,
-            model: Some("configured/model"),
-            thinking: Some("high"),
-            tools: Some("bash,write,codemode"),
-            exclude_tools: &["owner-denied-tool".into()],
-            mcp: Some(&McpSel::Names(vec!["configured".into()])),
-            lightweight_lead: true,
-            headless: true,
-        };
-        let argv = h.argv(&launch).unwrap();
-        assert!(
-            LIGHTWEIGHT_FLAGS
-                .iter()
-                .all(|f| argv.iter().any(|a| a == f))
-        );
-        for pair in [
-            ["--tools", LIGHTWEIGHT_TOOLS],
-            ["--exclude-tools", "owner-denied-tool"],
-            ["--mcp", "configured"],
-            ["--model", "configured/model"],
-            ["--thinking", "high"],
-        ] {
-            assert!(argv.windows(2).any(|args| args == pair), "{argv:?}");
+        let names = McpSel::Names(vec!["configured".into()]);
+        let tools = tools_with_bridge("bash,write,codemode", Role::Worker);
+        for headless in [true, false] {
+            let argv = h
+                .argv(&Launch {
+                    agent: &agent,
+                    role: Role::Worker,
+                    session: &session,
+                    model: Some("configured/model"),
+                    thinking: Some("high"),
+                    tools: Some("bash,write,codemode"),
+                    exclude_tools: &["owner-denied-tool".into()],
+                    mcp: Some(&names),
+                    private_cwd: true,
+                    headless,
+                })
+                .unwrap();
+            assert!(argv.starts_with(&h.command));
+            for flag in [
+                "--approve",
+                "--no-approve",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-themes",
+                "--no-context-files",
+            ] {
+                assert!(
+                    !argv[h.command.len()..].iter().any(|arg| arg == flag),
+                    "{argv:?}"
+                );
+            }
+            for pair in [
+                ["--tools", tools.as_str()],
+                ["--exclude-tools", "owner-denied-tool"],
+                ["--mcp", "configured"],
+                ["--model", "configured/model"],
+                ["--thinking", "high"],
+            ] {
+                assert!(argv.windows(2).any(|args| args == pair), "{argv:?}");
+            }
+            assert_eq!(
+                argv.windows(2).any(|args| args == ["--mode", "rpc"]),
+                headless
+            );
         }
-        assert_eq!(argv.iter().filter(|arg| *arg == "--extension").count(), 1);
-        for arg in [
-            "--no-mcp",
-            "--no-extensions",
-            "-ne",
-            "--offline",
-            "bash,write,codemode",
-        ] {
-            assert!(!argv.iter().any(|a| a == arg), "{argv:?}");
-        }
+    }
 
-        launch.headless = false;
-        assert!(h.argv(&launch).unwrap_err().contains("cannot attach"));
-        launch.headless = true;
+    #[test]
+    fn private_cwd_needs_one_trust_decision_and_compatible_session_in_both_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness(dir.path());
+        let agent = AgentId::from("worker");
+        let session = h.new_session(&agent);
+        let trust_flags = |argv: &[String]| {
+            argv.iter()
+                .filter(|arg| matches!(arg.as_str(), "--approve" | "-a" | "--no-approve" | "-na"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for headless in [true, false] {
+            let launch = Launch {
+                agent: &agent,
+                role: Role::Worker,
+                session: &session,
+                model: None,
+                thinking: None,
+                tools: None,
+                exclude_tools: &[],
+                mcp: None,
+                private_cwd: true,
+                headless,
+            };
+            assert_eq!(trust_flags(&h.argv(&launch).unwrap()), ["--no-approve"]);
+            for explicit in ["--approve", "-a", "--no-approve", "-na"] {
+                let mut configured = h.clone();
+                configured.command.push(explicit.into());
+                assert_eq!(trust_flags(&configured.argv(&launch).unwrap()), [explicit]);
+            }
+            for flag in ["--continue", "--no-session", "--session=/conflicting"] {
+                let mut configured = h.clone();
+                configured.command.push(flag.into());
+                assert!(configured.argv(&launch).is_err(), "{flag}");
+            }
+            let external = Launch {
+                private_cwd: false,
+                ..launch
+            };
+            assert!(trust_flags(&h.argv(&external).unwrap()).is_empty());
+        }
+    }
+
+    #[test]
+    fn new_project_support_requires_session_compatibility_not_a_tool_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness(dir.path());
         assert!(h.supports_lightweight());
         for flag in [
             "--",
-            "-e",
-            "--extension=/tmp/extra.ts",
+            "--mode=rpc",
             "--session",
-            "--exclude-tools",
+            "--no-session",
+            "--print",
+            "-r",
+            "-c",
+            "@file",
             "--mcp",
         ] {
             let mut conflicting = h.clone();
             conflicting.command.push(flag.into());
             assert!(!conflicting.supports_lightweight(), "{flag}");
-            assert!(conflicting.argv(&launch).unwrap_err().contains("conflicts"));
         }
-        let mut inherit = launch;
-        inherit.mcp = Some(&McpSel::Inherit);
+        for args in [
+            vec!["-e", "/tmp/extra.ts"],
+            vec!["--exclude-tools", "bash"],
+            vec!["--tools=read,edit"],
+            vec!["--no-tools"],
+            vec!["--approve", "--skill", "/tmp/skill"],
+        ] {
+            let mut owner = h.clone();
+            owner.command.extend(args.into_iter().map(str::to_owned));
+            assert!(owner.supports_lightweight());
+            assert_eq!(owner.validate_project_launch_options(), Ok(()));
+        }
+        for flag in ["--provider", "--api-key", "--model", "--thinking"] {
+            let mut owner = h.clone();
+            owner.command.push(format!("{flag}=explicit"));
+            assert!(owner.supports_lightweight());
+            assert!(owner.validate_project_launch_options().is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn regular_mcp_selection_keeps_explicit_owner_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = harness(dir.path());
+        let agent = AgentId::from("worker");
+        let session = h.new_session(&agent);
+        let inherit = Launch {
+            agent: &agent,
+            role: Role::Worker,
+            session: &session,
+            model: None,
+            thinking: None,
+            tools: None,
+            exclude_tools: &[],
+            mcp: Some(&McpSel::Inherit),
+            private_cwd: false,
+            headless: true,
+        };
         for args in [vec!["--mcp", "server"], vec!["--mcp=server"]] {
             let mut configured = h.clone();
             configured
@@ -787,21 +840,14 @@ mod tests {
         );
         let mut disabled = inherit;
         disabled.mcp = Some(&McpSel::None);
-        for lightweight_lead in [true, false] {
-            for headless in if lightweight_lead {
-                &[true][..]
-            } else {
-                &[true, false][..]
-            } {
-                let disabled = Launch {
-                    lightweight_lead,
-                    headless: *headless,
-                    ..disabled
-                };
-                let argv = h.argv(&disabled).unwrap();
-                assert!(argv.ends_with(&["--no-mcp".into()]));
-                assert!(!argv.iter().any(|arg| arg == "--mcp"));
-            }
+        for headless in [true, false] {
+            let disabled = Launch {
+                headless,
+                ..disabled
+            };
+            let argv = h.argv(&disabled).unwrap();
+            assert!(argv.ends_with(&["--no-mcp".into()]));
+            assert!(!argv.iter().any(|arg| arg == "--mcp"));
         }
         let argv = no_builtin.argv(&disabled).unwrap();
         assert_eq!(argv.iter().filter(|arg| *arg == "--no-mcp").count(), 1);

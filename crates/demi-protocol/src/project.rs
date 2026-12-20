@@ -37,7 +37,7 @@ pub struct ProjectCreateParams {
     /// Fresh client-generated ULID. Never reuse it for a different intent.
     pub operation_id: String,
     pub text: String,
-    /// Explicit provider/id for the new restricted writer only. Requires the
+    /// Explicit provider/id for the new writer only. Requires the
     /// launch-options capability. Absent keeps the daemon's normal default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

@@ -397,12 +397,8 @@ impl App {
     }
 
     pub(in crate::app) fn topic_read_only(&self) -> bool {
-        self.active_topic().is_some_and(|topic| {
-            topic
-                .lead
-                .as_ref()
-                .is_none_or(|lead| !self.project_accepts_director_discussion(lead))
-        })
+        self.active_topic()
+            .is_some_and(|topic| topic.lead.is_none())
     }
 
     pub(in crate::app) fn topic_id(&self) -> Option<&TopicId> {
@@ -417,13 +413,16 @@ impl App {
             return None;
         }
         if self.desk.topics.active.is_some() || self.bound_topic().is_some() {
-            let topic = self.active_topic()?;
+            let topic = self.active_topic().filter(|topic| topic.lead.is_some())?;
             return Some(DraftScope::Topic(topic.director.clone(), topic.id.clone()));
         }
         self.selected.clone().map(DraftScope::Chat)
     }
 
     pub(in crate::app) fn current_prompt_scope(&self) -> Option<DraftScope> {
+        if self.topic_read_only() {
+            return None;
+        }
         let agent = self.editor_agent.as_ref()?;
         self.active_topic()
             .filter(|topic| self.desk.topics.bound.as_ref() == Some(&topic.id))
@@ -647,11 +646,7 @@ impl App {
                 Row::new(
                     RowId::Topic(topic.id.clone()),
                     safe_inline(&topic.title),
-                    if self.project_accepts_director_discussion(lead) {
-                        format!("Topic {}", topic_tag(&topic.id))
-                    } else {
-                        "Read only".into()
-                    },
+                    format!("Topic {}", topic_tag(&topic.id)),
                     if self.topic_draft_present(&topic.id) {
                         "Topic draft held"
                     } else if self.desk.topics.stashes.contains_key(&topic.id) {
@@ -691,9 +686,6 @@ impl App {
     }
 
     pub(super) fn overview_discussion_status(&self, lead: &AgentId) -> Option<&'static str> {
-        if !self.project_accepts_director_discussion(lead) {
-            return None;
-        }
         if self.director_topics_available() {
             return self.director_topics_status(Some(lead));
         }
@@ -730,10 +722,6 @@ impl App {
         let Some(lead) = self.desk_project_target() else {
             return;
         };
-        if !self.project_accepts_director_discussion(&lead) {
-            self.notice(Severity::Info, "Discussion is in the lead chat");
-            return;
-        }
         if self.director_topics_available() {
             self.start_director_discussion(lead);
         } else {
@@ -863,9 +851,6 @@ impl App {
     }
 
     fn create_desk_topic(&mut self, lead: &AgentId) {
-        if !self.project_accepts_director_discussion(lead) {
-            return;
-        }
         let Some(scope) = self.topic_scope_for(lead) else {
             return;
         };

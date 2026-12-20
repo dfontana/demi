@@ -163,11 +163,10 @@ fn send_target(
         if start.session_guard != session_guard(&p.director_id, session) {
             return Err("director session changed; reopen the topic editor".into());
         }
-        if let TopicOrigin::Project { lead_id } = &start.origin {
-            if live_root(c, lead_id)?.as_ref() != Some(&p.director_id) {
-                return Err("project lead lane is unavailable".into());
-            }
-            require_discussion_lead(c, lead_id)?;
+        if let TopicOrigin::Project { lead_id } = &start.origin
+            && live_root(c, lead_id)?.as_ref() != Some(&p.director_id)
+        {
+            return Err("project lead lane is unavailable".into());
         }
     }
     if let Some(topic) = find_topic(c, &p.director_id, &p.topic_id)? {
@@ -176,9 +175,6 @@ fn send_target(
             .is_some_and(|start| start.origin != topic.origin)
         {
             return Err("topic origin changed".into());
-        }
-        if let TopicOrigin::Project { lead_id } = &topic.origin {
-            require_discussion_lead(c, lead_id)?;
         }
         return Ok(Some(topic));
     }
@@ -303,8 +299,7 @@ impl Registry {
                 Some(TopicOrigin::Director) => {
                     Err("director discussions are read-only; use New project to start work".into())
                 }
-                Some(TopicOrigin::Project { lead_id }) => require_discussion_lead(tx, &lead_id),
-                None => Ok(()),
+                _ => Ok(()),
             }
         })
     }
@@ -384,11 +379,8 @@ impl Registry {
         self.transaction(|tx| {
             director_session(tx, &p.director_id)?.ok_or("director is unavailable")?;
             let mut topic = find_topic(tx, &p.director_id, &p.topic_id)?.ok_or("topic is unavailable in this director")?;
-            if project_only {
-                match &topic.origin {
-                    TopicOrigin::Director => return Err("director discussions are read-only".into()),
-                    TopicOrigin::Project { lead_id } => require_discussion_lead(tx, lead_id)?,
-                }
+            if project_only && topic.origin == TopicOrigin::Director {
+                return Err("director discussions are read-only".into());
             }
             if p.expected_title != topic.title {
                 return Err("topic title changed; reopen the rename editor".into());
