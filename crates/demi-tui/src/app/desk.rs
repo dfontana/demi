@@ -1191,20 +1191,22 @@ impl App {
                 .map_or(0, |index| index.saturating_add_signed(step))
                 .min(rows.len().saturating_sub(1));
             self.desk.select(rows.get(next).map(|row| row.id.clone()));
+        } else if matches!(key.code, KeyCode::Left | KeyCode::Right)
+            && self.desk.page() == Some(&Page::Projects)
+            && let Some(lead) = self.desk_context_target()
+        {
+            // Some terminals report a single arrow tap as Repeat. Setting the
+            // branch state is idempotent; keep activation behind a fresh press.
+            if key.code == KeyCode::Right {
+                self.desk.expanded.insert(lead);
+            } else {
+                self.desk.expanded.remove(&lead);
+                self.desk.select(Some(RowId::Lead(lead)));
+            }
         } else if key.kind == KeyEventKind::Press {
             match key.code {
                 KeyCode::Esc => self.desk_back(),
                 KeyCode::Char('?') => self.help = true,
-                KeyCode::Left | KeyCode::Right if self.desk.page() == Some(&Page::Projects) => {
-                    if let Some(lead) = self.desk_context_target() {
-                        if key.code == KeyCode::Right {
-                            self.desk.expanded.insert(lead);
-                        } else {
-                            self.desk.expanded.remove(&lead);
-                            self.desk.select(Some(RowId::Lead(lead)));
-                        }
-                    }
-                }
                 KeyCode::Enter => {
                     if self.desk.selection_visible
                         && let Some(id) = self.desk.selected().cloned()

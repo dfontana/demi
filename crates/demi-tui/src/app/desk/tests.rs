@@ -136,6 +136,47 @@ fn desk_highlight_and_worker_disclosure_never_retarget_the_composer() {
 }
 
 #[test]
+fn desk_branch_arrows_accept_repeat_without_a_prior_press() {
+    let mut app = populated();
+    app.open_project_desk();
+    app.key(key(KeyCode::Down));
+    let folded = paint(&mut app, 54, 28);
+    assert!(folded.contains("› ▸ lead-a"), "{folded}");
+
+    let repeat = |code| KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat);
+    app.key(repeat(KeyCode::Right));
+    let expanded = paint(&mut app, 54, 28);
+    assert!(
+        expanded.contains("› ▾ lead-a") && expanded.contains("└ worker"),
+        "{expanded}"
+    );
+    app.key(repeat(KeyCode::Right));
+    app.key(repeat(KeyCode::Enter));
+    assert_eq!(paint(&mut app, 54, 28), expanded);
+
+    app.key(key(KeyCode::Down));
+    assert_eq!(app.desk.selected(), Some(&RowId::Chat("worker".into())));
+    for _ in 0..2 {
+        app.key(repeat(KeyCode::Left));
+        assert_eq!(paint(&mut app, 54, 28), folded);
+    }
+    for (modifiers, kind) in [
+        (KeyModifiers::NONE, KeyEventKind::Release),
+        (KeyModifiers::SHIFT, KeyEventKind::Repeat),
+    ] {
+        app.key(KeyEvent::new_with_kind(KeyCode::Right, modifiers, kind));
+        assert_eq!(paint(&mut app, 54, 28), folded);
+    }
+
+    app.key(key(KeyCode::Enter));
+    assert_eq!(app.desk.page(), Some(&Page::Overview("lead-a".into())));
+    app.key(repeat(KeyCode::Right));
+    app.key(key(KeyCode::Esc));
+    assert_eq!(paint(&mut app, 54, 28), folded);
+    assert_eq!(app.selected, Some("director".into()));
+}
+
+#[test]
 fn topic_never_offers_or_changes_the_directors_chat_presentation() {
     for focus in [Focus::Transcript, Focus::Input] {
         let mut app = populated();
