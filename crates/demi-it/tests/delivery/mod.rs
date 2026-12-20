@@ -690,7 +690,25 @@ fn a_busy_directors_held_result_survives_interrupt_and_kill() {
         "status=\"done\"",
         "held through kill",
     );
-    let next = c.id("director.new", json!({}));
+    // The delivery pump can briefly hold the child's project permit while
+    // checking the stopped recipient. Retry only this pre-replacement refusal.
+    let coordinating = json!({
+        "code": RpcError::REFUSED,
+        "message": "project coordination is in flight; check again before replacing the director"
+    });
+    let mut next = None;
+    assert!(
+        wait(|| match c.request("director.new", json!({})) {
+            Ok(reply) => {
+                next = Some(reply["id"].as_str().unwrap().to_owned());
+                true
+            }
+            Err(error) if error == coordinating => false,
+            Err(error) => panic!("director.new: {error}"),
+        }),
+        "director.new: {coordinating}"
+    );
+    let next = next.unwrap();
     assert!(
         wait(|| pushes(&mut c, &next).iter().any(|t| t.contains(&second))),
         "the killed director's held result reaches its replacement"
