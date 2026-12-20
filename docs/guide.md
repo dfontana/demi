@@ -49,6 +49,8 @@ Only consequential actions use a separate review, including Delete, Kill/Interru
 
 Use **New project** (`Space n` in General or `n` at the Desk top) for an owner-held lead under the exact director. Opening is local; the first request creates a separate session with no workspace or director turn. The new lead's chat is separate from General. It uses the ordinary project lead tools and coordination rules. It can cooperate with workspace-free descendants as well as dispatch to a verified checkout. See the [README walkthrough](../README.md#owner-led-projects) for launch choices and repository binding.
 
+If a repository is refused, compare `jj root` and `jj workspace list -T 'if(current_workspace, root.absolute())'` inside the checkout. A moved checkout can still be registered at its old location. Demi requires the exact registered root, not just a directory containing `.jj`. Choosing a different repository or clearing the selection dismisses the previous refusal; only a new start checks the new choice.
+
 A creation receipt proves the lead exists, not that its opening prompt arrived. Check its exact chat and held input before sending again. Only the originating TUI can check an unconfirmed create by its opaque Operation ID; the check never resubmits and quitting loses that lookup. A lead visible after restart is not a reason to create another; **First prompt** is read-only, not delivery evidence.
 
 When the exact lead chat offers `Alt+↑ recover`, it returns unsent text to that lead's draft without starting a worker or sending. If the reply is lost, use **Check held recovery** in Overview to read the original receipt; it never re-arms or resends. **Recovered input** is a read-only latest confirmed copy across restarts, not proof about one unresolved recovery.
@@ -59,7 +61,7 @@ Use `Space p n` in any project's Overview or exact chat to open a discussion wit
 
 Every Project Overview shares one list of the lead chat and exact direct worker chats, regardless of workspace placement. Each worker row keeps actual status and applicable workspace/context location separate from project discussions; duplicate or clipped display names remain distinguishable by exact ID. Enter opens the selected worker chat; deeper descendants remain in the Desk tree. Existing discussions, Inbox requests, handler, activity, draft, held recovery and the real originating-TUI **First prompt** receipt remain separate. First prompt is a read-only copy, not evidence of delivery. The Overview does not infer an “Implementer” role from a workspace and does not add an empty-topic filler.
 
-The exact director/topic address stays with its project. Native session actions in the common composer address the named director's writer, whose context is shared with General. They do not change project handling. `/new` is General-only. Slash entries that Pi would turn into prompts are kept as drafts in a topic: Demi cannot verify that the resulting opening message still belongs to that topic. Sends require a running idle director and do not queue, wake or resume it. If uncertain, inspect that topic's history, not General; no row is not proof of failure. For an unconfirmed first send with no saved row, use **Unconfirmed discussion**. Another topic is a separate send, not a retry. See [check before retrying](#check-before-retrying) and [discussion protocol and cutoffs](architecture.md#project-discussions-and-cutoffs).
+The exact director/topic address stays with its project. Native session actions in the common composer address the named director's writer, whose context is shared with General. They do not change project handling. Keep a copy of long command arguments: a native command such as `/compact` clears the draft when queued locally, even if the writer later refuses it. `/new` is General-only. Slash entries that Pi would turn into prompts are kept as drafts in a topic: Demi cannot verify that the resulting opening message still belongs to that topic. Sends require a running idle director and do not queue, wake or resume it. If uncertain, inspect that topic's history, not General; no row is not proof of failure. For an unconfirmed first send with no saved row, use **Unconfirmed discussion**. Another topic is a separate send, not a retry. See [check before retrying](#check-before-retrying) and [discussion protocol and cutoffs](architecture.md#project-discussions-and-cutoffs).
 
 ## Starting fresh in General
 
@@ -147,7 +149,7 @@ External review is TUI-client-only. Configure `[review] command = ["tuicr"]` in 
 command = ["tuicr"]
 ```
 
-Choose the chat of the original worker that owns the isolated workspace and press `Space p e`. If the lead has no workspace, open Overview and press Enter on the exact worker to open its chat first. Highlighting a worker does not retarget the command.
+Choose the chat of the original worker that owns the isolated workspace and press `Space p e`. If the lead has no workspace, open Overview and press Enter on the direct worker that owns the workspace. Highlighting a worker does not retarget the command. This shortcut does not resolve a workspace created by a deeper descendant.
 
 Demi verifies its managed workspace and compares the linear, conflict-free unlanded stack on local `trunk()`. The dispatch base must already be in that history; it will not guess a diverged base. Trailing empty commits are omitted; unsafe or empty ranges are reported. Demi does not snapshot, but tuicr's native JJ commands may snapshot or update a stale checkout.
 
@@ -171,13 +173,17 @@ If the viewer is already open, quit in tuicr with `:wq` rather than opening a mi
 
 Type `/mcp` and press Enter, or use `Space c p`, from General, a project or worker chat, or an editable topic. The panel belongs to that chat's exact writer (the named director in a topic); you don't need to Take over a project. Other offers appear as **Open native panel** in the common slash picker. Opening sends no prompt, wakes nothing and does not attach. A compatible installed producer must offer the native route: Demi does not guess colliding names or open stock Pi's interactive manager in its place. Attach/rejoin can open the interactive manager on the exact Pi session, including a workspace-free lead. Attach does not grant a checkout.
 
-With the compatible MCP extension, changes apply on the addressed session and its future Inherit spawns, whether or not an isolated workspace is requested. Explicit MCP choices still win. No separate project MCP setting is needed. If the shared defaults name specific servers, Pi must load an extension that declares `--mcp`; stock-only Pi will refuse that launch rather than choose different servers. A writer already running with the old bridge must be relaunched on its existing session to load the ordinary bridge tools. Its old `request_workspace` can still submit an isolated dispatch through the daemon. Don't reset the conversation.
+With the compatible MCP extension, changes apply on the addressed session and its future Inherit spawns, whether or not an isolated workspace is requested. Explicit MCP choices still win. No separate project MCP setting is needed. Explicit launcher restrictions such as `--no-extensions`, `-ne` or an empty `--mcp` take precedence over a named selection. Otherwise, a named selection requires an extension that declares `--mcp`; stock-only Pi refuses that launch rather than choosing different servers. A writer already running with the old bridge must be relaunched on its existing session to load the ordinary bridge tools. Its old `request_workspace` can still submit an isolated dispatch through the daemon. Don't reset the conversation.
 
 In a panel, `/` filters, arrows navigate, lowercase `r` refreshes, and Space or an advertised uppercase shortcut applies immediately. Check the action first: acceptance means work may have started; closing is not undo. **Cancel operation**, if offered, requests cooperative stop, not rollback. If a result is lost, inspect resource state before acting again. If writer cessation is unproved and the lane stays blocked, use targeted [writer recovery](#attach-and-writer-recovery) for the original agent; it does not prove external rollback. See the [producer contract](architecture.md#panel-producer-contract).
 
 ## Upgrade and rollback
 
-Upgrade the daemon, CLI/TUI and embedded Pi bridge as a matching runtime. A client-only update does not replace a running daemon or a bridge already loaded by Pi. The older daemon does not enforce the new conversation checks for session actions such as `/model`, `/thinking`, and `/compact`. Back up before a state transition, keep durable state separate from disposable caches, and never edit a registry version marker or strip its ledger rows to make an older binary start.
+Upgrade the daemon, CLI/TUI and embedded Pi bridge as a matching runtime. A client-only update does not replace a running daemon or a bridge already loaded by Pi. Restart the daemon before using session actions such as `/model`, `/thinking`, `/compact`, Copy or Export. An older daemon can accept the connection without enforcing the new checks that the conversation is still the one you selected. Back up before a state transition, keep durable state separate from disposable caches, and never edit a registry version marker or strip its ledger rows to make an older binary start.
+
+**Upgrading to v0.1.3:** Review existing **New project** leads before relaunching or attaching. They now use ordinary Pi tools and extensions instead of the previous planning-only restrictions. New leads record `[defaults].tools` at creation; changing this setting does not retroactively restrict older leads. A lead without a saved MCP choice uses the configured default. Review the Pi launcher’s explicit restrictions before resuming work.
+
+Workspace placement is not a privacy boundary. Like other leads, these projects can explicitly read current conversations in the same director tree, including General, subject to project handling. An owner hold blocks access from outside that project. **Hand back** sends no transcript, but earlier messages in the current conversation can become readable again.
 
 **Before starting the upgraded daemon**, remove or narrow any `director.exclude_tools` pattern that matches Demi's reserved `prior_sessions` tool, including broad patterns such as `*session*` or `p*`; the daemon rejects them at startup.
 
@@ -227,8 +233,8 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    ```sh
    jj git fetch --remote origin
    jj log -r main@origin
-   jj tag set v0.1.2 -r main@origin
-   jj git push --remote origin --tag v0.1.2
+   jj tag set v0.1.3 -r main@origin
+   jj git push --remote origin --tag v0.1.3
    ```
 
 3. Watch the `release` run. Publishing requires a canonical owner tag push, passing tests/builds, a tag directly on the tested canonical `main` commit, and no existing draft or release. It uses the repository workflow token; no custom secret is needed. PRs and manual runs only upload build artifacts.
@@ -238,7 +244,7 @@ Admission-time stale recovery applies only to a verified managed creator in an e
    - `demi-aarch64-unknown-linux-gnu.tar.gz`
    - `demi-aarch64-apple-darwin.tar.gz`
 
-   Smoke-test that public version, e.g. `mise exec github:dfontana/demi@0.1.2 -- demi --version` → `demi 0.1.2`.
+   Smoke-test that public version, e.g. `mise exec github:dfontana/demi@0.1.3 -- demi --version` → `demi 0.1.3`.
 
 Do not pre-create a release, move a tag or edit assets during a run. If a failed run left a draft, verify its origin, delete only that draft (keep the tag), then rerun the failed job. Fix a bad published release with a new version/tag.
 
