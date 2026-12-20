@@ -1,6 +1,6 @@
 # Demi architecture
 
-This handbook guides contributors changing boundaries, state transitions, protocol types, or harness integrations. It records architecture contracts and rationale; the [owner guide](guide.md) covers commands and recovery. Claims describe the checked-in source, not live Pi, provider, terminal, or macOS behavior.
+This handbook guides contributors changing boundaries, state transitions, protocol types, or harness integrations. It records architecture contracts and rationale; the [owner guide](guide.md) covers commands and recovery. The [agent-facing coordination reference](agent-interface.md) summarizes the current tools and envelopes. Claims describe the checked-in source, not live Pi, provider, terminal, or macOS behavior.
 
 ## Contents
 
