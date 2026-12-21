@@ -5,7 +5,7 @@
   "pair": "",
   "actions": [
     [
-      "Esc",
+      "Space v",
       "Return to Quiet lead chat",
       "source"
     ]
@@ -39,7 +39,7 @@
       "",
       "",
       "",
-      "Esc Quiet chat"
+      "Space v Quiet chat"
     ],
     "p": [
       "{rose-bold-rev}Demi{} · {pine-bold}All · raw report outcome line{}",
@@ -81,7 +81,7 @@
       "",
       "",
       "",
-      "Esc Quiet chat"
+      "Space v Quiet chat"
     ],
     "k": [
       "{rose-bold-rev}Demi{} · {pine-bold}All · raw report outcome line{}",
@@ -105,7 +105,7 @@
       "",
       "",
       "",
-      "Esc Quiet chat"
+      "Space v Quiet chat"
     ],
     "80": [
       "{rose-bold-rev}Demi{} · {pine-bold}All · raw report outcome line{}",
@@ -131,7 +131,7 @@
       "",
       "",
       "",
-      "Esc Quiet chat"
+      "Space v Quiet chat"
     ],
     "120": [
       "{rose-bold-rev}Demi{} · {pine-bold}All · raw report outcome line{}",
@@ -157,7 +157,7 @@
       "",
       "",
       "",
-      "Esc Quiet chat"
+      "Space v Quiet chat"
     ]
   }
 }

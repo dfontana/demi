@@ -1,6 +1,6 @@
 {
   "title": "Cedar · lead chat, no ack",
-  "caption": "l from the Updates list opens the exact Cedar lead chat without acknowledgment because no report detail was open.",
+  "caption": "Space p l from the Updates list opens the exact Cedar lead chat without acknowledgment because no report detail was open.",
   "note": "The verified outcome header is hidden in Quiet chat and report excerpts. Space v All/raw shows it; Pi keeps the original transcript and delivered text.",
   "pair": "",
   "actions": [
@@ -10,8 +10,8 @@
       "reportraw"
     ],
     [
-      "Esc",
-      "Return to Updates",
+      "Space u",
+      "Open Updates",
       "updates"
     ]
   ],
@@ -44,7 +44,7 @@
       "",
       "",
       "",
-      "Space v All · Esc Updates"
+      "Space v All · Space u Updates"
     ],
     "p": [
       "{rose-bold-rev}Demi{} · {pine-bold}Cedar · lead chat, no ack{}",
@@ -86,7 +86,7 @@
       "",
       "",
       "",
-      "Space v All · Esc Updates"
+      "Space v All · Space u Updates"
     ],
     "k": [
       "{rose-bold-rev}Demi{} · {pine-bold}Cedar · lead chat, no ack{}",
@@ -110,7 +110,7 @@
       "",
       "",
       "",
-      "Space v All · Esc Updates"
+      "Space v All · Space u Updates"
     ],
     "80": [
       "{rose-bold-rev}Demi{} · {pine-bold}Cedar · lead chat, no ack{}",
@@ -136,7 +136,7 @@
       "",
       "",
       "",
-      "Space v All · Esc Updates"
+      "Space v All · Space u Updates"
     ],
     "120": [
       "{rose-bold-rev}Demi{} · {pine-bold}Cedar · lead chat, no ack{}",
@@ -162,7 +162,7 @@
       "",
       "",
       "",
-      "Space v All · Esc Updates"
+      "Space v All · Space u Updates"
     ]
   }
 }

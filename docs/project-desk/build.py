@@ -937,7 +937,7 @@ def keyref():
             "Updates · Space u",
             [
                 ("Enter", "Open selected report detail", "cedar"),
-                ("l", "Open selected Lead chat · no ack from list", "source"),
+                ("Space p l", "Open selected Lead chat · no ack from list", "source"),
             ],
         ),
         (

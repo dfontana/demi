@@ -7,12 +7,12 @@
     [
       "Space v",
       "Show All/raw outcome line",
-      "reportraw"
+      "beaconraw"
     ],
     [
-      "Esc",
-      "Return to Updates",
-      "updates"
+      "Space u",
+      "Open Updates",
+      "ackdone"
     ]
   ],
   "screens": {
@@ -44,7 +44,7 @@
       "",
       "",
       "",
-      "Space v All · Esc Updates"
+      "Space v All · Space u Updates"
     ],
     "p": [
       "{rose-bold-rev}Demi{} · {pine-bold}Beacon · lead chat acknowledge{}",
@@ -86,7 +86,7 @@
       "",
       "",
       "",
-      "Space v All · Esc Updates"
+      "Space v All · Space u Updates"
     ],
     "k": [
       "{rose-bold-rev}Demi{} · {pine-bold}Beacon · lead chat acknowledge{}",
@@ -110,7 +110,7 @@
       "",
       "",
       "",
-      "Space v All · Esc Updates"
+      "Space v All · Space u Updates"
     ],
     "80": [
       "{rose-bold-rev}Demi{} · {pine-bold}Beacon · lead chat acknowledged{}",
@@ -136,7 +136,7 @@
       "",
       "",
       "",
-      "Space v All · Esc Updates"
+      "Space v All · Space u Updates"
     ],
     "120": [
       "{rose-bold-rev}Demi{} · {pine-bold}Beacon · lead chat acknowledged{}",
@@ -162,7 +162,7 @@
       "",
       "",
       "",
-      "Space v All · Esc Updates"
+      "Space v All · Space u Updates"
     ]
   }
 }

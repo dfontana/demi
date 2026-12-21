@@ -1,7 +1,7 @@
 {
   "title": "Updates · two reports",
   "caption": "Updates lists the latest verified complete report per project, not ordinary activity. Enter opens the selected report’s exact detail.",
-  "note": "Only direct-lead successful reports with an exact complete outcome appear. From the list, l opens the exact lead chat without acknowledging.",
+  "note": "Only direct-lead successful reports with an exact complete outcome appear. From the list, Space p l opens the exact lead chat without acknowledging.",
   "pair": "",
   "actions": [
     [
@@ -10,7 +10,7 @@
       "cedar"
     ],
     [
-      "l",
+      "Space p l",
       "Open selected Lead chat · no acknowledgment",
       "source"
     ],
@@ -33,7 +33,7 @@
       "",
       "Latest report per project.",
       "a is not offered on this list.",
-      "l Lead navigates without acknowledgment.",
+      "Space p l opens the lead without ack.",
       "",
       "",
       "",
@@ -49,7 +49,7 @@
       "",
       "",
       "",
-      "Enter detail · l Lead · Esc back"
+      "Enter detail · Space p l Lead · Esc back"
     ],
     "p": [
       "{rose-bold-rev}Demi{} · {pine-bold}Updates · two reports{}",
@@ -63,7 +63,7 @@
       "",
       "Latest report per project.",
       "a is not offered on this list.",
-      "l Lead navigates without acknowledgment.",
+      "Space p l opens the lead without ack.",
       "",
       "",
       "",
@@ -91,7 +91,7 @@
       "",
       "",
       "",
-      "Enter detail · l Lead · Esc back"
+      "Enter detail · Space p l Lead · Esc back"
     ],
     "k": [
       "{rose-bold-rev}Demi{} · {pine-bold}Updates · two reports{}",
@@ -105,7 +105,7 @@
       "",
       "Latest report per project.",
       "a is not offered on this list.",
-      "l Lead navigates without acknowledgment.",
+      "Space p l opens the lead without ack.",
       "",
       "",
       "",
@@ -115,7 +115,7 @@
       "",
       "",
       "",
-      "Enter detail · l Lead · Esc back"
+      "Enter detail · Space p l Lead · Esc back"
     ],
     "80": [
       "{rose-bold-rev}Demi{} · {pine-bold}Updates · two reports{}",
@@ -129,7 +129,7 @@
       "",
       "Latest report per project.",
       "a is not offered on this list.",
-      "l Lead navigates without acknowledgment.",
+      "Space p l opens the lead without ack.",
       "",
       "",
       "",
@@ -141,7 +141,7 @@
       "",
       "",
       "",
-      "Enter detail · l Lead · Esc back"
+      "Enter detail · Space p l Lead · Esc back"
     ],
     "120": [
       "{rose-bold-rev}Demi{} · {pine-bold}Updates · two reports{}",
@@ -155,7 +155,7 @@
       "",
       "Latest report per project.",
       "a is not offered on this list.",
-      "l Lead navigates without acknowledgment.",
+      "Space p l opens the lead without ack.",
       "",
       "",
       "",
@@ -167,7 +167,7 @@
       "",
       "",
       "",
-      "Enter detail · l Lead · Esc back"
+      "Enter detail · Space p l Lead · Esc back"
     ]
   }
 }
