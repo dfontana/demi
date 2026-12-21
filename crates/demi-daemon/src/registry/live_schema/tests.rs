@@ -7,8 +7,10 @@ use crate::{
     workspace::{BoardStore, ProjectRepository},
 };
 use demi_protocol::{
-    agent::{Lifecycle, SessionRef},
-    authority::{HandbackParams, ReturnNoteStatus, TakeArchiveParams, TakeParams},
+    agent::{Lifecycle, SessionRef, StopReason},
+    authority::{
+        HandbackParams, HandbackQuietParams, ReturnNoteStatus, TakeArchiveParams, TakeParams,
+    },
     conversation::FreshParams,
     project::ProjectCreateParams,
 };
@@ -187,6 +189,77 @@ fn binding_and_first_rotation_after_live_activation_keep_marker() {
         assert_eq!(reg.conversation(&root.id).unwrap().generation, 1);
         assert!(reg.fresh_receipt(&p).unwrap().is_some());
         assert_eq!(reg.project_repository(&lead.id).unwrap(), Some(repo));
+    }
+}
+
+#[test]
+fn live_handback_retains_stopped_history_without_active_work() {
+    for (state, retain) in [
+        (Lifecycle::Stopped(StopReason::User), true),
+        (
+            Lifecycle::Stopped(StopReason::RateLimited { resets_at: None }),
+            true,
+        ),
+        (Lifecycle::Interrupted { reason: None }, true),
+        (
+            Lifecycle::Failed {
+                message: "test".into(),
+            },
+            true,
+        ),
+        (Lifecycle::Parked { auto: None }, false),
+        (Lifecycle::Exited, false),
+    ] {
+        let (dir, reg) = temp_registry();
+        let root = director_record("root".into());
+        reg.insert_agent(&root).unwrap();
+        let worker = |id: &str, parent: &AgentRecord, lifecycle| {
+            let mut a = record(id.into());
+            a.parent_id = Some(parent.id.clone());
+            a.spec.parent_id.clone_from(&a.parent_id);
+            a.lifecycle = lifecycle;
+            reg.insert_agent(&a).unwrap();
+            a
+        };
+        let lead = worker("lead", &root, Lifecycle::Parked { auto: None });
+        let child = worker("child", &lead, state.clone());
+        let other = worker("other", &root, Lifecycle::Stopped(StopReason::User));
+        let take = TakeParams {
+            lead_id: lead.id.clone(),
+            director_id: root.id.clone(),
+            expected_revision: 0,
+            operation_id: ulid(),
+            expected_open_request_id: None,
+        };
+        let (held, applied) = reg
+            .transfer_authority(&Transfer::TakeQuiet(&take), None)
+            .unwrap();
+        assert!(applied);
+        assert_eq!(marker(&reg), "3");
+        let handback = HandbackQuietParams {
+            lead_id: lead.id.clone(),
+            director_id: root.id.clone(),
+            expected_revision: held.authority.revision,
+            operation_id: ulid(),
+        };
+        assert!(
+            reg.transfer_with_work(&Transfer::HandbackLive(&handback), None, &[])
+                .unwrap()
+                .1
+        );
+        drop(reg);
+
+        let reg = Registry::open(&dir.path().join("demi.db")).unwrap();
+        assert_eq!(marker(&reg), if retain { SCHEMA_VERSION } else { "3" });
+        assert_eq!(
+            reg.protected_history(&child.id).unwrap(),
+            retain,
+            "{state:?}"
+        );
+        assert!(!reg.protected_work(&child.id).unwrap());
+        assert!(!reg.accepts_private(&child.id, &lead.id).unwrap());
+        assert!(!reg.protected_history(&lead.id).unwrap());
+        assert!(!reg.protected_history(&other.id).unwrap());
     }
 }
 

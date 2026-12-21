@@ -23,19 +23,19 @@ pub(super) fn protect_on(
                   SELECT r.id,?1 FROM requests r JOIN branch b ON b.id=r.agent_id WHERE r.state IN (?2,?3)",authority::BRANCH),
         params![lead,RequestState::Open,RequestState::Answering],
     )?;
-    // A failed writer can leave a partial transcript and stderr without
-    // any settled result. Keep that history private, but don't represent it
-    // as live work or require a Resume to finish the handback.
-    let interrupted = c.execute(
+    // A stopped, interrupted or failed writer can leave a partial transcript
+    // and stderr without a settled result. Retain the history without treating
+    // it as live work or requiring a Resume to finish the handback.
+    let history = c.execute(
         &format!(
             "{} INSERT OR IGNORE INTO project_live_work(agent_id,lead_id,revision,active)
                   SELECT a.id,?1,?2,0 FROM agents a JOIN branch b ON b.id=a.id
-                  WHERE json_extract(a.lifecycle,'$.state') IN ('interrupted','failed')",
+                  WHERE json_extract(a.lifecycle,'$.state') IN ('interrupted','failed','stopped')",
             authority::BRANCH
         ),
         params![lead, project.revision as i64],
     )?;
-    if members.is_empty() && decisions == 0 && interrupted == 0 {
+    if members.is_empty() && decisions == 0 && history == 0 {
         return Ok(());
     }
     live_schema::activate(c)?;
