@@ -709,6 +709,7 @@ fn incomplete_or_competing_steer_evidence_keeps_settlement_raw() {
         "extra metadata",
         "images",
         "command",
+        "absolute path",
         "changed manifest",
         "manifest reorder",
         "missing manifest user",
@@ -741,6 +742,7 @@ fn incomplete_or_competing_steer_evidence_keeps_settlement_raw() {
             "extra metadata" => steer["_meta"]["demi"]["futureField"] = json!(true),
             "images" => steer["images"] = json!([]),
             "command" => steer["message"] = json!("/command"),
+            "absolute path" => steer["message"] = json!("/tmp/fixture inspect it"),
             _ => {}
         }
         let text = steer["message"].as_str().unwrap();

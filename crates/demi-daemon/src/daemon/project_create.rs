@@ -315,7 +315,7 @@ impl Daemon {
         let slash_command = trimmed.strip_prefix('/').is_some_and(|body| {
             let end = body.find(char::is_whitespace).unwrap_or(body.len());
             let name = &body[..end];
-            !name.contains('/') || name.starts_with("skill:")
+            !demi_protocol::project::project_path_token(name)
         });
         if trimmed.starts_with('!') || slash_command {
             return Err("start a project with a prompt, not a command".into());

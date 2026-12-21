@@ -31,6 +31,12 @@ pub const LIGHTWEIGHT_PROJECTS_CAPABILITY: &str = "project.lightweight.v1";
 pub const PROJECT_LAUNCH_OPTIONS_CAPABILITY: &str = "project.launch-options.v1";
 pub const PROJECT_REPOSITORY_CAPABILITY: &str = "project.repository.v1";
 
+/// Given the first token *after* a leading slash, distinguish a literal
+/// project path (`/tmp/fixture`) from a command, including `/skill:...`.
+pub fn project_path_token(name: &str) -> bool {
+    name.contains('/') && !name.starts_with("skill:")
+}
+
 /// A literal provider and model ID, not a Pi pattern or a CLI flag. Model
 /// IDs may themselves contain slashes (for example on hosted routers).
 /// This checks syntax only: only the actual writer can confirm selection.

@@ -431,6 +431,10 @@ fn idle_delivery_can_start_a_report_but_never_restore_a_source_link() {
 fn provisional_prompt_never_substitutes_for_a_complete_exclusive_startup() {
     for case in [
         "normal",
+        "resume",
+        "path",
+        "path expanded",
+        "skill",
         "no ready",
         "duplicate ready",
         "bad attempt",
@@ -447,8 +451,14 @@ fn provisional_prompt_never_substitutes_for_a_complete_exclusive_startup() {
         "hydrate",
     ] {
         let mut c = PiCodec::new("lead".into(), 4, "session", "/repo");
-        let text = if case == "slash" { "/template" } else { PROMPT };
-        let mut prompt = steer_input(&mut c, text, Origin::Human);
+        let (text, sender) = match case {
+            "slash" => ("/template", Origin::Human),
+            "skill" => ("/skill:review/fixture", Origin::Human),
+            "path" | "path expanded" => ("/tmp/fixture inspect it", Origin::Human),
+            "resume" => ("Demi: your previous turn was interrupted", Origin::Demi),
+            _ => (PROMPT, Origin::Human),
+        };
+        let mut prompt = steer_input(&mut c, text, sender);
         if case == "mixed origin" {
             prompt["_meta"]["demi"]["extra"] = json!(true);
         }
@@ -489,9 +499,14 @@ fn provisional_prompt_never_substitutes_for_a_complete_exclusive_startup() {
             attempt,
             disposition,
             prompt["id"].as_str().unwrap(),
-            text,
+            if case == "path expanded" {
+                "changed"
+            } else {
+                text
+            },
         );
         let turn = start_tool(&mut c, 1, "read");
+        out(&mut c, custom(1, "todo"));
         if case == "bad wait during tool" {
             out(&mut c, set_status("demi.project_wait.v1", json!({})));
         }
@@ -503,7 +518,7 @@ fn provisional_prompt_never_substitutes_for_a_complete_exclusive_startup() {
         origin(&mut c, "settled", attempt);
         assert_eq!(
             settle(&mut c, Some(false)).report.is_some(),
-            case == "normal",
+            matches!(case, "normal" | "resume" | "path"),
             "{case}"
         );
     }

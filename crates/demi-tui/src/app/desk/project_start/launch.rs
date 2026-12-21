@@ -33,7 +33,7 @@ impl OptionsRead {
 pub(in crate::app) fn project_draft_slash(text: &str) -> Option<(&str, &str)> {
     match classify_input(text) {
         ComposerText::Slash(name, arguments)
-            if !name.contains('/') || name.starts_with("skill:") =>
+            if !demi_protocol::project::project_path_token(name) =>
         {
             Some((name, arguments))
         }

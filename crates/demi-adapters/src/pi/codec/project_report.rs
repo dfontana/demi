@@ -301,8 +301,7 @@ impl ProjectReport {
                         | Phase::Stream { .. }
                         | Phase::ToolTurn(_)
                 )
-                && r["streamingBehavior"] == "steer"
-                && let Some((id, text)) = report_prompt(r)
+                && let Some(ReportPrompt::Steerable(id, text)) = report_prompt(r)
                 && id != report.opening_id
                 && let Entry::Vacant(entry) = report.steers.entry(id.to_owned())
             {
@@ -706,33 +705,44 @@ impl Segment {
     }
 }
 
-// Canonical Send or delivery only. A delivery is always followUp on input;
-// it can open a run with a started receipt, never act as an in-run steer.
-pub(super) fn report_prompt(r: &Value) -> Option<(&str, &str)> {
+// The same journal shape can mean either a new prompt or a busy steer.
+// Explicit Resume uses bare Demi + steer, while deliveries use followUp.
+// Both require a fresh started opening, never a queued steer receipt.
+pub(super) enum ReportPrompt<'a> {
+    OpeningOnly,
+    Steerable(&'a str, &'a str),
+}
+
+pub(super) fn report_prompt(r: &Value) -> Option<ReportPrompt<'_>> {
     let id = r["id"].as_str().filter(|id| !id.is_empty())?;
     let text = r["message"].as_str()?;
+    let slash = text.split_whitespace().next()?.strip_prefix('/');
+    if r["type"] != wire::PROMPT
+        || !exact_fields(r, 5, &[])
+        || !exact_fields(&r["_meta"], 1, &[])
+        || slash.is_some_and(|name| !demi_protocol::project::project_path_token(name))
+    {
+        return None;
+    }
     let meta = &r["_meta"]["demi"];
-    let valid_source = match meta["origin"].as_str()? {
-        "human" | "director" | "agent" => exact_fields(meta, 1, &[]),
-        "demi" if r["streamingBehavior"] == "followUp" => {
-            exact_fields(meta, 1, &["projectResult"])
-                && meta.get("projectResult").is_none_or(|p| {
-                    exact_fields(p, 2, &[])
-                        && p["rootId"].is_string()
-                        && p["leadId"].as_str().is_some_and(|id| !id.is_empty())
-                })
+    let bare = exact_fields(meta, 1, &[]);
+    match (meta["origin"].as_str()?, r["streamingBehavior"].as_str()?) {
+        ("human" | "director" | "agent", "steer") if bare && slash.is_none() => {
+            Some(ReportPrompt::Steerable(id, text))
         }
-        _ => false,
-    };
-    // ProjectPrompt also checks the exact project edge before admission.
-    (r["type"] == wire::PROMPT
-        && matches!(r["streamingBehavior"].as_str(), Some("steer" | "followUp"))
-        && !text.trim().is_empty()
-        && !text.trim_start().starts_with('/')
-        && exact_fields(r, 5, &[])
-        && exact_fields(&r["_meta"], 1, &[])
-        && valid_source)
-        .then_some((id, text))
+        ("human" | "director" | "agent" | "demi", "steer" | "followUp") if bare => {
+            Some(ReportPrompt::OpeningOnly)
+        }
+        // ProjectPrompt checks the actual project edge before admission.
+        ("demi", "followUp") if exact_fields(meta, 2, &[]) => {
+            let project = &meta["projectResult"];
+            (exact_fields(project, 2, &[])
+                && project["rootId"].is_string()
+                && project["leadId"].as_str().is_some_and(|id| !id.is_empty()))
+            .then_some(ReportPrompt::OpeningOnly)
+        }
+        _ => None,
+    }
 }
 
 fn plain_user(msg: &Value) -> Option<&str> {
