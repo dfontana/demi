@@ -63,8 +63,28 @@ function terminalText(message?: AgentMessage): string | undefined {
   return message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
 }
 
+function extensionData(entry: { type: string; customType?: string }): boolean {
+  return entry.type === "custom" && typeof entry.customType === "string"
+    && !!entry.customType.trim() && !/^demi/i.test(entry.customType.trim());
+}
+
+// Pi appends bookkeeping on the active branch even after the assistant.
+// Follow only that exact parent chain; never search history for matching text
+// or step over a message (including hidden custom_message), edit or compaction.
+function contentLeaf(ctx: ExtensionContext, from?: string | null) {
+  const session = ctx.sessionManager;
+  let entry = from === undefined ? session.getLeafEntry() : from && session.getEntry?.(from);
+  const seen = new Set<string>();
+  while (entry && (extensionData(entry) || entry.type === "usage" || entry.type === "label" || entry.type === "session_info")) {
+    if (!entry.parentId || seen.has(entry.id)) return;
+    seen.add(entry.id);
+    entry = session.getEntry?.(entry.parentId);
+  }
+  return entry || undefined;
+}
+
 function ownsLeaf(ctx: ExtensionContext, final?: Final): final is Final {
-  const leaf = ctx.sessionManager.getLeafEntry();
+  const leaf = contentLeaf(ctx);
   return final !== undefined && leaf?.id === final.id && leaf.type === "message"
     && terminalText(leaf.message) === final.text;
 }
@@ -122,8 +142,9 @@ export function registerProjectReport(
     if (ctx.mode !== "rpc" || !run) return;
     if (run.started) {
       // Only the exact continuation we requested can reuse the outer attempt.
-      const leaf = ctx.sessionManager.getLeafEntry();
-      if (!run.correctionParent || leaf?.parentId !== run.correctionParent || leaf.type !== "custom_message"
+      const leaf = contentLeaf(ctx);
+      if (!run.correctionParent || leaf?.type !== "custom_message"
+          || (leaf.parentId !== run.correctionParent && contentLeaf(ctx, leaf.parentId)?.id !== run.correctionParent)
           || leaf.customType !== CORRECTION_TYPE || leaf.content !== CORRECTION || leaf.display !== false) {
         run = undefined;
         return;
@@ -184,7 +205,7 @@ export function registerProjectReport(
   pi.on("agent_before_settle", async (event, ctx) => {
     const active = run;
     if (ctx.mode !== "rpc" || !active?.authority || !active.ended || active.correctionParent || !ownsLeaf(ctx, active.final)
-        || event.outcome !== "completed" || event.entries?.length !== 0 || event.continue !== false
+        || event.outcome !== "completed" || !event.entries?.every(extensionData) || event.continue !== false
         || event.context?.pendingMessages?.length !== 0
         || ctx.hasPendingMessages() || ctx.signal?.aborted) return;
     const current = await check(ctx);
@@ -193,7 +214,8 @@ export function registerProjectReport(
     if (!active.corrected && active.steers.length === 0 && !validOutcome(active.final.text)) {
       active.corrected = true;
       active.correctionParent = active.final.id;
-      return { entries: [{ type: "custom_message", customType: CORRECTION_TYPE, content: CORRECTION, display: false }], continue: true };
+      // Pi replaces the whole draft list with this return value.
+      return { entries: [...event.entries, { type: "custom_message", customType: CORRECTION_TYPE, content: CORRECTION, display: false }], continue: true };
     }
     active.digest = createHash("sha256").update(active.final.text, "utf8").digest("hex");
   });

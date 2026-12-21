@@ -209,7 +209,29 @@ fn only_well_formed_non_context_records_are_transparent() {
         r[key] = value;
         trials.push((r, false));
     }
+    let ui = |fields: Value| {
+        let mut r = json!({"type":"extension_ui_request","id":"ui"});
+        r.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        r
+    };
     trials.extend([
+        (json!({"type":"session_info_changed","name":"Review"}), true),
+        (json!({"type":"entry_appended","entry":{"type":"usage","id":"u","parentId":"x",
+            "timestamp":"2026-06-01T12:00:00.000Z","kind":"cache_warm","provider":"test",
+            "model":"fixture","usage":{"input":1},"note":"warm"}}), true),
+        (ui(json!({"method":"notify","message":"Working","notifyType":"info"})), true),
+        (ui(json!({"method":"setTitle","title":"Review"})), true),
+        (ui(json!({"method":"set_editor_text","text":"later"})), true),
+        (ui(json!({"method":"setWidget","widgetKey":"todo","widgetLines":["one"],"widgetPlacement":"belowEditor"})), true),
+        (ui(json!({"method":"setWidget","widgetKey":"todo"})), true),
+        (ui(json!({"method":"setWidget","widgetKey":"todo","widgetLines":[false]})), false),
+        (ui(json!({"method":"setWidget","widgetKey":"todo","widgetPlacement":"unknown"})), false),
+        (ui(json!({"method":"notify","message":"Working","notifyType":"unknown"})), false),
+        (ui(json!({"method":"notify","message":"Working","options":[]})), false),
+        (ui(json!({"method":"setTitle","title":12})), false),
+        (ui(json!({"method":"set_editor_text","text":"later","input":"ambiguous"})), false),
         (json!({"type":"entry_appended","entry":{"type":"custom_message","customType":"todo","display":false,"content":"Injected"}}), false),
         (json!({"type":"entry_appended","entry":{"type":"custom","customType":"todo"}}), false),
         (json!({"type":"extension_ui_request","method":"setStatus","statusKey":"progress"}), false),
@@ -314,6 +336,94 @@ fn report_only_openings_do_not_restore_attribution_to_a_witnessed_wait() {
             )
         });
         assert_eq!(attributed, case == "strict", "{case}");
+    }
+}
+
+#[test]
+fn idle_delivery_can_start_a_report_but_never_restore_a_source_link() {
+    for case in [
+        "wake",
+        "opening",
+        "tool",
+        "batch",
+        "queued",
+        "wrong root",
+        "mixed",
+        "competing",
+    ] {
+        let mut c = PiCodec::new("lead".into(), 4, "session", "/repo");
+        let text = "<agent-result>Review ready</agent-result>";
+        if case != "wake" {
+            origin(&mut c, "ready", 0);
+        }
+        let command = if case == "batch" {
+            HarnessCommand::Send {
+                text: text.into(),
+                mode: SendMode::FollowUp,
+                origin: Origin::Demi,
+            }
+        } else {
+            HarnessCommand::DeliverProjectResult {
+                text: text.into(),
+                provenance: ProjectResultProvenance {
+                    root_id: if case == "wrong root" {
+                        "other"
+                    } else {
+                        "lead"
+                    }
+                    .into(),
+                    lead_id: "child".into(),
+                },
+            }
+        };
+        let encoded = c.encode_with_responses(&command).unwrap();
+        let mut input: Value = serde_json::from_str(&encoded.lines[0]).unwrap();
+        if case == "mixed" {
+            input["_meta"]["demi"]["extra"] = json!(true);
+        }
+        record_input(&mut c, &input);
+        match case {
+            "wake" => origin(&mut c, "ready", 0),
+            "tool" => {}
+            _ => {
+                out(&mut c, footer(1));
+            }
+        }
+        let disposition = if case == "queued" {
+            "queued"
+        } else {
+            "started"
+        };
+        let user = begin(&mut c, 1, disposition, &encoded.response_ids[0], text);
+        let mut messages = vec![user];
+        if case == "tool" {
+            let turn = start_tool(&mut c, 1, "todo");
+            out(&mut c, custom(1, "todo"));
+            finish_tool(&mut c, &turn, "");
+            messages.extend(turn);
+        }
+        if case == "competing" {
+            submit(&mut c, &command);
+        }
+        messages.push(stream(&mut c, 101, "stop", &[FINISHED]));
+        manifest(&mut c, &messages, false);
+        report(&mut c, report_body(1, FINISHED));
+        origin(&mut c, "settled", 1);
+        let output = out(&mut c, json!({"type":"agent_settled","aborted":false}));
+        let expected = matches!(case, "wake" | "opening" | "tool" | "batch");
+        assert!(
+            output
+                .iter()
+                .any(|r| matches!(r, Decoded::Settled(s) if s.report.is_some() == expected)),
+            "{case}"
+        );
+        assert!(
+            !output.iter().any(|r| matches!(r,
+                Decoded::Event(AgentEvent::Update(SessionUpdate::AgentMessageChunk(chunk)))
+                    if DemiMeta::read(chunk.meta.as_ref()).project_reply_to.is_some()
+            )),
+            "{case}"
+        );
     }
 }
 

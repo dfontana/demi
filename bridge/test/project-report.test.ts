@@ -26,9 +26,10 @@ function fixture({ mode = "rpc", check }: { mode?: string; check?: (call: number
   const status: { key: string; value: Record<string, unknown> }[] = [];
   const pi = { on: (event: string, handler: Handler) => hooks.set(event, [...hooks.get(event) ?? [], handler]) } as unknown as ExtensionAPI;
   let calls = 0, idle = true, pending = false, leaf: object | undefined;
+  const entries = new Map<string, object>();
   const abort = new AbortController();
   const ctx = { mode, isIdle: () => idle, hasPendingMessages: () => pending, signal: abort.signal,
-    sessionManager: { getLeafEntry: () => leaf }, ui: { setStatus: (key: string, text: string) => status.push({ key, value: JSON.parse(text) }) } };
+    sessionManager: { getLeafEntry: () => leaf, getEntry: (id: string) => entries.get(id) }, ui: { setStatus: (key: string, text: string) => status.push({ key, value: JSON.parse(text) }) } };
   const observer = registerProjectReport(pi, lead, (signal) => {
     assert.ok(signal instanceof AbortSignal);
     ++calls;
@@ -43,12 +44,14 @@ function fixture({ mode = "rpc", check }: { mode?: string; check?: (call: number
   const turn = async (content: string | object[], { stopReason = "stop", entryId = true, id = "answer-entry", started = true } = {}) => {
     const message = { role: "assistant", content: Array.isArray(content) ? content : [response(content)], stopReason };
     leaf = { id, type: "message", message };
+    entries.set(id, leaf);
     if (started) await emit("message_start", { message });
     await emit("turn_end", { message, toolResults: [], outcome: "completed", messageEntryId: entryId ? id : undefined });
     return message;
   };
   return { emit, turn, abort, calls: () => calls, reports: () => status.filter(({ key }) => key === reportKey), status,
     setPending(value: boolean) { pending = value; }, setLeaf(value: object) { leaf = value; },
+    append(id: string, value: object) { leaf = { id, ...value }; entries.set(id, leaf); },
     async start(input = {}) {
       idle = true;
       await emit("input", { source: "rpc", text: opening, ...input });
@@ -62,7 +65,7 @@ function fixture({ mode = "rpc", check }: { mode?: string; check?: (call: number
     steer: (text = firstSteer, override = {}) => emit("input", { source: "rpc", streamingBehavior: "steer", text, ...override }),
     consume: (text = firstSteer) => emit("message_start", { message: user(text) }),
     async end(content: string | object[], { continued = false, finalizedOpening = opening, intermediate = [], ...options }: {
-      stopReason?: string; entryId?: boolean; started?: boolean; continued?: boolean; finalizedOpening?: string; intermediate?: object[];
+      stopReason?: string; entryId?: boolean; id?: string; started?: boolean; continued?: boolean; finalizedOpening?: string; intermediate?: object[];
     } = {}) {
       const message = await turn(content, options);
       await emit("agent_end", { messages: [...continued ? [] : [user(finalizedOpening)], ...intermediate, message] });
@@ -111,6 +114,39 @@ test("exact malformed headers and whitespace-only bodies get at most one correct
     assert.equal(await h.boundary(), undefined, "do not request a second provider call for correction");
     await h.settle();
     assert.equal(h.reports().length, 1, "an attributable but malformed answer still has a witness");
+  }
+});
+
+test("bookkeeping never replaces an earlier draft or hides an intervening context entry", async () => {
+  const progress = { type: "custom", customType: "progress", data: 1 };
+  const h = fixture();
+  await start(h);
+  await h.end("No header.");
+  const proposal = await h.boundary({ entries: [progress] });
+  assert.equal(proposal?.entries.length, 2);
+  assert.deepEqual(proposal.entries[0], progress);
+  h.append("tracker", { ...progress, parentId: "answer-entry" });
+  h.append("reminder", { ...proposal.entries[1], parentId: "tracker" });
+  await h.emit("agent_start");
+  await h.end(done, { continued: true, id: "corrected" });
+  await h.boundary();
+  await h.settle();
+  assert.equal(h.reports().length, 1);
+
+  for (const entry of [
+    { type: "custom_message", customType: "progress", content: "hidden", display: false },
+    { type: "message", message: user("New input") }, { type: "context_edit" }, { type: "compaction" },
+    { ...progress, customType: "demi-reserved" }, { type: "unknown" },
+    { ...progress, parentId: "missing" }, { ...progress, parentId: "later" },
+  ]) {
+    const x = fixture();
+    await start(x);
+    await x.end(done);
+    await x.boundary();
+    x.append("later", { parentId: "answer-entry", ...entry });
+    x.append("tracker", { ...progress, parentId: "later" });
+    await x.settle();
+    assert.deepEqual(x.reports(), [], JSON.stringify(entry));
   }
 });
 

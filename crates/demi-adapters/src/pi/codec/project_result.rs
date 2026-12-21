@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::project_reply::ProjectReply;
-use super::project_report::{ReportPath, ordinary_send};
+use super::project_report::{ReportPath, report_prompt};
 use super::wire;
 
 const STATUS_KEY: &str = "demi.project_origin.v1";
@@ -255,20 +255,20 @@ impl ProjectPrompt {
         hydrating: bool,
     ) -> Option<Self> {
         let text = r["message"].as_str()?;
-        let ordinary = !hydrating && ordinary_send(r).is_some();
+        let eligible = !hydrating && report_prompt(r).is_some();
         let (phase, report_path) = match witness.state {
             // The shim can write stdin before Pi binds session_start. Hold
-            // just this one ordinary prompt; require the real ready/0 marker
+            // just this one prompt; require the real ready/0 marker
             // before preparation/1, never infer an epoch from later traffic.
-            WitnessState::New if ordinary => (Phase::Ready, ReportPath::ReportOnly),
+            WitnessState::New if eligible => (Phase::Ready, ReportPath::ReportOnly),
             WitnessState::Active {
                 attempt,
                 phase: WitnessPhase::Idle,
                 ..
             } => (
                 Phase::Prepared(attempt.checked_add(1)?),
-                if ordinary {
-                    ReportPath::Ordinary
+                if eligible {
+                    ReportPath::Eligible
                 } else {
                     ReportPath::Strict
                 },
@@ -391,7 +391,11 @@ impl ProjectPrompt {
                 return Some(ProjectOpening {
                     report_path: pending.report_path,
                     prompt_id: pending.id,
-                    provenance: pending.provenance,
+                    // Extra report evidence must not restore even the opening's
+                    // source annotation, let alone a reply link.
+                    provenance: pending
+                        .provenance
+                        .filter(|_| pending.report_path != ReportPath::ReportOnly),
                     topic: pending.topic,
                     notice: pending.notice,
                     system: pending.system,

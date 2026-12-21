@@ -250,7 +250,8 @@ export interface PiJourneyHarness {
 
 export async function createPiJourneyHarness(
   role: "director" | "worker" = "director",
-  { setStatus, artifactStage = false, version = PI_VERSION, launch }: {
+  { setStatus, artifactStage = false, version = PI_VERSION, launch, extend }: {
+    extend?: (pi: ExtensionAPI) => void;
     setStatus?: ExtensionUIContext["setStatus"]; artifactStage?: boolean; version?: string; launch?: number;
   } = {},
 ): Promise<PiJourneyHarness> {
@@ -296,7 +297,7 @@ export async function createPiJourneyHarness(
     settingsManager.setRetryEnabled(false); settingsManager.setCompactionEnabled(false); settingsManager.setCacheWarmingMode("off");
     const resourceLoader = new sdk.DefaultResourceLoader({
       cwd, agentDir, settingsManager, additionalExtensionPaths: [installedIndex],
-      extensionFactories: [(pi: ExtensionAPI) => pi.registerProvider(script.provider(piAi))],
+      extensionFactories: [(pi: ExtensionAPI) => { pi.registerProvider(script.provider(piAi)); extend?.(pi); }],
       noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: "Offline Pi SDK bridge journey.",
     });
     await resourceLoader.reload();

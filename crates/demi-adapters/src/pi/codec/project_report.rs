@@ -33,12 +33,12 @@ struct Marker {
     digest: String,
 }
 
-/// Only an ordinary Send can use the extra report evidence. Once used, it
+/// A fresh Send or delivery can use extra report evidence. Once used, it
 /// can never establish reply attribution or change the raw fallback result.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReportPath {
     Strict,
-    Ordinary,
+    Eligible,
     ReportOnly,
 }
 
@@ -61,7 +61,7 @@ impl ReportPath {
 
 // Pi 1.10 session-format: CustomEntry persists opaque extension state;
 // CustomMessageEntry, even with display:false, adds model context instead.
-// RPC setStatus is a fire-and-forget footer update (omission clears it).
+// Fire-and-forget RPC UI updates neither submit input nor need a reply.
 // Private bridge markers are handled before either verifier, never here.
 fn report_metadata(r: &Value) -> bool {
     let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
@@ -75,30 +75,71 @@ fn report_metadata(r: &Value) -> bool {
         })
     };
     match r["type"].as_str() {
+        Some("session_info_changed") => {
+            exact_fields(r, 1, &["name"]) && r.get("name").is_none_or(Value::is_string)
+        }
         Some("entry_appended") => {
             let entry = &r["entry"];
-            r.as_object().is_some_and(|obj| obj.len() == 2)
-                && entry["type"] == "custom"
-                && extension_key(&entry["customType"])
+            exact_fields(r, 2, &[])
                 && nonempty(&entry["id"])
                 && nonempty(&entry["timestamp"])
                 && entry
                     .get("parentId")
                     .is_some_and(|v| v.is_null() || nonempty(v))
-                && entry
-                    .as_object()
-                    .is_some_and(|obj| obj.len() == 5 + usize::from(obj.contains_key("data")))
+                && match entry["type"].as_str() {
+                    Some("custom") => {
+                        extension_key(&entry["customType"]) && exact_fields(entry, 5, &["data"])
+                    }
+                    Some("usage") => {
+                        exact_fields(entry, 8, &["note"])
+                            && ["kind", "provider", "model"]
+                                .iter()
+                                .all(|key| entry[key].is_string())
+                            && entry["usage"].is_object()
+                            && entry.get("note").is_none_or(Value::is_string)
+                    }
+                    _ => false,
+                }
         }
-        Some("extension_ui_request") => {
-            r["method"] == "setStatus"
-                && nonempty(&r["id"])
-                && extension_key(&r["statusKey"])
-                && r.get("statusText").is_none_or(Value::is_string)
-                && r.as_object()
-                    .is_some_and(|obj| obj.len() == 4 + usize::from(obj.contains_key("statusText")))
-        }
+        Some("extension_ui_request") if nonempty(&r["id"]) => match r["method"].as_str() {
+            Some("setStatus") => {
+                exact_fields(r, 4, &["statusText"])
+                    && extension_key(&r["statusKey"])
+                    && r.get("statusText").is_none_or(Value::is_string)
+            }
+            Some("setWidget") => {
+                exact_fields(r, 4, &["widgetLines", "widgetPlacement"])
+                    && extension_key(&r["widgetKey"])
+                    && r.get("widgetLines").is_none_or(|v| {
+                        v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+                    })
+                    && r.get("widgetPlacement")
+                        .is_none_or(|v| matches!(v.as_str(), Some("aboveEditor" | "belowEditor")))
+            }
+            Some("notify") => {
+                exact_fields(r, 4, &["notifyType"])
+                    && r["message"].is_string()
+                    && r.get("notifyType")
+                        .is_none_or(|v| matches!(v.as_str(), Some("info" | "warning" | "error")))
+            }
+            Some("setTitle") => exact_fields(r, 4, &[]) && r["title"].is_string(),
+            Some("set_editor_text") => exact_fields(r, 4, &[]) && r["text"].is_string(),
+            _ => false,
+        },
         _ => false,
     }
+}
+
+// Callers verify each required field. Unknown or mixed records stay opaque.
+fn exact_fields(value: &Value, required: usize, optional: &[&str]) -> bool {
+    value.as_object().is_some_and(|obj| {
+        obj.len()
+            == required
+                + optional
+                    .iter()
+                    .filter(|&&key| obj.contains_key(key))
+                    .count()
+    })
 }
 
 pub(super) struct ProjectReport {
@@ -261,7 +302,7 @@ impl ProjectReport {
                         | Phase::ToolTurn(_)
                 )
                 && r["streamingBehavior"] == "steer"
-                && let Some((id, text)) = ordinary_send(r)
+                && let Some((id, text)) = report_prompt(r)
                 && id != report.opening_id
                 && let Entry::Vacant(entry) = report.steers.entry(id.to_owned())
             {
@@ -386,7 +427,6 @@ impl ProjectReport {
             {
                 phase
             }
-            (phase, _) if self.path.accept_metadata(r) => phase,
             (phase, "session_info_changed" | "thinking_level_changed") => phase,
             (phase, "entry_appended")
                 if matches!(
@@ -396,6 +436,7 @@ impl ProjectReport {
             {
                 phase
             }
+            (phase, _) if self.path.accept_metadata(r) => phase,
             (Phase::Open | Phase::AwaitSteer, "message_start") if msg["role"] == "user" => {
                 let text = plain_user(msg)?;
                 if !self
@@ -665,27 +706,33 @@ impl Segment {
     }
 }
 
-pub(super) fn ordinary_send(r: &Value) -> Option<(&str, &str)> {
+// Canonical Send or delivery only. A delivery is always followUp on input;
+// it can open a run with a started receipt, never act as an in-run steer.
+pub(super) fn report_prompt(r: &Value) -> Option<(&str, &str)> {
     let id = r["id"].as_str().filter(|id| !id.is_empty())?;
     let text = r["message"].as_str()?;
-    // The shim logs exactly the ordinary Send schema. Don't accept optional
-    // or mixed metadata (even null fields), images, or command/expansion input.
+    let meta = &r["_meta"]["demi"];
+    let valid_source = match meta["origin"].as_str()? {
+        "human" | "director" | "agent" => exact_fields(meta, 1, &[]),
+        "demi" if r["streamingBehavior"] == "followUp" => {
+            exact_fields(meta, 1, &["projectResult"])
+                && meta.get("projectResult").is_none_or(|p| {
+                    exact_fields(p, 2, &[])
+                        && p["rootId"].is_string()
+                        && p["leadId"].as_str().is_some_and(|id| !id.is_empty())
+                })
+        }
+        _ => false,
+    };
+    // ProjectPrompt also checks the exact project edge before admission.
     (r["type"] == wire::PROMPT
         && matches!(r["streamingBehavior"].as_str(), Some("steer" | "followUp"))
         && !text.trim().is_empty()
         && !text.trim_start().starts_with('/')
-        && r.as_object().is_some_and(|fields| fields.len() == 5)
-        && r["_meta"]
-            .as_object()
-            .is_some_and(|fields| fields.len() == 1)
-        && r["_meta"]["demi"]
-            .as_object()
-            .is_some_and(|fields| fields.len() == 1)
-        && matches!(
-            r["_meta"]["demi"]["origin"].as_str(),
-            Some("human" | "director" | "agent")
-        ))
-    .then_some((id, text))
+        && exact_fields(r, 5, &[])
+        && exact_fields(&r["_meta"], 1, &[])
+        && valid_source)
+        .then_some((id, text))
 }
 
 fn plain_user(msg: &Value) -> Option<&str> {

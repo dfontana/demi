@@ -129,6 +129,50 @@ test("installed bridge witnesses a fresh final answer after two queued director 
   } finally { await h.close(); }
 });
 
+test("only bookkeeping may trail the exact assistant, including across a correction", { timeout: 20_000 }, async () => {
+  const reports: string[] = [];
+  let inject = false;
+  const h = await createPiJourneyHarness("worker", {
+    version, launch: 42,
+    setStatus(key, text) { if (key === reportKey && text) reports.push(JSON.parse(text).digest); },
+    extend(pi) {
+      pi.on("turn_end", ({ message, messageEntryId }) => {
+        if (message.role !== "assistant" || !messageEntryId) return;
+        pi.setLabel(messageEntryId, "tracked");
+        pi.appendUsage({ kind: "fixture", model: message.model, provider: message.provider, usage: message.usage });
+        pi.setSessionName("Review");
+        return { entries: [{ type: "custom", customType: "progress", data: 1 }] };
+      });
+      pi.on("agent_end", () => { pi.appendEntry("progress", 2); });
+      pi.on("agent_before_settle", ({ entries }) => inject
+        ? { entries: [...entries, { type: "custom_message", customType: "progress", content: "new context", display: false }] }
+        : { entries: [...entries, { type: "custom", customType: "progress", data: 3 }] });
+    },
+  });
+  try {
+    h.peer.setReportCheck({ authority, eligible: true });
+    const prompt = () => h.session.prompt("Check progress.", { source: "rpc", streamingBehavior: "followUp" });
+    const done = "Outcome: complete\nTracked.";
+    const digest = createHash("sha256").update(done).digest("hex");
+    h.script.text(done);
+    await prompt();
+    assert.deepEqual(reports, [digest]);
+    h.script.text("No header.");
+    h.script.text(done);
+    await prompt();
+    assert.deepEqual(reports, [digest, digest]);
+    inject = true;
+    h.script.text(done);
+    await prompt();
+    assert.deepEqual(reports, [digest, digest]);
+    assert.equal(h.script.calls.length, 4);
+    assert.deepEqual(h.script.errors, []);
+    assert.deepEqual(h.extensionErrors, []);
+    assert.deepEqual(h.peer.unexpected, []);
+    h.assertOffline();
+  } finally { await h.close(); }
+});
+
 test("installed bridge does not ask about reports for a director or a worker without a reserved launch", { timeout: 20_000 }, async () => {
   for (const [role, launch] of [["director", 42], ["worker", undefined]] as const) {
     const markers: string[] = [];
